@@ -17,13 +17,12 @@ use quadraui::interactive::Interactive;
 use quadraui::primitives::cell_grid::CellEditState;
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
-    EmptyBody, InlineInput, MsvAxis, MultiSectionView, MultiSectionViewEvent, ScrollMode, Section,
-    SectionAux, SectionBody, SectionHeader, SectionSize,
-    Cell, CellGrid, CellGridEvent, CommandLine, FieldKind, FilePicker,
-    FilePickerMode, FindReplaceField, FindReplacePanel, Form, FormEvent, FormField, Key, Modifiers,
-    Palette, PaletteEvent, PasswordInput, PathPickerAction, Rect, StyledText, TextArea, TextField,
-    SelectionMode, TextInput, TreeEvent, TreeRow, TreeRowEditState, TreeStyle, TreeView, UiEvent,
-    WidgetId, FR_PANEL_WIDTH,
+    Cell, CellGrid, CellGridEvent, CommandLine, EmptyBody, FieldKind, FilePicker, FilePickerMode,
+    FindReplaceField, FindReplacePanel, Form, FormEvent, FormField, InlineInput, Key, Modifiers,
+    MsvAxis, MultiSectionView, MultiSectionViewEvent, Palette, PaletteEvent, PasswordInput,
+    PathPickerAction, Rect, ScrollMode, Section, SectionAux, SectionBody, SectionHeader,
+    SectionSize, SelectionMode, StyledText, TextArea, TextField, TextInput, TreeEvent, TreeRow,
+    TreeRowEditState, TreeStyle, TreeView, UiEvent, WidgetId, FR_PANEL_WIDTH,
 };
 
 const COLS: u16 = 80;
@@ -489,7 +488,12 @@ fn cell_grid_in_cell_editor() {
         widget: grid,
         rect: Rect::new(0.0, 0.0, 40.0, 8.0),
         apply,
-        value: |w| w.editing.as_ref().map(|e| e.text.clone()).unwrap_or_default(),
+        value: |w| {
+            w.editing
+                .as_ref()
+                .map(|e| e.text.clone())
+                .unwrap_or_default()
+        },
         focus_on: "abc",
         history: false,
     });
@@ -549,7 +553,13 @@ fn tree_row_rename() {
         widget: tree,
         rect: Rect::new(0.0, 0.0, 30.0, 4.0),
         apply,
-        value: |w| w.rows[0].edit.as_ref().map(|e| e.text.clone()).unwrap_or_default(),
+        value: |w| {
+            w.rows[0]
+                .edit
+                .as_ref()
+                .map(|e| e.text.clone())
+                .unwrap_or_default()
+        },
         focus_on: "abc",
         history: false,
     });
