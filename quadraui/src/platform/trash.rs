@@ -142,7 +142,7 @@ pub(crate) fn restore_from_trash(path: &std::path::Path) -> crate::backend::Serv
 /// `trash::delete` applies before it records an item's original location.
 /// Canonicalizing only the parent keeps this usable after the file itself
 /// has been moved to the trash. Falls back to `path` unchanged when the
-/// parent cannot be canonicalized (it no longer exists, say).
+/// parent cannot be canonicalized (a missing directory, say).
 #[cfg(any(
     feature = "tui",
     feature = "gtk",
