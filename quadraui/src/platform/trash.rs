@@ -71,6 +71,13 @@ pub(crate) fn move_to_trash(path: &std::path::Path) -> crate::backend::ServiceRe
 /// max) — the one an "Undo" affordance right after a `move_to_trash` call
 /// almost always means, even if the same path was trashed more than once
 /// in this session.
+///
+/// Both sides are compared through [`trash_match_key`], not literally:
+/// `trash::delete` records the *canonicalized* parent directory, so the
+/// caller's spelling of the same location (a relative path, a `..` or
+/// symlinked component, or a Windows 8.3 short name such as
+/// `C:\Users\RUNNER~1\...`) would otherwise never match what the trash
+/// holds.
 #[cfg(any(
     feature = "tui",
     feature = "gtk",
@@ -92,9 +99,15 @@ pub(crate) fn restore_from_trash(path: &std::path::Path) -> crate::backend::Serv
                 context: format!("trash::os_limited::list: {e}"),
             }
         })?;
+        let target = trash_match_key(path);
         let item = items
             .into_iter()
-            .filter(|item| item.original_path() == path)
+            .filter(|item| {
+                let original = item.original_path();
+                original == path
+                    || (Some(item.name.as_os_str()) == path.file_name()
+                        && trash_match_key(&original) == target)
+            })
             .max_by_key(|item| item.time_deleted)
             .ok_or_else(|| crate::backend::BackendError::PlatformFailure {
                 context: format!(
@@ -120,6 +133,48 @@ pub(crate) fn restore_from_trash(path: &std::path::Path) -> crate::backend::Serv
     {
         let _ = path;
         Err(crate::backend::BackendError::Unsupported)
+    }
+}
+
+/// The form [`restore_from_trash`] compares trash entries in: `path`
+/// made absolute against the current directory, with its parent directory
+/// canonicalized and its file name re-joined — the same normalization
+/// `trash::delete` applies before it records an item's original location.
+/// Canonicalizing only the parent keeps this usable after the file itself
+/// has been moved to the trash. Falls back to `path` unchanged when the
+/// parent cannot be canonicalized (a missing directory, say).
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "win", any(target_os = "windows", test))
+))]
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    )),
+    allow(dead_code)
+)]
+fn trash_match_key(path: &std::path::Path) -> std::path::PathBuf {
+    let absolute = if path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return path.to_path_buf();
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(canonical_parent) => canonical_parent.join(name),
+        Err(_) => path.to_path_buf(),
     }
 }
 
@@ -236,6 +291,93 @@ mod restore_from_trash_tests {
             "the restored file must carry its original content"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Two spellings of one location — one through a `..` component, one
+    /// through a symlinked directory (Unix) — share a match key with the
+    /// plain path, while a different file in the same directory does not.
+    #[test]
+    fn trash_match_key_normalizes_equivalent_spellings_of_one_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "quadraui-trash-match-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("create temp dirs");
+
+        let plain = dir.join("doomed.txt");
+        let dotdot = sub.join("..").join("doomed.txt");
+        assert_ne!(plain, dotdot);
+        assert_eq!(trash_match_key(&dotdot), trash_match_key(&plain));
+        assert_ne!(
+            trash_match_key(&dir.join("other.txt")),
+            trash_match_key(&plain)
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&sub, &link).expect("create symlink");
+            assert_eq!(
+                trash_match_key(&link.join("doomed.txt")),
+                trash_match_key(&sub.join("doomed.txt"))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restoring through a different spelling of the trashed path (a `..`
+    /// component here) finds the item `move_to_trash` recorded under the
+    /// canonical form. Skips gracefully when the host has no usable trash,
+    /// like the round-trip test above.
+    #[allow(clippy::print_stderr)]
+    #[test]
+    fn restore_from_trash_matches_a_non_canonical_spelling_of_the_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "quadraui-restore-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("create temp dirs");
+        let path = dir.join("doomed.txt");
+        let alias = sub.join("..").join("doomed.txt");
+        std::fs::write(&path, b"restore-alias").expect("write temp file");
+
+        if let Err(e) = move_to_trash(&alias) {
+            eprintln!(
+                "skipping: move_to_trash failed in this environment ({e:?}) — \
+                 likely no live desktop/trash session"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(!path.exists());
+
+        if let Err(e) = restore_from_trash(&alias) {
+            let literal = restore_from_trash(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                literal.is_err(),
+                "restore_from_trash found the item under its canonical path but \
+                 not under the `..` spelling it was trashed through ({e:?})"
+            );
+            eprintln!(
+                "skipping: restore_from_trash failed in this environment ({e:?}) — \
+                 likely no live desktop/trash session"
+            );
+            return;
+        }
+        assert_eq!(std::fs::read(&path).unwrap_or_default(), b"restore-alias");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A path that was never trashed is a real, reportable failure — not
