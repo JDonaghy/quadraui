@@ -69,23 +69,22 @@ mod value;
 ///
 /// # Mismatch policy
 ///
-/// - **Absent key**: treated as version `1` -- every render callback
-///   written before this field existed, in either binding, keeps decoding
-///   unchanged.
-/// - **`wire_version` <= this constant**: accepted. The wire shape only
-///   ever grows additively (new optional keys, never a changed or removed
-///   one -- see `quadraui/docs/PRIMITIVE_RULES.md` rule 8), so a tree
-///   built against an older version is still fully decodable by a newer
-///   host.
+/// - **Absent key**: treated as version `1`.
+/// - **`wire_version` <= this constant**: accepted, and the tree is
+///   decoded against this host's current wire shape. The version check
+///   does not promise that an older tree still decodes: a release can
+///   change or remove keys and kinds as well as add them, and a key or
+///   kind this host no longer knows is reported exactly as it would be
+///   in a tree with no `wire_version` at all.
 /// - **`wire_version` > this constant**: rejected with a `DecodeError`
 ///   naming both versions. A binding newer than this host may have
 ///   started emitting a shape this decoder doesn't know about yet;
 ///   accepting it silently risks silently dropping data the binding meant
 ///   to send, so this host raises instead of guessing.
 ///
-/// Bump this constant only alongside a real additive change to the wire
-/// shape, and only once both `quadraui-py` and `quadraui-node` emit the
-/// new value.
+/// Bump this constant when a binding starts emitting a shape an older host
+/// cannot decode, and only once both `quadraui-py` and `quadraui-node` emit
+/// the new value.
 pub const WIRE_VERSION: u32 = 1;
 
 #[cfg(test)]

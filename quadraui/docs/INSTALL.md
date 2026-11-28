@@ -6,8 +6,8 @@ each backend needs, and which platform combinations CI actually verifies.
 ## Add the dependency
 
 quadraui is on crates.io. No feature is on by default, so you must pick at least one
-backend. A bare `quadraui = "0.1"` compiles the widget descriptors and layout code but
-has no backend to run them on.
+backend. A dependency with no features compiles the widget descriptors and layout code
+but has no backend to run them on.
 
 ```toml
 [dependencies]

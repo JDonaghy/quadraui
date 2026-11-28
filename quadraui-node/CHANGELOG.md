@@ -18,6 +18,11 @@ fragment step for this package (that mechanism, and
 
 ### Added
 
+- The Linux addon (`@quadraui/node-linux-x64-gnu`) needs glibc 2.17 or
+  newer: it is linked against a glibc 2.17 sysroot, the same floor as the
+  `manylinux_2_17` Python wheel, so it installs on Debian 12, Ubuntu 22.04
+  and RHEL 9 as well as current distributions. The release workflow's
+  Linux build fails if the addon ever needs a newer glibc symbol (#3115).
 - `App.quit()` ends the run from any callback or from top-level code; the
   step that ran it, or the next one, returns `false`, and a `runTui()`/
   `runNative()` loop restores the terminal or closes the window and stops
@@ -220,6 +225,11 @@ fragment step for this package (that mechanism, and
   `"render › split#body › list#files"`).
 
 ### Changed
+
+- Row/column and grid layout resolves through the core crate's one stack
+  solver, `quadraui::layout::stack`, the same code a Rust app's layout
+  uses, instead of a copy inside the binding; resolved geometry is
+  unchanged (#2976).
 
 - Every widget leaf -- `list`, `tree`, `data_table`, `text_display` and
   `tab_bar` included -- is a generic widget driven by its core widget's own
