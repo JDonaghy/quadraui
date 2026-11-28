@@ -48,9 +48,10 @@
 //! `TextEditor` `Deref`s to the wrapped `TextInput`, so `.lines`,
 //! `.cursor_line`, `.layout(..)` and `backend.draw_text_input(rect, &ed)`
 //! all work directly on it. Every content-mutating op records the
-//! pre-mutation snapshot into a bounded [`crate::undo::UndoStack`]; pure
-//! cursor movement does not, so moving the cursor between two edits
-//! doesn't split them into separate undo steps.
+//! pre-mutation snapshot into a bounded [`text_edit::EditHistory`], the
+//! undo history every editable text widget shares; pure cursor movement
+//! does not, so moving the cursor between two edits doesn't split them
+//! into separate undo steps.
 //!
 //! Selection is therefore readable via [`TextEditor::selection_range`] /
 //! [`TextEditor::selected_text`] rather than off a bare `&TextInput`. No
@@ -61,11 +62,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::accelerator::KeyBinding;
 use crate::backend::PointerShape;
-use crate::event::{Key, NamedKey, Point, Rect};
-use crate::types::{Modifiers, WidgetId};
-use crate::undo::UndoStack;
+use crate::behaviour::scroll::ensure_visible;
+use crate::behaviour::text_edit;
+use crate::event::{Point, Rect};
+use crate::style::Style;
+use crate::types::WidgetId;
+use crate::Handled;
 
 /// Multi-line text input. Text is stored as one entry per line — empty
 /// lines are empty strings. Cursor is `(line, col)` in *char columns*
@@ -101,6 +104,7 @@ use crate::undo::UndoStack;
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TextInput {
     pub id: WidgetId,
     /// One entry per logical line. Newlines are implicit between
@@ -133,9 +137,9 @@ pub struct TextInput {
     /// Carries no "how did focus arrive" information, same convention
     /// as [`crate::Button::focused`]: a host that wants VS Code's
     /// `:focus-visible` suppression after a mouse click composes this
-    /// as `ring.is_focused(id) && ring.is_focus_visible()` via
-    /// [`crate::compose::FocusRing`] rather than setting it unconditionally
-    /// on focus.
+    /// as `focus.is_focused(id, None) && focus.is_focus_visible()` via
+    /// [`crate::FocusTree`] rather than setting it unconditionally on
+    /// focus.
     #[serde(default)]
     pub has_focus: bool,
 }
@@ -213,297 +217,16 @@ impl Default for TextInput {
     }
 }
 
-/// An edit intent for [`TextEditor::apply`] — see the module doc.
-///
-/// Every variant that moves the cursor (`Move*`, `SetCursor`) carries an
-/// `extend` flag: `false` collapses any active selection and moves the
-/// cursor normally (a plain arrow-key press); `true` starts a selection
-/// at the cursor's pre-move position if none is active yet, then moves
-/// only the cursor (a shift-held arrow key, or a mouse drag).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditOp {
-    /// Insert one character at the cursor. `'\n'` splits the current
-    /// line. If a selection is active, it is deleted first (so this also
-    /// implements "type over the selection").
-    InsertChar(char),
-    /// Insert a (possibly multi-line) string at the cursor — e.g. a
-    /// clipboard paste. Same selection-replace behaviour as
-    /// [`Self::InsertChar`].
-    InsertText(String),
-    /// Backspace: delete the selection if one is active, else the one
-    /// character before the cursor (merging with the previous line at
-    /// column 0).
-    DeleteBackward,
-    /// Delete (forward-delete): delete the selection if one is active,
-    /// else the one character after the cursor (merging with the next
-    /// line at end-of-line).
-    DeleteForward,
-    /// Delete the active selection with no replacement. A no-op (returns
-    /// `false` from [`TextEditor::apply`]) when no selection is active —
-    /// callers doing "Cut" should read [`TextEditor::selected_text`]
-    /// first, then apply this.
-    DeleteSelection,
-    /// Move the cursor one character left (or to the end of the previous
-    /// line, if already at column 0).
-    MoveLeft { extend: bool },
-    /// Move the cursor one character right (or to the start of the next
-    /// line, if already at end-of-line).
-    MoveRight { extend: bool },
-    /// Move the cursor up one line, clamping the column to the target
-    /// line's length.
-    MoveUp { extend: bool },
-    /// Move the cursor down one line, clamping the column to the target
-    /// line's length.
-    MoveDown { extend: bool },
-    /// Move the cursor to column 0 of the current line.
-    MoveLineStart { extend: bool },
-    /// Move the cursor to the end of the current line.
-    MoveLineEnd { extend: bool },
-    /// Move the cursor to `(0, 0)`.
-    MoveDocStart { extend: bool },
-    /// Move the cursor to the end of the last line.
-    MoveDocEnd { extend: bool },
-    /// Jump the cursor to an arbitrary `(line, col)` — e.g. from
-    /// [`TextInputLayout::hit_test`] resolving a mouse click, or a drag
-    /// extending a selection to the drag position.
-    SetCursor {
-        line: usize,
-        col: usize,
-        extend: bool,
-    },
-    /// Select the entire buffer.
-    SelectAll,
-    /// Undo the last content-mutating op. No-op if there's nothing to
-    /// undo.
-    Undo,
-    /// Redo the last undone op. No-op if there's nothing to redo (or a
-    /// new edit was made since the last undo).
-    Redo,
-}
-
-impl EditOp {
-    /// Map a plain keypress to the [`EditOp`] it means, for widgets
-    /// wiring [`crate::event::UiEvent::KeyPressed`] straight into
-    /// [`TextEditor::apply`]. Returns `None` for keys `TextEditor` doesn't
-    /// interpret (function keys, Escape, Tab, ...) — callers handle
-    /// those themselves (Escape to blur, Tab to move focus, etc.).
-    ///
-    /// `Ctrl+Home`/`Ctrl+End` map to [`EditOp::MoveDocStart`]/
-    /// [`EditOp::MoveDocEnd`]; plain `Home`/`End` map to
-    /// [`EditOp::MoveLineStart`]/[`EditOp::MoveLineEnd`]. `modifiers.shift`
-    /// becomes every movement op's `extend` flag.
-    pub fn from_key(key: &Key, modifiers: Modifiers) -> Option<EditOp> {
-        let extend = modifiers.shift;
-        match key {
-            Key::Char(c) => Some(EditOp::InsertChar(*c)),
-            Key::Named(NamedKey::Enter) => Some(EditOp::InsertChar('\n')),
-            Key::Named(NamedKey::Backspace) => Some(EditOp::DeleteBackward),
-            Key::Named(NamedKey::Delete) => Some(EditOp::DeleteForward),
-            Key::Named(NamedKey::Left) => Some(EditOp::MoveLeft { extend }),
-            Key::Named(NamedKey::Right) => Some(EditOp::MoveRight { extend }),
-            Key::Named(NamedKey::Up) => Some(EditOp::MoveUp { extend }),
-            Key::Named(NamedKey::Down) => Some(EditOp::MoveDown { extend }),
-            Key::Named(NamedKey::Home) if modifiers.ctrl => Some(EditOp::MoveDocStart { extend }),
-            Key::Named(NamedKey::End) if modifiers.ctrl => Some(EditOp::MoveDocEnd { extend }),
-            Key::Named(NamedKey::Home) => Some(EditOp::MoveLineStart { extend }),
-            Key::Named(NamedKey::End) => Some(EditOp::MoveLineEnd { extend }),
-            _ => None,
-        }
-    }
-
-    /// Map a universal [`KeyBinding`] accelerator to the [`EditOp`] it
-    /// represents — wires [`KeyBinding::Undo`]/[`KeyBinding::Redo`]/
-    /// [`KeyBinding::SelectAll`] to real `TextInput` behaviour. Apps register
-    /// an [`crate::accelerator::Accelerator`] with one of these bindings and,
-    /// on the matching [`crate::event::UiEvent::Accelerator`], call
-    /// `text_input.apply(op)` with the result.
-    ///
-    /// Returns `None` for every other binding: `Copy`/`Cut`/`Paste` need
-    /// clipboard content that arrives via
-    /// [`crate::event::UiEvent::ClipboardPaste`]/`TextCopied`, not the
-    /// accelerator alone, so they're not represented as an `EditOp` — callers
-    /// wire `Cut`/`Copy` through [`TextEditor::selected_text`] plus
-    /// (for `Cut`) [`EditOp::DeleteSelection`], and `Paste` through
-    /// [`EditOp::InsertText`] fed by `ClipboardPaste`'s payload.
-    pub fn from_key_binding(binding: &KeyBinding) -> Option<EditOp> {
-        match binding {
-            KeyBinding::Undo => Some(EditOp::Undo),
-            KeyBinding::Redo => Some(EditOp::Redo),
-            KeyBinding::SelectAll => Some(EditOp::SelectAll),
-            _ => None,
-        }
-    }
-}
-
-/// Snapshot of the editable state — everything [`EditOp::Undo`]/
-/// [`EditOp::Redo`] restore. Deliberately excludes `id`/`placeholder`/
-/// `scroll_offset`/`scroll_col`/`has_focus`: those aren't buffer content,
-/// so undoing an edit shouldn't also snap the viewport back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TextInputSnapshot {
-    lines: Vec<String>,
-    cursor_line: usize,
-    cursor_col: usize,
-    selection_anchor: Option<(usize, usize)>,
-}
-
-/// Byte offset of the `col`-th char boundary in `line` (`col` in char
-/// columns), clamped to `line.len()` if `col` exceeds the line's char
-/// count.
-fn byte_offset_for_col(line: &str, col: usize) -> usize {
-    line.char_indices()
-        .nth(col)
-        .map(|(b, _)| b)
-        .unwrap_or(line.len())
-}
-
-/// Buffer-level primitives shared by [`TextEditor`]'s [`EditOp`]
-/// handling.
-///
-/// These are deliberately **private** and selection-unaware: they rewrite
-/// `lines` and move the cursor, and leave everything to do with the
-/// selection anchor or the undo history to [`TextEditor`], which is where
-/// that state lives (see this module's *Why the editing state is a
-/// wrapper* section). Keeping them on `TextInput` means each one operates
-/// on exactly the fields it mutates; keeping them private means they add
-/// nothing to `TextInput`'s public surface.
-impl TextInput {
-    fn line_len(&self, line: usize) -> usize {
-        self.lines.get(line).map_or(0, |l| l.chars().count())
-    }
-
-    fn clamp_pos(&self, line: usize, col: usize) -> (usize, usize) {
-        let line = line.min(self.lines.len().saturating_sub(1));
-        let col = col.min(self.line_len(line));
-        (line, col)
-    }
-
-    fn text_in_range(&self, start: (usize, usize), end: (usize, usize)) -> String {
-        let (sl, sc) = start;
-        let (el, ec) = end;
-        if sl == el {
-            let line = self.lines.get(sl).map(String::as_str).unwrap_or("");
-            let sb = byte_offset_for_col(line, sc);
-            let eb = byte_offset_for_col(line, ec);
-            return line[sb.min(eb)..sb.max(eb)].to_string();
-        }
-        let mut out = String::new();
-        let first = self.lines.get(sl).map(String::as_str).unwrap_or("");
-        out.push_str(&first[byte_offset_for_col(first, sc)..]);
-        for line in &self.lines[sl + 1..el] {
-            out.push('\n');
-            out.push_str(line);
-        }
-        out.push('\n');
-        let last = self.lines.get(el).map(String::as_str).unwrap_or("");
-        out.push_str(&last[..byte_offset_for_col(last, ec)]);
-        out
-    }
-
-    /// Delete `start..end` and leave the cursor at `start`. Clearing the
-    /// selection anchor is the caller's job — this type has no anchor.
-    fn delete_range(&mut self, start: (usize, usize), end: (usize, usize)) {
-        let (sl, sc) = start;
-        let (el, ec) = end;
-        if sl == el {
-            if let Some(line) = self.lines.get_mut(sl) {
-                let sb = byte_offset_for_col(line, sc);
-                let eb = byte_offset_for_col(line, ec);
-                line.replace_range(sb..eb, "");
-            }
-        } else {
-            let head = {
-                let line = self.lines.get(sl).map(String::as_str).unwrap_or("");
-                line[..byte_offset_for_col(line, sc)].to_string()
-            };
-            let tail = {
-                let line = self.lines.get(el).map(String::as_str).unwrap_or("");
-                line[byte_offset_for_col(line, ec)..].to_string()
-            };
-            self.lines.splice(sl..=el, [format!("{head}{tail}")]);
-        }
-        self.cursor_line = sl;
-        self.cursor_col = sc;
-    }
-
-    fn insert_char_raw(&mut self, ch: char) {
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        if ch == '\n' {
-            let line = self.lines[self.cursor_line].as_str();
-            let byte = byte_offset_for_col(line, self.cursor_col);
-            let rest = self.lines[self.cursor_line][byte..].to_string();
-            self.lines[self.cursor_line].truncate(byte);
-            self.lines.insert(self.cursor_line + 1, rest);
-            self.cursor_line += 1;
-            self.cursor_col = 0;
-        } else {
-            let line = &mut self.lines[self.cursor_line];
-            let byte = byte_offset_for_col(line, self.cursor_col);
-            line.insert(byte, ch);
-            self.cursor_col += 1;
-        }
-    }
-
-    fn insert_text_raw(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.insert_char_raw(ch);
-        }
-    }
-
-    fn delete_backward_raw(&mut self) -> bool {
-        if self.cursor_col > 0 {
-            let line = &mut self.lines[self.cursor_line];
-            let end = byte_offset_for_col(line, self.cursor_col);
-            let start = byte_offset_for_col(line, self.cursor_col - 1);
-            line.replace_range(start..end, "");
-            self.cursor_col -= 1;
-            true
-        } else if self.cursor_line > 0 {
-            let current = self.lines.remove(self.cursor_line);
-            self.cursor_line -= 1;
-            let prev_len = self.line_len(self.cursor_line);
-            self.lines[self.cursor_line].push_str(&current);
-            self.cursor_col = prev_len;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn delete_forward_raw(&mut self) -> bool {
-        let len = self.line_len(self.cursor_line);
-        if self.cursor_col < len {
-            let line = &mut self.lines[self.cursor_line];
-            let start = byte_offset_for_col(line, self.cursor_col);
-            let end = byte_offset_for_col(line, self.cursor_col + 1);
-            line.replace_range(start..end, "");
-            true
-        } else if self.cursor_line + 1 < self.lines.len() {
-            let next = self.lines.remove(self.cursor_line + 1);
-            self.lines[self.cursor_line].push_str(&next);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Bounded so a long-lived editor (e.g. a persistent chat input, or a
-/// large commit-message buffer) doesn't accumulate unbounded history —
-/// each undo step clones the full `lines: Vec<String>`. 200 steps is
-/// generous for interactive editing while keeping worst-case memory
-/// proportional to a small constant times the buffer size, not to how
-/// long the widget has been alive.
-const UNDO_HISTORY_LIMIT: usize = 200;
+/// Re-exported from [`crate::behaviour::text_edit`], where the editing
+/// core every editable text widget shares lives — see that module's doc.
+pub use crate::behaviour::text_edit::EditOp;
 
 /// An editing session over a [`TextInput`] — handles insert / delete /
 /// cursor-movement / selection / undo behaviour.
 ///
 /// `TextEditor` owns the two pieces of live editing state that
 /// deliberately are **not** `TextInput` fields: the selection anchor, and
-/// a bounded [`crate::undo::UndoStack`] of buffer snapshots. See this
+/// a bounded [`text_edit::EditHistory`] of buffer snapshots. See this
 /// module's *Why the editing state is a wrapper* section for why — the
 /// short version is that adding **any** field to `TextInput`, `pub` or
 /// private, breaks external exhaustive `TextInput { .. }` struct literals
@@ -528,7 +251,7 @@ pub struct TextEditor {
     /// The wrapped paint-time state — hand this to a rasteriser.
     pub input: TextInput,
     selection_anchor: Option<(usize, usize)>,
-    undo_stack: UndoStack<TextInputSnapshot>,
+    history: text_edit::EditHistory,
 }
 
 impl TextEditor {
@@ -538,7 +261,7 @@ impl TextEditor {
         Self {
             input,
             selection_anchor: None,
-            undo_stack: UndoStack::with_limit(UNDO_HISTORY_LIMIT),
+            history: text_edit::EditHistory::default(),
         }
     }
 
@@ -564,16 +287,10 @@ impl TextEditor {
     /// positions, or `None` if no selection is active (the anchor is
     /// `None`, or equals the current cursor position).
     pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
-        let anchor = self.selection_anchor?;
-        let cursor = (self.input.cursor_line, self.input.cursor_col);
-        if anchor == cursor {
-            return None;
-        }
-        Some(if anchor <= cursor {
-            (anchor, cursor)
-        } else {
-            (cursor, anchor)
-        })
+        text_edit::selection_range(
+            (self.input.cursor_line, self.input.cursor_col),
+            self.selection_anchor,
+        )
     }
 
     /// The text currently selected, or `None` if no selection is active.
@@ -581,229 +298,28 @@ impl TextEditor {
     /// [`EditOp::InsertText`] would re-insert the same text verbatim.
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selection_range()?;
-        Some(self.input.text_in_range(start, end))
-    }
-
-    fn snapshot(&self) -> TextInputSnapshot {
-        TextInputSnapshot {
-            lines: self.input.lines.clone(),
-            cursor_line: self.input.cursor_line,
-            cursor_col: self.input.cursor_col,
-            selection_anchor: self.selection_anchor,
-        }
-    }
-
-    fn restore(&mut self, snap: TextInputSnapshot) {
-        self.input.lines = snap.lines;
-        self.input.cursor_line = snap.cursor_line;
-        self.input.cursor_col = snap.cursor_col;
-        self.selection_anchor = snap.selection_anchor;
-    }
-
-    /// Delete the active selection, if any. Returns whether anything was
-    /// deleted. Does **not** record undo itself — that's [`Self::apply`]'s
-    /// job, so a delete-then-insert op pair stays one undo step.
-    fn delete_selection(&mut self) -> bool {
-        match self.selection_range() {
-            Some((start, end)) => {
-                self.input.delete_range(start, end);
-                self.selection_anchor = None;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Move the cursor to `pos`, updating (or clearing) the selection
-    /// anchor per `extend`. Returns whether anything actually changed.
-    fn move_cursor_to(&mut self, pos: (usize, usize), extend: bool) -> bool {
-        let before = (self.input.cursor_line, self.input.cursor_col);
-        let anchor_before = self.selection_anchor;
-        if extend {
-            if self.selection_anchor.is_none() {
-                self.selection_anchor = Some(before);
-            }
-        } else {
-            self.selection_anchor = None;
-        }
-        self.input.cursor_line = pos.0;
-        self.input.cursor_col = pos.1;
-        before != pos || self.selection_anchor != anchor_before
+        Some(text_edit::text_in_range(&self.input.lines, start, end))
     }
 
     /// Apply one [`EditOp`], mutating the wrapped [`TextInput`] in place.
     /// Returns whether anything actually changed (useful for deciding
     /// whether a redraw is needed).
     ///
-    /// `Undo`/`Redo` are served from this editor's history. Every other
-    /// op mutates the buffer/cursor/selection, with a pre-mutation
-    /// snapshot recorded first for content-mutating ops (insert/delete)
-    /// so undo can restore it. Pure cursor/selection movement is not
-    /// recorded, so moving the cursor between two edits doesn't split
-    /// them into separate undo steps.
+    /// Runs through this editor's own [`text_edit::EditHistory`], the
+    /// undo/redo every editable text widget shares: `Undo`/`Redo` restore
+    /// from it, and content-changing ops record a step in it. Pure
+    /// cursor/selection movement records nothing, so moving the cursor
+    /// between two edits doesn't split them into separate undo steps.
     pub fn apply(&mut self, op: EditOp) -> bool {
-        match op {
-            EditOp::Undo => {
-                let current = self.snapshot();
-                match self.undo_stack.undo(current) {
-                    Some(prev) => {
-                        self.restore(prev);
-                        true
-                    }
-                    None => false,
-                }
-            }
-            EditOp::Redo => {
-                let current = self.snapshot();
-                match self.undo_stack.redo(current) {
-                    Some(next) => {
-                        self.restore(next);
-                        true
-                    }
-                    None => false,
-                }
-            }
-            other => {
-                let content_mutating = matches!(
-                    other,
-                    EditOp::InsertChar(_)
-                        | EditOp::InsertText(_)
-                        | EditOp::DeleteBackward
-                        | EditOp::DeleteForward
-                        | EditOp::DeleteSelection
-                );
-                if content_mutating {
-                    let snap = self.snapshot();
-                    let changed = self.apply_edit(other);
-                    if changed {
-                        self.undo_stack.record(snap);
-                    }
-                    changed
-                } else {
-                    self.apply_edit(other)
-                }
-            }
-        }
-    }
-
-    /// Every [`EditOp`] except `Undo`/`Redo`, with no history
-    /// bookkeeping — [`Self::apply`] wraps this.
-    fn apply_edit(&mut self, op: EditOp) -> bool {
-        match op {
-            EditOp::InsertChar(ch) => {
-                self.delete_selection();
-                self.input.insert_char_raw(ch);
-                true
-            }
-            EditOp::InsertText(text) => {
-                self.delete_selection();
-                self.input.insert_text_raw(&text);
-                true
-            }
-            EditOp::DeleteBackward => {
-                if self.delete_selection() {
-                    true
-                } else {
-                    self.input.delete_backward_raw()
-                }
-            }
-            EditOp::DeleteForward => {
-                if self.delete_selection() {
-                    true
-                } else {
-                    self.input.delete_forward_raw()
-                }
-            }
-            EditOp::DeleteSelection => self.delete_selection(),
-            EditOp::MoveLeft { extend } => {
-                // An unmodified arrow press while a selection is active
-                // collapses to the selection's near edge instead of also
-                // taking a step from the cursor's (moving-end) position —
-                // otherwise a single Left press after a rightward
-                // shift-selection would visually jump two characters.
-                if !extend {
-                    if let Some((start, _end)) = self.selection_range() {
-                        return self.move_cursor_to(start, false);
-                    }
-                }
-                let (line, col) = (self.input.cursor_line, self.input.cursor_col);
-                let target = if col > 0 {
-                    (line, col - 1)
-                } else if line > 0 {
-                    (line - 1, self.input.line_len(line - 1))
-                } else {
-                    (line, col)
-                };
-                self.move_cursor_to(target, extend)
-            }
-            EditOp::MoveRight { extend } => {
-                // See `MoveLeft`: collapses to the selection's far edge.
-                if !extend {
-                    if let Some((_start, end)) = self.selection_range() {
-                        return self.move_cursor_to(end, false);
-                    }
-                }
-                let (line, col) = (self.input.cursor_line, self.input.cursor_col);
-                let len = self.input.line_len(line);
-                let target = if col < len {
-                    (line, col + 1)
-                } else if line + 1 < self.input.lines.len() {
-                    (line + 1, 0)
-                } else {
-                    (line, col)
-                };
-                self.move_cursor_to(target, extend)
-            }
-            EditOp::MoveUp { extend } => {
-                let target = if self.input.cursor_line > 0 {
-                    self.input
-                        .clamp_pos(self.input.cursor_line - 1, self.input.cursor_col)
-                } else {
-                    (self.input.cursor_line, self.input.cursor_col)
-                };
-                self.move_cursor_to(target, extend)
-            }
-            EditOp::MoveDown { extend } => {
-                let target = if self.input.cursor_line + 1 < self.input.lines.len() {
-                    self.input
-                        .clamp_pos(self.input.cursor_line + 1, self.input.cursor_col)
-                } else {
-                    (self.input.cursor_line, self.input.cursor_col)
-                };
-                self.move_cursor_to(target, extend)
-            }
-            EditOp::MoveLineStart { extend } => {
-                self.move_cursor_to((self.input.cursor_line, 0), extend)
-            }
-            EditOp::MoveLineEnd { extend } => {
-                let len = self.input.line_len(self.input.cursor_line);
-                self.move_cursor_to((self.input.cursor_line, len), extend)
-            }
-            EditOp::MoveDocStart { extend } => self.move_cursor_to((0, 0), extend),
-            EditOp::MoveDocEnd { extend } => {
-                let last = self.input.lines.len().saturating_sub(1);
-                let len = self.input.line_len(last);
-                self.move_cursor_to((last, len), extend)
-            }
-            EditOp::SetCursor { line, col, extend } => {
-                let target = self.input.clamp_pos(line, col);
-                self.move_cursor_to(target, extend)
-            }
-            EditOp::SelectAll => {
-                let last = self.input.lines.len().saturating_sub(1);
-                let end = (last, self.input.line_len(last));
-                if end == (0, 0) {
-                    false
-                } else {
-                    self.selection_anchor = Some((0, 0));
-                    self.input.cursor_line = end.0;
-                    self.input.cursor_col = end.1;
-                    true
-                }
-            }
-            // Handled by `apply`, which never forwards them here.
-            EditOp::Undo | EditOp::Redo => false,
-        }
+        self.history.apply(
+            &mut text_edit::EditView {
+                lines: &mut self.input.lines,
+                cursor_line: &mut self.input.cursor_line,
+                cursor_col: &mut self.input.cursor_col,
+                anchor: &mut self.selection_anchor,
+            },
+            &op,
+        )
     }
 }
 
@@ -932,6 +448,38 @@ impl TextInputMeasure {
     }
 }
 
+/// Fully-resolved, backend-neutral box height for a **single-line**
+/// `TextInput` (one line, no wrap — the shape every standalone text
+/// field and every `Form` `TextInput`/`PasswordInput` row uses): the
+/// same "standard single-line control" metric
+/// [`crate::primitives::button::ButtonMetrics`] resolves a `Button`'s
+/// own height from, read straight from [`Style::control_height`]
+/// instead of derived from [`TextInputMeasure::row_height`] (a backend's
+/// line-height measurement, which under-sizes a single-line box relative
+/// to every other control sized against `control_height`). A consumer
+/// sizing a standalone single-line input's rect reads [`Self::resolve`]
+/// instead of `backend.line_height()`.
+///
+/// **TUI story: no-op**, same as `ButtonMetrics` — a terminal row is
+/// always exactly one cell tall and has no sub-cell height to refine, so
+/// `crate::tui::text_input` has no use for this struct.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct TextInputMetrics {
+    /// Resolved single-line input box height, in surface-native pixels
+    /// — read straight from [`Style::control_height`].
+    pub height: f32,
+}
+
+impl TextInputMetrics {
+    /// Resolve a single-line `TextInput`'s box height from `style`.
+    pub fn resolve(style: &Style) -> Self {
+        Self {
+            height: style.control_height,
+        }
+    }
+}
+
 /// Border (1 cell/px) + horizontal padding (1 char column) inset shared by
 /// [`TextInput::layout`] (which uses it to compute `content_bounds`) and
 /// [`TextInput::content_cols`] (which uses it to compute a pre-wrap column
@@ -973,23 +521,13 @@ impl TextInput {
 
         // Vertical scroll auto-clamp.
         let max_scroll = total_lines.saturating_sub(max_rows);
-        let mut scroll = self.scroll_offset.min(max_scroll);
-        if cursor_line < scroll {
-            scroll = cursor_line;
-        } else if cursor_line >= scroll + max_rows {
-            scroll = cursor_line + 1 - max_rows;
-        }
-        scroll = scroll.min(max_scroll);
+        let scroll = ensure_visible(self.scroll_offset.min(max_scroll), max_rows, cursor_line)
+            .min(max_scroll);
 
         // Horizontal scroll auto-clamp — keep cursor inside [scroll_col,
         // scroll_col + visible_cols). Reserve one column of slack so the
         // cursor itself stays visible (not flush against the right edge).
-        let mut scroll_col = self.scroll_col;
-        if cursor_col < scroll_col {
-            scroll_col = cursor_col;
-        } else if cursor_col >= scroll_col + visible_cols {
-            scroll_col = cursor_col + 1 - visible_cols;
-        }
+        let scroll_col = ensure_visible(self.scroll_col, visible_cols, cursor_col);
 
         let visible_count = total_lines.saturating_sub(scroll).min(max_rows);
         let mut visible_lines: Vec<VisibleTextInputLine> = Vec::with_capacity(visible_count);
@@ -1050,7 +588,7 @@ impl TextInput {
     ///
     /// Exposed so callers that need to pre-wrap text to a fixed width
     /// *before* calling [`Self::layout`] — e.g.
-    /// [`crate::compose::ChatController`]'s soft-wrapping, auto-growing
+    /// [`crate::compose::Chat`]'s soft-wrapping, auto-growing
     /// chat input — compute the same budget `layout` will
     /// end up rendering into, without duplicating the border/padding
     /// constants (and risking the two drifting apart).
@@ -1061,6 +599,15 @@ impl TextInput {
         ((content_w / char_w).floor() as usize).max(1)
     }
 }
+
+// ── Flat-value `EditOp` bridge ──────────────────────────────────────────
+
+/// Re-exported from [`crate::behaviour::text_edit`]: the one bridge
+/// every flat `value: String` + byte-offset cursor/anchor field
+/// ([`crate::primitives::form::FieldKind::TextInput`],
+/// [`crate::TextField`], [`crate::CommandLine`]) applies an [`EditOp`]
+/// through, so none of them keeps a second editor.
+pub(crate) use crate::behaviour::text_edit::apply_flat_edit_op;
 
 // ── PaintSurface paint ─────────────────────────────────────────────────
 //
@@ -1152,8 +699,8 @@ mod native_surface_paint {
         // module's doc for why it strokes square rather than at
         // `ring.corner_radius`. `ti.has_focus` already carries VS
         // Code's focus-visible suppression (composed by the caller via
-        // `crate::compose::FocusRing::is_focus_visible` before it's set
-        // on `TextInput`, same convention as `Button::focused`), so no
+        // `crate::FocusTree::is_focus_visible` before it's set on
+        // `TextInput`, same convention as `Button::focused`), so no
         // separate suppression check is needed here.
         if ti.has_focus {
             let ring = focus_ring_geometry(rect, style);
@@ -1446,9 +993,1052 @@ mod native_surface_paint {
 #[allow(unused_imports)]
 pub(crate) use native_surface_paint::paint;
 
+// ── Cell-grid layout + paint ───────────────────────────────────────────
+
+/// Resolve this input's layout in **whole cell** units — the one
+/// cell-grid entry point [`crate::primitive::Primitive::layout`] and
+/// [`crate::tui::tui_text_input_layout`] share, so the widget contract
+/// and the legacy `Backend::draw_text_input` path can never disagree
+/// about where a row or the caret sits.
+pub fn cell_layout(ti: &TextInput, rect: Rect) -> TextInputLayout {
+    ti.layout(rect, TextInputMeasure::new(1.0, 1.0))
+}
+
+/// `TextInput`'s cell-grid rasteriser, written against
+/// [`crate::CellSurface`]'s verbs — the cell-grid twin of
+/// [`native_surface_paint::paint`].
+///
+/// Paints a 1-cell square border (tinted [`crate::Theme::accent_fg`]
+/// while focused, [`crate::Theme::border_fg`] otherwise), the visible
+/// lines sliced at [`TextInputLayout::resolved_scroll_col`], or the
+/// placeholder in [`crate::Theme::muted_fg`] when
+/// [`TextInputLayout::placeholder_active`], and — only while focused — a
+/// block caret made by swapping the caret cell's own foreground and
+/// background.
+///
+/// [`crate::CellSurface::draw_border`] is deliberately not used: it
+/// paints nothing under 2×2 cells, while a one-row or one-column input
+/// still paints a degenerate frame here, so the glyphs go down with
+/// [`crate::CellSurface::put_char`] one at a time.
+/// `#[cfg(feature = "tui")]`: `crate::tui`'s own delegate is this
+/// painter's only caller, so a pixel-only or featureless build would
+/// compile it unused — and CI's `-D warnings` legs turn that into a hard
+/// error.
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{TextInput, TextInputLayout};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::event::Rect;
+    use crate::theme::Theme;
+
+    /// Paint `ti` at the already-resolved `layout` onto `surface`.
+    pub(crate) fn paint(
+        ti: &TextInput,
+        layout: &TextInputLayout,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+    ) {
+        let rect = layout.bounds;
+        if rect.width < 1.0 || rect.height < 1.0 {
+            return;
+        }
+        let plain = CellStyle {
+            fg: Some(theme.foreground),
+            bg: Some(theme.background),
+            ..CellStyle::default()
+        };
+        let muted = CellStyle {
+            fg: Some(theme.muted_fg),
+            ..plain
+        };
+        let border = CellStyle {
+            fg: Some(if ti.has_focus {
+                theme.accent_fg
+            } else {
+                theme.border_fg
+            }),
+            ..plain
+        };
+
+        surface.fill(rect, plain);
+
+        let x0 = rect.x as u16;
+        let y0 = rect.y as u16;
+        let x1 = x0 + (rect.width as u16).saturating_sub(1);
+        let y1 = y0 + (rect.height as u16).saturating_sub(1);
+        for x in x0..=x1 {
+            surface.put_char(x, y0, '─', border);
+            if y1 != y0 {
+                surface.put_char(x, y1, '─', border);
+            }
+        }
+        for y in y0..=y1 {
+            surface.put_char(x0, y, '│', border);
+            if x1 != x0 {
+                surface.put_char(x1, y, '│', border);
+            }
+        }
+        surface.put_char(x0, y0, '┌', border);
+        surface.put_char(x1, y0, '┐', border);
+        surface.put_char(x0, y1, '└', border);
+        surface.put_char(x1, y1, '┘', border);
+
+        if layout.placeholder_active {
+            if let (Some(text), Some(first)) =
+                (ti.placeholder.as_ref(), layout.visible_lines.first())
+            {
+                put_row(surface, first.bounds, text, 0, muted);
+            }
+        } else {
+            let h_scroll = layout.resolved_scroll_col;
+            for vis in &layout.visible_lines {
+                let line = ti.lines.get(vis.line_idx).map(String::as_str).unwrap_or("");
+                put_row(surface, vis.bounds, line, h_scroll, plain);
+            }
+        }
+
+        // Block caret: swap the caret cell's own colours, so the glyph
+        // already painted there stays legible in reverse video.
+        if ti.has_focus {
+            if let Some(cb) = layout.cursor_bounds {
+                let (cx, cy) = (cb.x as u16, cb.y as u16);
+                let (ch, under) = surface.get(cx, cy).unwrap_or((' ', plain));
+                surface.put_char(
+                    cx,
+                    cy,
+                    ch,
+                    CellStyle {
+                        fg: under.bg.or(Some(theme.background)),
+                        bg: under.fg.or(Some(theme.foreground)),
+                        ..under
+                    },
+                );
+            }
+        }
+    }
+
+    /// Paint `text`, with its first `skip` characters scrolled out of
+    /// view, into one row's `bounds`.
+    fn put_row(
+        surface: &mut dyn CellSurface,
+        bounds: Rect,
+        text: &str,
+        skip: usize,
+        style: CellStyle,
+    ) {
+        let visible: String = text.chars().skip(skip).collect();
+        surface.put_str_clipped(
+            bounds.x as u16,
+            bounds.y as u16,
+            &visible,
+            bounds.width as u16,
+            style,
+        );
+    }
+}
+
+// ── Widget contract ────────────────────────────────────────────────────
+
+/// [`crate::primitive::Primitive::Layout`] for [`TextInput`]: the
+/// absolute area the input was laid out into, the resolved
+/// [`TextInputLayout`], and the char-column width the laying-out backend
+/// measured with.
+///
+/// `char_width` is carried because [`crate::interactive::Interactive`]
+/// gets no [`crate::primitive::LayoutCtx`] of its own, and resolving a
+/// click's *column* inside a row needs the same advance the layout
+/// positioned glyphs with.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextInputPrimitiveLayout {
+    /// The absolute rect the input was laid out into.
+    pub area: Rect,
+    /// The resolved input layout, in absolute coordinates.
+    pub layout: TextInputLayout,
+    /// One character's advance, in the laying-out backend's units.
+    pub char_width: f32,
+    /// One text row's height, in the laying-out backend's units.
+    pub line_height: f32,
+    /// Whether the input was laid out on a cell grid.
+    pub units: crate::primitive::Units,
+}
+
+impl TextInputPrimitiveLayout {
+    /// `ti` laid out into the same area with the same metrics — how a
+    /// painter places a caret that has moved since this layout resolved.
+    pub fn relayout(&self, ti: &TextInput) -> TextInputLayout {
+        match self.units {
+            crate::primitive::Units::Cells => cell_layout(ti, self.area),
+            _ => ti.layout(
+                self.area,
+                TextInputMeasure::new(self.line_height, self.char_width),
+            ),
+        }
+    }
+
+    /// Classify an absolute point against this input — see
+    /// [`TextInputLayout::hit_test`].
+    pub fn hit_test(&self, x: f32, y: f32) -> TextInputHit {
+        self.layout.hit_test(x, y)
+    }
+
+    /// The `(line, char_column)` an absolute point resolves to, or `None`
+    /// when it lands outside every text row.
+    ///
+    /// The column is rounded to the *nearest* boundary rather than
+    /// floored, so a click on a glyph's right half puts the caret after
+    /// it — what every native text editor does.
+    pub fn caret_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let TextInputHit::Line { line_idx } = self.layout.hit_test(x, y) else {
+            return None;
+        };
+        let char_w = self.char_width.max(1.0);
+        let offset = ((x - self.layout.content_bounds.x) / char_w)
+            .round()
+            .max(0.0) as usize;
+        Some((line_idx, self.layout.resolved_scroll_col + offset))
+    }
+}
+
+impl crate::primitive::Primitive for TextInput {
+    type Layout = TextInputPrimitiveLayout;
+    type Event = TextInputHit;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::TextInput(self.clone())
+    }
+
+    /// The focus-visible ring strokes outside the input's own box, at the
+    /// outset gap `focus_ring_geometry` uses, so the paint clip has to
+    /// reach the far edge of that stroke.
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        crate::primitives::button::FOCUS_RING_GAP + style.focus_ring_width / 2.0
+    }
+
+    /// One row per buffer line plus the two border rows, and — as a
+    /// width — the longest line plus the border/padding inset
+    /// [`TextInput::layout`] reserves on both sides.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let char_w = ctx.char_width.max(1.0);
+        let row_h = ctx.line_height.max(1.0);
+        // One border cell/pixel on each edge, the same inset
+        // `TextInput::layout` reserves — a terminal row and a pixel
+        // surface both spend exactly one unit on it.
+        let border = 1.0;
+        let longest = self
+            .lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0) as f32;
+        let width = (longest * char_w + content_x_inset(char_w) * 2.0).min(avail.width);
+        let height = self.lines.len().max(1) as f32 * row_h + border * 2.0;
+        crate::NaturalSize::new(Some(width), Some(height))
+    }
+
+    /// `rect` is the input's own box. On a cell grid the layout comes
+    /// from [`cell_layout`]; on a pixel surface from
+    /// [`TextInput::layout`] with the backend's own line height and the
+    /// advance of the font this input actually paints its glyphs in.
+    ///
+    /// That advance is measured through `ctx`'s own role-aware measurer
+    /// rather than read off [`crate::primitive::LayoutCtx::char_width`]:
+    /// `char_width` is the ambient *editor* advance, a different pitch
+    /// from the chrome one whenever the two fonts differ, and the caret
+    /// column has to sit on the same grid as the glyphs beside it.
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> TextInputPrimitiveLayout {
+        let rect = match ctx.units() {
+            crate::primitive::Units::Cells => crate::primitive::cell_grid_rect(rect),
+            _ => rect,
+        };
+        let (layout, char_width, line_height) = match ctx.units() {
+            crate::primitive::Units::Cells => (cell_layout(self, rect), 1.0, 1.0),
+            _ => {
+                let advance = ctx.text_width("0", self.font_role()).max(1.0);
+                (
+                    self.layout(rect, TextInputMeasure::new(ctx.line_height, advance)),
+                    advance,
+                    ctx.line_height,
+                )
+            }
+        };
+        TextInputPrimitiveLayout {
+            area: rect,
+            layout,
+            char_width,
+            line_height,
+            units: ctx.units(),
+        }
+    }
+
+    /// The shared pixel painter — the same one every pixel backend's
+    /// `draw_text_input` routes through — with the caret this input's
+    /// own editing has walked to ([`TextInputState`]).
+    fn paint(
+        &self,
+        layout: &TextInputPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let style = env.style();
+        let (painted, painted_layout) =
+            self.with_painted_caret(layout, env.widget_state_as::<TextInputState>());
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            native_surface_paint::paint(&painted, &painted_layout, surface, theme, style);
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (painted, painted_layout, surface, theme, style);
+        }
+    }
+
+    /// [`cell_paint::paint`] over `buf`, reached through
+    /// [`crate::tui::draw_text_input`] because the `Buffer` →
+    /// [`crate::CellSurface`] adapter is private to `crate::tui`. That
+    /// entry point re-resolves the layout from the same area through the
+    /// same [`cell_layout`] this `Primitive` laid out with, so the glyphs
+    /// land exactly where `layout` says they do.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &TextInputPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let (painted, painted_layout) =
+            self.with_painted_caret(layout, env.widget_state_as::<TextInputState>());
+        cell_paint::paint(&painted, &painted_layout, cells, theme);
+    }
+}
+
+impl TextInput {
+    /// This input and its layout with the caret `state` has walked to,
+    /// for a painter — the descriptor's own caret and `layout` unchanged
+    /// when `state` has not moved it.
+    fn with_painted_caret<'a>(
+        &'a self,
+        layout: &'a TextInputPrimitiveLayout,
+        state: Option<&TextInputState>,
+    ) -> (
+        std::borrow::Cow<'a, TextInput>,
+        std::borrow::Cow<'a, TextInputLayout>,
+    ) {
+        use std::borrow::Cow;
+        match state.and_then(|s| s.caret) {
+            Some((line, col)) if (line, col) != (self.cursor_line, self.cursor_col) => {
+                let mut painted = self.clone();
+                painted.cursor_line = line;
+                painted.cursor_col = col;
+                let relaid = layout.relayout(&painted);
+                (Cow::Owned(painted), Cow::Owned(relaid))
+            }
+            _ => (Cow::Borrowed(self), Cow::Borrowed(&layout.layout)),
+        }
+    }
+}
+
+/// [`crate::interactive::Interactive::State`] for [`TextInput`]: the
+/// shared multi-line editing state — the caret and selection anchor this
+/// widget's own key handling moves, and whether a press is
+/// drag-selecting.
+///
+/// # Why the caret lives here
+///
+/// A widget descriptor is rebuilt from the app's own fields every frame
+/// (see [`crate::widget_state`]'s module doc), so `TextInput`'s
+/// `cursor_line`/`cursor_col` fields are whatever the *app* last set.
+/// The caret a run of keystrokes walks is interaction state, which is
+/// exactly what this type is for: the caret is seeded from the
+/// descriptor on [`crate::interactive::RoutedEvent::FocusIn`] and from
+/// the hit-tested position on a click, then owned by this widget until
+/// focus leaves. Content changes are reported to the app as
+/// [`TextInputAction::Changed`]; the app owns the buffer.
+pub type TextInputState = text_edit::LinesEditState;
+
+/// What a [`TextInput`]'s own [`crate::interactive::Interactive::handle`]
+/// resolves one gesture to. A copy reaches the host as
+/// [`crate::UiEvent::TextCopied`] directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextInputAction {
+    /// The buffer changed. Carries the whole new text, lines joined with
+    /// `'\n'` — the shape
+    /// [`crate::primitives::form::FormEvent::TextInputChanged`] already
+    /// names, so an app routes a standalone input through the handler it
+    /// already has for a `Form` row.
+    Changed(String),
+}
+
+impl crate::interactive::WidgetAction for TextInputAction {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        match self {
+            TextInputAction::Changed(value) => crate::UiEvent::Form(
+                id,
+                crate::primitives::form::FormEvent::TextInputChanged { id, value },
+            ),
+        }
+    }
+}
+
+impl crate::interactive::Interactive for TextInput {
+    type State = TextInputState;
+    type Action = TextInputAction;
+
+    /// One focus stop as a whole: a multi-line input routes every
+    /// keystroke itself rather than declaring a stop per line.
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::Stop
+    }
+
+    /// One region per visible text row, keyed by its buffer line index,
+    /// translated into the widget-local space this method answers in.
+    fn sub_regions(
+        &self,
+        layout: &TextInputPrimitiveLayout,
+    ) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        let (ox, oy) = (layout.area.x, layout.area.y);
+        layout
+            .layout
+            .visible_lines
+            .iter()
+            .map(|vis| {
+                (
+                    Rect::new(
+                        vis.bounds.x - ox,
+                        vis.bounds.y - oy,
+                        vis.bounds.width,
+                        vis.bounds.height,
+                    ),
+                    crate::interactive::SubTarget(vis.line_idx as u64),
+                )
+            })
+            .collect()
+    }
+
+    /// A screen reader can focus the input and replace its whole value
+    /// ([`crate::a11y::A11yAction::SetValue`] — see
+    /// [`crate::a11y::A11yActionValue::Text`]).
+    fn a11y_actions(&self, _state: &TextInputState) -> Vec<crate::a11y::A11yAction> {
+        vec![
+            crate::a11y::A11yAction::Focus,
+            crate::a11y::A11yAction::SetValue,
+        ]
+    }
+
+    /// Every editing event goes through the shared multi-line editing
+    /// handler, so this widget, [`crate::TextField`] and
+    /// [`TextEditor`] can never disagree about what a key, a click or a
+    /// drag means: Enter inserts a newline, Ctrl-A/C/X select-all/copy/
+    /// cut, committed IME text inserts verbatim, and a press parks the
+    /// caret (a shift-press or a drag extends the selection). Pointer
+    /// entry sets the text cursor shape.
+    fn handle(
+        &self,
+        state: &mut TextInputState,
+        event: &crate::interactive::RoutedEvent,
+        layout: &TextInputPrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> Handled<TextInputAction> {
+        use crate::interactive::{PointerKind, RoutedEvent};
+        use text_edit::FlatEditOutcome;
+
+        if let RoutedEvent::Pointer {
+            kind: PointerKind::Enter,
+            local,
+            ..
+        } = event
+        {
+            // Hinted on entry, not on every move: a plain move only
+            // reaches a widget holding an active pointer capture.
+            let (x, y) = (layout.area.x + local.x, layout.area.y + local.y);
+            cx.set_cursor(layout.layout.pointer_shape(x, y));
+            return Handled::Ignored;
+        }
+        let caret_at = |local: crate::event::Point| {
+            layout.caret_at(layout.area.x + local.x, layout.area.y + local.y)
+        };
+        match text_edit::handle_lines_edit_event(
+            &self.lines,
+            (self.cursor_line, self.cursor_col),
+            state,
+            event,
+            &caret_at,
+            cx,
+        ) {
+            FlatEditOutcome::Changed(value) => Handled::Event(TextInputAction::Changed(value)),
+            FlatEditOutcome::Consumed => Handled::Consumed,
+            FlatEditOutcome::Ignored => Handled::Ignored,
+        }
+    }
+}
+
+/// Routes a headless `TuiDriver` test can't reach: the
+/// assistive-technology action path, a host-driven focus transition, the
+/// widget-local `sub_regions` translation, and word motion.
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    use crate::a11y::A11yAction;
+    use crate::event::{Key, MouseButton, NamedKey, Point};
+    use crate::interactive::{
+        EventCx, EventHost, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent, SubTarget,
+    };
+    use crate::primitive::{LayoutCtx, Primitive, Units};
+    use crate::types::Modifiers;
+    use crate::PointerShape;
+
+    /// Minimal [`EventHost`] mock — the same shape every other widget
+    /// module's own `Interactive` tests use.
+    #[derive(Debug, Default)]
+    struct MockHost {
+        focus_requests: Vec<Option<SubTarget>>,
+        emitted: Vec<crate::UiEvent>,
+        cursors: Vec<PointerShape>,
+        redraws: usize,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, sub: Option<SubTarget>) {
+            self.focus_requests.push(sub);
+        }
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, cursor: PointerShape) {
+            self.cursors.push(cursor);
+        }
+        fn request_redraw(&mut self) {
+            self.redraws += 1;
+        }
+        fn emit(&mut self, event: crate::UiEvent) {
+            self.emitted.push(event);
+        }
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    fn sample(lines: &[&str]) -> TextInput {
+        let mut ti = TextInput::new(WidgetId::new("ti"));
+        ti.lines = lines.iter().map(|l| l.to_string()).collect();
+        ti.has_focus = true;
+        ti
+    }
+
+    fn area() -> Rect {
+        Rect::new(0.0, 0.0, 20.0, 5.0)
+    }
+
+    fn layout_of(ti: &TextInput) -> TextInputPrimitiveLayout {
+        Primitive::layout(ti, &LayoutCtx::new(1.0, 1.0, false), area())
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key,
+            modifiers,
+            repeat: false,
+        })
+    }
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+    }
+
+    /// The caret a painter shows is the one this widget's own editing
+    /// walked to, not the descriptor's stale `cursor_col`, so a binding
+    /// needs no second paint pass to show where typing will land.
+    #[test]
+    fn the_painted_caret_follows_the_widget_state() {
+        let ti = sample(&["hello"]);
+        let layout = layout_of(&ti);
+        let state = TextInputState {
+            caret: Some((0, 4)),
+            ..Default::default()
+        };
+        let (painted, painted_layout) = ti.with_painted_caret(&layout, Some(&state));
+        assert_eq!((painted.cursor_line, painted.cursor_col), (0, 4));
+        let at = |l: &TextInputLayout| l.cursor_bounds.map(|r| r.x);
+        assert_eq!(
+            at(&painted_layout)
+                .zip(at(&layout.layout))
+                .map(|(a, b)| a - b),
+            Some(4.0)
+        );
+        let (unmoved, unmoved_layout) = ti.with_painted_caret(&layout, None);
+        assert_eq!(unmoved.cursor_col, 0);
+        assert_eq!(*unmoved_layout, layout.layout);
+    }
+
+    #[test]
+    fn ctrl_z_undoes_a_typed_edit_through_the_widget_state() {
+        let ti = sample(&["hi"]);
+        let layout = layout_of(&ti);
+        let mut state = TextInputState {
+            caret: Some((0, 2)),
+            ..Default::default()
+        };
+        let mut host = MockHost::default();
+        let typed = {
+            let mut cx = EventCx::new(ti.id, &mut host);
+            ti.handle(&mut state, &RoutedEvent::Text("!".into()), &layout, &mut cx)
+        };
+        assert_eq!(
+            typed,
+            Handled::Event(TextInputAction::Changed("hi!".into()))
+        );
+        let echoed = sample(&["hi!"]);
+        let undone = {
+            let mut cx = EventCx::new(echoed.id, &mut host);
+            echoed.handle(&mut state, &key(Key::Char('z'), ctrl()), &layout, &mut cx)
+        };
+        assert_eq!(
+            undone,
+            Handled::Event(TextInputAction::Changed("hi".into()))
+        );
+    }
+
+    #[test]
+    fn a_text_input_is_one_focus_stop() {
+        assert_eq!(Interactive::focus(&sample(&["a"])), FocusSpec::Stop);
+    }
+
+    #[test]
+    fn sub_regions_name_each_visible_row_in_widget_local_space() {
+        let ti = sample(&["alpha", "beta"]);
+        let layout = layout_of(&ti);
+        let regions = Interactive::sub_regions(&ti, &layout);
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].1, SubTarget(0));
+        assert_eq!(regions[1].1, SubTarget(1));
+        // Local space: the first row sits one border row down and one
+        // border + one pad column in, never at the absolute origin.
+        assert_eq!((regions[0].0.x, regions[0].0.y), (2.0, 1.0));
+    }
+
+    #[test]
+    fn an_a11y_focus_action_requests_focus_on_the_widget_itself() {
+        let ti = sample(&["a"]);
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState::default();
+        let mut cx = EventCx::new(ti.id, &mut host);
+        let handled = Interactive::handle(
+            &ti,
+            &mut state,
+            &RoutedEvent::Action(A11yAction::Focus),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(handled, Handled::Consumed);
+        assert_eq!(host.focus_requests, vec![None]);
+    }
+
+    #[test]
+    fn focus_in_seeds_the_caret_from_the_descriptor_and_focus_out_releases_it() {
+        let mut ti = sample(&["alpha"]);
+        ti.cursor_col = 3;
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState {
+            caret: Some((0, 0)),
+            anchor: Some((0, 1)),
+            ..TextInputState::default()
+        };
+        let mut cx = EventCx::new(ti.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &ti,
+                &mut state,
+                &RoutedEvent::FocusIn(None),
+                &layout,
+                &mut cx
+            ),
+            Handled::Consumed
+        );
+        assert_eq!(state.caret, Some((0, 3)));
+        assert_eq!(state.anchor, None);
+
+        assert_eq!(
+            Interactive::handle(&ti, &mut state, &RoutedEvent::FocusOut, &layout, &mut cx),
+            Handled::Consumed
+        );
+        assert_eq!(state.caret, None);
+    }
+
+    #[test]
+    fn ctrl_right_moves_the_caret_a_whole_word() {
+        let ti = sample(&["foo_bar baz"]);
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState::default();
+        let mut cx = EventCx::new(ti.id, &mut host);
+        let handled = Interactive::handle(
+            &ti,
+            &mut state,
+            &key(Key::Named(NamedKey::Right), ctrl()),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(handled, Handled::Consumed);
+        assert_eq!(state.caret, Some((0, 7)));
+        assert_eq!(host.redraws, 1);
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_word_before_the_caret() {
+        let mut ti = sample(&["let foo_bar"]);
+        ti.cursor_col = 11;
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState::default();
+        let mut cx = EventCx::new(ti.id, &mut host);
+        let handled = Interactive::handle(
+            &ti,
+            &mut state,
+            &key(Key::Named(NamedKey::Backspace), ctrl()),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            handled,
+            Handled::Event(TextInputAction::Changed("let ".into()))
+        );
+    }
+
+    #[test]
+    fn committed_ime_text_inserts_verbatim() {
+        let ti = sample(&[""]);
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState::default();
+        let mut cx = EventCx::new(ti.id, &mut host);
+        let handled = Interactive::handle(
+            &ti,
+            &mut state,
+            &RoutedEvent::Text("日本".into()),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            handled,
+            Handled::Event(TextInputAction::Changed("日本".into()))
+        );
+    }
+
+    #[test]
+    fn a_shift_click_extends_the_selection_to_the_clicked_column() {
+        let ti = sample(&["alpha"]);
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState::default();
+        let mut cx = EventCx::new(ti.id, &mut host);
+        // Park the caret at column 1 with a plain click first.
+        assert_eq!(
+            Interactive::handle(
+                &ti,
+                &mut state,
+                &RoutedEvent::Pointer {
+                    kind: PointerKind::Down(MouseButton::Left),
+                    sub: None,
+                    local: Point::new(3.0, 1.0),
+                    mods: Modifiers::default(),
+                },
+                &layout,
+                &mut cx,
+            ),
+            Handled::Consumed
+        );
+        assert_eq!(state.caret, Some((0, 1)));
+        assert_eq!(state.anchor, None);
+
+        assert_eq!(
+            Interactive::handle(
+                &ti,
+                &mut state,
+                &RoutedEvent::Pointer {
+                    kind: PointerKind::Down(MouseButton::Left),
+                    sub: None,
+                    local: Point::new(6.0, 1.0),
+                    mods: Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                },
+                &layout,
+                &mut cx,
+            ),
+            Handled::Consumed
+        );
+        assert_eq!(state.caret, Some((0, 4)));
+        assert_eq!(state.anchor, Some((0, 1)));
+    }
+
+    #[test]
+    fn a_pointer_entering_over_the_text_asks_for_an_i_beam() {
+        let ti = sample(&["alpha"]);
+        let layout = layout_of(&ti);
+        let mut host = MockHost::default();
+        let mut state = TextInputState::default();
+        let mut cx = EventCx::new(ti.id, &mut host);
+        // A hover only hints the shape: entry stays available to whatever
+        // else the host routes it to.
+        assert_eq!(
+            Interactive::handle(
+                &ti,
+                &mut state,
+                &RoutedEvent::Pointer {
+                    kind: PointerKind::Enter,
+                    sub: None,
+                    local: Point::new(3.0, 1.0),
+                    mods: Modifiers::default(),
+                },
+                &layout,
+                &mut cx,
+            ),
+            Handled::Ignored
+        );
+        assert_eq!(host.cursors, vec![PointerShape::Text]);
+    }
+
+    #[test]
+    fn a_pixel_layout_measures_its_caret_column_with_the_backends_char_width() {
+        let ti = sample(&["alpha"]);
+        let layout = Primitive::layout(
+            &ti,
+            &LayoutCtx::new(16.0, 8.0, false),
+            Rect::new(0.0, 0.0, 200.0, 48.0),
+        );
+        assert_eq!(layout.char_width, 8.0);
+        // Three char advances into the content column resolves to column 3.
+        let x = layout.layout.content_bounds.x + 8.0 * 3.0;
+        assert_eq!(
+            layout.caret_at(x, layout.layout.content_bounds.y + 1.0),
+            Some((0, 3))
+        );
+    }
+
+    #[test]
+    fn measure_reports_a_row_per_line_plus_the_two_border_rows() {
+        let ti = sample(&["alpha", "beta", "gamma"]);
+        let size = Primitive::measure(
+            &ti,
+            &LayoutCtx::new(1.0, 1.0, false),
+            crate::primitive::Size::new(40.0, 40.0),
+        );
+        assert_eq!(size.height, Some(5.0));
+        assert_eq!(size.width, Some(9.0));
+    }
+}
+
+/// Cell-grid paint tests for [`cell_paint`], driven through
+/// [`crate::tui::draw_text_input`] — the delegate that owns the
+/// `Buffer` → [`crate::CellSurface`] adapter the painter needs.
+#[cfg(all(test, feature = "tui"))]
+mod cell_paint_tests {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    use super::cell_test_paint::draw_text_input;
+    use crate::event::Point;
+    use crate::primitives::text_input::{TextInput, TextInputHit};
+    use crate::theme::Theme;
+    use crate::types::{Color, WidgetId};
+
+    /// The ratatui colour `crate::tui`'s own cell writers land for a
+    /// quadraui [`Color`] — spelled here because that crate-private
+    /// conversion isn't reachable from a widget module.
+    fn qc(c: Color) -> ratatui::style::Color {
+        ratatui::style::Color::Rgb(c.r, c.g, c.b)
+    }
+
+    fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+        buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+    }
+
+    fn mk_input(lines: Vec<&str>) -> TextInput {
+        let mut ti = TextInput::new(WidgetId::new("ti"));
+        ti.lines = lines.into_iter().map(String::from).collect();
+        ti.has_focus = true;
+        ti
+    }
+
+    // Parametrized over the area's origin: layout helpers must return
+    // coords in the same frame across backends. `tui_text_input_layout`
+    // bakes `rect.x`/`rect.y` straight into `ti.layout`'s returned bounds
+    // (absolute frame: `TextInput::layout` computes
+    // `content_x = rect.x + border + pad_x`), so this test verifies a full
+    // paint+hit_test round trip at a non-zero origin.
+    fn paint_and_click_round_trip_at(origin_x: u16, origin_y: u16) {
+        let rect = Rect::new(origin_x, origin_y, 10, 4);
+        let mut buf = Buffer::empty(rect);
+        let ti = mk_input(vec!["hello"]);
+        let layout = draw_text_input(&mut buf, rect, &ti, &Theme::default());
+
+        // Border top-left corner paints at the absolute origin.
+        assert_eq!(cell_char(&buf, origin_x, origin_y), '┌');
+
+        // Content starts after the 1-cell border + 1-char horizontal
+        // padding, at the absolute screen position.
+        let content_x = origin_x + 2;
+        let content_y = origin_y + 1;
+        assert_eq!(cell_char(&buf, content_x, content_y), 'h');
+
+        // hit_test: a click at the first content cell (absolute coords)
+        // should resolve to the (only) visible line.
+        let p = Point::new(content_x as f32 + 0.5, content_y as f32 + 0.5);
+        let hit = layout
+            .hit_regions
+            .iter()
+            .find(|(r, _)| r.contains(p))
+            .map(|(_, h)| h.clone());
+        assert_eq!(hit, Some(TextInputHit::Line { line_idx: 0 }));
+    }
+
+    #[test]
+    fn paint_and_click_round_trip() {
+        paint_and_click_round_trip_at(0, 0);
+    }
+
+    /// Paint and hit-test must work correctly when the input is not at the
+    /// screen origin.
+    #[test]
+    fn paint_and_click_round_trip_at_nonzero_origin() {
+        paint_and_click_round_trip_at(7, 13);
+    }
+
+    /// TUI's focus treatment for a `TextInput`: the border tints to
+    /// `theme.accent_fg` while `has_focus` is `true`, and back to
+    /// `theme.border_fg` while it's `false`. This is the "existing
+    /// treatment" the primitive's focus-ring seam defers to rather than
+    /// adding a TUI-side ring stroke.
+    #[test]
+    fn border_tints_to_accent_when_focused_and_back_when_not() {
+        let theme = Theme::default();
+        let rect = Rect::new(0, 0, 10, 4);
+
+        let mut focused = mk_input(vec!["hi"]);
+        focused.has_focus = true;
+        let mut buf_focused = Buffer::empty(rect);
+        draw_text_input(&mut buf_focused, rect, &focused, &theme);
+
+        let mut unfocused = mk_input(vec!["hi"]);
+        unfocused.has_focus = false;
+        let mut buf_unfocused = Buffer::empty(rect);
+        draw_text_input(&mut buf_unfocused, rect, &unfocused, &theme);
+
+        // Sample the top border edge (not a corner, not content) in both
+        // buffers.
+        let focused_border_fg = buf_focused[(1, 0)].fg;
+        let unfocused_border_fg = buf_unfocused[(1, 0)].fg;
+
+        assert_eq!(focused_border_fg, qc(theme.accent_fg));
+        assert_eq!(unfocused_border_fg, qc(theme.border_fg));
+        assert_ne!(
+            focused_border_fg, unfocused_border_fg,
+            "focus must change the painted border colour"
+        );
+    }
+
+    /// A headless, end-to-end proof that [`draw_text_input`]'s border-tint
+    /// treatment (above) reflects [`crate::focus::FocusTree`]'s real
+    /// Tab-vs-click `:focus-visible` convention — composed as
+    /// `tree.is_focused(id, None) && tree.is_focus_visible()`, the bool a
+    /// host assigns to [`TextInput::has_focus`] — not just a literal
+    /// `true`/`false` this test assigns itself.
+    #[test]
+    fn focused_text_input_paints_a_different_border_after_tab_than_after_click() {
+        use crate::focus::FocusTree;
+
+        let id = WidgetId::new("search:input");
+        let mut tree = FocusTree::new();
+        tree.sync_tab_order(&[(id, crate::event::Rect::new(0.0, 0.0, 0.0, 0.0))]);
+        let mut input = mk_input(vec!["hi"]);
+        let theme = Theme::default();
+        let rect = Rect::new(0, 0, 10, 3);
+        // Sample the top border edge, not a corner (paints the same
+        // colour) and not the content row.
+        let border_fg = |buf: &Buffer| buf[(1, 0)].fg;
+
+        // Tab: `focus_next()` is the real keyboard-move path, not just
+        // construction's initial state.
+        tree.focus_next();
+        input.has_focus = tree.is_focused(&id, None) && tree.is_focus_visible();
+        assert!(
+            input.has_focus,
+            "a Tab-reached text input must report focus-visible"
+        );
+        let mut buf_tab = Buffer::empty(rect);
+        draw_text_input(&mut buf_tab, rect, &input, &theme);
+
+        // Click: `set_focus` re-focuses the same widget via the pointer path.
+        tree.set_focus(Some((id, None)));
+        input.has_focus = tree.is_focused(&id, None) && tree.is_focus_visible();
+        assert!(
+            tree.is_focused(&id, None),
+            "the click did move focus to this input"
+        );
+        assert!(
+            !input.has_focus,
+            "a mouse click must suppress the text input's focus-visible ring"
+        );
+        let mut buf_click = Buffer::empty(rect);
+        draw_text_input(&mut buf_click, rect, &input, &theme);
+
+        assert_ne!(
+            border_fg(&buf_tab),
+            border_fg(&buf_click),
+            "the painted border colour must differ between the Tab-reached \
+             and clicked states"
+        );
+
+        // Shift+Tab afterwards restores both the composed bool and the
+        // painted border.
+        tree.focus_prev();
+        input.has_focus = tree.is_focused(&id, None) && tree.is_focus_visible();
+        assert!(
+            input.has_focus,
+            "a subsequent keyboard move restores focus-visible"
+        );
+        let mut buf_retreat = Buffer::empty(rect);
+        draw_text_input(&mut buf_retreat, rect, &input, &theme);
+        assert_eq!(
+            border_fg(&buf_tab),
+            border_fg(&buf_retreat),
+            "Shift+Tab repaints the same focus-visible border Tab did"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accelerator::KeyBinding;
+    use crate::event::{Key, NamedKey};
+    use crate::types::Modifiers;
 
     fn input(lines: Vec<&str>) -> TextInput {
         let mut ti = TextInput::new(WidgetId::new("ti"));
@@ -2048,6 +2638,7 @@ mod tests {
         // Regression test for the unbounded-memory concern: recording
         // more than `UNDO_HISTORY_LIMIT` steps evicts the oldest ones
         // instead of growing forever.
+        use crate::behaviour::text_edit::UNDO_HISTORY_LIMIT;
         let mut ti = editor(vec![""]);
         for _ in 0..UNDO_HISTORY_LIMIT + 50 {
             ti.apply(EditOp::InsertChar('a'));
@@ -2195,5 +2786,113 @@ mod tests {
                 has_focus: true,
             }
         );
+    }
+
+    // ── `TextInputMetrics` ──────────────────────────────────────────────
+
+    #[test]
+    fn text_input_metrics_resolves_height_straight_from_style() {
+        let style = Style::default().with_control_height(32.0);
+        let metrics = TextInputMetrics::resolve(&style);
+        assert_eq!(metrics.height, 32.0);
+    }
+
+    /// Default `Style::control_height` is `26.0` — the acceptance number
+    /// a single-line `TextInput`/`PasswordInput` box must reach, in
+    /// contrast to a backend's own (smaller) line-height measurement.
+    #[test]
+    fn text_input_metrics_matches_style_default() {
+        let style = Style::default();
+        let metrics = TextInputMetrics::resolve(&style);
+        assert_eq!(metrics.height, 26.0);
+        assert_eq!(metrics.height, style.control_height);
+    }
+
+    // ── `apply_flat_edit_op` — the flat-value `EditOp` bridge ───────────
+
+    #[test]
+    fn apply_flat_edit_op_inserts_at_the_cursor() {
+        let (value, cursor, anchor) = apply_flat_edit_op("hi", 1, None, EditOp::InsertChar('!'));
+        assert_eq!(value, "h!i");
+        assert_eq!(cursor, 2);
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn apply_flat_edit_op_delete_backward_removes_the_prior_char() {
+        let (value, cursor, _) = apply_flat_edit_op("hi", 2, None, EditOp::DeleteBackward);
+        assert_eq!(value, "h");
+        assert_eq!(cursor, 1);
+    }
+
+    #[test]
+    fn apply_flat_edit_op_replaces_an_active_selection() {
+        let (value, cursor, anchor) =
+            apply_flat_edit_op("hello", 5, Some(1), EditOp::InsertChar('!'));
+        assert_eq!(value, "h!");
+        assert_eq!(cursor, 2);
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn apply_flat_edit_op_round_trips_a_newline_through_line_col_conversion() {
+        // Exercises `byte_offset_to_line_col`/`line_col_to_byte_offset`
+        // against a multi-line flat value (what `FieldKind::TextArea`
+        // hands this bridge), not just the single-line path.
+        let (value, cursor, _) = apply_flat_edit_op("ab\ncd", 3, None, EditOp::InsertChar('X'));
+        assert_eq!(value, "ab\nXcd");
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn apply_flat_edit_op_snaps_a_mid_char_selection_anchor_instead_of_panicking() {
+        // `selection_anchor` is app-owned public data and isn't
+        // guaranteed to land on a char boundary — byte 2 is mid-`é` in
+        // "h\u{e9}llo".
+        let value = "h\u{e9}llo";
+        let (new_value, _, _) =
+            apply_flat_edit_op(value, value.len(), Some(2), EditOp::DeleteSelection);
+        assert_eq!(new_value, "h");
+    }
+}
+
+/// Cell-painting entry points used by this module's own `#[cfg(test)]`
+/// rasteriser tests: they build the `Buffer` -> [`crate::CellSurface`]
+/// adapter (private to `crate::tui`) the same way
+/// [`crate::primitive::Primitive::paint_cells`] does, so a test can
+/// paint into a bare ratatui buffer without a backend.
+#[cfg(all(test, feature = "tui"))]
+mod cell_test_paint {
+    use super::*;
+    use crate::theme::Theme;
+    use ratatui::buffer::Buffer;
+
+    fn surface<'a>(
+        buf: &'a mut Buffer,
+        sink: &'a mut Option<(u16, u16, crate::cell_surface::CursorShape)>,
+    ) -> impl crate::CellSurface + 'a {
+        crate::tui::cell_surface::TuiCellSurface::over(
+            buf,
+            crate::backend::ColorDepth::TrueColor,
+            sink,
+        )
+    }
+
+    pub fn draw_text_input(
+        buf: &mut Buffer,
+        rect: ratatui::layout::Rect,
+        ti: &TextInput,
+        theme: &Theme,
+    ) -> TextInputLayout {
+        let area = Rect::new(
+            rect.x as f32,
+            rect.y as f32,
+            rect.width as f32,
+            rect.height as f32,
+        );
+        let layout = cell_layout(ti, area);
+        let mut sink = None;
+        cell_paint::paint(ti, &layout, &mut surface(buf, &mut sink), theme);
+        layout
     }
 }

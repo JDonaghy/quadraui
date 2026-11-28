@@ -2,25 +2,24 @@
 //!
 //! Every other primitive in this crate is a closed shape — an app that
 //! wants a diagram, a custom gauge, a sparkline with bespoke decoration,
-//! or any pixel the 49 other shipped primitive modules don't already
+//! or any pixel the 58 other shipped primitive modules don't already
 //! draw has no way to put it on screen. `Canvas` is the escape hatch: a
 //! declarative list of [`DrawOp`]s (rect, rounded rect, line, path,
 //! text run, image, push/pop clip) that every backend paints through
 //! the same seam — [`crate::paint_surface::PaintSurface`] for the
 //! three pixel backends, and a dedicated degrade rasteriser
-//! (`crate::tui::canvas`) for TUI.
+//! (this module's `paint_cells`) for TUI.
 //!
 //! # Coordinate frame
 //!
 //! `DrawOp` coordinates are **LOCAL** to the canvas: `(0, 0)` is the
-//! top-left corner of whatever `rect` [`Backend::draw_canvas`]
-//! (`crate::Backend`) was given, in that backend's own native units —
+//! top-left corner of whatever `rect` the canvas is painted into, in the
+//! backend's own native units —
 //! the same "native units" contract every other `Rect`/`Point` in this
 //! crate already carries (see [`crate::event::Point`]'s own doc): pixels
 //! on GTK/macOS/Win, cells on TUI. An app does not need to know which
 //! backend is live to build a `Canvas` — it authors ops against
-//! whatever unit the active backend's `canvas_layout`/`draw_canvas`
-//! rect is already expressed in, exactly as it would size a `Terminal`
+//! whatever unit the rect it is painted into is already expressed in, exactly as it would size a `Terminal`
 //! or `Editor` rect.
 //!
 //! # TUI story: degrade (design decision D-014)
@@ -28,15 +27,17 @@
 //! `Canvas` is not GUI-only — `docs/decisions/DECISIONS.md` D-014 records
 //! the decision explicitly: TUI rasterises the same ops into cells
 //! rather than reporting `Unsupported`, using the sub-cell braille
-//! packing `tui::braille` already provides for [`crate::Chart`] and
+//! packing `cell_surface::braille` already provides for [`crate::Chart`] and
 //! [`crate::Minimap`]. The degrade is not uniform across every op kind —
 //! each op picks the coarsest fidelity that still answers the "did the
 //! user get the same information" bar D-014 sets, not a lower one:
 //!
 //! | Op | TUI degrade |
 //! |---|---|
-//! | [`DrawOp::Rect`] / [`DrawOp::RoundedRect`] / [`DrawOp::Line`] / [`DrawOp::Path`] | **braille** — sub-cell dots, same packing as `Chart`'s line charts. `RoundedRect`'s `radius` is dropped (no sub-cell arc); `Line`/`Path`'s `stroke_width` is ignored entirely (a braille dot has no width to vary); the fill itself still renders. |
-//! | [`DrawOp::TextRun`] / [`DrawOp::Image`] | **cell-quantised** — text can't live inside a dot cell, so position snaps to the nearest whole cell. `Image` paints [`crate::Image::fallback_text`] the same way [`crate::Backend::draw_image`] already does for TUI, since there is still no pixel grid to decode bytes onto. A `TextRun`'s cell background always paints `theme.background`, never the colour of a shape underneath it — unlike a pixel backend, where `TextRun` paints transparently over whatever was already there. |
+//! | [`DrawOp::Rect`] on whole cells | **solid cells** — a `Rect` whose four edges all sit on cell boundaries fills those cells outright: an opaque colour blanks each cell (glyph cleared, foreground and background both the colour) and covers any shape declared before it; a translucent colour blends over each cell's current background and keeps the glyph and foreground already there, so a scrim dims what is under it. |
+//! | [`DrawOp::Rect`] (other) / [`DrawOp::RoundedRect`] / [`DrawOp::Line`] / [`DrawOp::Path`] | **braille** — sub-cell dots, same packing as `Chart`'s line charts. `RoundedRect`'s `radius` is dropped (no sub-cell arc); `Line`/`Path`'s `stroke_width` is ignored entirely (a braille dot has no width to vary); the fill itself still renders. |
+//! | [`DrawOp::TextRun`] | **cell-quantised** — text can't live inside a dot cell, so position snaps to the nearest whole cell. Its cell background always paints `theme.background`, never the colour of a shape underneath it — unlike a pixel backend, where `TextRun` paints transparently over whatever was already there. |
+//! | [`DrawOp::Image`] | **cell-quantised position, real pixels when possible** — on a terminal with confirmed Kitty-protocol graphics support (`tui-images` Cargo feature, truecolor), paints through the same Unicode-placeholder path the standalone `Image` widget's cell surface uses (`crate::tui::cell_surface::draw_image_kitty`), snapped to whole cells the same way `TextRun` is. Short of that, it paints [`crate::Image::fallback_text`] instead, same as the standalone `Image` widget's own cell-surface fallback. |
 //! | [`DrawOp::PushClip`] / [`DrawOp::PopClip`] | **cell-quantised** — the clip rect's edges round outward to whole cells; shape ops inside it still paint at full braille resolution, just bounded to those cells. A clipped `TextRun` is shifted to start at the clip edge rather than trimmed, so the characters that would have fallen outside the clip are not dropped — they are shown at the clip edge instead of hidden. |
 //! | [`DrawOp::Polygon`] / [`DrawOp::Ellipse`] | **braille** — filled via the same even-odd scanline fill every pixel backend uses ([`polygon_fill_spans`]), just quantised to dot rows instead of pixel rows. `Ellipse` is first approximated as an N-gon ([`ellipse_polygon`]) and then fills identically to `Polygon`. |
 //! | [`DrawOp::Arc`] / [`DrawOp::Bezier`] | **braille** — both sample down to a polyline ([`arc_polyline`] / [`bezier_polyline`]) and stroke it exactly like [`DrawOp::Path`]; `stroke_width` is ignored for the same reason `Line`/`Path`'s is. |
@@ -55,10 +56,11 @@
 //! (`Color::with_alpha`) — every pixel backend's `surface_fill_rect`
 //! (and friends) already honours it with a real native alpha blend, the
 //! same way [`crate::paint_surface::PaintSurface::surface_fill_rect_alpha`]'s
-//! own doc describes; TUI's braille/cell degrade has no alpha channel to
-//! vary (a cell or dot is either lit or not), so it treats any `color.a`
-//! as fully opaque, which is the coarsest-but-still-correct answer D-014
-//! asks for.
+//! own doc describes. On TUI a whole-cell [`DrawOp::Rect`] honours
+//! `color.a` by blending the cell backgrounds (the degrade table above);
+//! every braille op has no alpha channel to vary (a dot is either lit or
+//! not), so it treats any `color.a` as fully opaque, which is the
+//! coarsest-but-still-correct answer D-014 asks for.
 //!
 //! [`DrawOp::StyledTextRun::size`] is the one deliberately inert field in
 //! this module: every backend accepts it but ignores it today (documented
@@ -76,6 +78,15 @@
 //! know *which* op a click landed on keeps that mapping itself (it
 //! authored the ops, so it already knows their coordinates) and keys off
 //! [`CanvasHit::Inside`] only to decide whether to bother.
+//!
+//! The one named exception is [`Canvas::regions`]: an app that wants a
+//! handful of clickable/hoverable/focusable sub-areas — not full op-level
+//! hit-testing — declares them once as [`CanvasRegion`]s, and
+//! [`CanvasLayout::region_hit_test`] resolves a click straight to
+//! [`CanvasHit::Region`]'s `id`, no per-op bookkeeping required. A region
+//! plays no part in painting; it is pure hit-test metadata layered on top
+//! of the same `ops` list, resolved against the same [`CanvasLayout`] the
+//! paint used.
 
 use crate::event::{Point, Rect};
 use crate::primitives::image::Image;
@@ -98,15 +109,112 @@ use serde::{Deserialize, Serialize};
 ///         rect: Rect::new(0.0, 0.0, 10.0, 4.0),
 ///         color: Color::rgb(0, 200, 0),
 ///     }],
+///     regions: vec![],
+///     focusable: false,
 /// };
 ///
 /// let layout = canvas.layout(Rect::new(0.0, 0.0, 10.0, 4.0));
 /// assert_eq!(layout.hit_test(5.0, 2.0), CanvasHit::Inside);
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Canvas {
     pub id: WidgetId,
     pub ops: Vec<DrawOp>,
+    /// Named, hit-testable sub-areas layered on top of `ops` — see the
+    /// module doc's "What this is not" section for why this is the one
+    /// named exception to "no hit-testing of individual ops". Additive:
+    /// `#[serde(default)]` so JSON authored before this field existed
+    /// still deserializes, as an empty list (no regions, same as today).
+    #[serde(default)]
+    pub regions: Vec<CanvasRegion>,
+    /// Whether this canvas should take part in `AppLogic::tab_stops`
+    /// keyboard-focus cycling. `Canvas` itself never computes a tab-stop
+    /// list — that's on the app, the same "hand-rolled, no `ScreenLayout`
+    /// involvement required" contract every `AppLogic::tab_stops`
+    /// override already has — this field is just the declarative flag an
+    /// app reads back to decide whether to include this canvas's id.
+    /// Additive: `#[serde(default)]` defaults to `false`, matching every
+    /// `Canvas` authored before this field existed (not focusable, same
+    /// as today).
+    #[serde(default)]
+    pub focusable: bool,
+}
+
+/// One named, hit-testable sub-area of a [`Canvas`], declared in
+/// [`Canvas::regions`]. `rect` is LOCAL to the canvas — the same frame
+/// every [`DrawOp`] coordinate already uses (module doc's "Coordinate
+/// frame" section) — and resolved through [`CanvasLayout::region_hit_test`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CanvasRegion {
+    pub id: WidgetId,
+    pub rect: Rect,
+    /// Advisory pointer-hover hint for this region. Nothing in this
+    /// crate's hit-test path calls [`crate::Backend::set_cursor`]
+    /// automatically — an app reads this back (typically on
+    /// `UiEvent::MouseMoved`, after its own
+    /// [`CanvasLayout::region_hit_test`] call) and forwards it itself,
+    /// the same "app drives the backend call" contract
+    /// [`CanvasHit::Inside`] already has for click routing. `None` means
+    /// this region carries no cursor hint at all — additive via
+    /// `#[serde(default)]`, same reasoning as [`Canvas::regions`].
+    #[serde(default)]
+    pub cursor: Option<CanvasCursor>,
+}
+
+/// Serde-friendly mirror of [`crate::PointerShape`] for
+/// [`CanvasRegion::cursor`] — `PointerShape` itself has no
+/// `Serialize`/`Deserialize` derive, and `Canvas`/`DrawOp` are descriptor
+/// types that must round-trip through serde (`PRIMITIVE_RULES.md` rule
+/// 8's descriptor-shape guidance), the same reasoning [`CanvasFontRole`]
+/// already carries just below. Omits [`crate::PointerShape::Resize`]:
+/// that variant names a *window edge*, a concept a canvas region (a
+/// sub-rect of one already-placed `Canvas`) has no analogue for.
+/// [`Self::to_pointer_shape`] is the only place this maps back to the
+/// real enum.
+///
+/// `#[non_exhaustive]`: [`crate::PointerShape`] is itself
+/// `#[non_exhaustive]` so a new shape stays additive there; mirroring
+/// that here means a later `PointerShape` variant can gain a
+/// `CanvasCursor` counterpart without breaking a downstream exhaustive
+/// `match` on this enum. Per `PRIMITIVE_RULES.md` rule 8, a downstream
+/// `match` needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CanvasCursor {
+    Default,
+    Text,
+    Pointer,
+    Grab,
+    Grabbing,
+    Crosshair,
+    Wait,
+    NotAllowed,
+    ColResize,
+    RowResize,
+}
+
+impl CanvasCursor {
+    /// Map to the real [`crate::PointerShape`] an app passes to
+    /// [`crate::Backend::set_cursor`] — see [`CanvasRegion::cursor`]'s own
+    /// doc for why that call is always the app's to make, never this
+    /// crate's.
+    pub fn to_pointer_shape(self) -> crate::PointerShape {
+        match self {
+            CanvasCursor::Default => crate::PointerShape::Default,
+            CanvasCursor::Text => crate::PointerShape::Text,
+            CanvasCursor::Pointer => crate::PointerShape::Pointer,
+            CanvasCursor::Grab => crate::PointerShape::Grab,
+            CanvasCursor::Grabbing => crate::PointerShape::Grabbing,
+            CanvasCursor::Crosshair => crate::PointerShape::Crosshair,
+            CanvasCursor::Wait => crate::PointerShape::Wait,
+            CanvasCursor::NotAllowed => crate::PointerShape::NotAllowed,
+            CanvasCursor::ColResize => crate::PointerShape::ColResize,
+            CanvasCursor::RowResize => crate::PointerShape::RowResize,
+        }
+    }
 }
 
 /// One drawing instruction. Coordinates are LOCAL to the canvas — see
@@ -115,6 +223,7 @@ pub struct Canvas {
 /// `#[non_exhaustive]`: per `PRIMITIVE_RULES.md` rule 8, a downstream
 /// `match` needs a wildcard arm so a later op kind stays additive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum DrawOp {
     /// Fill an axis-aligned rect with a solid colour.
@@ -259,6 +368,7 @@ pub enum DrawOp {
 /// the real enum, kept private to this module since nothing outside the
 /// native-paint seam needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum CanvasFontRole {
     Chrome,
     Editor,
@@ -283,7 +393,7 @@ impl CanvasFontRole {
 /// Fill spans for a closed polygon using the even-odd rule, scanning in
 /// `row_height`-tall horizontal bands from the polygon's own `y` bounds.
 /// Pure geometry, shared by every pixel backend (through
-/// [`native_surface_paint::paint`]) and the TUI degrade (`crate::tui::canvas`),
+/// [`native_surface_paint::paint`]) and the TUI degrade (`paint_cells`),
 /// since neither [`crate::paint_surface::PaintSurface`] nor the TUI
 /// braille grid has a native "fill this polygon" primitive — both lower
 /// it to a list of filled rects instead.
@@ -472,22 +582,34 @@ pub(crate) fn dash_segments(
 /// Resolved geometry for a [`Canvas`] — just its own bounds, since
 /// `DrawOp` coordinates are already LOCAL to them (module doc). A pure,
 /// backend-independent function of the `rect` passed to
-/// [`Canvas::layout`] — every backend's `Backend::canvas_layout` takes
-/// the trait's default body for exactly this reason (no backend-specific
-/// metric exists to add).
+/// [`Canvas::layout`]; no backend-specific metric exists to add.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CanvasLayout {
     pub bounds: Rect,
 }
 
-/// Hit-test classification for a click against a [`Canvas`]. `Canvas`
-/// has no sub-regions of its own — see the module doc's "What this is
-/// not" section — so this only answers "inside the canvas's own bounds
-/// at all", the same shape as [`crate::ImageHit`].
+/// Hit-test classification for a click against a [`Canvas`]. Plain
+/// [`CanvasLayout::hit_test`] only ever answers "inside the canvas's own
+/// bounds at all" — the same shape as [`crate::ImageHit`]; a declared
+/// [`Canvas::regions`] hit resolves further, to [`Self::Region`], through
+/// [`CanvasLayout::region_hit_test`] instead (module doc's "What this is
+/// not" section).
+///
+/// `#[non_exhaustive]`: a downstream `match` needs a wildcard arm so a
+/// later variant stays additive, same as [`DrawOp`] — zero in-tree or
+/// downstream (`vimcode`/`coord-tui`) code matches exhaustively on this
+/// type today (every existing call site only ever compares with `==
+/// CanvasHit::Inside`/`Outside`), so this costs nothing in-tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CanvasHit {
     Inside,
     Outside,
+    /// A click/hover landed inside a declared [`CanvasRegion`] — `id` is
+    /// that region's own [`WidgetId`], from [`CanvasLayout::region_hit_test`].
+    Region {
+        id: WidgetId,
+    },
 }
 
 impl Canvas {
@@ -513,15 +635,59 @@ impl CanvasLayout {
             CanvasHit::Outside
         }
     }
+
+    /// Hit-test a click/hover at `(x, y)` against `canvas`'s
+    /// [`Canvas::regions`], falling back to [`Self::hit_test`]'s plain
+    /// Inside/Outside answer when no region matches (including when
+    /// `canvas.regions` is empty).
+    ///
+    /// `canvas` must be the same descriptor `self` was laid out from
+    /// ([`Canvas::layout`]) — this method has no way to check that, so a
+    /// mismatched `canvas` silently returns a region/bounds answer for
+    /// the wrong widget.
+    ///
+    /// Coordinate frame: **ABSOLUTE** — same as [`Self::hit_test`].
+    ///
+    /// Regions are tested last-declared-first, so an overlapping region
+    /// later in [`Canvas::regions`] — painted visually on top, the same
+    /// "later ops paint over earlier ones" rule [`Canvas::ops`] follows —
+    /// also wins the hit. A region rect that extends past the canvas's
+    /// own bounds is silently clipped to them: the leading
+    /// `Self::hit_test`-outside check returns `Outside` before any region
+    /// is tested, so no point outside the canvas can ever resolve to a
+    /// region, even one whose declared rect would otherwise cover it.
+    pub fn region_hit_test(&self, canvas: &Canvas, x: f32, y: f32) -> CanvasHit {
+        if self.hit_test(x, y) == CanvasHit::Outside {
+            return CanvasHit::Outside;
+        }
+        for region in canvas.regions.iter().rev() {
+            let r = Rect::new(
+                self.bounds.x + region.rect.x,
+                self.bounds.y + region.rect.y,
+                region.rect.width,
+                region.rect.height,
+            );
+            if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
+                return CanvasHit::Region { id: region.id };
+            }
+        }
+        CanvasHit::Inside
+    }
 }
+
+mod contract;
+#[cfg(feature = "tui")]
+pub(crate) mod paint_cells;
+
+pub use contract::CanvasState;
 
 // ── PaintSurface paint ──────────────────────────────────────────────────
 //
 // Every pixel backend (GTK/macOS/Win) paints a `Canvas` identically: walk
 // `ops` in order, translate each op's LOCAL coordinates by the layout's
 // own origin, and call the matching `PaintSurface` verb. There is no
-// backend-specific behaviour here at all — unlike `Panel`/`Toast`, which
-// resolve theme colours and chrome metrics, `Canvas`'s ops already carry
+// backend-specific behaviour here at all — unlike `SidebarPanel`/`Toast`,
+// which resolve theme colours and chrome metrics, `Canvas`'s ops already carry
 // every colour/geometry value the app wants, so this is a pure
 // passthrough rather than a shared *policy*. `Path` has no dedicated
 // `PaintSurface` verb (the trait's verbs don't include one, by design),
@@ -530,18 +696,15 @@ impl CanvasLayout {
 // polylines `Canvas` targets, and avoids growing `PaintSurface` for a
 // shape `surface_draw_line` already composes.
 //
-// `#[allow(dead_code)]`: see `primitives::panel`'s identical note
-// — only *called* once a real pixel backend is compiled in, exercised by
-// each backend's own `Backend::draw_canvas` call site plus this module's
-// own `RecordingSurface` tests on every leg that enables one of the
-// three cfg'd features.
-#[cfg(any(
-    feature = "gtk",
-    feature = "win",
-    all(feature = "macos", target_os = "macos")
-))]
-#[allow(dead_code)]
-pub(crate) mod native_surface_paint {
+// Public and unconditional (not `pub(crate)`, not cfg'd to the pixel
+// backend features): the translation depends only on `PaintSurface`
+// itself, which is always compiled, so any `&mut dyn PaintSurface`
+// implementor outside this crate can replay a `Canvas`-shaped display
+// list through the identical code every built-in `Canvas` leaf already
+// paints through — `quadraui-binding-core`'s `ScriptedPrimitive` is the
+// first such caller, reusing this instead of a second op-to-verb
+// translator for a script's own `DrawOp`/`CanvasRegion` return value.
+pub mod native_surface_paint {
     use super::{
         arc_polyline, bezier_polyline, dash_segments, ellipse_polygon, polygon_fill_spans, Canvas,
         CanvasLayout, DrawOp,
@@ -554,7 +717,7 @@ pub(crate) mod native_surface_paint {
     /// [`crate::paint_surface::PaintSurface::surface_fill_rect`] calls —
     /// one device pixel, since every pixel backend's native resolution
     /// is fine enough that this reads as a solid fill (unlike
-    /// `tui::canvas`'s dot-row height, which is driven by the braille
+    /// the cell painter's dot-row height, which is driven by the braille
     /// grid instead).
     const PIXEL_POLYGON_ROW_HEIGHT: f32 = 1.0;
     /// Segment counts for sampling the curve-shaped ops down to
@@ -576,7 +739,8 @@ pub(crate) mod native_surface_paint {
         points.iter().map(|p| translate_point(*p, dx, dy)).collect()
     }
 
-    fn stroke_polyline(
+    /// Stroke `points` as consecutive line segments.
+    pub(crate) fn stroke_polyline(
         surface: &mut dyn PaintSurface,
         points: &[Point],
         color: crate::types::Color,
@@ -590,7 +754,7 @@ pub(crate) mod native_surface_paint {
     /// Paint `canvas`'s `ops` onto `surface`, translated into
     /// `layout.bounds`'s own origin. See this module's own doc for why
     /// every pixel backend shares this one implementation.
-    pub(crate) fn paint(canvas: &Canvas, layout: &CanvasLayout, surface: &mut dyn PaintSurface) {
+    pub fn paint(canvas: &Canvas, layout: &CanvasLayout, surface: &mut dyn PaintSurface) {
         let dx = layout.bounds.x;
         let dy = layout.bounds.y;
         // Tracks how many `PushClip`s are currently open so a malformed
@@ -603,7 +767,7 @@ pub(crate) mod native_surface_paint {
         // state for the rest of the frame, not just this canvas. A stray
         // `PopClip` with no open push is dropped instead of forwarded, and
         // any push still open when `ops` runs out is popped here before
-        // returning, matching `tui::canvas`'s own `clip_per_op` guard
+        // returning, matching the cell painter's own `clip_per_op` guard
         // (`stack.len() > 1`) so both rasterisers degrade a malformed op
         // list the same way.
         let mut clip_depth: u32 = 0;
@@ -885,6 +1049,8 @@ pub(crate) mod native_surface_paint {
             Canvas {
                 id: WidgetId::new("canvas"),
                 ops,
+                regions: vec![],
+                focusable: false,
             }
         }
 
@@ -1225,12 +1391,20 @@ pub(crate) mod native_surface_paint {
 mod tests {
     use super::*;
 
+    /// `Canvas` with no regions, no focusability — the shape every test
+    /// below that only cares about `ops`/bounds needs.
+    fn plain_canvas(ops: Vec<DrawOp>) -> Canvas {
+        Canvas {
+            id: WidgetId::new("c"),
+            ops,
+            regions: vec![],
+            focusable: false,
+        }
+    }
+
     #[test]
     fn layout_returns_bounds_unchanged() {
-        let c = Canvas {
-            id: WidgetId::new("c"),
-            ops: vec![],
-        };
+        let c = plain_canvas(vec![]);
         let bounds = Rect::new(3.0, 4.0, 20.0, 10.0);
         let layout = c.layout(bounds);
         assert_eq!(layout.bounds, bounds);
@@ -1238,20 +1412,14 @@ mod tests {
 
     #[test]
     fn hit_test_inside_bounds_is_inside() {
-        let c = Canvas {
-            id: WidgetId::new("c"),
-            ops: vec![],
-        };
+        let c = plain_canvas(vec![]);
         let layout = c.layout(Rect::new(5.0, 5.0, 10.0, 10.0));
         assert_eq!(layout.hit_test(7.0, 7.0), CanvasHit::Inside);
     }
 
     #[test]
     fn hit_test_outside_bounds_is_outside() {
-        let c = Canvas {
-            id: WidgetId::new("c"),
-            ops: vec![],
-        };
+        let c = plain_canvas(vec![]);
         let layout = c.layout(Rect::new(5.0, 5.0, 10.0, 10.0));
         assert_eq!(layout.hit_test(0.0, 0.0), CanvasHit::Outside);
     }
@@ -1260,13 +1428,117 @@ mod tests {
     fn hit_test_respects_a_non_zero_origin() {
         // LESSONS.md regression shape: (0, 0) is exactly the
         // case where a frame mixup is invisible.
-        let c = Canvas {
-            id: WidgetId::new("c"),
-            ops: vec![],
-        };
+        let c = plain_canvas(vec![]);
         let layout = c.layout(Rect::new(100.0, 200.0, 10.0, 10.0));
         assert_eq!(layout.hit_test(105.0, 205.0), CanvasHit::Inside);
         assert_eq!(layout.hit_test(5.0, 5.0), CanvasHit::Outside);
+    }
+
+    fn region(id: &str, rect: Rect) -> CanvasRegion {
+        CanvasRegion {
+            id: WidgetId::new(id),
+            rect,
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn region_hit_test_resolves_a_click_inside_a_region_to_its_id() {
+        let mut c = plain_canvas(vec![]);
+        c.regions = vec![region("button-a", Rect::new(1.0, 1.0, 3.0, 2.0))];
+        let layout = c.layout(Rect::new(10.0, 20.0, 50.0, 50.0));
+        // Region rect is LOCAL; absolute hit point is bounds origin + 2,1.5.
+        assert_eq!(
+            layout.region_hit_test(&c, 12.0, 21.5),
+            CanvasHit::Region {
+                id: WidgetId::new("button-a")
+            }
+        );
+    }
+
+    #[test]
+    fn region_hit_test_falls_back_to_plain_inside_outside_the_declared_regions() {
+        let mut c = plain_canvas(vec![]);
+        c.regions = vec![region("button-a", Rect::new(1.0, 1.0, 3.0, 2.0))];
+        let layout = c.layout(Rect::new(0.0, 0.0, 50.0, 50.0));
+        // Inside the canvas but outside the one declared region.
+        assert_eq!(layout.region_hit_test(&c, 40.0, 40.0), CanvasHit::Inside);
+        // Outside the canvas entirely.
+        assert_eq!(layout.region_hit_test(&c, -5.0, -5.0), CanvasHit::Outside);
+    }
+
+    #[test]
+    fn region_hit_test_with_no_regions_behaves_like_plain_hit_test() {
+        let c = plain_canvas(vec![]);
+        let layout = c.layout(Rect::new(0.0, 0.0, 10.0, 10.0));
+        assert_eq!(layout.region_hit_test(&c, 5.0, 5.0), CanvasHit::Inside);
+        assert_eq!(layout.region_hit_test(&c, 50.0, 50.0), CanvasHit::Outside);
+    }
+
+    #[test]
+    fn region_hit_test_prefers_the_last_declared_region_on_overlap() {
+        // Same "later wins" convention `Canvas::ops` paints with —
+        // overlapping regions resolve to whichever was declared last.
+        let mut c = plain_canvas(vec![]);
+        c.regions = vec![
+            region("under", Rect::new(0.0, 0.0, 10.0, 10.0)),
+            region("over", Rect::new(2.0, 2.0, 4.0, 4.0)),
+        ];
+        let layout = c.layout(Rect::new(0.0, 0.0, 10.0, 10.0));
+        assert_eq!(
+            layout.region_hit_test(&c, 3.0, 3.0),
+            CanvasHit::Region {
+                id: WidgetId::new("over")
+            }
+        );
+        assert_eq!(
+            layout.region_hit_test(&c, 8.0, 8.0),
+            CanvasHit::Region {
+                id: WidgetId::new("under")
+            }
+        );
+    }
+
+    #[test]
+    fn canvas_regions_and_focusable_default_when_absent_from_json() {
+        // Pre-`regions`/`focusable` JSON must still deserialize via
+        // `#[serde(default)]` — the additive-field contract this module
+        // promises for every new `Canvas` field.
+        let json = r#"{"id":"c","ops":[]}"#;
+        let c: Canvas = serde_json::from_str(json).expect("deserialize without new fields");
+        assert_eq!(c.regions, vec![]);
+        assert!(!c.focusable);
+    }
+
+    #[test]
+    fn canvas_region_round_trips_through_serde_including_cursor() {
+        let r = CanvasRegion {
+            id: WidgetId::new("r"),
+            rect: Rect::new(1.0, 2.0, 3.0, 4.0),
+            cursor: Some(CanvasCursor::Pointer),
+        };
+        let json = serde_json::to_string(&r).expect("serialize");
+        let back: CanvasRegion = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(r, back);
+    }
+
+    #[test]
+    fn canvas_region_cursor_defaults_to_none_when_absent_from_json() {
+        let json = r#"{"id":"r","rect":{"x":0.0,"y":0.0,"width":1.0,"height":1.0}}"#;
+        let r: CanvasRegion = serde_json::from_str(json).expect("deserialize without cursor");
+        assert_eq!(r.cursor, None);
+    }
+
+    #[test]
+    fn canvas_cursor_maps_to_the_real_pointer_shape() {
+        assert_eq!(
+            CanvasCursor::Pointer.to_pointer_shape(),
+            crate::PointerShape::Pointer
+        );
+        assert_eq!(
+            CanvasCursor::Crosshair.to_pointer_shape(),
+            crate::PointerShape::Crosshair
+        );
     }
 
     #[test]

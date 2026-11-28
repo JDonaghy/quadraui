@@ -30,10 +30,11 @@
 //! This demo does not embed a PTY, so the call is not needed here. The
 //! canonical example is `tui_terminal.rs` + `common/terminal_app.rs`.
 
-use quadraui::compose::app_shell::AppShellLayout;
+use quadraui::compose::app_shell::ShellLayout;
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, Color, InteractionState, Key, NamedKey, Reaction, Rect, ShellApp, ShellConfig,
-    ShellContext, StatusBar, StatusBarSegment, TextRegion, UiEvent, WidgetId,
+    Backend, Color, Key, NamedKey, Reaction, Rect, ShellApp, ShellConfig, ShellContext, StatusBar,
+    StatusBarSegment, TextRegion, UiEvent, WidgetId,
 };
 
 // ── Content ───────────────────────────────────────────────────────────────────
@@ -99,7 +100,7 @@ impl SelectionDemo {
                 }],
                 right_segments: vec![],
             };
-            backend.draw_status_bar_interactive(row_rect, &bar, &InteractionState::new());
+            backend.draw_dyn(row_rect, &bar, &());
             rendered_rows = i + 1;
         }
         Rect::new(bounds.x, bounds.y, bounds.width, rendered_rows as f32 * lh)
@@ -115,7 +116,7 @@ impl Default for SelectionDemo {
 // ── ShellApp impl ─────────────────────────────────────────────────────────────
 
 impl ShellApp for SelectionDemo {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         let lh = backend.line_height();
         let main = layout.main_content_bounds;
 
@@ -144,7 +145,7 @@ impl ShellApp for SelectionDemo {
             }],
             right_segments: vec![],
         };
-        backend.draw_status_bar_interactive(status_rect, &status_bar, &InteractionState::new());
+        backend.draw_dyn(status_rect, &status_bar, &());
     }
 
     fn handle(

@@ -13,16 +13,32 @@
 //! [`UiEvent::ContextMenuItemActivated`] / [`UiEvent::ContextMenuDismissed`]
 //! — routed through one handler regardless of which path produced them.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
     Accelerator, AcceleratorId, AcceleratorScope, Backend, BackendCaps, Color, ContextMenu,
     ContextMenuController, ContextMenuItem, ContextMenuOutcome, ContextMenuPlacement, Icon,
-    InteractionState, KeyBinding, MenuStyle, Reaction, Rect, ResolvedMenuStyle, StatusBar,
-    StatusBarSegment, StyledText, UiEvent, WidgetId,
+    KeyBinding, MenuStyle, Reaction, Rect, ResolvedMenuStyle, StatusBar, StatusBarSegment, Style,
+    StyledText, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, CaptureAction, Demo};
 
 const SOURCE: &str = include_str!("context_menu.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct ContextMenuDemo {
@@ -77,6 +93,7 @@ impl ContextMenuDemo {
             selected_idx: 0,
             bg: None,
             placement: ContextMenuPlacement::AnchorPoint,
+            glyphs: Default::default(),
         }
     }
 
@@ -171,9 +188,9 @@ impl Demo for ContextMenuDemo {
         // switching the variant picker is the one way to change it.
         backend.set_menu_style(Self::requested_style(variant));
         let bar = self.status_bar(variant, backend.effective_menu_style());
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         let rect = Rect::new(area.x, area.y + area.height - lh, area.width, lh);
-        let _ = backend.draw_status_bar_interactive(rect, &bar, &InteractionState::new());
+        let _ = backend.draw_dyn(rect, &bar, &());
 
         // Layer the painted context menu (if one is open) above
         // everything else, per `ContextMenuController`'s contract. A
@@ -252,6 +269,24 @@ impl Demo for ContextMenuDemo {
         // sets `last_action`, which a freshly-built capture `GalleryApp`
         // never has yet.
         CaptureAction::RightClickText("Right-click anywhere")
+    }
+
+    fn hover_action(&self, variant: usize) -> Option<CaptureAction> {
+        // Only `Custom` (variant 2) forces the painted
+        // `ContextMenuController` path on every backend — `Auto`/`Native`
+        // resolve to the OS's own native menu wherever
+        // `BackendCaps::native_menu` is true (e.g. macOS), which paints
+        // nothing into this capture's pixel surface for `HoverText` to
+        // find.
+        if Self::requested_style(variant) != MenuStyle::Custom {
+            return None;
+        }
+        // "Cut" is `build_context_menu`'s `selected_idx == 0`, so it
+        // already paints `theme.selected_bg` regardless of hover —
+        // hovering it would show nothing new. "Copy" shows
+        // `ContextMenuController`'s real `menu_item_hover_bg` tint, fed
+        // from the `MouseMoved` this dispatches.
+        Some(CaptureAction::HoverText("Copy"))
     }
 }
 // gallery:end

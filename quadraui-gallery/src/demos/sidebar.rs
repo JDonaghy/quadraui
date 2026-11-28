@@ -4,23 +4,39 @@
 //! `sidebar_panel_body_demo.rs`.
 //!
 //! Four variants cover the sidebar-family primitives: a plain
-//! [`SidebarSystem`] tree with programmatic `reveal`, a [`SidebarPanel`]
-//! with a toolbar header above a task list, a [`SidebarSystem`] tree
+//! [`Sidebar`] tree with programmatic `reveal`, a [`SidebarPanel`]
+//! with a toolbar header above a task list, a [`Sidebar`] tree
 //! with `Decoration::Header` group rows, and a
 //! [`compose::sidebar_panel_body::SidebarPanelBody`] composing background +
 //! chrome + a raw `TreeView` body + scrollbar.
 
 use quadraui::compose::sidebar_panel_body::{SidebarPanelBody, SidebarPanelChrome};
 use quadraui::{
-    Backend, BackendCaps, BackendWidget, Decoration, InteractionState, NavigationMode, Reaction,
-    Rect, Scrollbar, SidebarEvent, SidebarPanel, SidebarPanelHit, SidebarSectionDef, SidebarSystem,
-    StatusBar, StatusBarSegment, StyledText, Toolbar, ToolbarButton, ToolbarHoverTracker, TreeRow,
-    TreeStyle, TreeView, UiEvent, WidgetId,
+    Backend, BackendCaps, BackendWidget, Canvas, Decoration, DrawOp, DrawsPrimitives, Handled,
+    NavigationMode, Reaction, Rect, Scrollbar, Sidebar, SidebarAction, SidebarPanel,
+    SidebarPanelHit, SidebarPanelLayout, SidebarSectionDef, SidebarState, StatusBar,
+    StatusBarSegment, Style, StyledText, Toolbar, ToolbarButton, TreeRow, TreeStyle, TreeView,
+    UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("sidebar.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 const REVEAL_ROW_COUNT: usize = 30;
@@ -76,7 +92,7 @@ struct TreeBody(TreeView);
 
 impl BackendWidget for TreeBody {
     fn render(&self, backend: &mut dyn Backend, rect: Rect) {
-        backend.draw_tree(rect, &self.0);
+        let _ = backend.draw_dyn(rect, &self.0, &());
     }
 }
 
@@ -99,18 +115,19 @@ impl ChromeMode {
 
 pub struct SidebarDemo {
     // Variant 0: tree + reveal.
-    reveal_sidebar: SidebarSystem,
+    reveal_sidebar: Sidebar,
+    reveal_state: SidebarState,
     reveal_last: String,
     // Variant 1: SidebarPanel + toolbar + tasks.
     tasks: Vec<String>,
     tasks_selected: Option<usize>,
     filter_on: bool,
     tasks_last: String,
-    hover: ToolbarHoverTracker,
     pressed: Option<WidgetId>,
     next_task_id: usize,
     // Variant 2: header groups.
-    groups_sidebar: SidebarSystem,
+    groups_sidebar: Sidebar,
+    groups_state: SidebarState,
     groups_last: String,
     // Variant 3: SidebarPanelBody + chrome cycle.
     body_rows: Vec<TreeRow>,
@@ -121,19 +138,25 @@ pub struct SidebarDemo {
 
 impl SidebarDemo {
     pub fn new() -> Self {
-        let mut reveal_sidebar = SidebarSystem::new(vec![SidebarSectionDef::new("items", "ITEMS")]);
+        let mut reveal_sidebar = Sidebar::from_defs(
+            WidgetId::new("gallery:sidebar:reveal"),
+            &[SidebarSectionDef::new("items", "ITEMS")],
+        );
         reveal_sidebar.set_rows(0, flat_rows(REVEAL_ROW_COUNT));
-        reveal_sidebar.set_navigation_mode(NavigationMode::Selection);
-        reveal_sidebar.set_active_section(Some(0));
+        reveal_sidebar.navigation_mode = NavigationMode::Selection;
+        reveal_sidebar.active_section = Some(0);
 
-        let mut groups_sidebar =
-            SidebarSystem::new(vec![SidebarSectionDef::new("results", "RESULTS")]);
+        let mut groups_sidebar = Sidebar::from_defs(
+            WidgetId::new("gallery:sidebar:groups"),
+            &[SidebarSectionDef::new("results", "RESULTS")],
+        );
         groups_sidebar.set_rows(0, grouped_rows());
-        groups_sidebar.set_navigation_mode(NavigationMode::Selection);
-        groups_sidebar.set_active_section(Some(0));
+        groups_sidebar.navigation_mode = NavigationMode::Selection;
+        groups_sidebar.active_section = Some(0);
 
         Self {
             reveal_sidebar,
+            reveal_state: SidebarState::default(),
             reveal_last: "—".into(),
             tasks: vec![
                 "Review PR #257".into(),
@@ -143,10 +166,10 @@ impl SidebarDemo {
             tasks_selected: Some(0),
             filter_on: false,
             tasks_last: "click toolbar buttons, then list rows".into(),
-            hover: ToolbarHoverTracker::new(),
             pressed: None,
             next_task_id: 4,
             groups_sidebar,
+            groups_state: SidebarState::default(),
             groups_last: "—".into(),
             body_rows: flat_rows(BODY_ROW_COUNT),
             body_scroll: 0,
@@ -262,13 +285,13 @@ impl Demo for SidebarDemo {
     }
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         let theme = backend.theme();
         match variant {
             0 => {
                 let sidebar_rect =
                     Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                self.reveal_sidebar.render(backend, sidebar_rect);
+                let _ = backend.draw_dyn(sidebar_rect, &self.reveal_sidebar, &());
                 let hint = Rect::new(area.x, area.y + sidebar_rect.height, area.width, lh);
                 let bar = StatusBar {
                     id: WidgetId::new("gallery:sidebar:reveal-hint"),
@@ -287,15 +310,15 @@ impl Demo for SidebarDemo {
                         action_id: None,
                     }],
                 };
-                let _ = backend.draw_status_bar_interactive(hint, &bar, &InteractionState::new());
+                let _ = backend.draw_dyn(hint, &bar, &());
             }
             1 => {
                 let panel_rect = Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                let layout = backend.draw_sidebar_panel_interactive(
-                    panel_rect,
-                    &self.panel(),
-                    &InteractionState::from_parts(self.hover.current(), self.pressed),
-                );
+                let layout = backend
+                    .draw_dyn(panel_rect, &self.panel(), &())
+                    .downcast_ref::<SidebarPanelLayout>()
+                    .cloned()
+                    .expect("a SidebarPanel resolves a SidebarPanelLayout");
                 let content = layout.content_bounds;
                 // `SidebarPanel` paints its toolbar slot but deliberately
                 // leaves `content_bounds` to the host (see that
@@ -303,13 +326,22 @@ impl Demo for SidebarDemo {
                 // first, so the window's base clear colour (a stray
                 // light-grey strip under `Theme::light_default()`) never
                 // shows through below the last task row.
-                backend.draw_solid_fill(content, theme.surface_bg);
+                let backdrop = Canvas {
+                    id: WidgetId::new("sidebar:backdrop"),
+                    ops: vec![DrawOp::Rect {
+                        rect: Rect::new(0.0, 0.0, content.width, content.height),
+                        color: theme.surface_bg,
+                    }],
+                    regions: Vec::new(),
+                    focusable: false,
+                };
+                let _ = backend.draw_dyn(content, &backdrop, &());
                 let header_text = if self.filter_on {
                     "  Tasks (filtered)  "
                 } else {
                     "  Tasks  "
                 };
-                let _ = backend.draw_status_bar_interactive(
+                let _ = backend.draw_dyn(
                     Rect::new(content.x, content.y, content.width, lh),
                     &StatusBar {
                         id: WidgetId::new("gallery:sidebar:tasks-header"),
@@ -322,7 +354,7 @@ impl Demo for SidebarDemo {
                         }],
                         right_segments: vec![],
                     },
-                    &InteractionState::new(),
+                    &(),
                 );
                 for (i, task) in self.tasks.iter().enumerate() {
                     let row_y = content.y + lh * (1.0 + i as f32);
@@ -334,7 +366,7 @@ impl Demo for SidebarDemo {
                     } else {
                         (theme.surface_fg, theme.surface_bg)
                     };
-                    let _ = backend.draw_status_bar_interactive(
+                    let _ = backend.draw_dyn(
                         Rect::new(content.x, row_y, content.width, lh),
                         &StatusBar {
                             id: WidgetId::new(format!("gallery:sidebar:task-row:{i}")),
@@ -347,7 +379,7 @@ impl Demo for SidebarDemo {
                             }],
                             right_segments: vec![],
                         },
-                        &InteractionState::new(),
+                        &(),
                     );
                 }
                 let hint = Rect::new(area.x, area.y + panel_rect.height, area.width, lh);
@@ -362,12 +394,12 @@ impl Demo for SidebarDemo {
                     }],
                     right_segments: vec![],
                 };
-                let _ = backend.draw_status_bar_interactive(hint, &bar, &InteractionState::new());
+                let _ = backend.draw_dyn(hint, &bar, &());
             }
             2 => {
                 let sidebar_rect =
                     Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                self.groups_sidebar.render(backend, sidebar_rect);
+                let _ = backend.draw_dyn(sidebar_rect, &self.groups_sidebar, &());
                 let hint = Rect::new(area.x, area.y + sidebar_rect.height, area.width, lh);
                 let bar = StatusBar {
                     id: WidgetId::new("gallery:sidebar:groups-hint"),
@@ -380,7 +412,7 @@ impl Demo for SidebarDemo {
                     }],
                     right_segments: vec![],
                 };
-                let _ = backend.draw_status_bar_interactive(hint, &bar, &InteractionState::new());
+                let _ = backend.draw_dyn(hint, &bar, &());
             }
             _ => {
                 let panel_rect = Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
@@ -395,7 +427,12 @@ impl Demo for SidebarDemo {
                     selection_mode: quadraui::SelectionMode::Single,
                     selected_path: None,
                     scroll_offset: self.body_scroll,
-                    style: TreeStyle::default(),
+                    items_window: None,
+                    scroll_px: None,
+                    style: TreeStyle {
+                        show_scrollbar: false,
+                        ..TreeStyle::default()
+                    },
                     has_focus: true,
                 };
                 let layout = panel.render(backend, panel_rect, &TreeBody(tree));
@@ -410,7 +447,8 @@ impl Demo for SidebarDemo {
                         visible,
                         line_h,
                     );
-                    backend.draw_scrollbar(sb_rect, &sb);
+                    let _ = backend.draw_dyn(sb.track, &sb, &());
+                    backend.register_zone(sb.id, sb.track);
                 }
                 let hint = Rect::new(area.x, area.y + panel_rect.height, area.width, lh);
                 let bar = StatusBar {
@@ -430,7 +468,7 @@ impl Demo for SidebarDemo {
                         action_id: None,
                     }],
                 };
-                let _ = backend.draw_status_bar_interactive(hint, &bar, &InteractionState::new());
+                let _ = backend.draw_dyn(hint, &bar, &());
             }
         }
     }
@@ -442,27 +480,31 @@ impl Demo for SidebarDemo {
         backend: &mut dyn Backend,
         area: Rect,
     ) -> Reaction {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         match variant {
             0 => {
-                self.reveal_sidebar
-                    .set_backend_info(backend.line_height(), backend.msv_metrics());
                 let rect = Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                match self.reveal_sidebar.handle(event, backend, rect) {
-                    SidebarEvent::RowSelected { section, path } => {
-                        self.reveal_last = format!("sel→{section} {path:?}");
+                let handled =
+                    self.reveal_sidebar
+                        .handle_event(&mut self.reveal_state, event, backend, rect);
+                match handled {
+                    Handled::Event(actions) => {
+                        for action in actions {
+                            if let SidebarAction::RowSelected { section, path } = &action {
+                                self.reveal_last = format!("sel→{section} {path:?}");
+                            }
+                            self.reveal_sidebar.apply(&action);
+                        }
                         Reaction::Redraw
                     }
-                    SidebarEvent::StateChanged
-                    | SidebarEvent::Consumed
-                    | SidebarEvent::ScrollChanged { .. } => Reaction::Redraw,
-                    SidebarEvent::Ignored => match event {
+                    Handled::Consumed => Reaction::Redraw,
+                    Handled::Ignored => match event {
                         UiEvent::KeyPressed {
                             key: quadraui::Key::Char('z'),
                             ..
                         } => {
-                            let collapsed = !self.reveal_sidebar.is_collapsed(0);
-                            self.reveal_sidebar.set_collapsed(0, collapsed);
+                            let collapsed = !self.reveal_sidebar.sections[0].collapsed;
+                            self.reveal_sidebar.sections[0].collapsed = collapsed;
                             self.reveal_last =
                                 format!("{}→0", if collapsed { "collapsed" } else { "expanded" });
                             Reaction::Redraw
@@ -472,37 +514,19 @@ impl Demo for SidebarDemo {
                             ..
                         } => {
                             let target = vec![(REVEAL_ROW_COUNT - 1) as u16];
-                            self.reveal_sidebar.reveal(0, &target, rect);
+                            self.reveal_sidebar.reveal(0, &target, backend, rect);
                             self.reveal_last = format!("reveal→0 {target:?}");
                             Reaction::Redraw
                         }
                         _ => Reaction::Continue,
                     },
-                    _ => Reaction::Redraw,
                 }
             }
             1 => match event {
-                UiEvent::MouseMoved { position, .. } => {
-                    let panel_rect =
-                        Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                    let layout = backend.sidebar_panel_layout(panel_rect, &self.panel());
-                    let mut new_hover = self.hover.clone();
-                    if let Some(tlayout) = &layout.toolbar_layout {
-                        new_hover.update(tlayout, position.x, position.y);
-                    } else {
-                        new_hover.clear();
-                    }
-                    if new_hover.current() != self.hover.current() {
-                        self.hover = new_hover;
-                        Reaction::Redraw
-                    } else {
-                        Reaction::Continue
-                    }
-                }
                 UiEvent::MouseDown { position, .. } => {
                     let panel_rect =
                         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                    let layout = backend.sidebar_panel_layout(panel_rect, &self.panel());
+                    let layout = backend.layout_primitive(panel_rect, &self.panel());
                     match layout.hit_test(position.x, position.y) {
                         SidebarPanelHit::ToolbarButton(id) => {
                             self.pressed = Some(id);
@@ -525,7 +549,7 @@ impl Demo for SidebarDemo {
                 UiEvent::MouseUp { position, .. } => {
                     let panel_rect =
                         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                    let layout = backend.sidebar_panel_layout(panel_rect, &self.panel());
+                    let layout = backend.layout_primitive(panel_rect, &self.panel());
                     let pressed = self.pressed.take();
                     if let (Some(pressed_id), SidebarPanelHit::ToolbarButton(release_id)) =
                         (pressed, layout.hit_test(position.x, position.y))
@@ -541,20 +565,27 @@ impl Demo for SidebarDemo {
             },
             2 => {
                 let rect = Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
-                match self.groups_sidebar.handle(event, backend, rect) {
-                    SidebarEvent::RowSelected { section, path } => {
-                        self.groups_last = format!("sel→{section} {path:?}");
+                let handled =
+                    self.groups_sidebar
+                        .handle_event(&mut self.groups_state, event, backend, rect);
+                match handled {
+                    Handled::Event(actions) => {
+                        for action in actions {
+                            match &action {
+                                SidebarAction::RowSelected { section, path } => {
+                                    self.groups_last = format!("sel→{section} {path:?}");
+                                }
+                                SidebarAction::HeaderActivated { section } => {
+                                    self.groups_last = format!("header→{section}");
+                                }
+                                _ => {}
+                            }
+                            self.groups_sidebar.apply(&action);
+                        }
                         Reaction::Redraw
                     }
-                    SidebarEvent::HeaderActivated { section } => {
-                        self.groups_last = format!("header→{section}");
-                        Reaction::Redraw
-                    }
-                    SidebarEvent::StateChanged
-                    | SidebarEvent::Consumed
-                    | SidebarEvent::ScrollChanged { .. } => Reaction::Redraw,
-                    SidebarEvent::Ignored => Reaction::Continue,
-                    _ => Reaction::Redraw,
+                    Handled::Consumed => Reaction::Redraw,
+                    Handled::Ignored => Reaction::Continue,
                 }
             }
             _ => match event {

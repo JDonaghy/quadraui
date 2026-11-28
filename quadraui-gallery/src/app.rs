@@ -22,14 +22,29 @@
 //! running — including `Theme::light_default()`.
 
 use quadraui::{
-    AppShellEvent, AppShellLayout, Backend, Decoration, Icon, InteractionState, Key, ListItem,
-    ListView, ListViewHit, Modifiers, NamedKey, PanelDefinition, Reaction, Rect, ShellApp,
-    ShellConfig, ShellContext, StatusBar, StatusBarSegment, StyledSpan, StyledText, TabBar,
-    TabBarHit, TabItem, TextDisplay, TextDisplayLine, UiEvent, WidgetId,
+    Backend, Decoration, DrawsPrimitives, Icon, Key, ListItem, ListView, ListViewHit, Modifiers,
+    NamedKey, PanelDefinition, Reaction, Rect, ShellApp, ShellConfig, ShellContext, ShellEvent,
+    ShellLayout, StatusBar, StatusBarSegment, Style, StyledSpan, StyledText, TabBar, TabBarHit,
+    TabBarLayout, TabItem, TextDisplay, TextDisplayLine, UiEvent, WidgetId,
 };
 
 use crate::registry::registry;
 use crate::Demo;
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 /// The five activity-bar groups. A demo declares its group as a plain `&'static str`
 /// (`Demo::group`); anything that doesn't match one of these is simply
@@ -73,7 +88,7 @@ pub fn group_icon(index: usize) -> &'static str {
 
 /// The [`WidgetId`] `GROUPS[index]`'s activity-bar item is registered
 /// under — both as its `PanelDefinition::id` (see [`GalleryApp::config`])
-/// and as the zone id `AppShell::render` records for it, so
+/// and as the zone id `ShellView::render` records for it, so
 /// `quadraui::testing::ConformanceDriver::inventory()` reports this same
 /// id's real painted bounds. Public so a test that must visit every group
 /// (`tests/gallery_driver.rs`'s registry-driven test) can resolve a
@@ -95,10 +110,20 @@ pub fn group_panel_id(index: usize) -> WidgetId {
 /// capture helper (e.g. `capture.rs`'s `click_demo_zone`) can resolve a
 /// demo's real click target from its zone instead of scraping its name
 /// as painted text, which two demos sharing a name substring (e.g.
-/// `"Panel"` and `"Bottom Panel"`) makes ambiguous for a
-/// first-match-wins text search.
+/// `"Zone"` and `"Drop Zone"`) makes ambiguous for a first-match-wins
+/// text search.
 pub fn demo_zone_id(index: usize) -> WidgetId {
     WidgetId::new(format!("gallery:demo:{index}"))
+}
+
+/// The zone id the variant picker registers for column `index` of the
+/// selected demo's `variants()`, covering that column's whole painted
+/// bounds — public so a capture helper (e.g. `capture.rs`'s
+/// `click_variant_zone`) can select a variant by position rather than by
+/// its painted name, which the picker's equal-width columns ellipsise
+/// once a name outgrows its column.
+pub fn variant_zone_id(index: usize) -> WidgetId {
+    WidgetId::new(format!("gallery:variant-column:{index}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,14 +180,18 @@ pub struct GalleryApp {
     /// `crate::capture`) can produce a light-theme gallery without a
     /// second, parallel app type.
     theme: quadraui::Theme,
-    /// `AppShell::hovered_activity_idx` as of the end of the previous
+    /// `ShellView::hovered_activity_idx` as of the end of the previous
     /// [`ShellApp::handle`] dispatch. The shell mutates that field from
-    /// its own `MouseMoved` arms and then reports `AppShellEvent::
+    /// its own `MouseMoved` arms and then reports `ShellEvent::
     /// Ignored`, so this app's `Reaction` is the only thing that can ask
     /// the host for the frame that paints the new highlight; comparing
     /// against the cached value spots both directions of the transition
     /// (pointer entering an icon, and pointer leaving the bar).
     hovered_activity_idx: Option<usize>,
+    /// The rect the last frame painted the selected demo's Demo-tab
+    /// content into, which [`ShellApp::frame_tree`] lays the demo's
+    /// routed widgets out in. `None` while no demo content is showing.
+    demo_rect: std::cell::Cell<Option<Rect>>,
 }
 
 impl GalleryApp {
@@ -190,6 +219,7 @@ impl GalleryApp {
             log: vec!["Gallery ready — click a group, then a demo.".into()],
             theme: quadraui::Theme::default(),
             hovered_activity_idx: None,
+            demo_rect: std::cell::Cell::new(None),
         }
     }
 
@@ -262,13 +292,22 @@ impl GalleryApp {
             active_accent: Some(backend.theme().accent_bg),
             show_tab_close: false,
             compact: true,
+            ..Default::default()
         }
+    }
+
+    /// Resolve the main-pane tab strip's geometry exactly as the paint in
+    /// `render_content` does ([`DrawsPrimitives::layout_primitive`]), so
+    /// paint and click can never disagree about which tab a click landed
+    /// on.
+    fn main_tab_layout(backend: &dyn Backend, tab_rect: Rect, bar: &TabBar) -> TabBarLayout {
+        backend.layout_primitive(tab_rect, bar).layout
     }
 
     /// Build the sidebar's [`ListView`] for `rows` (the demo indices in
     /// the active group, in display order) — shared by `render_content`
     /// (paint) and `handle_inner` (click hit-test via
-    /// [`Backend::list_layout`]) so the two can never disagree about
+    /// [`DrawsPrimitives::layout_primitive`]) so the two can never disagree about
     /// which row a click landed on.
     fn sidebar_list(&self, rows: &[usize]) -> ListView {
         // `self.selected` is only `None` when the active group is empty,
@@ -299,6 +338,8 @@ impl GalleryApp {
             items,
             selected_idx,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             // Always highlighted, not gated on real keyboard focus: this
             // row denotes "currently showing", a persistent indicator
             // rather than a focus-only affordance. This always paints
@@ -310,6 +351,7 @@ impl GalleryApp {
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
@@ -366,19 +408,23 @@ impl GalleryApp {
     /// `Style::tab_height` on a pixel backend (floored at the chrome line
     /// height so a chrome font taller than the token isn't clipped), the
     /// plain chrome line height on TUI's fixed cell grid. Mirrors
-    /// `AppShell`'s own `tab_height`-derived sidebar header sizing
+    /// `ShellView`'s own `tab_height`-derived sidebar header sizing
     /// (`compose/shell_layout.rs`'s `header_h`) so every tab strip in the
     /// gallery — the shell's own sidebar header and this app's main-pane
     /// strip alike — agrees on how tall a tab bar is. Shared by
     /// `render_content`, `dispatch_to_shell_and_demo` and `handle` so all
     /// three agree on where the main pane's body starts.
     fn main_tab_strip_height(backend: &dyn Backend) -> f32 {
-        let lh = backend.chrome_line_height();
-        if lh <= 1.0 {
-            backend.snap_height(lh)
-        } else {
-            backend.snap_height(lh.max(backend.style().tab_height))
-        }
+        chrome_strip_height(backend, |s| s.tab_height)
+    }
+
+    /// Height of one chrome row above the demo's own content (the
+    /// variant picker, the caps note) — `Style::status_bar_height` on a
+    /// pixel backend, the plain chrome line height on TUI. Shared by
+    /// `demo_content_rect` and `render_content` so the row(s)
+    /// `demo_header_rows` counts are exactly as tall as the ones painted.
+    fn demo_header_row_height(backend: &dyn Backend) -> f32 {
+        chrome_strip_height(backend, |s| s.status_bar_height)
     }
 
     /// The Demo tab's content rect, after reserving
@@ -386,7 +432,7 @@ impl GalleryApp {
     /// `render_content` and `handle` so the two never disagree about
     /// where the demo's own content starts.
     fn demo_content_rect(&self, idx: usize, backend: &dyn Backend, body: Rect) -> Rect {
-        let lh = backend.line_height();
+        let lh = Self::demo_header_row_height(backend);
         let top = body.y + self.demo_header_rows(idx, backend) as f32 * lh;
         Rect::new(
             body.x,
@@ -413,8 +459,21 @@ impl ShellApp for GalleryApp {
         backend.set_theme(self.theme);
     }
 
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
-        let lh = backend.line_height();
+    /// The selected demo's own routed widgets, laid out in the rect its
+    /// Demo-tab content painted into last frame.
+    fn frame_tree(&self) -> quadraui::FrameTree {
+        match (self.selected, self.demo_rect.get()) {
+            (Some(idx), Some(rect)) if self.active_tab == MainTab::Demo => {
+                self.demos[idx].frame_tree(self.active_variant, rect)
+            }
+            _ => quadraui::FrameTree::new(),
+        }
+    }
+
+    #[allow(deprecated)]
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
+        let lh = Self::demo_header_row_height(backend);
+        self.demo_rect.set(None);
 
         // ── Sidebar: demos in the active group ──────────────────────
         //
@@ -435,16 +494,19 @@ impl ShellApp for GalleryApp {
                     }],
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
                     has_focus: false,
                     bordered: false,
                     h_scroll: 0,
                     max_content_width: None,
                     show_v_scrollbar: false,
+                    striped: false,
                 };
-                backend.draw_list(sb, &list);
+                let _ = backend.draw_dyn(sb, &list, &());
             } else {
                 let list = self.sidebar_list(&rows);
-                backend.draw_list(sb, &list);
+                let _ = backend.draw_dyn(sb, &list, &());
 
                 // Register each visible row's real painted bounds under
                 // its own `demo_zone_id` — `ListItem` carries no
@@ -453,8 +515,8 @@ impl ShellApp for GalleryApp {
                 // zone `quadraui::testing::ConformanceDriver::inventory()`
                 // reports, on every backend.
                 let local = Rect::new(0.0, 0.0, sb.width, sb.height);
-                let list_layout = backend.list_layout(local, &list);
-                for visible in &list_layout.visible_items {
+                let rows_layout = backend.layout_primitive(local, &list).layout;
+                for visible in &rows_layout.visible_items {
                     if let Some(&idx) = rows.get(visible.item_idx) {
                         let bounds = Rect::new(
                             sb.x + visible.bounds.x,
@@ -488,7 +550,10 @@ impl ShellApp for GalleryApp {
             let tab_h = Self::main_tab_strip_height(backend);
             let tab_rect = Rect::new(main.x, main.y, main.width, tab_h);
             let bar = self.tab_bar(backend);
-            backend.draw_tab_bar_layout(tab_rect, &bar, None);
+            // Painted through the widget contract: `TabBar` is a
+            // `Primitive`, so `draw_dyn` resolves its layout and paints it
+            // on whichever surface this backend exposes.
+            backend.draw_dyn(tab_rect, &bar, &());
 
             let body = Rect::new(
                 main.x,
@@ -511,11 +576,7 @@ impl ShellApp for GalleryApp {
                         }],
                         right_segments: vec![],
                     };
-                    backend.draw_status_bar_interactive(
-                        Rect::new(body.x, body.y, body.width, lh),
-                        &bar,
-                        &InteractionState::new(),
-                    );
+                    backend.draw_dyn(Rect::new(body.x, body.y, body.width, lh), &bar, &());
                 }
                 Some(idx) => match self.active_tab {
                     MainTab::Demo => {
@@ -540,13 +601,14 @@ impl ShellApp for GalleryApp {
                                 }],
                                 right_segments: vec![],
                             };
-                            backend.draw_status_bar_interactive(
+                            backend.draw_dyn(
                                 Rect::new(body.x, body.y + row as f32 * lh, body.width, lh),
                                 &note_bar,
-                                &InteractionState::new(),
+                                &(),
                             );
                         }
                         let demo_rect = self.demo_content_rect(idx, backend, body);
+                        self.demo_rect.set(Some(demo_rect));
                         self.demos[idx].render(self.active_variant, backend, demo_rect);
                     }
                     MainTab::Code => {
@@ -579,17 +641,17 @@ impl ShellApp for GalleryApp {
         // quitting the gallery when nothing downstream wanted the key.
         let reaction = self.handle_inner(&event, backend, ctx);
 
-        // `ShellAdapter` runs `AppShell::handle` — which updates
+        // `ShellAdapter` runs `ShellView::handle_event` — which updates
         // `hovered_activity_idx` from its own `MouseMoved` arms, with or
         // without a button held — *before* this app's `Reaction` is
-        // consulted, and that call reports `AppShellEvent::Ignored`, so
+        // consulted, and that call reports `ShellEvent::Ignored`, so
         // nothing downstream of it can ask for the frame that paints the
         // new highlight. Diff the shell's index against the one this
         // dispatch started with (rather than testing where the pointer
         // now is) so both ends of the transition repaint: moving onto an
         // icon, and moving off the bar entirely — the latter is the frame
         // that has to *clear* a highlight.
-        let hovered = ctx.shell_mut().hovered_activity_idx();
+        let hovered = ctx.hovered_activity_idx();
         let hover_changed = hovered != self.hovered_activity_idx;
         self.hovered_activity_idx = hovered;
 
@@ -646,8 +708,8 @@ impl ShellApp for GalleryApp {
         ctx.shell_mut().hide_bottom_panel();
     }
 
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
-        if let AppShellEvent::PanelChanged { panel_id } = event {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
+        if let ShellEvent::PanelChanged { panel_id } = event {
             if let Some(i) = (0..GROUPS.len()).find(|&i| group_panel_id(i) == *panel_id) {
                 self.active_group = i;
                 let first_in_group = self.demos_in_active_group().next();
@@ -720,7 +782,8 @@ impl GalleryApp {
                         let list = self.sidebar_list(&rows);
                         let local = Rect::new(0.0, 0.0, sb.width, sb.height);
                         let hit = backend
-                            .list_layout(local, &list)
+                            .layout_primitive(local, &list)
+                            .layout
                             .hit_test(position.x - sb.x, position.y - sb.y);
                         if let ListViewHit::Item(pos) = hit {
                             if let Some(&idx) = rows.get(pos) {
@@ -740,7 +803,7 @@ impl GalleryApp {
             }
 
             // Main-pane tab strip click (Demo / Code / Data).
-            let lh = backend.line_height();
+            let lh = Self::demo_header_row_height(backend);
             let tab_h = Self::main_tab_strip_height(backend);
             let main = ctx.main_bounds();
             let tab_rect = Rect::new(main.x, main.y, main.width, tab_h);
@@ -750,7 +813,7 @@ impl GalleryApp {
                 && position.y < tab_rect.y + tab_rect.height
             {
                 let bar = self.tab_bar(backend);
-                let layout = backend.resolve_tab_bar_layout(tab_rect, &bar);
+                let layout = Self::main_tab_layout(backend, tab_rect, &bar);
                 let local_x = position.x - tab_rect.x;
                 let local_y = position.y - tab_rect.y;
                 if let TabBarHit::Tab(idx) = layout.hit_test(local_x, local_y) {
@@ -887,7 +950,7 @@ fn describe_event(event: &UiEvent) -> (&'static str, Option<WidgetId>) {
 /// calls painting in the same frame (the Code/Data body and the event
 /// log both go through this) never mint the same id twice.
 fn draw_text_block(backend: &mut dyn Backend, rect: Rect, prefix: &str, text: &str) {
-    let lh = backend.line_height();
+    let lh = chrome_strip_height(backend, |s| s.status_bar_height);
     if rect.height <= 0.0 || rect.width <= 0.0 {
         return;
     }
@@ -908,11 +971,7 @@ fn draw_text_block(backend: &mut dyn Backend, rect: Rect, prefix: &str, text: &s
             }],
             right_segments: vec![],
         };
-        backend.draw_status_bar_interactive(
-            Rect::new(rect.x, y, rect.width, lh),
-            &bar,
-            &InteractionState::new(),
-        );
+        backend.draw_dyn(Rect::new(rect.x, y, rect.width, lh), &bar, &());
     }
 }
 
@@ -932,7 +991,7 @@ fn draw_event_log(backend: &mut dyn Backend, rect: Rect, log: &[String]) {
             timestamp: None,
         })
         .collect();
-    backend.draw_text_display(rect, &td);
+    backend.draw_dyn(rect, &td, &());
 }
 
 /// Which variant column (if any) contains `x`, for an equal-width picker
@@ -988,16 +1047,14 @@ fn draw_variant_picker(backend: &mut dyn Backend, rect: Rect, variants: &[&str],
             }],
             right_segments: vec![],
         };
-        backend.draw_status_bar_interactive(
-            Rect::new(
-                rect.x + i as f32 * col_width,
-                rect.y,
-                col_width,
-                rect.height,
-            ),
-            &bar,
-            &InteractionState::new(),
+        let col_rect = Rect::new(
+            rect.x + i as f32 * col_width,
+            rect.y,
+            col_width,
+            rect.height,
         );
+        backend.draw_dyn(col_rect, &bar, &());
+        backend.register_zone(variant_zone_id(i), col_rect);
     }
 }
 
@@ -1124,7 +1181,7 @@ mod tests {
         assert_eq!(app.selected, Some(0));
 
         let mut backend = quadraui::testing::RecordingBackend::new();
-        let layout = AppShellLayout {
+        let layout = ShellLayout {
             window_bounds: Rect::new(0.0, 0.0, 80.0, 24.0),
             title_bar_bounds: None,
             activity_bar_bounds: Rect::new(0.0, 0.0, 3.0, 24.0),
@@ -1139,19 +1196,26 @@ mod tests {
 
         // Must not panic, and must actually paint something for the
         // picker row (the two variant columns) plus the demo's own empty
-        // body — `draw_status_bar_interactive` (recorded as
-        // `"draw_status_bar"`, see `RecordingBackend`'s impl) is the one
-        // call both go through. At least 2 calls: one per variant column
-        // (`draw_variant_picker` loops `variants.len()` times).
+        // body — each is a `StatusBar` painted through the widget
+        // contract, so it lands in the frame's painted-widget record. At
+        // least 2: one per variant column (`draw_variant_picker` loops
+        // `variants.len()` times).
+        quadraui::primitive::clear_painted_widgets();
         app.render_content(&mut backend, &layout);
-        let status_bar_calls = backend
-            .calls
-            .iter()
-            .filter(|c| **c == "draw_status_bar")
-            .count();
+        let status_bars = quadraui::primitive::with_painted_widgets(|painted| {
+            painted
+                .iter()
+                .filter(|w| {
+                    w.layout
+                        .downcast_ref::<quadraui::primitives::status_bar::StatusBarPrimitiveLayout>(
+                        )
+                        .is_some()
+                })
+                .count()
+        });
         assert!(
-            status_bar_calls >= 2,
-            "expected at least 2 draw_status_bar calls (one per variant column), got {status_bar_calls}: {:?}",
+            status_bars >= 2,
+            "expected at least 2 painted status bars (one per variant column), got {status_bars}: {:?}",
             backend.calls
         );
     }

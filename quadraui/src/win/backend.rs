@@ -9,8 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    Backend, BackendError, EditorPaintResult, PlatformServices, PointerShape, ServiceResult,
-    WindowControl,
+    Backend, BackendError, PlatformServices, PointerShape, ServiceResult, WindowControl,
 };
 use crate::dispatch::{DoubleClickDetector, DragState, TextRegion};
 use crate::event::{Point, Rect, UiEvent, Viewport};
@@ -18,58 +17,21 @@ use crate::event::{Point, Rect, UiEvent, Viewport};
 use crate::generic_font::GenericFamily;
 use crate::modal_stack::ModalStack;
 use crate::paint_surface::PaintSurface;
-use crate::primitives::activity_bar::ActivityBarRowHit;
-use crate::primitives::button::{Button, ButtonLayout};
-use crate::primitives::command_center::{CommandCenter, CommandCenterHit, CommandCenterLayout};
-use crate::primitives::completions::{Completions, CompletionsLayout};
-use crate::primitives::context_menu::{ContextMenu, ContextMenuLayout};
-use crate::primitives::dialog::{Dialog, DialogLayout};
-use crate::primitives::editor::Editor;
-use crate::primitives::find_replace::FindReplacePanel;
-use crate::primitives::form::{Form, FormLayout};
-use crate::primitives::menu_bar::{MenuBar, MenuBarLayout};
-// Only referenced (as a bare name) inside `draw_form`'s
-// `target_os = "windows"` arm, which pattern-matches
-// `ToolbarButton::Action`/`ToolbarButton::Label` directly — every other
-// `ToolbarButton` use in this file goes through
-// `crate::primitives::toolbar::measure_button`'s inferred closure
-// parameter, which needs no import of its own.
-use crate::primitives::message_list::MessageList;
-use crate::primitives::multi_section_view::{
-    MsvLayoutMetrics, MultiSectionView, MultiSectionViewLayout,
-};
-// `Panel` is `#[deprecated]` (use `SidebarPanel` + `Toolbar` instead);
-// `WinBackend::draw_panel`/`panel_layout` are this type's own plumbing.
-#[allow(deprecated)]
-use crate::primitives::panel::{Panel, PanelLayout};
-use crate::primitives::progress::{ProgressBar, ProgressBarLayout};
-use crate::primitives::radio_group::{
-    RadioGroup, RadioGroupLayout, RadioOption, RadioOptionMeasure,
-};
-use crate::primitives::rich_text_popup::{RichTextPopup, RichTextPopupLayout};
-use crate::primitives::scrollbar::Scrollbar;
-use crate::primitives::spinner::{Spinner, SpinnerLayout};
-use crate::primitives::split::{Split, SplitLayout};
-use crate::primitives::status_bar::{StatusBarHit, StatusBarLayout};
-use crate::primitives::switch::{Switch, SwitchLayout};
-#[cfg(target_os = "windows")]
+// Only named by the Windows tests below.
+#[cfg(all(test, target_os = "windows"))]
 use crate::primitives::toolbar::ToolbarButton;
-// `TabBarHits` is `#[deprecated]` — the `Backend` trait still returns it
-// alongside newer `TabBarLayout`-returning counterparts. The import needs
-// the same allow every use site below does.
-#[allow(deprecated)]
-use crate::primitives::tab_bar::TabBarHits;
-use crate::primitives::text_display::{TextDisplayLayout, TextDisplayLineMeasure};
-use crate::primitives::toast::{ToastOverlay, ToastStackLayout};
-use crate::primitives::tooltip::{Tooltip, TooltipLayout};
-use crate::primitives::tree::TreeViewLayout;
 use crate::types::WidgetId;
-use crate::{
-    Accelerator, AcceleratorId, ActivityBar, Key, ListView, Modifiers, Palette, StatusBar, TabBar,
-    TabBarLayout, TabChrome, Terminal, TextDisplay, TooltipChrome, TreeView, UserPayload,
-};
-#[cfg(target_os = "windows")]
-use crate::{FieldKind, Theme};
+use crate::{Accelerator, AcceleratorId, Key, Modifiers, UserPayload};
+// `ActivityBar`, `MenuBar`, `StatusBar` and `TabBar` are only named by
+// `#[cfg(test)]` code below — each paints through its widget contract, not a
+// method on this backend. `ContextMenu` is named only by the Windows-host
+// tests.
+#[cfg(all(test, target_os = "windows"))]
+use crate::ContextMenu;
+#[cfg(all(test, target_os = "windows"))]
+use crate::Theme;
+#[cfg(test)]
+use crate::{ActivityBar, MenuBar, StatusBar, TabBar};
 // `AcceleratorScope` is only referenced by `#[cfg(test)]` code below.
 // Gate the import so a non-test build doesn't flag it as unused.
 #[cfg(test)]
@@ -87,8 +49,7 @@ use super::services::WinPlatformServices;
 // `WinBackend::new()` starts in (on *any* platform) and the state
 // `end_frame` drops back to after a device-lost `EndDraw` failure, so a
 // live Windows host hit the same panic a Linux `cargo test --features
-// win` run does. `nominal_text_width`/`NominalTextMeasure` give every
-// such site a plausible, finite substitute (`char_width` per character,
+// win` run does. `nominal_text_width` gives every such site a plausible, finite substitute (`char_width` per character,
 // no real glyph metrics) instead — real widths resume automatically once
 // a surface exists.
 fn nominal_text_width(text: &str, char_width: f32) -> f32 {
@@ -145,44 +106,6 @@ fn focus_ring_band_overlaps(rect: Rect, stroke_width: f32, overlay: Rect) -> boo
     [top, bottom, left, right]
         .into_iter()
         .any(|band| rects_overlap(band, overlay))
-}
-
-/// [`crate::primitives::layout_metrics::TextMeasure`] impl backed by
-/// [`nominal_text_width`] for `*_layout` fallbacks that need a
-/// `&dyn TextMeasure` rather than a bare width.
-struct NominalTextMeasure {
-    char_width: f32,
-}
-
-impl crate::primitives::layout_metrics::TextMeasure for NominalTextMeasure {
-    fn width_of(&self, text: &str) -> f32 {
-        nominal_text_width(text, self.char_width)
-    }
-}
-
-/// [`super::status_bar::StatusMeasure`] impl backed by
-/// [`nominal_text_width`] — `bold` is ignored, a known gap in the
-/// nominal fallback (see `super::status_bar::StatusMeasure`'s doc for why
-/// bold-awareness needs its own trait).
-impl super::status_bar::StatusMeasure for NominalTextMeasure {
-    fn width_of(&self, text: &str, _bold: bool) -> f32 {
-        nominal_text_width(text, self.char_width)
-    }
-}
-
-/// [`super::spinner::SpinnerMeasureSource`] impl backed by
-/// [`nominal_text_width`] for the width and a fixed `line_height` for the
-/// height (`DWrite::measure_text` isn't available yet) — matches the
-/// pre-#1078 `win_spinner_nominal_layout`'s behaviour exactly.
-struct NominalSpinnerMeasure {
-    char_width: f32,
-    line_height: f32,
-}
-
-impl super::spinner::SpinnerMeasureSource for NominalSpinnerMeasure {
-    fn measure(&self, text: &str) -> (f32, f32) {
-        (nominal_text_width(text, self.char_width), self.line_height)
-    }
 }
 
 // ─── Direct2D bootstrap ─────────────────────────────────────────────────
@@ -349,6 +272,8 @@ struct Surface {
     /// starts from an empty cache — see `super::text`'s `Brush cache`
     /// section for how paint helpers reach it.
     brushes: BrushCache,
+    /// Decoded images bound to `target`, dropped with it like `brushes`.
+    images: crate::image_cache::ImageCache<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
 }
 
 /// Position tolerance, in DIPs, for [`WinBackend::fold_double_click`]'s
@@ -397,6 +322,14 @@ pub(crate) const WM_QUADRAUI_TRAY_CALLBACK: u32 = 0x8000 + 2;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const FRAME_TIMER_ID: usize = 3;
 
+/// # Before a surface is attached
+///
+/// `self.surface`/`self.dwrite` are always populated together by
+/// [`Self::attach_surface`]/`attach_headless`, so a standalone
+/// `WinBackend` no window has attached to yet has neither. Every
+/// rasteriser then paints nothing and every layout query falls back to
+/// [`nominal_text_width`] instead of panicking; the next real attach
+/// resumes painting.
 pub struct WinBackend {
     viewport: Viewport,
     /// `Rc<RefCell<>>` (not a plain field) so [`Backend::modal_stack_handle`]
@@ -422,8 +355,8 @@ pub struct WinBackend {
     /// field.
     core: crate::backend_core::BackendCore,
     /// `WidgetId` of the [`ActivityBar`] that declared
-    /// `is_keyboard_focused = true` during the most recent
-    /// [`Backend::draw_activity_bar`] call, or `None` if no bar is focused.
+    /// `is_keyboard_focused = true` in the most recently painted frame
+    /// (set by [`Backend::end_frame`]), or `None` if no bar is focused.
     /// Read by `win::run::dispatch_event` to redirect a `KeyPressed` into
     /// `UiEvent::ActivityBar(...)` instead of reaching `AppLogic::handle`
     /// as a raw key — the Win-GUI twin of `GtkBackend`/`MacBackend`'s
@@ -449,17 +382,6 @@ pub struct WinBackend {
     services: WinPlatformServices,
     current_line_height: f32,
     current_char_width: f32,
-    /// Editor vertical scrollbar column width set through
-    /// [`Backend::set_editor_v_scrollbar_width`]; `None` = one
-    /// `current_char_width` wide.
-    editor_v_scrollbar_w: Option<f32>,
-    /// [`crate::backend::Backend::minimap_scale`]'s backing field — read by
-    /// [`Backend::draw_minimap`]/[`Backend::minimap_layout`] to resolve the
-    /// row pitch and per-column width. Defaults to
-    /// [`crate::primitives::minimap::MinimapScale::One`], so a host that
-    /// never calls [`Backend::set_minimap_scale`] sees no behaviour change.
-    /// Not `target_os`-gated: `MinimapScale` has no WinAPI dependency.
-    minimap_scale: crate::primitives::minimap::MinimapScale,
     /// DPI ratio (`GetDpiForWindow(hwnd) / 96.0`). Mirrored into
     /// `viewport.scale` on every attach/resize/`WM_DPICHANGED` so
     /// `Backend::viewport()` and this field never drift. Kept as its own
@@ -674,7 +596,7 @@ pub struct WinBackend {
     text_runs: Vec<crate::testing::TextRun>,
     /// Mirrors `TuiBackend::nerd_fonts_enabled` / `GtkBackend::nerd_fonts_enabled`
     /// / `MacBackend::nerd_fonts_enabled`. Picks `Icon::glyph` vs `Icon::fallback`
-    /// in `draw_tree`. Set via [`Backend::set_nerd_fonts`]; defaults to `true`
+    /// in `TreeView`'s paint. Set via [`Backend::set_nerd_fonts`]; defaults to `true`
     /// on this backend. Not `target_os`-gated: the flag itself has no WinAPI
     /// dependency, same rationale as `current_pointer_shape` — only the
     /// DirectWrite paint call that reads it needs a real host.
@@ -684,12 +606,13 @@ pub struct WinBackend {
     /// itself has no WinAPI dependency, same rationale as `current_pointer_shape`
     /// — only the `EndDraw` call that would populate it needs a real host.
     last_error: Option<BackendError>,
-    /// Single owner of keyboard focus — see
-    /// [`crate::focus`]'s module doc. Mutated only by the shared
-    /// Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]
-    /// via [`crate::runtime::PreprocessBackend::focus_manager_mut`];
-    /// read elsewhere via [`Backend::focus_manager`].
-    focus: crate::focus::FocusManager,
+    /// Single owner of keyboard focus — see [`crate::focus`]'s module
+    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
+    /// and by the shared Tab/Shift+Tab intercept in
+    /// [`crate::runtime::preprocess_event`] via
+    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
+    /// elsewhere via [`Backend::focus_tree`].
+    focus_tree: crate::focus::FocusTree,
     /// Thread-safe inbox for [`crate::UiEvent::User`] payloads — see
     /// [`crate::runtime::UserEventQueue`]'s doc. Not `target_os`-gated: the
     /// queue has no WinAPI dependency, same rationale as `events` above; only
@@ -766,6 +689,17 @@ pub struct WinBackend {
     /// Win-GUI twin of `MacBackend::scroll_fade_clock_override`. `None`
     /// (the default) uses real wall-clock time, as a live app does.
     scroll_fade_clock_override: Option<std::time::Instant>,
+    /// Opt-in retention of the frame this backend last painted, handed
+    /// out by [`Backend::frame_capture`] and read by
+    /// [`Backend::last_frame`]. Disabled and empty by default, so a live
+    /// app that never opts in never pays for the clone
+    /// [`crate::frame::ScreenLayout::draw`] would otherwise build. Mirrors
+    /// `TuiBackend::frame_capture`/`GtkBackend::frame_capture`/
+    /// `MacBackend::frame_capture` exactly — see `crate::frame`'s module
+    /// doc, "Live-frame capture for accessibility". Not `target_os`-gated:
+    /// a plain value with no WinAPI dependency, same rationale as
+    /// `zones`/`user_events` above.
+    frame_capture: crate::frame::FrameCapture,
 }
 
 impl WinBackend {
@@ -806,8 +740,6 @@ impl WinBackend {
             services: WinPlatformServices::new(),
             current_line_height: 16.0,
             current_char_width: 8.0,
-            editor_v_scrollbar_w: None,
-            minimap_scale: crate::primitives::minimap::MinimapScale::default(),
             #[cfg(target_os = "windows")]
             dpi_scale: 1.0,
             #[cfg(target_os = "windows")]
@@ -849,7 +781,7 @@ impl WinBackend {
             text_runs: Vec::new(),
             nerd_fonts_enabled: true,
             last_error: None,
-            focus: crate::focus::FocusManager::new(),
+            focus_tree: crate::focus::FocusTree::new(),
             user_events: crate::runtime::UserEventQueue::new(),
             zones: Vec::new(),
             overlay_bounds_this_frame: Vec::new(),
@@ -857,6 +789,7 @@ impl WinBackend {
             caret_blink: crate::caret_blink::CaretBlinkState::default(),
             scroll_fade_last_interaction: Some(std::time::Instant::now()),
             scroll_fade_clock_override: None,
+            frame_capture: crate::frame::FrameCapture::default(),
         }
     }
 
@@ -984,45 +917,17 @@ impl WinBackend {
             .unwrap_or_else(std::time::Instant::now)
     }
 
-    /// Opacity multiplier [`Backend::draw_scrollbar`] paints the track
+    /// Opacity multiplier the overlay scrollbars paint the track
     /// and thumb at: `0.0` if [`Self::scroll_last_interaction`] has been
     /// explicitly cleared to `None`, otherwise
     /// [`idle_fade_opacity`](crate::primitives::scrollbar::idle_fade_opacity)
     /// sampled at [`Self::fade_now`]. Mirrors `MacBackend::scrollbar_fade_opacity`.
-    ///
-    /// Only read from [`Backend::draw_scrollbar`]'s `target_os =
-    /// "windows"` painted path (`self.surface` itself is `cfg`-gated to
-    /// that target) — see [`Self::drain_user_events`]'s doc for why that
-    /// reads as dead code on a non-Windows `cargo check` and isn't.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The contract [`crate::Scrollbar`] reads it through
+    /// [`PaintSurface::surface_overlay_scrollbar_opacity`].
     fn scrollbar_fade_opacity(&self) -> f32 {
         match self.scroll_fade_last_interaction {
             Some(last) => crate::primitives::scrollbar::idle_fade_opacity(last, self.fade_now()),
             None => 0.0,
-        }
-    }
-
-    /// Resolve the row pitch `draw_list`/`draw_tree`/`draw_data_table`
-    /// lay their rows out at: `Style::row_height` on a pixel backend
-    /// (`candidate_line_height > 1.0`), floored at the font's own line
-    /// height so a chrome font taller than the token isn't clipped — see
-    /// `MacBackend::resolved_row_height`'s identical rationale.
-    fn resolved_row_height(&self, candidate_line_height: f32) -> f32 {
-        if candidate_line_height > 1.0 {
-            candidate_line_height.max(self.current_style.row_height)
-        } else {
-            candidate_line_height
-        }
-    }
-
-    /// Resolve a `SidebarPanel`'s default toolbar-header slot height —
-    /// same shape as [`Self::resolved_row_height`], for `Style::toolbar_height`
-    /// instead of `Style::row_height`.
-    fn resolved_toolbar_height(&self, candidate_line_height: f32) -> f32 {
-        if candidate_line_height > 1.0 {
-            candidate_line_height.max(self.current_style.toolbar_height)
-        } else {
-            candidate_line_height
         }
     }
 
@@ -1083,6 +988,7 @@ impl WinBackend {
             factory: Some(factory),
             target: RenderTarget::Hwnd(target),
             brushes: new_brush_cache(),
+            images: Default::default(),
         });
         self.hwnd = Some(hwnd);
         // Keep the waker's live mirror in sync — see `Self::hwnd_raw`'s doc
@@ -1176,6 +1082,7 @@ impl WinBackend {
             factory: None,
             target: RenderTarget::Dc(target),
             brushes: new_brush_cache(),
+            images: Default::default(),
         });
 
         // Same DirectWrite bootstrap as `attach_surface` — text formats
@@ -1250,6 +1157,7 @@ impl WinBackend {
                 factory: None,
                 target: RenderTarget::Dc(target),
                 brushes: new_brush_cache(),
+                images: Default::default(),
             });
             return Ok(());
         }
@@ -1270,10 +1178,9 @@ impl WinBackend {
     /// reach a `WinBackend` at all — can reproduce this state directly.
     /// [`super::testing::WinDriver::drop_surface`] is this method's only
     /// caller, and exists to close exactly that gap: before it, the only
-    /// way any test (in-crate or down) could observe
-    /// [`Backend::draw_minimap`]'s (or any other `draw_*`'s)
-    /// `painted: false` fallback was to never attach a surface in the
-    /// first place (`draw_minimap_with_no_surface_reports_unpainted_and_agrees_with_minimap_layout`,
+    /// way any test (in-crate or down) could observe a `draw_*`'s
+    /// surface-less fallback was to never attach a surface in the
+    /// first place (`minimap_with_no_surface_resolves_the_same_layout_as_its_query`,
     /// below) — proving the fallback on a backend that *had* a surface
     /// and then lost it (the actual, narrower reported bug) was
     /// impossible from outside this file. `self.hwnd`/`self.headless_target`
@@ -1333,9 +1240,8 @@ impl WinBackend {
     // ── ActivityBar keyboard focus ────────────────────────────────────
 
     /// `WidgetId` of the [`ActivityBar`] that declared
-    /// `is_keyboard_focused = true` during the most recent
-    /// [`Backend::draw_activity_bar`] call, or `None` if no bar is
-    /// focused. Read by `win::run::dispatch_event` — see
+    /// `is_keyboard_focused = true` in the most recently painted frame, or
+    /// `None` if no bar is focused. Read by `win::run::dispatch_event` — see
     /// `focused_activity_bar`'s field doc for the full contract. Not
     /// `target_os`-gated: the field itself is a plain `Option<WidgetId>`
     /// with no Direct2D dependency, so this reads correctly even before
@@ -1431,9 +1337,9 @@ impl WinBackend {
     /// Reserved [`WidgetId`] a host registers (via [`Backend::register_zone`])
     /// for the drawn title-bar band it wants Windows to treat as a native
     /// caption — the drag-to-move / double-click-to-maximize row. Matches
-    /// [`crate::compose::app_shell::AppShell`]'s own `"app-shell:title-bar"`
-    /// zone id, so a host built on `AppShell` gets [`Self::nc_hit_test`]
-    /// for free; a bespoke host (one that doesn't use `AppShell`) opts in
+    /// [`crate::compose::app_shell::ShellView`]'s own `"app-shell:title-bar"`
+    /// zone id, so a host built on `ShellView` gets [`Self::nc_hit_test`]
+    /// for free; a bespoke host (one that doesn't use `ShellView`) opts in
     /// with one `register_zone` call of its own each frame.
     pub const TITLE_BAR_DRAG_ZONE: &'static str = "app-shell:title-bar";
 
@@ -1454,14 +1360,18 @@ impl WinBackend {
     ///   why no `begin_window_drag`/`begin_window_resize` call is needed
     ///   here).
     /// - `Some(false)` — the point is in the band but also inside another
-    ///   registered zone strictly smaller than the band (a button, the
-    ///   command-centre search box, or any other interactive widget a
-    ///   host paints into the row) — report `HTCLIENT` instead, so the
-    ///   click reaches that widget as an ordinary `UiEvent::MouseDown`
-    ///   rather than being swallowed by the OS move/maximize gesture.
+    ///   registered zone strictly smaller than the band (a button, or any
+    ///   other interactive widget a host paints into the row), or inside
+    ///   an addressable sub-part of a widget-contract widget painted this
+    ///   frame (a command center's arrows and search box, recorded by
+    ///   [`crate::DrawsPrimitives::draw_dyn`] into
+    ///   [`crate::primitive::PaintedWidgets`]) — report `HTCLIENT`
+    ///   instead, so the click reaches that widget as an ordinary
+    ///   `UiEvent::MouseDown` rather than being swallowed by the OS
+    ///   move/maximize gesture.
     ///
     /// Zones whose bounds are *not* strictly smaller than the band (e.g.
-    /// `AppShell`'s own `"app-shell:window"` whole-window zone, which
+    /// `ShellView`'s own `"app-shell:window"` whole-window zone, which
     /// necessarily contains every point in the band too) are never
     /// treated as an exclusion — otherwise every point in the band would
     /// read as "covered by another zone" and this would always answer
@@ -1481,83 +1391,22 @@ impl WinBackend {
             z.id.as_str() != Self::TITLE_BAR_DRAG_ZONE
                 && z.bounds.contains(point)
                 && z.bounds.width * z.bounds.height < band_area
+        }) || crate::primitive::with_painted_widgets(|painted| {
+            painted
+                .iter()
+                .any(|w| w.sub_regions.iter().any(|(r, _)| r.contains(point)))
         });
         Some(!excluded)
     }
 
     // ── Band-content zone registration ──────────────────────────────────
     //
-    // These three helpers register zones at the one place each widget's real
+    // These helpers register zones at the one place each widget's real
     // screen bounds are known: right after its `draw_*` call. Called
     // unconditionally — a zone outside the band is simply never found by
     // `nc_hit_test`'s `band.bounds.contains(point)` check, so this is harmless
-    // for the common case and mirrors how `AppShell::render` already registers
+    // for the common case and mirrors how `ShellView::render` already registers
     // every activity-bar item's zone regardless of position.
-
-    /// Register one zone per clickable [`MenuBarLayout`] item — the
-    /// File/Edit/... labels in the drawn menu row. See the section doc
-    /// above.
-    fn register_menu_bar_item_zones(&mut self, layout: &MenuBarLayout) {
-        for item in &layout.visible_items {
-            if item.clickable {
-                self.register_zone(item.id, item.bounds);
-            }
-        }
-    }
-
-    /// Register one zone per clickable [`StatusBarLayout`] segment — the
-    /// vimcode inline minimize/maximize/close buttons are ordinary
-    /// `action_id`-bearing status-bar segments drawn into the title-bar
-    /// band. See the section doc above.
-    ///
-    /// Unlike [`Self::register_menu_bar_item_zones`]/
-    /// [`Self::register_command_center_zones`], `StatusBar::layout`/
-    /// `layout_padded` (`primitives/status_bar.rs`) returns bounds in
-    /// **bar-local** coordinates — origin `(0, 0)` at the bar's own
-    /// top-left, by design (see `compose::status_bar_interaction::
-    /// StatusBarInteraction::hit_test`, which subtracts the bar's own
-    /// `x`/`y` from an incoming click position for exactly this reason).
-    /// `rect` is the same absolute `Rect` the caller passed into
-    /// `draw_status_bar_interactive`, so every `bounds` here must be
-    /// translated by `rect.x`/`rect.y` before being handed to
-    /// `register_zone`, which — like `nc_hit_test`'s `z.bounds.contains`
-    /// check — compares against absolute, window-space coordinates
-    fn register_status_bar_segment_zones(&mut self, rect: Rect, layout: &StatusBarLayout) {
-        for (bounds, hit) in &layout.hit_regions {
-            if let StatusBarHit::Segment(id) = hit {
-                self.register_zone(
-                    *id,
-                    Rect::new(
-                        rect.x + bounds.x,
-                        rect.y + bounds.y,
-                        bounds.width,
-                        bounds.height,
-                    ),
-                );
-            }
-        }
-    }
-
-    /// Register a zone for each present [`CommandCenterLayout`] hit
-    /// region (back/forward nav arrows, the search box) — the
-    /// command-centre strip the issue names explicitly. `CommandCenterHit`
-    /// carries no `WidgetId` of its own, so each zone is keyed off `cc`'s
-    /// id with a fixed suffix, mirroring `"titlebar:minimize-button"`-style
-    /// synthetic ids already used by this file's unit tests below.
-    fn register_command_center_zones(&mut self, cc_id: &WidgetId, layout: &CommandCenterLayout) {
-        for (bounds, hit) in &layout.hit_regions {
-            let suffix = match hit {
-                CommandCenterHit::Back => "back",
-                CommandCenterHit::Forward => "forward",
-                CommandCenterHit::SearchBox => "search",
-                CommandCenterHit::Bar | CommandCenterHit::Outside => continue,
-            };
-            self.register_zone(
-                WidgetId::new(format!("{}:{}", cc_id.as_str(), suffix)),
-                *bounds,
-            );
-        }
-    }
 
     // ── Paint-time text-run recording ───────────────────────────────────
 
@@ -1616,19 +1465,8 @@ impl WinBackend {
     // Thin delegation onto `self.caret_blink` — see that field's doc for
     // the full `CARET_BLINK_TIMER_ID` wiring in `super::run`.
 
-    /// Whether the `MultiSectionView` aux-row caret should currently
-    /// paint — read by [`super::multi_section_view::draw_multi_section_view`]
-    /// via [`Self::draw_multi_section_view`].
-    ///
-    /// `#[allow(dead_code)]`: this method's only non-test callers —
-    /// [`Self::draw_multi_section_view`]'s `target_os = "windows"` arm and
-    /// `mod win32`'s `WM_TIMER` handler — are both windows-gated, so on a
-    /// non-Windows host (`cargo check --features win` on the
-    /// `ubuntu-latest` CI leg) it has no caller outside this file's own
-    /// `#[cfg(test)]` module and would trip `-D warnings`' dead-code lint
-    /// there despite being genuinely used on the `windows-latest` leg —
-    /// same rationale as `win::run::dispatch_event`'s identical allow.
-    #[allow(dead_code)]
+    /// Current blink phase. Only this file's tests read it.
+    #[cfg(test)]
     pub(crate) fn caret_visible(&self) -> bool {
         self.caret_blink.visible()
     }
@@ -1638,8 +1476,9 @@ impl WinBackend {
     /// `true` when the phase flipped, telling the caller to invalidate
     /// the window.
     ///
-    /// `#[allow(dead_code)]`: see [`Self::caret_visible`]'s doc — this
-    /// method's only non-test caller is windows-gated too.
+    /// `#[allow(dead_code)]`: this method's only non-test caller is
+    /// windows-gated, so a non-Windows `--features win` build has no
+    /// caller outside this file's tests.
     #[allow(dead_code)]
     pub(crate) fn tick_caret_blink(&mut self, now: Instant) -> bool {
         self.caret_blink.tick(now)
@@ -1648,8 +1487,9 @@ impl WinBackend {
     /// The configured caret-blink period — the interval `super::run`
     /// arms `CARET_BLINK_TIMER_ID` at.
     ///
-    /// `#[allow(dead_code)]`: see [`Self::caret_visible`]'s doc — this
-    /// method's only non-test caller is windows-gated too.
+    /// `#[allow(dead_code)]`: this method's only non-test caller is
+    /// windows-gated, so a non-Windows `--features win` build has no
+    /// caller outside this file's tests.
     #[allow(dead_code)]
     pub(crate) fn caret_blink_period(&self) -> Duration {
         self.caret_blink.period()
@@ -1886,10 +1726,6 @@ impl crate::runtime::PreprocessBackend for WinBackend {
         self.focused_activity_bar_id()
     }
 
-    fn focus_manager_mut(&mut self) -> &mut crate::focus::FocusManager {
-        &mut self.focus
-    }
-
     fn match_keypress(
         &self,
         key: &crate::Key,
@@ -1900,6 +1736,18 @@ impl crate::runtime::PreprocessBackend for WinBackend {
 
     fn fold_double_click(&mut self, ev: UiEvent) -> UiEvent {
         self.fold_double_click(ev)
+    }
+
+    /// Wires `WinBackend` onto the widget-contract routing engine via its
+    /// embedded [`crate::backend_core::BackendCore`] — see
+    /// [`crate::runtime::PreprocessBackend::widget_routing_mut`]'s doc for
+    /// what overriding the trait's `None` default opts into.
+    fn widget_routing_mut(&mut self) -> Option<&mut crate::widget_state::WidgetRoutingState> {
+        Some(self.core.widget_routing_mut())
+    }
+
+    fn focus_tree_mut(&mut self) -> &mut crate::focus::FocusTree {
+        &mut self.focus_tree
     }
 }
 
@@ -1912,10 +1760,17 @@ impl Backend for WinBackend {
         self.viewport
     }
 
+    fn cell_grid(&self) -> bool {
+        // Direct2D draws in device-independent pixels on a continuous
+        // render target: `viewport` is in DIPs, scaled by the window's DPI,
+        // not in whole terminal cells.
+        false
+    }
+
     fn begin_frame(&mut self, viewport: Viewport) {
         self.viewport = viewport;
-        // Clear the focused activity bar — re-set by `draw_activity_bar`
-        // during this frame's render pass if still focused. Same
+        // Clear the focused activity bar — re-set by `end_frame` if this
+        // frame paints it focused again. Same
         // lifecycle as `GtkBackend`/`MacBackend`'s `focused_activity_bar`
         self.focused_activity_bar = None;
         // Clear per-frame text regions so stale registrations from the
@@ -1981,6 +1836,9 @@ impl Backend for WinBackend {
     }
 
     fn end_frame(&mut self) {
+        // The rail that holds keyboard focus is whichever activity bar this
+        // frame painted with `is_keyboard_focused` set.
+        self.focused_activity_bar = crate::primitives::activity_bar::painted_keyboard_focused_bar();
         // Drain the sink `begin_frame` installed, if recording was on —
         // see that method's doc for why this needs no closure-based frame
         // scope the way GTK/macOS's `enter_frame_scope` does.
@@ -2054,7 +1912,7 @@ impl Backend for WinBackend {
         self.current_style
     }
 
-    /// Store the nerd-fonts flag so `draw_tree` paints `Icon::glyph`
+    /// Store the nerd-fonts flag so `TreeView`'s paint paints `Icon::glyph`
     /// instead of always falling back to `Icon::fallback`.
     /// Mirrors `TuiBackend::set_nerd_fonts`/`GtkBackend::set_nerd_fonts`/
     /// `MacBackend::set_nerd_fonts` — see [`Backend::set_nerd_fonts`]'s
@@ -2453,12 +2311,20 @@ impl Backend for WinBackend {
         self.drag_state.clone()
     }
 
-    fn focus_manager(&self) -> &crate::focus::FocusManager {
-        &self.focus
+    fn focus_tree(&self) -> &crate::focus::FocusTree {
+        &self.focus_tree
     }
 
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
-        self.focus.set_focus(id)
+        self.focus_tree.set_focus(id.map(|id| (id, None)))
+    }
+
+    fn frame_capture(&mut self) -> Option<&mut crate::frame::FrameCapture> {
+        Some(&mut self.frame_capture)
+    }
+
+    fn last_frame(&self) -> Option<&crate::frame::OwnedFrame> {
+        self.frame_capture.last_frame()
     }
 
     /// Strokes the generic tab-stop focus-ring convention around `rect`.
@@ -2621,8 +2487,8 @@ impl Backend for WinBackend {
     /// `text_selection` is declared `true`: `register_text_region`/
     /// `cancel_text_selection_drag` are both overridden, backed by the
     /// same `crate::text_selection::TextSelectionState` `GtkBackend`/
-    /// `TuiBackend` embed, so `panel.drag_select_copy` (which
-    /// `requires: ["text_selection"]`) now runs instead of skipping.
+    /// `TuiBackend` embed, so a conformance scenario requiring
+    /// `"text_selection"` now runs instead of skipping.
     fn backend_caps(&self) -> crate::backend::BackendCaps {
         // A genuine struct literal (not `let mut caps = ...; caps.field =
         // true;`), matching every other backend's `backend_caps` shape —
@@ -2660,7 +2526,7 @@ impl Backend for WinBackend {
             // `text_selection`: `register_text_region` and
             // `cancel_text_selection_drag` are both overridden, backed by the
             // shared `crate::text_selection::TextSelectionState` GTK/TUI also
-            // embed — `panel.drag_select_copy` (which `requires: ["text_selection"]`)
+            // embed — a conformance scenario requiring `"text_selection"`
             // now runs instead of skipping.
             crate::backend::BackendCaps {
                 file_dialogs: true,
@@ -2711,7 +2577,7 @@ impl Backend for WinBackend {
                 // the native caption back. So Win-GUI now matches `GtkBackend`/
                 // `TuiBackend`: no `Backend` override at all, taking the trait's
                 // no-op default — `install_menu_bar` callers get a painted in-window
-                // `MenuBar` (`draw_menu_bar`) instead. Left `false` rather than
+                // `MenuBar` widget instead. Left `false` rather than
                 // declared and unprovable — the honesty check requires *no*
                 // `install_menu_bar`/`show_context_menu` override to back a `false`
                 // here, which holds: this backend has neither.
@@ -2793,21 +2659,6 @@ impl Backend for WinBackend {
         self.current_char_width
     }
 
-    /// The tree's real painted row pitch: [`Self::resolved_row_height`]
-    /// run through the same
-    /// [`crate::primitives::layout_metrics::tree_row_pitch`] formula
-    /// [`Self::draw_tree`]/[`Self::draw_tree_with_state`] paint rows
-    /// at — not [`Self::line_height`] (`current_line_height` raw), which
-    /// disagrees with that painted pitch whenever a host sets
-    /// [`crate::style::Style::row_height`] above the chrome font's own
-    /// line height. Mirrors `MacBackend::tree_scroll_row_height`.
-    fn tree_scroll_row_height(&self, tree: &TreeView) -> f32 {
-        crate::primitives::layout_metrics::tree_row_pitch(
-            tree,
-            self.resolved_row_height(self.current_line_height) as f64,
-        ) as f32
-    }
-
     /// Forwards to [`Self::set_current_line_height`] — the
     /// `Backend`-trait-object-reachable twin of that inherent method, the
     /// Win-GUI counterpart of `GtkBackend`'s / `MacBackend`'s overrides of
@@ -2822,21 +2673,6 @@ impl Backend for WinBackend {
         WinBackend::set_current_char_width(self, char_width);
     }
 
-    /// Same value as [`Self::char_width`] (the *editor* font's advance)
-    /// even though [`Self::draw_list`] (`super::list::draw_list`) now
-    /// paints row text through `self.chrome_dwrite` — this
-    /// backend has no `chrome_char_width` field of its own to report
-    /// instead (unlike `GtkBackend::current_chrome_char_width`, a real
-    /// per-frame Pango re-measurement of `ui_font`). A consumer budgeting
-    /// `ListView` row width against this value may therefore get a
-    /// slightly wrong estimate when the chrome and editor fonts differ
-    /// in advance width; adding a real `chrome_char_width` field
-    /// (mirroring GTK's) is tracked separately, unchanged by this
-    /// issue.
-    fn list_char_width(&self) -> f32 {
-        self.current_char_width
-    }
-
     /// Real DirectWrite measurement via `DWrite::measure_text` against
     /// `chrome_dwrite`/`dwrite` — the same per-role handle
     /// [`Self::surface_draw_text_run_with_role`] already resolves,
@@ -2845,17 +2681,18 @@ impl Backend for WinBackend {
     /// attached (`dwrite`/`chrome_dwrite` both still `None`, e.g. an app
     /// measuring a `Dialog` before the first frame), falls back to a
     /// `current_char_width`-scaled estimate — the same "degrade, don't
-    /// panic" convention [`Self::draw_tree`]'s own doc describes for the
+    /// panic" convention the [`WinBackend`] "Before a surface is attached" doc describes for the
     /// pre-attach window on this backend.
     fn measure_text(&self, text: &str, role: crate::FontRole) -> (f32, f32) {
         #[cfg(target_os = "windows")]
         {
             let dwrite = match role {
-                crate::FontRole::Chrome => self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()),
                 crate::FontRole::Editor => self.dwrite.as_ref(),
+                _ => self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()),
             };
             if let Some(dwrite) = dwrite {
-                if let Ok((w, h)) = dwrite.measure_text(text) {
+                let bold = role == crate::FontRole::ChromeBold;
+                if let Ok((w, h)) = dwrite.measure_text_styled(text, bold) {
                     return (w, h);
                 }
             }
@@ -2900,3048 +2737,6 @@ impl Backend for WinBackend {
         {
             let _ = (family, size_pt);
         }
-    }
-
-    // ─── Drawing ──────────────────────────────────────────────────────
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::tree` once a
-    /// surface is attached. See [`Self::draw_status_bar`]'s doc for the
-    /// "surface not attached yet" fallback posture. `draw_tree` returns
-    /// `()` per the trait (unlike the chrome rasterisers) — hosts get
-    /// hit-test data from [`Self::tree_layout`] instead.
-    ///
-    /// `Tree` is `ChromePrimitive::Tree` — row labels/badges/
-    /// chevrons are chrome, not editor content, same "whole-primitive
-    /// font swap, `line_height` stays at the editor's own metrics" shape
-    /// `MacBackend::draw_tree`/`GtkBackend::draw_tree` already ship —
-    /// paints through `chrome_dwrite`, falling back to the
-    /// editor `dwrite` handle if no live chrome one exists yet (same
-    /// "degrade, don't panic" convention as
-    /// `surface_draw_text_run_with_role`).
-    fn draw_tree(&mut self, rect: Rect, tree: &TreeView) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::tree::draw_tree(
-                &surface.target,
-                dwrite,
-                rect,
-                tree,
-                self.resolved_row_height(self.current_line_height),
-                self.nerd_fonts_enabled,
-                &self.current_theme,
-                &self.current_style,
-            );
-            return;
-        }
-        // No surface/DWrite yet (fresh backend, device lost, or a
-        // non-Windows host, where this module never compiles) — paint
-        // nothing rather than panic; the next real
-        // `attach_surface`/`attach_headless` resumes painting.
-        let _ = (rect, tree);
-    }
-
-    /// [`Self::draw_tree`], plus hover/press row tinting, a
-    /// focus-visible ring, and — when `state.scroll_px` is `Some` — a
-    /// pixel-precise scroll position instead of only
-    /// [`TreeView::scroll_offset`]'s whole-row value, via
-    /// [`super::tree::draw_tree_with_state`]. `state.scroll_px: None`
-    /// paints pixel-identically to [`Self::draw_tree`].
-    fn draw_tree_with_state(
-        &mut self,
-        rect: Rect,
-        tree: &TreeView,
-        state: &crate::primitives::tree::TreePaintState,
-        focus_ring_visible: bool,
-    ) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::tree::draw_tree_with_state(
-                &surface.target,
-                dwrite,
-                rect,
-                tree,
-                self.resolved_row_height(self.current_line_height),
-                self.nerd_fonts_enabled,
-                &self.current_theme,
-                &self.current_style,
-                state,
-                focus_ring_visible,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, tree, state, focus_ring_visible);
-    }
-
-    /// see [`Self::draw_tree`]'s doc. `List` is
-    /// `ChromePrimitive::List` — see `draw_tree`'s note for the
-    /// font-swap shape.
-    fn draw_list(&mut self, rect: Rect, list: &ListView) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::list::draw_list(
-                &surface.target,
-                dwrite,
-                rect,
-                list,
-                self.resolved_row_height(self.current_line_height),
-                &self.current_style,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, list);
-    }
-
-    /// [`Self::draw_list`], plus hover/press row tinting, a
-    /// focus-visible ring, and — when `state.scroll_px` is `Some` — a
-    /// pixel-precise scroll position instead of only
-    /// [`ListView::scroll_offset`]'s whole-row value, via
-    /// [`super::list::draw_list_with_state`]. `state.scroll_px: None`
-    /// paints pixel-identically to [`Self::draw_list`].
-    fn draw_list_with_state(
-        &mut self,
-        rect: Rect,
-        list: &ListView,
-        state: &crate::primitives::list::ListPaintState,
-        focus_ring_visible: bool,
-    ) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::list::draw_list_with_state(
-                &surface.target,
-                dwrite,
-                rect,
-                list,
-                self.resolved_row_height(self.current_line_height),
-                &self.current_style,
-                state,
-                focus_ring_visible,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, list, state, focus_ring_visible);
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    /// `DataTable` is not `ChromePrimitive`/`EditorClassPrimitive`-listed
-    /// — it's chrome by the `crate::font_role` module's default (see that
-    /// module's doc) — so this passes `chrome_dwrite`, falling back to
-    /// the editor `dwrite` handle if no live chrome one exists yet, same
-    /// "degrade, don't panic" convention as
-    /// `Self::surface_draw_text_run_with_role`. [`super::data_table::draw_data_table`]
-    /// builds its own [`super::surface::D2dSurface`] adapter from
-    /// whichever `dwrite` is passed in here rather than reaching
-    /// `WinBackend`'s own [`PaintSurface`] impl, so inverting that impl's
-    /// default alone would not have fixed this call site.
-    fn draw_data_table(
-        &mut self,
-        rect: Rect,
-        table: &crate::DataTable,
-        hovered_idx: Option<usize>,
-    ) -> crate::DataTableLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::data_table::draw_data_table(
-                &surface.target,
-                dwrite,
-                rect,
-                table,
-                self.resolved_row_height(self.current_line_height),
-                hovered_idx,
-            );
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `data_table_layout` falls back to, and paint
-        // nothing. `hovered_idx` only affects painting, so
-        // it's unused on this path.
-        let _ = hovered_idx;
-        super::data_table::win_data_table_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            table,
-            self.resolved_row_height(self.current_line_height),
-        )
-    }
-
-    /// [`Self::draw_data_table`], but honouring an optional
-    /// [`crate::primitives::data_table::DataTableGlyphs`] override for the
-    /// sort-direction glyphs — `glyphs: None` reproduces
-    /// [`Self::draw_data_table`] exactly.
-    fn draw_data_table_with_glyphs(
-        &mut self,
-        rect: Rect,
-        table: &crate::DataTable,
-        hovered_idx: Option<usize>,
-        glyphs: Option<&crate::primitives::data_table::DataTableGlyphs>,
-    ) -> crate::DataTableLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::data_table::draw_data_table_with_glyphs(
-                &surface.target,
-                dwrite,
-                rect,
-                table,
-                self.resolved_row_height(self.current_line_height),
-                hovered_idx,
-                glyphs,
-                self.nerd_fonts_enabled,
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = glyphs;
-        self.draw_data_table(rect, table, hovered_idx)
-    }
-
-    /// [`Self::draw_data_table`], plus — when `state.scroll_px` is
-    /// `Some` — a pixel-precise scroll position instead of only
-    /// [`crate::DataTable::scroll_offset`]'s whole-row value, via
-    /// [`super::data_table::draw_data_table_with_state`].
-    /// `state.scroll_px: None` paints pixel-identically to
-    /// [`Self::draw_data_table`].
-    fn draw_data_table_with_state(
-        &mut self,
-        rect: Rect,
-        table: &crate::DataTable,
-        state: &crate::primitives::data_table::DataTablePaintState,
-    ) -> crate::DataTableLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::data_table::draw_data_table_with_state(
-                &surface.target,
-                dwrite,
-                rect,
-                table,
-                self.resolved_row_height(self.current_line_height),
-                state,
-            );
-        }
-        // No surface/DWrite yet — see `Self::draw_data_table`'s doc for
-        // the same fallback; only `state.hovered_idx` affects the
-        // no-paint layout this falls back to.
-        self.draw_data_table(rect, table, state.hovered_idx)
-    }
-
-    /// Pure measurement — only needs `self.dwrite`, not a live
-    /// render target. See [`Self::status_bar_layout`]'s doc. Prefers
-    /// `chrome_dwrite`, matching [`Self::draw_data_table`]'s paint font
-    /// — both must resolve the same handle or column widths measured
-    /// here would disagree with what the paint actually fits.
-    fn data_table_layout(&self, rect: Rect, table: &crate::DataTable) -> crate::DataTableLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::data_table::win_data_table_layout(
-                dwrite,
-                rect,
-                table,
-                self.resolved_row_height(self.current_line_height),
-            );
-        }
-        super::data_table::win_data_table_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            table,
-            self.resolved_row_height(self.current_line_height),
-        )
-    }
-
-    /// GTK's twin (`GtkBackend::list_hscrollbar`) builds the
-    /// `Scrollbar` directly from `self.current_char_width` rather than
-    /// delegating to [`ListView::hscrollbar`] — that primitive method
-    /// treats `max_content_width` as already being in the caller's
-    /// native unit (correct for TUI's 1-char-per-cell grid, wrong for a
-    /// pixel backend where chars must first be scaled by char width).
-    /// Cross-platform: no Direct2D/DirectWrite call needed, so this
-    /// compiles (and is exercised by `cargo check --features win`) on
-    /// every host, not just `target_os = "windows"`.
-    fn list_hscrollbar(&self, rect: Rect, list: &ListView) -> Option<crate::Scrollbar> {
-        let char_w = self.current_char_width;
-        let max_w_chars = list.max_content_width? as f32;
-        let content_px = max_w_chars * char_w;
-        let border_inset = if list.bordered { char_w } else { 0.0 };
-        let visible_px = (rect.width - 2.0 * border_inset).max(0.0);
-        if content_px <= visible_px {
-            return None;
-        }
-        // Row pitch must match `draw_list`'s own (`resolved_row_height`),
-        // or the thumb geometry drifts from the rows it tracks.
-        let row_h = self.resolved_row_height(self.current_line_height);
-        let track = crate::primitives::list::hscrollbar_track(rect, list.bordered, char_w, row_h);
-        Some(crate::Scrollbar::horizontal(
-            list.id,
-            track,
-            list.h_scroll as f32 * char_w,
-            content_px,
-            visible_px,
-            row_h,
-        ))
-    }
-
-    /// `vscrollbar_with_track_width` deals purely in row counts/row-height
-    /// plus an explicit track width, so unlike [`Self::list_hscrollbar`] the
-    /// primitive's own geometry method is unit-correct for every backend —
-    /// see [`ListView::vscrollbar_with_track_width`]. `scrollbar_width` sets
-    /// the track's column width so this hit-test agrees exactly with what
-    /// the shared painter paints.
-    fn list_vscrollbar(&self, rect: Rect, list: &ListView) -> Option<crate::Scrollbar> {
-        list.vscrollbar_with_track_width(
-            rect,
-            self.resolved_row_height(self.current_line_height),
-            self.current_style.scrollbar_width,
-        )
-    }
-
-    fn list_layout(&self, rect: Rect, list: &ListView) -> crate::ListViewLayout {
-        // `win_list_layout` is pure geometry — no Direct2D/DirectWrite type
-        // in its signature — so it can be called directly instead of being
-        // duplicated inline here.
-        super::list::win_list_layout(
-            list,
-            rect,
-            self.resolved_row_height(self.current_line_height),
-            self.current_char_width,
-        )
-    }
-
-    /// See [`Self::draw_tree`]'s doc.
-    ///
-    /// Shared field-kind painting lives in
-    /// [`crate::primitives::form::paint`] now — see that fn's doc for
-    /// why `FieldKind::Toolbar` is painted here instead (as plain
-    /// per-button text, matching this backend's behaviour —
-    /// `win::toolbar`'s full chrome isn't wired into `Form` fields; see
-    /// `win::form`'s module doc), after `paint` releases its exclusive
-    /// borrow of `self`.
-    fn draw_form(&mut self, rect: Rect, form: &Form) {
-        #[cfg(target_os = "windows")]
-        if self.dwrite.is_some() && self.surface.is_some() {
-            // `Form` is chrome, not editor content (it's not in
-            // `crate::font_role::EditorClassPrimitive::ALL`) — prefer
-            // `chrome_dwrite`, falling back to the editor `dwrite` handle
-            // if no live chrome one exists yet, same "degrade, don't
-            // panic" convention as `Self::surface_draw_text_run_with_role`.
-            // `crate::primitives::form::paint` below paints through
-            // `self` (now chrome-resolving by default — see
-            // `impl PaintSurface for WinBackend`'s doc), so this layout
-            // must measure against the same handle or field widths would
-            // disagree with what the paint actually fits.
-            let dwrite = self
-                .chrome_dwrite
-                .as_ref()
-                .or(self.dwrite.as_ref())
-                .expect("checked Some by the `if` guard above");
-            let flayout =
-                super::form::win_form_layout(dwrite, rect, form, self.current_line_height);
-            let theme = Theme::default();
-            let origin = Point::new(rect.x, rect.y);
-            crate::primitives::form::paint(form, &flayout, self, &theme, origin);
-
-            // A toolbar button's label is chrome too — read through
-            // `chrome_dwrite` (falling back to `dwrite`) directly rather
-            // than the inherent `Self::measure_text`/`Self::draw_text`
-            // helpers, which always resolve the editor handle. Hoisted
-            // above the loop (rather than re-derived per `vf`): the `if`
-            // guard above already proved both `self.surface` and
-            // `self.dwrite` are `Some` for the whole method body, so
-            // re-checking per-iteration can never actually fail.
-            let surface = self
-                .surface
-                .as_ref()
-                .expect("checked Some by the `if` guard above");
-            let dwrite = self
-                .chrome_dwrite
-                .as_ref()
-                .or(self.dwrite.as_ref())
-                .expect("checked Some by the `if` guard above");
-            let line_height = self.current_line_height;
-            let char_width = self.current_char_width;
-
-            for vf in &flayout.visible_fields {
-                let Some(field) = form.fields.get(vf.field_idx) else {
-                    continue;
-                };
-                let FieldKind::Toolbar(toolbar) = &field.kind else {
-                    continue;
-                };
-                let field_fg = if field.disabled {
-                    theme.muted_fg
-                } else {
-                    theme.foreground
-                };
-                for (item_id, item_rect) in &vf.item_bounds {
-                    let btn = toolbar.buttons.iter().find_map(|b| {
-                        super::form::toolbar_item(&field.id, b)
-                            .filter(|(id, _)| id == item_id)
-                            .map(|_| b)
-                    });
-                    let r = Rect::new(
-                        origin.x + item_rect.x,
-                        origin.y + item_rect.y,
-                        item_rect.width,
-                        item_rect.height,
-                    );
-                    // Degrade to the same nominal char-width estimate
-                    // every other font-role call site in this impl falls
-                    // back to on a measurement failure (see
-                    // `Self::surface_measure_text`'s doc) rather than a
-                    // zero size, which would collapse the label to a
-                    // zero-width paint instead of a plausible guess.
-                    match btn {
-                        Some(ToolbarButton::Action { label, enabled, .. }) => {
-                            let fg = if *enabled { field_fg } else { theme.muted_fg };
-                            let (tw, th) = dwrite.measure_text(label).unwrap_or_else(|_| {
-                                (nominal_text_width(label, char_width), line_height)
-                            });
-                            let ty = r.y + (r.height - th) / 2.0;
-                            let _ = dwrite.draw_text(
-                                &surface.target,
-                                label,
-                                Rect::new(r.x, ty, tw, th),
-                                fg,
-                            );
-                        }
-                        Some(ToolbarButton::Label { text, fg }) => {
-                            let color = fg.unwrap_or(field_fg);
-                            let (tw, th) = dwrite.measure_text(text).unwrap_or_else(|_| {
-                                (nominal_text_width(text, char_width), line_height)
-                            });
-                            let ty = r.y + (r.height - th) / 2.0;
-                            let _ = dwrite.draw_text(
-                                &surface.target,
-                                text,
-                                Rect::new(r.x, ty, tw, th),
-                                color,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, form);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::palette` once a
-    /// surface is attached. See [`Self::draw_status_bar`]'s doc for the
-    /// "surface not attached yet" fallback posture.
-    fn draw_palette(&mut self, rect: Rect, palette: &Palette) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            // `Palette` is chrome by the `crate::font_role` module's
-            // default (not `EditorClassPrimitive`-listed) — prefer
-            // `chrome_dwrite`, falling back to the editor `dwrite`
-            // handle, same "degrade, don't panic" convention as
-            // `Self::surface_draw_text_run_with_role`. `win::palette`
-            // builds its own adapter from whichever handle is passed in
-            // here rather than reaching `WinBackend`'s own
-            // [`PaintSurface`] impl.
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            let line_height = self.current_line_height;
-            if rect.width < 20.0 || rect.height < line_height * 4.0 {
-                return;
-            }
-            let theme = crate::theme::Theme::default();
-            let style = self.style();
-            let (palette_layout, rows_h) = crate::primitives::palette::native_surface_paint::layout(
-                rect.width,
-                rect.height,
-                palette,
-                line_height,
-            );
-            // Calls the shared paint directly (rather than
-            // through `super::palette::draw_palette`, whose public
-            // signature stays additive-only and so cannot take a live
-            // `&Style`) so this live backend path honours
-            // `Self::set_style` overrides.
-            let mut surf = super::surface::D2dSurface {
-                target: &surface.target,
-                dwrite: Some(dwrite),
-            };
-            crate::primitives::palette::native_surface_paint::paint(
-                palette,
-                rect,
-                &palette_layout,
-                rows_h,
-                line_height,
-                self.nerd_fonts_enabled,
-                &mut surf,
-                &theme,
-                &style,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, palette);
-    }
-
-    /// Pure geometry — needs no live surface, unlike
-    /// [`Self::draw_palette`], so this doesn't gate on one being attached.
-    /// `win::palette` itself is Windows-only (real `Direct2D`/`DirectWrite`
-    /// types), same `#[cfg(target_os = "windows")]` split every other
-    /// method on this impl uses to stay a type-check-only stub elsewhere —
-    /// so this calls the shared, target-agnostic
-    /// [`crate::primitives::palette::native_surface_paint::layout`]
-    /// directly rather than reaching into that Windows-only
-    /// module.
-    fn palette_layout(&self, rect: Rect, palette: &Palette) -> crate::PaletteLayout {
-        crate::primitives::palette::native_surface_paint::layout(
-            rect.width,
-            rect.height,
-            palette,
-            self.current_line_height,
-        )
-        .0
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    fn draw_settings_chrome(
-        &mut self,
-        rect: Rect,
-        header_text: &str,
-        query: &str,
-        placeholder: &str,
-        active: bool,
-    ) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            // The settings header/search box is chrome — same
-            // `chrome_dwrite`-preferring swap as `Self::draw_palette`.
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::form::draw_settings_chrome(
-                &surface.target,
-                dwrite,
-                rect,
-                self.current_line_height,
-                header_text,
-                query,
-                placeholder,
-                active,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, header_text, query, placeholder, active);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::status_bar`
-    /// once a surface is attached. Falls back to
-    /// [`super::status_bar::win_status_bar_layout`] with a
-    /// [`NominalTextMeasure`] otherwise —
-    /// `self.surface`/`self.dwrite` are always populated together by
-    /// [`Self::attach_surface`], so that only happens for a standalone
-    /// `WinBackend` no window has ever attached to yet.
-    ///
-    /// `StatusBar` is `ChromePrimitive::StatusBar` — the segment
-    /// text is chrome, not editor content, so this paints through
-    /// [`ChromeSurface`] (routes text through `chrome_dwrite`, falling
-    /// back to the editor `dwrite` handle) rather than `self` directly
-    /// (which would paint through `self.dwrite`, the *editor* font, via
-    /// `WinBackend`'s own [`PaintSurface`] impl) — mirrors
-    /// `MacBackend::status_bar_paint_scaled`'s identical `ChromeSurface`
-    /// switch.
-    fn draw_status_bar_interactive(
-        &mut self,
-        rect: Rect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-    ) -> StatusBarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let mut surface = ChromeSurface { backend: self };
-            let layout = crate::primitives::status_bar::native_surface_paint::paint(
-                bar,
-                &mut surface,
-                &theme,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                hovered_id,
-                pressed_id,
-            );
-            // A status-bar segment drawn inside the AppShell
-            // title-bar band (e.g. vimcode's inline minimize/maximize/
-            // close buttons) needs its own `register_zone` entry — see
-            // `Self::nc_hit_test`'s doc — or the whole band keeps
-            // reading as `HTCAPTION` and the OS swallows the click
-            // before it ever reaches the segment as a `MouseDown`.
-            // Harmless outside the band: `nc_hit_test` only treats a
-            // zone as an exclusion when it falls inside the registered
-            // `TITLE_BAR_DRAG_ZONE`.
-            self.register_status_bar_segment_zones(rect, &layout);
-            return layout;
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `status_bar_layout` falls back to, and paint
-        // nothing. `hovered_id`/`pressed_id` only affect
-        // painting, so they're unused on this path.
-        let _ = (hovered_id, pressed_id);
-        let layout = super::status_bar::win_status_bar_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-        );
-        self.register_status_bar_segment_zones(rect, &layout);
-        layout
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarHits {
-        // Icon-less bars are the empty-sidecar case of the icon path (see
-        // `crate::Backend::draw_tab_bar_icons`'s doc) — one paint loop to
-        // keep in sync, same as `GtkBackend`/`TuiBackend`.
-        self.draw_tab_bar_icons(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// `TabBarLayout`-returning counterpart to [`Self::draw_tab_bar`].
-    fn draw_tab_bar_layout(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        self.draw_tab_bar_icons_layout(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    ///
-    /// `TabBar` is `ChromePrimitive::TabBar` — see
-    /// [`Self::draw_tree`]'s note for the font-swap shape. The
-    /// no-paint [`Self::tab_bar_layout_icons`] twin swaps the same way,
-    /// so hit-testing agrees with what this paints.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_icons(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarHits {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::tab_bar::draw_tab_bar_icons(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                icons,
-                hovered_close_tab,
-                &self.current_theme,
-                &self.current_style,
-            );
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `tab_bar_layout_icons` falls back to, and
-        // paint nothing. `hovered_close_tab` only affects
-        // painting, so it's unused on this path.
-        let _ = hovered_close_tab;
-        super::tab_bar::win_tab_bar_layout_icons(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-            icons,
-            &self.current_style,
-        )
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture. `TabBarLayout`-returning
-    /// counterpart to [`Self::draw_tab_bar_icons`] above.
-    fn draw_tab_bar_icons_layout(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::tab_bar::draw_tab_bar_icons_layout(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                icons,
-                hovered_close_tab,
-                &self.current_theme,
-                &self.current_style,
-            );
-        }
-        // See `draw_tab_bar_icons`'s doc.
-        let _ = hovered_close_tab;
-        super::tab_bar::win_tab_bar_native_layout_icons(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-            icons,
-            &self.current_style,
-        )
-    }
-
-    /// [`Self::draw_tab_bar_icons`], but honouring an optional
-    /// [`crate::primitives::tab_bar::TabBarGlyphs`] override for the
-    /// close/dirty mark — `glyphs: None` reproduces
-    /// [`Self::draw_tab_bar_icons`] exactly. `chrome.active_frame` is
-    /// unused: the Windows rasteriser has no bracket-chrome support (see
-    /// `super::tab_bar`'s module doc), matching the trait default's own
-    /// posture of ignoring that knob on backends without it.
-    /// `chrome.focused_index` *is* honoured: it paints a focus-visible
-    /// ring on the named tab — see
-    /// [`super::tab_bar::draw_tab_bar_icons_with_glyphs`]'s "Focus-visible
-    /// ring" doc for the geometry.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_chrome_and_glyphs(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-        glyphs: Option<&crate::primitives::tab_bar::TabBarGlyphs>,
-    ) -> TabBarHits {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::tab_bar::draw_tab_bar_icons_with_glyphs(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                &[],
-                hovered_close_tab,
-                &self.current_theme,
-                &self.current_style,
-                glyphs,
-                self.nerd_fonts_enabled,
-                None,
-                None,
-                chrome.focused_index,
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = (chrome, glyphs);
-        self.draw_tab_bar_icons(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// Trait-level entry point the gallery and `quadraui-binding-core`'s
-    /// render path actually call (`draw_tab_bar_with_chrome_layout`'s
-    /// `TabBarHits`-returning sibling) — delegates to
-    /// [`Self::draw_tab_bar_with_chrome_and_glyphs`] with `glyphs: None`
-    /// so `chrome.focused_index`'s ring paints from this entry point
-    /// too, not only from the `_and_glyphs` spelling.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_chrome(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-    ) -> TabBarHits {
-        self.draw_tab_bar_with_chrome_and_glyphs(rect, bar, hovered_close_tab, chrome, None)
-    }
-
-    /// `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar_with_chrome`] — the twin
-    /// `quadraui-binding-core`'s `render.rs` actually calls
-    /// (`TabChrome::default().with_focused_index(tabs.focused_index)`).
-    /// Paints through [`super::tab_bar::draw_tab_bar_icons_layout_with_state`]
-    /// directly, honouring `chrome.focused_index`, even though the ring
-    /// it paints plays no part in the returned [`TabBarLayout`].
-    fn draw_tab_bar_with_chrome_layout(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-    ) -> TabBarLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::tab_bar::draw_tab_bar_icons_layout_with_state(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                &[],
-                hovered_close_tab,
-                &self.current_theme,
-                &self.current_style,
-                None,
-                None,
-                chrome.focused_index,
-            );
-        }
-        // See `Self::draw_tab_bar_icons`'s doc for the same fallback.
-        #[cfg(not(target_os = "windows"))]
-        let _ = chrome;
-        self.draw_tab_bar_icons_layout(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// [`Self::draw_tab_bar_icons`], plus `hovered_tab`/`pressed_tab`
-    /// indices naming the whole tab (not its close glyph) the mouse is
-    /// over/held down on. Paints a tinted background behind the hovered
-    /// or pressed tab — see
-    /// [`super::tab_bar::paint_tab_bar_icons_from_layout`]'s doc for the
-    /// `Theme::list_hover_bg`/`list_pressed_bg` derivation — rather than
-    /// only tinting the close glyph the way [`Self::draw_tab_bar`]
-    /// already does.
-    ///
-    /// Calls [`super::tab_bar::draw_tab_bar_icons_with_glyphs`] directly
-    /// (icon-less, glyph-less) instead of widening
-    /// [`Self::draw_tab_bar_icons`]'s own signature — the same choice
-    /// [`Self::draw_tab_bar_with_chrome_and_glyphs`] above already makes
-    /// to reach the same painter.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_state(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> TabBarHits {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::tab_bar::draw_tab_bar_icons_with_glyphs(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                &[],
-                hovered_close_tab,
-                &self.current_theme,
-                &self.current_style,
-                None,
-                self.nerd_fonts_enabled,
-                hovered_tab,
-                pressed_tab,
-                None,
-            );
-        }
-        // No surface/DWrite yet — `hovered_tab`/`pressed_tab` only
-        // affect painting, so they're unused on this layout-only path.
-        // See `Self::draw_tab_bar_icons`'s doc for the same fallback.
-        let _ = (hovered_tab, pressed_tab);
-        self.draw_tab_bar_icons(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar_with_state`] — the twin the
-    /// `quadraui-binding-core` paint path can actually reach, since it
-    /// calls `draw_tab_bar_layout`, never the deprecated `draw_tab_bar`.
-    /// Same hover/pressed tint as [`Self::draw_tab_bar_with_state`]; only
-    /// the returned type differs.
-    fn draw_tab_bar_layout_with_state(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> TabBarLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::tab_bar::draw_tab_bar_icons_layout_with_state(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                &[],
-                hovered_close_tab,
-                &self.current_theme,
-                &self.current_style,
-                hovered_tab,
-                pressed_tab,
-                None,
-            );
-        }
-        // See `Self::draw_tab_bar_icons`'s doc for the same fallback.
-        let _ = (hovered_tab, pressed_tab);
-        self.draw_tab_bar_icons_layout(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    ///
-    /// `ActivityBar` is `ChromePrimitive::ActivityBar` — see
-    /// [`Self::draw_tree`]'s note for the font-swap shape.
-    fn draw_activity_bar(
-        &mut self,
-        rect: Rect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-    ) -> Vec<ActivityBarRowHit> {
-        // Track keyboard focus so `win::run::dispatch_event` can redirect
-        // the next `KeyPressed` into this bar — same contract
-        // `GtkBackend`/`MacBackend::draw_activity_bar` implement. Runs
-        // regardless of whether a surface is attached yet.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::activity_bar::draw_activity_bar(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                hovered_idx,
-                &self.current_theme,
-            );
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) hit
-        // list via `activity_bar_layout` and paint nothing.
-        // `hovered_idx` only affects painting, so it's unused on this
-        // path.
-        let _ = hovered_idx;
-        self.activity_bar_layout(rect, bar)
-    }
-
-    /// Pure measurement — only needs `self.dwrite`, not a live
-    /// render target, so this works as soon as a surface has ever been
-    /// attached (DirectWrite handles outlive device loss; see
-    /// `Self::ensure_surface`'s docs).
-    ///
-    /// measures with `chrome_dwrite` (falling back to `dwrite`),
-    /// matching [`Self::draw_status_bar_interactive`]'s paint font — a
-    /// no-paint caller (hit-testing without repainting) must resolve the
-    /// same segment widths the paint path produced, same contract
-    /// `GtkBackend::status_bar_layout`'s `ui_font` swap documents.
-    fn status_bar_layout(&self, rect: Rect, bar: &StatusBar) -> StatusBarLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::status_bar::win_status_bar_layout(dwrite, rect, bar);
-        }
-        super::status_bar::win_status_bar_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-        )
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout(&self, rect: Rect, bar: &TabBar) -> TabBarHits {
-        self.tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    /// `TabBarLayout`-returning counterpart to [`Self::tab_bar_layout`].
-    fn resolve_tab_bar_layout(&self, rect: Rect, bar: &TabBar) -> TabBarLayout {
-        self.resolve_tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    /// See [`Self::status_bar_layout`]'s doc for why this only needs
-    /// `self.dwrite`; see that method's doc for why this prefers
-    /// `chrome_dwrite` — must agree with [`Self::draw_tab_bar_icons`]'s
-    /// paint font.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_icons(
-        &self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> TabBarHits {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::tab_bar::win_tab_bar_layout_icons(
-                dwrite,
-                rect,
-                bar,
-                icons,
-                &self.current_style,
-            );
-        }
-        super::tab_bar::win_tab_bar_layout_icons(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-            icons,
-            &self.current_style,
-        )
-    }
-
-    /// See [`Self::status_bar_layout`]'s doc for why this only needs
-    /// `self.dwrite`. `TabBarLayout`-returning counterpart to
-    /// [`Self::tab_bar_layout_icons`] above; see that method's doc for
-    /// why this prefers `chrome_dwrite`.
-    fn resolve_tab_bar_layout_icons(
-        &self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> TabBarLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::tab_bar::win_tab_bar_native_layout_icons(
-                dwrite,
-                rect,
-                bar,
-                icons,
-                &self.current_style,
-            );
-        }
-        super::tab_bar::win_tab_bar_native_layout_icons(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-            icons,
-            &self.current_style,
-        )
-    }
-
-    /// Activity-bar layout needs no measurer at all (uniform
-    /// `ACTIVITY_ROW_DIP` row height), so unlike its siblings this
-    /// doesn't even need `self.dwrite` — only kept behind the
-    /// `target_os = "windows"` gate for consistency with every other
-    /// method in this file.
-    fn activity_bar_layout(&self, rect: Rect, bar: &ActivityBar) -> Vec<ActivityBarRowHit> {
-        // Pure geometry (uniform `ACTIVITY_ROW_DIP` row height, no measurer
-        // at all) — this is computed directly instead of reaching into the
-        // Windows-only module. `ACTIVITY_ROW_DIP`'s value (48.0) matches the
-        // module's per `PRIMITIVE_RULES.md`#713.
-        const ACTIVITY_ROW_DIP: f32 = 48.0;
-        bar.layout(rect.width, rect.height, ACTIVITY_ROW_DIP)
-            .visible_items
-            .into_iter()
-            .map(|vi| {
-                let item = match vi.side {
-                    crate::primitives::activity_bar::ActivitySide::Top => {
-                        &bar.top_items[vi.item_idx]
-                    }
-                    crate::primitives::activity_bar::ActivitySide::Bottom => {
-                        &bar.bottom_items[vi.item_idx]
-                    }
-                };
-                ActivityBarRowHit {
-                    y_start: vi.bounds.y,
-                    y_end: vi.bounds.y + vi.bounds.height,
-                    id: item.id,
-                    tooltip: item.tooltip.clone(),
-                }
-            })
-            .collect()
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::terminal` once a
-    /// surface is attached. Mirrors `GtkBackend::draw_terminal`'s
-    /// scrollbar handling (subtract the gutter from the cell area, paint
-    /// cells, then paint the scrollbar over the freed strip) but skips
-    /// the dirty-row cache — see `win::terminal`'s module doc for why
-    /// that's a deliberate follow-up. See [`Self::draw_status_bar`]'s
-    /// doc for the "surface not attached yet" fallback posture.
-    /// Shared cell-grid painting lives in
-    /// [`crate::primitives::terminal::paint`] now — see that fn's doc
-    /// for the divergences (per-cell bold/italic/underline styling)
-    /// resolved while unifying `gtk::terminal::draw_terminal_cells`,
-    /// `macos::terminal::draw_terminal_cells` and
-    /// `win::terminal::draw_terminal_cells` into one implementation.
-    fn draw_terminal(&mut self, rect: Rect, term: &Terminal) {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let lh = self.current_line_height;
-            let cw = self.current_char_width;
-            let theme = self.current_theme;
-
-            let sb_width = match &term.scrollbar {
-                Some(sb) => sb.width.map(|w| w as f32).unwrap_or(8.0),
-                None => 0.0,
-            };
-            let cell_area_w = (rect.width - sb_width).max(0.0);
-
-            // The terminal is editor-class — paint through
-            // `EditorSurface` so its cell glyphs keep painting in the
-            // editor font even though `WinBackend`'s own `PaintSurface`
-            // impl now defaults to `chrome_dwrite` (see that impl's
-            // doc).
-            let mut surface = EditorSurface { backend: self };
-            crate::primitives::terminal::paint(
-                term,
-                &mut surface,
-                &theme,
-                rect.x,
-                rect.y,
-                cell_area_w,
-                rect.height,
-                lh,
-                cw,
-                None,
-            );
-
-            if let Some(ref sb_state) = term.scrollbar {
-                let sb = crate::primitives::scrollbar::Scrollbar::vertical(
-                    term.id,
-                    Rect::new(rect.x + cell_area_w, rect.y, sb_width, rect.height),
-                    sb_state.effective_scroll_offset() as f32,
-                    sb_state.total_lines as f32,
-                    sb_state.visible_lines as f32,
-                    lh,
-                );
-                crate::primitives::scrollbar::native_surface_paint::paint(&sb, self, &theme);
-            }
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, term);
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture. `Terminal` paints no text, so
-    /// unlike most of that method's siblings this doesn't need
-    /// `self.dwrite`.
-    fn draw_terminal_divider(&mut self, rect: Rect) {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let theme = self.current_theme;
-            crate::primitives::terminal::paint_divider(self, rect.x, rect.y, rect.height, &theme);
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = rect;
-    }
-
-    /// See [`Backend::draw_solid_fill`]'s doc — a pixel backend
-    /// can honor `rect` exactly via `PaintSurface::surface_fill_rect`,
-    /// which already degrades to a no-op when no surface is attached
-    /// (see its own doc), so this can call it unconditionally — same
-    /// shape as [`Self::draw_focus_ring`] above.
-    fn draw_solid_fill(&mut self, rect: Rect, color: crate::Color) {
-        self.surface_fill_rect(rect, color);
-        self.register_zone(WidgetId::new("chrome:solid-fill"), rect);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::text_display`
-    /// once a surface is attached. See [`Self::draw_status_bar`]'s doc
-    /// for the "surface not attached yet" fallback posture.
-    ///
-    /// Shared text-display painting lives in
-    /// [`crate::primitives::text_display::paint`] now — see that fn's
-    /// doc for the divergence (this backend's `StyledSpan::bold`
-    /// support, dropped since `PaintSurface` has no weight parameter)
-    /// resolved while unifying `gtk::text_display::draw_text_display`,
-    /// `macos::text_display::draw_text_display` and
-    /// `win::text_display::draw_text_display` into one implementation.
-    fn draw_text_display(&mut self, rect: Rect, td: &TextDisplay) {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let theme = self.current_theme;
-            let line_height = self.current_line_height;
-            let char_width = self.current_char_width;
-            // The text display is editor-class — see the matching
-            // comment on `Self::draw_terminal` / `EditorSurface`'s own
-            // doc.
-            let mut surface = EditorSurface { backend: self };
-            crate::primitives::text_display::paint(
-                td,
-                rect,
-                &mut surface,
-                &theme,
-                line_height,
-                char_width,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, td);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::command_line`
-    /// once a surface is attached. See [`Self::draw_status_bar`]'s doc
-    /// for the "surface not attached yet" fallback posture.
-    fn draw_command_line(
-        &mut self,
-        rect: Rect,
-        cmd: &crate::primitives::command_line::CommandLine,
-    ) {
-        self.draw_command_line_selection(rect, cmd, None);
-    }
-
-    /// Real selection-highlight paint via the shared
-    /// `primitives::command_line::native_surface_paint::paint`. See
-    /// `win::command_line`'s module doc. Same "surface not attached yet"
-    /// degrade-to-no-op posture as before.
-    fn draw_command_line_selection(
-        &mut self,
-        rect: Rect,
-        cmd: &crate::primitives::command_line::CommandLine,
-        selection: Option<(usize, usize)>,
-    ) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            super::command_line::draw_command_line_selection(
-                &surface.target,
-                dwrite,
-                rect,
-                cmd,
-                &self.current_theme,
-                self.current_char_width,
-                selection,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, cmd, selection);
-    }
-
-    /// Pure measurement — only needs `current_char_width`, not a
-    /// live render target or `self.dwrite` (mirrors
-    /// `Self::text_display_layout`'s doc for why this only needs the
-    /// `target_os = "windows"` gate every method in this file shares). No
-    /// `return` in the `windows` arm — see [`Self::activity_bar_layout`]'s
-    /// doc for why.
-    fn command_line_layout(
-        &self,
-        rect: Rect,
-        cmd: &crate::primitives::command_line::CommandLine,
-    ) -> crate::primitives::command_line::CommandLineLayout {
-        // Pure measurement (only `current_char_width`, no `self.dwrite`)
-        // — computed directly rather than reaching into the Windows-only
-        // `super::command_line` module.
-        cmd.layout(
-            rect,
-            crate::primitives::command_line::CommandLineMeasure::new(self.current_char_width),
-        )
-    }
-
-    /// Pure measurement — only needs `line_height`, not a live
-    /// render target or `self.dwrite` (mirrors `MacBackend::text_display_layout`
-    /// / `GtkBackend::text_display_layout`, both row-count-based rather
-    /// than real text measurement) — but still lives in a Windows-only
-    /// module, so this only needs the `target_os = "windows"` gate every
-    /// method in this file shares. No `return` in the `windows` arm —
-    /// see [`Self::activity_bar_layout`]'s doc for why.
-    fn text_display_layout(&self, rect: Rect, td: &TextDisplay) -> TextDisplayLayout {
-        // Pure measurement (row-count estimate off `line_height`/
-        // `char_width`, no real text layout) — mirrors the shape of layout
-        // functions in `super::text_display` (same scrollbar-gutter constants,
-        // duplicated by value per `PRIMITIVE_RULES.md`#713), computed directly
-        // instead of reaching into that Windows-only module.
-        const SCROLLBAR_GUTTER_DIP: f32 = 12.0;
-        const SCROLLBAR_MIN_THUMB_DIP: f32 = 8.0;
-        let line_height = self.current_line_height;
-        let char_width = self.current_char_width;
-        let body_h = if td.title.is_some() {
-            (rect.height - line_height).max(0.0)
-        } else {
-            rect.height
-        };
-        if body_h <= 0.0 {
-            return td.layout(0.0, 0.0, |_| TextDisplayLineMeasure::new(line_height));
-        }
-        let body_width_px = if td.show_scrollbar {
-            (rect.width - SCROLLBAR_GUTTER_DIP).max(0.0)
-        } else {
-            rect.width
-        };
-        let col_budget = crate::primitives::text_display::px_to_cols(body_width_px, char_width);
-        let measure = |i: usize| {
-            let rows = crate::primitives::text_display::wrap_row_count(&td.lines[i], col_budget);
-            TextDisplayLineMeasure::new(rows as f32 * line_height)
-        };
-        if td.show_scrollbar {
-            td.layout_with_scrollbar(
-                rect.width,
-                body_h,
-                SCROLLBAR_GUTTER_DIP,
-                SCROLLBAR_MIN_THUMB_DIP,
-                measure,
-            )
-        } else {
-            td.layout(rect.width, body_h, measure)
-        }
-    }
-
-    /// Builds the layout via [`super::text_input::win_text_input_layout`]
-    /// and hands it to the shared [`crate::primitives::text_input::paint`]
-    /// through this backend's own [`PaintSurface`] impl, mirroring
-    /// `MacBackend::draw_text_input`'s shape. See [`Self::draw_status_bar`]'s
-    /// doc for the "surface not attached yet" fallback posture. The paint
-    /// guard accepts either `self.chrome_dwrite` or `self.dwrite` — the
-    /// shared painter's `surface_draw_text_run` resolves
-    /// `chrome_dwrite.or(dwrite)` on every call anyway, so requiring both
-    /// to exist would reject a paint the painter could still perform.
-    fn draw_text_input(
-        &mut self,
-        rect: Rect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        #[cfg(target_os = "windows")]
-        {
-            let layout = super::text_input::win_text_input_layout(
-                ti,
-                rect,
-                self.current_line_height,
-                self.current_char_width,
-            );
-            if self.surface.is_some() && (self.chrome_dwrite.is_some() || self.dwrite.is_some()) {
-                let theme = self.current_theme;
-                let style = self.style();
-                crate::primitives::text_input::paint(ti, &layout, self, &theme, &style);
-            }
-            layout
-        }
-        // Pure geometry — `TextInput::layout` needs only `line_height`/
-        // `char_width`, no real text measurement; paints nothing since
-        // there's no surface to paint onto. Only reachable on a
-        // non-Windows host's `--features win` type-check (see
-        // `super::mod`'s `#[cfg(target_os = "windows")] mod text_input;`
-        // doc for why `win_text_input_layout` itself isn't visible here).
-        #[cfg(not(target_os = "windows"))]
-        ti.layout(
-            rect,
-            crate::primitives::text_input::TextInputMeasure::new(
-                self.current_line_height,
-                self.current_char_width,
-            ),
-        )
-    }
-
-    /// Pure measurement — only needs `current_line_height`/
-    /// `current_char_width`, not a live render target or `self.dwrite`
-    /// (mirrors [`Self::command_line_layout`]'s doc for why this only
-    /// needs the `target_os = "windows"` gate every method in this file
-    /// shares). No `return` in the `windows` arm — see
-    /// [`Self::activity_bar_layout`]'s doc for why.
-    fn text_input_layout(
-        &self,
-        rect: Rect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        ti.layout(
-            rect,
-            crate::primitives::text_input::TextInputMeasure::new(
-                self.current_line_height,
-                self.current_char_width,
-            ),
-        )
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::tooltip` once a
-    /// surface is attached. Renders `TooltipChrome::default()` — see
-    /// [`Self::draw_tooltip_with_chrome`] for the full-chrome entry point.
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not attached
-    /// yet" fallback posture.
-    fn draw_tooltip(&mut self, tooltip: &Tooltip, layout: &TooltipLayout) {
-        self.draw_tooltip_with_chrome(tooltip, layout, &TooltipChrome::default());
-    }
-
-    /// See [`Self::draw_tooltip`]'s doc. Overridden (rather than
-    /// relying on the trait's default delegate-to-`draw_tooltip` body) so
-    /// a `Sides`/`None`/title chrome request is honoured, matching the
-    /// TUI, GTK and macOS backends (see `Backend::draw_tooltip_with_chrome`'s
-    /// doc).
-    fn draw_tooltip_with_chrome(
-        &mut self,
-        tooltip: &Tooltip,
-        layout: &TooltipLayout,
-        chrome: &TooltipChrome,
-    ) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            // Tooltip text is chrome, not `EditorClassPrimitive`-listed —
-            // same `chrome_dwrite`-preferring swap as `Self::draw_palette`.
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            // Calls the shared paint directly (rather than through
-            // `super::tooltip::draw_tooltip_with_chrome`, whose public
-            // signature stays additive-only and so cannot take a live
-            // `&Style`) so this live backend path honours
-            // `Self::set_style` overrides — see that free function's own
-            // doc. `Theme::default()` matches what this module's own
-            // doc documents ("`WinBackend` does not yet carry a live
-            // `Theme`").
-            let theme = crate::theme::Theme::default();
-            let style = self.style();
-            let mut surf = super::surface::D2dSurface {
-                target: &surface.target,
-                dwrite: Some(dwrite),
-            };
-            crate::primitives::tooltip::native_surface_paint::paint(
-                tooltip,
-                layout,
-                chrome,
-                self.current_line_height,
-                self.current_char_width,
-                &mut surf,
-                &theme,
-                &style,
-            );
-            // See `overlay_bounds_this_frame`'s own doc: a later
-            // `draw_focus_ring` call this same frame must not stroke over
-            // this tooltip.
-            self.overlay_bounds_this_frame.push(layout.bounds);
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (tooltip, layout, chrome);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::context_menu`
-    /// once a surface is attached. `layout` is fully resolved upstream
-    /// (see `crate::compose::menu_system`) — this only paints it and
-    /// collects the per-clickable-item hit rectangles. See
-    /// [`Self::draw_status_bar`]'s doc for the "surface not attached yet"
-    /// fallback posture.
-    ///
-    /// `ContextMenu` is `ChromePrimitive::ContextMenu` (whole
-    /// primitive, same posture as `draw_dialog`'s fix — `layout`
-    /// is pre-resolved upstream, so only the paint font needs to change
-    /// here) — paints through `chrome_dwrite`, falling back to the
-    /// editor `dwrite` handle if no live chrome one exists yet.
-    fn draw_context_menu(
-        &mut self,
-        menu: &ContextMenu,
-        layout: &ContextMenuLayout,
-    ) -> Vec<(Rect, WidgetId)> {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            let style = self.style();
-            // Calls the shared paint directly (rather than
-            // through `super::context_menu::draw_context_menu`, whose
-            // public signature stays additive-only and so cannot take a
-            // live `&Style`) so this live backend path honours
-            // `Self::set_style` overrides.
-            let mut surf = super::surface::D2dSurface {
-                target: &surface.target,
-                dwrite: Some(dwrite),
-            };
-            // `None` keeps `paint_with_glyphs`'s check/arrow defaults;
-            // the flag resolves an item's own `ContextMenuItem::icon`.
-            return crate::primitives::context_menu::native_surface_paint::paint_with_glyphs(
-                menu,
-                layout,
-                crate::accelerator::Platform::Windows,
-                &mut surf,
-                &self.current_theme,
-                &style,
-                None,
-                self.nerd_fonts_enabled,
-            );
-        }
-        // `layout` is already fully resolved — the hit-rect list is a pure
-        // extraction from it, no text measurement involved, so this doesn't
-        // need a surface/DWrite at all. Painting is skipped; only the hit
-        // rects are returned.
-        layout
-            .visible_items
-            .iter()
-            .filter(|vis| vis.clickable)
-            .filter_map(|vis| menu.items[vis.item_idx].id.map(|id| (vis.bounds, id)))
-            .collect()
-    }
-
-    /// [`Self::draw_context_menu`], but honouring an optional
-    /// [`crate::primitives::context_menu::ContextMenuGlyphs`] override for
-    /// the check-mark / submenu-arrow glyphs — `glyphs: None` reproduces
-    /// [`Self::draw_context_menu`] exactly.
-    fn draw_context_menu_with_glyphs(
-        &mut self,
-        menu: &ContextMenu,
-        layout: &ContextMenuLayout,
-        glyphs: Option<&crate::primitives::context_menu::ContextMenuGlyphs>,
-    ) -> Vec<(Rect, WidgetId)> {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            let style = self.style();
-            let mut surf = super::surface::D2dSurface {
-                target: &surface.target,
-                dwrite: Some(dwrite),
-            };
-            return crate::primitives::context_menu::native_surface_paint::paint_with_glyphs(
-                menu,
-                layout,
-                crate::accelerator::Platform::Windows,
-                &mut surf,
-                &self.current_theme,
-                &style,
-                glyphs,
-                self.nerd_fonts_enabled,
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = glyphs;
-        self.draw_context_menu(menu, layout)
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::dialog` once a
-    /// surface is attached. `layout` is fully resolved upstream (see
-    /// [`crate::primitives::dialog::Dialog::layout`]) — this only paints
-    /// it and returns the per-button hit rectangles in
-    /// `layout.visible_buttons` order. See [`Self::draw_status_bar`]'s
-    /// doc for the "surface not attached yet" fallback posture.
-    ///
-    /// `Dialog` is `ChromePrimitive::Dialog` (whole primitive, matching
-    /// macOS's existing fix) — see `draw_tree`'s comment for the font
-    /// swap. Passes `chrome_dwrite`, falling back to the editor `dwrite`
-    /// handle if no live chrome one exists yet, same "degrade, don't
-    /// panic" convention as `surface_draw_text_run_with_role`'s Windows
-    /// override — this is `chrome_dwrite`'s first real caller (see that
-    /// field's own doc).
-    fn draw_dialog(&mut self, dialog: &Dialog, layout: &DialogLayout) -> Vec<Rect> {
-        #[cfg(target_os = "windows")]
-        if let Some(surface) = &self.surface {
-            let dwrite = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref());
-            if let Some(dwrite) = dwrite {
-                let style = self.style();
-                return super::dialog::draw_dialog_with_style(
-                    &surface.target,
-                    dwrite,
-                    dialog,
-                    layout,
-                    self.current_line_height,
-                    &style,
-                );
-            }
-        }
-        // `layout` is already fully resolved (see this fn's doc) — the
-        // per-button hit rects are a pure extraction from
-        // `layout.visible_buttons`, no text measurement involved, so this
-        // doesn't need a surface/DWrite at all. Painting is
-        // skipped; only the hit rects are returned.
-        let _ = dialog;
-        layout
-            .visible_buttons
-            .iter()
-            .map(|vis| vis.bounds)
-            .collect()
-    }
-
-    /// Unlike [`Self::draw_dialog`] above, this needs no
-    /// `#[cfg(target_os = "windows")]`/"no surface yet" branch at all:
-    /// every [`PaintSurface`] verb
-    /// [`crate::primitives::float::native_surface_paint::paint`] calls
-    /// already degrades to a no-op when `self.surface`/`self.dwrite` are
-    /// absent (see e.g. [`Self::surface_fill_rect`]'s own doc), so
-    /// calling it unconditionally is correct on every target — same
-    /// reasoning as [`Self::draw_canvas`]'s own doc.
-    fn draw_float(
-        &mut self,
-        float: &crate::primitives::float::Float,
-        layout: &crate::primitives::float::FloatLayout,
-    ) {
-        self.modal_stack.borrow_mut().mark_painted(&float.id);
-        let theme = self.current_theme;
-        crate::primitives::float::native_surface_paint::paint(float, layout, self, &theme);
-        // Same convention `draw_image`/`draw_solid_fill` use for a
-        // chrome-only primitive: register the float's own bounds under
-        // its id so it's inventory-observable.
-        self.register_zone(float.id, layout.bounds);
-    }
-
-    /// Same "no `target_os` gate needed" shape as [`Self::draw_float`]
-    /// above: [`crate::primitives::number_input::native_surface_paint::paint`]
-    /// degrades to a no-op through this backend's own [`PaintSurface`]
-    /// impl when there is no live surface/DWrite yet.
-    fn draw_number_input(
-        &mut self,
-        number_input: &crate::primitives::number_input::NumberInput,
-        layout: &crate::primitives::number_input::NumberInputLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::number_input::native_surface_paint::paint(
-            number_input,
-            layout,
-            self,
-            &theme,
-        );
-        self.register_zone(number_input.id, layout.bounds);
-    }
-
-    /// Same shape as [`Self::draw_number_input`] above.
-    fn draw_combo_box(
-        &mut self,
-        combo_box: &crate::primitives::combo_box::ComboBox,
-        layout: &crate::primitives::combo_box::ComboBoxLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::combo_box::native_surface_paint::paint(combo_box, layout, self, &theme);
-        self.register_zone(combo_box.id, layout.field_bounds);
-    }
-
-    fn draw_date_picker(
-        &mut self,
-        date_picker: &crate::primitives::date_picker::DatePicker,
-        layout: &crate::primitives::date_picker::DatePickerLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::date_picker::native_surface_paint::paint(
-            date_picker,
-            layout,
-            self,
-            &theme,
-        );
-        self.register_zone(date_picker.id, layout.bounds());
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::multi_section_view`
-    /// once a surface is attached. See [`Self::draw_status_bar`]'s doc for
-    /// the "surface not attached yet" fallback posture.
-    ///
-    /// `MultiSectionView` is `ChromePrimitive::MultiSectionView`
-    /// — section headers and the `Tree`/`List` bodies it dispatches to
-    /// are sidebar chrome, not editor content, same "whole-primitive
-    /// font swap, `line_height`/`char_width` stay at the editor's own
-    /// values (embedded `Chart`/editor-adjacent content still measures
-    /// against those)" shape `MacBackend::draw_multi_section_view`
-    /// already ships — paints through `chrome_dwrite`,
-    /// falling back to the editor `dwrite` handle if no live chrome one
-    /// exists yet.
-    fn draw_multi_section_view(&mut self, rect: Rect, view: &MultiSectionView) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            let caret_visible = self.caret_visible();
-            super::multi_section_view::draw_multi_section_view(
-                &surface.target,
-                dwrite,
-                rect,
-                view,
-                self.current_line_height,
-                self.current_char_width,
-                caret_visible,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, view);
-    }
-
-    /// Like [`Self::tree_layout`], this is pure measurement — only
-    /// needs `line_height`, not a live render target or `self.dwrite`
-    /// (`win_msv_layout`'s `body_measure` is row-count-based, not real
-    /// text measurement, mirroring `MacBackend::msv_layout`/
-    /// `GtkBackend::msv_layout`) — but still lives in a Windows-only
-    /// module, so this only needs the `target_os = "windows"` gate every
-    /// method in this file shares. No `return` in the `windows` arm
-    /// (unlike [`Self::draw_multi_section_view`] above): on
-    /// `target_os = "windows"` the `not(windows)` block below is
-    /// stripped, so this block *is* the tail expression and an explicit
-    /// `return` trips `clippy::needless_return` under CI's `-D warnings`
-    /// — see [`Self::activity_bar_layout`]'s doc for the same pattern.
-    fn msv_layout(&self, rect: Rect, view: &MultiSectionView) -> MultiSectionViewLayout {
-        // `crate::primitives::layout_metrics::msv_layout` is fully
-        // portable (row-count estimate, no Direct2D/DirectWrite type) —
-        // call it directly instead of reaching into the Windows-only
-        // `super::multi_section_view` module.
-        crate::primitives::layout_metrics::msv_layout(view, rect, self.current_line_height as f64)
-    }
-
-    /// See [`Self::msv_layout`]'s doc for both the "no measurer
-    /// needed, but still Windows-only" posture and the no-`return`
-    /// pattern. `allow_resize` is hardcoded `false` here (no `view` to
-    /// read it from), matching `MacBackend::msv_metrics`/
-    /// `GtkBackend::msv_metrics`'s identical shortcut. Callers that need
-    /// the resize-aware divider size should go through
-    /// [`Self::msv_layout`] instead.
-    fn msv_metrics(&self) -> MsvLayoutMetrics {
-        // Portable — see `msv_layout`'s doc.
-        crate::primitives::layout_metrics::msv_metrics(self.current_line_height as f64, false)
-    }
-
-    /// Pure measurement — only needs `self.dwrite`, not a live render
-    /// target. See [`Self::data_table_layout`]'s doc. Prefers
-    /// `chrome_dwrite`, matching [`Self::draw_tree`]'s paint font — both
-    /// must resolve the same handle or the chevron boundary measured
-    /// here would disagree with what the paint actually fits.
-    fn tree_layout(&self, rect: Rect, tree: &TreeView) -> TreeViewLayout {
-        let row_height = self.resolved_row_height(self.current_line_height);
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::tree::win_tree_layout_measured(
-                dwrite,
-                rect,
-                tree,
-                row_height,
-                self.current_style.row_padding_x,
-            );
-        }
-        // No live DWrite handle yet (fresh backend, device lost, or a
-        // non-Windows host, where `win::tree` never compiles) — nominal
-        // char-width estimate for the chevron glyph instead; real
-        // per-glyph measurement resumes once
-        // `attach_surface`/`attach_headless` builds one.
-        crate::primitives::layout_metrics::tree_layout_measured(
-            tree,
-            rect,
-            row_height as f64,
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            self.current_style.row_padding_x,
-        )
-    }
-
-    /// `vscrollbar` deals purely in row counts/row-height, so
-    /// (like [`Self::list_vscrollbar`]) the primitive's own geometry
-    /// method is unit-correct for every backend — see
-    /// [`TreeView::vscrollbar`]. Cross-platform, no Direct2D/DirectWrite
-    /// call needed, so this compiles (and is exercised by
-    /// `cargo check --features win`) on every host, not just
-    /// `target_os = "windows"`.
-    ///
-    /// The `row_height` passed in must match `Self::tree_layout`'s own
-    /// per-row pitch, not the raw `line_height` — `TreeView` rows pitch
-    /// at `line_height * 1.4` (or `TreeStyle::row_height`), unlike
-    /// `ListView` items which really are `line_height` tall; see
-    /// `layout_metrics::tree_row_pitch`'s doc.
-    ///
-    /// `scrollbar_width` sets the track's column width to the live
-    /// `self.current_style.scrollbar_width` — the same field
-    /// `draw_tree`'s shared painter
-    /// ([`crate::primitives::tree::native_surface_paint::paint`]) reads —
-    /// mirroring [`Self::list_vscrollbar`]'s own convention, so this
-    /// hit-test agrees exactly with what gets painted at the default
-    /// width or a host override alike.
-    fn tree_vscrollbar(&self, rect: Rect, tree: &TreeView) -> Option<crate::Scrollbar> {
-        let row_h = crate::primitives::layout_metrics::tree_row_pitch(
-            tree,
-            self.resolved_row_height(self.current_line_height) as f64,
-        );
-        tree.vscrollbar_with_track_width(rect, row_h as f32, self.current_style.scrollbar_width)
-    }
-
-    fn tree_paints_own_scrollbar(&self) -> bool {
-        true
-    }
-
-    /// Pure measurement — only needs `self.dwrite`, not a live
-    /// render target. See [`Self::status_bar_layout`]'s doc. Prefers
-    /// `chrome_dwrite`, matching [`Self::draw_form`]'s paint font — both
-    /// must resolve the same handle or field widths measured here would
-    /// disagree with what the paint actually fits.
-    fn form_layout(&self, rect: Rect, form: &Form) -> FormLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::form::win_form_layout(dwrite, rect, form, self.current_line_height);
-        }
-        // No live DWrite handle — nominal char-width estimate instead;
-        // real per-glyph measurement resumes once
-        // `attach_surface`/`attach_headless` builds one.
-        let row_h =
-            crate::primitives::layout_metrics::form_row_height(self.current_line_height as f64);
-        let measure = NominalTextMeasure {
-            char_width: self.current_char_width,
-        };
-        form.layout(rect.width, rect.height, |i| {
-            crate::primitives::layout_metrics::form_field_measure(&form.fields[i], row_h, &measure)
-        })
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture. `rect` is unused on the painted
-    /// path — `editor.rect` is authoritative (mirrors
-    /// `GtkBackend::draw_editor`, which does the same).
-    ///
-    /// The vertical scrollbar column (sized by
-    /// [`Self::set_editor_v_scrollbar_width`]) is painted after the
-    /// rasteriser returns, through [`Self::draw_scrollbar`] — see
-    /// `win::editor`'s "Scrollbar" module doc.
-    fn draw_editor(&mut self, rect: Rect, editor: &Editor) -> EditorPaintResult {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let _ = rect;
-            let options = crate::primitives::editor::EditorPaintOptions::default();
-            let result = super::editor::draw_editor_with_options_and_v_scrollbar_w(
-                &surface.target,
-                dwrite,
-                editor,
-                self.current_char_width,
-                self.current_line_height,
-                &self.current_theme,
-                options,
-                self.editor_v_scrollbar_w,
-            );
-            let layout = editor.layout_with_options_and_v_scrollbar_w(
-                editor.rect,
-                self.current_char_width,
-                self.current_line_height,
-                options,
-                self.editor_v_scrollbar_w,
-            );
-            if let Some(v_track) = layout.v_scrollbar_bounds {
-                let sb = Scrollbar::vertical(
-                    "win:editor:v_scrollbar",
-                    v_track,
-                    editor.scroll_top as f32,
-                    editor.total_lines as f32,
-                    layout.visible_lines as f32,
-                    self.current_line_height,
-                );
-                self.draw_scrollbar(v_track, &sb);
-            }
-            return result;
-        }
-        // No surface/DWrite yet — paint nothing and report no cursor
-        // position, matching every other backend's "nothing painted" shape.
-        let _ = (rect, editor);
-        EditorPaintResult::default()
-    }
-
-    fn set_editor_v_scrollbar_width(&mut self, px: Option<f32>) {
-        self.editor_v_scrollbar_w = px;
-    }
-
-    fn editor_v_scrollbar_width(&self) -> Option<f32> {
-        self.editor_v_scrollbar_w
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::message_list`
-    /// once a surface is attached. Mirrors `GtkBackend::draw_message_list`
-    /// / `MacBackend::draw_message_list` — no panel-background fill here;
-    /// hosts that want one paint it before calling (see
-    /// `win::message_list`'s module doc). See [`Self::draw_status_bar`]'s
-    /// doc for the "surface not attached yet" fallback posture.
-    fn draw_message_list(&mut self, rect: Rect, list: &MessageList) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            // `MessageList` rows are chrome, not `EditorClassPrimitive`-
-            // listed — same `chrome_dwrite`-preferring swap as
-            // `Self::draw_palette`.
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::message_list::draw_message_list(
-                &surface.target,
-                dwrite,
-                list,
-                rect.x,
-                rect.y,
-                rect.y + rect.height,
-                self.current_line_height,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, list);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::rich_text_popup`
-    /// once a surface is attached. The rasteriser returns per-link hit
-    /// regions for its own tests; the trait signature discards them (same
-    /// posture as `GtkBackend::draw_rich_text_popup` — hosts that need
-    /// link hit-testing query `popup.layout(...).hit_test(...)` directly).
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not attached
-    /// yet" fallback posture.
-    /// `RichTextPopup` is `ChromePrimitive::RichTextPopup` (whole
-    /// primitive, matching macOS's existing fix — see `draw_tree`'s
-    /// comment for the font swap). Passes `chrome_dwrite`, falling back
-    /// to the editor `dwrite` handle if no live chrome one exists yet,
-    /// same "degrade, don't panic" convention as
-    /// `surface_draw_text_run_with_role`'s Windows override.
-    fn draw_rich_text_popup(&mut self, popup: &RichTextPopup, layout: &RichTextPopupLayout) {
-        #[cfg(target_os = "windows")]
-        if let Some(surface) = &self.surface {
-            // Falls back to the editor `dwrite` handle if no live chrome
-            // one exists yet, same "degrade, don't panic" convention as
-            // `surface_draw_text_run_with_role`'s Windows override.
-            let dwrite = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref());
-            if let Some(dwrite) = dwrite {
-                let _ = super::rich_text_popup::draw_rich_text_popup(
-                    &surface.target,
-                    dwrite,
-                    popup,
-                    layout,
-                );
-                return;
-            }
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (popup, layout);
-    }
-
-    /// Draw a [`RichTextPopup`] with an explicit [`crate::FontRole`]:
-    /// `FontRole::Chrome` behaves exactly like plain
-    /// `draw_rich_text_popup` above; `FontRole::Editor` always uses the
-    /// editor `dwrite` handle instead of falling back to it only when no
-    /// chrome handle exists, the same resolution `Self::measure_text`
-    /// uses per role.
-    fn draw_rich_text_popup_with_font_role(
-        &mut self,
-        popup: &RichTextPopup,
-        layout: &RichTextPopupLayout,
-        role: crate::FontRole,
-    ) {
-        if role == crate::FontRole::Chrome {
-            self.draw_rich_text_popup(popup, layout);
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        if let Some(surface) = &self.surface {
-            if let Some(dwrite) = self.dwrite.as_ref() {
-                let _ = super::rich_text_popup::draw_rich_text_popup(
-                    &surface.target,
-                    dwrite,
-                    popup,
-                    layout,
-                );
-                return;
-            }
-        }
-        let _ = (popup, layout);
-    }
-
-    /// Real Direct2D/DirectWrite
-    /// rendering via [`crate::primitives::find_replace::paint`] once a
-    /// surface is attached. See [`Self::draw_status_bar`]'s doc for the
-    /// "surface not attached yet" fallback posture.
-    fn draw_find_replace(&mut self, rect: Rect, panel: &FindReplacePanel) {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let _ = rect;
-            let theme = self.current_theme;
-            crate::primitives::find_replace::paint(panel, self, &theme);
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, panel);
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::completions`
-    /// once a surface is attached. See [`Self::draw_status_bar`]'s doc
-    /// for the "surface not attached yet" fallback posture.
-    fn draw_completions(&mut self, completions: &Completions, layout: &CompletionsLayout) {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            // The completions popup is chrome, not
-            // `EditorClassPrimitive`-listed — same `chrome_dwrite`-
-            // preferring swap as `Self::draw_palette`.
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            super::completions::draw_completions(
-                &surface.target,
-                dwrite,
-                completions,
-                layout,
-                &self.current_theme,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (completions, layout);
-    }
-
-    /// Real Direct2D rasteriser via `win::scrollbar` once a surface
-    /// is attached. See [`Self::draw_status_bar`]'s doc for the "surface
-    /// not attached yet" fallback posture. `rect` is unused on the
-    /// painted path — `scrollbar.track` is authoritative, mirroring
-    /// `MacBackend::draw_scrollbar`/`GtkBackend::draw_scrollbar`. Paints
-    /// through [`crate::primitives::scrollbar::native_surface_paint::paint_with_opacity`]
-    /// at [`Self::scrollbar_fade_opacity`] so the bar follows the same
-    /// overlay idle-fade curve as the macOS leg, rather than staying
-    /// permanently opaque.
-    fn draw_scrollbar(&mut self, rect: Rect, scrollbar: &Scrollbar) {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let _ = rect;
-            let theme = self.current_theme;
-            let opacity = self.scrollbar_fade_opacity();
-            crate::primitives::scrollbar::native_surface_paint::paint_with_opacity(
-                scrollbar, self, &theme, opacity,
-            );
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = (rect, scrollbar);
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::drop_zone::native_surface_paint::paint`]
-    /// once a surface is attached — mirrors [`Self::draw_scrollbar`].
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not attached
-    /// yet" fallback posture.
-    fn draw_drop_overlay(&mut self, overlay: &crate::primitives::drop_zone::DropOverlay) {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let theme = self.current_theme;
-            crate::primitives::drop_zone::native_surface_paint::paint(overlay, self, &theme);
-            return;
-        }
-        // See `draw_tree`'s doc for why this degrades to a no-op instead
-        // of panicking.
-        let _ = overlay;
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    ///
-    /// `MenuBar` is `ChromePrimitive::MenuBar` — see
-    /// [`Self::draw_tree`]'s note for the font-swap shape. Unlike
-    /// `draw_tree`, `win_menu_bar_layout` (called internally by
-    /// `super::menu_bar::draw_menu_bar`) does real `TextMeasure`
-    /// measurement against whichever `DWrite` handle is passed, so
-    /// passing `chrome_dwrite` here keeps layout and paint in agreement
-    /// — see [`Self::menu_bar_layout`]'s doc for the no-paint twin that
-    /// must resolve the same widths.
-    fn draw_menu_bar(&mut self, rect: Rect, bar: &MenuBar) -> MenuBarLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            let layout = super::menu_bar::draw_menu_bar(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                &self.current_theme,
-            );
-            // See "Band-content zone registration" above —
-            // without this, every point over "File"/"Edit"/... reads as
-            // `HTCAPTION` and the OS swallows the click before the app
-            // ever sees it.
-            self.register_menu_bar_item_zones(&layout);
-            return layout;
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `menu_bar_layout` falls back to, and paint
-        // nothing.
-        let layout = super::menu_bar::win_menu_bar_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-        );
-        self.register_menu_bar_item_zones(&layout);
-        layout
-    }
-
-    /// See [`Self::status_bar_layout`]'s doc for why this only needs
-    /// `self.dwrite`. Prefers `chrome_dwrite`, matching
-    /// [`Self::draw_menu_bar`]'s paint font.
-    fn menu_bar_layout(&self, rect: Rect, bar: &MenuBar) -> MenuBarLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::menu_bar::win_menu_bar_layout(dwrite, rect, bar);
-        }
-        super::menu_bar::win_menu_bar_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            bar,
-        )
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture. `Split` paints no text, so unlike
-    /// most of that method's siblings this doesn't need `self.dwrite`.
-    fn draw_split(&mut self, rect: Rect, split: &Split) -> SplitLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let layout = super::split::win_split_layout(rect, split);
-            // `self.current_theme` is the live theme `Backend::set_theme`
-            // writes, same as every other rasteriser in this file.
-            let theme = self.current_theme;
-            crate::primitives::split::native_surface_paint::paint(&layout, self, &theme);
-            return layout;
-        }
-        // No surface yet — return the real (pure-geometry) layout via
-        // `split_layout` and paint nothing.
-        self.split_layout(rect, split)
-    }
-
-    /// Pure geometry — no measurer at all (uniform divider thickness),
-    /// so unlike most `*_layout` siblings this doesn't even need
-    /// `self.dwrite`, only kept behind the `target_os = "windows"` gate
-    /// for consistency with every other method in this file.
-    ///
-    /// This used to duplicate `super::split::win_split_layout`'s
-    /// `DIVIDER_DIP` constant by value (per `PRIMITIVE_RULES.md`#713, to
-    /// avoid reaching into the Windows-only `super::split` module).
-    /// [`crate::primitives::layout_metrics::pixel_split_layout`] is plain,
-    /// platform-independent geometry, so it can be called directly here
-    /// with no such tradeoff — one shared divider-thickness constant.
-    /// instead of two.
-    fn split_layout(&self, rect: Rect, split: &Split) -> SplitLayout {
-        crate::primitives::layout_metrics::pixel_split_layout(split, rect)
-    }
-
-    /// See [`Self::draw_split`]'s doc for the "surface not attached
-    /// yet" fallback posture. `SplitTree` paints no text, so unlike most
-    /// of that method's siblings this doesn't need `self.dwrite`.
-    fn draw_split_tree(
-        &mut self,
-        rect: Rect,
-        tree: &crate::primitives::split_tree::SplitTree,
-    ) -> crate::primitives::split_tree::SplitTreeLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let layout = super::split_tree::win_split_tree_layout(rect, tree);
-            // `self.current_theme` is the live theme `Backend::set_theme`
-            // writes, same as every other rasteriser in this file.
-            let theme = self.current_theme;
-            crate::primitives::split_tree::native_surface_paint::paint(&layout, self, &theme);
-            return layout;
-        }
-        // No surface yet — return the real (pure-geometry) layout via
-        // `split_tree_layout` and paint nothing.
-        self.split_tree_layout(rect, tree)
-    }
-
-    /// Pure geometry — no measurer at all (uniform divider
-    /// thickness), so unlike most `*_layout` siblings this doesn't even
-    /// need `self.dwrite`, only kept behind the `target_os = "windows"`
-    /// gate for consistency with every other method in this file. See
-    /// [`Self::split_layout`]'s doc for why this now
-    /// delegates to the shared, platform-independent
-    /// [`crate::primitives::layout_metrics::pixel_split_tree_layout`]
-    /// instead of duplicating `super::split_tree`'s `DIVIDER_DIP` by
-    /// value.
-    fn split_tree_layout(
-        &self,
-        rect: Rect,
-        tree: &crate::primitives::split_tree::SplitTree,
-    ) -> crate::primitives::split_tree::SplitTreeLayout {
-        crate::primitives::layout_metrics::pixel_split_tree_layout(tree, rect)
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::board::native_surface_paint::paint`] once a
-    /// surface is attached — mirrors [`Self::draw_diff_view`]. See that
-    /// fn's doc for the four named divergences (column-header overflow;
-    /// card-title wrapping; rounded vs. straight card borders;
-    /// per-element font size) found while unifying
-    /// `gtk::board::draw_board`, `macos::board::draw_board` and
-    /// `win::board::draw_board` into one implementation. See
-    /// [`Self::draw_status_bar`]'s doc for the "surface not attached yet"
-    /// fallback posture.
-    fn draw_board(&mut self, rect: Rect, model: &crate::BoardModel) -> crate::BoardLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            return crate::primitives::board::native_surface_paint::paint(
-                model, self, &theme, rect,
-            );
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `board_layout` and paint nothing.
-        self.board_layout(rect, model)
-    }
-
-    /// Pure geometry — `board_layout` needs no measurer at all
-    /// (fixed DIP constants, same posture as
-    /// [`Self::pipeline_view_layout`]'s doc), only kept behind the
-    /// `target_os = "windows"` gate for consistency with every other
-    /// method in this file. No `return` in the `windows` arm — see
-    /// [`Self::activity_bar_layout`]'s doc for why.
-    fn board_layout(&self, rect: Rect, model: &crate::BoardModel) -> crate::BoardLayout {
-        // Pure geometry (fixed DIP constants) — lifted the
-        // `BoardMeasure::new(BOARD_*_PX...)` construction into
-        // `crate::primitives::layout_metrics::pixel_board_layout`, callable
-        // directly here (no Windows-only type in its signature) rather than
-        // reaching into that Windows-only module.
-        crate::primitives::layout_metrics::pixel_board_layout(
-            model,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-        )
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::minimap` once a
-    /// surface is attached — see [`Self::draw_status_bar`]'s doc for the
-    /// "surface not attached yet" fallback posture.
-    fn draw_minimap(
-        &mut self,
-        rect: Rect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::backend::MinimapPaintResult {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let layout = super::minimap::draw_minimap_scaled(
-                &surface.target,
-                dwrite,
-                rect,
-                minimap,
-                &self.current_theme,
-                self.minimap_scale,
-            );
-            return crate::backend::MinimapPaintResult {
-                layout,
-                painted: true,
-            };
-        }
-        // No surface/DWrite yet — same treatment as `MacBackend::draw_minimap`:
-        // real geometry via `minimap_layout`, `painted: false`, nothing drawn.
-        crate::backend::MinimapPaintResult {
-            layout: self.minimap_layout(rect, minimap),
-            painted: false,
-        }
-    }
-
-    /// Pure geometry — `minimap_layout` needs no measurer at all
-    /// (fixed DIP constants, same posture as
-    /// [`Self::board_layout`]'s doc), only kept behind the
-    /// `target_os = "windows"` gate for consistency with every other
-    /// method in this file.
-    fn minimap_layout(
-        &self,
-        rect: Rect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::primitives::minimap::MinimapLayout {
-        // Pure geometry (fixed DIP constants) — `Minimap::layout_with_sizing`
-        // needs no Direct2D/DirectWrite type, so this is computed directly
-        // instead of reaching into the Windows-only `super::minimap` module.
-        // One buffer line per painted row (no cross-line colour reduction),
-        // same `LINES_PER_ROW` value that module uses. `self.minimap_scale`'s
-        // own `row_pitch_px` replaces the bare `ROW_PITCH_PX` constant this
-        // used before, so this pure-geometry path and `super::minimap`'s real
-        // paint path always resolve the same pitch.
-        minimap.layout_with_sizing(
-            rect,
-            1,
-            crate::primitives::minimap::MinimapSizing::FixedPitch(
-                self.minimap_scale.row_pitch_px() as f32,
-            ),
-        )
-    }
-
-    fn minimap_scale(&self) -> crate::primitives::minimap::MinimapScale {
-        self.minimap_scale
-    }
-
-    fn set_minimap_scale(&mut self, scale: crate::primitives::minimap::MinimapScale) {
-        self.minimap_scale = scale;
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture. Only needs `self.surface` (not
-    /// `self.dwrite` too) — WIC decoding and `DrawBitmap` are pure
-    /// Direct2D, no text measurement involved.
-    fn draw_image(
-        &mut self,
-        rect: Rect,
-        image: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        #[cfg(target_os = "windows")]
-        if let Some(surface) = &self.surface {
-            return super::image::draw_image(&surface.target, rect, image);
-        }
-        // No surface yet — matches `MacBackend::draw_image`'s categorical
-        // `Unsupported`: no pixels to rasterise onto, so report it
-        // rather than panic.
-        let _ = (rect, image);
-        crate::backend::ImagePaintResult::Unsupported
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    ///
-    /// Paints the title bar's background + title label through the
-    /// mapped `SidebarPanel` + `Toolbar` header (via
-    /// [`crate::primitives::sidebar_panel::native_surface_paint::paint`])
-    /// instead of `panel::native_surface_paint::paint`'s own near-duplicate
-    /// title-bar painter — same shape as `GtkBackend::draw_panel`.
-    /// `header_toolbar`'s own `Action` buttons are dropped before the
-    /// header reaches the delegate (see the `truncate` below) and painted
-    /// directly against `layout.visible_actions` instead:
-    /// `header_toolbar`'s actions are measured by `Toolbar`'s
-    /// text-width-based `measure_button`, not
-    /// `PanelMeasure::action_button_width`, so letting the delegate paint
-    /// them too could land each glyph at a different rect than this
-    /// method's own hit-test bounds for anything wider than a single
-    /// narrow glyph. The returned layout stays `win_panel_layout(...)`
-    /// (this method's hit-test contract), unaffected either way.
-    ///
-    /// Disclosed-and-pinned divergence (see `CHANGELOG.md` and
-    /// `draw_panel_paints_title_vertically_centered`): the delegate
-    /// vertically centres the title label in the title bar, where
-    /// `panel::native_surface_paint::paint` drew it flush against the
-    /// bar's top edge. The action glyphs below are still painted
-    /// top-aligned at `va.bounds.y`, so a title bar much taller than
-    /// the chrome font (an editor line height far above the chrome
-    /// text height) now shows the title centred but the actions
-    /// top-aligned — `GtkBackend::draw_panel` has the same shape.
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn draw_panel(&mut self, rect: Rect, panel: &Panel) -> PanelLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let line_height = self.current_line_height;
-            let layout = super::panel::win_panel_layout(rect, panel, line_height);
-            // `self.current_theme` is the live theme `Backend::set_theme`
-            // writes, same as `draw_toast_overlay` above.
-            let theme = self.current_theme;
-
-            if let Some(tb) = layout.title_bar_bounds {
-                let measure = crate::primitives::panel::PanelMeasure {
-                    title_bar_height: tb.height,
-                    action_button_width:
-                        crate::primitives::layout_metrics::pixel::PANEL_ACTION_BUTTON,
-                    content_padding: 0.0,
-                };
-                if let Some(mut header) = panel.header_toolbar(tb, measure) {
-                    // Keep only the title `Label` + its trailing `Spacer`
-                    // — `header_toolbar` always appends `Action` buttons
-                    // after those two (see its own doc), and this method
-                    // paints actions itself below.
-                    header.buttons.truncate(2);
-
-                    // `header_toolbar` leaves `Label::fg` as `None`
-                    // (painted as `theme.muted_fg` by the delegate) and
-                    // maps `bg` from `panel.accent` alone (painted as
-                    // `theme.header_bg` by the delegate when `None`) —
-                    // resolve both explicitly so the title text colour
-                    // and title-bar background keep matching
-                    // `panel::native_surface_paint::paint`'s
-                    // `theme.foreground` / `panel.accent.unwrap_or(theme.separator)`
-                    // contract exactly.
-                    let bar_bg = panel.accent.unwrap_or(theme.separator);
-                    header.bg = Some(bar_bg);
-                    if let Some(crate::primitives::toolbar::ToolbarButton::Label { fg, .. }) =
-                        header.buttons.first_mut()
-                    {
-                        *fg = Some(theme.foreground);
-                    }
-
-                    let sidebar = crate::primitives::sidebar_panel::SidebarPanel {
-                        id: panel.id,
-                        toolbar: Some(header),
-                        toolbar_height: Some(tb.height),
-                    };
-                    // `Self::surface_draw_text_run`/`surface_measure_text`
-                    // already resolve `chrome_dwrite` by default (see
-                    // those methods' own docs), so no per-call adapter is
-                    // needed around this call.
-                    crate::primitives::sidebar_panel::native_surface_paint::paint(
-                        &sidebar, self, &theme, tb, tb.height, None, None,
-                    );
-
-                    // Paint every action button directly against this
-                    // method's own hit-test rects (`layout.visible_actions`),
-                    // filled with `theme.accent_bg` when `is_active` else
-                    // the title bar's own colour, glyph top-aligned at
-                    // `va.bounds.y` and centred horizontally — left-aligned
-                    // instead when the measured text is wider than the
-                    // button, and clipped to `va.bounds`, so an oversized
-                    // icon never bleeds into the title or a neighbouring
-                    // action (`PanelAction::icon` is an app-supplied string,
-                    // so this overflow case is reachable even though
-                    // `win_panel_layout`'s action rects are fixed-width).
-                    // Drawn through `surface_draw_icon_glyph` so an
-                    // app-chosen codicon/nerd-font `PanelAction::icon`
-                    // resolves through the same icon-font fallback this
-                    // crate's other chrome glyphs use.
-                    for va in &layout.visible_actions {
-                        let Some(action) = panel.actions.get(va.action_idx) else {
-                            continue;
-                        };
-                        let action_bg = if action.is_active {
-                            theme.accent_bg
-                        } else {
-                            bar_bg
-                        };
-                        self.surface_fill_rect(va.bounds, action_bg);
-                        let (gw, gh) = self.surface_measure_text(&action.icon);
-                        let glyph_x = va.bounds.x + ((va.bounds.width - gw) / 2.0).max(0.0);
-                        self.surface_push_clip(va.bounds);
-                        self.surface_draw_icon_glyph(
-                            crate::event::Rect::new(glyph_x, va.bounds.y, gw, gh),
-                            &action.icon,
-                            theme.foreground,
-                        );
-                        self.surface_pop_clip();
-                    }
-                }
-            }
-
-            return layout;
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `panel_layout` and paint nothing.
-        self.panel_layout(rect, panel)
-    }
-
-    /// Pure geometry — `Panel::layout` needs only `line_height`,
-    /// not text measurement, so this needs no `self.dwrite`/surface at
-    /// all — computed directly rather than reaching into
-    /// the Windows-only `super::panel` module.
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn panel_layout(&self, rect: Rect, panel: &Panel) -> PanelLayout {
-        let line_height = self.current_line_height;
-        let measure = crate::primitives::panel::PanelMeasure::new(if panel.title.is_some() {
-            line_height
-        } else {
-            0.0
-        });
-        panel.layout(rect, measure)
-    }
-
-    /// Unlike [`Self::draw_panel`]/[`Self::draw_toast_overlay`] above,
-    /// this needs no `#[cfg(target_os = "windows")]`/"no surface yet"
-    /// branch at all: every [`PaintSurface`] verb
-    /// [`crate::primitives::canvas::native_surface_paint::paint`] calls
-    /// already degrades to a no-op when `self.surface`/`self.dwrite` are
-    /// absent (see e.g. [`Self::surface_fill_rect`]'s own doc), so
-    /// calling it unconditionally is correct on every target: a real
-    /// paint once attached, and the same graceful "nothing happened yet"
-    /// this file's other rasterisers reach for explicitly.
-    fn draw_canvas(
-        &mut self,
-        rect: Rect,
-        canvas: &crate::primitives::canvas::Canvas,
-    ) -> crate::primitives::canvas::CanvasLayout {
-        let layout = canvas.layout(rect);
-        crate::primitives::canvas::native_surface_paint::paint(canvas, &layout, self);
-        layout
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not attached
-    /// yet" fallback posture. Paints via the shared
-    /// [`crate::primitives::toast::native_surface_paint::paint`] now,
-    /// passing `&self.current_theme` — see `super::toast`'s module doc
-    /// for why the previous free function never did.
-    fn draw_toast_overlay(&mut self, rect: Rect, stack: &ToastOverlay) -> ToastStackLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let style = self.style();
-            let line_height = self.current_line_height;
-            let layout = crate::primitives::toast::native_surface_paint::paint(
-                stack,
-                self,
-                &theme,
-                &style,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                line_height,
-            );
-            // See `overlay_bounds_this_frame`'s own doc: a later
-            // `draw_focus_ring` call this same frame must not stroke over
-            // any of these.
-            self.overlay_bounds_this_frame
-                .extend(layout.visible_toasts.iter().map(|t| t.bounds));
-            return layout;
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `toast_stack_layout` falls back to, and paint
-        // nothing.
-        super::toast::win_toast_stack_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            stack,
-            self.current_line_height,
-        )
-    }
-
-    /// Pure measurement — only needs `self.dwrite`, not a live
-    /// render target, so this works as soon as a surface has ever been
-    /// attached — same posture as [`Self::status_bar_layout`]. Prefers
-    /// `chrome_dwrite`, matching `Self::draw_toast_overlay`'s paint font
-    /// (chrome by `WinBackend`'s own [`PaintSurface`] default — see that
-    /// impl's doc) — both must resolve the same handle or the toast's
-    /// measured width would disagree with what the paint actually fits.
-    fn toast_stack_layout(&self, rect: Rect, stack: &ToastOverlay) -> ToastStackLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::toast::win_toast_stack_layout(
-                dwrite,
-                rect,
-                stack,
-                self.current_line_height,
-            );
-        }
-        super::toast::win_toast_stack_layout(
-            &NominalTextMeasure {
-                char_width: self.current_char_width,
-            },
-            rect,
-            stack,
-            self.current_line_height,
-        )
-    }
-
-    /// Real Direct2D/DirectWrite rasteriser via `win::pipeline_view`
-    /// once a surface is attached. See [`Self::draw_status_bar`]'s doc for
-    /// the "surface not attached yet" fallback posture.
-    /// Paint via the shared
-    /// [`crate::primitives::pipeline_view::native_surface_paint::paint`]
-    /// once a surface is attached — mirrors [`Self::draw_diff_view`]. See
-    /// that fn's doc for the seven named divergences found while
-    /// unifying `gtk::pipeline_view::draw_pipeline_view`,
-    /// `macos::pipeline_view::draw_pipeline_view` and
-    /// `win::pipeline_view::draw_pipeline_view` into one implementation.
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not attached
-    /// yet" fallback posture.
-    fn draw_pipeline_view(
-        &mut self,
-        rect: Rect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            return crate::primitives::pipeline_view::native_surface_paint::paint(
-                view, self, &theme, rect,
-            );
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `pipeline_view_layout` and paint nothing.
-        self.pipeline_view_layout(rect, view)
-    }
-
-    /// Pure geometry — `PipelineView::layout` needs no measurer at all
-    /// (fixed DIP constants for arrow/action-height), so this needs no
-    /// `self.dwrite`/surface at all.
-    ///
-    /// This used to duplicate `super::pipeline_view`'s
-    /// `WIN_ARROW_WIDTH_DIP` / `WIN_ACTION_HEIGHT_DIP` /
-    /// `WIN_FOCUS_INDICATOR_H` constants by value (per
-    /// `PRIMITIVE_RULES.md`#713, to avoid reaching into that
-    /// Windows-only module).
-    /// [`crate::primitives::layout_metrics::pixel_pipeline_view_layout`]
-    /// is plain, platform-independent geometry, so it can be called
-    /// directly here instead — one shared set of constants.
-    fn pipeline_view_layout(
-        &self,
-        rect: Rect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        crate::primitives::layout_metrics::pixel_pipeline_view_layout(
-            view,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-        )
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::progress::native_surface_paint::paint`] once
-    /// a surface is attached — mirrors [`Self::draw_diff_view`]. The
-    /// Windows backend now passes `self.current_theme` instead of painting
-    /// `Theme::default()`, matching the macOS and GTK backends. See
-    /// [`Self::draw_status_bar`]'s doc for the "surface not attached yet"
-    /// fallback posture.
-    fn draw_progress(&mut self, rect: Rect, bar: &ProgressBar) -> ProgressBarLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let style = self.style();
-            return crate::primitives::progress::native_surface_paint::paint(
-                bar, self, &theme, rect, &style,
-            );
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `progress_layout` and paint nothing.
-        self.progress_layout(rect, bar)
-    }
-
-    /// Pure geometry — `ProgressBar::layout` needs no measurer at all
-    /// (uniform cancel-affordance width), so this needs no
-    /// `self.dwrite`/surface at all.
-    ///
-    /// This used to duplicate `super::progress`'s `CANCEL_WIDTH_DIP`
-    /// constant by value (per `PRIMITIVE_RULES.md`#713, to avoid reaching
-    /// into that Windows-only module).
-    /// [`crate::primitives::layout_metrics::pixel_progress_layout`] is
-    /// plain, platform-independent geometry, so it can be called directly
-    /// here instead — one shared constant.
-    fn progress_layout(&self, rect: Rect, bar: &ProgressBar) -> ProgressBarLayout {
-        crate::primitives::layout_metrics::pixel_progress_layout(
-            bar,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-        )
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture. Passes `&self.current_theme` —
-    /// the same field `Backend::set_theme` writes — so the glyph's fg
-    /// colour tracks the live theme, not `Theme::default()`.
-    fn draw_spinner(&mut self, rect: Rect, spinner: &Spinner) -> SpinnerLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            // The spinner's label (e.g. "Indexing…") is chrome, not
-            // `EditorClassPrimitive`-listed — same `chrome_dwrite`-
-            // preferring swap as `Self::draw_palette`.
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::spinner::draw_spinner(
-                &surface.target,
-                dwrite,
-                rect,
-                spinner,
-                &self.current_theme,
-            );
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `spinner_layout` falls back to, and paint
-        // nothing.
-        super::spinner::win_spinner_layout(
-            &NominalSpinnerMeasure {
-                char_width: self.current_char_width,
-                line_height: self.current_line_height,
-            },
-            rect,
-            spinner,
-        )
-    }
-
-    /// Pure measurement — only needs `self.dwrite`, not a live
-    /// render target, so this works as soon as a surface has ever been
-    /// attached — same posture as [`Self::status_bar_layout`]. Prefers
-    /// `chrome_dwrite`, matching [`Self::draw_spinner`]'s paint font.
-    fn spinner_layout(&self, rect: Rect, spinner: &Spinner) -> SpinnerLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::spinner::win_spinner_layout(dwrite, rect, spinner);
-        }
-        super::spinner::win_spinner_layout(
-            &NominalSpinnerMeasure {
-                char_width: self.current_char_width,
-                line_height: self.current_line_height,
-            },
-            rect,
-            spinner,
-        )
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    ///
-    /// `CommandCenter` is `ChromePrimitive::CommandCenter` — see
-    /// [`Self::draw_tree`]'s note for the font-swap shape.
-    /// `char_width` (the search-box width estimate's own input) stays
-    /// at the editor's value, same as [`Self::command_center_layout`]
-    /// already uses — only the paint font changes here, matching
-    /// `GtkBackend::draw_command_center`'s identical split (layout
-    /// estimate stays char-width-based; only the Pango paint swaps to
-    /// `ui_font`).
-    fn draw_command_center(&mut self, rect: Rect, cc: &CommandCenter) -> CommandCenterLayout {
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            let layout = super::command_center::draw_command_center(
-                &surface.target,
-                dwrite,
-                self.current_char_width,
-                self.current_line_height,
-                rect,
-                cc,
-                &self.current_theme,
-            );
-            // See "Band-content zone registration" above — the
-            // command-centre search box the issue names explicitly.
-            self.register_command_center_zones(&cc.id, &layout);
-            return layout;
-        }
-        // No surface yet — return the real (pure `char_width` estimate)
-        // layout via `command_center_layout` and paint nothing.
-        let layout = self.command_center_layout(rect, cc);
-        self.register_command_center_zones(&cc.id, &layout);
-        layout
-    }
-
-    /// Pure `char_width` estimate (via the shared
-    /// [`crate::primitives::command_center::CommandCenterMeasure::from_char_width`]
-    /// formula) — no live `DWrite` measurer is needed at all, so this is
-    /// computed directly rather than reaching into the Windows-only
-    /// `super::command_center` module.
-    fn command_center_layout(&self, rect: Rect, cc: &CommandCenter) -> CommandCenterLayout {
-        cc.layout(
-            rect,
-            crate::primitives::command_center::CommandCenterMeasure::from_char_width(
-                &cc.search_label,
-                self.current_char_width,
-                rect.height,
-            ),
-        )
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::button::native_surface_paint::paint`] once a
-    /// surface is attached — mirrors [`Self::draw_progress`]. See
-    /// [`Self::draw_status_bar`]'s doc for the "surface not attached yet"
-    /// fallback posture.
-    fn draw_button(&mut self, rect: Rect, button: &Button) -> ButtonLayout {
-        self.draw_button_with_state(rect, button, &crate::InteractionState::new())
-    }
-
-    /// Paint via the shared [`native_surface_paint::paint`][paint], passing
-    /// through `interaction`'s resolved hover/pressed state for
-    /// `button.id`.
-    ///
-    /// [paint]: crate::primitives::button::native_surface_paint::paint
-    fn draw_button_with_state(
-        &mut self,
-        rect: Rect,
-        button: &Button,
-        interaction: &crate::InteractionState,
-    ) -> ButtonLayout {
-        let (is_hovered, is_pressed) = (
-            interaction.is_hovered(&button.id),
-            interaction.is_pressed(&button.id),
-        );
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let style = self.style();
-            let layout = crate::primitives::button::native_surface_paint::paint(
-                button, self, &theme, rect, &style, is_hovered, is_pressed,
-            );
-            self.register_zone(button.id, rect);
-            return layout;
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `button_layout` and paint nothing. `is_hovered`/`is_pressed`
-        // only affect painting, so they're unused on this path.
-        let _ = (is_hovered, is_pressed);
-        let layout = self.button_layout(rect, button);
-        self.register_zone(button.id, rect);
-        layout
-    }
-    fn button_layout(&self, rect: Rect, button: &Button) -> ButtonLayout {
-        button.layout(rect)
-    }
-    /// See [`Self::draw_button`]'s doc. The per-option measure is
-    /// nominal (`rect.width` × the chrome line height) since there is
-    /// no native text-metrics surface to measure against yet.
-    fn draw_radio_group(&mut self, rect: Rect, group: &RadioGroup) -> RadioGroupLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let row_height = self.current_line_height;
-            let layout = crate::primitives::radio_group::native_surface_paint::paint(
-                group, self, &theme, rect, row_height,
-            );
-            for (option, item) in group.options.iter().zip(layout.items.iter()) {
-                self.register_zone(option.id, *item);
-            }
-            return layout;
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `radio_group_layout` and paint nothing.
-        let layout = self.radio_group_layout(rect, group);
-        for (option, item) in group.options.iter().zip(layout.items.iter()) {
-            self.register_zone(option.id, *item);
-        }
-        layout
-    }
-    fn radio_group_layout(&self, rect: Rect, group: &RadioGroup) -> RadioGroupLayout {
-        let row_height = self.current_line_height;
-        group.layout(rect, |_option: &RadioOption| RadioOptionMeasure {
-            width: rect.width,
-            height: row_height,
-        })
-    }
-    /// See [`Self::draw_button`]'s doc. Chrome-only (no label of its
-    /// own), so this also registers a click zone over the whole `rect` —
-    /// same "paint + register" pairing as [`Self::draw_button`].
-    fn draw_switch(&mut self, rect: Rect, switch: &Switch) -> SwitchLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let layout =
-                crate::primitives::switch::native_surface_paint::paint(switch, self, &theme, rect);
-            self.register_zone(switch.id, rect);
-            return layout;
-        }
-        // No surface/DWrite yet — return the real (pure-geometry) layout
-        // via `switch_layout` and paint nothing.
-        let layout = self.switch_layout(rect, switch);
-        self.register_zone(switch.id, rect);
-        layout
-    }
-    fn switch_layout(&self, rect: Rect, switch: &Switch) -> SwitchLayout {
-        switch.layout(rect)
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not
-    /// attached yet" fallback posture.
-    ///
-    /// `Toolbar` is `ChromePrimitive::Toolbar` — see
-    /// [`Self::draw_menu_bar`]'s note for why passing
-    /// `chrome_dwrite` here keeps `win_toolbar_layout`'s internal
-    /// measurement and the paint in agreement; see
-    /// [`Self::toolbar_layout`]'s doc for the no-paint twin that must
-    /// resolve the same widths.
-    fn draw_toolbar_with_options(
-        &mut self,
-        rect: Rect,
-        bar: &crate::primitives::toolbar::Toolbar,
-        interaction: &crate::interaction::InteractionState,
-        options: crate::primitives::toolbar::ToolbarPaintOptions,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-        #[cfg(target_os = "windows")]
-        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
-            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
-            return super::toolbar::draw_toolbar_with_options(
-                &surface.target,
-                dwrite,
-                rect,
-                bar,
-                hovered_id,
-                pressed_id,
-                options,
-            );
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `toolbar_layout` falls back to, and paint
-        // nothing. `hovered_id`/`pressed_id`/`options` only
-        // affect painting, so they're unused on this path.
-        let _ = (hovered_id, pressed_id, options);
-        self.toolbar_layout(rect, bar)
-    }
-
-    /// See [`Self::status_bar_layout`]'s doc for why this only
-    /// needs `self.dwrite`. Prefers `chrome_dwrite`, matching
-    /// [`Self::draw_toolbar_with_options`]'s paint font.
-    fn toolbar_layout(
-        &self,
-        rect: Rect,
-        bar: &crate::primitives::toolbar::Toolbar,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::toolbar::win_toolbar_layout(dwrite, rect, bar);
-        }
-        // No live DWrite handle — nominal char-width estimate instead
-        let measure = NominalTextMeasure {
-            char_width: self.current_char_width,
-        };
-        bar.layout(rect.x, rect.y, rect.width, rect.height, |btn| {
-            crate::primitives::toolbar::ToolbarItemMeasure::new(
-                crate::primitives::toolbar::measure_button(&measure, btn),
-            )
-        })
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface
-    /// not attached yet" fallback posture. `SidebarPanel` embeds a
-    /// [`crate::primitives::toolbar::Toolbar`] header, painted here via
-    /// the shared
-    /// [`crate::primitives::sidebar_panel::native_surface_paint::paint`]
-    /// rather than a per-backend `toolbar::draw_toolbar` call.
-    ///
-    /// `SidebarPanel` is `ChromePrimitive::SidebarPanel` (whole
-    /// primitive, including its embedded toolbar header) — see
-    /// [`Self::draw_status_bar_interactive`]'s doc for why this paints
-    /// through [`ChromeSurface`] instead of `self` directly.
-    fn draw_sidebar_panel_interactive(
-        &mut self,
-        rect: Rect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-        interaction: &crate::interaction::InteractionState,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let (hovered_toolbar_id, pressed_toolbar_id) =
-            (interaction.hovered(), interaction.pressed());
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let line_height = self.resolved_toolbar_height(self.current_line_height);
-            // `self.current_theme` is the live theme `Backend::set_theme`
-            // writes, same as `WinBackend::draw_panel` above.
-            let theme = self.current_theme;
-            let mut surface = ChromeSurface { backend: self };
-            return crate::primitives::sidebar_panel::native_surface_paint::paint(
-                panel,
-                &mut surface,
-                &theme,
-                rect,
-                line_height,
-                hovered_toolbar_id,
-                pressed_toolbar_id,
-            );
-        }
-        // No surface/DWrite yet — compute the real layout via the same
-        // nominal measurer `sidebar_panel_layout` falls back to, and
-        // paint nothing. `hovered_toolbar_id`/
-        // `pressed_toolbar_id` only affect painting, so they're unused
-        // on this path.
-        let _ = (hovered_toolbar_id, pressed_toolbar_id);
-        self.sidebar_panel_layout(rect, panel)
-    }
-
-    /// See [`Self::toolbar_layout`]'s doc for why this only needs
-    /// `self.dwrite` (text measurement for the nested toolbar's button
-    /// widths), not a live render target. Prefers `chrome_dwrite`,
-    /// matching [`Self::draw_sidebar_panel_interactive`]'s paint font.
-    fn sidebar_panel_layout(
-        &self,
-        rect: Rect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let line_height = self.resolved_toolbar_height(self.current_line_height);
-        #[cfg(target_os = "windows")]
-        if let Some(dwrite) = self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()) {
-            return super::sidebar_panel::win_sidebar_panel_layout(
-                dwrite,
-                line_height,
-                rect,
-                panel,
-            );
-        }
-        // No live DWrite handle — nominal char-width estimate instead
-        let measure = NominalTextMeasure {
-            char_width: self.current_char_width,
-        };
-        panel.layout(
-            rect,
-            crate::primitives::sidebar_panel::SidebarPanelMeasure::new(line_height, 0.0),
-            |btn| {
-                crate::primitives::toolbar::ToolbarItemMeasure::new(
-                    crate::primitives::toolbar::measure_button(&measure, btn),
-                )
-            },
-        )
-    }
-
-    /// `diff_view_layout` is **not** overridden on this backend —
-    /// see `win::diff_view`'s module doc for why the trait default stays
-    /// the honest answer even after the shared `DiffView::layout` landed.
-    ///
-    /// Paint via the shared
-    /// [`crate::primitives::diff_view::native_surface_paint::paint`]
-    /// once a surface is attached — mirrors [`Self::draw_scrollbar`]. See
-    /// that fn's doc for the two named divergences (row/header text
-    /// vertical alignment; header-label ellipsize vs. hard-clip) found
-    /// while unifying `gtk::diff_view::draw_diff_view`,
-    /// `macos::diff_view::draw_diff_view` and
-    /// `win::diff_view::draw_diff_view` into one implementation. See
-    /// [`Self::draw_status_bar`]'s doc for the "surface not attached yet"
-    /// fallback posture.
-    fn draw_diff_view(
-        &mut self,
-        rect: Rect,
-        view: &crate::primitives::diff_view::DiffView,
-    ) -> crate::primitives::diff_view::DiffViewLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() && self.dwrite.is_some() {
-            let theme = self.current_theme;
-            let line_height = self.current_line_height;
-            // The diff view is editor-class — see the matching comment
-            // on `Self::draw_terminal` / `EditorSurface`'s own doc.
-            let mut surface = EditorSurface { backend: self };
-            return crate::primitives::diff_view::native_surface_paint::paint(
-                view,
-                &mut surface,
-                &theme,
-                rect,
-                line_height,
-            );
-        }
-        // No surface/DWrite yet — the trait's own default
-        // `diff_view_layout` (not overridden here — see this fn's doc)
-        // already computes the real row-based layout with no measurer
-        // at all, so delegate to it and paint nothing.
-        Backend::diff_view_layout(self, rect, view)
-    }
-
-    /// See [`Self::draw_status_bar`]'s doc for the "surface not attached
-    /// yet" fallback posture.
-    ///
-    /// Shared chart painting lives in [`crate::primitives::chart::paint`]
-    /// now — see that fn's doc for the divergences (the quadraui clip,
-    /// most notably — Windows never had one before this) resolved while
-    /// unifying `gtk::chart::draw_chart`, `macos::chart::draw_chart` and
-    /// `win::chart::draw_chart` into one implementation. Keeps
-    /// `Theme::default()` rather than `self.current_theme`, matching
-    /// `WinBackend::draw_form`'s own migration — see that fn's doc.
-    fn draw_chart(
-        &mut self,
-        rect: Rect,
-        chart: &crate::primitives::chart::Chart,
-        hovered_point: Option<(usize, usize)>,
-        crosshair_x: Option<f64>,
-    ) -> crate::primitives::chart::ChartLayout {
-        #[cfg(target_os = "windows")]
-        if self.surface.is_some() {
-            let layout = self.chart_layout(rect, chart);
-            let theme = Theme::default();
-            crate::primitives::chart::paint(
-                chart,
-                &layout,
-                self,
-                &theme,
-                hovered_point,
-                crosshair_x,
-            );
-            return layout;
-        }
-        // No surface yet — return the real (pure `char_width`/
-        // `line_height` estimate) layout via `chart_layout` and paint
-        // nothing.
-        let _ = (hovered_point, crosshair_x);
-        self.chart_layout(rect, chart)
-    }
-
-    /// Like [`Self::tree_layout`], no measurer is needed — chart
-    /// tick-label sizing only uses `char_width`/`line_height`, both
-    /// already cross-platform fields — so this needs no `self.dwrite`/
-    /// surface at all, computed directly rather than
-    /// reaching into the Windows-only `super::chart` module.
-    fn chart_layout(
-        &self,
-        rect: Rect,
-        chart: &crate::primitives::chart::Chart,
-    ) -> crate::primitives::chart::ChartLayout {
-        crate::primitives::layout_metrics::pixel_chart_layout(
-            chart,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            self.current_line_height,
-            self.current_char_width,
-        )
     }
 }
 
@@ -6554,11 +3349,66 @@ fn win_monitor_rect(hwnd: HWND) -> ServiceResult<RECT> {
 // `PaintSurface` impls carry. [`EditorSurface`] (below) is the opt-out adapter
 // the three editor-class call sites that reach this trait wrap `self` in
 // instead, mirroring `MacBackend::EditorSurface`/`GtkBackend::EditorSurface`.
-// [`ChromeSurface`] (also below) still exists for call sites that already wrap
-// `self` in it — harmless, since it resolves the same default plain `self` does.
+impl WinBackend {
+    /// A [`super::surface::D2dSurface`] over the attached render target
+    /// painting in `role`'s font: the editor handle for `Editor`, the
+    /// chrome handle (else the editor one) for every chrome role. `None`
+    /// before a surface is attached.
+    #[cfg(target_os = "windows")]
+    fn text_surface_for(&self, role: crate::FontRole) -> Option<super::surface::D2dSurface<'_>> {
+        let surface = self.surface.as_ref()?;
+        let dwrite = match role {
+            crate::FontRole::Editor => self.dwrite.as_ref(),
+            _ => self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()),
+        }?;
+        Some(super::surface::D2dSurface {
+            target: &surface.target,
+            dwrite: Some(dwrite),
+        })
+    }
+}
+
 impl PaintSurface for WinBackend {
+    /// Remembers the box so a later [`Backend::draw_focus_ring`] this
+    /// frame keeps clear of it — see `overlay_bounds_this_frame`.
+    fn surface_note_overlay(&mut self, rect: Rect) {
+        self.overlay_bounds_this_frame.push(rect);
+    }
+
     fn surface_begin_frame(&mut self, viewport: Viewport) {
         Backend::begin_frame(self, viewport);
+    }
+
+    /// Paints through [`EditorSurface`], this backend's editor-font twin.
+    fn surface_with_editor_font(&mut self, paint: &mut dyn FnMut(&mut dyn PaintSurface)) -> bool {
+        paint(&mut EditorSurface { backend: self });
+        true
+    }
+
+    /// Paints through a [`super::surface::D2dSurface`] carrying a
+    /// same-family, same-fallback clone of `chrome_dwrite` (else the
+    /// editor `dwrite`) at `size_px` — DirectWrite sizes are points at
+    /// the legacy 96/72 dpi ratio, so `size_px` is converted by
+    /// `72 / 96`. Returns `false`, painting nothing, when no surface is
+    /// attached yet.
+    fn surface_with_icon_font(
+        &mut self,
+        size_px: f32,
+        paint: &mut dyn FnMut(&mut dyn PaintSurface),
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        if let (Some(surface), Some(dwrite)) = (&self.surface, &self.dwrite) {
+            let dwrite = self.chrome_dwrite.as_ref().unwrap_or(dwrite);
+            let icon_dwrite = dwrite.with_size(size_px * 72.0 / 96.0);
+            let icon_dwrite = icon_dwrite.as_ref().unwrap_or(dwrite);
+            paint(&mut super::surface::D2dSurface {
+                target: &surface.target,
+                dwrite: Some(icon_dwrite),
+            });
+            return true;
+        }
+        let _ = (size_px, paint);
+        false
     }
 
     fn surface_end_frame(&mut self) {
@@ -6578,8 +3428,7 @@ impl PaintSurface for WinBackend {
     }
 
     /// `self` is the surface every non-editor-class primitive
-    /// measures/paints through unwrapped (`draw_data_table`'s shared
-    /// paint helper, `draw_panel`, `draw_toast_overlay`, …), so this
+    /// measures/paints through unwrapped (`draw_toast_overlay`, …), so this
     /// resolves `chrome_dwrite` — falling back to the editor `dwrite`
     /// handle only when no live chrome handle exists yet, the same
     /// "degrade, don't panic" convention
@@ -6607,13 +3456,10 @@ impl PaintSurface for WinBackend {
         )
     }
 
-    /// Overrides the default (which drops `bold`) —
-    /// `DWrite::measure_text_styled` already exists on this backend,
-    /// matching what `win::status_bar::draw_status_bar` measured
-    /// before its paint moved to
-    /// `primitives::status_bar::native_surface_paint::paint`. Also
-    /// resolves `chrome_dwrite` now, matching
-    /// [`Self::surface_measure_text`]'s doc above.
+    /// Overrides the default (which drops `bold`) with
+    /// `DWrite::measure_text_styled`, the bold-aware width the status
+    /// bar painter measures segments with, in `chrome_dwrite` as
+    /// [`Self::surface_measure_text`] does.
     fn surface_measure_text_styled(&self, text: &str, bold: bool) -> (f32, f32) {
         #[cfg(not(target_os = "windows"))]
         let _ = bold;
@@ -6637,7 +3483,7 @@ impl PaintSurface for WinBackend {
             let _ = super::text::fill_rect(&surface.target, rect, color);
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (rect, color);
     }
@@ -6651,7 +3497,7 @@ impl PaintSurface for WinBackend {
             let _ = super::text::fill_rounded_rect(&surface.target, rect, radius, color);
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (rect, radius, color);
     }
@@ -6662,7 +3508,7 @@ impl PaintSurface for WinBackend {
             let _ = super::text::stroke_rect(&surface.target, rect, color, stroke_width);
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (rect, color, stroke_width);
     }
@@ -6688,7 +3534,7 @@ impl PaintSurface for WinBackend {
             );
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (rect, radius, color, stroke_width);
     }
@@ -6737,7 +3583,7 @@ impl PaintSurface for WinBackend {
             }
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (rect, text, color, bold, scale_x);
     }
@@ -6756,17 +3602,18 @@ impl PaintSurface for WinBackend {
         if let Some(surface) = &self.surface {
             // Chrome text falls back to the editor `dwrite` handle if no
             // live chrome one exists yet — same "degrade, don't panic"
-            // convention as `WinBackend::draw_tree`'s doc describes.
+            // convention as `WinBackend`'s "Before a surface is attached" doc describes.
             let dwrite = match role {
-                crate::FontRole::Chrome => self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()),
                 crate::FontRole::Editor => self.dwrite.as_ref(),
+                _ => self.chrome_dwrite.as_ref().or(self.dwrite.as_ref()),
             };
             if let Some(dwrite) = dwrite {
-                let _ = dwrite.draw_text(&surface.target, text, rect, color);
+                let bold = role == crate::FontRole::ChromeBold;
+                let _ = dwrite.draw_text_styled(&surface.target, text, rect, color, bold);
                 return;
             }
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (rect, text, color, role);
     }
@@ -6780,6 +3627,35 @@ impl PaintSurface for WinBackend {
     /// the same way this verb would.
     fn surface_draw_icon_glyph(&mut self, rect: Rect, text: &str, color: crate::Color) {
         self.surface_draw_text_run(rect, text, color)
+    }
+
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+    ) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut surface) = self.text_surface_for(role) {
+            surface.surface_draw_text_line(origin, text, runs, role);
+        }
+        let _ = (origin, text, runs, role);
+    }
+
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        #[cfg(target_os = "windows")]
+        if let Some(mut surface) = self.text_surface_for(role) {
+            return surface.surface_text_x_at_index(text, runs, role, byte_idx);
+        }
+        let _ = role;
+        crate::paint_surface::monospace_text_x(text, runs, byte_idx, Backend::char_width(self))
     }
 
     fn surface_draw_line(
@@ -6802,7 +3678,7 @@ impl PaintSurface for WinBackend {
             );
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = (from, to, color, stroke_width);
     }
@@ -6813,7 +3689,7 @@ impl PaintSurface for WinBackend {
             super::text::push_clip(&surface.target, rect);
             return;
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
         let _ = rect;
     }
@@ -6823,237 +3699,52 @@ impl PaintSurface for WinBackend {
         if let Some(surface) = &self.surface {
             super::text::pop_clip(&surface.target);
         }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
+        // See `WinBackend`'s "Before a surface is attached" doc for why this degrades to a
         // no-op instead of panicking.
     }
 
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        self.scrollbar_fade_opacity()
+    }
+
+    /// See the [`WinBackend`] "Before a surface is attached" doc for the "surface not attached yet"
+    /// posture: no pixels to rasterise onto reports `Unsupported`. WIC
+    /// decoding and `DrawBitmap` are pure Direct2D, no `self.dwrite`.
     fn surface_draw_image(
         &mut self,
         rect: Rect,
         image: &crate::primitives::image::Image,
     ) -> crate::backend::ImagePaintResult {
-        Backend::draw_image(self, rect, image)
+        #[cfg(target_os = "windows")]
+        if let Some(surface) = &mut self.surface {
+            return super::surface::image::draw_image_cached(
+                &surface.target,
+                rect,
+                image,
+                &mut surface.images,
+            );
+        }
+        let _ = (rect, image);
+        crate::backend::ImagePaintResult::Unsupported
     }
 }
 
-/// Win-GUI twin of `MacBackend`'s `ChromeSurface` (see that
-/// struct's own doc) — wraps a `&mut WinBackend` so a primitive already
-/// migrated onto [`PaintSurface`] (today: [`Self::draw_status_bar_interactive`],
-/// [`Self::draw_sidebar_panel_interactive`]) paints through
-/// `chrome_dwrite` (falling back to the editor `dwrite` handle if no
-/// live chrome one exists yet — same "degrade, don't panic" convention
-/// as `WinBackend::surface_draw_text_run_with_role`) instead of
-/// `WinBackend`'s own [`PaintSurface`] impl above, which always
-/// resolves the editor `dwrite` handle. Only the four text-shaped
-/// methods below differ; every other verb forwards straight to
-/// `self.backend`.
-///
-/// Line height / char width are **not** swapped — row geometry stays
-/// seeded from the editor font's own metrics even while painting chrome
-/// text, matching [`Self::draw_dialog`]'s already-shipped behaviour (see
-/// that method's own test, "the row's clip box" paragraph, for why that
-/// divergence is already accepted on this backend). A future issue that
-/// gives `WinBackend` its own `chrome_line_height`/`chrome_char_width`
-/// fields — mirroring `MacBackend::chrome_line_height`/
-/// `chrome_char_width` — can revisit this; it is out of this issue's
-/// scope.
-// `ChromeSurface` is only ever constructed inside a `#[cfg(target_os =
-// "windows")]` block, so a non-Windows `--features win` check never
-// constructs it. This mirrors the identical
-// `#[cfg_attr(not(target_os = "windows"), allow(dead_code))]` already used
-// elsewhere in this file for the same reason.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-struct ChromeSurface<'a> {
-    backend: &'a mut WinBackend,
-}
-
-impl PaintSurface for ChromeSurface<'_> {
-    fn surface_begin_frame(&mut self, viewport: Viewport) {
-        self.backend.surface_begin_frame(viewport)
-    }
-
-    fn surface_end_frame(&mut self) {
-        self.backend.surface_end_frame()
-    }
-
-    fn surface_viewport(&self) -> Viewport {
-        self.backend.surface_viewport()
-    }
-
-    fn surface_line_height(&self) -> f32 {
-        self.backend.surface_line_height()
-    }
-
-    fn surface_char_width(&self) -> f32 {
-        self.backend.surface_char_width()
-    }
-
-    fn surface_measure_text(&self, text: &str) -> (f32, f32) {
-        #[cfg(target_os = "windows")]
-        if let Some(d) = self
-            .backend
-            .chrome_dwrite
-            .as_ref()
-            .or(self.backend.dwrite.as_ref())
-        {
-            if let Ok(m) = d.measure_text(text) {
-                return m;
-            }
-        }
-        self.backend.surface_measure_text(text)
-    }
-
-    fn surface_measure_text_styled(&self, text: &str, bold: bool) -> (f32, f32) {
-        #[cfg(target_os = "windows")]
-        if let Some(d) = self
-            .backend
-            .chrome_dwrite
-            .as_ref()
-            .or(self.backend.dwrite.as_ref())
-        {
-            if let Ok(m) = d.measure_text_styled(text, bold) {
-                return m;
-            }
-        }
-        self.backend.surface_measure_text_styled(text, bold)
-    }
-
-    fn surface_fill_rect(&mut self, rect: Rect, color: crate::Color) {
-        self.backend.surface_fill_rect(rect, color)
-    }
-
-    fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: crate::Color) {
-        self.backend.surface_fill_rounded_rect(rect, radius, color)
-    }
-
-    fn surface_stroke_rect(&mut self, rect: Rect, color: crate::Color, stroke_width: f32) {
-        self.backend.surface_stroke_rect(rect, color, stroke_width)
-    }
-
-    fn surface_stroke_rounded_rect(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        color: crate::Color,
-        stroke_width: f32,
-    ) {
-        self.backend
-            .surface_stroke_rounded_rect(rect, radius, color, stroke_width)
-    }
-
-    fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: crate::Color) {
-        #[cfg(target_os = "windows")]
-        if let Some(surface) = &self.backend.surface {
-            let dwrite = self
-                .backend
-                .chrome_dwrite
-                .as_ref()
-                .or(self.backend.dwrite.as_ref());
-            if let Some(dwrite) = dwrite {
-                let _ = dwrite.draw_text(&surface.target, text, rect, color);
-                return;
-            }
-        }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
-        // no-op instead of panicking.
-        let _ = (rect, text, color);
-    }
-
-    /// Chrome twin of `WinBackend`'s own #810 override — same
-    /// `italic`/`underline`-unsupported posture, same `scale_x` support
-    /// via `super::text::with_horizontal_scale`, just against
-    /// `chrome_dwrite` (falling back to `dwrite`).
-    #[allow(clippy::too_many_arguments)]
-    fn surface_draw_text_run_styled(
-        &mut self,
-        rect: Rect,
-        text: &str,
-        color: crate::Color,
-        bold: bool,
-        italic: bool,
-        underline: bool,
-        scale_x: f32,
-    ) {
-        let _ = (italic, underline);
-        #[cfg(target_os = "windows")]
-        if let Some(surface) = &self.backend.surface {
-            let dwrite = self
-                .backend
-                .chrome_dwrite
-                .as_ref()
-                .or(self.backend.dwrite.as_ref());
-            if let Some(dwrite) = dwrite {
-                if (scale_x - 1.0).abs() > f32::EPSILON {
-                    super::text::with_horizontal_scale(&surface.target, scale_x, rect.x, || {
-                        let _ = dwrite.draw_text_styled(&surface.target, text, rect, color, bold);
-                    });
-                } else {
-                    let _ = dwrite.draw_text_styled(&surface.target, text, rect, color, bold);
-                }
-                return;
-            }
-        }
-        // See `WinBackend::draw_tree`'s doc for why this degrades to a
-        // no-op instead of panicking.
-        let _ = (rect, text, color, bold, scale_x);
-    }
-
-    fn surface_draw_line(
-        &mut self,
-        from: Point,
-        to: Point,
-        color: crate::Color,
-        stroke_width: f32,
-    ) {
-        self.backend
-            .surface_draw_line(from, to, color, stroke_width)
-    }
-
-    fn surface_push_clip(&mut self, rect: Rect) {
-        self.backend.surface_push_clip(rect)
-    }
-
-    fn surface_pop_clip(&mut self) {
-        self.backend.surface_pop_clip()
-    }
-
-    fn surface_draw_image(
-        &mut self,
-        rect: Rect,
-        image: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        self.backend.surface_draw_image(rect, image)
-    }
-}
-
-/// The editor-class twin of [`ChromeSurface`] just above — the Win-GUI
-/// twin of `MacBackend::EditorSurface`/`GtkBackend::EditorSurface` (see
-/// those types' own docs). That adapter exists to reach `chrome_dwrite`
-/// from a primitive-generic call site; this one exists to reach the
-/// editor `dwrite` handle from one, since `WinBackend`'s own
+/// The Win-GUI twin of `MacBackend::EditorSurface`/
+/// `GtkBackend::EditorSurface` (see those types' own docs): it exists to
+/// reach the editor `dwrite` handle from a primitive-generic call site, since `WinBackend`'s own
 /// [`PaintSurface`] impl (above) now defaults to `chrome_dwrite` and a
 /// handful of primitives still need the editor font. The terminal and
 /// the plain text display paint through this trait and need
 /// `EditorSurface`; the diff view also paints through this trait and
-/// needs it too. The full-screen editor paints through its own dedicated
-/// DirectWrite calls instead of this trait at all (see
-/// [`WinBackend::draw_editor`]), so it needs neither adapter. The
-/// minimap and the command line are `crate::font_role::EditorClassPrimitive`
-/// too, but both reach their own dedicated `win::minimap`/
-/// `win::command_line` module functions directly with the editor
-/// `dwrite` handle (see [`WinBackend::draw_minimap`]/
-/// [`WinBackend::draw_command_line_selection`]) rather than through this
-/// trait, so they need no adapter here either.
+/// needs it too. The editor and the minimap select the editor font
+/// through `FontRole::Editor` on this backend's own surface.
 ///
 /// Every font-agnostic method (fills, strokes, clip, lines, images, frame
 /// lifecycle) forwards straight through to [`WinBackend`]'s own impl,
 /// which doesn't read the font either way. Line height / char width are
-/// **not** overridden, the same posture [`ChromeSurface`]'s own doc
-/// documents for the opposite direction — row geometry stays seeded from
-/// the editor font's own metrics regardless of which adapter wraps
-/// `self`, since `WinBackend` has no separate `chrome_line_height`/
-/// `chrome_char_width` fields to diverge from it (out of this issue's
-/// scope — see [`ChromeSurface`]'s doc).
+/// **not** overridden — row geometry stays seeded from the editor font's
+/// own metrics, since `WinBackend` has no separate `chrome_line_height`/
+/// `chrome_char_width` fields to diverge from it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct EditorSurface<'a> {
     backend: &'a mut WinBackend,
@@ -7184,6 +3875,40 @@ impl PaintSurface for EditorSurface<'_> {
         let _ = (rect, text, color, bold, scale_x);
     }
 
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+    ) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut surface) = self.backend.text_surface_for(crate::FontRole::Editor) {
+            surface.surface_draw_text_line(origin, text, runs, role);
+        }
+        let _ = (origin, text, runs, role);
+    }
+
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        #[cfg(target_os = "windows")]
+        if let Some(mut surface) = self.backend.text_surface_for(crate::FontRole::Editor) {
+            return surface.surface_text_x_at_index(text, runs, role, byte_idx);
+        }
+        let _ = role;
+        crate::paint_surface::monospace_text_x(
+            text,
+            runs,
+            byte_idx,
+            Backend::char_width(&*self.backend),
+        )
+    }
+
     fn surface_draw_line(
         &mut self,
         from: Point,
@@ -7203,6 +3928,10 @@ impl PaintSurface for EditorSurface<'_> {
         self.backend.surface_pop_clip()
     }
 
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        self.backend.surface_overlay_scrollbar_opacity()
+    }
+
     fn surface_draw_image(
         &mut self,
         rect: Rect,
@@ -7214,12 +3943,20 @@ impl PaintSurface for EditorSurface<'_> {
 
 #[cfg(test)]
 mod tests {
+    // Tests exercise the deprecated row-family `Backend::draw_*`/`*_layout`
+    // methods directly, alongside their `DrawsPrimitives::draw_primitive`
+    // replacements — this deprecation targets callers, not
+    // this file's own coverage of the methods it deprecates.
+    #![allow(deprecated)]
     use super::*;
+    use crate::backend::DrawsPrimitives;
+    use crate::ListView;
 
-    /// Build a flat tree of `n_rows` leaf rows for `tree_vscrollbar`
-    /// integration tests.
-    fn flat_tree(n_rows: usize) -> TreeView {
-        TreeView {
+    /// Build a flat tree of `n_rows` leaf rows for the tree paint tests,
+    /// which run only on Windows.
+    #[cfg(target_os = "windows")]
+    fn flat_tree(n_rows: usize) -> crate::TreeView {
+        crate::TreeView {
             id: WidgetId::new("test:tree:vscrollbar"),
             rows: (0..n_rows)
                 .map(|i| crate::primitives::tree::TreeRow {
@@ -7236,112 +3973,11 @@ mod tests {
             selection_mode: crate::types::SelectionMode::Single,
             selected_path: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             style: crate::types::TreeStyle::default(),
             has_focus: false,
         }
-    }
-
-    /// `tree_vscrollbar` must use the `line_height * 1.4` pitch
-    /// `layout_metrics::tree_layout` paints for non-header rows, not the raw
-    /// `line_height`. With 15 rows at the real 22.4px→22px pitch, only 13 fit
-    /// into a 300px-tall viewport (300/22 = 13), so an overflow scrollbar must
-    /// appear — the raw-`line_height` math (300/16 = 18) would have wrongly
-    /// reported "everything fits". The row pitch governs the minimum thumb
-    /// length, not the track's width (see
-    /// `win_backend_tree_vscrollbar_track_width_follows_style_token` for that).
-    /// Cross-platform: no `target_os = "windows"` gate needed — see
-    /// `tree_vscrollbar`'s doc.
-    #[test]
-    fn win_backend_tree_vscrollbar_uses_tree_layout_row_pitch_not_raw_line_height() {
-        let backend = WinBackend::new();
-        let tree = flat_tree(15);
-        let rect = Rect::new(0.0, 0.0, 20.0, 300.0);
-
-        let sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at the real 22px row pitch overflow a 300px viewport");
-
-        let expected_row_h = ((backend.current_line_height as f64 * 1.4).round()) as f32;
-        assert_eq!(
-            sb.track.width,
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH,
-            "default track width must match the TREE_VSCROLLBAR_WIDTH literal, \
-             independent of whatever Style::scrollbar_width happens to read"
-        );
-        assert!(
-            sb.thumb_len >= expected_row_h,
-            "minimum thumb length (and row pitch) must match tree_layout's \
-             non-header item_height, not the raw line_height"
-        );
-    }
-
-    /// `tree_scroll_row_height` must report the real painted pitch —
-    /// [`crate::primitives::layout_metrics::tree_row_pitch`] run through
-    /// [`WinBackend::resolved_row_height`] — not the raw editor
-    /// `line_height`, so a `TreeController` accumulating `scroll_px`
-    /// against this basis agrees with what `draw_tree`/
-    /// `draw_tree_with_state` actually paint. Mirrors
-    /// `MacBackend::tree_scroll_row_height_is_the_real_painted_pitch_not_the_editor_line_height`.
-    #[test]
-    fn tree_scroll_row_height_is_the_real_painted_pitch_not_the_editor_line_height() {
-        let mut backend = WinBackend::new();
-        let tree = flat_tree(1);
-
-        let default_row_height = backend.tree_scroll_row_height(&tree);
-        assert_ne!(
-            default_row_height,
-            backend.line_height(),
-            "the real painted pitch (line_height * 1.4) must not equal the \
-             raw editor line_height"
-        );
-        assert_eq!(
-            default_row_height as f64,
-            crate::primitives::layout_metrics::tree_row_pitch(
-                &tree,
-                backend.resolved_row_height(backend.current_line_height) as f64
-            )
-        );
-
-        // A host-set `Style::row_height` above the font's own line
-        // height must be honoured too — `resolved_row_height` floors at
-        // it, and `tree_scroll_row_height` must track that override.
-        backend.set_style(crate::Style::default().with_row_height(50.0));
-        let overridden_row_height = backend.tree_scroll_row_height(&tree);
-        assert_eq!(
-            overridden_row_height as f64,
-            crate::primitives::layout_metrics::tree_row_pitch(&tree, 50.0)
-        );
-    }
-
-    /// `tree_vscrollbar`'s track width must follow a host-set
-    /// `Style::scrollbar_width`, the same live field
-    /// `native_surface_paint::paint` reads for `TreeView` — so the painted
-    /// track and the hit-tested track can never drift apart, at the
-    /// default width or a host override. Mirrors
-    /// `win_backend_list_vscrollbar_track_width_follows_style_token`.
-    /// Pure geometry, no `target_os = "windows"` gate needed. `rect` is
-    /// 200px wide — wider than the 24px override below — so the track
-    /// (`area.x + area.width - track_width`) stays inside its own rect
-    /// instead of hanging off the left edge the way a narrower fixture
-    /// would.
-    #[test]
-    fn win_backend_tree_vscrollbar_track_width_follows_style_token() {
-        let mut backend = WinBackend::new();
-        let tree = flat_tree(15);
-        let rect = Rect::new(0.0, 0.0, 200.0, 300.0);
-
-        let default_sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at the real 22px row pitch overflow a 300px viewport");
-        assert_eq!(
-            default_sb.track.width,
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH,
-            "default track width must match the TREE_VSCROLLBAR_WIDTH literal, \
-             independent of whatever Style::scrollbar_width happens to read"
-        );
-
-        backend.set_style(crate::Style::default().with_scrollbar_width(24.0));
-        let overridden_sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at the real 22px row pitch overflow a 300px viewport");
-        assert_eq!(overridden_sb.track.width, 24.0);
     }
 
     /// Pre-attach fallback: before a surface/DirectWrite
@@ -7569,52 +4205,7 @@ mod tests {
         );
     }
 
-    /// Changing the chrome (`ui_font_size_pt`) default must never move the
-    /// 22px list/tree row-height token: row pitch is resolved from
-    /// `Style::row_height`/the *editor* font's line height
-    /// ([`WinBackend::resolved_row_height`]), never from the chrome font
-    /// size this issue adjusts. Asserted against the real resolved row
-    /// height, not just read off `Style::default()`, so a future change
-    /// that *does* wire the chrome font into row pitch would fail this
-    /// test rather than silently drifting.
-    #[test]
-    fn win_backend_default_ui_font_size_change_does_not_move_the_22px_row_token() {
-        let backend = WinBackend::new();
-        let tree = flat_tree(3);
-        // A 200px-tall viewport against 3 rows leaves every row
-        // unclipped, so `bounds.height` is the real resolved row pitch,
-        // not a viewport-truncated remainder.
-        let layout = Backend::tree_layout(&backend, Rect::new(0.0, 0.0, 200.0, 200.0), &tree);
-        assert_eq!(
-            layout.visible_rows[0].bounds.height, 22.0,
-            "tree_layout's resolved row height must stay at the Style::row_height \
-             default (22px) regardless of DEFAULT_UI_FONT_SIZE_PT"
-        );
-    }
-
-    /// A host-set `TreeStyle::row_height` must be honored
-    /// by `tree_vscrollbar`, exactly as `tree_layout`/`draw_tree` honor
-    /// it — not silently ignored in favor of `line_height`. It governs the
-    /// minimum thumb length, not the track's width.
-    #[test]
-    fn win_backend_tree_vscrollbar_honors_tree_style_row_height_override() {
-        let backend = WinBackend::new();
-        let mut tree = flat_tree(15);
-        tree.style.row_height = Some(50);
-        let rect = Rect::new(0.0, 0.0, 20.0, 300.0);
-
-        let sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at a 50px override overflow a 300px viewport (6 visible)");
-        assert_eq!(
-            sb.track.width,
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH,
-            "default track width must match the TREE_VSCROLLBAR_WIDTH literal, \
-             independent of whatever Style::scrollbar_width happens to read"
-        );
-        assert!(sb.thumb_len >= 50.0);
-    }
-
-    /// `list_vscrollbar`'s track width must follow a host-set
+    /// A list's reported vertical scrollbar track width must follow a host-set
     /// `Style::scrollbar_width`, the same live field
     /// `native_surface_paint::paint` reads — so the painted track and
     /// the hit-tested track can never drift apart, at the default width
@@ -7636,15 +4227,20 @@ mod tests {
                 .collect(),
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: true,
+            striped: false,
         };
         let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
 
-        let default_sb = Backend::list_vscrollbar(&backend, rect, &list)
+        let default_sb = backend
+            .layout_primitive(rect, &list)
+            .vscrollbar
             .expect("30 rows must overflow a 100px viewport");
         assert_eq!(
             default_sb.track.width,
@@ -7652,7 +4248,9 @@ mod tests {
         );
 
         backend.set_style(crate::Style::default().with_scrollbar_width(24.0));
-        let overridden_sb = Backend::list_vscrollbar(&backend, rect, &list)
+        let overridden_sb = backend
+            .layout_primitive(rect, &list)
+            .vscrollbar
             .expect("30 rows must overflow a 100px viewport");
         assert_eq!(overridden_sb.track.width, 24.0);
     }
@@ -7757,97 +4355,6 @@ mod tests {
             WindowControl::set_decorated(&mut b, false),
             Err(BackendError::Unsupported)
         ));
-    }
-
-    /// Pins the Windows column of the shared `hscrollbar_track` fix
-    /// as the reference behaviour macOS's copy had silently dropped —
-    /// `list_hscrollbar` insets the track by one char width on each side
-    /// (and moves it up one row) for a `bordered` list, so the thumb sits
-    /// inside the border rather than overpainting it. Pure geometry, no
-    /// `target_os = "windows"` gate needed.
-    #[test]
-    fn win_backend_list_hscrollbar_insets_track_for_bordered_list() {
-        let mut b = WinBackend::new();
-        b.set_current_char_width(8.0);
-        b.set_current_line_height(16.0);
-        // The hscrollbar's row pitch now follows `draw_list`'s own
-        // (`resolved_row_height`, which defaults to `Style::row_height`
-        // on a pixel backend) — not the raw `current_line_height` set
-        // above, which this test keeps only for the char-width-based
-        // inset math on `track.x`/`track.width`.
-        let row_h = b.current_style().row_height;
-        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-        let list = |bordered: bool| -> ListView {
-            ListView {
-                id: WidgetId::new("l"),
-                title: None,
-                items: vec![crate::ListItem {
-                    text: crate::types::StyledText::plain(&"x".repeat(40)),
-                    detail: None,
-                    icon: None,
-                    decoration: crate::types::Decoration::default(),
-                }],
-                selected_idx: 0,
-                scroll_offset: 0,
-                has_focus: true,
-                bordered,
-                h_scroll: 0,
-                max_content_width: Some(40),
-                show_v_scrollbar: false,
-            }
-        };
-
-        let flat_sb = b
-            .list_hscrollbar(rect, &list(false))
-            .expect("overflowing content should yield a scrollbar");
-        assert_eq!(flat_sb.track.x, 0.0);
-        assert_eq!(flat_sb.track.width, 200.0);
-
-        let bordered_sb = b
-            .list_hscrollbar(rect, &list(true))
-            .expect("overflowing content should yield a scrollbar");
-        assert_eq!(bordered_sb.track.x, 8.0);
-        assert_eq!(bordered_sb.track.width, 184.0);
-        assert_eq!(bordered_sb.track.y, 100.0 - 2.0 * row_h);
-        assert!(bordered_sb.track.x >= rect.x + 8.0);
-        assert!(bordered_sb.track.x + bordered_sb.track.width <= rect.x + rect.width - 8.0);
-    }
-
-    /// `Backend::set_style` overriding `row_height` changes the row
-    /// pitch `list_layout` resolves — the acceptance bar for this chrome
-    /// metric, mirrored from `MacBackend`'s equivalent test.
-    #[test]
-    fn win_backend_list_layout_row_pitch_follows_a_set_style_override() {
-        let mut b = WinBackend::new();
-        b.set_current_line_height(10.0);
-        let list = ListView {
-            id: WidgetId::new("l"),
-            title: None,
-            items: vec![crate::ListItem {
-                text: crate::types::StyledText::plain("row"),
-                detail: None,
-                icon: None,
-                decoration: crate::types::Decoration::default(),
-            }],
-            selected_idx: 0,
-            scroll_offset: 0,
-            has_focus: true,
-            bordered: false,
-            h_scroll: 0,
-            max_content_width: None,
-            show_v_scrollbar: false,
-        };
-        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-
-        let default_layout = Backend::list_layout(&b, rect, &list);
-        assert_eq!(
-            default_layout.visible_items[0].bounds.height,
-            b.current_style().row_height
-        );
-
-        b.set_style(crate::Style::default().with_row_height(30.0));
-        let overridden_layout = Backend::list_layout(&b, rect, &list);
-        assert_eq!(overridden_layout.visible_items[0].bounds.height, 30.0);
     }
 
     /// The stash-then-reuse pattern this issue exists to
@@ -8037,6 +4544,26 @@ mod tests {
         let mut b = WinBackend::new();
         let ev = b.fold_double_click(UiEvent::WindowFocused(true));
         assert_eq!(ev, UiEvent::WindowFocused(true));
+    }
+
+    /// `PreprocessBackend::widget_routing_mut` returns `Some`, wiring
+    /// `WinBackend` onto `runtime::preprocess_event`'s widget-contract
+    /// routing step — and the returned state is the same `BackendCore`
+    /// instance across calls, not a fresh one each time.
+    #[test]
+    fn widget_routing_mut_is_wired_and_stable_across_calls() {
+        use crate::runtime::PreprocessBackend;
+
+        let mut b = WinBackend::new();
+        let routing = b
+            .widget_routing_mut()
+            .expect("WinBackend must opt into widget-contract routing");
+        routing.hovered = Some(WidgetId::new("hovered"));
+
+        assert_eq!(
+            b.widget_routing_mut().unwrap().hovered,
+            Some(WidgetId::new("hovered"))
+        );
     }
 
     // ── Event queue adapter ──────────────────────────────────────────────
@@ -8253,7 +4780,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_activity_bar_tracks_keyboard_focus() {
+    fn painted_activity_bar_tracks_keyboard_focus() {
         let mut b = WinBackend::new();
         let bar = ActivityBar {
             id: WidgetId::new("demo:bar"),
@@ -8262,17 +4789,17 @@ mod tests {
             active_accent: None,
             selection_bg: None,
             is_keyboard_focused: true,
+            style: Default::default(),
         };
-        // No surface attached — every real Direct2D call in
-        // `draw_activity_bar` is behind `#[cfg(target_os = "windows")]`
-        // and this test isn't, so on a non-Windows host it falls to the
-        // `todo!()` stub *after* the focus-tracking below has already
-        // run (see that method's doc). Catch the panic so this test
-        // proves the tracking half of the contract everywhere, while
-        // `win::testing`'s headless-surface driver tests prove the paint
-        // half for real on Windows.
+        // The frame's painted-widget record is what `end_frame` reads the
+        // focused rail from, so paint the bar through the widget contract
+        // and close the frame. No surface is attached, so neither call
+        // reaches Direct2D.
+        crate::primitive::clear_painted_widgets();
+        let _ =
+            crate::DrawsPrimitives::draw_dyn(&mut b, Rect::new(0.0, 0.0, 40.0, 200.0), &bar, &());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            b.draw_activity_bar(Rect::new(0.0, 0.0, 40.0, 200.0), &bar, None);
+            b.end_frame();
         }));
         assert_eq!(
             b.focused_activity_bar_id(),
@@ -8588,13 +5115,12 @@ mod tests {
         assert_eq!(b.nc_hit_test(100.0, 16.0), Some(true));
     }
 
-    /// End-to-end regression: nothing ever registered a zone for the real
-    /// widgets a host paints inside the title-bar band — this test drives the
-    /// real paint path: register the band, call `Backend::draw_menu_bar` with a
-    /// real `MenuBar` sitting inside it, and confirm a click on the label now
-    /// excludes itself from `HTCAPTION` — with no hand-registered zone of its own.
+    /// End-to-end: a `MenuBar` painted through the widget contract inside
+    /// the title-bar band records its items as sub-regions, so a click on a
+    /// label excludes itself from `HTCAPTION` with no hand-registered zone
+    /// of its own.
     #[test]
-    fn draw_menu_bar_registers_its_own_item_zones_inside_the_band() {
+    fn menu_bar_painted_through_the_contract_excludes_its_items_from_the_band() {
         let mut b = WinBackend::new();
         let band = Rect::new(0.0, 0.0, 800.0, 32.0);
         Backend::register_zone(&mut b, WidgetId::new(WinBackend::TITLE_BAR_DRAG_ZONE), band);
@@ -8618,7 +5144,9 @@ mod tests {
             open_item: None,
             focused_item: None,
         };
-        let layout = Backend::draw_menu_bar(&mut b, Rect::new(0.0, 0.0, 300.0, 32.0), &bar);
+        let bar_rect = Rect::new(0.0, 0.0, 300.0, 32.0);
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut b, bar_rect, &bar, &());
+        let layout = crate::DrawsPrimitives::layout_primitive(&b, bar_rect, &bar).layout;
         let file_item = layout
             .visible_items
             .iter()
@@ -8634,11 +5162,14 @@ mod tests {
         assert_eq!(b.nc_hit_test(790.0, 16.0), Some(true));
     }
 
-    /// Same regression as above for `Backend::draw_status_bar_interactive`
-    /// — vimcode's inline minimize/maximize/close buttons are ordinary
-    /// `action_id` status-bar segments drawn into the band.
+    /// A status bar painted into the band through the widget contract
+    /// (vimcode's inline minimize/maximize/close buttons are ordinary
+    /// `action_id` status-bar segments) needs no zone of its own: its
+    /// segments are recorded as painted sub-regions, and `nc_hit_test`
+    /// reads those as `HTCLIENT`.
     #[test]
-    fn draw_status_bar_interactive_registers_its_own_segment_zones_inside_the_band() {
+    fn status_bar_segments_read_as_client_inside_the_band() {
+        use crate::backend::DrawsPrimitives;
         let mut b = WinBackend::new();
         let band = Rect::new(0.0, 0.0, 800.0, 32.0);
         Backend::register_zone(&mut b, WidgetId::new(WinBackend::TITLE_BAR_DRAG_ZONE), band);
@@ -8663,110 +5194,66 @@ mod tests {
                 },
             ],
         };
-        let interaction = crate::interaction::InteractionState::new();
-        let status_rect = Rect::new(600.0, 0.0, 200.0, 32.0);
-        let layout = Backend::draw_status_bar_interactive(&mut b, status_rect, &bar, &interaction);
-        let (close_rect, hit) = layout
-            .hit_regions
-            .iter()
-            .find(|(_, hit)| {
-                matches!(hit, StatusBarHit::Segment(id) if *id == WidgetId::new("titlebar:close"))
-            })
-            .expect("close segment must be a registered hit region");
-        let _ = hit;
-        // `close_rect` is bar-local (the layout's own,
-        // documented contract — see `register_status_bar_segment_zones`'s
-        // doc). The probe point must be derived independently of that
-        // bar-local layout by adding `status_rect`'s own absolute origin
-        // back in, not by reusing whatever the (potentially still buggy)
-        // registered zone reports — otherwise a future regression of this
-        // exact "local vs. absolute" shape could ship past this test
-        // again undetected.
-        let (cx, cy) = (
-            status_rect.x + close_rect.x + close_rect.width / 2.0,
-            status_rect.y + close_rect.y + close_rect.height / 2.0,
-        );
-        // On the close button's real, absolute screen position: must
-        // reach the app as a normal click, not get swallowed as a
-        // caption drag.
-        assert_eq!(b.nc_hit_test(cx, cy), Some(false));
-        assert_eq!(b.nc_hit_test(10.0, 16.0), Some(true));
-    }
-
-    /// The regression above with a non-zero `rect.x`/
-    /// `rect.y` specifically targeted — the exact gap that let the bug
-    /// ship past `draw_status_bar_interactive_registers_its_own_segment_
-    /// zones_inside_the_band` above, whose non-zero `rect.x` alone wasn't
-    /// enough because its probe point was derived from the same
-    /// (buggy) bar-local layout the production code also mis-registered.
-    /// This test instead asserts directly on the *registered* zone's
-    /// `bounds`, bypassing `nc_hit_test` band containment entirely, so it
-    /// cannot pass "for the wrong reason."
-    #[test]
-    fn register_status_bar_segment_zones_translates_bar_local_bounds_by_rect_origin() {
-        let mut b = WinBackend::new();
-        let bar = StatusBar {
-            id: WidgetId::new("titlebar:controls"),
-            left_segments: vec![],
-            right_segments: vec![crate::primitives::status_bar::StatusBarSegment {
-                text: "X".into(),
-                fg: crate::types::Color::rgb(255, 255, 255),
-                bg: crate::types::Color::rgb(0, 0, 0),
-                bold: false,
-                action_id: Some(WidgetId::new("titlebar:close")),
-            }],
-        };
-        let interaction = crate::interaction::InteractionState::new();
-        // Non-zero x and y, matching real-world geometry (a controls bar anchored
-        // near the window's right edge).
-        let status_rect = Rect::new(850.0, 4.0, 150.0, 28.0);
-        let layout = Backend::draw_status_bar_interactive(&mut b, status_rect, &bar, &interaction);
+        crate::primitive::clear_painted_widgets();
+        // Non-zero x and y, so a probe derived from bar-local bounds alone
+        // would miss the painted segment.
+        let status_rect = Rect::new(600.0, 2.0, 200.0, 28.0);
+        let painted = b.draw_dyn(status_rect, &bar, &());
+        let layout = &painted
+            .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+            .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+            .layout;
         let (close_rect, _) = layout
             .hit_regions
             .iter()
             .find(|(_, hit)| {
-                matches!(hit, StatusBarHit::Segment(id) if *id == WidgetId::new("titlebar:close"))
+                matches!(
+                    hit,
+                    crate::primitives::status_bar::StatusBarHit::Segment(id)
+                        if *id == WidgetId::new("titlebar:close")
+                )
             })
-            .expect("close segment must be a registered hit region");
-
-        let registered = b
-            .zones
-            .iter()
-            .find(|z| z.id == WidgetId::new("titlebar:close"))
-            .expect("close segment zone must be registered")
-            .bounds;
-
-        // The registered zone's bounds must be `status_rect`'s absolute
-        // origin plus the layout's bar-local bounds — not the bar-local
-        // bounds verbatim (the pre-fix behaviour, which left the zone
-        // overlapping whatever was painted at the left edge of the band
-        // instead of the button's real position near the right edge).
-        assert_eq!(registered.x, status_rect.x + close_rect.x);
-        assert_eq!(registered.y, status_rect.y + close_rect.y);
-        assert_eq!(registered.width, close_rect.width);
-        assert_eq!(registered.height, close_rect.height);
-        assert!(
-            registered.x > 0.0,
-            "regression guard: bar-local bounds alone would be well under \
-             status_rect.x's 850.0, not reflecting the real absolute position"
+            .expect("close segment must be a hit region");
+        // `close_rect` is bar-local; the probe adds `status_rect`'s own
+        // absolute origin back in.
+        let (cx, cy) = (
+            status_rect.x + close_rect.x + close_rect.width / 2.0,
+            status_rect.y + close_rect.y + close_rect.height / 2.0,
         );
+        assert_eq!(b.nc_hit_test(cx, cy), Some(false));
+        assert_eq!(b.nc_hit_test(10.0, 16.0), Some(true));
     }
 
-    /// Same regression for `Backend::draw_command_center` — the
-    /// command-centre search box the issue names explicitly.
+    /// Paint `cc` into `rect` through the widget contract, the way a host
+    /// pushes it as a `Surface::Widget`, and hand back its layout.
+    fn draw_command_center_widget(
+        b: &mut WinBackend,
+        rect: Rect,
+        cc: &crate::CommandCenter,
+    ) -> crate::CommandCenterLayout {
+        use crate::backend::DrawsPrimitives;
+        b.draw_dyn(rect, cc, &())
+            .downcast_ref::<crate::CommandCenterLayout>()
+            .expect("a CommandCenter lays out as a CommandCenterLayout")
+            .clone()
+    }
+
+    /// A widget-contract `CommandCenter` painted into the band needs no
+    /// zone of its own: its arrows and search box are recorded as
+    /// painted sub-regions, and `nc_hit_test` reads those as `HTCLIENT`.
     #[test]
-    fn draw_command_center_registers_its_own_zones_inside_the_band() {
+    fn command_center_sub_regions_read_as_client_inside_the_band() {
         let mut b = WinBackend::new();
         let band = Rect::new(0.0, 0.0, 800.0, 32.0);
         Backend::register_zone(&mut b, WidgetId::new(WinBackend::TITLE_BAR_DRAG_ZONE), band);
 
-        let cc = CommandCenter {
+        let cc = crate::CommandCenter {
             id: WidgetId::new("titlebar:cc"),
             back_enabled: true,
             forward_enabled: true,
             search_label: "project-name".into(),
         };
-        let layout = Backend::draw_command_center(&mut b, Rect::new(300.0, 0.0, 400.0, 32.0), &cc);
+        let layout = draw_command_center_widget(&mut b, Rect::new(300.0, 0.0, 400.0, 32.0), &cc);
         let search = layout.search_bounds.expect("search box must be laid out");
         let (cx, cy) = (
             search.x + search.width / 2.0,
@@ -8786,7 +5273,7 @@ mod tests {
     /// container with unclaimed room — this test probes the gap between the
     /// container's left edge and the centred content instead.
     #[test]
-    fn draw_command_center_leaves_its_own_container_padding_as_caption() {
+    fn command_center_leaves_its_own_container_padding_as_caption() {
         let mut b = WinBackend::new();
         let band = Rect::new(0.0, 0.0, 900.0, 32.0);
         Backend::register_zone(&mut b, WidgetId::new(WinBackend::TITLE_BAR_DRAG_ZONE), band);
@@ -8795,14 +5282,14 @@ mod tests {
         // search-box width, so the centred content (2 arrows + 2 gaps +
         // the 280px floor) is well short of the 400px-wide container
         // below — leaving real padding on both sides to probe.
-        let cc = CommandCenter {
+        let cc = crate::CommandCenter {
             id: WidgetId::new("titlebar:cc"),
             back_enabled: true,
             forward_enabled: true,
             search_label: "x".into(),
         };
         let container = Rect::new(300.0, 0.0, 400.0, 32.0);
-        let layout = Backend::draw_command_center(&mut b, container, &cc);
+        let layout = draw_command_center_widget(&mut b, container, &cc);
 
         let back = layout.back_bounds.expect("back arrow must be laid out");
         assert!(
@@ -8820,7 +5307,7 @@ mod tests {
         assert_eq!(b.nc_hit_test(pad_x, 16.0), Some(true));
     }
 
-    /// A coarser zone that contains the whole band (e.g. `AppShell`'s own
+    /// A coarser zone that contains the whole band (e.g. `ShellView`'s own
     /// `"app-shell:window"` whole-window zone) must **not** be treated as
     /// an exclusion — otherwise every point in the band would read as
     /// "covered by another zone" and this would always answer
@@ -8895,8 +5382,8 @@ mod tests {
     }
 
     /// `Backend::set_theme` must reach the rasterisers, not just be stored and
-    /// ignored — a real `HeadlessSurface` pixel probe. Tests
-    /// [`super::terminal::draw_terminal_divider`]'s painted pixel: a single flat
+    /// ignored — a real `HeadlessSurface` pixel probe. Tests a
+    /// [`crate::TerminalDivider`]'s painted pixel: a single flat
     /// `theme.separator` fill with no blending, so a non-default theme's colour
     /// must come through pixel-exact if `set_theme` is wired at all.
     #[cfg(target_os = "windows")]
@@ -8930,7 +5417,11 @@ mod tests {
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         // 1 DIP wide at x=0, spanning the full probe height — see
         // `crate::terminal_style::divider_geometry`.
-        backend.draw_terminal_divider(Rect::new(0.0, 0.0, 1.0, H as f32));
+        crate::DrawsPrimitives::draw_primitive(
+            &mut backend,
+            Rect::new(0.0, 0.0, 1.0, H as f32),
+            &crate::TerminalDivider::new(WidgetId::new("divider")),
+        );
         backend.end_frame();
 
         let px = surface.pixel_at(0, H / 2);
@@ -8982,10 +5473,16 @@ mod tests {
             active_accent: None,
             selection_bg: None,
             is_keyboard_focused: false,
+            style: Default::default(),
         };
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_activity_bar(Rect::new(0.0, 0.0, W as f32, H as f32), &bar, None);
+        let _ = crate::DrawsPrimitives::draw_dyn(
+            &mut backend,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &bar,
+            &(),
+        );
         backend.end_frame();
 
         let px = surface.pixel_at(W / 2, H / 2);
@@ -9031,7 +5528,12 @@ mod tests {
         };
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_menu_bar(Rect::new(0.0, 0.0, W as f32, H as f32), &bar);
+        let _ = crate::DrawsPrimitives::draw_dyn(
+            &mut backend,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &bar,
+            &(),
+        );
         backend.end_frame();
 
         let px = surface.pixel_at(W / 2, H / 2);
@@ -9045,9 +5547,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn set_theme_reaches_the_context_menu() {
-        use crate::primitives::context_menu::{
-            ContextMenuItem, ContextMenuItemMeasure, ContextMenuPlacement,
-        };
+        use crate::primitives::context_menu::{ContextMenuItem, ContextMenuPlacement};
         use crate::theme::Theme;
         use crate::types::{Color, StyledText};
         use crate::win::testing::HeadlessSurface;
@@ -9072,10 +5572,9 @@ mod tests {
             ..Theme::default()
         });
 
-        // Two real items, because `ContextMenu::layout_at` derives the
-        // popup's height from the summed per-item measures: an empty
-        // `items` gives `bounds.height == 0`, `draw_context_menu`
-        // early-returns without painting a single pixel, and the probe
+        // Two real items, because the popup's height is the summed
+        // per-item heights: an empty `items` gives `bounds.height == 0`,
+        // the painter early-returns without painting a single pixel, and the probe
         // reads `begin_frame`'s clear colour instead of the fill under
         // test. Each item carries an `id` (an `id`-less item *is* the
         // separator — `ContextMenuItem::is_separator`), a one-char label
@@ -9094,14 +5593,15 @@ mod tests {
             selected_idx: 0,
             bg: None,
             placement: ContextMenuPlacement::AnchorPoint,
+            glyphs: Default::default(),
         };
-        let viewport = Rect::new(0.0, 0.0, W as f32, H as f32);
-        let layout = menu.layout(4.0, 4.0, viewport, 60.0, |_| {
-            ContextMenuItemMeasure::new(20.0)
-        });
-
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_context_menu(&menu, &layout);
+        let layout = crate::DrawsPrimitives::draw_primitive(
+            &mut backend,
+            Rect::new(4.0, 4.0, 60.0, H as f32 - 8.0),
+            &menu,
+        )
+        .layout;
         backend.end_frame();
 
         assert!(
@@ -9132,7 +5632,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn set_theme_reaches_the_completions() {
-        use crate::primitives::completions::{CompletionItem, CompletionItemMeasure};
+        use crate::primitives::completions::{CompletionItem, Completions};
         use crate::theme::Theme;
         use crate::types::{Color, StyledText};
         use crate::win::testing::HeadlessSurface;
@@ -9157,12 +5657,11 @@ mod tests {
             ..Theme::default()
         });
 
-        // Two real items, because `Completions::layout` sums the
-        // per-item measures to size the popup: an empty `items` gives
-        // `bounds.height == 0`, `draw_completions` early-returns without
-        // painting anything, and the probe reads `begin_frame`'s clear
-        // colour instead of the fill under test. `detail` stays `None`
-        // so no right-aligned text paints into the probe column.
+        // Two real items, so the popup has a second, unselected row for
+        // the probe: with no items there are no rows, nothing paints,
+        // and the probe reads `begin_frame`'s clear colour instead of
+        // the fill under test. `detail` stays `None` so no right-aligned
+        // text paints into the probe column.
         let item = |label: &str| CompletionItem {
             label: StyledText::plain(label),
             detail: None,
@@ -9177,13 +5676,13 @@ mod tests {
             scroll_offset: 0,
             has_focus: true,
         };
-        let viewport = Rect::new(0.0, 0.0, W as f32, H as f32);
-        let layout = completions.layout(10.0, 10.0, 16.0, viewport, 120.0, 60.0, |_| {
-            CompletionItemMeasure::new(16.0)
-        });
+        // The popup's already-placed box, tall enough for both rows at
+        // this backend's own chrome row pitch.
+        let popup = Rect::new(10.0, 10.0, 120.0, 80.0);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_completions(&completions, &layout);
+        let layout =
+            crate::DrawsPrimitives::draw_primitive(&mut backend, popup, &completions).layout;
         backend.end_frame();
 
         assert!(
@@ -9240,7 +5739,8 @@ mod tests {
         });
 
         let (hit_regions, _input_width) = compute_hit_regions(50, false, "1 of 3", 2, 2);
-        let panel = FindReplacePanel {
+        let panel = crate::FindReplacePanel {
+            id: crate::WidgetId::new("find_replace"),
             query: "needle".into(),
             replacement: String::new(),
             show_replace: false,
@@ -9258,44 +5758,37 @@ mod tests {
             replace_one_glyph: "R1".into(),
             replace_all_glyph: "R*".into(),
             hit_regions,
+            hidden_toggles: Vec::new(),
         };
 
         // Reads the cell metrics off the backend rather than assuming
         // `WinBackend::new`'s 16.0/8.0 defaults: `attach_headless`
         // overwrites `current_line_height`/`current_char_width` with the
-        // *measured* DirectWrite metrics of the editor font, and those
-        // are what `Backend::draw_find_replace` then hands
-        // `crate::primitives::find_replace::paint`. Hardcoding
-        // 16.0/8.0 here would put the probe at coordinates the painter
-        // never painted on any host whose font measures differently.
+        // *measured* DirectWrite metrics of the editor font, and
+        // `anchored_rect` sizes the popup from those.
         let cw = backend.char_width().max(1.0);
-        let lh = backend.line_height().max(1.0);
-        let popup_w = panel.panel_width as f32 * cw;
-        // `show_replace` is false, so one input row + 2 rows of chrome.
-        let popup_h = 3.0 * lh;
-        let popup_x = (panel.group_bounds.x + panel.group_bounds.width - popup_w - 10.0)
-            .max(panel.group_bounds.x);
-        let popup_y = panel.group_bounds.y + 2.0;
+        let lh = backend.chrome_line_height().max(1.0);
+        let popup = panel.anchored_rect(&backend, Rect::new(0.0, 0.0, W as f32, H as f32));
         assert!(
-            popup_w > 8.0
-                && popup_h > 8.0
-                && popup_x + popup_w <= W as f32
-                && popup_y + popup_h <= H as f32,
-            "test fixture bug: popup {popup_w}x{popup_h} at ({popup_x}, {popup_y}) (cell \
-             {cw}x{lh}) does not fit the {W}x{H} probe surface",
+            popup.width > 8.0
+                && popup.height > 8.0
+                && popup.x + popup.width <= W as f32
+                && popup.y + popup.height <= H as f32,
+            "test fixture bug: popup {popup:?} (cell {cw}x{lh}) does not fit the \
+             {W}x{H} probe surface",
         );
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_find_replace(Rect::new(0.0, 0.0, W as f32, H as f32), &panel);
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut backend, popup, &panel, &());
         backend.end_frame();
 
         // 4 DIPs inside the popup's bottom-right corner: past the border
-        // stroke, and below the single (`show_replace == false`) row of
-        // hit regions, which all sit at `row == 0` — so nothing but the
-        // background fill can have painted here.
+        // stroke and inside the bottom padding below the single
+        // (`show_replace == false`) row of hit regions, so nothing but
+        // the background fill can have painted here.
         let px = surface.pixel_at(
-            (popup_x + popup_w - 4.0) as u32,
-            (popup_y + popup_h - 4.0) as u32,
+            (popup.x + popup.width - 4.0) as u32,
+            (popup.y + popup.height - 4.0) as u32,
         );
         assert_eq!(
             (px.r, px.g, px.b),
@@ -9304,13 +5797,14 @@ mod tests {
         );
     }
 
-    /// `draw_editor` must read the live theme from `WinBackend::current_theme`
+    /// The editor must read the live theme from `WinBackend::current_theme`
     /// rather than building its own `Theme::default()`, so a dark-themed app
     /// gets a dark editor background after `:colorscheme`/`set_theme`. Same
     /// pixel-probe pattern as the activity bar's `set_theme` coverage.
     #[cfg(target_os = "windows")]
     #[test]
     fn set_theme_reaches_the_editor() {
+        use crate::backend::DrawsPrimitives;
         use crate::primitives::editor::Editor;
         use crate::theme::Theme;
         use crate::types::{Color, WidgetId};
@@ -9340,7 +5834,7 @@ mod tests {
         let editor = Editor::new(WidgetId::new("editor"), rect);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let _ = backend.draw_editor(rect, &editor);
+        backend.draw_primitive(rect, &editor);
         backend.end_frame();
 
         let px = surface.pixel_at(W / 2, H / 2);
@@ -9351,14 +5845,14 @@ mod tests {
         );
     }
 
-    /// `Backend::set_editor_v_scrollbar_width(Some(14.0))` makes
-    /// `WinBackend::draw_editor` paint a scrollbar column exactly 14 DIPs
-    /// wide — `[186, 200)` in a 200-DIP viewport — instead of one
-    /// `current_char_width` (8 DIPs), and `Backend::editor_layout`
-    /// reports the same column for hit-testing.
+    /// `paint_options.v_scrollbar_w = Some(14.0)` makes the editor paint a
+    /// scrollbar column exactly 14 DIPs wide — `[186, 200)` in a 200-DIP
+    /// viewport — instead of one `current_char_width` (8 DIPs), and its
+    /// layout reports the same column for hit-testing.
     #[cfg(target_os = "windows")]
     #[test]
-    fn set_editor_v_scrollbar_width_paints_14px_column() {
+    fn editor_v_scrollbar_w_paints_14px_column() {
+        use crate::backend::DrawsPrimitives;
         use crate::primitives::editor::Editor;
         use crate::theme::Theme;
         use crate::types::WidgetId;
@@ -9379,9 +5873,10 @@ mod tests {
             backend
                 .attach_headless(surface.target().clone(), W, H)
                 .expect("attach headless surface");
-            backend.set_editor_v_scrollbar_width(v_scrollbar_w);
+            let mut editor = editor.clone();
+            editor.paint_options.v_scrollbar_w = v_scrollbar_w;
             backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-            let _ = backend.draw_editor(rect, &editor);
+            backend.draw_primitive(rect, &editor);
             backend.end_frame();
             surface
         };
@@ -9424,16 +5919,17 @@ mod tests {
             "default column is 8px: x=194 is track"
         );
 
-        let mut backend = WinBackend::new();
-        backend.set_editor_v_scrollbar_width(Some(14.0));
-        assert_eq!(backend.editor_v_scrollbar_width(), Some(14.0));
-        let vsb = Backend::editor_layout(&backend, rect, &editor)
+        let backend = WinBackend::new();
+        let mut editor = editor.clone();
+        editor.paint_options.v_scrollbar_w = Some(14.0);
+        let vsb = backend
+            .layout_primitive(rect, &editor)
             .v_scrollbar_bounds
             .expect("buffer overflows");
         assert_eq!((vsb.x, vsb.width), (186.0, 14.0));
     }
 
-    /// `draw_tree` (the Explorer sidebar's own content rasteriser) must read
+    /// `TreeView`'s paint (the Explorer sidebar's own content rasteriser) must read
     /// the live theme from `WinBackend::current_theme` rather than building
     /// its own `Theme::default()`.
     #[cfg(target_os = "windows")]
@@ -9467,7 +5963,7 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_tree(rect, &tree);
+        let _ = crate::backend::DrawsPrimitives::draw_dyn(&mut backend, rect, &tree, &());
         backend.end_frame();
 
         // Sample past the single row's band — still inside the tree's
@@ -9480,7 +5976,7 @@ mod tests {
         );
     }
 
-    /// `paint_tab_bar_icons_from_layout` must read the live theme from
+    /// The tab strip's painter must read the live theme from
     /// `WinBackend::current_theme` rather than building its own
     /// `Theme::default()`.
     #[cfg(target_os = "windows")]
@@ -9510,7 +6006,6 @@ mod tests {
             ..Theme::default()
         });
 
-        #[allow(deprecated)]
         let tab_bar = TabBar {
             id: WidgetId::new("tab-bar"),
             tabs: Vec::new(),
@@ -9519,12 +6014,12 @@ mod tests {
             active_accent: None,
             show_tab_close: false,
             compact: false,
+            ..Default::default()
         };
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        #[allow(deprecated)]
-        let _ = backend.draw_tab_bar(rect, &tab_bar, None);
+        crate::DrawsPrimitives::draw_dyn(&mut backend, rect, &tab_bar, &());
         backend.end_frame();
 
         let px = surface.pixel_at(W / 2, H / 2);
@@ -9535,422 +6030,8 @@ mod tests {
         );
     }
 
-    /// Two-tab fixture for the `draw_tab_bar_with_state` hover/pressed
-    /// tests below — tab 0 is active (so its resting fill is
-    /// `tab_active_bg`), tab 1 is inactive (`tab_bar_bg`, the same colour
-    /// as the surrounding strip), which is what makes a hover/pressed
-    /// tint on tab 1 visible against it.
-    #[cfg(target_os = "windows")]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn two_tab_bar() -> TabBar {
-        TabBar {
-            id: WidgetId::new("tabs"),
-            tabs: vec![
-                crate::primitives::tab_bar::TabItem {
-                    label: "main.rs".into(),
-                    is_active: true,
-                    is_dirty: false,
-                    is_preview: false,
-                    is_closable: true,
-                },
-                crate::primitives::tab_bar::TabItem {
-                    label: "lib.rs".into(),
-                    is_active: false,
-                    is_dirty: false,
-                    is_preview: false,
-                    is_closable: true,
-                },
-            ],
-            scroll_offset: 0,
-            right_segments: Vec::new(),
-            active_accent: None,
-            show_tab_close: true,
-            compact: false,
-        }
-    }
-
-    /// Paints [`two_tab_bar`] through `WinBackend::draw_tab_bar_with_state`
-    /// into a fresh [`HeadlessSurface`], returning the surface (for pixel
-    /// probing) alongside the painted [`TabBarHits`] (for slot geometry).
-    #[cfg(target_os = "windows")]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn paint_two_tab_bar_with_state(
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> (crate::win::testing::HeadlessSurface, TabBarHits) {
-        use crate::win::testing::HeadlessSurface;
-
-        const W: u32 = 300;
-        const H: u32 = 30;
-
-        let surface = HeadlessSurface::new(W, H).expect("create headless surface");
-        let mut backend = WinBackend::new();
-        backend
-            .attach_headless(surface.target().clone(), W, H)
-            .expect("attach headless surface");
-
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let hits =
-            backend.draw_tab_bar_with_state(rect, &two_tab_bar(), None, hovered_tab, pressed_tab);
-        backend.end_frame();
-        (surface, hits)
-    }
-
-    /// `MouseMoved` over an inactive tab (the issue's acceptance scenario)
-    /// tints its whole background, not only the close glyph —
-    /// `draw_tab_bar_with_state` with `hovered_tab: None` leaves it a flat
-    /// `tab_bar_bg`.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // reads the deprecated `TabBarHits::slot_positions` — issue #823
-    fn hovered_tab_tints_the_whole_background_not_just_the_close_glyph() {
-        use crate::theme::Theme;
-
-        let theme = Theme::default();
-        let (_, hits) = paint_two_tab_bar_with_state(None, None);
-        let (start, end) = hits.slot_positions[1];
-        assert!(end > start, "second tab slot must have non-zero width");
-        let probe_x = (start + 2.0) as u32;
-        let probe_y = 15;
-
-        let (resting, _) = paint_two_tab_bar_with_state(None, None);
-        let px = resting.pixel_at(probe_x, probe_y);
-        assert_eq!(
-            (px.r, px.g, px.b),
-            (theme.tab_bar_bg.r, theme.tab_bar_bg.g, theme.tab_bar_bg.b),
-            "with no hovered_tab, tab 1's background must stay tab_bar_bg",
-        );
-
-        let (hovered, _) = paint_two_tab_bar_with_state(Some(1), None);
-        let px = hovered.pixel_at(probe_x, probe_y);
-        let expected = theme.list_hover_bg(theme.tab_bar_bg);
-        assert_eq!(
-            (px.r, px.g, px.b),
-            (expected.r, expected.g, expected.b),
-            "hovered_tab == Some(1) must tint tab 1's background toward list_hover_bg",
-        );
-    }
-
-    /// `pressed_tab` tints deeper than `hovered_tab` — `Theme::list_pressed_bg`
-    /// is a higher-alpha blend than `list_hover_bg` — and wins when both
-    /// name the same tab, matching the precedence every sibling
-    /// `_with_state` painter in this crate applies.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // reads the deprecated `TabBarHits::slot_positions` — issue #823
-    fn pressed_tab_tints_deeper_than_hovered_tab() {
-        use crate::theme::Theme;
-
-        let theme = Theme::default();
-        let (_, hits) = paint_two_tab_bar_with_state(None, None);
-        let (start, _) = hits.slot_positions[1];
-        let probe_x = (start + 2.0) as u32;
-        let probe_y = 15;
-
-        let (pressed, _) = paint_two_tab_bar_with_state(Some(1), Some(1));
-        let px = pressed.pixel_at(probe_x, probe_y);
-        let expected = theme.list_pressed_bg(theme.tab_bar_bg);
-        assert_eq!(
-            (px.r, px.g, px.b),
-            (expected.r, expected.g, expected.b),
-            "pressed_tab == Some(1) must tint tab 1's background toward list_pressed_bg, \
-             even though hovered_tab also names it",
-        );
-
-        let hover_expected = theme.list_hover_bg(theme.tab_bar_bg);
-        assert_ne!(
-            (expected.r, expected.g, expected.b),
-            (hover_expected.r, hover_expected.g, hover_expected.b),
-            "pressed and hover tints must read as visibly different colours",
-        );
-    }
-
-    /// Leaving the hovered tab clears the tint — `draw_tab_bar_with_state`
-    /// with both indices `None` paints exactly the untinted resting
-    /// colour, matching plain `draw_tab_bar`.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // reads the deprecated `TabBarHits::slot_positions` — issue #823
-    fn mouse_leaving_the_tab_clears_the_hover_tint() {
-        use crate::theme::Theme;
-
-        let theme = Theme::default();
-        let (_, hits) = paint_two_tab_bar_with_state(None, None);
-        let (start, _) = hits.slot_positions[1];
-        let probe_x = (start + 2.0) as u32;
-        let probe_y = 15;
-
-        let (after_leave, _) = paint_two_tab_bar_with_state(None, None);
-        let px = after_leave.pixel_at(probe_x, probe_y);
-        assert_eq!(
-            (px.r, px.g, px.b),
-            (theme.tab_bar_bg.r, theme.tab_bar_bg.g, theme.tab_bar_bg.b),
-            "hovered_tab: None must repaint tab 1 back to the untinted tab_bar_bg",
-        );
-    }
-
-    /// `draw_panel`'s title-bar chrome must paint from the live theme
-    /// rather than a hardcoded `Theme::default()`.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // constructs the deprecated `Panel`
-    fn set_theme_reaches_the_panel() {
-        use crate::primitives::panel::Panel;
-        use crate::theme::Theme;
-        use crate::types::{Color, StyledText, WidgetId};
-        use crate::win::testing::HeadlessSurface;
-
-        const W: u32 = 100;
-        const H: u32 = 60;
-
-        let surface = HeadlessSurface::new(W, H).expect("create headless surface");
-        let mut backend = WinBackend::new();
-        backend
-            .attach_headless(surface.target().clone(), W, H)
-            .expect("attach headless surface");
-
-        let custom_separator = Color::rgb(0x12, 0x99, 0x34);
-        assert_ne!(
-            custom_separator,
-            Theme::default().separator,
-            "test fixture bug: the probe colour must differ from the default theme's"
-        );
-        backend.set_theme(Theme {
-            separator: custom_separator,
-            ..Theme::default()
-        });
-
-        let panel = Panel {
-            id: WidgetId::new("panel"),
-            title: Some(StyledText::plain("Terminal")),
-            actions: Vec::new(),
-            accent: None,
-            collapsed: false,
-        };
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-
-        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_panel(rect, &panel);
-        backend.end_frame();
-
-        let tb = layout
-            .title_bar_bounds
-            .expect("panel has a title, so a title bar is reserved");
-        // Sample near the title bar's right edge, not its horizontal
-        // centre: the title's mapped `Toolbar::Label` carries a leading
-        // space (see `Panel::header_toolbar`'s doc) ahead of "Terminal",
-        // which is itself wide enough on a real Windows font to reach
-        // past the centre of this 100-DIP-wide panel, so a centre
-        // sample lands on anti-aliased glyph ink (a blend of
-        // `theme.foreground` and the fill) rather than the solid
-        // `title_bg` fill this test means to probe. Text metrics are a
-        // stub off-Windows, so this only matters on real Windows runs.
-        let px = surface.pixel_at(
-            (tb.x + tb.width - 2.0) as u32,
-            (tb.y + tb.height / 2.0) as u32,
-        );
-        assert_eq!(
-            (px.r, px.g, px.b),
-            (custom_separator.r, custom_separator.g, custom_separator.b),
-            "panel title-bar background must reflect the live theme, not `Theme::default()`",
-        );
-    }
-
-    /// `draw_panel`'s title paints inset from the title bar's left edge
-    /// — `Panel::header_toolbar`'s leading space ahead of the title text
-    /// reproduces the one-cell/4px inset the title-bar painter it
-    /// replaces hardcoded as `tb.x + 4.0` — and every action glyph's
-    /// painted ink stays inside its own `visible_actions[i].bounds`,
-    /// the same rects `PanelLayout::hit_test` resolves clicks against.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // constructs the deprecated `Panel`/`PanelAction`
-    fn draw_panel_paints_title_inset_and_actions_within_their_bounds() {
-        use crate::primitives::panel::{Panel, PanelAction};
-        use crate::theme::Theme;
-        use crate::types::{StyledText, WidgetId};
-        use crate::win::testing::HeadlessSurface;
-
-        const W: u32 = 200;
-        const H: u32 = 60;
-
-        let surface = HeadlessSurface::new(W, H).expect("create headless surface");
-        let mut backend = WinBackend::new();
-        backend
-            .attach_headless(surface.target().clone(), W, H)
-            .expect("attach headless surface");
-
-        let panel = Panel {
-            id: WidgetId::new("panel"),
-            title: Some(StyledText::plain("Explorer")),
-            actions: vec![PanelAction {
-                id: WidgetId::new("panel:close"),
-                icon: "\u{d7}".into(),
-                tooltip: "Close".into(),
-                is_active: false,
-            }],
-            accent: None,
-            collapsed: false,
-        };
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-
-        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_panel(rect, &panel);
-        backend.end_frame();
-
-        let theme = Theme::default();
-        let tb = layout
-            .title_bar_bounds
-            .expect("panel has a title, so a title bar is reserved");
-        let title_bg = theme.separator; // no accent on this panel
-
-        // Title: the leftmost column whose pixel differs from the bar's
-        // own fill is where the title's glyph ink starts. Bounded to
-        // left of the action button's bounds so this can only find the
-        // title's own ink, never the action glyph's — otherwise a
-        // blank title would still pass by picking up the action's ink
-        // far to the right. It must sit strictly right of `tb.x` — the
-        // leading-space inset — and within a few pixels of it, pinning
-        // the documented 4px-equivalent inset rather than merely
-        // "somewhere to the right".
-        let row_y = (tb.y + tb.height / 2.0) as u32;
-        let action_x_start = layout.visible_actions[0].bounds.x as u32;
-        let first_ink_x = (tb.x as u32..action_x_start)
-            .find(|&x| {
-                let px = surface.pixel_at(x, row_y);
-                (px.r, px.g, px.b) != (title_bg.r, title_bg.g, title_bg.b)
-            })
-            .expect("title text must paint some ink");
-        assert!(
-            first_ink_x as f32 > tb.x && (first_ink_x as f32 - tb.x) < 20.0,
-            "title ink must start inset from the title bar's left edge by \
-             roughly the leading-space advance, got first ink at x={first_ink_x} \
-             vs tb.x={}",
-            tb.x,
-        );
-
-        // Action: scan a small window around (not across the whole bar,
-        // so this never trips on the title's own ink far to the left)
-        // `visible_actions[0].bounds` for ink, at every row the button
-        // spans. Every ink pixel found must fall within the bounds'
-        // own x-range.
-        let va = &layout.visible_actions[0];
-        let margin = 10.0_f32.min(va.bounds.x);
-        let x_start = (va.bounds.x - margin).max(0.0) as u32;
-        let x_end = ((va.bounds.x + va.bounds.width + margin).min(W as f32)) as u32;
-        let y_start = va.bounds.y as u32;
-        let y_end = (va.bounds.y + va.bounds.height) as u32;
-        let mut found_action_ink = false;
-        for x in x_start..x_end {
-            for y in y_start..y_end {
-                let px = surface.pixel_at(x, y);
-                if (px.r, px.g, px.b) != (title_bg.r, title_bg.g, title_bg.b) {
-                    found_action_ink = true;
-                    assert!(
-                        x as f32 >= va.bounds.x && (x as f32) < va.bounds.x + va.bounds.width,
-                        "action glyph ink at x={x} must fall inside \
-                         visible_actions[0].bounds ({:?}), not bleed outside it",
-                        va.bounds,
-                    );
-                }
-            }
-        }
-        assert!(
-            found_action_ink,
-            "action glyph must paint some ink inside visible_actions[0].bounds"
-        );
-    }
-
-    /// Disclosed-and-pinned divergence (`CHANGELOG.md`): the title label
-    /// now paints vertically centred in the title bar, not top-aligned
-    /// the way `panel::native_surface_paint::paint` drew it. Uses a title
-    /// bar much taller than the title glyph (`current_line_height`, set
-    /// far above the chrome font's own metrics) so top-aligned vs.
-    /// centred land at clearly different rows. Mirrors
-    /// `gtk_backend_draw_panel_title_label_is_vertically_centered`.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // constructs the deprecated `Panel`
-    fn draw_panel_paints_title_vertically_centered() {
-        use crate::primitives::panel::Panel;
-        use crate::theme::Theme;
-        use crate::types::{Color, StyledText, WidgetId};
-        use crate::win::testing::HeadlessSurface;
-
-        const W: u32 = 200;
-        const H: u32 = 60;
-
-        let surface = HeadlessSurface::new(W, H).expect("create headless surface");
-        let mut backend = WinBackend::new();
-        backend
-            .attach_headless(surface.target().clone(), W, H)
-            .expect("attach headless surface");
-
-        // A title-bar height far taller than the title glyph makes
-        // top-aligned vs. vertically-centred land at clearly different
-        // rows.
-        backend.set_current_line_height(50.0);
-        backend.set_theme(Theme {
-            separator: Color::rgb(255, 255, 255),
-            foreground: Color::rgb(0, 0, 0),
-            ..Theme::default()
-        });
-
-        let panel = Panel {
-            id: WidgetId::new("panel"),
-            title: Some(StyledText::plain("T")),
-            actions: Vec::new(),
-            accent: None,
-            collapsed: false,
-        };
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-
-        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_panel(rect, &panel);
-        backend.end_frame();
-
-        let title_bg = Color::rgb(255, 255, 255);
-        let tb = layout
-            .title_bar_bounds
-            .expect("panel has a title, so a title bar is reserved");
-        let row_top = tb.y as u32;
-        let row_bottom = (tb.y + tb.height) as u32;
-        let text_x_start = tb.x as u32;
-        let text_x_end = text_x_start + 20;
-
-        let mut first_ink_row = None;
-        let mut last_ink_row = None;
-        for y in row_top..row_bottom {
-            let has_ink = (text_x_start..text_x_end).any(|x| {
-                let px = surface.pixel_at(x, y);
-                (px.r, px.g, px.b) != (title_bg.r, title_bg.g, title_bg.b)
-            });
-            if has_ink {
-                first_ink_row.get_or_insert(y);
-                last_ink_row = Some(y);
-            }
-        }
-        let first_ink_row = first_ink_row.expect("title text must paint some ink");
-        let last_ink_row = last_ink_row.expect("title text must paint some ink");
-
-        assert!(
-            first_ink_row > row_top + 5,
-            "title text must not be top-aligned flush against the title \
-             bar's top edge: first_ink_row={first_ink_row}, row_top={row_top}"
-        );
-
-        let text_mid = (first_ink_row + last_ink_row) as f32 / 2.0;
-        let bar_mid = tb.y + tb.height / 2.0;
-        assert!(
-            (text_mid - bar_mid).abs() < 4.0,
-            "title text must be vertically centred in the title bar: \
-             text_mid={text_mid}, bar_mid={bar_mid}"
-        );
-    }
-
-    /// `draw_sidebar_panel_interactive`'s embedded toolbar chrome must
-    /// paint from the live theme rather than a hardcoded `Theme::default()`.
+    /// A `SidebarPanel`'s embedded toolbar chrome must paint from the
+    /// live theme rather than a hardcoded `Theme::default()`.
     #[cfg(target_os = "windows")]
     #[test]
     fn set_theme_reaches_the_sidebar_panel_toolbar() {
@@ -9985,14 +6066,14 @@ mod tests {
                 buttons: Vec::new(),
                 bg: None,
                 focused_index: None,
+                ..Default::default()
             }),
             toolbar_height: Some(24.0),
         };
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-        let interaction = crate::interaction::InteractionState::default();
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_sidebar_panel_interactive(rect, &panel, &interaction);
+        let layout = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &panel);
         backend.end_frame();
 
         let tb = layout
@@ -10009,7 +6090,7 @@ mod tests {
         );
     }
 
-    /// `draw_split`'s divider chrome must paint from the live theme rather
+    /// A split's divider chrome must paint from the live theme rather
     /// than a hardcoded `Theme::default()`.
     #[cfg(target_os = "windows")]
     #[test]
@@ -10049,7 +6130,7 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_split(rect, &split);
+        let layout = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &split);
         backend.end_frame();
 
         let db = layout.divider_bounds;
@@ -10064,7 +6145,7 @@ mod tests {
         );
     }
 
-    /// `draw_split_tree`'s divider chrome must paint from the live theme
+    /// A split tree's divider chrome must paint from the live theme
     /// rather than a hardcoded `Theme::default()`.
     #[cfg(target_os = "windows")]
     #[test]
@@ -10104,7 +6185,7 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_split_tree(rect, &tree);
+        let layout = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &tree);
         backend.end_frame();
 
         let div = layout
@@ -10503,23 +6584,25 @@ mod tests {
         assert!(editor_ink > 0, "FontRole::Editor must still paint real ink");
     }
 
-    /// `WinBackend::draw_dialog` now passes `chrome_dwrite` for body text, so it
-    /// should render at the *chrome* font's size, not the editor's.
+    /// A `Dialog` paints its body text in the chrome font, so it should
+    /// render at the *chrome* font's size, not the editor's.
     ///
     /// The editor font size is held **fixed** across both runs — only the chrome
-    /// (ui) font size varies. If it were still painted through the editor `dwrite`
+    /// (ui) font size varies. If it were painted through the editor `dwrite`
     /// handle, both runs would paint identical ink regardless of the chrome size.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_dialog_paints_body_text_in_the_chrome_fonts_size() {
-        use crate::primitives::dialog::DialogMeasure;
-        use crate::primitives::toolbar::ToolbarItemMeasure;
+    fn win_backend_dialog_paints_body_text_in_the_chrome_fonts_size() {
+        use crate::primitives::dialog::Dialog;
         use crate::theme::Theme;
         use crate::types::{StyledText, WidgetId};
         use crate::win::testing::HeadlessSurface;
 
-        const W: u32 = 100;
-        const H: u32 = 100;
+        // Room for the dialog to lay itself out at either chrome size:
+        // its box is sized from the chrome font's own metrics, so at
+        // 40pt it needs far more than a 6pt run does.
+        const W: u32 = 400;
+        const H: u32 = 300;
         const EDITOR_SIZE_PT: f32 = 14.0;
 
         fn body_only_dialog() -> Dialog {
@@ -10535,39 +6618,22 @@ mod tests {
             }
         }
 
-        fn body_layout() -> DialogLayout {
-            let dialog = body_only_dialog();
-            let viewport = Rect::new(0.0, 0.0, W as f32, H as f32);
-            let measure = DialogMeasure {
-                width: W as f32,
-                title_height: 0.0,
-                body_height: 90.0,
-                table_height: 0.0,
-                input_height: 0.0,
-                button_row_height: 0.0,
-                button_width: 0.0,
-                button_gap: 0.0,
-                padding: 4.0,
-            };
-            dialog.layout(viewport, measure, |_| ToolbarItemMeasure::new(0.0))
-        }
-
         /// Rightmost ink column within `body_bounds` that differs from
         /// `theme.surface_bg` — i.e. the right edge of the body text's
         /// glyph ink, relative to `body_bounds.x`. Horizontal extent,
-        /// not pixel *count*: `body_bounds`' row height is always the
-        /// (fixed, in this test) editor font's line height — see this
-        /// test's own doc — so a much taller chrome glyph gets vertically
-        /// clipped by `D2D1_DRAW_TEXT_OPTIONS_CLIP` regardless of its
-        /// point size, making a raw ink-pixel *count* comparison weak.
-        /// Its *width* is never clipped (the row is far wider than one
-        /// glyph), and a larger font paints a strictly wider glyph for
-        /// any real typeface.
+        /// not pixel *count*: a glyph taller than its body row is
+        /// vertically clipped by `D2D1_DRAW_TEXT_OPTIONS_CLIP`, which
+        /// makes a raw ink-pixel *count* comparison weak. Its *width* is
+        /// never clipped (the row is far wider than one glyph), and a
+        /// larger font paints a strictly wider glyph for any real
+        /// typeface. Scanning stops at the surface's own edge.
         fn body_ink_right_edge(surface: &HeadlessSurface, body_bounds: Rect) -> i32 {
             let bg = Theme::default().surface_bg;
             let mut last = 0i32;
-            for y in body_bounds.y as u32..(body_bounds.y + body_bounds.height) as u32 {
-                for x in body_bounds.x as u32..(body_bounds.x + body_bounds.width) as u32 {
+            let y_end = ((body_bounds.y + body_bounds.height) as u32).min(H);
+            let x_end = ((body_bounds.x + body_bounds.width) as u32).min(W);
+            for y in body_bounds.y as u32..y_end {
+                for x in body_bounds.x as u32..x_end {
                     let px = surface.pixel_at(x, y);
                     if (px.r, px.g, px.b) != (bg.r, bg.g, bg.b) {
                         last = last.max(x as i32 - body_bounds.x as i32);
@@ -10577,7 +6643,7 @@ mod tests {
             last
         }
 
-        fn paint_with_chrome_size(chrome_size_pt: f32, layout: &DialogLayout) -> i32 {
+        fn paint_with_chrome_size(chrome_size_pt: f32) -> i32 {
             let surface = HeadlessSurface::new(W, H).expect("create headless surface");
             let mut backend = WinBackend::new();
             backend.set_editor_font(DEFAULT_UI_FONT_FAMILY, EDITOR_SIZE_PT);
@@ -10586,21 +6652,25 @@ mod tests {
                 .attach_headless(surface.target().clone(), W, H)
                 .expect("attach headless surface");
             backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-            let _ = Backend::draw_dialog(&mut backend, &body_only_dialog(), layout);
+            // The dialog centres itself in the viewport it is handed.
+            let layout = crate::DrawsPrimitives::draw_primitive(
+                &mut backend,
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                &body_only_dialog(),
+            )
+            .layout;
             backend.end_frame();
             body_ink_right_edge(&surface, layout.body_bounds)
         }
 
-        let layout = body_layout();
-
-        let right_tiny_chrome = paint_with_chrome_size(6.0, &layout);
-        let right_huge_chrome = paint_with_chrome_size(40.0, &layout);
+        let right_tiny_chrome = paint_with_chrome_size(6.0);
+        let right_huge_chrome = paint_with_chrome_size(40.0);
 
         assert!(
             right_huge_chrome > right_tiny_chrome * 2,
             "with the editor font size held fixed at {EDITOR_SIZE_PT}pt, only varying \
              the chrome font size (6pt vs 40pt), the dialog body's glyph should paint \
-             far wider at the larger chrome size — proves draw_dialog paints body text \
+             far wider at the larger chrome size — proves the dialog paints body text \
              via chrome_dwrite, not the (unchanged) editor dwrite handle \
              (right_tiny_chrome={right_tiny_chrome}, right_huge_chrome={right_huge_chrome})"
         );
@@ -10611,17 +6681,15 @@ mod tests {
         );
     }
 
-    /// `Backend::draw_rich_text_popup_with_font_role` must select a genuinely
-    /// different live `IDWriteTextFormat`, not a documented no-op. Plain
-    /// `draw_rich_text_popup` (no role argument) must paint through the chrome
-    /// handle, and `draw_rich_text_popup_with_font_role(.., FontRole::Editor)`
-    /// must paint through the editor handle instead.
+    /// [`crate::RichTextPopup::font_role`] must select a genuinely
+    /// different live `IDWriteTextFormat`, not a documented no-op. A
+    /// descriptor left at the default role must paint through the chrome
+    /// handle, and one carrying `FontRole::Editor` must paint through the
+    /// editor handle instead.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_rich_text_popup_honours_font_role() {
-        use crate::primitives::rich_text_popup::{
-            PopupPlacement, RichTextPopup, RichTextPopupMeasure,
-        };
+    fn win_backend_rich_text_popup_honours_font_role() {
+        use crate::primitives::rich_text_popup::{PopupPlacement, RichTextPopup};
         use crate::types::{Color, StyledText, WidgetId};
         use crate::win::testing::HeadlessSurface;
 
@@ -10648,13 +6716,22 @@ mod tests {
                 padding: 0.0,
                 fg: Some(fg),
                 bg: Some(bg),
+                font_role: Default::default(),
             }
         }
 
+        /// Rightmost glyph-ink column strictly inside `bounds` (the
+        /// popup's `content_bounds`, which its own `bg` fills), relative
+        /// to `bounds.x`. Strictly inside, so the frame stroke around the
+        /// box — the same in both font configurations — is never counted.
         fn ink_right_edge(surface: &HeadlessSurface, bounds: Rect, bg: (u8, u8, u8)) -> i32 {
             let mut last = 0i32;
-            for y in bounds.y as u32..(bounds.y + bounds.height) as u32 {
-                for x in bounds.x as u32..(bounds.x + bounds.width) as u32 {
+            let y0 = bounds.y.ceil().max(0.0) as u32;
+            let y1 = (bounds.y + bounds.height).floor().min(H as f32) as u32;
+            let x0 = bounds.x.ceil().max(0.0) as u32;
+            let x1 = (bounds.x + bounds.width).floor().min(W as f32) as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let px = surface.pixel_at(x, y);
                     if (px.r, px.g, px.b) != bg {
                         last = last.max(x as i32 - bounds.x as i32);
@@ -10673,22 +6750,19 @@ mod tests {
                 .attach_headless(surface.target().clone(), W, H)
                 .expect("attach headless surface");
             backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-            let p = popup(bg, fg);
-            let measure = RichTextPopupMeasure::new(100.0, 90.0);
-            let layout = p.layout(
-                2.0,
-                2.0,
+            // The descriptor carries the font role the popup measures and
+            // paints its body in.
+            let p = RichTextPopup {
+                font_role: role.unwrap_or_default(),
+                ..popup(bg, fg)
+            };
+            let content = crate::DrawsPrimitives::draw_primitive(
+                &mut backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
-                measure,
-                |_, s, e| (e - s) as f32,
-            );
-            let content = layout.content_bounds;
-            match role {
-                Some(role) => {
-                    Backend::draw_rich_text_popup_with_font_role(&mut backend, &p, &layout, role)
-                }
-                None => Backend::draw_rich_text_popup(&mut backend, &p, &layout),
-            }
+                &p,
+            )
+            .layout
+            .content_bounds;
             backend.end_frame();
             (
                 ink_right_edge(&surface, content, (bg.r, bg.g, bg.b)),
@@ -10696,8 +6770,8 @@ mod tests {
             )
         }
 
-        // `None` = plain `draw_rich_text_popup` (today's call site, no
-        // role argument at all) — must still paint the chrome font.
+        // `None` = a descriptor with the default role — must paint in the
+        // chrome font.
         let (chrome_right, _) = paint_with_role(None, bg, fg);
         let (editor_right, _) = paint_with_role(Some(crate::FontRole::Editor), bg, fg);
 
@@ -10707,9 +6781,9 @@ mod tests {
         );
         assert!(
             chrome_right > editor_right * 2,
-            "with the editor font size held fixed at {EDITOR_SIZE_PT}pt, plain \
-             draw_rich_text_popup (no role argument) painting the {CHROME_SIZE_PT}pt \
-             chrome font should paint a far wider glyph than FontRole::Editor: \
+            "with the editor font size held fixed at {EDITOR_SIZE_PT}pt, a popup at \
+             the default role painting the {CHROME_SIZE_PT}pt chrome font should \
+             paint a far wider glyph than FontRole::Editor: \
              chrome_right={chrome_right}, editor_right={editor_right}"
         );
     }
@@ -10727,7 +6801,7 @@ mod tests {
     // painted through the editor `dwrite` handle regardless of
     // `set_ui_font`, so two renders that differ *only* in chrome font
     // size were byte-identical. Diffing the whole painted frame (rather
-    // than measuring one glyph's ink extent, `win_backend_draw_dialog_paints_body_text_in_the_chrome_fonts_size`'s
+    // than measuring one glyph's ink extent, `win_backend_dialog_paints_body_text_in_the_chrome_fonts_size`'s
     // approach above) is primitive-agnostic: it needs no per-primitive
     // knowledge of background colour or exact glyph bounds, just "this
     // primitive paints some real text".
@@ -10751,7 +6825,7 @@ mod tests {
             let mut backend = WinBackend::new();
             // Editor font held fixed across both renders — only the
             // chrome (`ui_font`) one varies, same discipline
-            // `win_backend_draw_dialog_paints_body_text_in_the_chrome_fonts_size`
+            // `win_backend_dialog_paints_body_text_in_the_chrome_fonts_size`
             // documents.
             backend.set_editor_font(DEFAULT_UI_FONT_FAMILY, 10.0);
             backend.set_ui_font(ui_font);
@@ -10786,13 +6860,18 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_tree(Rect::new(0.0, 0.0, 200.0, 120.0), &tree);
+                let _ = crate::backend::DrawsPrimitives::draw_dyn(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 120.0),
+                    &tree,
+                    &(),
+                );
             },
         );
         assert!(
             diff > 0,
             "#1266: varying only the chrome font size must repaint different pixels — \
-             draw_tree must paint row text through chrome_dwrite, not the (unchanged) \
+             the tree must paint row text through chrome_dwrite, not the (unchanged) \
              editor dwrite handle"
         );
     }
@@ -10819,11 +6898,14 @@ mod tests {
             ],
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         };
         let diff = chrome_font_diff_pixel_count(
             200,
@@ -10831,19 +6913,20 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_list(Rect::new(0.0, 0.0, 200.0, 120.0), &list);
+                let _ = backend.draw_dyn(Rect::new(0.0, 0.0, 200.0, 120.0), &list, &());
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_list must paint row text through chrome_dwrite, not the \
+            "#1266: a list must paint row text through chrome_dwrite, not the \
              (unchanged) editor dwrite handle"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_menu_bar_paints_item_labels_in_the_chrome_fonts_size() {
+    fn win_backend_menu_bar_paints_item_labels_in_the_chrome_fonts_size() {
+        use crate::backend::DrawsPrimitives;
         let bar = MenuBar {
             id: WidgetId::new("bar"),
             items: vec![crate::primitives::menu_bar::MenuBarItem {
@@ -10861,19 +6944,20 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_menu_bar(Rect::new(0.0, 0.0, 300.0, 32.0), &bar);
+                let _ = backend.draw_dyn(Rect::new(0.0, 0.0, 300.0, 32.0), &bar, &());
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_menu_bar must paint item labels through chrome_dwrite, not \
-             the (unchanged) editor dwrite handle"
+            "the menu bar must paint item labels through chrome_dwrite, not the \
+             (unchanged) editor dwrite handle"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_context_menu_paints_item_labels_in_the_chrome_fonts_size() {
+    fn win_backend_context_menu_paints_item_labels_in_the_chrome_fonts_size() {
+        use crate::backend::DrawsPrimitives;
         let menu = ContextMenu {
             id: WidgetId::new("ctx"),
             items: vec![crate::primitives::context_menu::ContextMenuItem {
@@ -10884,31 +6968,29 @@ mod tests {
             selected_idx: 0,
             bg: None,
             placement: crate::primitives::context_menu::ContextMenuPlacement::AnchorPoint,
+            glyphs: Default::default(),
         };
-        let viewport = Rect::new(0.0, 0.0, 200.0, 100.0);
-        let layout = menu.layout(10.0, 10.0, viewport, 120.0, |_| {
-            crate::primitives::context_menu::ContextMenuItemMeasure::new(20.0)
-        });
         let diff = chrome_font_diff_pixel_count(
             200,
             100,
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_context_menu(&menu, &layout);
+                let _ = backend.draw_dyn(Rect::new(10.0, 10.0, 120.0, 80.0), &menu, &());
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_context_menu must paint item labels through chrome_dwrite, \
-             not the (unchanged) editor dwrite handle"
+            "the context menu must paint item labels through chrome_dwrite, not the \
+             (unchanged) editor dwrite handle"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_command_center_paints_the_search_label_in_the_chrome_fonts_size() {
-        let cc = CommandCenter {
+    fn win_backend_command_center_paints_the_search_label_in_the_chrome_fonts_size() {
+        use crate::backend::DrawsPrimitives;
+        let cc = crate::CommandCenter {
             id: WidgetId::new("cc"),
             back_enabled: true,
             forward_enabled: true,
@@ -10920,12 +7002,12 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_command_center(Rect::new(0.0, 0.0, 300.0, 32.0), &cc);
+                let _ = backend.draw_dyn(Rect::new(0.0, 0.0, 300.0, 32.0), &cc, &());
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_command_center must paint the search label through \
+            "#1266: CommandCenter must paint the search label through \
              chrome_dwrite, not the (unchanged) editor dwrite handle"
         );
     }
@@ -10933,7 +7015,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_draw_multi_section_view_paints_header_titles_in_the_chrome_fonts_size() {
-        let view = MultiSectionView {
+        let view = crate::MultiSectionView {
             id: WidgetId::new("msv"),
             sections: vec![crate::primitives::multi_section_view::Section {
                 id: "alpha".into(),
@@ -10967,20 +7049,23 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_multi_section_view(Rect::new(0.0, 0.0, 200.0, 150.0), &view);
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 150.0),
+                    &view,
+                );
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_multi_section_view must paint section header titles through \
+            "a MultiSectionView must paint section header titles through \
              chrome_dwrite, not the (unchanged) editor dwrite handle"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_sidebar_panel_interactive_paints_the_toolbar_label_in_the_chrome_fonts_size(
-    ) {
+    fn win_backend_sidebar_panel_paints_the_toolbar_label_in_the_chrome_fonts_size() {
         let panel = crate::primitives::sidebar_panel::SidebarPanel {
             id: WidgetId::new("sb"),
             toolbar: Some(crate::primitives::toolbar::Toolbar {
@@ -10997,40 +7082,39 @@ mod tests {
                 }],
                 bg: None,
                 focused_index: None,
+                ..Default::default()
             }),
             toolbar_height: None,
         };
-        let interaction = crate::interaction::InteractionState::new();
         let diff = chrome_font_diff_pixel_count(
             200,
             100,
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_sidebar_panel_interactive(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, 200.0, 100.0),
                     &panel,
-                    &interaction,
+                    &(),
                 );
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_sidebar_panel_interactive must paint the embedded toolbar's \
-             label through ChromeSurface (chrome_dwrite), not WinBackend's own \
-             PaintSurface impl (the editor dwrite handle)"
+            "the sidebar panel header must paint its toolbar label through \
+             chrome_dwrite, not the (unchanged) editor dwrite handle"
         );
     }
 
-    /// `Palette` builds its own `win::palette` adapter from whichever
-    /// `dwrite` handle `WinBackend::draw_palette` passes in, so this call
-    /// site isn't fixed by `impl PaintSurface for WinBackend`'s own
-    /// default — it needs the direct `chrome_dwrite`-preferring swap
-    /// this test pins.
+    /// A palette painted through its widget contract measures and paints
+    /// its text through `impl PaintSurface for WinBackend`, which prefers
+    /// `chrome_dwrite`; this test pins that the item text follows the
+    /// chrome font.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_draw_palette_paints_entries_in_the_chrome_fonts_size() {
-        let palette = Palette {
+        let palette = crate::Palette {
             id: WidgetId::new("palette:commands"),
             title: "Commands".to_string(),
             query: String::new(),
@@ -11052,6 +7136,7 @@ mod tests {
             create_label: None,
             preview: None,
             mode: Default::default(),
+            show_mode_badge: true,
         };
         let diff = chrome_font_diff_pixel_count(
             200,
@@ -11059,55 +7144,29 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_palette(Rect::new(0.0, 0.0, 200.0, 120.0), &palette);
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 120.0),
+                    &palette,
+                    &(),
+                );
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_palette must paint item text through chrome_dwrite, not the \
+             the palette must paint item text through chrome_dwrite, not the \
              (unchanged) editor dwrite handle"
         );
     }
 
-    /// `Panel`'s title paints through `surface_draw_text_run` (plain
-    /// `self`, not a per-call adapter), so this is fixed purely by
-    /// `impl PaintSurface for WinBackend`'s inverted default — no
-    /// per-call-site change needed, unlike `draw_palette` above.
-    #[cfg(target_os = "windows")]
-    #[test]
-    #[allow(deprecated)] // constructs the deprecated `Panel`
-    fn win_backend_draw_panel_paints_title_in_the_chrome_fonts_size() {
-        let panel = Panel {
-            id: WidgetId::new("panel"),
-            title: Some(crate::types::StyledText::plain("Explorer")),
-            actions: Vec::new(),
-            accent: None,
-            collapsed: false,
-        };
-        let diff = chrome_font_diff_pixel_count(
-            200,
-            80,
-            &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
-            &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
-            |backend| {
-                let _ = backend.draw_panel(Rect::new(0.0, 0.0, 200.0, 80.0), &panel);
-            },
-        );
-        assert!(
-            diff > 0,
-            "varying only the chrome font size must repaint different pixels — \
-             draw_panel must paint the title through chrome_dwrite (WinBackend's \
-             own PaintSurface default), not the editor dwrite handle"
-        );
-    }
-
-    /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_palette` above.
+    /// Spinner paints through `surface_draw_text_run` (plain `self`, not
+    /// a per-call adapter), so this is fixed purely by `impl PaintSurface
+    /// for WinBackend`'s inverted default.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_draw_spinner_paints_label_in_the_chrome_fonts_size() {
-        let spinner = Spinner {
+        let spinner = crate::Spinner {
             id: WidgetId::new("spinner"),
             label: "Indexing…".to_string(),
             frame_idx: 0,
@@ -11119,19 +7178,19 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_spinner(Rect::new(0.0, 0.0, 200.0, 40.0), &spinner);
+                let _ = backend.draw_dyn(Rect::new(0.0, 0.0, 200.0, 40.0), &spinner, &());
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_spinner must paint its label through chrome_dwrite, not the \
+             a spinner must paint its label through chrome_dwrite, not the \
              (unchanged) editor dwrite handle"
         );
     }
 
-    /// `Backend::set_theme` must reach `super::spinner::draw_spinner`, not
-    /// just be stored and ignored. A spinner's glyph is text (no solid-fill
+    /// `Backend::set_theme` must reach the spinner's shared
+    /// painter, not just be stored and ignored. A spinner's glyph is text (no solid-fill
     /// region to probe pixel-exact like `set_theme_reaches_the_rasterisers`
     /// does for the terminal divider), so this finds the most-inked pixel
     /// (max colour distance from an unpainted background sample) and checks
@@ -11155,7 +7214,7 @@ mod tests {
              hardcoded `Theme::default()` would pass this test too"
         );
 
-        let spinner = Spinner {
+        let spinner = crate::Spinner {
             id: WidgetId::new("spinner"),
             label: "Indexing…".to_string(),
             frame_idx: 0,
@@ -11174,7 +7233,7 @@ mod tests {
             backend.set_theme(theme);
 
             backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-            let _ = backend.draw_spinner(rect, &spinner);
+            let _ = backend.draw_dyn(rect, &spinner, &());
             backend.end_frame();
 
             let bg = surface.pixel_at(0, 0);
@@ -11215,14 +7274,14 @@ mod tests {
     }
 
     /// The editor-class twin of the three tests above: `TextDisplay`
-    /// paints through `EditorSurface`, so unlike `Panel`/`Palette`/
+    /// paints through `EditorSurface`, so unlike `Palette`/
     /// `Spinner` its rendered pixels must stay identical regardless of
     /// the chrome font size — only the editor font (held fixed by
     /// `chrome_font_diff_pixel_count`) should affect it.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_text_display_does_not_vary_with_chrome_font_size() {
-        let td = TextDisplay {
+    fn win_backend_text_display_does_not_vary_with_chrome_font_size() {
+        let td = crate::TextDisplay {
             id: WidgetId::new("log"),
             lines: vec![crate::primitives::text_display::TextDisplayLine {
                 spans: vec![crate::types::StyledSpan::plain("hello world")],
@@ -11230,6 +7289,7 @@ mod tests {
                 timestamp: None,
             }],
             scroll_offset: 0,
+            items_window: None,
             auto_scroll: true,
             max_lines: 0,
             has_focus: false,
@@ -11242,25 +7302,29 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_text_display(Rect::new(0.0, 0.0, 200.0, 40.0), &td);
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 40.0),
+                    &td,
+                );
             },
         );
         assert_eq!(
             diff, 0,
-            "draw_text_display is editor-class — it must keep painting through \
+            "a text display is editor-class — it must keep painting through \
              EditorSurface (the editor dwrite handle) regardless of the chrome \
              font's size"
         );
     }
 
-    /// `Terminal`'s other call site through `EditorSurface` — see
-    /// [`win_backend_draw_text_display_does_not_vary_with_chrome_font_size`]'s
+    /// `Terminal`'s paint through `EditorSurface` — see
+    /// [`win_backend_text_display_does_not_vary_with_chrome_font_size`]'s
     /// doc for why this must stay pixel-identical across chrome font
     /// sizes.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_terminal_does_not_vary_with_chrome_font_size() {
-        let term = Terminal {
+    fn win_backend_terminal_does_not_vary_with_chrome_font_size() {
+        let term = crate::Terminal {
             id: WidgetId::new("terminal"),
             cells: vec![vec![crate::primitives::terminal::TerminalCell {
                 text: "Z".to_string(),
@@ -11285,19 +7349,23 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_terminal(Rect::new(0.0, 0.0, 200.0, 40.0), &term);
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 40.0),
+                    &term,
+                );
             },
         );
         assert_eq!(
             diff, 0,
-            "draw_terminal is editor-class — it must keep painting cell glyphs \
+            "the terminal is editor-class — it must keep painting cell glyphs \
              through EditorSurface (the editor dwrite handle) regardless of the \
              chrome font's size"
         );
     }
 
     /// `DiffView`'s call site through `EditorSurface` — same contract as
-    /// [`win_backend_draw_terminal_does_not_vary_with_chrome_font_size`]
+    /// [`win_backend_terminal_does_not_vary_with_chrome_font_size`]
     /// above.
     #[cfg(target_os = "windows")]
     #[test]
@@ -11329,26 +7397,30 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_diff_view(Rect::new(0.0, 0.0, 200.0, 80.0), &view);
+                let _ = crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 80.0),
+                    &view,
+                );
             },
         );
         assert_eq!(
             diff, 0,
-            "draw_diff_view is editor-class — it must keep painting through \
+            "a DiffView is editor-class — it must keep painting through \
              EditorSurface (the editor dwrite handle) regardless of the chrome \
              font's size"
         );
     }
 
-    /// `DataTable` builds its own `super::surface::D2dSurface` adapter
-    /// from whichever `dwrite` handle `WinBackend::draw_data_table` passes
-    /// in, so this call site isn't fixed by `impl PaintSurface for
-    /// WinBackend`'s own default — it needs the direct
-    /// `chrome_dwrite`-preferring swap this test pins.
+    /// A `DataTable` paints through `impl PaintSurface for WinBackend`,
+    /// which must resolve `chrome_dwrite` for chrome text — this test pins
+    /// that.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_draw_data_table_paints_cell_text_in_the_chrome_fonts_size() {
         let table = crate::DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("table"),
             columns: vec![crate::Column {
                 title: "col".to_string(),
@@ -11361,6 +7433,8 @@ mod tests {
             }],
             selected_idx: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -11369,6 +7443,8 @@ mod tests {
             column_overrides: vec![],
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         };
         let diff = chrome_font_diff_pixel_count(
             200,
@@ -11376,31 +7452,34 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_data_table(Rect::new(0.0, 0.0, 200.0, 120.0), &table, None);
+                let _ = crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 120.0),
+                    &table,
+                );
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_data_table must paint cell text through chrome_dwrite, not the \
+             a DataTable must paint cell text through chrome_dwrite, not the \
              (unchanged) editor dwrite handle"
         );
     }
 
-    /// `Form`'s `FieldKind::Toolbar` branch reads `chrome_dwrite`
-    /// directly (bypassing the inherent `Self::measure_text`/
-    /// `Self::draw_text` helpers, which always resolve the editor
-    /// handle) rather than through `impl PaintSurface for WinBackend`'s
-    /// own (now chrome-resolving) default — see `Self::draw_form`'s doc.
+    /// A `Form`'s `FieldKind::Toolbar` row paints its embedded toolbar
+    /// through the toolbar's own contract on `WinBackend`'s
+    /// chrome-resolving `PaintSurface`, so the button label follows
+    /// `chrome_dwrite`.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_draw_form_paints_toolbar_button_label_in_the_chrome_fonts_size() {
-        let form = Form {
+        let form = crate::Form {
             id: WidgetId::new("settings"),
             fields: vec![crate::FormField {
                 id: WidgetId::new("settings:toolbar"),
                 label: crate::types::StyledText::default(),
-                kind: FieldKind::Toolbar(crate::Toolbar {
+                kind: crate::FieldKind::Toolbar(crate::Toolbar {
                     id: WidgetId::new("settings:toolbar:bar"),
                     buttons: vec![ToolbarButton::Action {
                         spec: None,
@@ -11414,6 +7493,7 @@ mod tests {
                     }],
                     bg: None,
                     focused_index: None,
+                    ..Default::default()
                 }),
                 hint: crate::types::StyledText::default(),
                 disabled: false,
@@ -11442,23 +7522,27 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_form(Rect::new(0.0, 0.0, 200.0, 80.0), &form);
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 80.0),
+                    &form,
+                    &(),
+                );
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_form must paint the toolbar button's label through \
+             the form must paint the toolbar button's label through \
              chrome_dwrite, not the (unchanged) editor dwrite handle"
         );
     }
 
-    /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_data_table` above.
+    /// Same chrome-font check as the data table test above.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_toast_overlay_paints_title_in_the_chrome_fonts_size() {
-        let stack = ToastOverlay {
+    fn win_backend_toast_overlay_paints_title_in_the_chrome_fonts_size() {
+        let stack = crate::ToastOverlay {
             id: WidgetId::new("toast-stack"),
             corner: crate::ToastCorner::BottomRight,
             toasts: vec![crate::Toast {
@@ -11477,23 +7561,26 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_toast_overlay(Rect::new(0.0, 0.0, 360.0, 120.0), &stack);
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 360.0, 120.0),
+                    &stack,
+                );
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_toast_overlay must paint the toast's title through \
+             a toast overlay must paint the toast's title through \
              chrome_dwrite (WinBackend's own PaintSurface default), not the \
              editor dwrite handle"
         );
     }
 
-    /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_data_table` above.
+    /// Same chrome-font check as the data table test above.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_text_input_paints_text_in_the_chrome_fonts_size() {
+    fn win_backend_text_input_paints_text_in_the_chrome_fonts_size() {
         let mut ti = crate::TextInput::new(WidgetId::new("ti"));
         ti.lines = vec!["hello world".to_string()];
         ti.has_focus = true;
@@ -11503,25 +7590,28 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_text_input(Rect::new(0.0, 0.0, 200.0, 40.0), &ti);
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 40.0),
+                    &ti,
+                );
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_text_input must paint its text through chrome_dwrite, not the \
+             a text input must paint its text through chrome_dwrite, not the \
              (unchanged) editor dwrite handle"
         );
     }
 
     /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_data_table` above. `Backend::draw_tooltip`'s default body
-    /// delegates to `Self::draw_tooltip_with_chrome` (see that method's
-    /// doc), so this exercises the same `chrome_dwrite`-preferring swap.
+    /// the data table test above, painted into the box `Tooltip::layout`
+    /// places for an anchor.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_tooltip_paints_text_in_the_chrome_fonts_size() {
-        let mut tooltip = Tooltip::new(WidgetId::new("tip"), "Explain this control");
+    fn win_backend_tooltip_paints_text_in_the_chrome_fonts_size() {
+        let mut tooltip = crate::Tooltip::new(WidgetId::new("tip"), "Explain this control");
         tooltip.placement = crate::TooltipPlacement::Bottom;
         let anchor = Rect::new(10.0, 4.0, 60.0, 20.0);
         let viewport = Rect::new(0.0, 0.0, 200.0, 120.0);
@@ -11533,22 +7623,21 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_tooltip(&tooltip, &layout);
+                crate::DrawsPrimitives::draw_primitive(backend, layout.bounds, &tooltip);
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_tooltip (via draw_tooltip_with_chrome) must paint its text \
+             a tooltip must paint its text \
              through chrome_dwrite, not the (unchanged) editor dwrite handle"
         );
     }
 
-    /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_data_table` above.
+    /// Same chrome-font check as the data table test above.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_completions_paints_item_labels_in_the_chrome_fonts_size() {
+    fn win_backend_completions_paints_item_labels_in_the_chrome_fonts_size() {
         let item = |label: &str| crate::CompletionItem {
             label: crate::types::StyledText::plain(label),
             detail: None,
@@ -11556,40 +7645,38 @@ mod tests {
             kind: Default::default(),
             icon: None,
         };
-        let completions = Completions {
+        let completions = crate::Completions {
             id: WidgetId::new("comp"),
             items: vec![item("alpha"), item("beta")],
             selected_idx: 0,
             scroll_offset: 0,
             has_focus: true,
         };
-        let viewport = Rect::new(0.0, 0.0, 200.0, 120.0);
-        let layout = completions.layout(10.0, 10.0, 16.0, viewport, 120.0, 60.0, |_| {
-            crate::CompletionItemMeasure::new(16.0)
-        });
+        // The popup's already-placed box, tall enough for a row at either
+        // chrome size, so both renders paint a label.
+        let popup = Rect::new(10.0, 10.0, 180.0, 100.0);
         let diff = chrome_font_diff_pixel_count(
             200,
             120,
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_completions(&completions, &layout);
+                crate::DrawsPrimitives::draw_primitive(backend, popup, &completions);
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_completions must paint item labels through chrome_dwrite, not \
+             completions must paint item labels through chrome_dwrite, not \
              the (unchanged) editor dwrite handle"
         );
     }
 
-    /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_data_table` above.
+    /// Same chrome-font check as the data table test above.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_draw_message_list_paints_row_text_in_the_chrome_fonts_size() {
-        let list = MessageList {
+        let list = crate::MessageList {
             id: WidgetId::new("messages"),
             rows: vec![crate::MessageRow::new(
                 "hello world",
@@ -11604,42 +7691,18 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend.draw_message_list(Rect::new(0.0, 0.0, 200.0, 80.0), &list);
-            },
-        );
-        assert!(
-            diff > 0,
-            "varying only the chrome font size must repaint different pixels — \
-             draw_message_list must paint row text through chrome_dwrite, not \
-             the (unchanged) editor dwrite handle"
-        );
-    }
-
-    /// Same "builds its own adapter from the passed `dwrite`" shape as
-    /// `draw_data_table` above.
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn win_backend_draw_settings_chrome_paints_header_in_the_chrome_fonts_size() {
-        let diff = chrome_font_diff_pixel_count(
-            200,
-            60,
-            &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
-            &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
-            |backend| {
-                backend.draw_settings_chrome(
-                    Rect::new(0.0, 0.0, 200.0, 60.0),
-                    "Settings",
-                    "",
-                    "Search",
-                    false,
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 80.0),
+                    &list,
                 );
             },
         );
         assert!(
             diff > 0,
             "varying only the chrome font size must repaint different pixels — \
-             draw_settings_chrome must paint the header text through \
-             chrome_dwrite, not the (unchanged) editor dwrite handle"
+             a MessageList must paint row text through chrome_dwrite, not \
+             the (unchanged) editor dwrite handle"
         );
     }
 
@@ -11684,13 +7747,15 @@ mod tests {
         (make(ui_font_a, &measure), make(ui_font_b, &measure))
     }
 
-    /// `data_table_layout` must measure a `ColumnWidth::Content` column
-    /// against the same `chrome_dwrite`-preferring handle
-    /// `Self::draw_data_table` paints with — see that method's doc.
+    /// A `DataTable` layout must measure a `ColumnWidth::Content` column
+    /// against the same `chrome_dwrite`-preferring handle the table
+    /// paints with.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_data_table_layout_measures_a_content_column_in_the_chrome_fonts_size() {
         let table = crate::DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("table"),
             columns: vec![
                 crate::Column {
@@ -11714,6 +7779,8 @@ mod tests {
             rows: vec![],
             selected_idx: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -11722,6 +7789,8 @@ mod tests {
             column_overrides: vec![],
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         };
         let (small, big) = chrome_font_diff_layout(
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
@@ -11733,32 +7802,36 @@ mod tests {
                 // width never saturates that clamp, or both runs would
                 // read back the same clamped-to-`remaining` value
                 // regardless of font.
-                backend
-                    .data_table_layout(Rect::new(0.0, 0.0, 4000.0, 200.0), &table)
-                    .columns[0]
+                crate::DrawsPrimitives::layout_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 4000.0, 200.0),
+                    &table,
+                )
+                .layout
+                .columns[0]
                     .width
             },
         );
         assert!(
             big > small * 2.0,
-            "data_table_layout must measure the Content column through \
+            "a DataTable layout must measure the Content column through \
              chrome_dwrite, not the (unchanged) editor dwrite handle: \
              small={small}, big={big}"
         );
     }
 
-    /// `form_layout` must measure a `FieldKind::Toolbar` item against the
-    /// same `chrome_dwrite`-preferring handle `Self::draw_form` paints
-    /// with — see that method's doc.
+    /// A form's widget-contract layout must measure a `FieldKind::Toolbar`
+    /// item against the same `chrome_dwrite`-preferring handle the paint
+    /// uses.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_form_layout_measures_a_toolbar_item_in_the_chrome_fonts_size() {
-        let form = Form {
+        let form = crate::Form {
             id: WidgetId::new("settings"),
             fields: vec![crate::FormField {
                 id: WidgetId::new("settings:toolbar"),
                 label: crate::types::StyledText::default(),
-                kind: FieldKind::Toolbar(crate::Toolbar {
+                kind: crate::FieldKind::Toolbar(crate::Toolbar {
                     id: WidgetId::new("settings:toolbar:bar"),
                     buttons: vec![ToolbarButton::Action {
                         spec: None,
@@ -11772,6 +7845,7 @@ mod tests {
                     }],
                     bg: None,
                     focused_index: None,
+                    ..Default::default()
                 }),
                 hint: crate::types::StyledText::default(),
                 disabled: false,
@@ -11798,25 +7872,29 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let flayout = backend.form_layout(Rect::new(0.0, 0.0, 300.0, 80.0), &form);
+                let flayout = crate::DrawsPrimitives::layout_primitive(
+                    &*backend,
+                    Rect::new(0.0, 0.0, 300.0, 80.0),
+                    &form,
+                )
+                .layout;
                 flayout.visible_fields[0].item_bounds[0].1.width
             },
         );
         assert!(
             big > small * 2.0,
-            "form_layout must measure the toolbar button through \
+            "the form layout must measure the toolbar button through \
              chrome_dwrite, not the (unchanged) editor dwrite handle: \
              small={small}, big={big}"
         );
     }
 
-    /// `toast_stack_layout` must wrap the toast's body against the same
-    /// `chrome_dwrite`-preferring handle `Self::draw_toast_overlay`
-    /// paints with — see that method's doc.
+    /// A toast overlay's no-paint layout must wrap the toast's body
+    /// against the same chrome font the overlay paints with.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_toast_stack_layout_wraps_body_in_the_chrome_fonts_size() {
-        let stack = ToastOverlay {
+    fn win_backend_toast_overlay_layout_wraps_body_in_the_chrome_fonts_size() {
+        let stack = crate::ToastOverlay {
             id: WidgetId::new("toast-stack"),
             corner: crate::ToastCorner::BottomRight,
             toasts: vec![crate::Toast {
@@ -11833,28 +7911,31 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                backend
-                    .toast_stack_layout(Rect::new(0.0, 0.0, 400.0, 400.0), &stack)
-                    .visible_toasts[0]
+                crate::DrawsPrimitives::layout_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 400.0, 400.0),
+                    &stack,
+                )
+                .layout
+                .visible_toasts[0]
                     .bounds
                     .height
             },
         );
         assert!(
             big_h > small_h,
-            "toast_stack_layout must wrap the toast body through chrome_dwrite, \
+            "the toast overlay layout must wrap the toast body through chrome_dwrite, \
              not the (unchanged) editor dwrite handle: small_h={small_h}, \
              big_h={big_h}"
         );
     }
 
-    /// `spinner_layout` must measure the spinner's label against the
-    /// same `chrome_dwrite`-preferring handle `Self::draw_spinner` paints
-    /// with — see that method's doc.
+    /// The spinner's layout must measure its label against the
+    /// same `chrome_dwrite`-preferring handle its paint uses.
     #[cfg(target_os = "windows")]
     #[test]
     fn win_backend_spinner_layout_measures_label_in_the_chrome_fonts_size() {
-        let spinner = Spinner {
+        let spinner = crate::Spinner {
             id: WidgetId::new("spinner"),
             label: "Indexing…".to_string(),
             frame_idx: 0,
@@ -11865,21 +7946,21 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
                 backend
-                    .spinner_layout(Rect::new(0.0, 0.0, 200.0, 40.0), &spinner)
+                    .layout_primitive(Rect::new(0.0, 0.0, 200.0, 40.0), &spinner)
                     .bounds
                     .width
             },
         );
         assert!(
             big > small * 2.0,
-            "spinner_layout must measure the label through chrome_dwrite, not \
+            "the spinner layout must measure the label through chrome_dwrite, not \
              the (unchanged) editor dwrite handle: small={small}, big={big}"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_status_bar_interactive_paints_segment_text_in_the_chrome_fonts_size() {
+    fn win_backend_status_bar_paints_segment_text_in_the_chrome_fonts_size() {
         let bar = StatusBar {
             id: WidgetId::new("status"),
             left_segments: vec![crate::primitives::status_bar::StatusBarSegment {
@@ -11891,71 +7972,31 @@ mod tests {
             }],
             right_segments: vec![],
         };
-        let interaction = crate::interaction::InteractionState::new();
         let diff = chrome_font_diff_pixel_count(
             300,
             24,
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_status_bar_interactive(
+                let _ = crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, 300.0, 24.0),
                     &bar,
-                    &interaction,
+                    &(),
                 );
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_status_bar_interactive must paint segment text through \
-             ChromeSurface (chrome_dwrite), not WinBackend's own PaintSurface impl \
-             (the editor dwrite handle)"
+            "a status bar must paint segment text through chrome_dwrite, not \
+             the editor dwrite handle"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_activity_bar_paints_icon_glyphs_in_the_chrome_fonts_size() {
-        // the icon glyph always paints at a fixed, VS-Code-parity
-        // *size* (`ActivityBarStyle::resolved_icon_size_px`), independent
-        // of whichever `dwrite` handle's own point size is passed in —
-        // see `win::activity_bar`'s module doc — so varying only the
-        // chrome *size* (this test's siblings' approach) would prove
-        // nothing here even post-change. `win::activity_bar::draw_activity_bar`
-        // rebuilds its icon-sized `DWrite` via `dwrite.with_size`, which
-        // preserves `dwrite`'s own *family* — so varying the chrome
-        // *family* instead (holding the editor font fixed) still
-        // distinguishes "paints through chrome_dwrite" from "paints
-        // through the editor dwrite handle regardless of `set_ui_font`".
-        let bar = ActivityBar {
-            id: WidgetId::new("activity"),
-            top_items: vec![crate::primitives::activity_bar::ActivityItem {
-                id: WidgetId::new("activity:explorer"),
-                icon: crate::types::Icon::new("", "E"),
-                tooltip: String::new(),
-                is_active: false,
-                is_keyboard_selected: false,
-            }],
-            bottom_items: Vec::new(),
-            active_accent: None,
-            selection_bg: None,
-            is_keyboard_focused: false,
-        };
-        let diff =
-            chrome_font_diff_pixel_count(60, 200, "Segoe UI 12", "Courier New 12", |backend| {
-                let _ = backend.draw_activity_bar(Rect::new(0.0, 0.0, 60.0, 200.0), &bar, None);
-            });
-        assert!(
-            diff > 0,
-            "#1266: draw_activity_bar must paint icon glyphs through chrome_dwrite (whose \
-             family — not its point size, fixed by #1157's icon-size override — this test \
-             varies), not the (unchanged) editor dwrite handle"
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn win_backend_draw_toolbar_interactive_paints_button_labels_in_the_chrome_fonts_size() {
+    fn win_backend_toolbar_paints_button_labels_in_the_chrome_fonts_size() {
+        use crate::backend::DrawsPrimitives;
         let bar = crate::primitives::toolbar::Toolbar {
             id: WidgetId::new("tb"),
             buttons: vec![ToolbarButton::Action {
@@ -11970,32 +8011,28 @@ mod tests {
             }],
             bg: None,
             focused_index: None,
+            ..Default::default()
         };
-        let interaction = crate::interaction::InteractionState::new();
         let diff = chrome_font_diff_pixel_count(
             100,
             32,
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_toolbar_interactive(
-                    Rect::new(0.0, 0.0, 100.0, 32.0),
-                    &bar,
-                    &interaction,
-                );
+                let _ = backend.draw_dyn(Rect::new(0.0, 0.0, 100.0, 32.0), &bar, &());
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_toolbar_interactive must paint button labels through \
-             chrome_dwrite, not the (unchanged) editor dwrite handle"
+            "the toolbar must paint button labels through chrome_dwrite, not the \
+             (unchanged) editor dwrite handle"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
     #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn win_backend_draw_tab_bar_paints_tab_labels_in_the_chrome_fonts_size() {
+    fn win_backend_tab_bar_paints_tab_labels_in_the_chrome_fonts_size() {
         let bar = TabBar {
             id: WidgetId::new("tabs"),
             tabs: vec![crate::primitives::tab_bar::TabItem {
@@ -12010,6 +8047,7 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         };
         let diff = chrome_font_diff_pixel_count(
             300,
@@ -12017,12 +8055,17 @@ mod tests {
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
             &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
             |backend| {
-                let _ = backend.draw_tab_bar(Rect::new(0.0, 0.0, 300.0, 30.0), &bar, None);
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
+                    Rect::new(0.0, 0.0, 300.0, 30.0),
+                    &bar,
+                    &(),
+                );
             },
         );
         assert!(
             diff > 0,
-            "#1266: draw_tab_bar must paint tab labels through chrome_dwrite, not the \
+            "the tab strip must paint its labels through chrome_dwrite, not the \
              (unchanged) editor dwrite handle"
         );
     }
@@ -12147,8 +8190,8 @@ mod tests {
             fallback_text: "[i]".to_string(),
         };
         // Direct2D bitmap decode fails on empty bytes on the real path
-        // too — this call only needs to prove it reaches the same code
-        // `Backend::draw_image` does, not any particular decode outcome.
+        // too — this call only needs to prove it reaches the decoder, not
+        // any particular decode outcome.
         let _ = backend.surface_draw_image(Rect::new(0.0, 40.0, 8.0, 8.0), &image);
 
         backend.surface_end_frame();
@@ -12192,7 +8235,12 @@ mod tests {
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         Backend::push_clip(&mut backend, Rect::new(0.0, 0.0, 10.0, 10.0));
-        backend.draw_solid_fill(Rect::new(0.0, 0.0, W as f32, H as f32), red);
+        crate::backend::DrawsPrimitives::draw_dyn(
+            &mut backend,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &crate::testing::solid_canvas(Rect::new(0.0, 0.0, W as f32, H as f32), red),
+            &(),
+        );
         Backend::pop_clip(&mut backend);
         backend.end_frame();
 
@@ -12242,13 +8290,23 @@ mod tests {
         // this reaches (0,0)..(20,20) but not past it; if it dropped
         // clipping entirely, it would reach the whole 40x40 surface,
         // including (30,30) checked below.
-        backend.draw_solid_fill(Rect::new(0.0, 0.0, W as f32, H as f32), green);
+        crate::backend::DrawsPrimitives::draw_dyn(
+            &mut backend,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &crate::testing::solid_canvas(Rect::new(0.0, 0.0, W as f32, H as f32), green),
+            &(),
+        );
         Backend::pop_clip(&mut backend);
         // Paint only after the outer pop, confined to pixels
         // (20,20)..(40,40) — entirely outside the now-popped outer clip,
         // so this fill can only land there if the outer pop actually
         // cleared clipping rather than leaving the outer rect active.
-        backend.draw_solid_fill(Rect::new(20.0, 20.0, 20.0, 20.0), white);
+        crate::backend::DrawsPrimitives::draw_dyn(
+            &mut backend,
+            Rect::new(20.0, 20.0, 20.0, 20.0),
+            &crate::testing::solid_canvas(Rect::new(20.0, 20.0, 20.0, 20.0), white),
+            &(),
+        );
         backend.end_frame();
 
         let inside_outer = surface.pixel_at(17, 17);
@@ -12276,10 +8334,9 @@ mod tests {
         );
     }
 
-    // ── #810: draw_chart real-pixel driver tests ──────────────────────────────
+    // ── Chart real-pixel driver tests ─────────────────────────────────────────
     //
-    // Drive the real `Backend::draw_chart` → `primitives::chart::paint` path
-    // end to end, the same shape `set_theme_reaches_the_find_replace` above uses.
+    // Drive a chart through `draw_primitive` end to end, the same shape `set_theme_reaches_the_find_replace` above uses.
 
     #[cfg(target_os = "windows")]
     fn chart_line_fixture(data: Vec<f64>) -> crate::primitives::chart::Chart {
@@ -12301,6 +8358,8 @@ mod tests {
             y_ticks: Some(0),
             x_ticks: Some(0),
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
@@ -12309,7 +8368,7 @@ mod tests {
     /// painting with it as `hovered_point` must not panic.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_chart_paint_and_nearest_point_round_trip() {
+    fn win_chart_paint_and_nearest_point_round_trip() {
         use crate::win::testing::HeadlessSurface;
 
         const W: u32 = 200;
@@ -12325,7 +8384,7 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_chart(rect, &chart, None, None);
+        let layout = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &chart).chart;
         backend.end_frame();
 
         assert_eq!(layout.data_point_positions.len(), 5);
@@ -12336,16 +8395,21 @@ mod tests {
 
         // Painting with a hover marker + crosshair must not panic.
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_chart(rect, &chart, Some((0, 0)), Some(1.0));
+        let hovered = crate::primitives::chart::Chart {
+            hovered_point: Some((0, 0)),
+            crosshair_x: Some(1.0),
+            ..chart.clone()
+        };
+        crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &hovered);
         backend.end_frame();
     }
 
-    /// No-paint layout must agree byte-for-byte with what `draw_chart`
-    /// painted — the same contract `primitives::form::paint` documents
+    /// The no-paint layout must agree byte-for-byte with what the paint
+    /// returned — the same contract `primitives::form::paint` documents
     /// ("paint and hit-test can never disagree").
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_chart_no_paint_layout_matches_paint_layout() {
+    fn win_chart_no_paint_layout_matches_paint_layout() {
         use crate::win::testing::HeadlessSurface;
 
         const W: u32 = 200;
@@ -12361,21 +8425,21 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let painted = backend.draw_chart(rect, &chart, None, None);
+        let painted = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &chart).chart;
         backend.end_frame();
 
-        let no_paint = backend.chart_layout(rect, &chart);
+        let no_paint = crate::DrawsPrimitives::layout_primitive(&backend, rect, &chart).chart;
         assert_eq!(painted, no_paint);
     }
 
-    /// `win::chart::draw_chart` never clipped before #810 unified all three
-    /// backends onto the shared `primitives::chart::paint`, which always brackets
-    /// its body in `surface_push_clip`/`surface_pop_clip`. Mirrors
-    /// `gtk::backend::tests::gtk_backend_draw_chart_hover_marker_does_not_escape_chart_rect`
+    /// The shared chart painter brackets its body in
+    /// `surface_push_clip`/`surface_pop_clip`, so a hover marker never
+    /// escapes the chart's rect. Mirrors
+    /// `gtk::backend::tests::gtk_chart_hover_marker_does_not_escape_chart_rect`
     /// pixel-for-pixel (same fixture, same geometry).
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_chart_hover_marker_does_not_escape_chart_rect() {
+    fn win_chart_hover_marker_does_not_escape_chart_rect() {
         use crate::primitives::chart::{ChartKind, Series};
         use crate::win::testing::HeadlessSurface;
         use crate::Color;
@@ -12400,6 +8464,8 @@ mod tests {
             y_ticks: Some(0),
             x_ticks: Some(0),
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         };
 
         const CANVAS_W: u32 = 40;
@@ -12418,11 +8484,14 @@ mod tests {
             Rect::new(0.0, 0.0, CANVAS_W as f32, CANVAS_H as f32),
             sentinel,
         );
-        backend.draw_chart(
+        let chart = crate::primitives::chart::Chart {
+            hovered_point: Some((0, 0)),
+            ..chart
+        };
+        crate::DrawsPrimitives::draw_primitive(
+            &mut backend,
             Rect::new(chart_x, chart_y, chart_w, chart_h),
             &chart,
-            Some((0, 0)),
-            None,
         );
         backend.end_frame();
 
@@ -12439,14 +8508,14 @@ mod tests {
     /// `WinBackend::surface_measure_text_styled`'s bold override must ask
     /// DirectWrite for a wider bold measurement, not just a synthetic bonus.
     /// Mirrors `gtk::backend::tests::gtk_backend_draw_status_bar_bold_segment_measures_wider`:
-    /// paints the same text through the real `Backend::draw_status_bar` path once
+    /// paints the same text through the widget contract once
     /// bold, once not, and asserts the bold segment's resolved (painted) width is
     /// strictly wider.
     ///
     /// **Both the editor and chrome fonts are overridden on purpose — don't drop
     /// either call.** `PaintSurface::surface_measure_text_styled` measures through
-    /// `self.dwrite` (the editor font); `Backend::draw_status_bar_interactive`
-    /// measures/paints through `chrome_dwrite` instead. Both must be set to the
+    /// `self.dwrite` (the editor font); a status bar measures/paints through
+    /// `chrome_dwrite` instead. Both must be set to the
     /// *same* `FONT`/`SIZE_PT` or the comparison would drift.
     ///
     /// `DEFAULT_EDITOR_FONT_FAMILY` (`"Consolas"`) is monospaced and shares **one
@@ -12460,7 +8529,7 @@ mod tests {
     /// `set_ui_font` to match the bold-override font.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_status_bar_bold_segment_measures_wider() {
+    fn win_backend_status_bar_bold_segment_measures_wider() {
         // `DWrite` (and `DEFAULT_UI_FONT_FAMILY` below) come from this
         // module's own `use super::*` — both are `cfg(target_os =
         // "windows")` items, same as this test.
@@ -12506,8 +8575,8 @@ mod tests {
             // `set_editor_font`'s doc — a live surface doesn't rebuild
             // them on a later font change).
             backend.set_editor_font(FONT, SIZE_PT);
-            // `draw_status_bar_interactive` now measures/paints
-            // through `chrome_dwrite`, not `self.dwrite` — see this
+            // A status bar measures/paints through `chrome_dwrite`,
+            // not `self.dwrite` — see this
             // test's own doc. Set to the same `FONT`/`SIZE_PT` as the
             // editor font above (and the probe `DWrite` instance), or
             // the final `assert_eq!` below would compare against the
@@ -12517,7 +8586,8 @@ mod tests {
                 .attach_headless(surface.target().clone(), W, H)
                 .expect("attach headless surface");
             backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-            let layout = backend.draw_status_bar_interactive(
+            let layout = crate::DrawsPrimitives::draw_dyn(
+                &mut backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &StatusBar {
                     id: WidgetId::new("test:status-bar"),
@@ -12530,10 +8600,16 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
             backend.end_frame();
-            layout.visible_segments[0].bounds.width
+            layout
+                .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+                .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+                .layout
+                .visible_segments[0]
+                .bounds
+                .width
         };
 
         let regular_width = width_for(false);
@@ -12795,9 +8871,9 @@ mod tests {
         );
     }
 
-    // ── #810: draw_text_display real-pixel driver tests ───────────────────────
+    // ── TextDisplay real-pixel driver tests ──────────────────────────────────
     //
-    // Drive the real `Backend::draw_text_display` →
+    // Drive the real `DrawsPrimitives::draw_primitive` →
     // `primitives::text_display::paint` path end to end.
 
     #[cfg(target_os = "windows")]
@@ -12815,6 +8891,7 @@ mod tests {
             id: WidgetId::new("td"),
             lines: (0..lines).map(|i| td_line(&format!("ln{i}"))).collect(),
             scroll_offset: 0,
+            items_window: None,
             auto_scroll: false,
             max_lines: 0,
             has_focus: false,
@@ -12825,7 +8902,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_text_display_background_fills_theme_background() {
+    fn win_backend_text_display_background_fills_theme_background() {
         use crate::win::testing::HeadlessSurface;
 
         const W: u32 = 240;
@@ -12839,7 +8916,11 @@ mod tests {
 
         let td = make_td(0, false);
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_text_display(Rect::new(0.0, 0.0, W as f32, H as f32), &td);
+        crate::DrawsPrimitives::draw_primitive(
+            &mut backend,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &td,
+        );
         backend.end_frame();
 
         let theme = Theme::default();
@@ -12852,7 +8933,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_text_display_scrollbar_gutter_and_thumb_paint() {
+    fn win_backend_text_display_scrollbar_gutter_and_thumb_paint() {
         use crate::win::testing::HeadlessSurface;
 
         const W: u32 = 240;
@@ -12867,8 +8948,7 @@ mod tests {
         let td = make_td(100, true);
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_text_display(rect, &td);
-        let layout = backend.text_display_layout(rect, &td);
+        let layout = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &td).layout;
         backend.end_frame();
 
         let theme = Theme::default();
@@ -12905,13 +8985,12 @@ mod tests {
     /// must return coords in the same frame across backends.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_text_display_layout_hit_test_resolves_lines_at_nonzero_origin() {
+    fn win_backend_text_display_layout_hit_test_resolves_lines_at_nonzero_origin() {
         use crate::primitives::text_display::TextDisplayHit;
         use crate::win::testing::HeadlessSurface;
 
         const W: u32 = 240;
         const H: u32 = 160;
-        const LINE_HEIGHT: f32 = 16.0;
 
         let surface = HeadlessSurface::new(W, H).expect("create headless surface");
         let mut backend = WinBackend::new();
@@ -12926,11 +9005,17 @@ mod tests {
         let rect_y = 17.0_f32;
         let rect = Rect::new(rect_x, rect_y, W as f32 - rect_x, H as f32 - rect_y);
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_text_display(rect, &td);
-        let layout = backend.text_display_layout(rect, &td);
+        let painted = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &td);
         backend.end_frame();
 
-        let body_y = rect_y + LINE_HEIGHT;
+        // The body strip starts below the title row, at the editor row
+        // pitch the display was painted on.
+        let body_y = painted.body.y;
+        assert!(
+            body_y > rect_y,
+            "the title row must push the body below the rect's own top: body_y={body_y}"
+        );
+        let layout = &painted.layout;
         let vis = &layout.visible_lines[0];
         assert_eq!(
             vis.bounds.y, 0.0,
@@ -12939,19 +9024,17 @@ mod tests {
 
         let abs_x = rect_x + vis.bounds.x + vis.bounds.width * 0.5;
         let abs_y = body_y + vis.bounds.y + vis.bounds.height * 0.5;
-        let local_x = abs_x - rect_x;
-        let local_y = abs_y - body_y;
-        match layout.hit_test(local_x, local_y) {
+        match painted.hit_test(abs_x, abs_y) {
             TextDisplayHit::Line(idx) => assert_eq!(idx, vis.line_idx),
             other => panic!("expected Line, got {:?}", other),
         }
     }
 
-    /// No-paint layout must agree byte-for-byte with what
-    /// `draw_text_display` painted.
+    /// No-paint layout must agree byte-for-byte with what the paint
+    /// path resolved.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_draw_text_display_no_paint_layout_matches_paint_layout() {
+    fn win_backend_text_display_no_paint_layout_matches_paint_layout() {
         use crate::win::testing::HeadlessSurface;
 
         const W: u32 = 240;
@@ -12966,11 +9049,10 @@ mod tests {
         let td = make_td(30, true);
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_text_display(rect, &td);
-        let painted = backend.text_display_layout(rect, &td);
+        let painted = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &td);
         backend.end_frame();
 
-        let no_paint = backend.text_display_layout(rect, &td);
+        let no_paint = crate::DrawsPrimitives::layout_primitive(&backend, rect, &td);
         assert_eq!(painted, no_paint);
     }
 
@@ -12989,17 +9071,8 @@ mod tests {
             visible_row_start: 0,
             visible_row_count: 10,
             total_buffer_lines: 40,
-        }
-    }
-
-    #[allow(deprecated)] // constructs the deprecated `Panel`
-    fn sample_panel() -> Panel {
-        Panel {
-            id: WidgetId::new("panel"),
-            title: None,
-            actions: Vec::new(),
-            accent: None,
-            collapsed: false,
+            scale: Default::default(),
+            sizing: None,
         }
     }
 
@@ -13019,7 +9092,7 @@ mod tests {
 
         // `()` category. None of these types derive `Default`, so build
         // each with an empty/idle content set instead.
-        let msv = MultiSectionView {
+        let msv = crate::MultiSectionView {
             id: WidgetId::new("msv"),
             sections: Vec::new(),
             active_section: None,
@@ -13030,9 +9103,9 @@ mod tests {
             has_focus: false,
             panel_scroll: 0.0,
         };
-        backend.draw_multi_section_view(rect, &msv);
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut backend, rect, &msv, &());
 
-        // `Vec<ActivityBarRowHit>` category.
+        // Widget-contract rail (fixed row geometry, no measurer).
         let activity_bar = ActivityBar {
             id: WidgetId::new("activity-bar"),
             top_items: Vec::new(),
@@ -13040,48 +9113,40 @@ mod tests {
             active_accent: None,
             selection_bg: None,
             is_keyboard_focused: false,
+            style: Default::default(),
         };
-        let _ = backend.draw_activity_bar(rect, &activity_bar, None);
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut backend, rect, &activity_bar, &());
 
-        // `TabBarHits`/`TabBarLayout` category (nominal-measurer
-        // fallback).
-        #[allow(deprecated)]
-        {
-            let tab_bar = TabBar {
-                id: WidgetId::new("tab-bar"),
-                tabs: Vec::new(),
-                scroll_offset: 0,
-                right_segments: Vec::new(),
-                active_accent: None,
-                show_tab_close: false,
-                compact: false,
-            };
-            let _ = backend.draw_tab_bar(rect, &tab_bar, None);
-        }
+        // Widget-contract category (nominal-measurer fallback): a
+        // `TabBar` pushed through `draw_dyn` resolves its layout and
+        // skips paint when no surface answers.
+        let tab_bar = TabBar {
+            id: WidgetId::new("tab-bar"),
+            tabs: Vec::new(),
+            scroll_offset: 0,
+            right_segments: Vec::new(),
+            active_accent: None,
+            show_tab_close: false,
+            compact: false,
+            ..Default::default()
+        };
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut backend, rect, &tab_bar, &());
 
-        // `ToolbarLayout` category (nominal-measurer fallback via
-        // `measure_button`).
+        // A `Toolbar` through `draw_dyn` takes the same nominal-measurer
+        // fallback.
         let toolbar = crate::primitives::toolbar::Toolbar {
             id: WidgetId::new("toolbar"),
             buttons: Vec::new(),
             bg: None,
             focused_index: None,
+            ..Default::default()
         };
-        let interaction = crate::interaction::InteractionState::default();
-        let _ = backend.draw_toolbar_interactive(rect, &toolbar, &interaction);
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut backend, rect, &toolbar, &());
 
-        // `PanelLayout` category (pure geometry, no measurer).
-        let panel = sample_panel();
-        let _ = backend.draw_panel(rect, &panel);
-
-        // `MinimapPaintResult` category (`painted: false`, real layout).
+        // A `Minimap` through `draw_primitive` resolves its real layout
+        // and skips paint when no surface answers.
         let minimap = sample_minimap();
-        let _ = backend.draw_minimap(rect, &minimap);
-
-        // `ImagePaintResult`/`EditorPaintResult` categories — trivial,
-        // fixed fallback values (`Unsupported` / `::default()`), no
-        // fixture needed to exercise the code path meaningfully; covered
-        // by inspection, not repeated here.
+        let _ = crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &minimap);
 
         // `PaintSurface` measurement category (nominal char-width
         // estimate).
@@ -13091,91 +9156,55 @@ mod tests {
         Backend::end_frame(&mut backend);
     }
 
-    /// A layout returned with no surface attached reports real geometry
-    /// and agrees with what [`WinBackend::draw_minimap`] itself reports as
-    /// unpainted layout, upholding the "paint and no-paint query can't
-    /// drift apart" contract that every backend upholds.
+    /// A minimap painted with no surface attached still resolves the same
+    /// real geometry its no-paint layout query does.
     #[test]
-    fn draw_minimap_with_no_surface_reports_unpainted_and_agrees_with_minimap_layout() {
+    fn minimap_with_no_surface_resolves_the_same_layout_as_its_query() {
+        use crate::backend::DrawsPrimitives;
+
         let mut backend = WinBackend::new();
         let minimap = sample_minimap();
         let rect = Rect::new(0.0, 0.0, 20.0, 100.0);
 
-        let result = backend.draw_minimap(rect, &minimap);
-
+        let painted = backend.draw_primitive(rect, &minimap);
         assert!(
-            !result.painted,
-            "no surface attached — `painted` must honestly report `false`, not panic"
-        );
-        assert!(
-            !result.layout.visible_lines.is_empty(),
+            !painted.visible_lines.is_empty(),
             "the layout must still be real geometry, not an empty stub"
         );
-
-        let no_paint = backend.minimap_layout(rect, &minimap);
-        assert_eq!(
-            result.layout, no_paint,
-            "draw_minimap's returned layout must agree with minimap_layout's \
-             standalone query"
-        );
+        assert_eq!(painted, backend.layout_primitive(rect, &minimap));
     }
 
-    /// `set_minimap_scale`/`minimap_scale` must actually change the row
-    /// pitch that `minimap_layout` resolves. This path needs no Windows
-    /// surface, so it provides real signal on every host.
+    /// A minimap's `scale` changes the row pitch its layout resolves. This
+    /// path needs no Windows surface, so it provides real signal on every
+    /// host.
     #[test]
-    fn set_minimap_scale_changes_the_resolved_row_pitch() {
+    fn minimap_scale_changes_the_resolved_row_pitch() {
+        use crate::backend::DrawsPrimitives;
         use crate::primitives::minimap::MinimapScale;
 
-        let mut backend = WinBackend::new();
-        let minimap = sample_minimap();
+        let backend = WinBackend::new();
+        let mut minimap = sample_minimap();
         let rect = Rect::new(0.0, 0.0, 20.0, 100.0);
 
-        assert_eq!(backend.minimap_scale(), MinimapScale::One);
-        let default_layout = backend.minimap_layout(rect, &minimap);
+        assert_eq!(minimap.scale, MinimapScale::One);
+        let default_layout = backend.layout_primitive(rect, &minimap);
         assert_eq!(
             default_layout.visible_lines[0].bounds.height,
             MinimapScale::One.row_pitch_px() as f32
         );
 
-        backend.set_minimap_scale(MinimapScale::Two);
-        assert_eq!(backend.minimap_scale(), MinimapScale::Two);
-        let scaled_layout = backend.minimap_layout(rect, &minimap);
+        minimap.scale = MinimapScale::Two;
+        let scaled_layout = backend.layout_primitive(rect, &minimap);
         assert_eq!(
             scaled_layout.visible_lines[0].bounds.height,
             MinimapScale::Two.row_pitch_px() as f32
         );
-
-        let result = backend.draw_minimap(rect, &minimap);
-        assert_eq!(
-            result.layout, scaled_layout,
-            "draw_minimap's own (unpainted, no-surface) layout must also honor the \
-             backend's minimap_scale"
-        );
     }
 
-    /// `draw_panel` with no surface must agree with `panel_layout`,
-    /// upholding the same contract as the minimap test.
+    /// An image painted on a surface-less backend reports `Unsupported`
+    /// rather than panicking.
     #[test]
-    fn draw_panel_with_no_surface_agrees_with_panel_layout() {
-        let mut backend = WinBackend::new();
-        let panel = sample_panel();
-        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-
-        let painted = backend.draw_panel(rect, &panel);
-        let no_paint = backend.panel_layout(rect, &panel);
-
-        assert_eq!(
-            painted, no_paint,
-            "draw_panel's returned layout must agree with panel_layout's \
-             standalone query"
-        );
-    }
-
-    /// `draw_image` on a surface-less backend must report `Unsupported`
-    /// rather than panic.
-    #[test]
-    fn draw_image_with_no_surface_reports_unsupported() {
+    fn image_with_no_surface_reports_unsupported() {
         let mut backend = WinBackend::new();
         let image = crate::primitives::image::Image {
             id: WidgetId::new("img"),
@@ -13186,17 +9215,9 @@ mod tests {
         };
         let rect = Rect::new(0.0, 0.0, 50.0, 50.0);
 
-        let result = backend.draw_image(rect, &image);
+        let result = PaintSurface::surface_draw_image(&mut backend, rect, &image);
         assert_eq!(result, crate::backend::ImagePaintResult::Unsupported);
     }
-
-    // `draw_editor`'s no-surface fallback (`EditorPaintResult::default()`)
-    // is a one-line, zero-logic return with nothing to get wrong beyond
-    // what `cargo check`/`clippy` already verify — building a full
-    // `Editor` fixture (~20 required fields) to cover it isn't worth the
-    // weight; `EditorPaintResult`'s own `#[derive(Default)]` is exercised
-    // directly wherever it's constructed (e.g. `Default::default()` in
-    // `src/backend.rs`'s own tests).
 
     /// `PaintSurface::surface_measure_text`/`surface_measure_text_styled`
     /// on a surface-less backend must return a finite nominal estimate
@@ -13253,8 +9274,8 @@ mod tests {
     // ── overlay order: tooltip/toast stay topmost of the focus ring ──────
 
     #[cfg(target_os = "windows")]
-    fn sample_toast_overlay() -> ToastOverlay {
-        use crate::primitives::toast::{Toast, ToastCorner, ToastSeverity};
+    fn sample_toast_overlay() -> crate::ToastOverlay {
+        use crate::primitives::toast::{Toast, ToastCorner, ToastOverlay, ToastSeverity};
         ToastOverlay {
             id: WidgetId::new("toasts:bottom_right"),
             corner: ToastCorner::BottomRight,
@@ -13295,7 +9316,12 @@ mod tests {
             .expect("attach headless surface");
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let layout = backend.draw_toast_overlay(Rect::new(0.0, 0.0, W as f32, H as f32), &overlay);
+        let layout = crate::DrawsPrimitives::draw_primitive(
+            &mut backend,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &overlay,
+        )
+        .layout;
         let vt = layout.visible_toasts[0].bounds;
         // A tab-stop focus ring whose rect is the toast's own bounds — the
         // worst case, a toast that lands exactly over the focused widget it
@@ -13332,7 +9358,7 @@ mod tests {
 
     /// The ring is a perimeter stroke ([`focus_ring_band_overlaps`]), not a
     /// filled rect, so a toast that lands strictly *inside* a large focused
-    /// widget — e.g. `draw_toast_overlay` insetting the stack from a
+    /// widget — e.g. a toast overlay insetting the stack from a
     /// focused editor/list that spans the whole viewport — must leave the
     /// ring (and its `chrome:focus-ring` zone) intact: there is no pixel
     /// conflict to suppress. Mirrors
@@ -13359,7 +9385,7 @@ mod tests {
         // focused rect's edges — the stroke band the ring actually paints.
         let focused_rect = Rect::new(0.0, 0.0, W as f32, H as f32);
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        let _layout = backend.draw_toast_overlay(focused_rect, &overlay);
+        crate::DrawsPrimitives::draw_primitive(&mut backend, focused_rect, &overlay);
         backend.draw_focus_ring(focused_rect);
         backend.end_frame();
 
@@ -13396,7 +9422,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn draw_focus_ring_does_not_paint_over_a_tooltip_from_the_same_frame() {
-        use crate::primitives::tooltip::{ResolvedPlacement, Tooltip, TooltipLayout};
+        use crate::primitives::tooltip::Tooltip;
         use crate::theme::Theme;
         use crate::win::testing::HeadlessSurface;
 
@@ -13412,11 +9438,7 @@ mod tests {
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         let tooltip = Tooltip::new(WidgetId::new("tip"), "Hover text");
-        let layout = TooltipLayout {
-            bounds: rect,
-            resolved_placement: ResolvedPlacement::Bottom,
-        };
-        backend.draw_tooltip(&tooltip, &layout);
+        crate::DrawsPrimitives::draw_primitive(&mut backend, rect, &tooltip);
         // The focused widget this tooltip is anchored to shares the
         // tooltip's own bounds exactly — the ring must yield.
         backend.draw_focus_ring(rect);
@@ -13436,7 +9458,7 @@ mod tests {
             "the focus ring must not stroke over a tooltip painted earlier this frame",
         );
         // The tooltip's own fill is present at its centre — a positive
-        // assertion that `draw_tooltip` actually painted something there,
+        // assertion that the tooltip actually painted something there,
         // not just that the ring's colour is absent. Probed at mid-height
         // just inside the right border: the left-aligned "Hover text" label
         // ends well short of there at any chrome font size, so the pixel
@@ -13487,8 +9509,9 @@ mod tests {
         let editor_rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-        backend.draw_text_input(editor_rect, &editor);
-        let layout = backend.draw_toast_overlay(editor_rect, &overlay);
+        crate::DrawsPrimitives::draw_primitive(&mut backend, editor_rect, &editor);
+        let layout =
+            crate::DrawsPrimitives::draw_primitive(&mut backend, editor_rect, &overlay).layout;
         // The chrome-level focus ring the runner strokes around
         // `editor_rect` once `AppLogic::render` returns — must not land on
         // top of the toast just painted above.
@@ -13531,7 +9554,7 @@ mod tests {
     /// straight into dispatch rather than through the live `wndproc`'s
     /// `route_mouse_move`/`route_pointer` step first. Not a test of
     /// `HoverTooltipTracker` itself (that lives in its own module) — this
-    /// proves the Win-GUI dispatch + tick + `draw_tooltip` wiring actually
+    /// proves the Win-GUI dispatch + tick + tooltip paint wiring actually
     /// shows and hides a tooltip in response to real pointer input.
     /// Mirrors
     /// `macos::tooltip::tests::hover_driven::tooltip_appears_after_the_delay_and_hides_on_pointer_leave`.
@@ -13542,7 +9565,7 @@ mod tests {
 
         use super::*;
         use crate::compose::HoverTooltipTracker;
-        use crate::primitives::tooltip::{ResolvedPlacement, Tooltip, TooltipLayout};
+        use crate::primitives::tooltip::Tooltip;
         use crate::runner::Reaction;
         use crate::win::testing::WinDriver;
         use crate::{AppLogic, ButtonMask, Point, UiEvent};
@@ -13576,11 +9599,7 @@ mod tests {
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
                 if self.tracker.borrow().visible_item().is_some() {
                     let tooltip = Tooltip::new(WidgetId::new("tip"), "Hover hint");
-                    let layout = TooltipLayout {
-                        bounds: anchor(),
-                        resolved_placement: ResolvedPlacement::Bottom,
-                    };
-                    backend.draw_tooltip(&tooltip, &layout);
+                    crate::DrawsPrimitives::draw_dyn(backend, anchor(), &tooltip, &());
                 }
             }
 

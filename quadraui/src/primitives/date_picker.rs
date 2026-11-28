@@ -1,4 +1,11 @@
-//! `DatePicker` primitive: a month-grid calendar with optional time field.
+//! `DatePicker` primitive: a month-grid calendar with optional time
+//! field, its keyboard model, and both rasterisers.
+//!
+//! The whole widget contract lives here: [`Primitive`] resolves the
+//! layout and paints it ([`native_surface_paint`] on a pixel surface,
+//! [`cell_paint`] on a cell grid), and [`Interactive`] answers pointer,
+//! keyboard and assistive-technology input. A host reaches all of it
+//! type-erased through [`crate::frame::Surface::Widget`].
 //!
 //! Distinct from a plain text `Editor`/`TextInput` bound to a date string:
 //! `DatePicker` owns the calendar math (which day falls on which weekday,
@@ -18,18 +25,37 @@
 //! [`DatePickerEvent`] to `focused` / `visible_month` / `selected` for the
 //! next frame, the same way apps update `ListView::selected_idx`.
 //!
+//! # Dropdown presentation
+//!
+//! With [`DatePicker::dropdown`] set, the picker is a one-row date field
+//! and the calendar is a widget-owned popup
+//! ([`Interactive::popups`]) shown while the app's [`DatePicker::open`]
+//! is set. The runtime paints it above the rest of the frame, hit-tests
+//! it first and dismisses it on an outside press or Escape; every
+//! outcome still arrives as a [`DatePickerEvent`] the app applies to the
+//! descriptor, with [`DatePickerEvent::OpenChanged`] for the popup
+//! itself.
+//!
 //! No `chrono`/`time` dependency: calendar math is the well-known
 //! proleptic-Gregorian day-count algorithm (Howard Hinnant's
 //! `days_from_civil` / `civil_from_days`), good for any date a `u8` month
 //! (1-12) and `u8` day (1-31) pairing with an `i32` year can express.
 
-use crate::event::{Point, Rect};
+use crate::a11y::A11yAction;
+use crate::event::{Key, Point, Rect};
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
+};
+use crate::popup::{Popup, PopupKey};
+use crate::primitive::{LayoutCtx, Primitive, Size, Units};
 use crate::types::WidgetId;
+use crate::Handled;
 use serde::{Deserialize, Serialize};
 
 /// Day of the week. `index()` maps `Sunday` to `0`, matching the
 /// civil-calendar weekday formula used throughout this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Weekday {
     Sunday,
     Monday,
@@ -70,6 +96,7 @@ impl Weekday {
 
 /// How a [`CalendarDate`] renders as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DateFormat {
     /// `YYYY-MM-DD`.
     Iso8601,
@@ -82,6 +109,7 @@ pub enum DateFormat {
 /// Locale rules a `DatePicker` renders and navigates by: which weekday
 /// starts a week, and how a date formats as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DateLocale {
     /// The weekday a week starts on (e.g. `Sunday` in the US, `Monday` in
     /// most of Europe); drives [`DatePicker::month_grid`]'s column order.
@@ -103,6 +131,7 @@ impl Default for DateLocale {
 /// clock. `month` is `1..=12`, `day` is `1..=31` (bounded by
 /// [`CalendarDate::days_in_month`] for the given `year`/`month`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CalendarDate {
     /// Proleptic Gregorian year; may be negative (there is no year 0).
     pub year: i32,
@@ -236,6 +265,7 @@ impl Default for CalendarDate {
 /// Optional time-of-day field shown alongside the date grid.
 /// `hour` is `0..=23`, `minute` is `0..=59`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TimeOfDay {
     /// `0..=23`.
     pub hour: u8,
@@ -273,6 +303,7 @@ impl Default for TimeOfDay {
 /// assert_eq!(picker.month_grid().len(), 42);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct DatePicker {
     pub id: WidgetId,
@@ -293,6 +324,16 @@ pub struct DatePicker {
     pub time: Option<TimeOfDay>,
     #[serde(default)]
     pub has_focus: bool,
+    /// Present the picker as a one-row date field whose calendar opens
+    /// in a popup below it, instead of as the calendar itself.
+    #[serde(default)]
+    pub dropdown: bool,
+    /// Whether a [`Self::dropdown`] picker's calendar popup is showing.
+    /// The app owns it: [`DatePickerEvent::OpenChanged`] asks for a
+    /// change, and [`DatePickerEvent::DateSelected`] closes it. Ignored
+    /// when `dropdown` is `false`.
+    #[serde(default)]
+    pub open: bool,
 }
 
 impl Default for DatePicker {
@@ -305,6 +346,8 @@ impl Default for DatePicker {
             locale: DateLocale::default(),
             time: None,
             has_focus: false,
+            dropdown: false,
+            open: false,
         }
     }
 }
@@ -552,8 +595,836 @@ pub enum DatePickerEvent {
     /// moved the focus cursor. If the target date falls outside
     /// `visible_month`, the app should also update `visible_month`.
     FocusMoved(CalendarDate),
-    /// `Enter` or a click on a day confirmed that date as `selected`.
+    /// `Enter` or a click on a day confirmed that date as `selected`. A
+    /// [`DatePicker::dropdown`] picker's calendar closes on it too: the
+    /// app also clears `open`.
     DateSelected(CalendarDate),
+    /// A [`DatePicker::dropdown`] picker asked for its calendar popup to
+    /// open (`true`) or close (`false`); the app writes it onto
+    /// [`DatePicker::open`].
+    OpenChanged(bool),
+}
+
+impl WidgetAction for DatePickerEvent {
+    /// Every outcome rides [`crate::UiEvent::Form`] under the picker's
+    /// own id, on the [`crate::FormEvent`] date channels that name them:
+    /// [`crate::FormEvent::DateChanged`] for a confirmed date,
+    /// [`crate::FormEvent::DateFocusMoved`] for the arrow-key scrubbing
+    /// that precedes it, and [`crate::FormEvent::DateOpenChanged`] for a
+    /// dropdown picker's calendar popup. A standalone `DatePicker` therefore
+    /// reaches an app through the same event vocabulary an embedded one
+    /// does, with the same "scrubbing fires every keystroke, confirming
+    /// fires once" split, and each channel's apply contract spells out
+    /// which descriptor fields to write.
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        let event = match self {
+            DatePickerEvent::FocusMoved(value) => crate::FormEvent::DateFocusMoved { id, value },
+            DatePickerEvent::DateSelected(value) => crate::FormEvent::DateChanged { id, value },
+            DatePickerEvent::OpenChanged(open) => crate::FormEvent::DateOpenChanged { id, open },
+        };
+        crate::UiEvent::Form(id, event)
+    }
+}
+
+/// Columns one day cell is wide on a cell grid: two digits framed by the
+/// focus ring's own two columns, which [`cell_paint::paint`] insets the
+/// digits inside so the ring never overwrites them.
+const CELL_COLUMNS: f32 = 4.0;
+
+/// [`DatePicker`]'s fully-resolved widget-contract layout: the absolute
+/// `area` the calendar was laid out in, the cell metrics it was resolved
+/// against, and the calendar-local [`DatePickerLayout`] itself.
+///
+/// `#[non_exhaustive]`: produced by [`Primitive::layout`], never built by
+/// a consumer via struct literal — the same convention
+/// [`DatePickerLayout`] itself follows.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DatePickerPrimitiveLayout {
+    /// The rect [`Primitive::layout`] was called with: the month header
+    /// on top, six week rows under it, and the time field (when
+    /// [`DatePicker::time`] is set) under those.
+    pub area: Rect,
+    /// One day cell's resolved size.
+    pub cell_size: Size,
+    /// The resolved calendar layout. Its rects are in the same absolute
+    /// space as [`Self::area`]. Empty for a [`DatePicker::dropdown`]
+    /// picker, whose calendar lives in its popup.
+    pub layout: DatePickerLayout,
+    /// A [`DatePicker::dropdown`] picker's date field, in the same
+    /// absolute space as [`Self::area`]; `None` for an inline calendar.
+    pub field: Option<Rect>,
+    /// The size a [`DatePicker::dropdown`] picker's calendar popup asks
+    /// for: the inline calendar's own measured size.
+    pub popup_size: Size,
+}
+
+impl DatePickerPrimitiveLayout {
+    /// Hit-test at a position relative to [`Self::area`]'s own origin —
+    /// the space [`RoutedEvent::Pointer`]'s `local` field uses.
+    pub fn hit_test_local(&self, x: f32, y: f32) -> DatePickerHit {
+        self.layout.hit_test(self.area.x + x, self.area.y + y)
+    }
+}
+
+impl Primitive for DatePicker {
+    type Layout = DatePickerPrimitiveLayout;
+    type Event = DatePickerEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// Seven day columns wide, and a month header plus six week rows
+    /// tall, plus the time field's own row when [`DatePicker::time`] is
+    /// set — the grid is always six complete weeks (see
+    /// [`DatePicker::month_grid`]), so this never depends on which month
+    /// is on screen. A [`DatePicker::dropdown`] picker measures its
+    /// one-row field instead.
+    fn measure(&self, ctx: &LayoutCtx, _avail: Size) -> crate::NaturalSize {
+        if self.dropdown {
+            let width = match ctx.units() {
+                Units::Cells => {
+                    crate::text_util::display_width(&self.field_text()) as f32
+                        + FIELD_CHROME_COLUMNS
+                }
+                _ => {
+                    ctx.text_width(&self.field_text(), crate::FontRole::Chrome)
+                        + FIELD_CHROME_COLUMNS * ctx.char_width
+                }
+            };
+            return crate::NaturalSize::new(Some(width), Some(ctx.line_height));
+        }
+        let cell_width = match ctx.units() {
+            Units::Cells => CELL_COLUMNS,
+            _ => ctx.text_width("00", crate::FontRole::Chrome) + 2.0 * ctx.char_width,
+        };
+        let rows = 1.0 + 6.0 + if self.time.is_some() { 1.0 } else { 0.0 };
+        crate::NaturalSize::new(Some(cell_width * 7.0), Some(rows * ctx.line_height))
+    }
+
+    /// Divides `rect` into the header row, the 7×6 day grid and the
+    /// optional time row, then resolves the cells through
+    /// [`DatePicker::layout`] — so paint, hit-testing and the legacy
+    /// `Backend::draw_date_picker` path can never disagree about which
+    /// day sits where.
+    ///
+    /// On a cell grid the day cells are floored to whole columns and
+    /// rows (a terminal cannot paint a 3.5-column cell), with a
+    /// one-cell floor so a box too small for the whole calendar still
+    /// paints a readable, clipped one rather than nothing.
+    ///
+    /// A [`DatePicker::dropdown`] picker lays out only its field (the
+    /// top row of `rect`) and records the calendar's measured size for
+    /// its popup.
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> DatePickerPrimitiveLayout {
+        let row_height = if ctx.line_height > 0.0 {
+            ctx.line_height
+        } else {
+            1.0
+        };
+        if self.dropdown {
+            let calendar = self
+                .calendar()
+                .measure(ctx, Size::new(rect.width, rect.height));
+            return DatePickerPrimitiveLayout {
+                area: rect,
+                cell_size: Size::new(0.0, 0.0),
+                layout: DatePickerLayout::default(),
+                field: Some(Rect::new(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    row_height.min(rect.height),
+                )),
+                popup_size: Size::new(
+                    calendar.width.unwrap_or(rect.width),
+                    calendar.height.unwrap_or(row_height * 7.0),
+                ),
+            };
+        }
+        let cells = matches!(ctx.units(), Units::Cells);
+        let header_height = row_height.min(rect.height);
+        let time_height = if self.time.is_some() {
+            row_height.min((rect.height - header_height).max(0.0))
+        } else {
+            0.0
+        };
+        let grid_height = (rect.height - header_height - time_height).max(0.0);
+        let quantise = |raw: f32| -> f32 {
+            if cells {
+                raw.floor().max(1.0)
+            } else {
+                raw.max(1.0)
+            }
+        };
+        let cell_width = quantise(rect.width / 7.0);
+        let cell_height = quantise(grid_height / 6.0);
+        DatePickerPrimitiveLayout {
+            area: rect,
+            cell_size: Size::new(cell_width, cell_height),
+            layout: self.layout(
+                rect.x,
+                rect.y,
+                cell_width,
+                cell_height,
+                header_height,
+                time_height,
+            ),
+            field: None,
+            popup_size: Size::new(0.0, 0.0),
+        }
+    }
+
+    /// The shared pixel painter — the same
+    /// [`native_surface_paint::paint`] every pixel backend's
+    /// `draw_date_picker` wrapper calls.
+    fn paint(
+        &self,
+        layout: &DatePickerPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            match layout.field {
+                Some(field) => native_surface_paint::paint_field(self, field, surface, theme),
+                None => native_surface_paint::paint(
+                    self,
+                    &layout.layout,
+                    surface,
+                    theme,
+                    self.hovered_day(env),
+                ),
+            }
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, theme);
+        }
+    }
+
+    /// [`cell_paint::paint`] over `buf`, reached through
+    /// [`crate::tui::draw_date_picker`] because the `Buffer` →
+    /// [`crate::CellSurface`] adapter is private to `crate::tui`.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &DatePickerPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        match layout.field {
+            Some(field) => cell_paint::paint_field(self, field, cells, theme),
+            None => cell_paint::paint(self, &layout.layout, cells, theme, self.hovered_day(env)),
+        }
+    }
+}
+
+impl DatePicker {
+    /// Resolve a keystroke through [`DatePicker::navigate`], the one
+    /// place this widget's calendar keyboard model lives — so a
+    /// standalone picker and a `Form` row holding one answer every key
+    /// identically.
+    fn key(&self, key: &Key) -> Handled<DatePickerEvent> {
+        let Key::Named(named) = key else {
+            return Handled::Ignored;
+        };
+        match self.navigate(&named.name()) {
+            Some(event) => Handled::Event(event),
+            None => Handled::Ignored,
+        }
+    }
+
+    /// The date a [`Self::dropdown`] picker's field shows: the confirmed
+    /// date, or the cursor's before any date is confirmed.
+    fn field_text(&self) -> String {
+        self.selected
+            .unwrap_or(self.focused)
+            .format(self.locale.format)
+    }
+
+    /// The inline calendar a [`Self::dropdown`] picker shows in its
+    /// popup: this picker as a calendar, under the popup's own id so its
+    /// painted day cells and hover are told apart from the field's.
+    fn calendar(&self) -> DatePicker {
+        DatePicker {
+            id: WidgetId::new(format!("{}{CALENDAR_ID_SUFFIX}", self.id)),
+            dropdown: false,
+            open: false,
+            ..self.clone()
+        }
+    }
+
+    /// The index into [`DatePickerLayout::day_cells`] of the day the
+    /// pointer is over, read from `env`'s hover state.
+    #[cfg(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    fn hovered_day(&self, env: &crate::PaintEnv) -> Option<usize> {
+        env.hovered_sub(&self.id)
+            .and_then(|sub| sub.0.checked_sub(SUB_DAY_BASE))
+            .map(|i| i as usize)
+            .filter(|i| *i < 42)
+    }
+
+    /// What a click on the calendar part named by `sub` means — the
+    /// day, header control or time field [`Interactive::sub_regions`]
+    /// tagged it with.
+    fn hit_for_sub(&self, sub: SubTarget) -> DatePickerHit {
+        match sub.0 {
+            SUB_PREV_MONTH => DatePickerHit::PrevMonth,
+            SUB_NEXT_MONTH => DatePickerHit::NextMonth,
+            SUB_TIME => DatePickerHit::Time,
+            n => n
+                .checked_sub(SUB_DAY_BASE)
+                .and_then(|i| self.month_grid().get(i as usize).copied())
+                .map_or(DatePickerHit::Empty, DatePickerHit::Day),
+        }
+    }
+
+    /// A press on the calendar part `hit`, inline or in the popup.
+    fn click(&self, hit: DatePickerHit, cx: &mut EventCx) -> Handled<DatePickerEvent> {
+        match hit {
+            // The two header controls page the month the same amount
+            // `PageUp`/`PageDown` do, so both affordances resolve
+            // through one calendar model.
+            DatePickerHit::PrevMonth => {
+                cx.request_focus(None);
+                Handled::Event(DatePickerEvent::FocusMoved(self.focused.add_months(-1)))
+            }
+            DatePickerHit::NextMonth => {
+                cx.request_focus(None);
+                Handled::Event(DatePickerEvent::FocusMoved(self.focused.add_months(1)))
+            }
+            DatePickerHit::Day(date) => {
+                cx.request_focus(None);
+                // A day in the month on screen is confirmed outright;
+                // one of the leading/trailing days that fill out the
+                // grid only moves the cursor (and, through
+                // `FocusMoved`'s apply contract, the month on screen)
+                // — the split [`DatePickerEvent::FocusMoved`]'s own
+                // doc describes.
+                if self.is_in_visible_month(date) {
+                    Handled::Event(DatePickerEvent::DateSelected(date))
+                } else {
+                    Handled::Event(DatePickerEvent::FocusMoved(date))
+                }
+            }
+            // The time field has no editing model of its own yet, but
+            // the calendar still owns the click rather than letting it
+            // fall through to whatever is painted behind it.
+            DatePickerHit::Time => {
+                cx.request_focus(None);
+                Handled::Consumed
+            }
+            DatePickerHit::Empty => Handled::Ignored,
+        }
+    }
+
+    /// A [`Self::dropdown`] picker's input: the field toggles the popup,
+    /// the popup's calendar answers like an inline one, and the keyboard
+    /// opens the popup before it navigates it.
+    fn handle_dropdown(&self, event: &RoutedEvent, cx: &mut EventCx) -> Handled<DatePickerEvent> {
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                ..
+            } => {
+                cx.request_focus(None);
+                Handled::Event(DatePickerEvent::OpenChanged(!self.open))
+            }
+            RoutedEvent::PopupEvent { popup, event } if *popup == CALENDAR_POPUP => {
+                match event.as_ref() {
+                    RoutedEvent::Pointer {
+                        kind: PointerKind::Down(crate::MouseButton::Left),
+                        sub: Some(sub),
+                        ..
+                    } => self.click(self.hit_for_sub(*sub), cx),
+                    // Hover inside the calendar is painted from the
+                    // pointer position; a move only needs a repaint.
+                    RoutedEvent::Pointer {
+                        kind: PointerKind::Move,
+                        ..
+                    } => Handled::Consumed,
+                    _ => Handled::Ignored,
+                }
+            }
+            RoutedEvent::PopupDismissed { popup, .. } if *popup == CALENDAR_POPUP => {
+                Handled::Event(DatePickerEvent::OpenChanged(false))
+            }
+            RoutedEvent::Key(key) if self.open => self.key(&key.key),
+            RoutedEvent::Key(key) => match &key.key {
+                Key::Named(crate::NamedKey::Enter | crate::NamedKey::Down) | Key::Char(' ') => {
+                    Handled::Event(DatePickerEvent::OpenChanged(true))
+                }
+                _ => Handled::Ignored,
+            },
+            RoutedEvent::Action(A11yAction::Click) if self.open => {
+                Handled::Event(DatePickerEvent::DateSelected(self.focused))
+            }
+            RoutedEvent::Action(A11yAction::Click) => {
+                Handled::Event(DatePickerEvent::OpenChanged(true))
+            }
+            _ => Handled::Ignored,
+        }
+    }
+}
+
+/// [`Interactive::popups`]'s key for a [`DatePicker::dropdown`] picker's
+/// calendar.
+const CALENDAR_POPUP: PopupKey = PopupKey(0);
+
+/// Appended to a [`DatePicker::dropdown`] picker's id to name its
+/// calendar popup's content.
+const CALENDAR_ID_SUFFIX: &str = ":calendar";
+
+/// Columns a [`DatePicker::dropdown`] picker's field adds around its
+/// date: one pad either side and the trailing chevron.
+const FIELD_CHROME_COLUMNS: f32 = 3.0;
+
+/// A [`DatePicker::dropdown`] picker's popup content: the inline
+/// calendar over an opaque backdrop, so the popup hides whatever the
+/// frame painted beneath it. It only paints and names its day cells; the
+/// owning picker answers every event on it.
+struct CalendarPopup(DatePicker);
+
+impl crate::a11y::A11yPrimitive for CalendarPopup {
+    fn a11y_info(&self) -> crate::a11y::A11yInfo {
+        crate::a11y::A11yPrimitive::a11y_info(&self.0)
+    }
+}
+
+impl Primitive for CalendarPopup {
+    type Layout = DatePickerPrimitiveLayout;
+    type Event = DatePickerEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.0.id)
+    }
+
+    fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
+        self.0.measure(ctx, avail)
+    }
+
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> DatePickerPrimitiveLayout {
+        Primitive::layout(&self.0, ctx, rect)
+    }
+
+    fn paint(
+        &self,
+        layout: &DatePickerPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        surface.surface_fill_rect(layout.area, env.theme().surface_bg);
+        surface.surface_stroke_rect(layout.area, env.theme().border_fg, 1.0);
+        self.0.paint(layout, surface, env);
+    }
+
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &DatePickerPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        cells.fill(
+            layout.area,
+            crate::cell_surface::solid_style(theme.surface_fg, theme.surface_bg),
+        );
+        self.0.paint_cells(layout, cells, env);
+    }
+}
+
+impl Interactive for CalendarPopup {
+    type State = ();
+    type Action = DatePickerEvent;
+
+    fn handle(
+        &self,
+        _state: &mut (),
+        _event: &RoutedEvent,
+        _layout: &DatePickerPrimitiveLayout,
+        _cx: &mut EventCx,
+    ) -> Handled<DatePickerEvent> {
+        Handled::Ignored
+    }
+
+    fn sub_regions(&self, layout: &DatePickerPrimitiveLayout) -> Vec<(Rect, SubTarget)> {
+        self.0.sub_regions(layout)
+    }
+}
+
+impl Interactive for DatePicker {
+    /// Nothing: the cursor ([`DatePicker::focused`]), the month on screen
+    /// ([`DatePicker::visible_month`]), the confirmed date
+    /// ([`DatePicker::selected`]) and whether the popup is open
+    /// ([`DatePicker::open`]) all live on the descriptor, which the host
+    /// updates from [`DatePickerEvent`]; the day under the pointer is
+    /// painted from the frame's hover state. So this widget has no
+    /// interaction state the descriptor doesn't already carry.
+    type State = ();
+    type Action = DatePickerEvent;
+
+    const OPENS_POPUPS: bool = true;
+
+    /// One focus stop as a whole: the calendar moves its own cursor
+    /// through [`Self::handle`]'s key dispatch rather than declaring a
+    /// stop per day. [`DatePicker::has_focus`] is not consulted — it is
+    /// the host's record of what it already focused, and gating on it
+    /// would leave a never-yet-focused picker unreachable by the
+    /// click-to-focus step.
+    fn focus(&self) -> FocusSpec {
+        FocusSpec::Stop
+    }
+
+    fn handle(
+        &self,
+        _state: &mut (),
+        event: &RoutedEvent,
+        layout: &DatePickerPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<DatePickerEvent> {
+        if self.dropdown {
+            return self.handle_dropdown(event, cx);
+        }
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                local,
+                ..
+            } => self.click(layout.hit_test_local(local.x, local.y), cx),
+            RoutedEvent::Key(key) => self.key(&key.key),
+            // `A11yAction` names no day through this generic seam, so
+            // `Click` confirms whichever day the cursor is on — the same
+            // one Enter confirms, matching the assistive-technology
+            // default-action convention.
+            RoutedEvent::Action(A11yAction::Click) => {
+                Handled::Event(DatePickerEvent::DateSelected(self.focused))
+            }
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// A [`DatePicker::dropdown`] picker's calendar, below its field,
+    /// while [`DatePicker::open`] is set. An outside press or Escape
+    /// dismisses it, which [`Self::handle`] reports as
+    /// [`DatePickerEvent::OpenChanged`]`(false)`.
+    fn popups(&self, _state: &(), layout: &DatePickerPrimitiveLayout) -> Vec<Popup> {
+        let (true, true, Some(field)) = (self.dropdown, self.open, layout.field) else {
+            return Vec::new();
+        };
+        let anchor = Rect::new(
+            field.x - layout.area.x,
+            field.y - layout.area.y,
+            field.width,
+            field.height,
+        );
+        vec![Popup::new(
+            CALENDAR_POPUP,
+            anchor,
+            layout.popup_size,
+            CalendarPopup(self.calendar()),
+        )]
+    }
+
+    fn a11y_actions(&self, _state: &()) -> Vec<A11yAction> {
+        vec![A11yAction::Click]
+    }
+
+    /// One sub-part per day cell, addressed by its index into
+    /// [`DatePickerLayout::day_cells`] (row-major, top-left first), after
+    /// the two header controls — most-specific first, so a header control
+    /// wins over the header row it sits in.
+    fn sub_regions(&self, layout: &DatePickerPrimitiveLayout) -> Vec<(Rect, SubTarget)> {
+        let local =
+            |r: Rect| Rect::new(r.x - layout.area.x, r.y - layout.area.y, r.width, r.height);
+        if let Some(field) = layout.field {
+            return vec![(local(field), SubTarget(SUB_FIELD))];
+        }
+        let mut regions: Vec<(Rect, SubTarget)> = Vec::new();
+        if let Some(prev) = layout.layout.prev_bounds {
+            regions.push((local(prev), SubTarget(SUB_PREV_MONTH)));
+        }
+        if let Some(next) = layout.layout.next_bounds {
+            regions.push((local(next), SubTarget(SUB_NEXT_MONTH)));
+        }
+        regions.extend(
+            layout
+                .layout
+                .day_cells
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| (local(cell.bounds), SubTarget(SUB_DAY_BASE + i as u64))),
+        );
+        if let Some(time) = layout.layout.time_bounds {
+            regions.push((local(time), SubTarget(SUB_TIME)));
+        }
+        regions
+    }
+}
+
+/// [`Interactive::sub_regions`]'s tag for the header's previous-month
+/// control.
+const SUB_PREV_MONTH: u64 = 0;
+/// [`Interactive::sub_regions`]'s tag for the header's next-month
+/// control.
+const SUB_NEXT_MONTH: u64 = 1;
+/// [`Interactive::sub_regions`]'s tag for the time field.
+const SUB_TIME: u64 = 2;
+/// [`Interactive::sub_regions`]'s tag for day cell `n`, offset past the
+/// three fixed tags above.
+const SUB_DAY_BASE: u64 = 3;
+/// [`Interactive::sub_regions`]'s tag for a [`DatePicker::dropdown`]
+/// picker's field, past the 42 day-cell tags.
+const SUB_FIELD: u64 = SUB_DAY_BASE + 42;
+
+/// The cell-grid painter for [`DatePicker`], written against
+/// [`crate::CellSurface`].
+///
+/// The month/year header with its `<`/`>` controls, then the 42-cell day
+/// grid (a focus ring on `is_focused`, a selection wash on
+/// `is_selected`, dimmed digits for the leading/trailing days outside
+/// `in_visible_month`), then the time field when
+/// [`DatePickerLayout::time_bounds`] is `Some`. The same content
+/// [`native_surface_paint::paint`] puts on a pixel surface, degraded onto
+/// the cell grid (see [`crate::paint_surface`]'s module doc, "Why TUI
+/// stays out").
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{DatePicker, DatePickerLayout};
+    use crate::cell_surface::{solid_style, CellStyle, CellSurface};
+    use crate::theme::Theme;
+    use crate::types::Color;
+    use crate::Rect;
+
+    /// Fill `rect` and draw `text` on its first row, either left-aligned
+    /// or centred. The header label is centred so it does not collide
+    /// with the `<`/`>` glyphs painted into the header's edge columns.
+    fn fill_text_aligned(
+        surface: &mut dyn CellSurface,
+        rect: Rect,
+        text: &str,
+        style: CellStyle,
+        centered: bool,
+    ) {
+        surface.fill(rect, style);
+        let x0 = rect.x.round() as u16;
+        let y0 = rect.y.round() as u16;
+        let w = rect.width.round() as u16;
+        let len = crate::text_util::display_width(text) as u16;
+        let start = if centered && len < w {
+            (w - len) / 2
+        } else {
+            0
+        };
+        surface.put_str_clipped(
+            x0.saturating_add(start),
+            y0,
+            text,
+            w.saturating_sub(start),
+            style,
+        );
+    }
+
+    /// The four corner glyphs of a box around `rect`, and nothing else —
+    /// the focus ring a day cell wears, which leaves the cell's own
+    /// edges unpainted so neighbouring cells stay legible.
+    fn stroke_corners(surface: &mut dyn CellSurface, rect: Rect, style: CellStyle) {
+        let x0 = rect.x.round() as u16;
+        let y0 = rect.y.round() as u16;
+        let w = rect.width.round() as u16;
+        let h = rect.height.round() as u16;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let x1 = x0.saturating_add(w.saturating_sub(1));
+        let y1 = y0.saturating_add(h.saturating_sub(1));
+        surface.put_char(x0, y0, '┌', style);
+        if x1 != x0 {
+            surface.put_char(x1, y0, '┐', style);
+        }
+        if y1 != y0 {
+            surface.put_char(x0, y1, '└', style);
+            if x1 != x0 {
+                surface.put_char(x1, y1, '┘', style);
+            }
+        }
+    }
+
+    /// Fill `rect` and draw `text` left-aligned on its first row, then —
+    /// when `ring` is `Some` — decorate it.
+    ///
+    /// `bg` of `None` leaves every cell on the terminal's own default
+    /// background instead of naming a colour, which is what an
+    /// unselected day cell wants.
+    ///
+    /// The ring's corner glyphs must never land on a digit, so the text
+    /// is inset one column either side and the ring drawn through
+    /// [`stroke_corners`]. When `rect` is too narrow to spare those
+    /// columns, the ring degrades to reverse video over the text rather
+    /// than destroying it.
+    fn fill_text_with_ring(
+        surface: &mut dyn CellSurface,
+        rect: Rect,
+        text: &str,
+        fg: Color,
+        bg: Option<Color>,
+        ring: Option<Color>,
+    ) {
+        let style = CellStyle {
+            fg: Some(fg),
+            bg,
+            ..CellStyle::default()
+        };
+        surface.fill(rect, style);
+        let x0 = rect.x.round() as u16;
+        let y0 = rect.y.round() as u16;
+        let w = rect.width.round() as u16;
+        let len = crate::text_util::display_width(text) as u16;
+        let has_inset_ring = ring.is_some() && w >= 3 && w >= len.saturating_add(2);
+        let text_start = u16::from(has_inset_ring);
+        let text_w = if has_inset_ring { w - 2 } else { w };
+        surface.put_str_clipped(x0.saturating_add(text_start), y0, text, text_w, style);
+        let Some(ring_fg) = ring else {
+            return;
+        };
+        if has_inset_ring {
+            stroke_corners(
+                surface,
+                rect,
+                CellStyle {
+                    fg: Some(ring_fg),
+                    bg,
+                    ..CellStyle::default()
+                },
+            );
+        } else if w > 0 {
+            surface.put_str_clipped(
+                x0,
+                y0,
+                text,
+                w,
+                CellStyle {
+                    fg: bg,
+                    bg: Some(ring_fg),
+                    ..CellStyle::default()
+                },
+            );
+        }
+    }
+
+    /// Paint a dropdown `date_picker`'s one-row `field`: its date, then
+    /// a chevron in the last column.
+    pub(crate) fn paint_field(
+        date_picker: &DatePicker,
+        field: Rect,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+    ) {
+        let style = solid_style(theme.surface_fg, theme.input_bg);
+        surface.fill(field, style);
+        let x0 = field.x.round() as u16;
+        let y0 = field.y.round() as u16;
+        let w = field.width.round() as u16;
+        if w < 3 {
+            return;
+        }
+        surface.put_str_clipped(x0 + 1, y0, &date_picker.field_text(), w - 3, style);
+        surface.put_char(
+            x0 + w - 1,
+            y0,
+            '\u{25BE}',
+            solid_style(theme.muted_fg, theme.input_bg),
+        );
+    }
+
+    /// Paint `date_picker` at its resolved `layout` onto `surface`, with
+    /// the day cell at index `hovered` washed as hovered.
+    pub(crate) fn paint(
+        date_picker: &DatePicker,
+        layout: &DatePickerLayout,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+        hovered: Option<usize>,
+    ) {
+        let header_style = solid_style(theme.header_fg, theme.header_bg);
+
+        if let Some(header) = layout.header_bounds {
+            if header.width > 0.0 && header.height > 0.0 {
+                let label = format!(
+                    "{:04}-{:02}",
+                    date_picker.visible_month.year, date_picker.visible_month.month
+                );
+                fill_text_aligned(surface, header, &label, header_style, true);
+            }
+        }
+        for (bounds, glyph) in [(layout.prev_bounds, "<"), (layout.next_bounds, ">")] {
+            if let Some(bounds) = bounds {
+                if bounds.width > 0.0 && bounds.height > 0.0 {
+                    fill_text_aligned(surface, bounds, glyph, header_style, false);
+                }
+            }
+        }
+
+        for (i, cell) in layout.day_cells.iter().enumerate() {
+            if cell.bounds.width <= 0.0 || cell.bounds.height <= 0.0 {
+                continue;
+            }
+            // An unselected, unhovered cell keeps the terminal's own
+            // background (`CellStyle`'s `None`), so the calendar sits on
+            // whatever the host painted behind it.
+            let cell_bg = if cell.is_selected {
+                Some(theme.selected_bg)
+            } else if hovered == Some(i) {
+                Some(theme.inactive_selected_bg)
+            } else {
+                None
+            };
+            let fg = if cell.in_visible_month {
+                theme.surface_fg
+            } else {
+                theme.muted_fg
+            };
+            fill_text_with_ring(
+                surface,
+                cell.bounds,
+                &cell.date.day.to_string(),
+                fg,
+                cell_bg,
+                cell.is_focused.then_some(theme.accent_fg),
+            );
+        }
+
+        if let Some(time) = layout.time_bounds {
+            if time.width > 0.0 && time.height > 0.0 {
+                let text = date_picker.time.map(|t| t.format()).unwrap_or_default();
+                fill_text_with_ring(
+                    surface,
+                    time,
+                    &text,
+                    theme.surface_fg,
+                    Some(theme.input_bg),
+                    Some(theme.border_fg),
+                );
+            }
+        }
+    }
 }
 
 /// Shared-paint executor for [`DatePicker`] — a rasteriser calls into
@@ -575,6 +1446,37 @@ pub(crate) mod native_surface_paint {
     use crate::paint_surface::PaintSurface;
     use crate::theme::Theme;
 
+    /// Paint a dropdown [`DatePicker`]'s one-row `field`: a bordered input
+    /// box holding its date, with a chevron at the right edge.
+    pub(crate) fn paint_field(
+        date_picker: &DatePicker,
+        field: Rect,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+    ) {
+        surface.surface_fill_rect(field, theme.input_bg);
+        surface.surface_stroke_rect(field, theme.border_fg, 1.0);
+        let pad = surface.surface_char_width();
+        let chevron = "\u{25BE}";
+        let (chevron_w, _) = surface.surface_measure_text(chevron);
+        let text_w = (field.width - 3.0 * pad - chevron_w).max(0.0);
+        surface.surface_draw_text_run(
+            Rect::new(field.x + pad, field.y, text_w, field.height),
+            &date_picker.field_text(),
+            theme.surface_fg,
+        );
+        surface.surface_draw_text_run(
+            Rect::new(
+                field.x + field.width - pad - chevron_w,
+                field.y,
+                chevron_w,
+                field.height,
+            ),
+            chevron,
+            theme.muted_fg,
+        );
+    }
+
     /// Paint a [`DatePicker`] onto `surface`: the month/year header with
     /// prev/next controls, the 42-cell day grid (focus ring on
     /// `is_focused`, fill on `is_selected`, dimmed text for cells outside
@@ -585,6 +1487,7 @@ pub(crate) mod native_surface_paint {
         layout: &DatePickerLayout,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        hovered: Option<usize>,
     ) {
         if let Some(header) = layout.header_bounds {
             if header.width > 0.0 && header.height > 0.0 {
@@ -624,12 +1527,14 @@ pub(crate) mod native_surface_paint {
             }
         }
 
-        for cell in &layout.day_cells {
+        for (i, cell) in layout.day_cells.iter().enumerate() {
             if cell.bounds.width <= 0.0 || cell.bounds.height <= 0.0 {
                 continue;
             }
             if cell.is_selected {
                 surface.surface_fill_rect(cell.bounds, theme.selected_bg);
+            } else if hovered == Some(i) {
+                surface.surface_fill_rect(cell.bounds, theme.inactive_selected_bg);
             }
             if cell.is_focused {
                 surface.surface_stroke_rect(cell.bounds, theme.accent_fg, 1.0);
@@ -735,7 +1640,7 @@ pub(crate) mod native_surface_paint {
             let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 1.0, 0.0);
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
-            paint(&picker, &layout, &mut surface, &theme);
+            paint(&picker, &layout, &mut surface, &theme, None);
 
             assert!(surface
                 .fills
@@ -776,7 +1681,7 @@ pub(crate) mod native_surface_paint {
             let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 1.0, 0.0);
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
-            paint(&picker, &layout, &mut surface, &theme);
+            paint(&picker, &layout, &mut surface, &theme, None);
 
             let selected_bounds = layout
                 .day_cells
@@ -803,7 +1708,7 @@ pub(crate) mod native_surface_paint {
             let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 1.0, 0.0);
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
-            paint(&picker, &layout, &mut surface, &theme);
+            paint(&picker, &layout, &mut surface, &theme, None);
 
             let leading_cell = layout.day_cells[0];
             assert!(!leading_cell.in_visible_month);
@@ -821,7 +1726,7 @@ pub(crate) mod native_surface_paint {
             let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 1.0, 2.0);
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
-            paint(&picker, &layout, &mut surface, &theme);
+            paint(&picker, &layout, &mut surface, &theme, None);
 
             let time_bounds = layout.time_bounds.expect("time field reserved");
             assert!(surface.strokes.contains(&(time_bounds, theme.border_fg)));
@@ -829,7 +1734,7 @@ pub(crate) mod native_surface_paint {
 
             let no_time_layout = picker.layout(0.0, 0.0, 10.0, 2.0, 1.0, 0.0);
             let mut surface2 = RecordingSurface::default();
-            paint(&picker, &no_time_layout, &mut surface2, &theme);
+            paint(&picker, &no_time_layout, &mut surface2, &theme, None);
             assert!(no_time_layout.time_bounds.is_none());
         }
 
@@ -839,7 +1744,7 @@ pub(crate) mod native_surface_paint {
             let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 0.0, 0.0);
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
-            paint(&picker, &layout, &mut surface, &theme);
+            paint(&picker, &layout, &mut surface, &theme, None);
 
             assert!(layout.header_bounds.is_none());
             assert!(layout.time_bounds.is_none());
@@ -920,6 +1825,7 @@ mod tests {
             },
             time: None,
             has_focus: true,
+            ..Default::default()
         };
         let grid = picker.month_grid();
         assert_eq!(grid.len(), 42);
@@ -940,6 +1846,7 @@ mod tests {
             locale: DateLocale::default(),
             time: None,
             has_focus: true,
+            ..Default::default()
         };
         let grid = picker.month_grid();
         assert_eq!(grid[0].weekday(), Weekday::Sunday);
@@ -955,6 +1862,7 @@ mod tests {
             locale: DateLocale::default(),
             time: None,
             has_focus: true,
+            ..Default::default()
         };
         assert_eq!(
             picker.navigate("Right"),
@@ -985,6 +1893,7 @@ mod tests {
             locale: DateLocale::default(),
             time: None,
             has_focus: true,
+            ..Default::default()
         };
         assert_eq!(
             picker.navigate("PageDown"),
@@ -1006,6 +1915,7 @@ mod tests {
             locale: DateLocale::default(),
             time: None,
             has_focus: true,
+            ..Default::default()
         };
         assert_eq!(
             picker.navigate("Enter"),
@@ -1039,6 +1949,7 @@ mod tests {
             locale: DateLocale::default(),
             time: Some(TimeOfDay::new(10, 30)),
             has_focus: true,
+            ..Default::default()
         };
         let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 1.0, 2.0);
 
@@ -1070,6 +1981,7 @@ mod tests {
             locale: DateLocale::default(),
             time: None,
             has_focus: true,
+            ..Default::default()
         };
         let layout = picker.layout(0.0, 0.0, 10.0, 2.0, 0.0, 0.0);
         assert_eq!(layout.header_bounds, None);
@@ -1088,6 +2000,7 @@ mod tests {
             locale: DateLocale::default(),
             time: Some(TimeOfDay::new(10, 30)),
             has_focus: true,
+            ..Default::default()
         };
         let layout = picker.layout(5.0, 5.0, 10.0, 2.0, 1.0, 2.0);
 
@@ -1127,6 +2040,999 @@ mod tests {
         assert_eq!(
             layout.hit_test(top_right.bounds.x + 1.0, top_right.bounds.y + 1.0),
             DatePickerHit::Day(top_right.date)
+        );
+    }
+
+    // ── Cell-path paint (`cell_paint::paint`) ───────────────────────────
+
+    #[cfg(feature = "tui")]
+    mod cells {
+        use super::super::cell_test_paint::draw_date_picker;
+        use super::*;
+        use crate::theme::Theme;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect as RRect;
+
+        fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+            buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+        }
+
+        fn mk_date_picker() -> DatePicker {
+            let mut picker = DatePicker::new(WidgetId::new("date"), CalendarDate::new(2024, 3, 15));
+            picker.has_focus = true;
+            picker
+        }
+
+        fn paint_and_click_round_trip_at(origin_x: u16, origin_y: u16) {
+            let date_picker = mk_date_picker();
+            let layout = date_picker.layout(origin_x as f32, origin_y as f32, 4.0, 1.0, 1.0, 0.0);
+
+            let rect = RRect::new(0, 0, 80, 24);
+            let mut buf = Buffer::empty(rect);
+            draw_date_picker(&mut buf, &date_picker, &layout, &Theme::default());
+
+            // Header label is centered in the header row, clear of the
+            // prev/next glyphs painted into the header's edge columns.
+            let header = layout.header_bounds.expect("header is reserved");
+            let label_len = 7u16; // "2024-03"
+            let label_x = header.x as u16 + (header.width as u16 - label_len) / 2;
+            assert_eq!(cell_char(&buf, label_x, origin_y), '2');
+            // Prev/next glyphs still own the header's edge columns.
+            assert_eq!(cell_char(&buf, origin_x, origin_y), '<');
+
+            let focused_cell = layout
+                .day_cells
+                .iter()
+                .find(|c| c.is_focused)
+                .expect("focused day is in the grid");
+            let fx = focused_cell.bounds.x as u16;
+            let fy = focused_cell.bounds.y as u16;
+            // Focused day's top-left corner gets the focus-ring glyph,
+            // but the digits it decorates stay readable: they are inset
+            // by one column so the ring glyph never overwrites them.
+            assert_eq!(cell_char(&buf, fx, fy), '┌');
+            for (i, ch) in focused_cell.date.day.to_string().chars().enumerate() {
+                assert_eq!(cell_char(&buf, fx + 1 + i as u16, fy), ch);
+            }
+
+            assert_eq!(
+                layout.hit_test(focused_cell.bounds.x + 1.0, focused_cell.bounds.y),
+                DatePickerHit::Day(focused_cell.date)
+            );
+        }
+
+        #[test]
+        fn paint_and_click_round_trip() {
+            paint_and_click_round_trip_at(0, 0);
+        }
+
+        /// Paint and hit-test must work correctly when the control is not
+        /// at the screen origin.
+        #[test]
+        fn paint_and_click_round_trip_at_nonzero_origin() {
+            paint_and_click_round_trip_at(7, 3);
+        }
+
+        #[test]
+        fn days_outside_the_visible_month_paint_muted() {
+            let picker = mk_date_picker();
+            let layout = picker.layout(0.0, 0.0, 4.0, 1.0, 1.0, 0.0);
+            let mut buf = Buffer::empty(RRect::new(0, 0, 80, 24));
+            draw_date_picker(&mut buf, &picker, &layout, &Theme::default());
+
+            let outside = layout
+                .day_cells
+                .iter()
+                .find(|c| !c.in_visible_month)
+                .expect("a complete grid has leading or trailing days");
+            let cell = &buf[(outside.bounds.x as u16, outside.bounds.y as u16)];
+            assert_eq!(
+                cell.fg,
+                crate::tui::ratatui_color(Theme::default().muted_fg),
+                "{:?} should be muted",
+                outside.date
+            );
+        }
+
+        #[test]
+        fn the_time_field_paints_its_clock_when_one_is_set() {
+            let mut picker = mk_date_picker();
+            picker.time = Some(TimeOfDay::new(9, 30));
+            let layout = picker.layout(0.0, 0.0, 4.0, 1.0, 1.0, 1.0);
+            let mut buf = Buffer::empty(RRect::new(0, 0, 80, 24));
+            draw_date_picker(&mut buf, &picker, &layout, &Theme::default());
+
+            let time = layout.time_bounds.expect("time row is reserved");
+            let painted: String = (0..5)
+                .map(|i| cell_char(&buf, time.x as u16 + 1 + i, time.y as u16))
+                .collect();
+            assert_eq!(painted, "09:30");
+        }
+    }
+}
+
+/// [`Interactive`] dispatch, driven directly the way an out-of-process
+/// binding host reaches a widget — the in-runtime leg is
+/// `tests/widget_contract_date_picker.rs`.
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    use crate::event::NamedKey;
+    use crate::interactive::{EventHost, KeyEvent};
+    use crate::types::Modifiers;
+    use crate::PointerShape;
+
+    /// Minimal [`EventHost`] mock: records every call so a test can
+    /// assert on what [`Interactive::handle`] asked for.
+    #[derive(Debug, Default)]
+    struct MockHost {
+        focus_requests: Vec<Option<SubTarget>>,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, sub: Option<SubTarget>) {
+            self.focus_requests.push(sub);
+        }
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, _cursor: PointerShape) {}
+        fn request_redraw(&mut self) {}
+        fn emit(&mut self, _event: crate::UiEvent) {}
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    const AREA: Rect = Rect::new(3.0, 2.0, 28.0, 7.0);
+
+    fn picker() -> DatePicker {
+        let mut p = DatePicker::new(WidgetId::new("due-date"), CalendarDate::new(2024, 3, 15));
+        p.has_focus = true;
+        p
+    }
+
+    fn layout_for(p: &DatePicker) -> DatePickerPrimitiveLayout {
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        Primitive::layout(p, &ctx, AREA)
+    }
+
+    fn dispatch(p: &DatePicker, event: &RoutedEvent) -> Handled<DatePickerEvent> {
+        let layout = layout_for(p);
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        p.handle(&mut (), event, &layout, &mut cx)
+    }
+
+    fn key(named: NamedKey) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key: Key::Named(named),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        })
+    }
+
+    fn pointer_down(rect: Rect, layout: &DatePickerPrimitiveLayout) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Down(crate::MouseButton::Left),
+            sub: None,
+            local: Point::new(
+                rect.x + rect.width / 2.0 - layout.area.x,
+                rect.y + rect.height / 2.0 - layout.area.y,
+            ),
+            mods: Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn the_calendar_is_one_focus_stop() {
+        assert_eq!(picker().focus(), FocusSpec::Stop);
+    }
+
+    #[test]
+    fn layout_quantises_day_cells_to_whole_cells_on_a_cell_grid() {
+        let layout = layout_for(&picker());
+        // 28 columns / 7 days = 4 columns; 7 rows minus the header row
+        // leaves 6, one per week row.
+        assert_eq!(layout.cell_size, Size::new(4.0, 1.0));
+        assert_eq!(layout.layout.day_cells.len(), 42);
+        assert_eq!(
+            layout.layout.header_bounds,
+            Some(Rect::new(3.0, 2.0, 28.0, 1.0))
+        );
+        assert_eq!(layout.layout.time_bounds, None, "no time field by default");
+    }
+
+    #[test]
+    fn a_time_field_reserves_its_own_row_under_the_grid() {
+        let mut p = picker();
+        p.time = Some(TimeOfDay::new(7, 5));
+        let layout = layout_for(&p);
+        let time = layout.layout.time_bounds.expect("time row is reserved");
+        assert_eq!(time.height, 1.0);
+        // Six week rows of a now-shorter cell height sit above it.
+        assert_eq!(layout.cell_size.height, 1.0);
+    }
+
+    #[test]
+    fn arrow_keys_move_the_cursor_by_a_day_and_a_week() {
+        let p = picker();
+        for (named, expected) in [
+            (NamedKey::Left, CalendarDate::new(2024, 3, 14)),
+            (NamedKey::Right, CalendarDate::new(2024, 3, 16)),
+            (NamedKey::Up, CalendarDate::new(2024, 3, 8)),
+            (NamedKey::Down, CalendarDate::new(2024, 3, 22)),
+        ] {
+            assert_eq!(
+                dispatch(&p, &key(named)),
+                Handled::Event(DatePickerEvent::FocusMoved(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn page_keys_move_the_cursor_by_a_month_and_enter_confirms_it() {
+        let p = picker();
+        assert_eq!(
+            dispatch(&p, &key(NamedKey::PageDown)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 4, 15)))
+        );
+        assert_eq!(
+            dispatch(&p, &key(NamedKey::PageUp)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 2, 15)))
+        );
+        assert_eq!(
+            dispatch(&p, &key(NamedKey::Enter)),
+            Handled::Event(DatePickerEvent::DateSelected(CalendarDate::new(
+                2024, 3, 15
+            )))
+        );
+        // An unrecognised key stays unhandled, so a host's own binding
+        // still sees it.
+        assert_eq!(dispatch(&p, &key(NamedKey::Escape)), Handled::Ignored);
+    }
+
+    #[test]
+    fn the_header_controls_page_the_month_the_same_amount_the_page_keys_do() {
+        let p = picker();
+        let layout = layout_for(&p);
+        let prev = layout.layout.prev_bounds.expect("header is reserved");
+        let next = layout.layout.next_bounds.expect("header is reserved");
+        assert_eq!(
+            dispatch(&p, &pointer_down(prev, &layout)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 2, 15)))
+        );
+        assert_eq!(
+            dispatch(&p, &pointer_down(next, &layout)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 4, 15)))
+        );
+    }
+
+    #[test]
+    fn clicking_a_day_confirms_it_but_an_adjacent_month_day_only_moves_the_cursor() {
+        let p = picker();
+        let layout = layout_for(&p);
+        let inside = layout
+            .layout
+            .day_cells
+            .iter()
+            .find(|c| c.in_visible_month)
+            .expect("the month on screen has days");
+        assert_eq!(
+            dispatch(&p, &pointer_down(inside.bounds, &layout)),
+            Handled::Event(DatePickerEvent::DateSelected(inside.date))
+        );
+
+        let outside = layout
+            .layout
+            .day_cells
+            .iter()
+            .find(|c| !c.in_visible_month)
+            .expect("a complete grid has leading or trailing days");
+        assert_eq!(
+            dispatch(&p, &pointer_down(outside.bounds, &layout)),
+            Handled::Event(DatePickerEvent::FocusMoved(outside.date))
+        );
+    }
+
+    #[test]
+    fn a_day_click_also_takes_keyboard_focus() {
+        let p = picker();
+        let layout = layout_for(&p);
+        let cell = layout.layout.day_cells[10].bounds;
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        let _ = p.handle(&mut (), &pointer_down(cell, &layout), &layout, &mut cx);
+        assert_eq!(host.focus_requests, vec![None]);
+    }
+
+    #[test]
+    fn the_a11y_click_action_confirms_the_day_under_the_cursor() {
+        let p = picker();
+        assert_eq!(
+            dispatch(&p, &RoutedEvent::Action(A11yAction::Click)),
+            Handled::Event(DatePickerEvent::DateSelected(CalendarDate::new(
+                2024, 3, 15
+            )))
+        );
+        assert_eq!(p.a11y_actions(&()), vec![A11yAction::Click]);
+    }
+
+    #[test]
+    fn sub_regions_name_the_header_controls_then_every_day_cell() {
+        let p = picker();
+        let layout = layout_for(&p);
+        let regions = p.sub_regions(&layout);
+        assert_eq!(regions.len(), 2 + 42);
+        assert_eq!(regions[0].1, SubTarget(SUB_PREV_MONTH));
+        assert_eq!(regions[1].1, SubTarget(SUB_NEXT_MONTH));
+        assert_eq!(regions[2].1, SubTarget(SUB_DAY_BASE));
+        for (rect, _) in &regions {
+            assert!(rect.x >= 0.0 && rect.y >= 0.0, "{rect:?} is not local");
+        }
+    }
+
+    #[test]
+    fn both_outcomes_ride_the_two_form_date_channels_under_the_pickers_id() {
+        let id = WidgetId::new("due-date");
+        let date = CalendarDate::new(2024, 3, 16);
+        assert_eq!(
+            DatePickerEvent::DateSelected(date).into_ui_event(id),
+            crate::UiEvent::Form(id, crate::FormEvent::DateChanged { id, value: date })
+        );
+        assert_eq!(
+            DatePickerEvent::FocusMoved(date).into_ui_event(id),
+            crate::UiEvent::Form(id, crate::FormEvent::DateFocusMoved { id, value: date })
+        );
+    }
+
+    #[test]
+    fn measure_reports_seven_day_columns_and_a_header_plus_six_week_rows() {
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let size = Primitive::measure(&picker(), &ctx, Size::new(80.0, 24.0));
+        assert_eq!(size.width, Some(CELL_COLUMNS * 7.0));
+        assert_eq!(size.height, Some(7.0));
+
+        let mut timed = picker();
+        timed.time = Some(TimeOfDay::new(0, 0));
+        let size = Primitive::measure(&timed, &ctx, Size::new(80.0, 24.0));
+        assert_eq!(size.height, Some(8.0), "the time field adds a row");
+    }
+    fn dropdown(open: bool) -> DatePicker {
+        let mut p = picker();
+        p.dropdown = true;
+        p.open = open;
+        p
+    }
+
+    fn popup_press(sub: u64) -> RoutedEvent {
+        RoutedEvent::PopupEvent {
+            popup: CALENDAR_POPUP,
+            event: Box::new(RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                sub: Some(SubTarget(sub)),
+                local: Point::new(0.0, 0.0),
+                mods: Modifiers::default(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_dropdown_lays_out_one_field_row_and_names_it_as_its_only_part() {
+        let p = dropdown(false);
+        let layout = layout_for(&p);
+        assert_eq!(layout.field, Some(Rect::new(3.0, 2.0, 28.0, 1.0)));
+        assert!(layout.layout.day_cells.is_empty());
+        assert_eq!(
+            p.sub_regions(&layout),
+            vec![(Rect::new(0.0, 0.0, 28.0, 1.0), SubTarget(SUB_FIELD))]
+        );
+        // The popup asks for the inline calendar's own measured size.
+        assert_eq!(layout.popup_size, Size::new(28.0, 7.0));
+    }
+
+    #[test]
+    fn a_dropdown_owns_a_calendar_popup_only_while_open() {
+        let closed = dropdown(false);
+        assert!(closed.popups(&(), &layout_for(&closed)).is_empty());
+        let inline = picker();
+        assert!(inline.popups(&(), &layout_for(&inline)).is_empty());
+
+        let open = dropdown(true);
+        let popups = open.popups(&(), &layout_for(&open));
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].key, CALENDAR_POPUP);
+        assert_eq!(popups[0].anchor, Rect::new(0.0, 0.0, 28.0, 1.0));
+        assert_eq!(
+            popups[0].content.id(),
+            Some(&WidgetId::new("due-date:calendar"))
+        );
+    }
+
+    #[test]
+    fn clicking_the_field_toggles_the_popup() {
+        let event = pointer_down(
+            Rect::new(3.0, 2.0, 28.0, 1.0),
+            &layout_for(&dropdown(false)),
+        );
+        assert_eq!(
+            dispatch(&dropdown(false), &event),
+            Handled::Event(DatePickerEvent::OpenChanged(true))
+        );
+        assert_eq!(
+            dispatch(&dropdown(true), &event),
+            Handled::Event(DatePickerEvent::OpenChanged(false))
+        );
+    }
+
+    #[test]
+    fn a_dismissed_popup_asks_the_app_to_close_it() {
+        for reason in [
+            crate::popup::DismissReason::Escape,
+            crate::popup::DismissReason::OutsideClick,
+        ] {
+            let event = RoutedEvent::PopupDismissed {
+                popup: CALENDAR_POPUP,
+                reason,
+            };
+            assert_eq!(
+                dispatch(&dropdown(true), &event),
+                Handled::Event(DatePickerEvent::OpenChanged(false))
+            );
+        }
+    }
+
+    #[test]
+    fn presses_on_the_popup_calendar_answer_like_the_inline_one() {
+        let p = dropdown(true);
+        assert_eq!(
+            dispatch(&p, &popup_press(SUB_NEXT_MONTH)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 4, 15)))
+        );
+        assert_eq!(
+            dispatch(&p, &popup_press(SUB_PREV_MONTH)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 2, 15)))
+        );
+        // March 2024 starts on a Friday; with Sunday first, the grid
+        // opens on Sunday 25 February, so 1 March is day cell 5.
+        assert_eq!(
+            dispatch(&p, &popup_press(SUB_DAY_BASE + 5)),
+            Handled::Event(DatePickerEvent::DateSelected(CalendarDate::new(2024, 3, 1)))
+        );
+        assert_eq!(
+            dispatch(&p, &popup_press(SUB_DAY_BASE)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 2, 25)))
+        );
+    }
+
+    #[test]
+    fn the_keyboard_opens_a_closed_dropdown_then_navigates_it() {
+        assert_eq!(
+            dispatch(&dropdown(false), &key(NamedKey::Down)),
+            Handled::Event(DatePickerEvent::OpenChanged(true))
+        );
+        assert_eq!(
+            dispatch(&dropdown(false), &key(NamedKey::Left)),
+            Handled::Ignored
+        );
+        assert_eq!(
+            dispatch(&dropdown(true), &key(NamedKey::Down)),
+            Handled::Event(DatePickerEvent::FocusMoved(CalendarDate::new(2024, 3, 22)))
+        );
+    }
+
+    #[test]
+    fn the_open_event_rides_the_date_open_channel() {
+        let id = WidgetId::new("due-date");
+        assert_eq!(
+            DatePickerEvent::OpenChanged(true).into_ui_event(id),
+            crate::UiEvent::Form(id, crate::FormEvent::DateOpenChanged { id, open: true })
+        );
+    }
+}
+
+/// Cell-painting entry points used by this module's own `#[cfg(test)]`
+/// rasteriser tests: they build the `Buffer` -> [`crate::CellSurface`]
+/// adapter (private to `crate::tui`) the same way
+/// [`crate::primitive::Primitive::paint_cells`] does, so a test can
+/// paint into a bare ratatui buffer without a backend.
+#[cfg(all(test, feature = "tui"))]
+mod cell_test_paint {
+    use super::*;
+    use crate::theme::Theme;
+    use ratatui::buffer::Buffer;
+
+    fn surface<'a>(
+        buf: &'a mut Buffer,
+        sink: &'a mut Option<(u16, u16, crate::cell_surface::CursorShape)>,
+    ) -> impl crate::CellSurface + 'a {
+        crate::tui::cell_surface::TuiCellSurface::over(
+            buf,
+            crate::backend::ColorDepth::TrueColor,
+            sink,
+        )
+    }
+
+    pub fn draw_date_picker(
+        buf: &mut Buffer,
+        date_picker: &DatePicker,
+        layout: &DatePickerLayout,
+        theme: &Theme,
+    ) {
+        let mut sink = None;
+        cell_paint::paint(
+            date_picker,
+            layout,
+            &mut surface(buf, &mut sink),
+            theme,
+            None,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gtk"))]
+mod gtk_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::gtk::testing::GtkDriver;
+    use crate::runner::{AppLogic, Reaction};
+    use crate::{
+        Backend, CalendarDate, DatePicker, DatePickerEvent, Key, NamedKey, Rect, UiEvent, WidgetId,
+    };
+
+    /// The rect the driver's calendar is laid out into — the month
+    /// header, six week rows and the time field all size themselves
+    /// inside it (see `DatePickerPrimitiveLayout`).
+    const CALENDAR_AREA: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 28.0,
+        height: 10.0,
+    };
+
+    /// Minimal `AppLogic` wrapping a single focused `DatePicker`, painted
+    /// through the real `Backend::draw_date_picker` — used only by this
+    /// driver test, mirroring `tests/date_picker_driver.rs`'s TUI-side
+    /// `navigate`/`apply` wiring but routed through `GtkDriver`.
+    struct DatePickerApp {
+        picker: DatePicker,
+    }
+
+    impl DatePickerApp {
+        fn new() -> Self {
+            let mut picker =
+                DatePicker::new(WidgetId::new("test:date"), CalendarDate::new(2024, 3, 15));
+            picker.has_focus = true;
+            Self { picker }
+        }
+
+        fn apply(&mut self, event: Option<DatePickerEvent>) -> Reaction {
+            match event {
+                Some(DatePickerEvent::FocusMoved(date)) => {
+                    self.picker.focused = date;
+                    if !self.picker.is_in_visible_month(date) {
+                        self.picker.visible_month = date.first_of_month();
+                    }
+                    Reaction::Redraw
+                }
+                Some(DatePickerEvent::DateSelected(date)) => {
+                    self.picker.selected = Some(date);
+                    Reaction::Redraw
+                }
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    impl AppLogic for DatePickerApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            backend.draw_dyn(CALENDAR_AREA, &self.picker, &());
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed { key, .. } => {
+                    let key_name = match key {
+                        Key::Named(NamedKey::Left) => "Left",
+                        Key::Named(NamedKey::Right) => "Right",
+                        Key::Named(NamedKey::Up) => "Up",
+                        Key::Named(NamedKey::Down) => "Down",
+                        Key::Named(NamedKey::PageUp) => "PageUp",
+                        Key::Named(NamedKey::PageDown) => "PageDown",
+                        Key::Named(NamedKey::Enter) => "Enter",
+                        _ => return Reaction::Continue,
+                    };
+                    let event = self.picker.navigate(key_name);
+                    self.apply(event)
+                }
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    #[test]
+    fn left_arrow_moves_focus_back_one_day() {
+        let mut driver = GtkDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Left);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 14));
+    }
+
+    #[test]
+    fn right_arrow_moves_focus_forward_one_day() {
+        let mut driver = GtkDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Right);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 16));
+    }
+
+    #[test]
+    fn up_and_down_arrows_move_focus_by_a_week() {
+        let mut driver = GtkDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Down);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 22));
+        driver.press_named(NamedKey::Up);
+        driver.press_named(NamedKey::Up);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 8));
+    }
+
+    #[test]
+    fn page_up_and_page_down_navigate_months_and_update_the_visible_month() {
+        let mut driver = GtkDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::PageDown);
+        let app = driver.app();
+        assert_eq!(app.picker.focused, CalendarDate::new(2024, 4, 15));
+        assert_eq!(app.picker.visible_month, CalendarDate::new(2024, 4, 1));
+
+        driver.press_named(NamedKey::PageUp);
+        let app = driver.app();
+        assert_eq!(app.picker.focused, CalendarDate::new(2024, 3, 15));
+        assert_eq!(app.picker.visible_month, CalendarDate::new(2024, 3, 1));
+    }
+
+    #[test]
+    fn enter_selects_the_focused_day() {
+        let mut driver = GtkDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Right);
+        driver.press_named(NamedKey::Enter);
+        assert_eq!(
+            driver.app().picker.selected,
+            Some(CalendarDate::new(2024, 3, 16))
+        );
+    }
+}
+
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::macos::testing::MacDriver;
+    use crate::runner::{AppLogic, Reaction};
+    use crate::theme::Theme;
+    use crate::{
+        Backend, CalendarDate, DatePicker, DatePickerEvent, Key, NamedKey, Rect, UiEvent, WidgetId,
+    };
+
+    /// The surface is sized to exactly the painted rect, which is big
+    /// enough that the ~30pt day cells `DatePickerPrimitiveLayout`
+    /// derives from it are large relative to Menlo 14pt (the font
+    /// [`MacDriver::new`] installs): a day digit — drawn from the cell's
+    /// top-left corner by `MacBackend`'s `surface_draw_text_run` — then
+    /// leaves the lower-right of the cell as clear fill for
+    /// [`selecting_a_day_fills_its_cell_with_the_selected_background`] to
+    /// sample.
+    const SURFACE_W: u32 = 210;
+    const SURFACE_H: u32 = 200;
+
+    /// The rect `DatePickerApp::render` lays the calendar into: the month
+    /// header, six week rows and (for a picker with a time) the time
+    /// field all size themselves inside it, so tests read a cell's exact
+    /// `bounds` back out of the resolved layout rather than re-deriving
+    /// the grid.
+    const CALENDAR_AREA: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: SURFACE_W as f32,
+        height: SURFACE_H as f32,
+    };
+
+    /// Minimal `AppLogic` wrapping a single focused `DatePicker`, painted
+    /// through the real `DrawsPrimitives::draw_dyn` path — used only by
+    /// this driver test, mirroring `win::date_picker`'s `DatePickerApp`
+    /// but routed through `MacDriver`.
+    struct DatePickerApp {
+        picker: DatePicker,
+    }
+
+    impl DatePickerApp {
+        fn new() -> Self {
+            let mut picker =
+                DatePicker::new(WidgetId::new("test:date"), CalendarDate::new(2024, 3, 15));
+            picker.has_focus = true;
+            Self { picker }
+        }
+
+        fn apply(&mut self, event: Option<DatePickerEvent>) -> Reaction {
+            match event {
+                Some(DatePickerEvent::FocusMoved(date)) => {
+                    self.picker.focused = date;
+                    if !self.picker.is_in_visible_month(date) {
+                        self.picker.visible_month = date.first_of_month();
+                    }
+                    Reaction::Redraw
+                }
+                Some(DatePickerEvent::DateSelected(date)) => {
+                    self.picker.selected = Some(date);
+                    Reaction::Redraw
+                }
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    impl AppLogic for DatePickerApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            backend.draw_dyn(CALENDAR_AREA, &self.picker, &());
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed { key, .. } => {
+                    let key_name = match key {
+                        Key::Named(NamedKey::Left) => "Left",
+                        Key::Named(NamedKey::Right) => "Right",
+                        Key::Named(NamedKey::Up) => "Up",
+                        Key::Named(NamedKey::Down) => "Down",
+                        Key::Named(NamedKey::PageUp) => "PageUp",
+                        Key::Named(NamedKey::PageDown) => "PageDown",
+                        Key::Named(NamedKey::Enter) => "Enter",
+                        _ => return Reaction::Continue,
+                    };
+                    let event = self.picker.navigate(key_name);
+                    self.apply(event)
+                }
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    #[test]
+    fn left_arrow_moves_focus_back_one_day() {
+        let mut driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        driver.press_named(NamedKey::Left);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 14));
+    }
+
+    #[test]
+    fn right_arrow_moves_focus_forward_one_day() {
+        let mut driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        driver.press_named(NamedKey::Right);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 16));
+    }
+
+    #[test]
+    fn up_and_down_arrows_move_focus_by_a_week() {
+        let mut driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        driver.press_named(NamedKey::Down);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 22));
+        driver.press_named(NamedKey::Up);
+        driver.press_named(NamedKey::Up);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 8));
+    }
+
+    #[test]
+    fn page_up_and_page_down_navigate_months_and_update_the_visible_month() {
+        let mut driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        driver.press_named(NamedKey::PageDown);
+        let app = driver.app();
+        assert_eq!(app.picker.focused, CalendarDate::new(2024, 4, 15));
+        assert_eq!(app.picker.visible_month, CalendarDate::new(2024, 4, 1));
+
+        driver.press_named(NamedKey::PageUp);
+        let app = driver.app();
+        assert_eq!(app.picker.focused, CalendarDate::new(2024, 3, 15));
+        assert_eq!(app.picker.visible_month, CalendarDate::new(2024, 3, 1));
+    }
+
+    #[test]
+    fn enter_selects_the_focused_day() {
+        let mut driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        driver.press_named(NamedKey::Right);
+        driver.press_named(NamedKey::Enter);
+        assert_eq!(
+            driver.app().picker.selected,
+            Some(CalendarDate::new(2024, 3, 16))
+        );
+    }
+
+    /// Real paint assertions against the painted calendar — the
+    /// month/year header label, the prev/next glyphs and a day-of-month
+    /// digit must all land in `MacBackend`'s painted-text recording.
+    #[test]
+    fn header_label_and_day_glyphs_are_painted() {
+        let driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        assert!(
+            driver.screen_contains("2024-03"),
+            "month/year header label should paint"
+        );
+        assert!(driver.screen_contains("<"), "prev-month glyph should paint");
+        assert!(driver.screen_contains(">"), "next-month glyph should paint");
+        assert!(
+            driver.screen_contains("15"),
+            "day-15 digit should paint — it is both today and the initial focus"
+        );
+    }
+
+    /// Selecting a day fills its cell with `theme.selected_bg` — sampled
+    /// from the cell's own `DayCell::bounds` in the resolved layout (not
+    /// the day digit's text-run box), inset far enough from the top-left
+    /// to clear the glyph and from the edges to clear the focus ring,
+    /// matching `primitives::progress`'s pixel-sampling precedent
+    /// (`paint_via_backend` + `surface.pixel`).
+    #[test]
+    fn selecting_a_day_fills_its_cell_with_the_selected_background() {
+        let mut driver = MacDriver::new(DatePickerApp::new(), SURFACE_W, SURFACE_H);
+        driver.press_named(NamedKey::Right);
+        driver.press_named(NamedKey::Enter);
+        let selected = CalendarDate::new(2024, 3, 16);
+        assert_eq!(driver.app().picker.selected, Some(selected));
+
+        let layout = driver
+            .backend()
+            .layout_primitive(CALENDAR_AREA, &driver.app().picker)
+            .layout;
+        let cell = layout
+            .day_cells
+            .iter()
+            .find(|c| c.is_selected)
+            .expect("the selected day has a cell in the resolved layout");
+        assert_eq!(cell.date, selected);
+
+        let sample_x = (cell.bounds.x + cell.bounds.width - 5.0) as u32;
+        let sample_y = (cell.bounds.y + cell.bounds.height - 5.0) as u32;
+        let theme = Theme::default();
+        let (r, g, b, _) = driver.pixel(sample_x, sample_y);
+        assert_eq!(
+            (r, g, b),
+            (
+                theme.selected_bg.r,
+                theme.selected_bg.g,
+                theme.selected_bg.b
+            ),
+            "selected day's cell should fill with the theme's selection background"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "win", target_os = "windows"))]
+mod win_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::runner::{AppLogic, Reaction};
+    use crate::win::testing::WinDriver;
+    use crate::{
+        Backend, CalendarDate, DatePicker, DatePickerEvent, Key, NamedKey, Rect, UiEvent, WidgetId,
+    };
+
+    /// The rect the driver's calendar is laid out into — the month
+    /// header, six week rows and the time field all size themselves
+    /// inside it (see `DatePickerPrimitiveLayout`).
+    const CALENDAR_AREA: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 28.0,
+        height: 10.0,
+    };
+
+    /// Minimal `AppLogic` wrapping a single focused `DatePicker`, painted
+    /// through the real `DrawsPrimitives::draw_dyn` — used only by this
+    /// driver test, mirroring `gtk::date_picker`'s `DatePickerApp` but
+    /// routed through `WinDriver`.
+    struct DatePickerApp {
+        picker: DatePicker,
+    }
+
+    impl DatePickerApp {
+        fn new() -> Self {
+            let mut picker =
+                DatePicker::new(WidgetId::new("test:date"), CalendarDate::new(2024, 3, 15));
+            picker.has_focus = true;
+            Self { picker }
+        }
+
+        fn apply(&mut self, event: Option<DatePickerEvent>) -> Reaction {
+            match event {
+                Some(DatePickerEvent::FocusMoved(date)) => {
+                    self.picker.focused = date;
+                    if !self.picker.is_in_visible_month(date) {
+                        self.picker.visible_month = date.first_of_month();
+                    }
+                    Reaction::Redraw
+                }
+                Some(DatePickerEvent::DateSelected(date)) => {
+                    self.picker.selected = Some(date);
+                    Reaction::Redraw
+                }
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    impl AppLogic for DatePickerApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            backend.draw_dyn(CALENDAR_AREA, &self.picker, &());
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed { key, .. } => {
+                    let key_name = match key {
+                        Key::Named(NamedKey::Left) => "Left",
+                        Key::Named(NamedKey::Right) => "Right",
+                        Key::Named(NamedKey::Up) => "Up",
+                        Key::Named(NamedKey::Down) => "Down",
+                        Key::Named(NamedKey::PageUp) => "PageUp",
+                        Key::Named(NamedKey::PageDown) => "PageDown",
+                        Key::Named(NamedKey::Enter) => "Enter",
+                        _ => return Reaction::Continue,
+                    };
+                    let event = self.picker.navigate(key_name);
+                    self.apply(event)
+                }
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    #[test]
+    fn left_arrow_moves_focus_back_one_day() {
+        let mut driver = WinDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Left);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 14));
+    }
+
+    #[test]
+    fn right_arrow_moves_focus_forward_one_day() {
+        let mut driver = WinDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Right);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 16));
+    }
+
+    #[test]
+    fn up_and_down_arrows_move_focus_by_a_week() {
+        let mut driver = WinDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Down);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 22));
+        driver.press_named(NamedKey::Up);
+        driver.press_named(NamedKey::Up);
+        assert_eq!(driver.app().picker.focused, CalendarDate::new(2024, 3, 8));
+    }
+
+    #[test]
+    fn page_up_and_page_down_navigate_months_and_update_the_visible_month() {
+        let mut driver = WinDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::PageDown);
+        let app = driver.app();
+        assert_eq!(app.picker.focused, CalendarDate::new(2024, 4, 15));
+        assert_eq!(app.picker.visible_month, CalendarDate::new(2024, 4, 1));
+
+        driver.press_named(NamedKey::PageUp);
+        let app = driver.app();
+        assert_eq!(app.picker.focused, CalendarDate::new(2024, 3, 15));
+        assert_eq!(app.picker.visible_month, CalendarDate::new(2024, 3, 1));
+    }
+
+    #[test]
+    fn enter_selects_the_focused_day() {
+        let mut driver = WinDriver::new(DatePickerApp::new(), 80, 40);
+        driver.press_named(NamedKey::Right);
+        driver.press_named(NamedKey::Enter);
+        assert_eq!(
+            driver.app().picker.selected,
+            Some(CalendarDate::new(2024, 3, 16))
         );
     }
 }

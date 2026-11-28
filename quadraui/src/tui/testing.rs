@@ -60,6 +60,7 @@ use ratatui::Terminal;
 pub use ratatui::style::{Color, Modifier};
 
 use crate::backend::Backend;
+use crate::primitives::tab_bar::{tab_part_center, TabBarSubPart};
 use crate::runner::{AppLogic, Reaction};
 use crate::shell::{ShellApp, ShellConfig};
 use crate::testing::driver_core::DriverCore;
@@ -67,6 +68,8 @@ use crate::testing::{
     Anchor, ConformanceDriver, DriverInput, FrameInventory, LogicalViewport, TextRun,
 };
 use crate::tui::backend::TuiBackend;
+#[cfg(feature = "control")]
+use crate::tui::run::control_dispatch;
 use crate::tui::run::{dispatch_event, render_frame, EventOutcome};
 use crate::tui::text::char_cell_width;
 use crate::{
@@ -91,7 +94,7 @@ use crate::{
 /// # use quadraui::{ShellApp, ShellConfig, Backend, ShellContext, Reaction, UiEvent};
 /// # struct MyApp;
 /// # impl ShellApp for MyApp {
-/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::AppShellLayout) {}
+/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::ShellLayout) {}
 /// #     fn handle(&mut self, _: UiEvent, _: &mut dyn Backend, _: &ShellContext) -> Reaction { Reaction::Continue }
 /// # }
 /// let config = ShellConfig::new("Demo", vec![]);
@@ -231,7 +234,7 @@ impl<A: AppLogic> TuiDriver<A> {
     /// Resize the underlying `TestBackend`'s physical cell buffer to
     /// `width`×`height` — **without** touching [`TuiBackend`]'s cached
     /// [`crate::Viewport`] or any layout state a previous [`Self::render`]
-    /// cached (e.g. [`Self::tab_center`]'s `cached_tab_bar_layout`). Those
+    /// cached (e.g. [`Self::tab_center`]'s painted geometry). Those
     /// stay exactly as they were after the last repaint, at whatever size
     /// the driver last actually painted.
     ///
@@ -308,6 +311,30 @@ impl<A: AppLogic> TuiDriver<A> {
             result = result.merge(outcome);
         }
         result
+    }
+
+    /// Service a [`crate::control::ControlPort`] against this driver — the
+    /// headless equivalent of what `tui::run::TuiRunner::run_one` does
+    /// once per `step`/`pump` call for a channel attached via
+    /// `attach_control`. Every control-synthesized [`UiEvent`] goes
+    /// through [`control_dispatch`] — the same backend-translation +
+    /// pre-processing pipeline [`Self::dispatch`] runs — so a
+    /// `ControlHandle::key`/`type_text`/`act` call behaves identically in
+    /// a test driven through this method and a live `TuiRunner`. Repaints
+    /// on [`Reaction::Redraw`], same as [`Self::dispatch`]; the caller
+    /// observes an [`Reaction::Exit`] (only reachable via
+    /// `ControlRequest::Act`'s routed events, like any other dispatched
+    /// event) through the returned [`Reaction`] rather than this method
+    /// latching `exited` itself.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn service_control(&mut self, port: &crate::control::ControlPort) -> Reaction {
+        let (backend, app) = self.core.parts_mut();
+        let reaction = port.service(app, backend, control_dispatch);
+        if reaction == Reaction::Redraw {
+            self.render();
+        }
+        reaction
     }
 
     /// Deliver every [`UiEvent::User`] payload queued via
@@ -467,13 +494,10 @@ impl<A: AppLogic> TuiDriver<A> {
         DriverInput::drag(self, x0, y0, x1, y1)
     }
 
-    /// Deliver a [`UiEvent::DoubleClick`] at `(x, y)` directly — the same
-    /// event `TuiBackend`'s `DoubleClickDetector` would eventually
-    /// synthesise from two close-together `MouseDown`s, but produced here
-    /// with no dependence on wall-clock timing. A test that
-    /// fired two `click()`s and relied on the 400ms/1.5-cell detector
-    /// window was a race against real time — flaky under load, identical
-    /// on the 1st and 1000th call here since no clock is consulted.
+    /// Deliver a left [`UiEvent::DoubleClick`] at `(x, y)` directly — what
+    /// `TuiBackend`'s `DoubleClickDetector` synthesises from two quick
+    /// left presses, with no dependence on wall-clock timing (two
+    /// `click()`s race the detector's 400ms window under load).
     ///
     /// Still routed through [`Self::dispatch`] (backend translation +
     /// `dispatch_event`), not straight to `app.handle`, so it sees the
@@ -485,6 +509,7 @@ impl<A: AppLogic> TuiDriver<A> {
     pub fn double_click(&mut self, x: f32, y: f32) -> Reaction {
         self.dispatch(UiEvent::DoubleClick {
             widget: None,
+            button: crate::MouseButton::Left,
             position: Point::new(x, y),
         })
     }
@@ -561,17 +586,29 @@ impl<A: AppLogic> TuiDriver<A> {
     /// `row_cells`/`find_bounds`/`inventory` already saw, and with what
     /// [`crate::tui::vt_testing::TuiVtDriver::screen`]'s vt100-observed
     /// twin reports for the identical content.
+    ///
+    /// A cell inside a rect registered via
+    /// [`crate::tui::backend::TuiBackend::register_opaque_rect`] (a Kitty
+    /// graphics placeholder, once that rasteriser exists) contributes a
+    /// single blank space instead of its real `symbol()` — screen dumps
+    /// stay readable instead of showing raw placeholder codepoints, and a
+    /// `needle` search never matches one by accident.
     pub fn screen(&self) -> String {
         let terminal = self.terminal.borrow();
         let buf = terminal.backend().buffer();
         let area = buf.area;
+        let backend = self.core.backend();
         let mut out = String::new();
         for y in area.top()..area.bottom() {
             let mut x = area.left();
             while x < area.right() {
                 let symbol = buf[(x, y)].symbol();
                 let ch = symbol.chars().next().unwrap_or(' ');
-                out.push_str(symbol);
+                if backend.is_opaque_cell(buf, x, y) {
+                    out.push(' ');
+                } else {
+                    out.push_str(symbol);
+                }
                 x += char_cell_width(ch).max(1);
             }
             out.push('\n');
@@ -684,8 +721,8 @@ impl<A: AppLogic> TuiDriver<A> {
 
     /// The `(x, y)` position `Terminal::draw` last applied to the
     /// underlying `TestBackend` via `Frame::set_cursor_position` —
-    /// reflecting [`super::run::render_frame`]'s `take_last_cursor_position`
-    /// handoff from `TuiBackend::draw_editor`.
+    /// reflecting [`super::run::render_frame`]'s handoff of the caret a
+    /// widget placed through `CellSurface::set_cursor`.
     ///
     /// Note `TestBackend` tracks only the last-set position, not whether
     /// the cursor is currently hidden — so this always returns the most
@@ -714,17 +751,31 @@ impl<A: AppLogic> TuiDriver<A> {
     /// characters (e.g. CJK) get a spurious blank cell wedged between them
     /// in the reconstructed row, and a needle spanning them would never
     /// match.
+    ///
+    /// Also substitutes `' '` for any cell still covered by a rect
+    /// registered via
+    /// [`crate::tui::backend::TuiBackend::register_opaque_rect`] — a Kitty
+    /// graphics placeholder reads as a gap here, so
+    /// [`Self::find_bounds`]/[`ConformanceDriver::inventory`]'s text-run
+    /// scan never matches on it or stitches a run across it, the same
+    /// way a real space breaks a run.
     fn row_cells(&self, y: u16) -> Vec<(char, u16, u16)> {
         let terminal = self.terminal.borrow();
         let buf = terminal.backend().buffer();
         let area = buf.area;
+        let backend = self.core.backend();
         let mut cells = Vec::new();
         let mut x = area.left();
         while x < area.right() {
             let symbol = buf[(x, y)].symbol();
             let ch = symbol.chars().next().unwrap_or(' ');
             let w = char_cell_width(ch).max(1);
-            cells.push((ch, x, w));
+            let reported_ch = if backend.is_opaque_cell(buf, x, y) {
+                ' '
+            } else {
+                ch
+            };
+            cells.push((reported_ch, x, w));
             x += w;
         }
         cells
@@ -774,15 +825,13 @@ impl<A: AppLogic> TuiDriver<A> {
     ///
     /// `find` can't do this job: every tab paints the same chrome (and a
     /// closed/active tab's label may repeat elsewhere on screen), so there
-    /// is no needle that disambiguates "tab 3" from "tab 0". This instead
-    /// resolves against the [`crate::TabBarLayout`] `TuiBackend::draw_tab_bar`
-    /// cached the last time `bar` painted — `None` if `bar` didn't paint
-    /// this frame, or if `tab_idx` is scrolled out of view behind the
-    /// bar's `scroll_offset`.
+    /// is no needle that disambiguates "tab 3" from "tab 0". This resolves
+    /// through [`tab_part_center`]: the frame's painted-layout record,
+    /// which every bar painted through the widget contract registers
+    /// itself in. `None` if `bar` didn't paint this frame, or if
+    /// `tab_idx` is scrolled out of view behind the bar's `scroll_offset`.
     pub fn tab_center(&self, bar: &WidgetId, tab_idx: usize) -> Option<(f32, f32)> {
-        let (rect, layout) = self.core.backend().cached_tab_bar_layout(bar)?;
-        let (cx, cy) = layout.tab_center(tab_idx)?;
-        Some((rect.x + cx, rect.y + cy))
+        tab_part_center(bar, TabBarSubPart::Tab(tab_idx))
     }
 
     /// Cell coordinates of tab `tab_idx`'s close-button center in the tab
@@ -793,9 +842,7 @@ impl<A: AppLogic> TuiDriver<A> {
     /// drew no close button this frame (`is_closable: false` on the tab,
     /// or `show_tab_close: false` on the bar).
     pub fn tab_close_center(&self, bar: &WidgetId, tab_idx: usize) -> Option<(f32, f32)> {
-        let (rect, layout) = self.core.backend().cached_tab_bar_layout(bar)?;
-        let (cx, cy) = layout.tab_close_center(tab_idx)?;
-        Some((rect.x + cx, rect.y + cy))
+        tab_part_center(bar, TabBarSubPart::TabClose(tab_idx))
     }
 }
 
@@ -931,7 +978,7 @@ impl<A: AppLogic> ConformanceDriver for TuiDriver<A> {
         FrameInventory {
             text_runs,
             // Zones registered this frame via `Backend::register_zone` —
-            // currently the shell-chrome zones `AppShell::render` records
+            // currently the shell-chrome zones `ShellView::render` records
             // (activity-bar items, sidebar header/content, status bar,
             // ...). Primitives that don't yet call `register_zone`
             // contribute no zone.
@@ -1123,7 +1170,8 @@ mod tests {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, 30.0, 1.0),
                 &StatusBar {
                     id: WidgetId::new("status"),
@@ -1136,7 +1184,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -1251,6 +1299,65 @@ mod tests {
         driver.scroll_at("world", 1);
     }
 
+    /// A rect registered via `TuiBackend::register_opaque_rect` reports as
+    /// a [`crate::testing::ZoneRec`] in `inventory()`, never as a
+    /// [`crate::testing::TextRun`], and its placeholder codepoint never
+    /// leaks into `screen()`/`screen_contains` — the headless-driver half
+    /// of the issue's "selection, copy and inventory off non-text cells"
+    /// acceptance.
+    #[test]
+    fn opaque_rect_reports_as_a_zone_not_text() {
+        use ratatui::backend::Backend as RatatuiBackend;
+        use ratatui::buffer::Cell;
+
+        let mut driver = TuiDriver::new(FullRepaintRequester, 10, 1);
+        driver.render();
+
+        // Paint a placeholder run into cols 2..5 of row 0, directly on the
+        // physical backend underneath `Terminal`'s diff — standing in for
+        // a terminal-graphics rasteriser's own paint call.
+        let mut placeholder = Cell::default();
+        placeholder.set_symbol("\u{10EEEE}");
+        RatatuiBackend::draw(
+            driver.terminal.borrow_mut().backend_mut(),
+            (2u16..5u16).map(|x| (x, 0u16, &placeholder)),
+        )
+        .expect("TestBackend draw is infallible");
+
+        {
+            let terminal = driver.terminal.borrow();
+            let buf = terminal.backend().buffer();
+            driver.core.backend_mut().register_opaque_rect(
+                WidgetId::new("img:logo"),
+                crate::event::Rect::new(2.0, 0.0, 3.0, 1.0),
+                buf,
+                Some("[image]".to_string()),
+            );
+        }
+
+        assert!(
+            !driver.screen_contains("\u{10EEEE}"),
+            "screen() must not surface the placeholder codepoint:\n{}",
+            driver.screen()
+        );
+
+        let inv = driver.inventory();
+        assert!(
+            !inv.text_runs()
+                .iter()
+                .any(|r| r.text.contains('\u{10EEEE}')),
+            "no text run should contain the placeholder codepoint: {:?}",
+            inv.text_runs()
+        );
+        assert!(
+            inv.zones()
+                .iter()
+                .any(|z| z.id == WidgetId::new("img:logo")),
+            "the opaque rect should report as a zone: {:?}",
+            inv.zones()
+        );
+    }
+
     /// Records every `UiEvent` the app's `handle()` receives, verbatim —
     /// lets a test assert exactly what reached the app (button, modifiers,
     /// `DoubleClick` vs `MouseDown`) without screen-scraping.
@@ -1296,6 +1403,7 @@ mod tests {
                 recorded[0],
                 UiEvent::DoubleClick {
                     widget: None,
+                    button: crate::MouseButton::Left,
                     position: Point::new(3.0, 2.0),
                 },
                 "call {i}: expected a single DoubleClick with no prior MouseDown"
@@ -1445,8 +1553,8 @@ mod tests {
 
     /// Paints a two-tab `TabBar` — one permanent, one preview — so a test
     /// can assert `style_at`/`styled_row` distinguish them. Mirrors the
-    /// `OneLineApp` pattern above but drives `draw_tab_bar` instead of
-    /// `draw_status_bar`.
+    /// `OneLineApp` pattern above but pushes a `TabBar` through the
+    /// widget contract instead of drawing a status bar.
     struct TabBarApp {
         theme: Theme,
     }
@@ -1456,7 +1564,8 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             backend.set_theme(self.theme);
-            backend.draw_tab_bar(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, 20.0, 1.0),
                 &TabBar {
                     id: QWidgetId::new("tabs"),
@@ -1481,8 +1590,9 @@ mod tests {
                     active_accent: None,
                     show_tab_close: false,
                     compact: false,
+                    ..Default::default()
                 },
-                None,
+                &(),
             );
         }
 
@@ -1603,7 +1713,7 @@ mod tests {
     }
 
     /// A compact tab bar with no close buttons (`show_tab_close: false`).
-    /// Drives the real `TuiBackend::draw_tab_bar`/`tab_bar_layout`
+    /// Drives the real `TabBar` widget-contract paint/layout
     /// measurer end to end — not a hand-rolled `TabMeasure` — so a
     /// regression in any of the backend's own measurer call sites breaks
     /// here, not only in `tab_bar.rs`'s rasteriser-level unit test.
@@ -1638,6 +1748,7 @@ mod tests {
                 active_accent: None,
                 show_tab_close: false,
                 compact: true,
+                ..Default::default()
             }
         }
     }
@@ -1645,25 +1756,23 @@ mod tests {
     impl AppLogic for NoCloseTabBarApp {
         type AreaId = ();
 
-        #[allow(deprecated)] // `Backend::draw_tab_bar` returns `TabBarHits` — issue #823
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_tab_bar(Self::RECT, &self.bar(), None);
+            crate::DrawsPrimitives::draw_dyn(backend, Self::RECT, &self.bar(), &());
         }
 
-        #[allow(deprecated)] // `Backend::tab_bar_layout` returns `TabBarHits` — issue #823
         fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
             let UiEvent::MouseDown { position, .. } = event else {
                 return Reaction::Continue;
             };
-            let hits = backend.tab_bar_layout(Self::RECT, &self.bar());
-            let x = position.x as f64;
-            for (i, (sx, ex)) in hits.slot_positions.iter().enumerate() {
-                if x >= *sx && x < *ex {
+            let resolved =
+                crate::DrawsPrimitives::layout_primitive(backend, Self::RECT, &self.bar()).layout;
+            match resolved.hit_test(position.x - Self::RECT.x, position.y - Self::RECT.y) {
+                crate::primitives::tab_bar::TabBarHit::Tab(i) => {
                     self.active = i;
-                    return Reaction::Redraw;
+                    Reaction::Redraw
                 }
+                _ => Reaction::Continue,
             }
-            Reaction::Continue
         }
     }
 
@@ -1698,7 +1807,7 @@ mod tests {
 
     /// Three closable tabs on a 20-cell bar. `handle()` hit-tests raw
     /// `MouseDown` clicks against the *live*, non-painting
-    /// [`crate::Backend::tab_bar_layout`] query (mirrors the "cached
+    /// [`crate::DrawsPrimitives::layout_primitive`] query (mirrors the "cached
     /// layout hit-test pattern" `gtk/testing.rs`'s `ToggleStatusBarApp`
     /// uses) — close regions win over tab bodies, matching
     /// `TabBarLayout::hit_regions`' close-before-body ordering. Exercises
@@ -1731,6 +1840,7 @@ mod tests {
                 active_accent: None,
                 show_tab_close: true,
                 compact: false,
+                ..Default::default()
             }
         }
     }
@@ -1738,35 +1848,29 @@ mod tests {
     impl AppLogic for InteractiveTabBarApp {
         type AreaId = ();
 
-        #[allow(deprecated)] // `Backend::draw_tab_bar` returns `TabBarHits` — issue #823
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_tab_bar(Self::RECT, &self.bar(), None);
+            crate::DrawsPrimitives::draw_dyn(backend, Self::RECT, &self.bar(), &());
         }
 
-        #[allow(deprecated)] // `Backend::tab_bar_layout` returns `TabBarHits` — issue #823
         fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
             let UiEvent::MouseDown { position, .. } = event else {
                 return Reaction::Continue;
             };
-            let hits = backend.tab_bar_layout(Self::RECT, &self.bar());
-            let x = position.x as f64;
-            // Close regions before tab bodies — mirrors
-            // `TabBarLayout::hit_regions`' ordering (close-before-body).
-            for (i, close) in hits.close_bounds.iter().enumerate() {
-                if let Some((sx, ex)) = close {
-                    if x >= *sx && x < *ex {
-                        self.closed_idx = Some(i);
-                        return Reaction::Redraw;
-                    }
+            let resolved =
+                crate::DrawsPrimitives::layout_primitive(backend, Self::RECT, &self.bar()).layout;
+            // `hit_test` walks close regions before tab bodies, so a
+            // click on a close glyph never reads as its tab's body.
+            match resolved.hit_test(position.x - Self::RECT.x, position.y - Self::RECT.y) {
+                crate::primitives::tab_bar::TabBarHit::TabClose(i) => {
+                    self.closed_idx = Some(i);
+                    Reaction::Redraw
                 }
-            }
-            for (i, (sx, ex)) in hits.slot_positions.iter().enumerate() {
-                if x >= *sx && x < *ex {
+                crate::primitives::tab_bar::TabBarHit::Tab(i) => {
                     self.active = i;
-                    return Reaction::Redraw;
+                    Reaction::Redraw
                 }
+                _ => Reaction::Continue,
             }
-            Reaction::Continue
         }
     }
 
@@ -1822,13 +1926,12 @@ mod tests {
         );
     }
 
-    /// The rect a consumer hit-tests against must be the *same* rect
-    /// `draw_tab_bar` painted. `tab_close_center` resolves against the
-    /// [`crate::TabBarLayout`] `TuiBackend` cached at paint time; this test
-    /// takes that exact point and runs it back through the authoritative
-    /// no-paint accessor, [`crate::Backend::resolve_tab_bar_layout`] +
-    /// [`crate::TabBarLayout::hit_test`] — not the deprecated
-    /// `TabBarHits`/`tab_bar_layout` pair — and asserts it resolves to
+    /// The rect a consumer hit-tests against must be the *same* rect the
+    /// strip painted. `tab_close_center` resolves against the painted-
+    /// layout record the widget contract writes at paint time; this test
+    /// takes that exact point and runs it back through the no-paint
+    /// accessor, [`crate::DrawsPrimitives::layout_primitive`] +
+    /// [`crate::TabBarLayout::hit_test`], and asserts it resolves to
     /// `TabBarHit::TabClose(1)`, not a plain tab-select. If this is green,
     /// the TUI backend's paint and hit-test rects agree.
     #[test]
@@ -1847,23 +1950,105 @@ mod tests {
             .tab_close_center(&bar_id, 1)
             .expect("tab 1 is closable and should have a close button");
 
-        let resolved = crate::Backend::resolve_tab_bar_layout(
+        let resolved = crate::DrawsPrimitives::layout_primitive(
             driver.core.backend_mut(),
             InteractiveTabBarApp::RECT,
             &bar,
-        );
-        // `resolve_tab_bar_layout` is bar-relative (see its doc), while
-        // `tab_close_center` returns absolute driver/screen coordinates —
-        // undo the `rect.x`/`rect.y` shift `TuiDriver::tab_close_center`
-        // applied before handing the point to `hit_test`.
+        )
+        .layout;
+        // The resolved layout is bar-relative (see `TabBarLayout`'s doc),
+        // while `tab_close_center` returns absolute driver/screen
+        // coordinates — undo the `rect.x`/`rect.y` shift before handing
+        // the point to `hit_test`.
         let local_x = x - InteractiveTabBarApp::RECT.x;
         let local_y = y - InteractiveTabBarApp::RECT.y;
 
         assert_eq!(
             resolved.hit_test(local_x, local_y),
             TabBarHit::TabClose(1),
-            "the close-glyph rect `draw_tab_bar` painted must be the same \
+            "the close-glyph rect the strip painted must be the same \
              rect a consumer hit-tests against"
+        );
+    }
+
+    /// A bar painted through the widget contract
+    /// ([`crate::DrawsPrimitives::draw_dyn`]) is just as targetable as one
+    /// painted by any other route: `draw_dyn` records
+    /// the resolved geometry, so [`TuiDriver::tab_center`] /
+    /// [`TuiDriver::tab_close_center`] keep resolving and a click on
+    /// either point lands on the matching region of the painted strip.
+    #[test]
+    fn tab_center_resolves_for_a_bar_painted_through_the_widget_contract() {
+        use crate::primitives::tab_bar::TabBarHit;
+
+        struct WidgetContractTabBarApp;
+
+        impl WidgetContractTabBarApp {
+            const RECT: Rect = Rect::new(3.0, 2.0, 24.0, 1.0);
+
+            fn bar() -> TabBar {
+                TabBar {
+                    id: QWidgetId::new("widget-tabs"),
+                    tabs: (0..3)
+                        .map(|i| TabItem {
+                            label: format!("tab{i}"),
+                            is_active: i == 0,
+                            is_dirty: false,
+                            is_preview: false,
+                            is_closable: true,
+                        })
+                        .collect(),
+                    scroll_offset: 0,
+                    right_segments: vec![],
+                    active_accent: None,
+                    show_tab_close: true,
+                    compact: false,
+                    ..Default::default()
+                }
+            }
+        }
+
+        impl AppLogic for WidgetContractTabBarApp {
+            type AreaId = ();
+
+            fn render(&self, backend: &mut dyn Backend, _area: ()) {
+                crate::DrawsPrimitives::draw_dyn(backend, Self::RECT, &Self::bar(), &());
+            }
+
+            fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+                Reaction::Continue
+            }
+        }
+
+        let driver = TuiDriver::new(WidgetContractTabBarApp, 30, 4);
+        let bar_id = QWidgetId::new("widget-tabs");
+
+        let (bx, by) = driver
+            .tab_center(&bar_id, 1)
+            .expect("draw_dyn must record the painted geometry for tab_center");
+        let (cx, cy) = driver
+            .tab_close_center(&bar_id, 1)
+            .expect("draw_dyn must record the painted geometry for tab_close_center");
+
+        // Both points are absolute screen coordinates inside the painted
+        // strip, and each lands on its own region of the authoritative
+        // layout — body on the body, close glyph on the close glyph.
+        let rect = WidgetContractTabBarApp::RECT;
+        let layout = crate::primitive::Primitive::layout(
+            &WidgetContractTabBarApp::bar(),
+            &crate::primitive::LayoutCtx::new(1.0, 1.0, driver.core.backend().nerd_fonts_enabled()),
+            rect,
+        )
+        .layout;
+        assert_eq!(
+            layout.hit_test(bx - rect.x, by - rect.y),
+            TabBarHit::Tab(1),
+            "tab_center must land on tab 1's body"
+        );
+        assert_eq!(
+            layout.hit_test(cx - rect.x, cy - rect.y),
+            TabBarHit::TabClose(1),
+            "tab_close_center must land on tab 1's close glyph"
         );
     }
 
@@ -1877,7 +2062,8 @@ mod tests {
             type AreaId = ();
 
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
-                backend.draw_tab_bar(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, 20.0, 1.0),
                     &TabBar {
                         id: QWidgetId::new("tabs"),
@@ -1893,8 +2079,9 @@ mod tests {
                         active_accent: None,
                         show_tab_close: true,
                         compact: false,
+                        ..Default::default()
                     },
-                    None,
+                    &(),
                 );
             }
 
@@ -1926,7 +2113,8 @@ mod tests {
             type AreaId = ();
 
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
-                backend.draw_tab_bar(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, 5.0, 1.0),
                     &TabBar {
                         id: QWidgetId::new("tabs"),
@@ -1962,8 +2150,9 @@ mod tests {
                         active_accent: None,
                         show_tab_close: true,
                         compact: false,
+                        ..Default::default()
                     },
-                    None,
+                    &(),
                 );
             }
 
@@ -2013,27 +2202,28 @@ mod tests {
         }
     }
 
+    use crate::backend::DrawsPrimitives;
+
     impl AppLogic for BackgroundResultApp {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_text_display(
-                Rect::new(0.0, 0.0, 40.0, 1.0),
-                &crate::TextDisplay {
-                    id: QWidgetId::new("result"),
-                    lines: vec![crate::TextDisplayLine {
-                        spans: vec![crate::types::StyledSpan::plain(self.last.clone())],
-                        decoration: Default::default(),
-                        timestamp: None,
-                    }],
-                    scroll_offset: 0,
-                    auto_scroll: true,
-                    max_lines: 0,
-                    has_focus: false,
-                    title: None,
-                    show_scrollbar: false,
-                },
-            );
+            let display = crate::TextDisplay {
+                id: QWidgetId::new("result"),
+                lines: vec![crate::TextDisplayLine {
+                    spans: vec![crate::types::StyledSpan::plain(self.last.clone())],
+                    decoration: Default::default(),
+                    timestamp: None,
+                }],
+                scroll_offset: 0,
+                items_window: None,
+                auto_scroll: true,
+                max_lines: 0,
+                has_focus: false,
+                title: None,
+                show_scrollbar: false,
+            };
+            backend.draw_dyn(Rect::new(0.0, 0.0, 40.0, 1.0), &display, &());
         }
 
         fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
@@ -2109,7 +2299,7 @@ mod tests {
         );
     }
 
-    use crate::compose::app_shell::{AppShellLayout, PanelDefinition};
+    use crate::compose::app_shell::{PanelDefinition, ShellLayout};
     use crate::shell::ShellContext;
     use crate::types::Icon;
 
@@ -2121,7 +2311,7 @@ mod tests {
     }
 
     impl ShellApp for NerdFontsToggleApp {
-        fn render_content(&self, _backend: &mut dyn Backend, _layout: &AppShellLayout) {}
+        fn render_content(&self, _backend: &mut dyn Backend, _layout: &ShellLayout) {}
 
         fn handle(
             &mut self,

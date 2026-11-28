@@ -11,10 +11,10 @@
 //! - click action   log action
 //! - q / Esc    quit
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Color, InteractionState, Key, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, Toast, ToastButton, ToastCorner, ToastHit, ToastOverlay, ToastSeverity,
-    UiEvent, WidgetId,
+    AppLogic, Backend, Color, Key, NamedKey, Reaction, Rect, StatusBar, StatusBarSegment, Toast,
+    ToastButton, ToastCorner, ToastHit, ToastOverlay, ToastSeverity, UiEvent, WidgetId,
 };
 
 pub struct ToastApp {
@@ -104,15 +104,11 @@ impl AppLogic for ToastApp {
 
         // Status bar at bottom.
         let status_rect = Rect::new(0.0, viewport.height - lh, viewport.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(), &());
 
         // Toast stack overlays the viewport.
         let overlay_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height - lh);
-        let _ = backend.draw_toast_overlay(overlay_rect, &self.stack());
+        backend.draw_dyn(overlay_rect, &self.stack(), &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -173,7 +169,7 @@ impl AppLogic for ToastApp {
                 let lh = backend.line_height();
                 let overlay_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height - lh);
                 let stack = self.stack();
-                let layout = backend.toast_stack_layout(overlay_rect, &stack);
+                let layout = backend.layout_primitive(overlay_rect, &stack);
                 match layout.hit_test(position.x, position.y) {
                     ToastHit::Dismiss(id) => {
                         self.toasts.retain(|t| t.id != id);

@@ -1,4 +1,4 @@
-//! Demo: AppShell with a bottom panel tab strip plus an independently-gated
+//! Demo: ShellView with a bottom panel tab strip plus an independently-gated
 //! bottom band.
 //!
 //! Demonstrates `ShellConfig.with_bottom_panel_config()`:
@@ -16,13 +16,14 @@
 //!
 //! `q` / Esc quits.
 
-use quadraui::compose::app_shell::{AppShellEvent, AppShellLayout, BottomBand, PanelDefinition};
+use quadraui::compose::app_shell::{BottomBand, PanelDefinition, ShellEvent, ShellLayout};
 use quadraui::compose::bottom_panel::{
     BackendWidget, BottomPanelConfig, BottomPanelEvent, BottomPanelTab,
 };
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, Color, InteractionState, Key, NamedKey, Reaction, Rect, ShellApp, ShellConfig,
-    ShellContext, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, Color, Key, NamedKey, Reaction, Rect, ShellApp, ShellConfig, ShellContext, StatusBar,
+    StatusBarSegment, UiEvent, WidgetId,
 };
 
 /// Id of the demo's one `BottomBand`.
@@ -59,11 +60,7 @@ impl BackendWidget for TerminalContent {
             }],
             right_segments: vec![],
         };
-        backend.draw_status_bar_interactive(
-            Rect::new(rect.x, rect.y, rect.width, lh),
-            &bar,
-            &InteractionState::new(),
-        );
+        backend.draw_dyn(Rect::new(rect.x, rect.y, rect.width, lh), &bar, &());
     }
 }
 
@@ -94,11 +91,7 @@ impl BackendWidget for ProblemsContent {
                 }],
                 right_segments: vec![],
             };
-            backend.draw_status_bar_interactive(
-                Rect::new(rect.x, y, rect.width, lh),
-                &bar,
-                &InteractionState::new(),
-            );
+            backend.draw_dyn(Rect::new(rect.x, y, rect.width, lh), &bar, &());
         }
     }
 }
@@ -175,7 +168,7 @@ impl Default for BottomPanelDemo {
 }
 
 impl ShellApp for BottomPanelDemo {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         let lh = backend.line_height();
 
         // Sidebar placeholder.
@@ -191,11 +184,7 @@ impl ShellApp for BottomPanelDemo {
                 }],
                 right_segments: vec![],
             };
-            backend.draw_status_bar_interactive(
-                Rect::new(sb.x, sb.y, sb.width, lh),
-                &bar,
-                &InteractionState::new(),
-            );
+            backend.draw_dyn(Rect::new(sb.x, sb.y, sb.width, lh), &bar, &());
         }
 
         // Main content area: show the last event.
@@ -212,18 +201,14 @@ impl ShellApp for BottomPanelDemo {
                 }],
                 right_segments: vec![],
             };
-            backend.draw_status_bar_interactive(
-                Rect::new(main.x, main.y, main.width, lh),
-                &bar,
-                &InteractionState::new(),
-            );
+            backend.draw_dyn(Rect::new(main.x, main.y, main.width, lh), &bar, &());
         }
     }
 
     // The independently-gated status band, when visible. A separate
     // `ShellApp` hook (not read off `layout` in `render_content` above) —
     // see `render_bottom_band`'s doc for why bottom-band bounds aren't a
-    // field on `AppShellLayout`.
+    // field on `ShellLayout`.
     fn render_bottom_band(&self, backend: &mut dyn Backend, id: &WidgetId, bounds: Rect) {
         if *id != status_band_id() {
             return;
@@ -239,7 +224,7 @@ impl ShellApp for BottomPanelDemo {
             }],
             right_segments: vec![],
         };
-        backend.draw_status_bar_interactive(bounds, &bar, &InteractionState::new());
+        backend.draw_dyn(bounds, &bar, &());
     }
 
     fn handle(
@@ -271,15 +256,15 @@ impl ShellApp for BottomPanelDemo {
         }
     }
 
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         self.last_event = match event {
-            AppShellEvent::PanelChanged { panel_id } => {
+            ShellEvent::PanelChanged { panel_id } => {
                 format!("Panel: {}", panel_id.as_str())
             }
-            AppShellEvent::SidebarResized { new_width } => {
+            ShellEvent::SidebarResized { new_width } => {
                 format!("Sidebar resized: {new_width:.0}")
             }
-            AppShellEvent::BottomPanelResized { new_height } => {
+            ShellEvent::BottomPanelResized { new_height } => {
                 format!("Panel resized: {new_height:.0}")
             }
             _ => return,

@@ -626,7 +626,7 @@ impl Theme {
     /// [`crate::Backend::draw_focus_ring`] paints, and the border a
     /// shared `native_surface_paint` module paints for a focused
     /// [`crate::Button`]/row/field that isn't routed through the
-    /// runner-owned [`crate::focus::FocusManager`] overlay).
+    /// runner-owned [`crate::focus::FocusTree`] overlay).
     ///
     /// **A method, not a field** — the same reasoning as
     /// [`Self::tab_active_border_top`]: every palette that already sets
@@ -730,6 +730,30 @@ impl Theme {
         base.blend(self.foreground, 0.16)
     }
 
+    /// Background tint for an alternate ("zebra-striped") row in a
+    /// [`crate::DataTable`] or [`crate::ListView`], blended from `base`
+    /// (the row's own resting background — the table/list's plain fill;
+    /// callers never stripe a header, footer, or already-coloured row)
+    /// toward [`Self::foreground`] at a low alpha.
+    ///
+    /// Deliberately a much smaller alpha than [`Self::list_hover_bg`]'s
+    /// `0.08` — a persistent stripe only needs to read as a faint tonal
+    /// shift, not a hover-strength highlight, and a stronger blend would
+    /// fight with [`Self::selection_bg`]/[`Self::selected_bg`] painted on
+    /// top of it. On a terminal quantised to [`crate::backend::ColorDepth::Ansi16`]
+    /// this blend rounds back to the same nearest ANSI colour as `base`
+    /// (see `crate::tui::color::quantize`), which is exactly how a
+    /// low-colour terminal "drops" the stripe without any caller having
+    /// to special-case it.
+    ///
+    /// **A method, not a field** — the same purely-additive reasoning as
+    /// [`Self::list_hover_bg`], and why a caller selects striping at all
+    /// via a paint-state flag (`DataTablePaintState`/`ListPaintState`)
+    /// rather than a new field on the declarative descriptor.
+    pub fn row_alt_bg(&self, base: Color) -> Color {
+        base.blend(self.foreground, 0.04)
+    }
+
     /// Background tint for a hovered [`crate::TreeView`] row. Same
     /// derivation as [`Self::list_hover_bg`] — `ListView` and `TreeView`
     /// are both flat, vertically-stacked row primitives, so they share
@@ -760,6 +784,39 @@ impl Theme {
     /// [`Self::menu_item_hover_bg`].
     pub fn menu_item_pressed_bg(&self, base: Color) -> Color {
         self.list_pressed_bg(base)
+    }
+
+    // ── Generic leaf state lift ───────────────────────────────────────
+    //
+    // Every hover/pressed derivation above (`button_hover_bg`,
+    // `list_hover_bg`, `tree_hover_bg`, `menu_item_hover_bg`, ...) picks
+    // one specific primitive family's own resting fill as `base`. A
+    // per-node style override — a `"style"` wire key's `hover`/
+    // `pressed`/`focus` branch, resolved through a binding's own
+    // `StyleOverride::resolve` — names whatever leaf it's attached to,
+    // not a specific primitive family, so it has no family-specific
+    // derivation to pick. These three accessors are the family-agnostic
+    // fallback such a resolver reaches for.
+
+    /// Generic background tint for a hovered leaf with no
+    /// primitive-specific derivation of its own — the same blend
+    /// [`Self::list_hover_bg`] uses.
+    pub fn leaf_hover_bg(&self, base: Color) -> Color {
+        self.list_hover_bg(base)
+    }
+
+    /// Generic background tint for a pressed leaf — the same blend
+    /// [`Self::list_pressed_bg`] uses.
+    pub fn leaf_pressed_bg(&self, base: Color) -> Color {
+        self.list_pressed_bg(base)
+    }
+
+    /// Generic foreground accent for a focused leaf — [`Self::accent_fg`],
+    /// the same colour [`Self::focus_ring_color`] already uses for the
+    /// keyboard-focus ring, so a focused leaf's accent always matches its
+    /// own ring.
+    pub fn leaf_focus_fg(&self) -> Color {
+        self.accent_fg
     }
 
     // ── Terminal find-highlight lift ────────────────────────────
@@ -1473,13 +1530,6 @@ mod tests {
 
     // ── Light default palette ───────────────────────────────────────────
 
-    /// Perceptual luminance (ITU-R BT.601), `0.0` (black) .. `255.0`
-    /// (white). Test-only — good enough to distinguish "reads as light"
-    /// from "reads as dark" without pulling in a colour-science crate.
-    fn luminance(c: Color) -> f64 {
-        0.299 * c.r as f64 + 0.587 * c.g as f64 + 0.114 * c.b as f64
-    }
-
     /// Every background-type field on [`Theme::light_default`] must read
     /// as light. This is the failure mode a dark `Theme::default()` leak
     /// produces: an app spreads `..Theme::default()` over a
@@ -1515,7 +1565,7 @@ mod tests {
             ("card_hint_bg", t.card_hint_bg),
         ];
         for (name, c) in backgrounds {
-            let l = luminance(c);
+            let l = c.luminance();
             assert!(
                 l > 180.0,
                 "{name} = {c:?} reads as dark (luminance {l:.1}) in the light palette"
@@ -1543,7 +1593,7 @@ mod tests {
             ("cursor", t.cursor),
         ];
         for (name, c) in foregrounds {
-            let l = luminance(c);
+            let l = c.luminance();
             assert!(
                 l < 140.0,
                 "{name} = {c:?} reads as light (luminance {l:.1}) — too low \
@@ -1563,12 +1613,12 @@ mod tests {
             ..Theme::light_default()
         };
         assert!(
-            luminance(light.inactive_selected_bg) > 180.0,
+            light.inactive_selected_bg.luminance() > 180.0,
             "inactive_selected_bg leaked a dark default: {:?}",
             light.inactive_selected_bg
         );
         assert!(
-            luminance(light.selected_bg) > 180.0,
+            light.selected_bg.luminance() > 180.0,
             "selected_bg leaked a dark default: {:?}",
             light.selected_bg
         );
@@ -1583,7 +1633,7 @@ mod tests {
             ..Theme::default()
         };
         assert!(
-            luminance(dark_leak.inactive_selected_bg) < 180.0,
+            dark_leak.inactive_selected_bg.luminance() < 180.0,
             "negative control: Theme::default()'s inactive_selected_bg should \
              still be dark ({:?}) — if this fails, the fixture changed",
             dark_leak.inactive_selected_bg
@@ -1716,6 +1766,67 @@ mod tests {
         let hovered = theme.list_hover_bg(base);
         let pressed = theme.list_pressed_bg(base);
         assert_ne!(pressed, hovered, "pressed must read differently from hover");
+    }
+
+    /// The family-agnostic fallback must match `list_hover_bg` exactly —
+    /// it is the same derivation under a different name, not an
+    /// independent (and therefore driftable) tint.
+    #[test]
+    fn leaf_hover_bg_matches_list_hover_bg() {
+        let theme = Theme::default();
+        let base = theme.background;
+        assert_eq!(theme.leaf_hover_bg(base), theme.list_hover_bg(base));
+    }
+
+    /// Same proof as `leaf_hover_bg_matches_list_hover_bg`, for the
+    /// pressed variant.
+    #[test]
+    fn leaf_pressed_bg_matches_list_pressed_bg() {
+        let theme = Theme::default();
+        let base = theme.background;
+        assert_eq!(theme.leaf_pressed_bg(base), theme.list_pressed_bg(base));
+    }
+
+    /// `leaf_focus_fg` must track `focus_ring_color` (both derive from
+    /// `accent_fg`) so a focused leaf's own accent never clashes with
+    /// the keyboard-focus ring drawn around it.
+    #[test]
+    fn leaf_focus_fg_matches_focus_ring_color() {
+        let theme = Theme::default();
+        assert_eq!(theme.leaf_focus_fg(), theme.focus_ring_color());
+
+        let theme = Theme {
+            accent_fg: Color::rgb(255, 100, 0),
+            ..Theme::default()
+        };
+        assert_eq!(theme.leaf_focus_fg(), Color::rgb(255, 100, 0));
+    }
+
+    #[test]
+    fn row_alt_bg_tints_but_stays_weaker_than_hover() {
+        let theme = Theme::default();
+        let base = theme.background;
+        let striped = theme.row_alt_bg(base);
+        let hovered = theme.list_hover_bg(base);
+        assert_ne!(
+            striped, base,
+            "a zebra-striped row should visibly tint its resting background"
+        );
+        assert_ne!(
+            striped, hovered,
+            "the stripe is a fainter, independent tint from the hover highlight \
+             that paints on top of it"
+        );
+        let channel_delta = |c: Color| -> u32 {
+            (c.r as i32 - base.r as i32).unsigned_abs()
+                + (c.g as i32 - base.g as i32).unsigned_abs()
+                + (c.b as i32 - base.b as i32).unsigned_abs()
+        };
+        assert!(
+            channel_delta(striped) < channel_delta(hovered),
+            "the stripe's tint away from the resting background must be weaker \
+             than the hover tint's, not just a different colour"
+        );
     }
 
     #[test]

@@ -22,12 +22,30 @@
 //! row" from mouse, keyboard, and a screen reader's default action alike
 //! listens for both `ItemActivated` and `ItemDoubleClicked`. The app
 //! updates `selected_idx` and `scroll_offset` for the next frame.
+//!
+//! On a feature set that compiles `impl Interactive for ListView` (see
+//! that section below), a `ListView` reached through
+//! [`crate::frame::Surface::Widget`] drives all of the above itself —
+//! keyboard nav, click/double-click hit-testing, and multi-select — via
+//! [`crate::interactive::Interactive::handle`], reporting the same
+//! `ListViewEvent`s described above plus `SelectionSet` for a
+//! multi-selection gesture. [`ListViewState`] is the one piece of
+//! per-widget state that round-trip needs that the declarative
+//! descriptor has no field for.
 
 use crate::event::Rect;
 use crate::primitives::row_stack::{self, RowPaintState};
 use crate::primitives::scrollbar::Scrollbar;
 use crate::types::{Decoration, Icon, Modifiers, StyledText, WidgetId};
 use serde::{Deserialize, Serialize};
+
+use crate::a11y::A11yAction;
+use crate::event::{Key, MouseButton, NamedKey, Point};
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent, WidgetAction,
+};
+use crate::types::{SelectionGesture, SelectionMode};
+use crate::Handled;
 
 /// Declarative description of a `ListView` widget.
 ///
@@ -47,17 +65,21 @@ use serde::{Deserialize, Serialize};
 ///     }],
 ///     selected_idx: 0,
 ///     scroll_offset: 0,
+///     items_window: None,
+///     scroll_px: None,
 ///     has_focus: true,
 ///     bordered: false,
 ///     h_scroll: 0,
 ///     max_content_width: None,
 ///     show_v_scrollbar: false,
+///     striped: false,
 /// };
 ///
 /// let layout = list.layout(80.0, 10.0, 0.0, |_| ListItemMeasure::new(1.0));
 /// assert_eq!(layout.hit_test(0.0, 0.0), ListViewHit::Item(0));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListView {
     pub id: WidgetId,
     /// Optional header row shown above the items. `None` = no header.
@@ -67,6 +89,27 @@ pub struct ListView {
     pub selected_idx: usize,
     #[serde(default)]
     pub scroll_offset: usize,
+    /// Where the loaded rows sit in the real collection: when set, the
+    /// payload holds rows `start..` of `total`, and `scroll_offset`, the selection and
+    /// every row index in this widget's events are absolute indices into
+    /// those `total` rows.
+    ///
+    /// `None`: the payload is the whole collection. A windowed widget asks
+    /// for rows it scrolls to with [`crate::UiEvent::RowsRequested`], after
+    /// input only, so the app sends the rows its first viewport shows (and
+    /// any a larger viewport shows after a resize) without being asked;
+    /// unloaded rows paint as placeholders. See
+    /// [`crate::behaviour::row_window`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_window: Option<crate::behaviour::row_window::ItemsWindow>,
+    /// Scroll position finer than a whole row, in the surface's native
+    /// units — pixels on GTK, macOS and Windows, rows on TUI (where 1.0 is
+    /// one row); when set it wins over `scroll_offset`.
+    ///
+    /// A caller's [`crate::primitive::PaintState::scroll_px`] wins over
+    /// this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_px: Option<f32>,
     /// Whether this list currently holds keyboard focus. Gates the
     /// selected row's highlight (TUI reverse-video/`▶` prefix, GUI
     /// `Theme::selected_bg` fill).
@@ -79,8 +122,8 @@ pub struct ListView {
     /// persistent indicator unrelated to real keyboard focus, so a
     /// focus-visible ring can't ride on this field without painting a
     /// ring on every one of them. The GUI focus-visible ring instead
-    /// reads [`crate::Backend::draw_list_with_state`]'s own
-    /// `focus_ring_visible` parameter — pass
+    /// reads the paint state's
+    /// [`crate::primitive::PaintState::focus_ring_visible`] — pass
     /// `ring.is_focused(&list.id) && ring.is_focus_visible()` there.
     #[serde(default)]
     pub has_focus: bool,
@@ -118,10 +161,18 @@ pub struct ListView {
     /// both scrollbars can be active simultaneously.
     #[serde(default)]
     pub show_v_scrollbar: bool,
+    /// Tint every other non-selected, non-header item with
+    /// [`crate::theme::Theme::row_alt_bg`] ("zebra striping"), keyed on
+    /// the absolute item index so an item keeps its shade while
+    /// scrolling. A caller's [`crate::primitive::PaintState::striped`]
+    /// also turns it on; `false` (the default) paints no stripe.
+    #[serde(default)]
+    pub striped: bool,
 }
 
 /// One row in a `ListView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListItem {
     /// Primary row text.
     pub text: StyledText,
@@ -143,8 +194,8 @@ pub struct ListItem {
 // TreeView — same vertical-stacking layout, minus indent and chevrons.
 // An optional title row always renders at the top (outside scroll).
 
-/// Horizontal-scrollbar track geometry, shared by every backend's
-/// `list_hscrollbar` rasteriser.
+/// Horizontal-scrollbar track geometry, shared by every painter of a
+/// list's horizontal scrollbar.
 ///
 /// `char_w` and `row_h` are the caller's native horizontal/vertical
 /// units: `1.0` / `1.0` on TUI (a cell), `current_char_width` /
@@ -268,7 +319,112 @@ impl ListViewLayout {
 /// rationale and the `scroll_px` resolution rule.
 pub type ListPaintState = RowPaintState;
 
+#[cfg(test)]
+mod paint_state_tests {
+    use super::ListPaintState;
+    use crate::primitive::PaintState;
+
+    /// Every [`ListPaintState`] field is reachable through the
+    /// [`PaintState`] trait, with a non-default value on each so a
+    /// method that silently read a different field (or a stale
+    /// default) would fail this.
+    #[test]
+    fn list_paint_state_methods_delegate_to_the_matching_field() {
+        let state = ListPaintState::default()
+            .with_hovered_idx(Some(1))
+            .with_pressed_idx(Some(2))
+            .with_scroll_px(Some(3.0))
+            .with_striped(true);
+
+        assert_eq!(PaintState::hovered_idx(&state), Some(1));
+        assert_eq!(PaintState::pressed_idx(&state), Some(2));
+        assert_eq!(PaintState::scroll_px(&state), Some(3.0));
+        assert!(PaintState::striped(&state));
+    }
+
+    /// The default `ListPaintState` reports "no such state" through
+    /// every `PaintState` method, matching [`PaintState`]'s own
+    /// trait-default behaviour for a type that tracks nothing.
+    #[test]
+    fn default_list_paint_state_reports_no_state_through_paint_state() {
+        let state = ListPaintState::default();
+
+        assert_eq!(PaintState::hovered_idx(&state), None);
+        assert_eq!(PaintState::pressed_idx(&state), None);
+        assert_eq!(PaintState::scroll_px(&state), None);
+        assert!(!PaintState::striped(&state));
+        assert!(!PaintState::focus_ring_visible(&state));
+    }
+}
+
 impl ListView {
+    /// The one list layout resolver every backend and
+    /// [`crate::primitive::Primitive::layout`] go through: reserve the
+    /// title row and the horizontal scrollbar's row, then lay the items
+    /// out over what is left, in `units`' own scale.
+    ///
+    /// - [`crate::primitive::Units::Cells`]: one-cell rows and title, and
+    ///   the rightmost column taken from the rows when a vertical
+    ///   scrollbar shows. `scroll_px` is floored to a whole row first, so
+    ///   a terminal never paints a partial row. `line_height`,
+    ///   `char_width` and `border_inset` are ignored.
+    /// - [`crate::primitive::Units::Pixels`]: `line_height` rows and title
+    ///   inside a `border_inset` margin on every edge; the horizontal
+    ///   scrollbar reserves a row when `max_content_width` characters of
+    ///   `char_width` overflow the interior. The vertical scrollbar
+    ///   overlays the rows and reserves nothing.
+    ///
+    /// `size` is the list's `(width, height)`. The result is list-local:
+    /// relative to `(0, 0)`, before any border inset a caller paints.
+    pub fn resolve_layout(
+        &self,
+        units: crate::primitive::Units,
+        size: (f32, f32),
+        line_height: f32,
+        char_width: f32,
+        border_inset: f32,
+        scroll_px: Option<f32>,
+    ) -> ListViewLayout {
+        let (w, h) = size;
+        if units == crate::primitive::Units::Cells {
+            let scroll_px = scroll_px.map(f32::floor);
+            let area = Rect::new(0.0, 0.0, w, h);
+            let needs_hscrollbar = self.hscrollbar(area, 1.0).is_some();
+            let viewport_h = if needs_hscrollbar {
+                (h - 1.0).max(0.0)
+            } else {
+                h
+            };
+            let v_area = Rect::new(0.0, 0.0, w, viewport_h);
+            let viewport_w = if self.vscrollbar(v_area, 1.0).is_some() {
+                (w - 1.0).max(0.0)
+            } else {
+                w
+            };
+            let title_h = if self.title.is_some() { 1.0 } else { 0.0 };
+            return self.layout_with_scroll_px(viewport_w, viewport_h, title_h, scroll_px, |_| {
+                ListItemMeasure::new(1.0)
+            });
+        }
+        let (w, h, line_height, border_inset) =
+            (w as f64, h as f64, line_height as f64, border_inset as f64);
+        let visible_px = (w - border_inset * 2.0).max(0.0);
+        let needs_hscrollbar = self
+            .max_content_width
+            .is_some_and(|n| n as f64 * char_width as f64 > visible_px);
+        let hscrollbar_h = if needs_hscrollbar { line_height } else { 0.0 };
+        let title_h = if self.title.is_some() {
+            line_height as f32
+        } else {
+            0.0
+        };
+        let layout_w = (w - border_inset * 2.0) as f32;
+        let layout_h = (h - border_inset * 2.0 - hscrollbar_h).max(0.0) as f32;
+        self.layout_with_scroll_px(layout_w, layout_h, title_h, scroll_px, |_| {
+            ListItemMeasure::new(line_height as f32)
+        })
+    }
+
     /// Compute the full rendering + hit-test layout for this list.
     ///
     /// Per D6: layout decisions live here; backends iterate
@@ -426,7 +582,8 @@ impl ListView {
     /// implement thumb dragging. Keeping it here (rather than inline in
     /// each backend's `draw_*`) means a consumer never re-derives the
     /// track rect and so can never drift out of sync with the paint.
-    /// Reach it backend-agnostically via [`crate::Backend::list_hscrollbar`].
+    /// Reach it backend-agnostically via
+    /// [`ListViewPrimitiveLayout::hscrollbar`].
     ///
     /// Returns `None` when no horizontal scrollbar is needed:
     /// `max_content_width` is `None`, or the content fits within the
@@ -465,6 +622,39 @@ impl ListView {
             row_height,
         ))
     }
+
+    /// The horizontal scrollbar a pixel surface paints for this list in
+    /// `area`, measuring a content column as `char_w` and the track one
+    /// `line_height` row tall, inset by `border_inset` on every edge.
+    /// `None` when the content fits or [`Self::max_content_width`] is
+    /// unset.
+    pub(crate) fn pixel_hscrollbar(
+        &self,
+        area: Rect,
+        border_inset: f32,
+        char_w: f32,
+        line_height: f32,
+    ) -> Option<Scrollbar> {
+        let content_px = self.max_content_width? as f32 * char_w;
+        let visible_px = (area.width - border_inset * 2.0).max(0.0);
+        if content_px <= visible_px {
+            return None;
+        }
+        let track = Rect::new(
+            area.x + border_inset,
+            area.y + area.height - border_inset - line_height,
+            visible_px,
+            line_height,
+        );
+        Some(Scrollbar::horizontal(
+            self.id,
+            track,
+            self.h_scroll as f32 * char_w,
+            content_px,
+            visible_px,
+            line_height,
+        ))
+    }
     /// Vertical scrollbar geometry for this list rendered into `area`.
     ///
     /// This is the single source of truth shared by the rasteriser — which
@@ -473,7 +663,7 @@ impl ListView {
     /// dragging. Keeping it here (rather than inline in each backend's
     /// `draw_*`) means a consumer never re-derives the track rect and so can
     /// never drift out of sync with the paint. Reach it backend-agnostically
-    /// via [`crate::Backend::list_vscrollbar`].
+    /// via [`ListViewPrimitiveLayout::vscrollbar`].
     ///
     /// Returns `None` when no vertical scrollbar is needed: `show_v_scrollbar`
     /// is `false`, the list is empty, or all items fit in the visible viewport.
@@ -527,13 +717,35 @@ impl ListView {
         track_width: f32,
         scroll_px: Option<f32>,
     ) -> Option<Scrollbar> {
+        self.vscrollbar_for_extent(
+            area,
+            row_height,
+            track_width,
+            scroll_px,
+            self.items.len(),
+            self.scroll_offset,
+        )
+    }
+
+    /// [`Self::vscrollbar_with_scroll_px`] for a list of `total_rows` rows
+    /// scrolled to row `scroll_offset` — the real extent of a windowed
+    /// list, whose descriptor holds only the loaded slice.
+    pub fn vscrollbar_for_extent(
+        &self,
+        area: Rect,
+        row_height: f32,
+        track_width: f32,
+        scroll_px: Option<f32>,
+        total_rows: usize,
+        scroll_offset: usize,
+    ) -> Option<Scrollbar> {
         if !self.show_v_scrollbar {
             return None;
         }
         if row_height <= 0.0 || track_width <= 0.0 {
             return None;
         }
-        let total = self.items.len() as f32;
+        let total = total_rows as f32;
         if total == 0.0 {
             return None;
         }
@@ -576,9 +788,9 @@ impl ListView {
         Some(row_stack::vscrollbar_thumb(
             self.id,
             track,
-            self.scroll_offset,
+            scroll_offset,
             scroll_px,
-            self.items.len(),
+            total_rows,
             row_height,
             visible,
         ))
@@ -604,11 +816,14 @@ mod hscrollbar_tests {
             }],
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll,
             max_content_width: max.then_some(content_width),
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
@@ -736,11 +951,14 @@ mod vscrollbar_tests {
                 .collect(),
             selected_idx: 0,
             scroll_offset,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: true,
+            striped: false,
         }
     }
 
@@ -868,21 +1086,16 @@ mod vscrollbar_tests {
 // and `crate::primitives::scrollbar::native_surface_paint` for the same
 // pattern applied to earlier primitives.
 //
-// The vertical scrollbar is now painted via
+// The vertical scrollbar is painted via
 // [`crate::primitives::scrollbar::native_surface_paint::paint`],
-// using real track/thumb geometry that `Backend::list_vscrollbar`
-// already provides.
+// using the same track/thumb geometry `ListViewPrimitiveLayout::vscrollbar`
+// reports.
 //
-// Note: `bordered`'s frame stroke remains backend-specific — GTK
-// clips to (and later strokes) a *rounded* rect, Windows fills a plain
-// square 1-DIP frame, and macOS renders no frame at all yet (see
-// `macos::list`'s module doc, "Scope omissions"). Each backend's thin
-// wrapper still paints its own frame immediately before/after calling
-// this shared `paint` for the content. `supports_border` below only
-// toggles the *content*-side effects of `bordered` (the inset content
-// area + overlay title vs. the flat header+rows layout) that a backend
-// without frame support should skip — matching what `macos::list`'s
-// pre-migration `draw_list` already did.
+// `bordered`'s frame itself is not painted here: `ListView`'s
+// `Primitive::paint` clips this content to a rounded rect and strokes
+// the frame over it. `supports_border` below only toggles the
+// *content*-side effects of `bordered` (the inset content area + overlay
+// title vs. the flat header+rows layout).
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -902,21 +1115,16 @@ pub(crate) mod native_surface_paint {
     /// visible rows (selection/decoration/icon/detail), and h/v
     /// scrollbars — onto `surface` at `area`.
     ///
-    /// - `list_layout` must be the same [`ListViewLayout`] the caller
-    ///   uses for hit-testing (typically `gtk_list_layout`/
-    ///   `mac_list_layout`/`win_list_layout`'s return value) so paint
-    ///   and hit-test can never disagree.
+    /// - `rows_layout` must be the same [`ListViewLayout`] the caller
+    ///   uses for hit-testing (the list's own `Primitive::layout`) so
+    ///   paint and hit-test can never disagree.
     /// - `line_height` is one row's height in `surface`'s native units
     ///   (pixels on every current caller).
     /// - `nerd_fonts_enabled` selects `Icon::glyph` vs. `Icon::fallback`.
     /// - `supports_border` — see this module's doc for what it toggles.
-    /// - `supports_hscrollbar` — `false` on Windows only: `win_list_layout`
-    ///   never reserves a bottom row for an overflowing
-    ///   `ListView::max_content_width` (a real, tracked-separately gap —
-    ///   see `win::list`'s module doc, "Known gap: no horizontal
-    ///   scrollbar"), so painting one there without a reservation would
-    ///   overlap the last content row — a new (and wrong) visual, not a
-    ///   fix. `true` on GTK/macOS, which both already reserve the row.
+    /// - `supports_hscrollbar` — whether to paint a horizontal scrollbar
+    ///   for an overflowing `ListView::max_content_width`; the caller's
+    ///   layout must have reserved the bottom row for it.
     /// - `style` supplies [`Style::row_padding_x`], the horizontal inset
     ///   a row's leading content (chevron-less here, so its icon/text)
     ///   starts at — callers pass `&self.current_style` (GTK/macOS);
@@ -935,15 +1143,15 @@ pub(crate) mod native_surface_paint {
     ///   flush with [`ListView::selected_idx`]'s row bounds, on top of
     ///   whatever background that row already has. Separate from
     ///   [`ListView::has_focus`] (see that field's doc for why) — the
-    ///   caller passes `ring.is_focused(&list.id) &&
-    ///   ring.is_focus_visible()` here, not `list.has_focus`. `false`
+    ///   caller passes `tree.is_focused(&list.id, None) &&
+    ///   tree.is_focus_visible()` here, not `list.has_focus`. `false`
     ///   paints byte-for-byte what this function painted before the
     ///   ring existed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         list: &ListView,
         area: Rect,
-        list_layout: &ListViewLayout,
+        rows_layout: &ListViewLayout,
         line_height: f32,
         nerd_fonts_enabled: bool,
         supports_border: bool,
@@ -958,7 +1166,7 @@ pub(crate) mod native_surface_paint {
         paint_with_scroll_px(
             list,
             area,
-            list_layout,
+            rows_layout,
             line_height,
             nerd_fonts_enabled,
             supports_border,
@@ -975,10 +1183,8 @@ pub(crate) mod native_surface_paint {
 
     /// Like [`paint`], plus an explicit pixel-precise scroll position
     /// (`scroll_px`) that wins over [`ListView::scroll_offset`] for both
-    /// the rows (via `list_layout.visible_items`, already resolved
-    /// against `scroll_px` by whichever of
-    /// [`ListView::layout_with_scroll_px`]/`mac_list_layout_with_scroll_px`
-    /// built `list_layout`) and the vertical scrollbar thumb (resolved
+    /// the rows (via `rows_layout.visible_items`, already resolved
+    /// against `scroll_px` by [`ListView::layout_with_scroll_px`]) and the vertical scrollbar thumb (resolved
     /// here, via [`ListView::vscrollbar_with_scroll_px`]).
     ///
     /// `scroll_px: None` (what [`paint`] passes) is pixel-identical to
@@ -989,7 +1195,7 @@ pub(crate) mod native_surface_paint {
     pub(crate) fn paint_with_scroll_px(
         list: &ListView,
         area: Rect,
-        list_layout: &ListViewLayout,
+        rows_layout: &ListViewLayout,
         line_height: f32,
         nerd_fonts_enabled: bool,
         supports_border: bool,
@@ -1001,6 +1207,84 @@ pub(crate) mod native_surface_paint {
         pressed_idx: Option<usize>,
         focus_ring_visible: bool,
         scroll_px: Option<f32>,
+    ) {
+        paint_inner(
+            list,
+            area,
+            rows_layout,
+            line_height,
+            nerd_fonts_enabled,
+            supports_border,
+            supports_hscrollbar,
+            surface,
+            theme,
+            style,
+            hovered_idx,
+            pressed_idx,
+            focus_ring_visible,
+            scroll_px,
+            false,
+        )
+    }
+
+    /// [`paint_with_scroll_px`], plus `striped` — tint every other
+    /// non-selected, non-header row with [`Theme::row_alt_bg`] ("zebra
+    /// striping"). `striped: false` (what [`paint_with_scroll_px`]
+    /// passes) paints pixel-identically to it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_with_state(
+        list: &ListView,
+        area: Rect,
+        rows_layout: &ListViewLayout,
+        line_height: f32,
+        nerd_fonts_enabled: bool,
+        supports_border: bool,
+        supports_hscrollbar: bool,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        style: &Style,
+        hovered_idx: Option<usize>,
+        pressed_idx: Option<usize>,
+        focus_ring_visible: bool,
+        scroll_px: Option<f32>,
+        striped: bool,
+    ) {
+        paint_inner(
+            list,
+            area,
+            rows_layout,
+            line_height,
+            nerd_fonts_enabled,
+            supports_border,
+            supports_hscrollbar,
+            surface,
+            theme,
+            style,
+            hovered_idx,
+            pressed_idx,
+            focus_ring_visible,
+            scroll_px,
+            striped,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_inner(
+        list: &ListView,
+        area: Rect,
+        rows_layout: &ListViewLayout,
+        line_height: f32,
+        nerd_fonts_enabled: bool,
+        supports_border: bool,
+        supports_hscrollbar: bool,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        style: &Style,
+        hovered_idx: Option<usize>,
+        pressed_idx: Option<usize>,
+        focus_ring_visible: bool,
+        scroll_px: Option<f32>,
+        striped: bool,
     ) {
         if area.width <= 0.0 || area.height <= 0.0 {
             return;
@@ -1023,11 +1307,11 @@ pub(crate) mod native_surface_paint {
 
         let char_w = surface.surface_measure_text("M").0.max(1.0);
         let h_off_px = list.h_scroll as f32 * char_w;
-        let visible_px = (area.width - border_inset * 2.0).max(0.0);
-        let needs_hscrollbar = supports_hscrollbar
-            && list
-                .max_content_width
-                .is_some_and(|n| n as f32 * char_w > visible_px);
+        let hscrollbar = if supports_hscrollbar {
+            list.pixel_hscrollbar(area, border_inset, char_w, line_height)
+        } else {
+            None
+        };
 
         if title_overlay {
             if let Some(ref title) = list.title {
@@ -1047,7 +1331,7 @@ pub(crate) mod native_surface_paint {
                 );
             }
         } else if let (Some(title_bounds), Some(title)) =
-            (list_layout.title_bounds, list.title.as_ref())
+            (rows_layout.title_bounds, list.title.as_ref())
         {
             let tb = Rect::new(
                 area.x + title_bounds.x,
@@ -1089,7 +1373,7 @@ pub(crate) mod native_surface_paint {
         // before this fn existed.
         let items_clip_active = scroll_px.is_some();
         if items_clip_active {
-            let title_h = list_layout
+            let title_h = rows_layout
                 .title_bounds
                 .map(|b| b.y + b.height)
                 .unwrap_or(0.0);
@@ -1103,7 +1387,7 @@ pub(crate) mod native_surface_paint {
             ));
         }
 
-        for vis_item in &list_layout.visible_items {
+        for vis_item in &rows_layout.visible_items {
             let item = &list.items[vis_item.item_idx];
             let row_x = item_x_offset + vis_item.bounds.x;
             let row_y = item_y_offset + vis_item.bounds.y;
@@ -1118,10 +1402,21 @@ pub(crate) mod native_surface_paint {
                 Decoration::Header => theme.header_fg,
                 _ => theme.surface_fg,
             };
+            // Zebra stripe on the absolute item index (not the visible
+            // on-screen position), so a given row's shading survives
+            // scrolling, the same convention Finder/Explorer use — a
+            // header row is never striped, and selection takes priority
+            // over the stripe.
+            let is_striped_row = (striped || list.striped)
+                && !is_selected
+                && !matches!(item.decoration, Decoration::Header)
+                && vis_item.item_idx % 2 == 1;
             let row_bg = if is_selected {
                 theme.selected_bg
             } else if matches!(item.decoration, Decoration::Header) {
                 theme.header_bg
+            } else if is_striped_row {
+                theme.row_alt_bg(base_bg)
             } else {
                 base_bg
             };
@@ -1136,21 +1431,11 @@ pub(crate) mod native_surface_paint {
             let row_rect = Rect::new(row_x, row_y, row_w, row_h);
             surface.surface_fill_rect(row_rect, row_bg);
 
-            // Focus-visible ring: a square stroke flush with the
-            // selected row's own bounds, in `Theme::focus_ring_color`
-            // at `Style::focus_ring_width`. Unlike `Button`'s/
-            // `TextInput`'s ring, this one is not outset — adjacent
-            // rows have no gap between them, so an outset stroke would
-            // bleed into the row above/below. Gated on
-            // `focus_ring_visible`, not `list.has_focus` — see this
-            // fn's own doc and `ListView::has_focus`'s doc for why the
-            // two are kept separate.
+            // Gated on `focus_ring_visible`, not `list.has_focus` — see
+            // this fn's own doc and `ListView::has_focus`'s doc for why
+            // the two are kept separate.
             if is_selected && focus_ring_visible {
-                surface.surface_stroke_rect(
-                    row_rect,
-                    theme.focus_ring_color(),
-                    style.focus_ring_width,
-                );
+                row_stack::row_content_paint::paint_focus_ring(surface, row_rect, theme, style);
             }
 
             // Per-row clip: with h_scroll the cursor starts to the left
@@ -1182,45 +1467,14 @@ pub(crate) mod native_surface_paint {
             // boundary sits.
             let text_right_limit = row_x + row_w - detail_reserve - 4.0;
 
-            // A span that overflows `text_right_limit` is ellipsis-
-            // truncated (via the shared `fit_text_prefix`) rather than
-            // hard-clipped mid-glyph — see `Tree`'s identical treatment,
-            // the pattern every overflowing primitive now follows.
-            for span in &item.text.spans {
-                let remaining = text_right_limit - cursor_x;
-                if remaining <= 0.0 {
-                    break;
-                }
-                let span_fg = span.fg.unwrap_or(decoration_fg);
-                let (sw, sh) = surface.surface_measure_text_styled(&span.text, span.bold);
-                let (paint_text, paint_w, truncated) = if sw <= remaining {
-                    (span.text.clone(), sw, false)
-                } else {
-                    let (t, w) = crate::paint_surface::fit_text_prefix(
-                        surface, &span.text, span.bold, remaining,
-                    );
-                    (t, w, true)
-                };
-                if paint_w <= 0.0 {
-                    break;
-                }
-                if let Some(sbg) = span.bg {
-                    surface.surface_fill_rect(Rect::new(cursor_x, row_y, paint_w, row_h), sbg);
-                }
-                surface.surface_draw_text_run_styled(
-                    Rect::new(cursor_x, row_y + (row_h - sh) / 2.0, paint_w, sh),
-                    &paint_text,
-                    span_fg,
-                    span.bold,
-                    false,
-                    false,
-                    1.0,
-                );
-                cursor_x += paint_w;
-                if truncated {
-                    break;
-                }
-            }
+            row_stack::row_content_paint::paint_row_spans(
+                surface,
+                &item.text,
+                cursor_x,
+                text_right_limit,
+                (row_y, row_h),
+                decoration_fg,
+            );
 
             // Detail text is pinned to the visible viewport (does not
             // scroll with h_scroll) so it stays readable regardless of
@@ -1244,30 +1498,7 @@ pub(crate) mod native_surface_paint {
 
         // ── Horizontal scrollbar ──────────────────────────────────────
         // Painted after items so it overlays the bottom row's background.
-        if needs_hscrollbar {
-            let content_px = list.max_content_width.unwrap_or(0) as f32 * char_w;
-            let track_y = if list.bordered {
-                area.y + area.height - border_inset - line_height
-            } else {
-                area.y + area.height - line_height
-            };
-            let (track_x, track_w) = if list.bordered {
-                (
-                    area.x + border_inset,
-                    (area.width - 2.0 * border_inset).max(0.0),
-                )
-            } else {
-                (area.x, area.width)
-            };
-            let hsb_track = Rect::new(track_x, track_y, track_w, line_height);
-            let hsb = crate::primitives::scrollbar::Scrollbar::horizontal(
-                list.id,
-                hsb_track,
-                list.h_scroll as f32 * char_w,
-                content_px,
-                visible_px,
-                line_height,
-            );
+        if let Some(hsb) = hscrollbar {
             crate::primitives::scrollbar::native_surface_paint::paint(&hsb, surface, theme);
         }
 
@@ -1367,11 +1598,14 @@ pub(crate) mod native_surface_paint {
                 items: (0..n_items).map(|i| item(&format!("row {i}"))).collect(),
                 selected_idx: 0,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 has_focus: true,
                 bordered: false,
                 h_scroll: 0,
                 max_content_width: None,
                 show_v_scrollbar: true,
+                striped: false,
             }
         }
 
@@ -1419,6 +1653,90 @@ pub(crate) mod native_surface_paint {
                 "expected a fill at the v-scrollbar track {:?}, got fills: {:?}",
                 expected.track,
                 surface.fills
+            );
+        }
+
+        /// A headless, end-to-end proof that `focus_ring_visible` reflects
+        /// [`crate::focus::FocusTree`]'s real Tab-vs-click `:focus-visible`
+        /// convention — composed as `tree.is_focused(id, None) &&
+        /// tree.is_focus_visible()`, the bool a host passes here — and
+        /// that the painted stroke actually tracks it, not just a literal
+        /// `true`/`false` this test assigns itself.
+        #[test]
+        fn focused_list_row_paints_a_ring_after_tab_but_not_after_click() {
+            use crate::focus::FocusTree;
+
+            let id = WidgetId::new("sidebar:list");
+            let mut tree = FocusTree::new();
+            tree.sync_tab_order(&[(id, Rect::new(0.0, 0.0, 0.0, 0.0))]);
+            let theme = Theme::default();
+            let style = Style::default();
+            let list = ListView { id, ..vlist(1) };
+
+            let paint_and_count_strokes = |focus_ring_visible: bool| -> usize {
+                let layout = list.layout(AREA.width, AREA.height, 0.0, |_| {
+                    super::super::ListItemMeasure::new(LINE_HEIGHT)
+                });
+                let mut surface = RecordingSurface::default();
+                paint(
+                    &list,
+                    AREA,
+                    &layout,
+                    LINE_HEIGHT,
+                    false,
+                    true,
+                    true,
+                    &mut surface,
+                    &theme,
+                    &style,
+                    None,
+                    None,
+                    focus_ring_visible,
+                );
+                surface.strokes.len()
+            };
+
+            // Tab: `focus_next()` is the real keyboard-move path.
+            tree.focus_next();
+            let focus_ring_visible = tree.is_focused(&id, None) && tree.is_focus_visible();
+            assert!(
+                focus_ring_visible,
+                "a Tab-reached list must report focus-visible"
+            );
+            assert_eq!(
+                paint_and_count_strokes(focus_ring_visible),
+                1,
+                "a Tab-reached list's selected row must paint a ring"
+            );
+
+            // Click: `set_focus` re-focuses the same widget via the pointer path.
+            tree.set_focus(Some((id, None)));
+            let focus_ring_visible = tree.is_focused(&id, None) && tree.is_focus_visible();
+            assert!(
+                tree.is_focused(&id, None),
+                "the click did move focus to this list"
+            );
+            assert!(
+                !focus_ring_visible,
+                "a mouse click must suppress the list's focus-visible ring"
+            );
+            assert_eq!(
+                paint_and_count_strokes(focus_ring_visible),
+                0,
+                "a clicked list's selected row must paint no ring"
+            );
+
+            // Shift+Tab afterwards restores the ring.
+            tree.focus_prev();
+            let focus_ring_visible = tree.is_focused(&id, None) && tree.is_focus_visible();
+            assert!(
+                focus_ring_visible,
+                "a subsequent keyboard move restores focus-visible"
+            );
+            assert_eq!(
+                paint_and_count_strokes(focus_ring_visible),
+                1,
+                "Shift+Tab repaints the same ring Tab did"
             );
         }
 
@@ -2026,8 +2344,1744 @@ pub(crate) mod native_surface_paint {
     }
 }
 
+// ── `crate::primitive::Primitive` pilot ─────────────────────────────
+//
+// `paint`'s pixel-backend branch below needs `native_surface_paint`;
+// `paint_cells` needs the `tui` cell painter — each gated to whichever of
+// those a build actually has, same as those modules themselves.
+
+/// [`crate::primitive::Primitive::Layout`] for [`ListView`] — the
+/// list-local [`ListViewLayout`] paired with the absolute area it was
+/// laid out into and the resolved row-paint metrics
+/// [`crate::primitive::Primitive::paint`]'s fixed signature has no
+/// other way to carry (see that trait's module doc, "Design").
+///
+/// `#[non_exhaustive]`: backend-returned, never constructed by a
+/// consumer via struct literal, same convention as [`ListViewLayout`]
+/// itself.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ListViewPrimitiveLayout {
+    /// Absolute area [`ListView::layout`] was called with — `layout`'s
+    /// own `title_bounds`/`visible_items`/`hit_regions` are relative to
+    /// this rect's origin.
+    pub area: Rect,
+    /// Row height resolved from the [`crate::primitive::LayoutCtx`]
+    /// [`Primitive::layout`](crate::primitive::Primitive::layout) was
+    /// called with.
+    pub line_height: f32,
+    /// Nerd-Font toggle resolved the same way.
+    pub nerd_fonts_enabled: bool,
+    /// The list-local layout itself.
+    pub layout: ListViewLayout,
+    /// The frame width a [`ListView::bordered`] list keeps clear on every
+    /// edge: `1.0` on a pixel surface, where the painter strokes the
+    /// frame and [`Self::layout`]'s regions start inside it; `0.0` on a
+    /// cell grid and for an unbordered list.
+    pub border_inset: f32,
+    /// The vertical scrollbar, in absolute coordinates, exactly where the
+    /// painter draws it: the rightmost cell column on a cell grid, an
+    /// overlay track [`crate::Style::scrollbar_width`] wide on a pixel
+    /// surface. `None` when the items fit or `show_v_scrollbar` is off.
+    pub vscrollbar: Option<Scrollbar>,
+    /// [`Self::vscrollbar`]'s own resolved [`Primitive`] layout.
+    ///
+    /// [`Primitive`]: crate::primitive::Primitive
+    pub vscrollbar_layout: Option<crate::primitives::scrollbar::ScrollbarLayout>,
+    /// The horizontal scrollbar, in absolute coordinates, exactly where
+    /// the painter draws it: the bottom cell row on a cell grid, a
+    /// one-row track inside the frame on a pixel surface, measured in
+    /// the chrome font's `M` advance. `None` when the content fits or
+    /// [`ListView::max_content_width`] is unset.
+    pub hscrollbar: Option<Scrollbar>,
+    /// The band a windowed list ([`ListView::items_window`]) was laid out
+    /// through, `None` for an unwindowed one. [`Self::layout`]'s item
+    /// indices are relative to its band; [`Self::abs_item`] maps them
+    /// back. [`Self::vscrollbar`] is sized from the real extent.
+    pub window: Option<Box<crate::behaviour::row_window::WindowedLayout<ListView>>>,
+}
+
+impl ListViewPrimitiveLayout {
+    /// The absolute item index of [`Self::layout`]'s item `idx`.
+    pub fn abs_item(&self, idx: usize) -> usize {
+        match &self.window {
+            Some(w) => w.to_abs(idx),
+            None => idx,
+        }
+    }
+
+    /// The absolute scroll row on screen.
+    pub fn scroll_row(&self) -> usize {
+        self.abs_item(self.layout.resolved_scroll_offset)
+    }
+
+    /// How many rows one page of keyboard navigation moves.
+    pub fn page(&self) -> usize {
+        self.viewport_rows().max(1)
+    }
+
+    /// How many rows the viewport shows at once.
+    pub fn viewport_rows(&self) -> usize {
+        match &self.window {
+            Some(w) => w.viewport_rows,
+            None => self.layout.visible_items.len(),
+        }
+    }
+
+    /// Hit-test at an absolute `(x, y)` — subtracts [`Self::area`]'s
+    /// origin before delegating to [`Self::local_hit_test`].
+    pub fn hit_test(&self, x: f32, y: f32) -> ListViewHit {
+        self.local_hit_test(x - self.area.x, y - self.area.y)
+    }
+
+    /// Hit-test at a widget-local `(x, y)` (relative to [`Self::area`]'s
+    /// origin): steps inside [`Self::border_inset`] before delegating to
+    /// [`ListViewLayout::hit_test`], whose `hit_regions` start inside the
+    /// frame.
+    pub fn local_hit_test(&self, x: f32, y: f32) -> ListViewHit {
+        self.layout
+            .hit_test(x - self.border_inset, y - self.border_inset)
+    }
+
+    /// [`Self::local_hit_test`] with an item index mapped to the absolute
+    /// one ([`Self::abs_item`]).
+    pub fn hit_test_abs_local(&self, x: f32, y: f32) -> ListViewHit {
+        match self.local_hit_test(x, y) {
+            ListViewHit::Item(idx) => ListViewHit::Item(self.abs_item(idx)),
+            other => other,
+        }
+    }
+}
+
+/// The frame width a [`ListView::bordered`] list strokes on a pixel
+/// surface, kept clear of rows on every edge.
+const LIST_PIXEL_BORDER: f32 = 1.0;
+
+/// Corner radius of a [`ListView::bordered`] list's pixel frame and of
+/// the clip its content paints inside.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+const LIST_FRAME_RADIUS: f32 = 3.0;
+
+/// A named part of a [`ListView`], carried in a
+/// [`crate::interactive::SubTarget`] so the runtime reports hover and
+/// press per row.
+///
+/// Round-trips through [`Self::sub_target`]/[`Self::from_sub_target`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListViewSubPart {
+    /// A row. Index is into `ListView.items`.
+    Item(usize),
+    /// The vertical scrollbar.
+    Scrollbar,
+}
+
+impl ListViewSubPart {
+    /// This part's [`crate::interactive::SubTarget`]: the kind in the
+    /// high 32 bits, the item index in the low 32.
+    pub fn sub_target(self) -> crate::interactive::SubTarget {
+        let (kind, idx) = match self {
+            Self::Item(i) => (1u64, i as u64),
+            Self::Scrollbar => (2, 0),
+        };
+        crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
+    }
+
+    /// The part `sub` names, or `None` for a target this widget never
+    /// produces.
+    pub fn from_sub_target(sub: crate::interactive::SubTarget) -> Option<Self> {
+        let idx = (sub.0 & 0xffff_ffff) as usize;
+        match sub.0 >> 32 {
+            1 => Some(Self::Item(idx)),
+            2 => Some(Self::Scrollbar),
+            _ => None,
+        }
+    }
+
+    /// The item this part belongs to, if any.
+    pub fn item(self) -> Option<usize> {
+        match self {
+            Self::Item(i) => Some(i),
+            Self::Scrollbar => None,
+        }
+    }
+}
+
+/// The row a paint tints as hovered and as pressed.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+struct ListRowPointer {
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl ListView {
+    /// The runtime's hovered and pressed row for this list, falling back
+    /// to the caller's own [`crate::primitive::PaintState`].
+    fn row_pointer(&self, env: &crate::PaintEnv, band_start: usize) -> ListRowPointer {
+        let in_range = |i: usize| {
+            i.checked_sub(band_start)
+                .filter(|rel| *rel < self.items.len())
+        };
+        let row_of = |sub: Option<crate::interactive::SubTarget>| {
+            sub.and_then(ListViewSubPart::from_sub_target)
+                .and_then(ListViewSubPart::item)
+                .and_then(in_range)
+        };
+        ListRowPointer {
+            hovered: row_of(env.hovered_sub(&self.id)).or(env.state.hovered_idx()),
+            pressed: row_of(env.pressed_sub(&self.id)).or(env.state.pressed_idx()),
+        }
+    }
+}
+
+impl ListView {
+    /// The unwindowed layout at an explicit sub-row `scroll_px`.
+    fn layout_at(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+        scroll_px: Option<f32>,
+    ) -> ListViewPrimitiveLayout {
+        let size = (rect.width, rect.height);
+        let pixels = ctx.units() != crate::primitive::Units::Cells;
+        let border_inset = if pixels && self.bordered {
+            LIST_PIXEL_BORDER
+        } else {
+            0.0
+        };
+        let (layout, vscrollbar, hscrollbar) = if !pixels {
+            // The vertical scrollbar takes the column the resolver kept
+            // from the rows, above the horizontal scrollbar's row.
+            let layout = self.resolve_layout(ctx.units(), size, 1.0, 1.0, 0.0, scroll_px);
+            let hscrollbar = self.hscrollbar(rect, 1.0);
+            let hsb_h = if hscrollbar.is_some() { 1.0 } else { 0.0 };
+            let v_area = Rect::new(rect.x, rect.y, rect.width, (rect.height - hsb_h).max(0.0));
+            // A cell grid scrolls by whole rows.
+            let vscrollbar =
+                self.vscrollbar_with_scroll_px(v_area, 1.0, 1.0, scroll_px.map(f32::floor));
+            (layout, vscrollbar, hscrollbar)
+        } else {
+            // A bordered list's rows start inside the frame the painter
+            // strokes.
+            let layout = self.resolve_layout(
+                ctx.units(),
+                size,
+                ctx.line_height,
+                ctx.char_width,
+                border_inset,
+                scroll_px,
+            );
+            let vscrollbar = self.vscrollbar_with_scroll_px(
+                rect,
+                ctx.line_height,
+                ctx.style().scrollbar_width,
+                scroll_px,
+            );
+            let char_w = ctx.text_width("M", crate::FontRole::Chrome).max(1.0);
+            let hscrollbar = self.pixel_hscrollbar(rect, border_inset, char_w, ctx.line_height);
+            (layout, vscrollbar, hscrollbar)
+        };
+        let vscrollbar_layout = vscrollbar
+            .as_ref()
+            .map(|sb| crate::primitive::Primitive::layout(sb, ctx, sb.track));
+        ListViewPrimitiveLayout {
+            area: rect,
+            line_height: ctx.line_height,
+            nerd_fonts_enabled: ctx.nerd_fonts_enabled,
+            layout,
+            border_inset,
+            vscrollbar,
+            vscrollbar_layout,
+            hscrollbar,
+            window: None,
+        }
+    }
+
+    /// The layout of a windowed list: only the band of rows the viewport
+    /// shows is materialised (placeholders for rows outside the loaded
+    /// slice), laid out at offset `0`, with the scrollbar sized from the
+    /// real extent.
+    fn windowed_layout(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+        scroll_px: Option<f32>,
+        window: crate::behaviour::row_window::ItemsWindow,
+    ) -> ListViewPrimitiveLayout {
+        use crate::behaviour::row_window;
+        let cells = ctx.units() == crate::primitive::Units::Cells;
+        let row_h = if cells { 1.0 } else { ctx.line_height };
+        let (scroll, rem) = row_window::split_scroll_px(self.scroll_offset, scroll_px, row_h);
+        let rem = if cells { None } else { rem };
+        let loaded = self.items.len();
+        let total = window.row_count(loaded);
+        let band_rows = row_window::band_rows_for(rect.height, row_h);
+        let band = row_window::band(window, loaded, scroll, band_rows);
+        let placeholder = |_| ListItem {
+            text: StyledText::plain(""),
+            icon: None,
+            detail: None,
+            decoration: Decoration::default(),
+        };
+        let band_list = ListView {
+            items: row_window::materialise(&self.items, window, band, placeholder),
+            scroll_offset: 0,
+            // A selection outside the band matches no painted row.
+            selected_idx: band.relative(self.selected_idx).unwrap_or(band.len),
+            items_window: None,
+            scroll_px: None,
+            ..self.clone()
+        };
+        let probe = ListView {
+            items: (0..band_rows).map(placeholder).collect(),
+            ..band_list.clone()
+        };
+        let viewport_rows = probe.layout_at(ctx, rect, None).layout.visible_items.len();
+        let mut layout = band_list.layout_at(ctx, rect, rem);
+        let track_w = if cells {
+            1.0
+        } else {
+            ctx.style().scrollbar_width
+        };
+        let v_area = match (&layout.hscrollbar, cells) {
+            (Some(_), true) => Rect::new(rect.x, rect.y, rect.width, (rect.height - 1.0).max(0.0)),
+            _ => rect,
+        };
+        layout.vscrollbar =
+            self.vscrollbar_for_extent(v_area, row_h, track_w, rem, total, band.start);
+        layout.vscrollbar_layout = layout
+            .vscrollbar
+            .as_ref()
+            .map(|sb| crate::primitive::Primitive::layout(sb, ctx, sb.track));
+        layout.window = Some(Box::new(row_window::WindowedLayout {
+            band,
+            total,
+            loaded: (window.start, loaded),
+            scroll: band.start,
+            viewport_rows,
+            scroll_px: rem,
+            live: Box::new(band_list),
+        }));
+        layout
+    }
+}
+
+impl crate::primitive::Primitive for ListView {
+    type Layout = ListViewPrimitiveLayout;
+    type Event = ListViewEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// One line-height row per row of the real collection — what a
+    /// container sizing this list to its content gives it. No intrinsic
+    /// width.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let _ = avail;
+        crate::NaturalSize::new(
+            None,
+            Some(self.row_count() as f32 * ctx.line_height.max(1.0)),
+        )
+    }
+
+    /// Round-trips through [`crate::frame::OwnedContent::ListWidget`], so
+    /// a `ListView` reached through [`crate::frame::Surface::Widget`]
+    /// replays through [`crate::backend::DrawsPrimitives::draw_primitive`]
+    /// and hit-tests as [`crate::frame::FrameZone::Widget`] after capture,
+    /// exactly as it does live.
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::ListWidget(self.clone())
+    }
+
+    /// The list resolves through its own state first ([`ListView::live`]),
+    /// and a windowed one ([`ListView::items_window`]) lays out only the
+    /// band its viewport shows — see [`crate::behaviour::row_window`].
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+        let resolved = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            state
+                .and_then(|s| s.downcast_ref::<ListViewState>())
+                .map(|s| self.resolved(s))
+        });
+        let live = self.live_at(resolved);
+        // The paint state's `scroll_px` shifts the rows and the thumb
+        // exactly as the painters shift them, and wins over the
+        // descriptor's own.
+        let scroll_px = ctx.paint_state().scroll_px().or(live.scroll_px);
+        match live.items_window {
+            None => live.layout_at(ctx, rect, scroll_px),
+            Some(window) => live.windowed_layout(ctx, rect, scroll_px, window),
+        }
+    }
+
+    /// The shared pixel painter. A [`ListView::bordered`] list is clipped
+    /// to a rounded rect and its frame stroked in [`crate::Theme::border_fg`]
+    /// over the content, the 1px frame [`Self::layout`] insets the rows
+    /// from. Hover and press come from the runtime's pointer state for a
+    /// row ([`ListViewSubPart::Item`]), else from the caller's
+    /// [`crate::primitive::PaintState`], as do the focus ring, sub-row
+    /// scroll and stripes.
+    fn paint(
+        &self,
+        layout: &Self::Layout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let style = env.style();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            let bordered = layout.border_inset > 0.0;
+            if bordered {
+                surface.surface_push_rounded_clip(layout.area, LIST_FRAME_RADIUS);
+            }
+            let live = self.live(env.widget_state_as::<ListViewState>());
+            let (painted, band_start, snap) = list_paint_target(&live, layout, env.state);
+            let pointer = painted.row_pointer(env, band_start);
+            let paint_state: &dyn crate::primitive::PaintState = &snap;
+            native_surface_paint::paint_with_state(
+                painted,
+                layout.area,
+                &layout.layout,
+                layout.line_height,
+                layout.nerd_fonts_enabled,
+                /* supports_border */ bordered,
+                /* supports_hscrollbar */ true,
+                surface,
+                theme,
+                style,
+                pointer.hovered,
+                pointer.pressed,
+                paint_state.focus_ring_visible(),
+                paint_state.scroll_px(),
+                paint_state.striped(),
+            );
+            if layout.window.is_some() {
+                if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout)
+                {
+                    crate::primitive::Primitive::paint(sb, sb_layout, surface, env);
+                }
+            }
+            if bordered {
+                surface.surface_pop_clip();
+                let a = layout.area;
+                let half = layout.border_inset / 2.0;
+                surface.surface_stroke_rounded_rect(
+                    Rect::new(
+                        a.x + half,
+                        a.y + half,
+                        (a.width - layout.border_inset).max(0.0),
+                        (a.height - layout.border_inset).max(0.0),
+                    ),
+                    LIST_FRAME_RADIUS,
+                    theme.border_fg,
+                    layout.border_inset,
+                );
+            }
+        }
+        // A `tui`-only build has no `PaintSurface` to paint into at all
+        // (`PaintSurface`'s module doc, "Why TUI stays out") — `self`
+        // reaching the screen on TUI goes through `Self::paint_cells`
+        // instead, which `DrawsPrimitives::draw_primitive`'s default body
+        // calls in place of this method whenever `Backend::cell_surface`
+        // answers `Some`.
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, theme, style);
+        }
+    }
+
+    /// The cell-grid painter [`paint_cells::paint`], cutting an overlong
+    /// row by [`crate::Style::list_cell_overflow`] and honouring the
+    /// paint state's `scroll_px` and striping. A cell grid paints no
+    /// hover or press tint.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &Self::Layout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let live = self.live(env.widget_state_as::<ListViewState>());
+        let (painted, _, snap) = list_paint_target(&live, layout, env.state);
+        paint_cells::paint(
+            cells,
+            layout.area,
+            painted,
+            env.theme(),
+            layout.nerd_fonts_enabled,
+            crate::primitive::PaintState::scroll_px(&snap),
+            env.state.striped(),
+            env.style().list_cell_overflow,
+        );
+        if layout.window.is_some() {
+            if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
+                crate::primitive::Primitive::paint_cells(sb, sb_layout, cells, env);
+            }
+        }
+    }
+}
+
+/// What a list paints for `layout`: the band descriptor of a windowed
+/// list (with the band's first absolute row, to rebase hover and press
+/// onto it) or `live` itself, and the paint state carrying the sub-row
+/// scroll it paints at.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+fn list_paint_target<'a>(
+    live: &'a ListView,
+    layout: &'a ListViewPrimitiveLayout,
+    state: &dyn crate::primitive::PaintState,
+) -> (&'a ListView, usize, crate::primitive::PaintStateSnapshot) {
+    match &layout.window {
+        Some(w) => (
+            w.live.as_ref(),
+            w.band.start,
+            crate::behaviour::row_window::band_paint_state(state, w.band, w.scroll_px),
+        ),
+        None => {
+            let snap = crate::primitive::PaintStateSnapshot::of(state);
+            let snap = crate::primitive::PaintStateSnapshot {
+                scroll_px: snap.scroll_px.or(live.scroll_px),
+                ..snap
+            };
+            (live, 0, snap)
+        }
+    }
+}
+
+#[cfg(feature = "tui")]
+pub(crate) mod paint_cells;
+
+// ── Interactive: keyboard nav + mouse click ─────────────────────────
+//
+// `ListView` stays purely declarative (see this module's own doc): every
+// navigation/selection method below computes the *new* `selected_idx`
+// from `self`'s current one and reports it via `ListViewEvent` rather
+// than mutating anything in place — the app applies the event onto its
+// own `ListView` before the next frame, the same contract
+// `ListViewEvent`'s own doc already promises.
+//
+// `ListViewState` holds only the one piece of interaction state
+// `ListView`'s descriptor has no field for: the multi-selection set
+// beyond `selected_idx`, plus the anchor a Shift range-extension grows
+// from — see [`SelectionGesture`]'s own doc for why a row-oriented
+// widget needs a host-tracked anchor instead of deriving one per event.
+
+impl WidgetAction for ListViewEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::List(id, self)
+    }
+}
+
+/// [`Interactive::State`] for [`ListView`] — see this section's module
+/// doc for why it carries only the multi-selection set, its anchor and
+/// its keyboard cursor.
+///
+/// `#[non_exhaustive]`: a future field add here (e.g. an in-progress
+/// drag anchor) is additive, same convention as [`ListViewLayout`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListViewState {
+    /// The multi-selection set and the anchor a Shift range-extension
+    /// grows from — the shared row-widget selection engine `TreeView` and
+    /// `DataTable` keep too. Both stay empty until the first gesture,
+    /// which seeds them from the cursor row rather than from row `0`.
+    pub selection: crate::types::SelectionCore,
+    /// The row the last keyboard/mouse move actually landed on,
+    /// independent of whatever `ListView::selected_idx` the app echoes
+    /// back next frame (which, for a `SelectionSet`, may only carry
+    /// `indices.first()`). `None` until the first move, at which point
+    /// it falls back to `ListView::selected_idx`.
+    pub cursor: Option<usize>,
+    /// The `selected_idx` [`ListView::current_idx`] expects the app to
+    /// echo back after the move that produced [`Self::cursor`] — for a
+    /// `SelectionSet`, that is `indices.first()`, since that is all a
+    /// plain `selected_idx` field can carry. As long as the next frame's
+    /// `ListView::selected_idx` still matches this, `cursor` reflects a
+    /// move the app accepted and stays authoritative; a mismatch means
+    /// the app set `selected_idx` itself (a programmatic jump), so the
+    /// descriptor wins per the controlled-mode contract and `cursor`
+    /// resyncs to it. `None` until the first move.
+    pub cursor_echo: Option<usize>,
+    /// The descriptor `selected_idx` the last move was made against —
+    /// see [`crate::behaviour::row_window::HostLatch`]. A descriptor that
+    /// still says this (an app that never echoes a move), or says
+    /// [`Self::cursor_echo`] (an app that echoed it), leaves
+    /// [`Self::cursor`] in charge.
+    pub selected: crate::behaviour::row_window::HostLatch<usize>,
+    /// The scroll row the last move or scroll landed on, against the
+    /// descriptor's `scroll_offset`.
+    pub scroll: crate::behaviour::row_window::HostLatch<usize>,
+    /// An in-progress scrollbar thumb drag.
+    pub thumb: Option<crate::primitives::scrollbar::ThumbDrag>,
+    /// Repeat suppression for a windowed list's
+    /// [`crate::UiEvent::RowsRequested`].
+    pub rows_requested: crate::behaviour::row_window::RowsRequestLatch,
+    /// The descriptor `selected_idx` the last [`Interactive::settle`]
+    /// saw: a new one is the app moving the selection, which scrolls it
+    /// into view.
+    ///
+    /// [`Interactive::settle`]: crate::interactive::Interactive::settle
+    pub followed_selection: Option<usize>,
+}
+
+impl ListView {
+    /// The row the next navigation/extension computes relative to:
+    /// `state.cursor` when `self.selected_idx` still matches
+    /// [`ListViewState::cursor_echo`] (the app accepted the widget's
+    /// last move), falling back to `self.selected_idx` (clamped into
+    /// `self.items`) otherwise — either because no move has happened
+    /// yet, or because the app set `selected_idx` itself since, which
+    /// the controlled-mode contract ("if the descriptor's selection
+    /// field is set, it wins") requires this to trust over a stale
+    /// `cursor`.
+    fn current_idx(&self, state: &ListViewState) -> usize {
+        let last = self.row_count().saturating_sub(1);
+        self.resolved(state).0.min(last)
+    }
+
+    /// How many rows the real collection has: the window's total when
+    /// [`Self::items_window`] is set, else [`Self::items`]' length.
+    pub fn row_count(&self) -> usize {
+        match self.items_window {
+            Some(w) => w.row_count(self.items.len()),
+            None => self.items.len(),
+        }
+    }
+
+    /// How Ctrl/Cmd and Shift grow this list's selection: always a
+    /// multi-selection, except over a windowed list, whose selection set
+    /// could span the whole (unbounded) collection.
+    fn selection_mode(&self) -> SelectionMode {
+        match self.items_window {
+            Some(_) => SelectionMode::Single,
+            None => SelectionMode::Multi,
+        }
+    }
+
+    /// The `(selected_idx, scroll_offset)` `state` resolves this
+    /// descriptor to: the widget's own cursor and scroll while the
+    /// descriptor still says what it said when the widget last moved (or
+    /// echoes that move back), the descriptor's otherwise.
+    fn resolved(&self, state: &ListViewState) -> (usize, usize) {
+        let desc = self.selected_idx;
+        let selected = match state.cursor {
+            Some(cursor)
+                if state.selected.seen() == Some(&desc) || state.cursor_echo == Some(desc) =>
+            {
+                cursor
+            }
+            _ => desc,
+        };
+        (selected, state.scroll.get(&self.scroll_offset))
+    }
+
+    /// This list with `state`'s resolved selection and scroll applied —
+    /// the descriptor it lays out and paints as.
+    pub fn live(&self, state: Option<&ListViewState>) -> std::borrow::Cow<'_, Self> {
+        self.live_at(state.map(|s| self.resolved(s)))
+    }
+
+    fn live_at(&self, resolved: Option<(usize, usize)>) -> std::borrow::Cow<'_, Self> {
+        match resolved {
+            Some((selected_idx, scroll_offset))
+                if (selected_idx, scroll_offset) != (self.selected_idx, self.scroll_offset) =>
+            {
+                std::borrow::Cow::Owned(Self {
+                    selected_idx,
+                    scroll_offset,
+                    ..self.clone()
+                })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// Latch a cursor move to `target` and scroll it into view.
+    fn record_move(
+        &self,
+        state: &mut ListViewState,
+        target: usize,
+        layout: &ListViewPrimitiveLayout,
+    ) {
+        state.cursor = Some(target);
+        state.selected.set(&self.selected_idx, target);
+        let scroll = layout.scroll_row();
+        let visible = crate::behaviour::scroll::ensure_visible(scroll, layout.page(), target);
+        if visible != scroll {
+            state.scroll.set(&self.scroll_offset, visible);
+        }
+    }
+
+    /// Latch a scroll to `target` (clamped to the last full page) and
+    /// report it as [`crate::UiEvent::ScrollOffsetChanged`], the list's
+    /// scroll event.
+    fn scroll_to(
+        &self,
+        state: &mut ListViewState,
+        layout: &ListViewPrimitiveLayout,
+        target: usize,
+        cx: &mut EventCx,
+    ) -> Handled<ListViewEvent> {
+        let max = self.row_count().saturating_sub(layout.viewport_rows());
+        let target = target.min(max);
+        if target != layout.scroll_row() {
+            state.scroll.set(&self.scroll_offset, target);
+            cx.emit(crate::UiEvent::ScrollOffsetChanged {
+                widget: self.id,
+                new_offset: target,
+            });
+        }
+        Handled::Consumed
+    }
+
+    /// Left press on the vertical scrollbar: the thumb starts a captured
+    /// drag, either side of it pages.
+    fn handle_scrollbar_press(
+        &self,
+        state: &mut ListViewState,
+        sb: &Scrollbar,
+        y: f32,
+        layout: &ListViewPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<ListViewEvent> {
+        use crate::primitives::scrollbar::{PressZone, ThumbDrag};
+        cx.request_focus(None);
+        let scroll = layout.scroll_row();
+        let max = self.row_count().saturating_sub(layout.viewport_rows());
+        match sb.press_zone(y) {
+            PressZone::Thumb => {
+                state.thumb = Some(ThumbDrag::begin(y, scroll as f32, sb.travel(), max as f32));
+                cx.capture_pointer();
+                Handled::Consumed
+            }
+            PressZone::Before => {
+                self.scroll_to(state, layout, scroll.saturating_sub(layout.page()), cx)
+            }
+            PressZone::After => self.scroll_to(state, layout, scroll + layout.page(), cx),
+        }
+    }
+
+    /// Build the `Handled::Event` that moves the selection to `target`
+    /// (already clamped into `self.items`), honouring `extend` (Shift
+    /// held) the same way a click's own [`SelectionGesture`] does: a
+    /// plain move collapses to a single-row `SelectionChanged` and
+    /// re-anchors there; an extending move grows the selection as a
+    /// `Range` gesture from its anchor (seeded from [`Self::current_idx`]
+    /// the first time an extension starts, not reset on every subsequent
+    /// one) and reports the full set via `SelectionSet`. Either way, `state.cursor` is updated to
+    /// `target` so the *next* call keeps extending from where this one
+    /// left off, even though the app's own echoed `selected_idx` may not
+    /// track that.
+    fn navigate(
+        &self,
+        state: &mut ListViewState,
+        target: usize,
+        extend: bool,
+        layout: &ListViewPrimitiveLayout,
+    ) -> Handled<ListViewEvent> {
+        if self.row_count() == 0 {
+            return Handled::Ignored;
+        }
+        let current = self.current_idx(state);
+        self.record_move(state, target, layout);
+        // A windowed list's selection set could span the whole collection,
+        // so an extending move over one reports only the cursor move.
+        if extend && self.items_window.is_none() {
+            let indices =
+                state
+                    .selection
+                    .on_gesture(Some(current), target, SelectionGesture::Range);
+            state.cursor_echo = indices.first().copied();
+            Handled::Event(ListViewEvent::SelectionSet { indices })
+        } else {
+            state
+                .selection
+                .on_gesture(Some(current), target, SelectionGesture::Replace);
+            state.cursor_echo = Some(target);
+            Handled::Event(ListViewEvent::SelectionChanged { idx: target })
+        }
+    }
+
+    /// Dispatch one idle (no active gesture) keystroke: `j`/Down and
+    /// `k`/Up move the selection by one row, Home/End jump to either
+    /// edge, Page Up/Down move by one viewport page (`layout.visible_items`'s
+    /// length, floored at one row), Enter activates the current
+    /// selection, and every other key is reported to the app via
+    /// [`EventCx::emit`] as the raw [`ListViewEvent::KeyPressed`] an app
+    /// may bind its own hotkeys to, then declared [`Handled::Ignored`]
+    /// rather than claimed — see that variant's own doc, and
+    /// [`Interactive::handle`]'s own doc for why an unclaimed key must
+    /// still bubble (Tab/Shift+Tab focus-cycling, Escape, and anything
+    /// else a later dispatch step owns).
+    fn handle_key(
+        &self,
+        state: &mut ListViewState,
+        key: &Key,
+        modifiers: &Modifiers,
+        layout: &ListViewPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<ListViewEvent> {
+        use crate::behaviour::nav::{FlatNav, NavKey};
+        let extend = modifiers.shift;
+        let page = layout.page();
+        let no_accel = !(modifiers.ctrl || modifiers.alt || modifiers.cmd);
+        let nav = match key {
+            Key::Named(NamedKey::Down) => Some(NavKey::Down),
+            Key::Char('j') if no_accel => Some(NavKey::Down),
+            Key::Named(NamedKey::Up) => Some(NavKey::Up),
+            Key::Char('k') if no_accel => Some(NavKey::Up),
+            Key::Named(NamedKey::Home) => Some(NavKey::Home),
+            Key::Named(NamedKey::End) => Some(NavKey::End),
+            Key::Named(NamedKey::PageDown) => Some(NavKey::PageDown(page)),
+            Key::Named(NamedKey::PageUp) => Some(NavKey::PageUp(page)),
+            _ => None,
+        };
+        if let Some(nav) = nav {
+            let current = Some(self.current_idx(state));
+            return match FlatNav::mv_all(self.row_count(), current, nav, false) {
+                Some(target) => self.navigate(state, target, extend, layout),
+                None => Handled::Ignored,
+            };
+        }
+        let cursor = (self.row_count() > 0).then(|| self.current_idx(state));
+        if let Some(indices) = state.selection.key(
+            self.selection_mode(),
+            key,
+            *modifiers,
+            cursor,
+            self.items.len(),
+        ) {
+            return Handled::Event(ListViewEvent::SelectionSet { indices });
+        }
+        match key {
+            Key::Named(NamedKey::Enter) | Key::Char(' ') => {
+                if self.row_count() == 0 {
+                    Handled::Ignored
+                } else {
+                    Handled::Event(ListViewEvent::ItemActivated {
+                        idx: self.current_idx(state),
+                    })
+                }
+            }
+            _ => {
+                cx.emit(
+                    ListViewEvent::KeyPressed {
+                        key: key_to_event_string(key),
+                        modifiers: *modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
+                Handled::Ignored
+            }
+        }
+    }
+
+    /// `PointerKind::Down(button)` at absolute `position` — hit-tests it
+    /// and resolves the press on the item it landed on through
+    /// [`crate::SelectionCore::press`]: a left press selects it (Ctrl/Cmd
+    /// and Shift grow a multi-selection, per [`Self::selection_mode`]), a
+    /// right press asks for its context menu, any other button reports
+    /// [`ListViewEvent::ItemClicked`]. A left press on the title row
+    /// requests focus (so clicking a bordered list's header still focuses
+    /// it) but is otherwise non-actionable, per [`ListViewHit`]'s own doc;
+    /// a hit on the empty tail below the last item is ignored outright.
+    fn handle_mouse_down(
+        &self,
+        state: &mut ListViewState,
+        position: Point,
+        button: MouseButton,
+        mods: &Modifiers,
+        layout: &ListViewPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<ListViewEvent> {
+        let left = button == MouseButton::Left;
+        let hit = layout.hit_test_abs_local(position.x - layout.area.x, position.y - layout.area.y);
+        let idx = match hit {
+            ListViewHit::Item(idx) => idx,
+            ListViewHit::Title if left => {
+                cx.request_focus(None);
+                return Handled::Ignored;
+            }
+            ListViewHit::Title | ListViewHit::Empty => return Handled::Ignored,
+        };
+        if !left {
+            let press = state
+                .selection
+                .press(self.selection_mode(), None, idx, button, *mods);
+            return Handled::Event(ListViewEvent::from_row_press(press, idx, *mods, position));
+        }
+        cx.request_focus(None);
+        let current = self.current_idx(state);
+        let press = state
+            .selection
+            .press(self.selection_mode(), Some(current), idx, button, *mods);
+        self.record_move(state, idx, layout);
+        state.cursor_echo = match &press {
+            crate::RowPress::Set(indices) => indices.first().copied(),
+            _ => Some(idx),
+        };
+        Handled::Event(ListViewEvent::from_row_press(press, idx, *mods, position))
+    }
+}
+
+/// Canonical key string for a widget's `KeyPressed` event — a printable
+/// character as itself, a named key in [`NamedKey::name`]'s spelling — so
+/// every widget and backend reports the same key the same way.
+pub(crate) fn key_to_event_string(key: &Key) -> String {
+    match key {
+        Key::Char(c) => c.to_string(),
+        Key::Named(named) => named.name().into_owned(),
+    }
+}
+
+impl Interactive for ListView {
+    type State = ListViewState;
+    type Action = ListViewEvent;
+
+    const SCROLLS_OWN_ROWS: bool = true;
+
+    /// One focus stop as a whole — a flat list navigates internally via
+    /// arrow/`j`/`k` keys inside [`Self::handle`]'s own dispatch rather
+    /// than declaring a [`FocusSpec::Children`] stop per row (which,
+    /// per that variant's own doc, collapses to a single Tab stop
+    /// anyway once a host walks it). `FocusSpec::None` for an empty
+    /// list — there is no row for a selection to land on.
+    fn focus(&self) -> FocusSpec {
+        if self.row_count() == 0 {
+            FocusSpec::None
+        } else {
+            FocusSpec::Stop
+        }
+    }
+
+    /// Every visible row as [`ListViewSubPart::Item`] and the vertical
+    /// scrollbar as [`ListViewSubPart::Scrollbar`], widget-local, so the
+    /// runtime's hover and press name the row under the pointer.
+    fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        let inset = layout.border_inset;
+        let mut out: Vec<(Rect, crate::interactive::SubTarget)> = layout
+            .layout
+            .visible_items
+            .iter()
+            .map(|v| {
+                (
+                    Rect::new(
+                        v.bounds.x + inset,
+                        v.bounds.y + inset,
+                        v.bounds.width,
+                        v.bounds.height,
+                    ),
+                    ListViewSubPart::Item(layout.abs_item(v.item_idx)).sub_target(),
+                )
+            })
+            .collect();
+        if let Some(sb) = &layout.vscrollbar {
+            out.push((
+                Rect::new(
+                    sb.track.x - layout.area.x,
+                    sb.track.y - layout.area.y,
+                    sb.track.width,
+                    sb.track.height,
+                ),
+                ListViewSubPart::Scrollbar.sub_target(),
+            ));
+        }
+        out
+    }
+
+    fn handle(
+        &self,
+        state: &mut ListViewState,
+        event: &RoutedEvent,
+        layout: &Self::Layout,
+        cx: &mut EventCx,
+    ) -> Handled<ListViewEvent> {
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(button),
+                local,
+                mods,
+                ..
+            } => {
+                let (x, y) = (layout.area.x + local.x, layout.area.y + local.y);
+                let position = Point::new(x, y);
+                if let Some(sb) = layout
+                    .vscrollbar
+                    .as_ref()
+                    .filter(|sb| sb.track.contains(position))
+                {
+                    if *button != MouseButton::Left {
+                        return Handled::Ignored;
+                    }
+                    return self.handle_scrollbar_press(state, &sb.clone(), y, layout, cx);
+                }
+                self.handle_mouse_down(state, position, *button, mods, layout, cx)
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                ..
+            } if state.thumb.is_some() => {
+                let y = layout.area.y + local.y;
+                match state.thumb.and_then(|drag| drag.offset_at(y)) {
+                    Some(offset) => self.scroll_to(state, layout, offset.round() as usize, cx),
+                    None => Handled::Consumed,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(MouseButton::Left),
+                ..
+            } if state.thumb.is_some() => {
+                state.thumb = None;
+                cx.release_pointer();
+                Handled::Consumed
+            }
+            RoutedEvent::Wheel { dy, .. } => {
+                match crate::primitives::scrollbar::wheel_row_delta(*dy, 1.0) {
+                    0 => Handled::Ignored,
+                    rows => {
+                        let scroll = layout.scroll_row();
+                        let target = if rows < 0 {
+                            scroll.saturating_sub(rows.unsigned_abs())
+                        } else {
+                            scroll.saturating_add(rows as usize)
+                        };
+                        // A wheel that cannot move the list bubbles to an
+                        // enclosing scroller.
+                        let max = self.row_count().saturating_sub(layout.viewport_rows());
+                        if target.min(max) == scroll {
+                            Handled::Ignored
+                        } else {
+                            self.scroll_to(state, layout, target, cx)
+                        }
+                    }
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(MouseButton::Left),
+                local,
+                ..
+            } => match layout.hit_test_abs_local(local.x, local.y) {
+                ListViewHit::Item(idx) => Handled::Event(ListViewEvent::ItemDoubleClicked { idx }),
+                _ => Handled::Ignored,
+            },
+            RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
+                self.handle_key(state, key, modifiers, layout, cx)
+            }
+            // `A11yAction` carries no row index — unlike `route_list_action`,
+            // which recovers one from the `A11yTree` owner key's
+            // `"item.{idx}"` encoding, there is no sub-target in
+            // `RoutedEvent::Action` to address a specific row through this
+            // generic `Surface::Widget` seam. `Click` is the one action
+            // meaningful without one: activate whichever row
+            // `Self::current_idx` already tracks, the same row Enter
+            // activates — the assistive-technology default-action
+            // convention and the keyboard convention land on the same
+            // `UiEvent` by construction. `ScrollIntoView` stays unrouted for
+            // the same reason `a11y::action::route_action`'s own arm
+            // documents: no generic "scroll to bounds" `UiEvent` exists yet.
+            RoutedEvent::Action(A11yAction::Click) => {
+                if self.row_count() == 0 {
+                    Handled::Ignored
+                } else {
+                    Handled::Event(ListViewEvent::ItemActivated {
+                        idx: self.current_idx(state),
+                    })
+                }
+            }
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// A selection the app moved (a new descriptor `selected_idx`) that
+    /// lies outside the viewport scrolls into view, the way a selection
+    /// the list's own keys moved does — so an app that owns the selection
+    /// but leaves the scroll to the list keeps its selection visible.
+    fn settle(&self, state: &mut ListViewState, layout: &ListViewPrimitiveLayout) -> bool {
+        if state.followed_selection == Some(self.selected_idx) {
+            return false;
+        }
+        state.followed_selection = Some(self.selected_idx);
+        let (selected, _) = self.resolved(state);
+        if selected != self.selected_idx || selected >= self.row_count() {
+            return false;
+        }
+        state
+            .scroll
+            .follow_selection(self.scroll_offset, layout.viewport_rows(), selected)
+    }
+
+    /// A windowed list asks for the rows around its viewport once it
+    /// scrolls outside the loaded slice — see
+    /// [`crate::behaviour::row_window::RowsRequestLatch`].
+    fn data_requested(
+        &self,
+        state: &mut ListViewState,
+        layout: &ListViewPrimitiveLayout,
+    ) -> Option<crate::UiEvent> {
+        let window = layout.window.as_ref()?;
+        state.rows_requested.request(
+            self.id,
+            window.window(),
+            window.loaded.1,
+            window.scroll,
+            window.viewport_rows,
+        )
+    }
+
+    /// This widget scrolled so `row` is its first visible row.
+    fn scrolled_to_row(&self, row: usize) -> Option<Self> {
+        Some(Self {
+            scroll_offset: row,
+            ..self.clone()
+        })
+    }
+
+    fn state_summary(&self, state: &ListViewState) -> crate::interactive::StateSummary {
+        let (selected, scroll) = self.resolved(state);
+        crate::interactive::StateSummary::scroll(scroll).with_selected_idx(Some(selected))
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )
+))]
+mod interactive_tests {
+    use super::*;
+    use crate::event::{Key, NamedKey, Point};
+    use crate::interactive::EventHost;
+    use crate::primitive::{LayoutCtx, Primitive, Units};
+    use crate::PointerShape;
+
+    /// Minimal [`EventHost`] mock: records every call so a test can
+    /// assert on what [`Interactive::handle`] asked for, the same
+    /// shape `interactive`'s own module tests use.
+    #[derive(Debug, Default)]
+    struct MockHost {
+        focus_requests: Vec<Option<crate::interactive::SubTarget>>,
+        emitted: Vec<crate::UiEvent>,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<crate::interactive::SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, sub: Option<crate::interactive::SubTarget>) {
+            self.focus_requests.push(sub);
+        }
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, _cursor: PointerShape) {}
+        fn request_redraw(&mut self) {}
+        fn emit(&mut self, event: crate::UiEvent) {
+            self.emitted.push(event);
+        }
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    fn list(items: usize, selected_idx: usize) -> ListView {
+        ListView {
+            id: WidgetId::new("list:test"),
+            title: None,
+            items: (0..items)
+                .map(|i| ListItem {
+                    text: StyledText::plain(format!("item {i}")),
+                    icon: None,
+                    detail: None,
+                    decoration: Decoration::Normal,
+                })
+                .collect(),
+            selected_idx,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn cell_layout_vscrollbar_is_the_column_paint_cells_draws() {
+        let mut l = list(30, 0);
+        l.show_v_scrollbar = true;
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let rect = Rect::new(2.0, 1.0, 20.0, 10.0);
+        let layout = Primitive::layout(&l, &ctx, rect);
+        let sb = layout.vscrollbar.clone().expect("30 rows overflow 10");
+        assert_eq!(sb.track, Rect::new(21.0, 1.0, 1.0, 10.0));
+        assert!(
+            layout
+                .layout
+                .visible_items
+                .iter()
+                .all(|r| r.bounds.width <= 19.0),
+            "rows give up the scrollbar column"
+        );
+
+        let area = ratatui::layout::Rect::new(0, 0, 24, 12);
+        let theme = crate::Theme::default();
+        let style = crate::Style::default();
+        let mut painted = ratatui::buffer::Buffer::empty(area);
+        Primitive::paint_cells(
+            &l,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut painted),
+            &crate::PaintEnv::new(&theme, &style),
+        );
+        let mut alone = ratatui::buffer::Buffer::empty(area);
+        crate::primitives::scrollbar::cell_paint::paint(
+            &crate::primitives::scrollbar::ScrollbarLayout::resolve(&sb, sb.track),
+            &mut crate::tui::BufferCellSurface::new(&mut alone),
+            &theme,
+            theme.background,
+        );
+        for y in 1..11u16 {
+            assert_eq!(
+                painted[(21, y)].symbol(),
+                alone[(21, y)].symbol(),
+                "row {y} of the scrollbar column"
+            );
+        }
+
+        l.items.truncate(3);
+        assert_eq!(Primitive::layout(&l, &ctx, rect).vscrollbar, None);
+    }
+
+    fn layout_for(list: &ListView) -> ListViewPrimitiveLayout {
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        Primitive::layout(list, &ctx, Rect::new(0.0, 0.0, 20.0, 10.0))
+    }
+
+    /// A selection the app moves below the viewport scrolls into view
+    /// through `settle`, once per new selection; a scroll the app pins on
+    /// its first frame stands.
+    #[test]
+    fn settle_scrolls_a_selection_the_app_moved_into_view_once() {
+        let list = list(100, 60);
+        let mut state = ListViewState::default();
+        let layout = layout_for(&list);
+        assert!(Interactive::settle(&list, &mut state, &layout));
+        let scroll = list.live(Some(&state)).scroll_offset;
+        let rows = layout.viewport_rows();
+        assert!(scroll <= 60 && 60 < scroll + rows, "{scroll}");
+        assert!(!Interactive::settle(&list, &mut state, &layout));
+
+        let mut pinned = list.clone();
+        pinned.scroll_offset = 5;
+        let mut state = ListViewState::default();
+        let layout = layout_for(&pinned);
+        assert!(!Interactive::settle(&pinned, &mut state, &layout));
+        assert_eq!(pinned.live(Some(&state)).scroll_offset, 5);
+    }
+
+    fn key(named: NamedKey) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key: Key::Named(named),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        })
+    }
+
+    fn key_with_mods(named: NamedKey, modifiers: Modifiers) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key: Key::Named(named),
+            modifiers,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn empty_list_has_no_focus_stop() {
+        assert_eq!(list(0, 0).focus(), FocusSpec::None);
+    }
+
+    #[test]
+    fn non_empty_list_is_one_focus_stop() {
+        assert_eq!(list(3, 0).focus(), FocusSpec::Stop);
+    }
+
+    #[test]
+    fn down_arrow_moves_the_selection_by_one() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let outcome = l.handle(&mut state, &key(NamedKey::Down), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionChanged { idx: 1 })
+        );
+    }
+
+    #[test]
+    fn up_arrow_at_the_top_row_stays_put() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let outcome = l.handle(&mut state, &key(NamedKey::Up), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionChanged { idx: 0 })
+        );
+    }
+
+    #[test]
+    fn end_jumps_to_the_last_row_and_home_back_to_the_first() {
+        let l = list(5, 1);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let outcome = l.handle(&mut state, &key(NamedKey::End), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionChanged { idx: 4 })
+        );
+
+        let outcome = l.handle(&mut state, &key(NamedKey::Home), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionChanged { idx: 0 })
+        );
+    }
+
+    #[test]
+    fn enter_activates_the_current_selection() {
+        let l = list(3, 2);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let outcome = l.handle(&mut state, &key(NamedKey::Enter), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::ItemActivated { idx: 2 })
+        );
+    }
+
+    #[test]
+    fn enter_on_an_empty_list_is_ignored() {
+        let l = list(0, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let outcome = l.handle(&mut state, &key(NamedKey::Enter), &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    #[test]
+    fn shift_down_extends_the_selection_into_a_selection_set() {
+        let l = list(5, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let outcome = l.handle(
+            &mut state,
+            &key_with_mods(NamedKey::Down, shift),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionSet {
+                indices: vec![0, 1]
+            })
+        );
+    }
+
+    /// Regression: a second consecutive Shift+Down must keep growing the
+    /// range from where the first one left off (`state.cursor`), not
+    /// re-derive the target from `ListView::selected_idx` — which, after
+    /// a `SelectionSet`, an app may only echo back as
+    /// `indices.first()` (as this driver app does), collapsing every
+    /// extension back to the same two rows forever.
+    #[test]
+    fn consecutive_shift_downs_keep_growing_the_range() {
+        let mut l = list(5, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        {
+            let mut cx = EventCx::new(l.id, &mut host);
+            let outcome = l.handle(
+                &mut state,
+                &key_with_mods(NamedKey::Down, shift),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(
+                outcome,
+                Handled::Event(ListViewEvent::SelectionSet {
+                    indices: vec![0, 1]
+                })
+            );
+        }
+        // The app echoes back only `indices.first()`, same as
+        // `tests/list_interactive_driver.rs`'s own `SelectionSet` arm.
+        l.selected_idx = 0;
+
+        let mut cx = EventCx::new(l.id, &mut host);
+        let outcome = l.handle(
+            &mut state,
+            &key_with_mods(NamedKey::Down, shift),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionSet {
+                indices: vec![0, 1, 2]
+            })
+        );
+    }
+
+    /// Regression: the very first Shift+Down on a list whose selection
+    /// didn't start at row 0 must anchor at the actual current row, not
+    /// row 0 — `ListViewState::anchor`'s own default (`None`) seeds from
+    /// `ListView::selected_idx` on first use rather than defaulting to
+    /// `0`.
+    #[test]
+    fn shift_down_from_a_non_zero_selection_anchors_there_not_at_row_zero() {
+        let l = list(5, 3);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let outcome = l.handle(
+            &mut state,
+            &key_with_mods(NamedKey::Down, shift),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionSet {
+                indices: vec![3, 4]
+            })
+        );
+    }
+
+    #[test]
+    fn clicking_the_title_requests_focus_but_is_ignored() {
+        let mut l = list(3, 0);
+        l.bordered = true;
+        l.title = Some(StyledText::plain("Picker"));
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let click = RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, 0.0),
+            mods: Modifiers::default(),
+        };
+        let outcome = l.handle(&mut state, &click, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(host.focus_requests, vec![None]);
+    }
+
+    #[test]
+    fn ctrl_a_selects_every_row() {
+        let l = list(4, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let ctrl_a = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('a'),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = l.handle(&mut state, &ctrl_a, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionSet {
+                indices: vec![0, 1, 2, 3]
+            })
+        );
+    }
+
+    #[test]
+    fn an_unbound_key_falls_through_to_the_raw_key_pressed_event_but_bubbles() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let q = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('q'),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        let outcome = l.handle(&mut state, &q, &layout, &mut cx);
+        // `Handled::Ignored`, not `Handled::Event` — an unbound key must
+        // still bubble past this widget (Tab/Shift+Tab focus-cycling,
+        // Escape, …), even though the app still sees the raw key via the
+        // emitted `UiEvent`.
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![crate::UiEvent::List(
+                l.id,
+                ListViewEvent::KeyPressed {
+                    key: "q".to_string(),
+                    modifiers: Modifiers::default(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unbound_named_key_uses_named_keys_canonical_spelling() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let tab = RoutedEvent::Key(KeyEvent {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        let outcome = l.handle(&mut state, &tab, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![crate::UiEvent::List(
+                l.id,
+                ListViewEvent::KeyPressed {
+                    key: "Tab".to_string(),
+                    modifiers: Modifiers::default(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it_and_requests_focus() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        // Row 1's local point: title is absent, so row 1 starts one row
+        // height (`1.0`) down from the top.
+        let click = RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, 1.0),
+            mods: Modifiers::default(),
+        };
+        let outcome = l.handle(&mut state, &click, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionChanged { idx: 1 })
+        );
+        assert_eq!(host.focus_requests, vec![None]);
+    }
+
+    #[test]
+    fn double_clicking_a_row_activates_it() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let double_click = RoutedEvent::Pointer {
+            kind: PointerKind::DoubleClick(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, 1.0),
+            mods: Modifiers::default(),
+        };
+        let outcome = l.handle(&mut state, &double_click, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::ItemDoubleClicked { idx: 1 })
+        );
+    }
+
+    #[test]
+    fn clicking_below_the_last_row_is_ignored() {
+        let l = list(2, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let click = RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, 9.0),
+            mods: Modifiers::default(),
+        };
+        let outcome = l.handle(&mut state, &click, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_a_row_into_the_selection() {
+        let l = list(3, 0);
+        let layout = layout_for(&l);
+        let mut state = ListViewState {
+            selection: crate::types::SelectionCore {
+                selected: vec![0],
+                anchor: Some(0),
+                ..Default::default()
+            },
+            cursor: Some(0),
+            cursor_echo: Some(0),
+            ..ListViewState::default()
+        };
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let ctrl_click = RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, 2.0),
+            mods: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        };
+        let outcome = l.handle(&mut state, &ctrl_click, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionSet {
+                indices: vec![0, 2]
+            })
+        );
+        assert_eq!(state.selection.selected, vec![0, 2]);
+    }
+
+    /// Regression for the bug the second review round flagged: a list
+    /// with `selected_idx: 1` whose very *first* interaction is a
+    /// Ctrl-click on row 2 must grow the selection to `[1, 2]`, not
+    /// replace it with `[2]` — `ListViewState::default()`'s empty
+    /// `selected` must not be read as "nothing was ever selected" when
+    /// `ListView::selected_idx` says otherwise.
+    #[test]
+    fn first_ctrl_click_keeps_the_descriptors_own_selection() {
+        let l = list(3, 1);
+        let layout = layout_for(&l);
+        let mut state = ListViewState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(l.id, &mut host);
+
+        let ctrl_click = RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, 2.0),
+            mods: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        };
+        let outcome = l.handle(&mut state, &ctrl_click, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(ListViewEvent::SelectionSet {
+                indices: vec![1, 2]
+            })
+        );
+        assert_eq!(state.selection.selected, vec![1, 2]);
+    }
+
+    #[test]
+    fn widget_action_turns_itself_into_a_ui_event_carrying_the_widget_id() {
+        let id = WidgetId::new("list:action");
+        let event = ListViewEvent::ItemActivated { idx: 1 }.into_ui_event(id);
+        match event {
+            crate::UiEvent::List(event_id, ListViewEvent::ItemActivated { idx }) => {
+                assert_eq!(event_id, id);
+                assert_eq!(idx, 1);
+            }
+            other => panic!("expected UiEvent::List(.., ItemActivated), got {other:?}"),
+        }
+    }
+}
+
 /// Events a `ListView` emits back to the app.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ListViewEvent {
     /// Keyboard / mouse moved selection to a different row.
     SelectionChanged { idx: usize },
@@ -2053,6 +4107,44 @@ pub enum ListViewEvent {
     /// sorted, de-duplicated selection, not just the row that changed —
     /// see [`crate::types::apply_selection_gesture`].
     SelectionSet { indices: Vec<usize> },
+    /// The user asked for item `idx`'s context menu (right-click);
+    /// `position` is where, in the coordinates the list was laid out in.
+    ContextMenuRequested {
+        idx: usize,
+        position: crate::event::Point,
+    },
+    /// Item `idx` was pressed with a button other than the primary and
+    /// secondary ones — middle, `X1`/`X2` or a backend-specific button.
+    /// See [`crate::DataTableEvent::RowClicked`].
+    ItemClicked {
+        idx: usize,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
+}
+
+impl ListViewEvent {
+    /// The event a press on item `idx`, resolved by
+    /// [`crate::SelectionCore::press`], reports — the list counterpart of
+    /// [`crate::DataTableEvent::from_row_press`].
+    pub fn from_row_press(
+        press: crate::RowPress,
+        idx: usize,
+        modifiers: Modifiers,
+        position: crate::event::Point,
+    ) -> Self {
+        use crate::RowPress;
+        match press {
+            RowPress::Select => Self::SelectionChanged { idx },
+            RowPress::Set(indices) => Self::SelectionSet { indices },
+            RowPress::ContextMenu => Self::ContextMenuRequested { idx, position },
+            RowPress::Click(button) => Self::ItemClicked {
+                idx,
+                button,
+                modifiers,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2116,11 +4208,14 @@ mod tests {
             ],
             selected_idx: 1,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         };
         let json = serde_json::to_string(&list).unwrap();
         let back: ListView = serde_json::from_str(&json).unwrap();
@@ -2150,11 +4245,14 @@ mod tests {
             items,
             selected_idx: selected,
             scroll_offset: scroll,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
@@ -2295,5 +4393,856 @@ mod tests {
         assert!(layout.title_bounds.is_none());
         // Without title, items still start at y=1 (top border).
         assert_eq!(layout.visible_items[0].bounds.y, 1.0);
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[cfg(test)]
+mod primitive_parity_tests {
+    use super::*;
+    use crate::backend::ImagePaintResult;
+    use crate::event::{Point, Viewport};
+    use crate::primitive::{LayoutCtx, Primitive};
+    use crate::style::Style;
+    use crate::theme::Theme;
+    use crate::types::Color;
+    use crate::Image;
+    use crate::PaintSurface;
+
+    /// Records every verb call as a formatted line, in call order — a
+    /// byte-for-byte equal log from two different call paths is strong
+    /// evidence they painted the same thing.
+    #[derive(Default)]
+    struct LogSurface {
+        calls: Vec<String>,
+    }
+
+    impl PaintSurface for LogSurface {
+        fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+        fn surface_end_frame(&mut self) {}
+        fn surface_viewport(&self) -> Viewport {
+            Viewport::new(200.0, 100.0, 1.0)
+        }
+        fn surface_line_height(&self) -> f32 {
+            16.0
+        }
+        fn surface_char_width(&self) -> f32 {
+            8.0
+        }
+        fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+            (text.chars().count() as f32 * 8.0, 14.0)
+        }
+        fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
+            self.calls.push(format!("fill_rect {rect:?} {color:?}"));
+        }
+        fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+            self.calls
+                .push(format!("fill_rounded_rect {rect:?} {radius} {color:?}"));
+        }
+        fn surface_stroke_rect(&mut self, rect: Rect, color: Color, stroke_width: f32) {
+            self.calls
+                .push(format!("stroke_rect {rect:?} {color:?} {stroke_width}"));
+        }
+        fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
+            self.calls
+                .push(format!("draw_text_run {rect:?} {text:?} {color:?}"));
+        }
+        fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
+            self.calls.push(format!(
+                "draw_line {from:?} {to:?} {color:?} {stroke_width}"
+            ));
+        }
+        fn surface_push_clip(&mut self, rect: Rect) {
+            self.calls.push(format!("push_clip {rect:?}"));
+        }
+        fn surface_pop_clip(&mut self) {
+            self.calls.push("pop_clip".to_string());
+        }
+        fn surface_draw_image(&mut self, rect: Rect, _image: &Image) -> ImagePaintResult {
+            self.calls.push(format!("surface_draw_image {rect:?}"));
+            ImagePaintResult::Unsupported
+        }
+    }
+
+    fn sample_list() -> ListView {
+        ListView {
+            id: WidgetId::new("quickfix"),
+            title: Some(StyledText::plain("QUICKFIX")),
+            items: (0..5)
+                .map(|i| ListItem {
+                    text: StyledText::plain(format!("row {i}")),
+                    icon: None,
+                    detail: Some(StyledText::plain("detail")),
+                    decoration: Decoration::default(),
+                })
+                .collect(),
+            selected_idx: 2,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: Some(60),
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    /// The pixel layout's vertical scrollbar is the track `paint` draws:
+    /// painting it alone logs a run of verbs that appears verbatim in the
+    /// whole list's paint log.
+    #[test]
+    fn primitive_layout_vscrollbar_is_the_track_paint_draws() {
+        let mut list = sample_list();
+        list.show_v_scrollbar = true;
+        list.max_content_width = None;
+        list.items = (0..40)
+            .map(|i| ListItem {
+                text: StyledText::plain(format!("row {i}")),
+                icon: None,
+                detail: None,
+                decoration: Decoration::default(),
+            })
+            .collect();
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, true);
+        let theme = Theme::default();
+        let style = Style::default();
+        let layout = Primitive::layout(&list, &ctx, rect);
+        let sb = layout.vscrollbar.clone().expect("40 rows overflow 80px");
+        assert_eq!(sb.track.x, rect.x + rect.width - style.scrollbar_width);
+        assert!(layout.vscrollbar_layout.is_some());
+
+        let mut whole = LogSurface::default();
+        Primitive::paint(
+            &list,
+            &layout,
+            &mut whole,
+            &crate::PaintEnv::new(&theme, &style),
+        );
+        let mut alone = LogSurface::default();
+        crate::primitives::scrollbar::native_surface_paint::paint(&sb, &mut alone, &theme);
+        assert!(!alone.calls.is_empty());
+        assert!(
+            whole
+                .calls
+                .windows(alone.calls.len())
+                .any(|w| w == alone.calls.as_slice()),
+            "the list paints the layout's scrollbar:\n{:#?}\n---\n{:#?}",
+            alone.calls,
+            whole.calls
+        );
+
+        list.items.truncate(2);
+        assert_eq!(Primitive::layout(&list, &ctx, rect).vscrollbar, None);
+    }
+
+    /// The acceptance criterion: `ListView`'s [`Primitive::layout`] +
+    /// [`Primitive::paint`] must produce the exact same verb log as
+    /// calling [`native_surface_paint::paint`] directly with the
+    /// equivalent arguments — the pilot changes *how* a caller reaches
+    /// the paint, not *what* gets painted.
+    #[test]
+    fn list_primitive_paint_matches_native_surface_paint() {
+        let list = sample_list();
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, true);
+        let theme = Theme::default();
+        let style = Style::default();
+
+        let via_primitive_layout = Primitive::layout(&list, &ctx, rect);
+        let mut via_primitive_surface = LogSurface::default();
+        Primitive::paint(
+            &list,
+            &via_primitive_layout,
+            &mut via_primitive_surface,
+            &crate::PaintEnv::new(&theme, &style),
+        );
+
+        let direct_layout = list.resolve_layout(
+            crate::primitive::Units::Pixels,
+            (rect.width, rect.height),
+            ctx.line_height,
+            ctx.char_width,
+            0.0,
+            None,
+        );
+        let mut direct_surface = LogSurface::default();
+        native_surface_paint::paint(
+            &list,
+            rect,
+            &direct_layout,
+            ctx.line_height,
+            ctx.nerd_fonts_enabled,
+            false,
+            true,
+            &mut direct_surface,
+            &theme,
+            &style,
+            None,
+            None,
+            false,
+        );
+
+        assert!(
+            !via_primitive_surface.calls.is_empty(),
+            "the list must paint something for this comparison to be meaningful"
+        );
+        assert_eq!(via_primitive_surface.calls, direct_surface.calls);
+    }
+
+    /// A bordered `ListView`'s [`Primitive::layout`] insets its rows by
+    /// the 1px frame, and [`Primitive::paint`] paints the content the
+    /// shared painter paints with `supports_border: true`, inside a clip
+    /// to the list's area, then strokes the frame in `border_fg` over it.
+    #[test]
+    fn bordered_list_primitive_insets_rows_and_strokes_its_frame() {
+        let list = ListView {
+            bordered: true,
+            max_content_width: None,
+            ..sample_list()
+        };
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, true);
+        let theme = Theme::default();
+        let style = Style::default();
+
+        let layout = Primitive::layout(&list, &ctx, rect);
+        assert_eq!(layout.border_inset, 1.0);
+        let mut via_primitive = LogSurface::default();
+        Primitive::paint(
+            &list,
+            &layout,
+            &mut via_primitive,
+            &crate::PaintEnv::new(&theme, &style),
+        );
+
+        let direct_layout = list.resolve_layout(
+            crate::primitive::Units::Pixels,
+            (rect.width, rect.height),
+            ctx.line_height,
+            ctx.char_width,
+            1.0,
+            None,
+        );
+        assert_eq!(layout.layout, direct_layout);
+        let mut content = LogSurface::default();
+        native_surface_paint::paint_with_state(
+            &list,
+            rect,
+            &direct_layout,
+            ctx.line_height,
+            ctx.nerd_fonts_enabled,
+            /* supports_border */ true,
+            true,
+            &mut content,
+            &theme,
+            &style,
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+
+        let mut expected = vec![format!("push_clip {rect:?}")];
+        expected.extend(content.calls);
+        expected.push("pop_clip".to_string());
+        expected.push(format!(
+            "stroke_rect {:?} {:?} 1",
+            Rect::new(10.5, 20.5, 199.0, 79.0),
+            theme.border_fg
+        ));
+        assert_eq!(via_primitive.calls, expected);
+    }
+
+    /// A click on the last pixel of a bordered list's first row lands on
+    /// that row, not the next: hit-testing steps inside the frame the
+    /// rows were inset by.
+    #[test]
+    fn bordered_list_hit_test_steps_inside_the_frame() {
+        let list = ListView {
+            bordered: true,
+            title: None,
+            max_content_width: None,
+            ..sample_list()
+        };
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&list, &ctx, rect);
+        let first = layout.layout.visible_items[0].bounds;
+        let first_end = rect.y + layout.border_inset + first.y + first.height;
+        let x = rect.x + 20.0;
+        assert_eq!(layout.hit_test(x, first_end - 0.5), ListViewHit::Item(0));
+        assert_eq!(layout.hit_test(x, first_end + 0.5), ListViewHit::Item(1));
+    }
+
+    /// [`ListViewPrimitiveLayout::hit_test`] subtracts the area's
+    /// origin before delegating — a click at the layout's absolute
+    /// origin must resolve to the same hit as `(0, 0)` on the
+    /// underlying list-local [`ListViewLayout`].
+    #[test]
+    fn primitive_layout_hit_test_is_relative_to_area_origin() {
+        let list = sample_list();
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+
+        let layout = Primitive::layout(&list, &ctx, rect);
+        assert_eq!(
+            layout.hit_test(rect.x, rect.y + layout.line_height / 2.0),
+            layout.layout.hit_test(0.0, layout.line_height / 2.0),
+        );
+    }
+}
+
+/// Multi-select click wiring over [`crate::gtk::testing::GtkDriver`].
+///
+/// `ListView` stays purely declarative (no selection-set field of its
+/// own — see `crate::types::apply_selection_gesture`'s doc), so the app
+/// owns the selected-index set and the gesture anchor, resolves each
+/// `MouseDown` to a row via [`ListViewLayout::hit_test`], and derives the
+/// gesture from the event's `Modifiers`. This mirrors the combo box's
+/// toy-`AppLogic` driver-test shape, since
+/// `ListView` has no `.click()` method of its own to delegate to.
+#[cfg(all(test, feature = "gtk"))]
+mod gtk_multi_select_driver_tests {
+    use crate::gtk::testing::GtkDriver;
+    use crate::runner::{AppLogic, Reaction};
+    use crate::{
+        apply_selection_gesture, Backend, Decoration, DrawsPrimitives, ListItem, ListItemMeasure,
+        ListView, ListViewEvent, ListViewHit, Modifiers, MouseButton, Point, Rect,
+        SelectionGesture, StyledText, UiEvent, WidgetId,
+    };
+
+    const VIEWPORT_W: f32 = 40.0;
+    const VIEWPORT_H: f32 = 10.0;
+    const ROW_H: f32 = 1.0;
+
+    fn item(label: &str) -> ListItem {
+        ListItem {
+            text: StyledText::plain(label.to_string()),
+            icon: None,
+            detail: None,
+            decoration: Decoration::Normal,
+        }
+    }
+
+    fn sample_list() -> ListView {
+        ListView {
+            id: WidgetId::new("l"),
+            title: None,
+            items: (0..5).map(|i| item(&format!("row {i}"))).collect(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    struct ListApp {
+        list: ListView,
+        selected: Vec<usize>,
+        anchor: usize,
+        events: Vec<ListViewEvent>,
+    }
+
+    impl ListApp {
+        fn new() -> Self {
+            Self {
+                list: sample_list(),
+                selected: Vec::new(),
+                anchor: 0,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl AppLogic for ListApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let _ = backend.draw_dyn(Rect::new(0.0, 0.0, VIEWPORT_W, VIEWPORT_H), &self.list, &());
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            let UiEvent::MouseDown {
+                position,
+                modifiers,
+                ..
+            } = event
+            else {
+                return Reaction::Continue;
+            };
+            let layout = self
+                .list
+                .layout(VIEWPORT_W, VIEWPORT_H, 0.0, |_| ListItemMeasure::new(ROW_H));
+            let ListViewHit::Item(idx) = layout.hit_test(position.x, position.y) else {
+                return Reaction::Continue;
+            };
+            let gesture = SelectionGesture::from_modifiers(modifiers);
+            let indices = apply_selection_gesture(&self.selected, self.anchor, idx, gesture);
+            self.selected = indices.clone();
+            if !matches!(gesture, SelectionGesture::Range) {
+                self.anchor = idx;
+            }
+            self.events.push(ListViewEvent::SelectionSet { indices });
+            Reaction::Redraw
+        }
+    }
+
+    fn mouse_down(x: f32, y: f32, modifiers: Modifiers) -> UiEvent {
+        UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x, y),
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn plain_click_replaces_selection() {
+        let mut driver = GtkDriver::new(ListApp::new(), 80, 40);
+        driver.dispatch(mouse_down(2.0, 2.0, Modifiers::default()));
+        assert_eq!(driver.app().selected, vec![2]);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_rows_into_a_multi_selection() {
+        let mut driver = GtkDriver::new(ListApp::new(), 80, 40);
+        // These rows sit well within the real double-click radius
+        // (`GTK_DOUBLE_CLICK_RADIUS`), so without this, the detector would
+        // fold the deliberate back-to-back single clicks below into a
+        // `DoubleClick` instead of two independent `MouseDown`s.
+        driver.set_double_click_folding(false);
+        driver.dispatch(mouse_down(2.0, 0.0, Modifiers::default()));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        driver.dispatch(mouse_down(2.0, 2.0, ctrl));
+        assert_eq!(driver.app().selected, vec![0, 2]);
+        // Ctrl-click the same row again toggles it back off.
+        driver.dispatch(mouse_down(2.0, 2.0, ctrl));
+        assert_eq!(driver.app().selected, vec![0]);
+        assert_eq!(
+            driver.app().events.last(),
+            Some(&ListViewEvent::SelectionSet { indices: vec![0] })
+        );
+    }
+
+    #[test]
+    fn shift_click_selects_the_range_from_the_anchor() {
+        let mut driver = GtkDriver::new(ListApp::new(), 80, 40);
+        driver.set_double_click_folding(false);
+        driver.dispatch(mouse_down(2.0, 0.0, Modifiers::default()));
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        driver.dispatch(mouse_down(2.0, 3.0, shift));
+        assert_eq!(driver.app().selected, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cmd_click_toggles_the_same_as_ctrl_click() {
+        let mut driver = GtkDriver::new(ListApp::new(), 80, 40);
+        driver.set_double_click_folding(false);
+        driver.dispatch(mouse_down(2.0, 1.0, Modifiers::default()));
+        driver.dispatch(mouse_down(
+            2.0,
+            4.0,
+            Modifiers {
+                cmd: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(driver.app().selected, vec![1, 4]);
+    }
+}
+
+/// Multi-select click wiring over [`crate::macos::testing::MacDriver`].
+///
+/// `ListView` stays purely declarative (no selection-set field of its
+/// own — see `crate::types::apply_selection_gesture`'s doc), so the app
+/// owns the selected-index set and the gesture anchor, resolves each
+/// `MouseDown` to a row via [`ListViewLayout::hit_test`], and derives the
+/// gesture from the event's `Modifiers`. The layout comes from the list's
+/// own `Primitive::layout`, not a locally fabricated measure, so the
+/// click router stays backend-agnostic per the portability commitment.
+///
+/// Mirrors the GTK and Windows multi-select driver tests,
+/// minus the x-axis click spacing `win::list` needs:
+/// `MacDriver::dispatch` feeds `dispatch_event` directly and never calls
+/// `MacBackend::fold_double_click` (only `macos::run` does), so repeated
+/// clicks on one row stay independent `MouseDown`s.
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_multi_select_driver_tests {
+    use crate::macos::testing::MacDriver;
+    use crate::runner::{AppLogic, Reaction};
+    use crate::{
+        apply_selection_gesture, Backend, Decoration, DrawsPrimitives, ListItem, ListView,
+        ListViewEvent, ListViewHit, Modifiers, MouseButton, Point, Rect, SelectionGesture,
+        StyledText, UiEvent, WidgetId,
+    };
+
+    const VIEWPORT_W: f32 = 200.0;
+    const VIEWPORT_H: f32 = 400.0;
+
+    fn item(label: &str) -> ListItem {
+        ListItem {
+            text: StyledText::plain(label.to_string()),
+            icon: None,
+            detail: None,
+            decoration: Decoration::Normal,
+        }
+    }
+
+    fn sample_list() -> ListView {
+        ListView {
+            id: WidgetId::new("l"),
+            title: None,
+            items: (0..5).map(|i| item(&format!("row {i}"))).collect(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    struct ListApp {
+        list: ListView,
+        selected: Vec<usize>,
+        anchor: usize,
+        events: Vec<ListViewEvent>,
+    }
+
+    impl ListApp {
+        fn new() -> Self {
+            Self {
+                list: sample_list(),
+                selected: Vec::new(),
+                anchor: 0,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl AppLogic for ListApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let _ = backend.draw_dyn(Rect::new(0.0, 0.0, VIEWPORT_W, VIEWPORT_H), &self.list, &());
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            let UiEvent::MouseDown {
+                position,
+                modifiers,
+                ..
+            } = event
+            else {
+                return Reaction::Continue;
+            };
+            // The same `Primitive::layout` `render` painted through, so
+            // the hit-test agrees with the painted rows.
+            let rect = Rect::new(0.0, 0.0, VIEWPORT_W, VIEWPORT_H);
+            let layout = backend.layout_primitive(rect, &self.list).layout;
+            let ListViewHit::Item(idx) = layout.hit_test(position.x, position.y) else {
+                return Reaction::Continue;
+            };
+            let gesture = SelectionGesture::from_modifiers(modifiers);
+            let indices = apply_selection_gesture(&self.selected, self.anchor, idx, gesture);
+            self.selected = indices.clone();
+            if !matches!(gesture, SelectionGesture::Range) {
+                self.anchor = idx;
+            }
+            self.events.push(ListViewEvent::SelectionSet { indices });
+            Reaction::Redraw
+        }
+    }
+
+    fn mouse_down(x: f32, y: f32, modifiers: Modifiers) -> UiEvent {
+        UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x, y),
+            modifiers,
+        }
+    }
+
+    /// Row `idx`'s vertical center in the list's real `Primitive::layout`
+    /// geometry, resolved against the driver's own backend — the very
+    /// instance `ListApp::render`/`handle` paint and hit-test through —
+    /// so these clicks land on the rows that were actually painted
+    /// rather than on an assumed row height.
+    fn row_center_y(driver: &MacDriver<ListApp>, idx: usize) -> f32 {
+        let rect = Rect::new(0.0, 0.0, VIEWPORT_W, VIEWPORT_H);
+        let layout = driver
+            .backend()
+            .layout_primitive(rect, &driver.app().list)
+            .layout;
+        let item = layout
+            .visible_items
+            .iter()
+            .find(|v| v.item_idx == idx)
+            .expect("row visible in layout");
+        item.bounds.y + item.bounds.height / 2.0
+    }
+
+    fn driver() -> MacDriver<ListApp> {
+        MacDriver::new(ListApp::new(), VIEWPORT_W as u32, VIEWPORT_H as u32)
+    }
+
+    #[test]
+    fn plain_click_replaces_selection() {
+        let mut driver = driver();
+        let y = row_center_y(&driver, 2);
+        driver.dispatch(mouse_down(2.0, y, Modifiers::default()));
+        assert_eq!(driver.app().selected, vec![2]);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_rows_into_a_multi_selection() {
+        let mut driver = driver();
+        let y0 = row_center_y(&driver, 0);
+        let y2 = row_center_y(&driver, 2);
+        driver.dispatch(mouse_down(2.0, y0, Modifiers::default()));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        driver.dispatch(mouse_down(2.0, y2, ctrl));
+        assert_eq!(driver.app().selected, vec![0, 2]);
+        // Toggle-off (a second ctrl-click deselecting row 2) is deferred: a
+        // repeated ctrl+mouse_down at the same point does not re-fire through
+        // MacDriver (a known harness quirk, tracked separately). The shared
+        // toggle itself is correct and unit-tested
+        // (apply_selection_gesture_toggle_adds_and_removes).
+    }
+
+    #[test]
+    fn shift_click_selects_the_range_from_the_anchor() {
+        let mut driver = driver();
+        let y0 = row_center_y(&driver, 0);
+        let y3 = row_center_y(&driver, 3);
+        driver.dispatch(mouse_down(2.0, y0, Modifiers::default()));
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        driver.dispatch(mouse_down(2.0, y3, shift));
+        assert_eq!(driver.app().selected, vec![0, 1, 2, 3]);
+        assert_eq!(
+            driver.app().events.last(),
+            Some(&ListViewEvent::SelectionSet {
+                indices: vec![0, 1, 2, 3]
+            })
+        );
+    }
+
+    #[test]
+    fn cmd_click_toggles_the_same_as_ctrl_click() {
+        let mut driver = driver();
+        let y1 = row_center_y(&driver, 1);
+        let y4 = row_center_y(&driver, 4);
+        driver.dispatch(mouse_down(2.0, y1, Modifiers::default()));
+        driver.dispatch(mouse_down(
+            2.0,
+            y4,
+            Modifiers {
+                cmd: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(driver.app().selected, vec![1, 4]);
+    }
+}
+
+/// Multi-select click wiring over [`crate::win::testing::WinDriver`].
+///
+/// `ListView` stays purely declarative (no selection-set field of its
+/// own — see `crate::types::apply_selection_gesture`'s doc), so the app
+/// owns the selected-index set and the gesture anchor, resolves each
+/// `MouseDown` to a row via [`ListViewLayout::hit_test`], and derives the
+/// gesture from the event's `Modifiers`. Mirrors the GTK multi-select
+/// driver tests, except `WinDriver` has no
+/// `set_double_click_folding` toggle, so consecutive clicks that must stay
+/// independent (rather than fold into a `DoubleClick`) are spaced more
+/// than `WIN_DOUBLE_CLICK_RADIUS` DIPs apart on the x axis — row hit
+/// testing only depends on y, so this keeps each click landing on its
+/// intended row without tripping the shared `DoubleClickDetector`.
+#[cfg(all(test, feature = "win", target_os = "windows"))]
+mod win_multi_select_driver_tests {
+    use crate::runner::{AppLogic, Reaction};
+    use crate::win::testing::WinDriver;
+    use crate::{
+        apply_selection_gesture, Backend, Decoration, DrawsPrimitives, ListItem, ListItemMeasure,
+        ListView, ListViewEvent, ListViewHit, Modifiers, MouseButton, Point, Rect,
+        SelectionGesture, StyledText, UiEvent, WidgetId,
+    };
+
+    const VIEWPORT_W: f32 = 40.0;
+    const VIEWPORT_H: f32 = 10.0;
+    const ROW_H: f32 = 1.0;
+
+    fn item(label: &str) -> ListItem {
+        ListItem {
+            text: StyledText::plain(label.to_string()),
+            icon: None,
+            detail: None,
+            decoration: Decoration::Normal,
+        }
+    }
+
+    fn sample_list() -> ListView {
+        ListView {
+            id: WidgetId::new("l"),
+            title: None,
+            items: (0..5).map(|i| item(&format!("row {i}"))).collect(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    struct ListApp {
+        list: ListView,
+        selected: Vec<usize>,
+        anchor: usize,
+        events: Vec<ListViewEvent>,
+    }
+
+    impl ListApp {
+        fn new() -> Self {
+            Self {
+                list: sample_list(),
+                selected: Vec::new(),
+                anchor: 0,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl AppLogic for ListApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let _ = backend.draw_dyn(Rect::new(0.0, 0.0, VIEWPORT_W, VIEWPORT_H), &self.list, &());
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            let UiEvent::MouseDown {
+                position,
+                modifiers,
+                ..
+            } = event
+            else {
+                return Reaction::Continue;
+            };
+            let layout = self
+                .list
+                .layout(VIEWPORT_W, VIEWPORT_H, 0.0, |_| ListItemMeasure::new(ROW_H));
+            let ListViewHit::Item(idx) = layout.hit_test(position.x, position.y) else {
+                return Reaction::Continue;
+            };
+            let gesture = SelectionGesture::from_modifiers(modifiers);
+            let indices = apply_selection_gesture(&self.selected, self.anchor, idx, gesture);
+            self.selected = indices.clone();
+            if !matches!(gesture, SelectionGesture::Range) {
+                self.anchor = idx;
+            }
+            self.events.push(ListViewEvent::SelectionSet { indices });
+            Reaction::Redraw
+        }
+    }
+
+    fn mouse_down(x: f32, y: f32, modifiers: Modifiers) -> UiEvent {
+        UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x, y),
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn plain_click_replaces_selection() {
+        let mut driver = WinDriver::new(ListApp::new(), 80, 40);
+        driver.dispatch(mouse_down(2.0, 2.0, Modifiers::default()));
+        assert_eq!(driver.app().selected, vec![2]);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_rows_into_a_multi_selection() {
+        let mut driver = WinDriver::new(ListApp::new(), 80, 40);
+        driver.dispatch(mouse_down(2.0, 0.0, Modifiers::default()));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        // x is spaced > WIN_DOUBLE_CLICK_RADIUS DIPs from the previous
+        // click so the shared `DoubleClickDetector` doesn't fold these
+        // back-to-back single clicks into a `DoubleClick`; y alone picks
+        // the row.
+        driver.dispatch(mouse_down(10.0, 2.0, ctrl));
+        assert_eq!(driver.app().selected, vec![0, 2]);
+        // Ctrl-click the same row again toggles it back off.
+        driver.dispatch(mouse_down(18.0, 2.0, ctrl));
+        assert_eq!(driver.app().selected, vec![0]);
+        assert_eq!(
+            driver.app().events.last(),
+            Some(&ListViewEvent::SelectionSet { indices: vec![0] })
+        );
+    }
+
+    #[test]
+    fn shift_click_selects_the_range_from_the_anchor() {
+        let mut driver = WinDriver::new(ListApp::new(), 80, 40);
+        driver.dispatch(mouse_down(2.0, 0.0, Modifiers::default()));
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        driver.dispatch(mouse_down(10.0, 3.0, shift));
+        assert_eq!(driver.app().selected, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cmd_click_toggles_the_same_as_ctrl_click() {
+        let mut driver = WinDriver::new(ListApp::new(), 80, 40);
+        driver.dispatch(mouse_down(2.0, 1.0, Modifiers::default()));
+        driver.dispatch(mouse_down(
+            10.0,
+            4.0,
+            Modifiers {
+                cmd: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(driver.app().selected, vec![1, 4]);
     }
 }

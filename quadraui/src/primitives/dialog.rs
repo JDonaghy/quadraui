@@ -28,11 +28,14 @@
 //! native options — a pure function, unit-testable with no live surface.
 
 use crate::backend::{MessageDialogButton, MessageDialogOptions};
-use crate::event::Rect;
+use crate::event::{Key, Rect};
 use crate::primitives::form::Form;
 use crate::primitives::layout_metrics::TextMeasure;
 use crate::primitives::toolbar::{Toolbar, ToolbarHit, ToolbarItemMeasure, ToolbarLayout};
+use crate::style::Style;
+use crate::text_util::display_width;
 use crate::types::{Color, StyledText, WidgetId};
+use crate::Handled;
 use serde::{Deserialize, Serialize};
 
 /// A 2-D data table embedded inside a [`Dialog`] body.
@@ -207,8 +210,8 @@ pub struct Dialog {
     /// - [`DialogInput::Form`] — a multi-field [`Form`] (e.g. Name +
     ///   Description); used when a single [`DialogTextInput`] isn't
     ///   enough. Rendered and driven through
-    ///   [`crate::compose::form_dialog::FormDialogController`], which
-    ///   composes this `Dialog` with a [`crate::compose::FormController`]
+    ///   [`crate::compose::form_dialog::FormDialog`], which
+    ///   composes this `Dialog` with a [`crate::ScrolledForm`]
     ///   so Tab/Shift-Tab traverse the form's fields and then the
     ///   button row.
     ///
@@ -231,18 +234,42 @@ pub enum DialogInput {
     /// [`DialogHit::BodyToolbarButton`].
     Toolbar(Toolbar),
     /// A multi-field form (e.g. Name + Description), for dialogs that need
-    /// more than one input. Unlike [`Self::Toolbar`] (which every
-    /// backend's `draw_dialog` paints inline, inside the input slot),
-    /// **no** backend's `draw_dialog` paints this variant at all — a
-    /// bare `Dialog::layout` + `draw_dialog` caller gets a blank
-    /// reserved hole where the form would go.
-    /// [`crate::compose::form_dialog::FormDialogController`] is the
-    /// intended (and today, only) way to use this variant: it paints
-    /// the form separately via [`crate::Backend::draw_form`] — the same
-    /// cross-backend path every other `Form` host uses — after calling
-    /// `draw_dialog`, and owns the Tab/Shift-Tab focus hand-off between
-    /// the form's fields and this dialog's buttons.
+    /// more than one input. Unlike [`Self::Toolbar`] (which the dialog
+    /// paints inline, inside the input slot), the dialog paints **no**
+    /// part of this variant — it reserves a blank hole where the form
+    /// goes. [`crate::compose::form_dialog::FormDialog`] is
+    /// the intended (and today, only) way to use this variant: it paints
+    /// the form separately through its widget contract — the same
+    /// cross-backend path every other `Form` host uses — and owns the
+    /// Tab/Shift-Tab focus hand-off between the form's fields and this
+    /// dialog's buttons.
     Form(Form),
+    /// A reserved hole the *host* paints into, sized by the slot itself
+    /// rather than by any descriptor the dialog can measure — for a
+    /// modal that frames an arbitrary subtree (a nested layout, a
+    /// preview pane). Like [`Self::Form`], the dialog paints nothing
+    /// inside it; [`DialogLayout::input_bounds`] is the rect to paint
+    /// into. Unlike every other variant it also carries the dialog's own
+    /// box width, so a host that frames wide content can widen the modal
+    /// without a second layout pass of its own.
+    ContentSlot(DialogContentSlot),
+}
+
+/// Size of a [`DialogInput::ContentSlot`], in the laying-out backend's
+/// own units — cells on a terminal, pixels/DIP on a GUI surface, the
+/// same units [`DialogMeasure`] uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DialogContentSlot {
+    /// Height reserved for the host's content, between the body text and
+    /// the button row. `None` reserves a third of the viewport's height.
+    #[serde(default)]
+    pub height: Option<f32>,
+    /// Full box width, replacing the dialog's own
+    /// half-the-viewport-clamped default. Still bounded by the viewport,
+    /// so an over-wide request can't paint off-screen. `None` keeps the
+    /// default.
+    #[serde(default)]
+    pub width: Option<f32>,
 }
 
 /// Single-line text input embedded in a dialog body slot.
@@ -272,6 +299,7 @@ pub enum DialogSeverity {
 /// Not `Eq`: [`Self::spec`] carries a [`crate::ButtonSpec`], which has an
 /// `f32` (`icon_gap`) with no total order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DialogButton {
     pub id: WidgetId,
     pub label: String,
@@ -426,7 +454,14 @@ impl DialogLayout {
         if let Some(ref tl) = self.body_toolbar_layout {
             match tl.hit_test(x, y) {
                 ToolbarHit::Button(id) => return DialogHit::BodyToolbarButton(id),
-                ToolbarHit::Empty => {}
+                // `Dialog`'s body toolbar never embeds a `Field`/
+                // `MenuButton` or opts into `ToolbarOverflow::Menu`
+                // today; falls through to the generic `hit_regions` scan
+                // below, same as `Empty`.
+                ToolbarHit::Empty
+                | ToolbarHit::Overflow
+                | ToolbarHit::Field(_)
+                | ToolbarHit::MenuButton(_) => {}
             }
         }
         for (rect, hit) in &self.hit_regions {
@@ -570,6 +605,15 @@ impl Dialog {
         }
     }
 
+    /// The widest [`Self::body`] line, each line flattened to plain text
+    /// and measured by `width_of`.
+    fn widest_body_line(&self, width_of: &dyn Fn(&str) -> f32) -> f32 {
+        self.body
+            .iter()
+            .map(|line| width_of(&flatten(line)))
+            .fold(0.0, f32::max)
+    }
+
     /// Convenience: find the default button's id (first with
     /// `is_default = true`, or the last button as a fallback).
     pub fn default_button_id(&self) -> Option<&WidgetId> {
@@ -595,14 +639,19 @@ impl Dialog {
     /// leave room for a border the rasteriser draws *outside*
     /// [`DialogLayout::bounds`] rather than inside it — e.g. a TUI backend
     /// whose box-drawing glyphs live one cell past the content box, the
-    /// same convention `tui::context_menu::draw_context_menu` (behind the
-    /// `tui` feature) already uses for `ContextMenu`. Pass `0.0` when the
+    /// same convention the `ContextMenu` cell painter already uses. Pass `0.0` when the
     /// border is painted *inside* the returned bounds — this crate's own
     /// `tui::dialog::draw_dialog` and every pixel backend do this.
     ///
     /// Does not measure [`Self::table`] or [`Self::buttons`]' rendered pixel
     /// width beyond the char-cell approximation above; callers with real
     /// text measurement available should prefer [`Self::measure_generic_measured`].
+    ///
+    /// Sizes [`DialogMeasure::button_row_height`] off the raw `line_height`
+    /// on every backend, pixel or TUI — callers with a [`Style`] available
+    /// should prefer [`Self::measure_generic_with_style`], which sizes the
+    /// button row at [`Style::control_height`] on a pixel backend instead,
+    /// matching [`crate::compose::MessageDialog`]'s own button row.
     pub fn measure_generic(
         &self,
         char_width: f32,
@@ -610,7 +659,41 @@ impl Dialog {
         viewport: Rect,
         border_chrome_inset: f32,
     ) -> DialogMeasure {
-        self.measure_generic_inner(char_width, line_height, viewport, border_chrome_inset, None)
+        self.measure_generic_inner(
+            char_width,
+            line_height,
+            viewport,
+            border_chrome_inset,
+            None,
+            None,
+        )
+    }
+
+    /// Like [`Self::measure_generic`], but sizes [`DialogMeasure::button_row_height`]
+    /// from [`Style::control_height`] on a pixel backend (`line_height > 1.0`)
+    /// instead of the raw chrome line height — the same fixed-pixel button
+    /// row [`crate::compose::MessageDialog::dialog_layout`] sizes its
+    /// OK/Cancel row at. On TUI (`line_height == 1.0`, the char-cell
+    /// approximation), the button row stays one row tall — unchanged from
+    /// [`Self::measure_generic`]. [`DialogButton::resolved_button_spec`]'s
+    /// own corner radius ([`Style::button_radius`]) is applied separately,
+    /// at paint time, by `native_surface_paint::paint`.
+    pub fn measure_generic_with_style(
+        &self,
+        char_width: f32,
+        line_height: f32,
+        viewport: Rect,
+        border_chrome_inset: f32,
+        style: &Style,
+    ) -> DialogMeasure {
+        self.measure_generic_inner(
+            char_width,
+            line_height,
+            viewport,
+            border_chrome_inset,
+            None,
+            Some(style),
+        )
     }
 
     /// Like [`Self::measure_generic`], but sizes [`DialogMeasure::button_width`]
@@ -639,6 +722,31 @@ impl Dialog {
             viewport,
             border_chrome_inset,
             Some(measure),
+            None,
+        )
+    }
+
+    /// Combines [`Self::measure_generic_measured`]'s real label-width
+    /// button sizing with [`Self::measure_generic_with_style`]'s
+    /// `Style::control_height` button row height — the full pixel-backend
+    /// measurement a caller with both a real [`TextMeasure`] and a
+    /// [`Style`] on hand should prefer over either single-purpose variant.
+    pub fn measure_generic_measured_with_style(
+        &self,
+        char_width: f32,
+        line_height: f32,
+        viewport: Rect,
+        border_chrome_inset: f32,
+        measure: &dyn TextMeasure,
+        style: &Style,
+    ) -> DialogMeasure {
+        self.measure_generic_inner(
+            char_width,
+            line_height,
+            viewport,
+            border_chrome_inset,
+            Some(measure),
+            Some(style),
         )
     }
 
@@ -649,6 +757,7 @@ impl Dialog {
         viewport: Rect,
         border_chrome_inset: f32,
         measure: Option<&dyn TextMeasure>,
+        style: Option<&Style>,
     ) -> DialogMeasure {
         let table = self.table.as_ref();
         let table_total_h = table
@@ -666,19 +775,35 @@ impl Dialog {
             0.0
         };
         let body_h = self.body.len() as f32 * line_height;
-        // A `Form` input needs one row per field, not the single row
-        // every other `DialogInput` variant occupies.
+        // A `Form` input needs one row per field, and a `ContentSlot`
+        // whatever height the host asked for, not the single row every
+        // other `DialogInput` variant occupies.
         let input_h = match &self.input {
-            Some(DialogInput::Form(form)) => line_height * form.fields.len().max(1) as f32,
+            Some(DialogInput::Form(form)) => {
+                line_height * form.total_field_rows().max(1.0) + form.spacing.padding
+            }
+            Some(DialogInput::ContentSlot(slot)) => {
+                slot.height.unwrap_or(viewport.height / 3.0).max(0.0)
+            }
             Some(_) => line_height,
             None => 0.0,
         };
 
         let min_w = char_width * 30.0; // ≈ 30 char-widths
         let max_w = char_width * 60.0; // ≈ 60 char-widths
-        let default_w = (viewport.width * 0.5).clamp(min_w, max_w);
+        let default_w = match &self.input {
+            Some(DialogInput::ContentSlot(DialogContentSlot { width: Some(w), .. })) => *w,
+            _ => (viewport.width * 0.5).clamp(min_w, max_w),
+        };
+        // The widest body line plus the padding either side, measured
+        // through `measure` when the caller has a real text measurer.
+        let body_preferred_w = self.widest_body_line(&|line: &str| match measure {
+            Some(m) => m.width_of(line),
+            None => display_width(line) as f32 * char_width,
+        }) + line_height * 2.0;
         let dialog_w = default_w
             .max(table_preferred_w)
+            .max(body_preferred_w)
             .min(viewport.width - char_width * 4.0 - border_chrome_inset * 2.0);
 
         // Floored at today's 8-char-width estimate so a row of short
@@ -702,13 +827,27 @@ impl Dialog {
             })
             .fold(estimated_button_w, f32::max);
 
+        // On a pixel backend (`line_height > 1.0`), a `style` sizes the
+        // button row at `ButtonMetrics::resolve`'s `height` — the same
+        // single source of truth for button geometry
+        // `native_surface_paint::paint` resolves its own `corner_radius`
+        // through just below, and the same fixed-pixel row
+        // `MessageDialog::dialog_layout`'s own `is_pixel` split
+        // renders at. TUI's char-grid geometry (`line_height == 1.0`)
+        // is unaffected either way.
+        let is_pixel = line_height > 1.0;
+        let button_row_height = match style {
+            Some(s) if is_pixel => crate::primitives::button::ButtonMetrics::resolve(s).height,
+            _ => line_height,
+        };
+
         DialogMeasure {
             width: dialog_w,
             title_height: title_h,
             body_height: body_h,
             table_height: table_total_h,
             input_height: input_h,
-            button_row_height: line_height,
+            button_row_height,
             button_width,
             button_gap: char_width * 2.0,
             padding: line_height,
@@ -780,7 +919,6 @@ pub fn native_dialog_options(d: &Dialog) -> Option<MessageDialogOptions> {
 //   monospace), and Windows used only the editor font. `paint` takes a
 //   single `surface` already constructed against the chrome font by its
 //   caller, so the whole dialog now renders in chrome everywhere.
-//   `DialogInput::Toolbar` is the exception: `paint` does not render it.
 // - **Per-button border stroke.** Windows alone stroked `theme.border_fg`
 //   around every button; GTK/macOS filled the default button's
 //   selected-bg but never stroked a border. `paint` strokes every button.
@@ -797,12 +935,10 @@ pub fn native_dialog_options(d: &Dialog) -> Option<MessageDialogOptions> {
 //   approximate char width; Windows divided by plain `line_height`,
 //   causing the separator row to undershoot actual content width.
 //
-// `DialogInput::Toolbar` is not painted by `paint` — it still renders
-// through each backend's own `super::toolbar::draw_toolbar` (GTK/macOS)
-// or inline Direct2D code (Windows), called by the wrapper after `paint`
-// returns. Porting the toolbar rasteriser onto `PaintSurface` is a
-// separate future change. This skips nothing a caller observes: every
-// backend's `dialog_layout.input_bounds` position is unaffected.
+// `DialogInput::Toolbar` paints through the shared
+// `primitives::toolbar::native_surface_paint::paint_embedded`, laid out
+// in `dialog_layout.input_bounds` with the chrome font the rest of the
+// box uses.
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -925,15 +1061,14 @@ pub(crate) mod native_surface_paint {
 
     /// Paint a [`Dialog`] at its resolved `dialog_layout` onto `surface`
     /// — background, border, title, body, optional table, optional
-    /// [`DialogInput::TextInput`] slot, and buttons (selected-bg fill +
-    /// border stroke + tint-aware label). Returns the per-button hit
-    /// rectangles in `dialog_layout.visible_buttons` order, matching
-    /// [`crate::Backend::draw_dialog`]'s contract.
+    /// [`DialogInput::TextInput`] or [`DialogInput::Toolbar`] slot, and
+    /// buttons (selected-bg fill + border stroke + tint-aware label).
+    /// Returns the per-button hit rectangles in
+    /// `dialog_layout.visible_buttons` order.
     ///
     /// `surface` must already be constructed against the **chrome**
     /// font — see this module's doc for why the whole dialog paints in
-    /// one font now. `DialogInput::Toolbar` is deliberately not painted
-    /// here; see the module doc. `style` supplies the
+    /// one font. `style` supplies the
     /// corner radius/border width/shadow elevation the box paints with
     /// — callers pass `&self.style()`.
     pub(crate) fn paint(
@@ -955,7 +1090,7 @@ pub(crate) mod native_surface_paint {
         surface.surface_draw_shadow(
             bounds,
             style.corner_radius,
-            style.shadow_elevation.max(3),
+            style.shadow_elevation.max(super::MODAL_SHADOW_ELEVATION),
             Color::rgba(0, 0, 0, 120),
         );
         surface.surface_fill_rounded_rect(bounds, style.corner_radius, theme.surface_bg);
@@ -1014,8 +1149,13 @@ pub(crate) mod native_surface_paint {
             );
             surface.surface_draw_text_run(text_rect, &display, theme.surface_fg);
         }
-        // DialogInput::Toolbar is intentionally not painted here — see
-        // this module's doc.
+        if let (Some(input_b), Some(DialogInput::Toolbar(toolbar))) =
+            (dialog_layout.input_bounds, dialog.input.as_ref())
+        {
+            crate::primitives::toolbar::native_surface_paint::paint_embedded(
+                toolbar, input_b, surface, theme,
+            );
+        }
 
         let mut rects = Vec::with_capacity(dialog_layout.visible_buttons.len());
         for vis in &dialog_layout.visible_buttons {
@@ -1195,6 +1335,64 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        /// A `DialogInput::Toolbar` body slot paints its buttons inside
+        /// the input bounds, through the same `Primitive::paint` that
+        /// `draw_dyn` reaches.
+        #[test]
+        fn toolbar_body_slot_paints_through_the_contract() {
+            use crate::primitive::{LayoutCtx, Primitive};
+            use crate::primitives::toolbar::{Toolbar, ToolbarButton};
+
+            let dialog = Dialog {
+                id: WidgetId::new("dialog:pick"),
+                title: StyledText::plain("Pick"),
+                body: vec![],
+                buttons: vec![],
+                severity: None,
+                vertical_buttons: false,
+                table: None,
+                input: Some(DialogInput::Toolbar(Toolbar {
+                    id: WidgetId::new("dialog:pick:tb"),
+                    buttons: vec![ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("dialog:pick:refresh"),
+                        label: "Refresh".into(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    }],
+                    bg: None,
+                    focused_index: None,
+                    ..Default::default()
+                })),
+            };
+            let ctx = LayoutCtx::new(14.0, 7.0, false);
+            let layout = Primitive::layout(&dialog, &ctx, Rect::new(0.0, 0.0, 300.0, 200.0));
+            let input_b = layout.layout.input_bounds.expect("toolbar slot laid out");
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+            Primitive::paint(
+                &dialog,
+                &layout,
+                &mut surface,
+                &crate::PaintEnv::new(&theme, &style),
+            );
+
+            let label = surface
+                .text_runs
+                .iter()
+                .find(|(_, text, _)| text.contains("Refresh"))
+                .expect("the toolbar button label paints");
+            assert!(
+                label.0.y >= input_b.y && label.0.y < input_b.y + input_b.height,
+                "the toolbar label paints inside the input slot {input_b:?}, got {:?}",
+                label.0
+            );
+        }
+
         /// The default button's marker is the selected-bg fill +
         /// border, not a leading `▸ ` glyph.
         #[test]
@@ -1263,7 +1461,7 @@ pub(crate) mod native_surface_paint {
         }
 
         /// A `spec: None` button — the default OK/Cancel path
-        /// `MessageDialogController` builds — still fills and strokes at
+        /// `MessageDialog` builds — still fills and strokes at
         /// `Style::button_radius`, not square corners: it shares
         /// `ButtonMetrics::resolve` with the spec-backed path above
         /// rather than falling back to the bare `surface_fill_rect`/
@@ -1407,6 +1605,912 @@ pub(crate) mod native_surface_paint {
     }
 }
 
+// ── Cell-grid measurement ────────────────────────────────────────────────────
+
+/// The cell-grid [`DialogLayout`] — [`cell_measure`] for the box, and
+/// [`crate::primitives::toolbar::cell_item_width`] for a
+/// [`DialogInput::Toolbar`] body slot's item widths.
+///
+/// The single cell-units entry point: [`Primitive::layout`] on a
+/// [`crate::primitive::Units::Cells`] context and `tui::tui_dialog_layout`
+/// both resolve through here, so a feature set with no terminal backend
+/// compiled in lays a dialog out exactly as a terminal does — including
+/// the body toolbar's hit regions.
+/// The box origin is snapped to a whole cell: [`Dialog::layout`] centres
+/// with `(viewport_dim - box_dim) / 2`, which only lands on a whole cell
+/// when the two share parity. A half-cell origin is invisible on a pixel
+/// surface but breaks a terminal outright — the glyph still paints on a
+/// whole cell while the hit rect stays half a cell off, so a real click
+/// on a button resolves to [`DialogHit::Body`]. Trimming at most one
+/// cell off each axis of `viewport` restores the parity without moving
+/// the box more than that cell.
+pub(crate) fn cell_layout(dialog: &Dialog, viewport: Rect) -> DialogLayout {
+    let measure = cell_measure(dialog, viewport);
+    let item_measure = |btn: &crate::primitives::toolbar::ToolbarButton| {
+        ToolbarItemMeasure::new(crate::primitives::toolbar::cell_item_width(btn))
+    };
+    let centred = Dialog::layout(dialog, viewport, measure, item_measure);
+    let trim_w = (viewport.width - centred.bounds.width).rem_euclid(2.0);
+    let trim_h = (viewport.height - centred.bounds.height).rem_euclid(2.0);
+    if trim_w == 0.0 && trim_h == 0.0 {
+        return centred;
+    }
+    // Same `measure` as the first pass, so the box keeps the width whose
+    // parity the trim was computed against.
+    let snapped = Rect::new(
+        viewport.x,
+        viewport.y,
+        viewport.width - trim_w,
+        viewport.height - trim_h,
+    );
+    Dialog::layout(dialog, snapped, measure, item_measure)
+}
+
+/// The cell-grid [`DialogMeasure`] a terminal paints a [`Dialog`] at:
+/// one row per body line (capped only so the box still fits the
+/// viewport), a one-row title/button row, and a box width that fits the
+/// widest body line and the widest table column, floored at the
+/// 30…60-column default and never wider than the viewport minus a
+/// two-column margin either side.
+///
+/// Every other field matches what [`Dialog::measure_generic`] derives
+/// for `char_width == line_height == 1.0`; only the body-row cap is
+/// specific to the cell grid, where a dialog shares a short terminal
+/// with the app behind it.
+pub(crate) fn cell_measure(dialog: &Dialog, viewport: Rect) -> DialogMeasure {
+    let (table_h, table_preferred_w) = match &dialog.table {
+        // +2 for the 1-cell padding on each side.
+        Some(t) => (
+            t.tui_total_height() as f32,
+            t.tui_total_width() as f32 + 2.0,
+        ),
+        None => (0.0, 0.0),
+    };
+
+    // A `Form` input needs one row per field, and a `ContentSlot`
+    // whatever height the host asked for, not the single row every other
+    // `DialogInput` variant occupies.
+    let input_h = match &dialog.input {
+        Some(DialogInput::Form(form)) => form.total_field_rows().max(1.0) + form.spacing.padding,
+        Some(DialogInput::ContentSlot(slot)) => {
+            slot.height.unwrap_or(viewport.height / 3.0).max(0.0)
+        }
+        Some(_) => 1.0,
+        None => 0.0,
+    };
+
+    let default_w = match &dialog.input {
+        Some(DialogInput::ContentSlot(DialogContentSlot { width: Some(w), .. })) => *w,
+        _ => (viewport.width * 0.5).clamp(30.0, 60.0),
+    };
+    // +2 for the 1-cell padding on each side.
+    let body_preferred_w = dialog.widest_body_line(&|line: &str| display_width(line) as f32) + 2.0;
+    let dialog_w = default_w
+        .max(table_preferred_w)
+        .max(body_preferred_w)
+        .min(viewport.width - 4.0);
+
+    let title_h = if dialog.title.spans.iter().any(|s| !s.text.is_empty()) {
+        1.0
+    } else {
+        0.0
+    };
+    // Title, table, input and button rows, plus the 1-row padding above
+    // and below; the body gets whatever of the viewport they leave. A
+    // vertical button stack takes one row per button, as `Dialog::layout`
+    // reserves it.
+    let button_rows = if dialog.vertical_buttons {
+        dialog.buttons.len().max(1) as f32
+    } else {
+        1.0
+    };
+    let other_rows = title_h + table_h + input_h + button_rows + 2.0;
+    let body_h = (dialog.body.len() as f32).min((viewport.height - other_rows).max(0.0));
+
+    // Floored at an 8-cell estimate so a row of short labels ("OK" /
+    // "No") doesn't shrink below the width a plain label row renders at;
+    // widened per-button via `resolved_button_spec()` so an explicit
+    // `spec`'s icon + longer label (e.g. a `Danger` "Move to Trash")
+    // never clips its closing bracket — see
+    // `ButtonSpec::min_cell_width`'s own doc.
+    let button_width = dialog
+        .buttons
+        .iter()
+        .map(|b| b.resolved_button_spec().min_cell_width())
+        .fold(8.0_f32, f32::max);
+
+    DialogMeasure {
+        width: dialog_w,
+        title_height: title_h,
+        body_height: body_h,
+        table_height: table_h,
+        input_height: input_h,
+        button_row_height: 1.0,
+        button_width,
+        button_gap: 2.0,
+        padding: 1.0,
+    }
+}
+
+/// The shadow elevation a modal dialog paints at, at least — the
+/// heaviest overlay tier, matching VS Code's own modal shadow.
+const MODAL_SHADOW_ELEVATION: u8 = 3;
+
+// ── Cell-grid painter ───────────────────────────────────────────────────────
+
+/// The cell-grid painter for [`Dialog`], written against
+/// [`crate::CellSurface`].
+///
+/// A bordered modal box with rounded `╭─╮ ╰─╯` corners, the title
+/// overlaid into the top rule, multi-line body text, an optional table,
+/// an optional input slot, and a row (or column) of buttons.
+///
+/// Two sub-regions paint through another primitive's own cell
+/// rasteriser against this module's `surface`: a
+/// [`DialogInput::Toolbar`] body slot through the toolbar rasteriser, and
+/// a [`DialogButton`] carrying an explicit [`crate::ButtonSpec`] through
+/// [`crate::primitives::button::cell_paint::paint`] (bracket chrome, icon,
+/// intent colour). Everything else here is
+/// `fill`/`put_char`/`put_str_clipped`.
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{flatten, Dialog, DialogInput, DialogLayout, DialogTable};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::theme::Theme;
+    use crate::types::Color;
+    use crate::Rect;
+
+    /// A foreground/background pair with no modifier bits — the only
+    /// [`CellStyle`] shape this painter builds.
+    fn ink(fg: Color, bg: Color) -> CellStyle {
+        CellStyle {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..CellStyle::default()
+        }
+    }
+
+    /// Render a [`DialogTable`] inside `bounds`.
+    ///
+    /// Columns are separated by ` │ `. When headers are present the
+    /// first two rows are the header row and a `─┼─` separator.
+    fn draw_table(
+        surface: &mut dyn CellSurface,
+        table: &DialogTable,
+        bounds: &Rect,
+        fg: Color,
+        bg: Color,
+        border_fg: Color,
+    ) {
+        let col_widths = table.auto_col_widths();
+        if col_widths.is_empty() {
+            return;
+        }
+        let ncols = col_widths.len();
+        let start_x = bounds.x.round() as u16;
+        let start_y = bounds.y.round() as u16;
+        let max_w = bounds.width.round() as u16;
+        let max_h = bounds.height.round() as u16;
+
+        // Column x-offsets relative to `start_x`.
+        let mut col_offsets = Vec::with_capacity(ncols);
+        let mut cursor = 0u16;
+        for (j, &w) in col_widths.iter().enumerate() {
+            col_offsets.push(cursor);
+            cursor += w as u16;
+            if j + 1 < ncols {
+                cursor += 3; // " │ "
+            }
+        }
+
+        let mut row_idx = 0u16;
+
+        // One text run inside one column's slot, clipped to both the
+        // column's own width and the table's remaining width.
+        let paint_cell = |surface: &mut dyn CellSurface,
+                          row: u16,
+                          col_start: u16,
+                          col_max_w: u16,
+                          text: &str,
+                          text_fg: Color| {
+            let y = start_y + row;
+            if y >= start_y + max_h {
+                return;
+            }
+            let budget = col_max_w.min(max_w.saturating_sub(col_start));
+            surface.put_str_clipped(start_x + col_start, y, text, budget, ink(text_fg, bg));
+        };
+
+        // The vertical ` │ ` column separators on one row.
+        let paint_separators = |surface: &mut dyn CellSurface, row: u16, sep_ch: char| {
+            let y = start_y + row;
+            if y >= start_y + max_h {
+                return;
+            }
+            for j in 0..ncols.saturating_sub(1) {
+                let sep_x = start_x + col_offsets[j] + col_widths[j] as u16 + 1;
+                if sep_x < start_x + max_w {
+                    surface.put_char(sep_x, y, sep_ch, ink(border_fg, bg));
+                }
+            }
+        };
+
+        if let Some(headers) = &table.headers {
+            for (j, h) in headers.iter().enumerate() {
+                if j < ncols {
+                    paint_cell(
+                        surface,
+                        row_idx,
+                        col_offsets[j],
+                        col_widths[j] as u16,
+                        h,
+                        fg,
+                    );
+                }
+            }
+            paint_separators(surface, row_idx, '│');
+            row_idx += 1;
+
+            // Separator row: ────┼────
+            let y = start_y + row_idx;
+            if y < start_y + max_h {
+                let rule = ink(border_fg, bg);
+                let mut x = start_x;
+                for (j, &col_w) in col_widths.iter().enumerate().take(ncols) {
+                    for _ in 0..col_w as u16 {
+                        if x < start_x + max_w {
+                            surface.put_char(x, y, '─', rule);
+                        }
+                        x += 1;
+                    }
+                    if j + 1 < ncols {
+                        for ch in ['─', '┼', '─'] {
+                            if x < start_x + max_w {
+                                surface.put_char(x, y, ch, rule);
+                            }
+                            x += 1;
+                        }
+                    }
+                }
+            }
+            row_idx += 1;
+        }
+
+        for row in &table.rows {
+            for (j, cell) in row.iter().enumerate() {
+                if j < ncols {
+                    paint_cell(
+                        surface,
+                        row_idx,
+                        col_offsets[j],
+                        col_widths[j] as u16,
+                        cell,
+                        fg,
+                    );
+                }
+            }
+            paint_separators(surface, row_idx, '│');
+            row_idx += 1;
+        }
+    }
+
+    /// Paint `dialog` at its resolved `layout`.
+    ///
+    /// `nerd_fonts_enabled` resolves the Nerd-Font half of a
+    /// [`crate::ButtonSpec::icon`] on a button that carries one.
+    pub(crate) fn paint(
+        dialog: &Dialog,
+        layout: &DialogLayout,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+        nerd_fonts_enabled: bool,
+    ) {
+        let bg = theme.surface_bg;
+        let fg = theme.surface_fg;
+        let border_fg = theme.border_fg;
+
+        let x = layout.bounds.x.round() as u16;
+        let y = layout.bounds.y.round() as u16;
+        let w = layout.bounds.width.round() as u16;
+        let h = layout.bounds.height.round() as u16;
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        let body_ink = ink(fg, bg);
+        let chrome = ink(border_fg, bg);
+
+        // Clear the box area.
+        surface.fill(Rect::new(x as f32, y as f32, w as f32, h as f32), body_ink);
+
+        // Top border with the title overlaid into the rule. Painted cell
+        // by cell rather than through `CellSurface::draw_border`: the
+        // title overlay needs the top row's glyphs chosen individually,
+        // and a degenerate one-row box still paints its bottom rule over
+        // the top one, which a whole-rect border verb cannot express.
+        for col in 0..w {
+            let ch = if col == 0 {
+                '╭'
+            } else if col == w - 1 {
+                '╮'
+            } else {
+                '─'
+            };
+            surface.put_char(x + col, y, ch, chrome);
+        }
+        let title_text = format!(" {} ", flatten(&dialog.title));
+        if w > 3 {
+            surface.put_str_clipped(x + 2, y, &title_text, w - 3, ink(theme.title_fg, bg));
+        }
+
+        // Left/right borders.
+        for row in (y + 1)..(y + h - 1) {
+            surface.put_char(x, row, '│', chrome);
+            surface.put_char(x + w - 1, row, '│', chrome);
+        }
+        // Bottom border.
+        for col in 0..w {
+            let ch = if col == 0 {
+                '╰'
+            } else if col == w - 1 {
+                '╯'
+            } else {
+                '─'
+            };
+            surface.put_char(x + col, y + h - 1, ch, chrome);
+        }
+
+        // Body text — one StyledText per line.
+        let body_x = layout.body_bounds.x.round() as u16;
+        let body_y = layout.body_bounds.y.round() as u16;
+        let body_w = layout.body_bounds.width.round() as u16;
+        let body_h = layout.body_bounds.height.round() as u16;
+        for (i, line) in dialog.body.iter().enumerate() {
+            let row = body_y + i as u16;
+            if row >= body_y + body_h {
+                break;
+            }
+            surface.put_str_clipped(body_x, row, &flatten(line), body_w, body_ink);
+        }
+
+        // Optional table slot.
+        if let (Some(table_bounds), Some(table)) = (layout.table_bounds, &dialog.table) {
+            draw_table(surface, table, &table_bounds, fg, bg, border_fg);
+        }
+
+        // Optional input slot — text input or embedded toolbar.
+        if let (Some(input_bounds), Some(input_kind)) = (layout.input_bounds, &dialog.input) {
+            let ix = input_bounds.x.round() as u16;
+            let iy = input_bounds.y.round() as u16;
+            let iw = input_bounds.width.round() as u16;
+            match input_kind {
+                DialogInput::TextInput(input) => {
+                    let field = ink(fg, theme.input_bg);
+                    surface.fill(Rect::new(ix as f32, iy as f32, iw as f32, 1.0), field);
+                    surface.put_str_clipped(ix, iy, &format!(" {}", input.value), iw, field);
+                }
+                DialogInput::Toolbar(toolbar) => {
+                    // The toolbar is its own primitive with its own cell
+                    // rasteriser. `body_toolbar_layout` already resolved
+                    // the positions; the rasteriser repaints from
+                    // `input_bounds`, with no hover/pressed state on the
+                    // dialog paint path.
+                    let area = ratatui::layout::Rect::new(ix, iy, iw, 1);
+                    crate::primitives::toolbar::cell_paint::draw_toolbar(
+                        surface, area, toolbar, theme, None, None,
+                    );
+                }
+                // `FormDialog` (`compose::form_dialog`) paints
+                // the embedded form separately, through
+                // the `Form` widget contract inside `input_bounds`, the same
+                // cross-backend path every other `Form` host uses —
+                // nothing to draw here. A `ContentSlot` is likewise the
+                // host's own hole to fill.
+                DialogInput::Form(_) | DialogInput::ContentSlot(_) => {}
+            }
+        }
+
+        // Buttons — the default button gets a `selected_bg` highlight.
+        for vis in &layout.visible_buttons {
+            let btn = &dialog.buttons[vis.button_idx];
+            let bx = vis.bounds.x.round() as u16;
+            let by = vis.bounds.y.round() as u16;
+            let bw = vis.bounds.width.round() as u16;
+
+            // An explicit `spec` override paints through the shared
+            // `Button` bracket-chrome/icon/intent-colour path instead of
+            // the bare highlighted row below, so e.g. a `Danger` spec
+            // reads as `[ ⚠ Move to Trash ]` in `theme.error_fg`.
+            // `btn.is_default` maps to `focused` on the materialised
+            // `Button` so the "this is the default" cue (`accent_fg`
+            // bracket chrome) survives on a spec-backed button the same
+            // way the legacy path's `selected_bg` highlight does.
+            if let Some(spec) = &btn.spec {
+                let button = spec.to_button(btn.id, btn.is_default);
+                let rect = Rect::new(bx as f32, by as f32, bw as f32, 1.0);
+                let ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, nerd_fonts_enabled);
+                let btn_layout = crate::primitives::button::cell_button_layout(&button, &ctx, rect);
+                crate::primitives::button::cell_paint::paint(
+                    &button,
+                    &btn_layout,
+                    surface,
+                    theme,
+                    false,
+                    false,
+                    button.focused,
+                );
+                continue;
+            }
+
+            let btn_bg = if btn.is_default {
+                theme.selected_bg
+            } else {
+                bg
+            };
+            let face = ink(fg, btn_bg);
+            surface.fill(Rect::new(bx as f32, by as f32, bw as f32, 1.0), face);
+            let label_w = btn.label.chars().count() as u16;
+            // Vertical button lists (e.g. a repo picker) read as a
+            // left-justified menu; horizontal action rows keep their
+            // centred labels.
+            let start = if dialog.vertical_buttons {
+                bx + 1
+            } else {
+                bx + (bw.saturating_sub(label_w)) / 2
+            };
+            surface.put_str_clipped(start, by, &btn.label, (bx + bw).saturating_sub(start), face);
+        }
+    }
+}
+
+// ── Widget contract ─────────────────────────────────────────────────────────
+
+/// [`Dialog`]'s fully-resolved widget-contract layout: the absolute area
+/// the modal was laid out into, plus the [`DialogLayout`] resolved inside
+/// it.
+///
+/// `layout`'s rects are **absolute** — [`DialogLayout`] bakes `area`'s
+/// origin into every bound, the same frame [`DialogLayout::hit_test`] has
+/// always taken — so [`Self::hit_test`] takes absolute coordinates too.
+/// [`crate::interactive::Interactive::sub_regions`], which must answer in
+/// widget-local space, subtracts `area`'s origin itself.
+///
+/// `#[non_exhaustive]`: produced by
+/// [`Primitive::layout`](crate::primitive::Primitive::layout), never built
+/// by a consumer via struct literal.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DialogPrimitiveLayout {
+    /// The rect [`Primitive::layout`](crate::primitive::Primitive::layout)
+    /// received — the viewport the modal is centred in.
+    pub area: Rect,
+    /// The modal's own resolved layout, in absolute coordinates.
+    pub layout: DialogLayout,
+    /// Whether the laying-out backend had a Nerd Font icon face
+    /// registered — see [`crate::primitive::LayoutCtx::nerd_fonts_enabled`].
+    ///
+    /// Baked into the layout because [`crate::primitive::Primitive::paint_cells`]
+    /// takes no [`crate::primitive::LayoutCtx`] of its own, and a
+    /// [`DialogButton::spec`] carrying a [`crate::ButtonSpec::icon`]
+    /// resolves a different glyph with and without one.
+    pub nerd_fonts: bool,
+}
+
+impl DialogPrimitiveLayout {
+    /// Classify an absolute point against this modal — see
+    /// [`DialogLayout::hit_test`].
+    pub fn hit_test(&self, x: f32, y: f32) -> DialogHit {
+        self.layout.hit_test(x, y)
+    }
+}
+
+/// [`crate::interactive::Interactive::State`] for [`Dialog`]: which
+/// button keyboard focus has reached.
+///
+/// `#[non_exhaustive]`: a future field add here is additive, the same
+/// convention [`DialogPrimitiveLayout`] follows.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DialogState {
+    /// Index into [`Dialog::buttons`] that Tab/Shift-Tab has moved
+    /// keyboard focus to. `None` until the first Tab or click, at which
+    /// point Enter falls back to [`Dialog::default_button_id`].
+    pub focused_button: Option<usize>,
+}
+
+/// What a [`Dialog`]'s own [`crate::interactive::Interactive::handle`]
+/// resolves one gesture to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogAction {
+    /// A button in the modal's button row was activated — by click, by
+    /// Enter on the keyboard-focused button, or by an assistive-technology
+    /// `Click`. Carries that [`DialogButton::id`].
+    ButtonActivated(WidgetId),
+    /// Escape asked to cancel the modal. `button` is
+    /// [`Dialog::cancel_button_id`] when the modal declares one, so a
+    /// host can report the same choice a click on that button would have;
+    /// `None` when it declares no cancel button, in which case the modal
+    /// is simply dismissed.
+    Cancelled {
+        /// The declared cancel button, if any.
+        button: Option<WidgetId>,
+    },
+    /// A button inside a [`DialogInput::Toolbar`] body slot was clicked.
+    /// `toolbar` is that [`Toolbar`]'s own id and `event` is what
+    /// [`Toolbar::click`] resolved — the body toolbar is an inline action
+    /// strip, not part of the modal's own OK/Cancel row, so it stays a
+    /// distinct outcome rather than reading as "the modal was answered".
+    BodyToolbar {
+        /// The embedded toolbar's own id.
+        toolbar: WidgetId,
+        /// What the click resolved to on that toolbar.
+        event: crate::primitives::toolbar::ToolbarEvent,
+    },
+}
+
+impl crate::interactive::WidgetAction for DialogAction {
+    /// Both modal outcomes ride
+    /// [`crate::UiEvent::MessageDialogResolved`] — the crate's one
+    /// "an in-canvas dialog was answered" channel, which already names
+    /// click, Enter and Escape-to-cancel as its three sources. A cancel
+    /// with no declared cancel button reports the modal's own id, since
+    /// there is no button id to name.
+    ///
+    /// A body-toolbar click rides [`crate::UiEvent::Toolbar`] under the
+    /// embedded toolbar's own id instead, the same variant every other
+    /// [`Toolbar`] host's clicks arrive as, so a host routes it with the
+    /// handler it already has.
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        match self {
+            DialogAction::ButtonActivated(button) => crate::UiEvent::MessageDialogResolved(button),
+            DialogAction::Cancelled { button } => {
+                crate::UiEvent::MessageDialogResolved(button.unwrap_or(id))
+            }
+            DialogAction::BodyToolbar { toolbar, event } => crate::UiEvent::Toolbar(toolbar, event),
+        }
+    }
+}
+
+impl crate::primitive::Primitive for Dialog {
+    type Layout = DialogPrimitiveLayout;
+    type Event = DialogHit;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::Dialog(self.clone())
+    }
+
+    /// The modal box's own size inside `avail` — what [`Self::layout`]
+    /// would centre in a viewport that big.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let bounds = crate::primitive::Primitive::layout(
+            self,
+            ctx,
+            Rect::new(0.0, 0.0, avail.width, avail.height),
+        )
+        .layout
+        .bounds;
+        crate::NaturalSize::new(Some(bounds.width), Some(bounds.height))
+    }
+
+    /// The modal's drop shadow — at the modal elevation the painter
+    /// floors it to — and the border stroke centred on its edge paint
+    /// outside its box on a pixel surface.
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        crate::paint_surface::shadow_extent(style.shadow_elevation.max(MODAL_SHADOW_ELEVATION))
+            + style.border_width
+    }
+
+    /// `rect` is the viewport the modal centres itself in — the same
+    /// argument [`Dialog::layout`] takes.
+    ///
+    /// On a cell grid the box is measured by [`cell_measure`]; on a pixel
+    /// surface by [`Dialog::measure_generic_measured_with_style`], so
+    /// button widths come from the calling backend's real
+    /// [`crate::Backend::measure_text`] and the button row is
+    /// [`Style::control_height`] tall.
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> DialogPrimitiveLayout {
+        let layout = match ctx.units() {
+            crate::primitive::Units::Cells => cell_layout(self, rect),
+            _ => {
+                let measure = crate::primitives::layout_metrics::LayoutCtxMeasure {
+                    ctx,
+                    role: crate::FontRole::Chrome,
+                };
+                let dialog_measure = self.measure_generic_measured_with_style(
+                    ctx.char_width,
+                    ctx.line_height,
+                    rect,
+                    0.0,
+                    &measure,
+                    ctx.style(),
+                );
+                Dialog::layout(self, rect, dialog_measure, |btn| {
+                    ToolbarItemMeasure::new(crate::primitives::toolbar::measure_button(
+                        &measure, btn,
+                    ))
+                })
+            }
+        };
+        DialogPrimitiveLayout {
+            area: rect,
+            layout,
+            nerd_fonts: ctx.nerd_fonts_enabled,
+        }
+    }
+
+    /// The shared pixel painter, with the surface's own line height as
+    /// the row pitch.
+    fn paint(
+        &self,
+        layout: &DialogPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let style = env.style();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            let line_height = surface.surface_line_height();
+            native_surface_paint::paint(self, &layout.layout, line_height, surface, theme, style);
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, theme, style);
+        }
+    }
+
+    /// [`cell_paint::paint`] over `buf`, reached through
+    /// [`crate::tui::draw_dialog_with_nerd_fonts`] because the `Buffer` →
+    /// [`crate::CellSurface`] adapter is private to `crate::tui`, and
+    /// carrying [`DialogPrimitiveLayout::nerd_fonts`] so a
+    /// [`crate::ButtonSpec::icon`] resolves the same glyph the legacy
+    /// path picks.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &DialogPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        cell_paint::paint(self, &layout.layout, cells, theme, layout.nerd_fonts);
+    }
+}
+
+impl Dialog {
+    /// Move keyboard focus `delta` buttons along the row, wrapping at
+    /// either end, and tell the host which stop now holds it.
+    fn cycle_focus(
+        &self,
+        state: &mut DialogState,
+        delta: isize,
+        cx: &mut crate::interactive::EventCx,
+    ) -> Handled<DialogAction> {
+        let key = if delta < 0 {
+            crate::behaviour::nav::NavKey::Up
+        } else {
+            crate::behaviour::nav::NavKey::Down
+        };
+        match crate::behaviour::nav::FlatNav::mv(
+            self.buttons.len(),
+            state.focused_button,
+            key,
+            true,
+            |_| true,
+        ) {
+            Some(idx) => {
+                self.focus_button(state, idx, cx);
+                Handled::Consumed
+            }
+            None => Handled::Ignored,
+        }
+    }
+
+    /// The button Enter activates: the keyboard-focused one, else
+    /// [`Self::default_button_id`].
+    fn activation_target(&self, state: &DialogState) -> Option<WidgetId> {
+        state
+            .focused_button
+            .and_then(|i| self.buttons.get(i))
+            .map(|b| b.id)
+            .or_else(|| self.default_button_id().copied())
+    }
+
+    /// Index of the button [`Self::default_button_id`] names.
+    fn default_button_index(&self) -> Option<usize> {
+        self.buttons
+            .iter()
+            .position(|b| b.is_default)
+            .or_else(|| self.buttons.len().checked_sub(1))
+    }
+
+    /// Park keyboard focus on `idx`, both in this widget's own state and
+    /// in the host's focus tree.
+    ///
+    /// The host addresses a [`crate::interactive::FocusSpec::Children`]
+    /// widget by `(id, sub)`, so a focus request must name the stop —
+    /// the engine's own click-to-focus step can only express `(id,
+    /// None)`, which is not one of this modal's stops and would be
+    /// dropped on the next focus-tree resync.
+    fn focus_button(
+        &self,
+        state: &mut DialogState,
+        idx: usize,
+        cx: &mut crate::interactive::EventCx,
+    ) {
+        state.focused_button = Some(idx);
+        cx.request_focus(Some(crate::interactive::SubTarget(idx as u64)));
+    }
+}
+
+impl crate::interactive::Interactive for Dialog {
+    type State = DialogState;
+    type Action = DialogAction;
+
+    /// One focus stop per button, so Tab/Shift-Tab walk the modal's own
+    /// button row — the host's tab-order walk sees the real stop count
+    /// without knowing anything about the modal's internals.
+    /// [`crate::interactive::FocusSpec::None`] for a button-less dialog:
+    /// there is nothing for keyboard focus to land on.
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        if self.buttons.is_empty() {
+            crate::interactive::FocusSpec::None
+        } else {
+            crate::interactive::FocusSpec::Children(
+                (0..self.buttons.len())
+                    .map(|i| crate::interactive::FocusStop {
+                        sub: crate::interactive::SubTarget(i as u64),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// Every button's own rect, most-specific first, then the modal box
+    /// itself — translated out of [`DialogLayout`]'s absolute frame into
+    /// the widget-local space this method is contracted to answer in.
+    fn sub_regions(
+        &self,
+        layout: &DialogPrimitiveLayout,
+    ) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        let (ox, oy) = (layout.area.x, layout.area.y);
+        let local = |r: Rect| Rect::new(r.x - ox, r.y - oy, r.width, r.height);
+        layout
+            .layout
+            .visible_buttons
+            .iter()
+            .map(|vis| {
+                (
+                    local(vis.bounds),
+                    crate::interactive::SubTarget(vis.button_idx as u64),
+                )
+            })
+            .collect()
+    }
+
+    /// `Click` activates whichever button Enter would — see
+    /// [`Dialog::activation_target`].
+    fn a11y_actions(&self, _state: &DialogState) -> Vec<crate::a11y::A11yAction> {
+        if self.buttons.is_empty() {
+            Vec::new()
+        } else {
+            vec![crate::a11y::A11yAction::Click]
+        }
+    }
+
+    /// Tab/Shift-Tab cycle the button row, Enter activates the focused
+    /// button, Escape cancels, and a left click activates whatever it
+    /// lands on. A click on the modal box itself is
+    /// [`Handled::Consumed`] rather than ignored — a modal intercepts
+    /// clicks that reach it instead of letting them fall through to the
+    /// app behind it; a click outside the box is left for the host's own
+    /// dismiss-or-swallow policy.
+    fn handle(
+        &self,
+        state: &mut DialogState,
+        event: &crate::interactive::RoutedEvent,
+        layout: &DialogPrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> Handled<DialogAction> {
+        use crate::interactive::{KeyEvent, PointerKind, RoutedEvent};
+
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                local,
+                ..
+            } => {
+                let (x, y) = (layout.area.x + local.x, layout.area.y + local.y);
+                match layout.hit_test(x, y) {
+                    DialogHit::Button(id) => {
+                        if let Some(idx) = self.buttons.iter().position(|b| b.id == id) {
+                            self.focus_button(state, idx, cx);
+                        }
+                        Handled::Event(DialogAction::ButtonActivated(id))
+                    }
+                    DialogHit::BodyToolbarButton(button_id) => {
+                        match &self.input {
+                            Some(DialogInput::Toolbar(toolbar)) => match toolbar.click(button_id) {
+                                Some(event) => Handled::Event(DialogAction::BodyToolbar {
+                                    toolbar: toolbar.id,
+                                    event,
+                                }),
+                                // A disabled action resolves to no
+                                // toolbar event at all, but the click
+                                // still landed inside the modal.
+                                None => Handled::Consumed,
+                            },
+                            _ => Handled::Consumed,
+                        }
+                    }
+                    DialogHit::Body => {
+                        // Clicking the box gives the modal's button row
+                        // keyboard focus, seeded on the default button,
+                        // so Tab and Enter work from that click onward
+                        // without the host wiring focus itself.
+                        if let Some(idx) =
+                            state.focused_button.or_else(|| self.default_button_index())
+                        {
+                            self.focus_button(state, idx, cx);
+                        }
+                        Handled::Consumed
+                    }
+                    DialogHit::Outside => Handled::Ignored,
+                }
+            }
+            RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => match key {
+                Key::Named(crate::event::NamedKey::Tab) if modifiers.shift => {
+                    self.cycle_focus(state, -1, cx)
+                }
+                Key::Named(crate::event::NamedKey::BackTab) => self.cycle_focus(state, -1, cx),
+                Key::Named(crate::event::NamedKey::Tab) => self.cycle_focus(state, 1, cx),
+                Key::Named(crate::event::NamedKey::Enter) => match self.activation_target(state) {
+                    Some(id) => Handled::Event(DialogAction::ButtonActivated(id)),
+                    None => Handled::Ignored,
+                },
+                Key::Named(crate::event::NamedKey::Escape) => {
+                    Handled::Event(DialogAction::Cancelled {
+                        button: self.cancel_button_id().copied(),
+                    })
+                }
+                _ => Handled::Ignored,
+            },
+            RoutedEvent::Action(crate::a11y::A11yAction::Click) => {
+                match self.activation_target(state) {
+                    Some(id) => Handled::Event(DialogAction::ButtonActivated(id)),
+                    None => Handled::Ignored,
+                }
+            }
+            RoutedEvent::FocusIn(Some(sub)) => {
+                let idx = sub.0 as usize;
+                if idx < self.buttons.len() {
+                    state.focused_button = Some(idx);
+                    Handled::Consumed
+                } else {
+                    Handled::Ignored
+                }
+            }
+            _ => Handled::Ignored,
+        }
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1513,6 +2617,7 @@ mod tests {
             ],
             bg: None,
             focused_index: None,
+            ..Default::default()
         });
         let json = serde_json::to_string(&input).unwrap();
         let back: DialogInput = serde_json::from_str(&json).unwrap();
@@ -1537,6 +2642,7 @@ mod tests {
             }],
             bg: None,
             focused_index: None,
+            ..Default::default()
         })));
         let layout = d.layout(viewport(), measure_with_input(), |_| {
             ToolbarItemMeasure::new(10.0)
@@ -1593,6 +2699,7 @@ mod tests {
             }],
             bg: None,
             focused_index: None,
+            ..Default::default()
         })));
         let layout = d.layout(viewport(), measure_with_input(), |_| {
             ToolbarItemMeasure::new(60.0)
@@ -2188,6 +3295,49 @@ mod tests {
         );
     }
 
+    // ── Dialog::measure_generic_with_style ─────────────────────────────────
+
+    /// On a pixel backend (`line_height > 1.0`), `measure_generic_with_style`
+    /// sizes the button row at `Style::control_height` — matching
+    /// `MessageDialog::dialog_layout`'s own pixel-path button row — not
+    /// the raw chrome line height `measure_generic` uses.
+    #[test]
+    fn measure_generic_with_style_sizes_button_row_at_control_height() {
+        let d = base_dialog(None);
+        let viewport = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let style = Style::default().with_control_height(26.0);
+        let line_height = 16.0; // a pixel backend's real chrome row height
+
+        let unstyled = d.measure_generic(8.0, line_height, viewport, 0.0);
+        let styled = d.measure_generic_with_style(8.0, line_height, viewport, 0.0, &style);
+
+        assert_eq!(
+            unstyled.button_row_height, line_height,
+            "measure_generic is unaffected by this test's own Style"
+        );
+        assert_eq!(
+            styled.button_row_height, 26.0,
+            "measure_generic_with_style sizes the button row at \
+             Style::control_height on a pixel backend"
+        );
+    }
+
+    /// On TUI (`line_height == 1.0`, the char-cell approximation), a
+    /// `Style` must not inflate the button row past one cell — the
+    /// row stays one char cell tall, same as `measure_generic`.
+    #[test]
+    fn measure_generic_with_style_leaves_tui_char_grid_unchanged() {
+        let d = base_dialog(None);
+        let viewport = Rect::new(0.0, 0.0, 80.0, 30.0);
+        let style = Style::default().with_control_height(26.0);
+
+        let styled = d.measure_generic_with_style(1.0, 1.0, viewport, 0.0, &style);
+        assert_eq!(
+            styled.button_row_height, 1.0,
+            "TUI's one-row-per-button char-grid geometry is unchanged by Style"
+        );
+    }
+
     // ── Dialog::measure_generic_measured ──────────────────────────────────
 
     /// Fixed-width stand-in for a real font: `6.0` px per char. Mirrors
@@ -2267,6 +3417,39 @@ mod tests {
         assert_eq!(measured.button_row_height, estimated.button_row_height);
         assert_eq!(measured.button_gap, estimated.button_gap);
         assert_eq!(measured.padding, estimated.padding);
+    }
+
+    /// `measure_generic_measured_with_style` combines both seams: the real
+    /// label width drives `button_width` (same as `measure_generic_measured`)
+    /// and `Style::control_height` drives `button_row_height` on a pixel
+    /// backend (same as `measure_generic_with_style`).
+    #[test]
+    fn measure_generic_measured_with_style_combines_both_seams() {
+        let mut d = base_dialog(None);
+        d.buttons = vec![btn("a-very-long-button-label")];
+        let viewport = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let style = Style::default().with_control_height(26.0);
+        let line_height = 16.0;
+
+        let combined = d.measure_generic_measured_with_style(
+            8.0,
+            line_height,
+            viewport,
+            0.0,
+            &FakeMeasure,
+            &style,
+        );
+        let measured_only =
+            d.measure_generic_measured(8.0, line_height, viewport, 0.0, &FakeMeasure);
+
+        assert_eq!(
+            combined.button_row_height, 26.0,
+            "button row height comes from Style::control_height"
+        );
+        assert_eq!(
+            combined.button_width, measured_only.button_width,
+            "button width still tracks the real label width, unaffected by style"
+        );
     }
 
     // ── B3b: ButtonSpec seam ─────────────────────────────────────────────
@@ -2393,13 +3576,15 @@ mod tests {
         assert_eq!(input, back);
     }
 
-    /// A `Form` input reserves one row per field, not a single row like
-    /// every other `DialogInput` variant.
+    /// A `Form` input reserves every field's own row count
+    /// ([`crate::Form::total_field_rows`]) — here a 1-row `TextInput`
+    /// plus a 3-row `TextArea` — not one row per field, and not the
+    /// single row every other `DialogInput` variant occupies.
     #[test]
     fn measure_generic_sizes_input_height_per_form_field() {
         let d = base_dialog(Some(DialogInput::Form(two_field_form())));
         let measure = d.measure_generic(1.0, 1.0, viewport(), 0.0);
-        assert_eq!(measure.input_height, 2.0);
+        assert_eq!(measure.input_height, 4.0);
     }
 
     /// `layout` reserves `input_bounds` tall enough for every field when
@@ -2418,6 +3603,1039 @@ mod tests {
         assert!(
             layout.body_toolbar_layout.is_none(),
             "body_toolbar_layout should be None for Form variant"
+        );
+    }
+}
+
+/// The cell painter's own paint/click round-trip coverage, driven
+/// through `crate::tui::draw_dialog` — the delegate that wraps a ratatui
+/// `Buffer` in the `CellSurface` [`cell_paint::paint`] takes.
+#[cfg(all(test, feature = "tui"))]
+mod cell_paint_tests {
+    use super::cell_test_paint::{draw_dialog, tui_dialog_layout};
+    use super::{
+        Dialog, DialogButton, DialogHit, DialogInput, DialogLayout, DialogMeasure, DialogTextInput,
+    };
+    use crate::primitives::toolbar::{Toolbar, ToolbarButton, ToolbarItemMeasure};
+    use crate::theme::Theme;
+    use crate::tui::ratatui_color;
+    use crate::types::{StyledSpan, StyledText, WidgetId};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    fn make_dialog() -> Dialog {
+        Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText {
+                spans: vec![StyledSpan::plain("Confirm")],
+            },
+            body: vec![StyledText {
+                spans: vec![StyledSpan::plain("Save before quitting?")],
+            }],
+            buttons: vec![
+                DialogButton {
+                    spec: None,
+                    id: WidgetId::new("save"),
+                    label: "Save".into(),
+                    is_default: true,
+                    is_cancel: false,
+                    tint: None,
+                },
+                DialogButton {
+                    spec: None,
+                    id: WidgetId::new("cancel"),
+                    label: "Cancel".into(),
+                    is_default: false,
+                    is_cancel: true,
+                    tint: None,
+                },
+            ],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        }
+    }
+
+    fn make_layout(dialog: &Dialog) -> DialogLayout {
+        let measure = DialogMeasure {
+            width: 40.0,
+            title_height: 1.0,
+            body_height: 2.0,
+            table_height: 0.0,
+            input_height: 0.0,
+            button_row_height: 1.0,
+            button_width: 8.0,
+            button_gap: 2.0,
+            padding: 1.0,
+        };
+        let viewport = crate::event::Rect::new(0.0, 0.0, 80.0, 30.0);
+        dialog.layout(viewport, measure, |_| ToolbarItemMeasure::new(0.0))
+    }
+
+    fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+        buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+    }
+
+    #[test]
+    fn paints_corner_glyphs_and_title() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        let d = make_dialog();
+        let layout = make_layout(&d);
+        draw_dialog(&mut buf, &d, &layout, &Theme::default());
+
+        let bx = layout.bounds.x.round() as u16;
+        let by = layout.bounds.y.round() as u16;
+        let bw = layout.bounds.width.round() as u16;
+        let bh = layout.bounds.height.round() as u16;
+
+        assert_eq!(cell_char(&buf, bx, by), '╭');
+        assert_eq!(cell_char(&buf, bx + bw - 1, by), '╮');
+        assert_eq!(cell_char(&buf, bx, by + bh - 1), '╰');
+        assert_eq!(cell_char(&buf, bx + bw - 1, by + bh - 1), '╯');
+    }
+
+    #[test]
+    fn default_button_has_selected_bg() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        let d = make_dialog();
+        let layout = make_layout(&d);
+        let theme = Theme {
+            selected_bg: crate::types::Color::rgb(99, 0, 0),
+            ..Theme::default()
+        };
+        draw_dialog(&mut buf, &d, &layout, &theme);
+
+        // The first visible button is "Save" (is_default).
+        let vis = &layout.visible_buttons[0];
+        let bx = vis.bounds.x.round() as u16;
+        let by = vis.bounds.y.round() as u16;
+        let bg = buf[(bx, by)].bg;
+        assert_eq!(bg, ratatui::style::Color::Rgb(99, 0, 0));
+    }
+
+    fn cell_fg(buf: &Buffer, x: u16, y: u16) -> ratatui::style::Color {
+        buf[(x, y)]
+            .style()
+            .fg
+            .unwrap_or(ratatui::style::Color::Reset)
+    }
+
+    /// A `DialogButton` with an explicit `Danger` spec reads as
+    /// `[ ⚠ Move to Trash ]` in `theme.error_fg`, through the same
+    /// bracket-chrome path `crate::tui::button` paints a standalone
+    /// `Button` with — not the dialog's own bare highlighted-row look.
+    ///
+    /// Goes through the real `tui_dialog_layout` (not a hand-built
+    /// `DialogMeasure`), so the button box it hands `draw_dialog` is
+    /// exactly what every production TUI caller would compute — this
+    /// is the regression guard for `tui_dialog_layout` sizing its
+    /// button row from `resolved_button_spec()` rather than a fixed
+    /// legacy width.
+    #[test]
+    fn danger_spec_button_renders_with_the_intent_colour_and_bracket_chrome() {
+        let mut d = make_dialog();
+        let mut spec = crate::primitives::button::ButtonSpec::new("Move to Trash");
+        spec.variant = crate::primitives::button::ButtonVariant::Danger;
+        spec.icon = Some(crate::types::Icon::new("\u{f071}", "!"));
+        d.buttons[0].spec = Some(spec);
+
+        let viewport = crate::event::Rect::new(0.0, 0.0, 80.0, 30.0);
+        let layout = tui_dialog_layout(&d, viewport);
+        let theme = Theme::default();
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog(&mut buf, &d, &layout, &theme);
+
+        let vis = &layout.visible_buttons[0];
+        let bx = vis.bounds.x.round() as u16;
+        let by = vis.bounds.y.round() as u16;
+        let bw = vis.bounds.width.round() as u16;
+        let row: String = (bx..bx + bw).map(|x| cell_char(&buf, x, by)).collect();
+
+        assert!(
+            row.starts_with('['),
+            "a spec-backed button paints bracket chrome, got {row:?}"
+        );
+        assert!(
+            row.trim_end().ends_with(']'),
+            "a spec-backed button's closing bracket must not be clipped, got {row:?}"
+        );
+        assert!(row.contains("Move to Trash"));
+        // The fallback half, since this test never turns Nerd Fonts on.
+        assert!(row.contains('!'));
+        assert_eq!(cell_fg(&buf, bx + 2, by), ratatui_color(theme.error_fg));
+    }
+
+    /// The flip side of the test above: a `DialogButton` with no `spec`
+    /// paints through the plain legacy bare-highlighted-row path — no
+    /// bracket chrome, just the label text.
+    #[test]
+    fn legacy_only_button_renders_exactly_as_before() {
+        let d = make_dialog();
+        assert!(d.buttons[0].spec.is_none());
+        let layout = make_layout(&d);
+        let theme = Theme::default();
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog(&mut buf, &d, &layout, &theme);
+
+        let vis = &layout.visible_buttons[0];
+        let bx = vis.bounds.x.round() as u16;
+        let by = vis.bounds.y.round() as u16;
+        let bw = vis.bounds.width.round() as u16;
+        let row: String = (bx..bx + bw).map(|x| cell_char(&buf, x, by)).collect();
+
+        assert!(
+            !row.contains('['),
+            "a legacy-only button must not gain bracket chrome, got {row:?}"
+        );
+        assert!(row.contains("Save"));
+        assert_eq!(cell_fg(&buf, bx + 1, by), ratatui_color(theme.surface_fg));
+    }
+
+    #[test]
+    fn renders_input_field_when_present() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        let mut d = make_dialog();
+        d.input = Some(crate::primitives::dialog::DialogInput::TextInput(
+            crate::primitives::dialog::DialogTextInput {
+                value: "hello".into(),
+                placeholder: String::new(),
+                cursor: Some(5),
+            },
+        ));
+        let measure = DialogMeasure {
+            width: 40.0,
+            title_height: 1.0,
+            body_height: 2.0,
+            table_height: 0.0,
+            input_height: 1.0,
+            button_row_height: 1.0,
+            button_width: 8.0,
+            button_gap: 2.0,
+            padding: 1.0,
+        };
+        let viewport = crate::event::Rect::new(0.0, 0.0, 80.0, 30.0);
+        let layout = d.layout(viewport, measure, |_| ToolbarItemMeasure::new(0.0));
+        let theme = Theme {
+            input_bg: crate::types::Color::rgb(7, 7, 7),
+            ..Theme::default()
+        };
+        draw_dialog(&mut buf, &d, &layout, &theme);
+
+        // Input bounds carry input_bg as the row's bg.
+        let ib = layout.input_bounds.expect("input bounds present");
+        let bg = buf[(ib.x.round() as u16, ib.y.round() as u16)].bg;
+        assert_eq!(bg, ratatui::style::Color::Rgb(7, 7, 7));
+    }
+
+    #[test]
+    fn zero_size_is_a_no_op() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        let d = make_dialog();
+        // Use a zero-size viewport so the layout collapses.
+        let measure = DialogMeasure {
+            width: 0.0,
+            title_height: 0.0,
+            body_height: 0.0,
+            table_height: 0.0,
+            input_height: 0.0,
+            button_row_height: 0.0,
+            button_width: 0.0,
+            button_gap: 0.0,
+            padding: 0.0,
+        };
+        let viewport = crate::event::Rect::new(0.0, 0.0, 0.0, 0.0);
+        let layout = d.layout(viewport, measure, |_| ToolbarItemMeasure::new(0.0));
+        draw_dialog(&mut buf, &d, &layout, &Theme::default());
+        assert_eq!(cell_char(&buf, 0, 0), ' ');
+    }
+
+    // ── Gap A: DialogInput::Toolbar paint↔click round-trip ───────────────
+
+    fn make_toolbar_dialog() -> Dialog {
+        Dialog {
+            id: WidgetId::new("migrate"),
+            title: StyledText {
+                spans: vec![StyledSpan::plain("Confirm migration")],
+            },
+            body: vec![StyledText {
+                spans: vec![StyledSpan::plain("Choose an action:")],
+            }],
+            buttons: vec![DialogButton {
+                spec: None,
+                id: WidgetId::new("ok"),
+                label: "OK".into(),
+                is_default: true,
+                is_cancel: false,
+                tint: None,
+            }],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: Some(DialogInput::Toolbar(Toolbar {
+                id: WidgetId::new("body-toolbar"),
+                buttons: vec![
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("preview"),
+                        label: "Preview".into(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                    ToolbarButton::Separator,
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("apply"),
+                        label: "Apply".into(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                ],
+                bg: None,
+                focused_index: None,
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[test]
+    fn body_toolbar_paints_button_brackets() {
+        let d = make_toolbar_dialog();
+        let viewport = crate::event::Rect::new(0.0, 0.0, 80.0, 30.0);
+        let layout = tui_dialog_layout(&d, viewport);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog(&mut buf, &d, &layout, &Theme::default());
+
+        // The input_bounds slot should be set.
+        assert!(
+            layout.input_bounds.is_some(),
+            "input_bounds should be Some for Toolbar variant"
+        );
+        assert!(
+            layout.body_toolbar_layout.is_some(),
+            "body_toolbar_layout should be Some"
+        );
+
+        // The toolbar should have painted `[` somewhere inside the dialog.
+        let ib = layout.input_bounds.unwrap();
+        let start_y = ib.y.round() as u16;
+        let start_x = ib.x.round() as u16;
+        let end_x = (ib.x + ib.width).round() as u16;
+
+        let mut found_bracket = false;
+        for x in start_x..end_x {
+            if cell_char(&buf, x, start_y) == '[' {
+                found_bracket = true;
+                break;
+            }
+        }
+        assert!(
+            found_bracket,
+            "toolbar `[` bracket should be painted in body slot"
+        );
+    }
+
+    /// Shared body for `body_toolbar_click_routes_to_body_toolbar_button[_at_nonzero_origin]`:
+    /// `tui_dialog_layout` bakes `viewport.x`/`viewport.y` into `Dialog::layout`'s
+    /// `box_x`/`box_y` (absolute frame), so paint + click must agree at a
+    /// non-zero viewport origin too, per LESSONS.md's "layout helpers must
+    /// return coords in the same frame across backends". The
+    /// dialog is centered in an 80×30 viewport and never exceeds ~60×30, so
+    /// a buffer sized to the viewport's far corner (`origin + 80/30`) always
+    /// has room for it.
+    fn body_toolbar_click_routes_to_body_toolbar_button_at(origin_x: f32, origin_y: f32) {
+        let d = make_toolbar_dialog();
+        let viewport = crate::event::Rect::new(origin_x, origin_y, 80.0, 30.0);
+        let layout = tui_dialog_layout(&d, viewport);
+        let buf_w = (origin_x + 80.0).ceil() as u16;
+        let buf_h = (origin_y + 30.0).ceil() as u16;
+        let mut buf = Buffer::empty(Rect::new(0, 0, buf_w, buf_h));
+        draw_dialog(&mut buf, &d, &layout, &Theme::default());
+
+        let tl = layout
+            .body_toolbar_layout
+            .as_ref()
+            .expect("toolbar layout present");
+        // Find the "Preview" button in the toolbar layout.
+        let preview_vis = tl
+            .visible_items
+            .iter()
+            .find(|v| v.action_id.as_ref().map(|id| id.as_str()) == Some("preview"))
+            .expect("preview button visible");
+        assert!(preview_vis.clickable, "preview should be clickable");
+
+        // Click inside the "Preview" button bounds.
+        let cx = preview_vis.bounds.x + 1.0;
+        let cy = preview_vis.bounds.y;
+        match layout.hit_test(cx, cy) {
+            DialogHit::BodyToolbarButton(id) => {
+                assert_eq!(id.as_str(), "preview");
+            }
+            other => panic!("expected BodyToolbarButton(preview), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn body_toolbar_click_routes_to_body_toolbar_button() {
+        body_toolbar_click_routes_to_body_toolbar_button_at(0.0, 0.0);
+    }
+
+    #[test]
+    fn body_toolbar_click_routes_to_body_toolbar_button_at_nonzero_origin() {
+        body_toolbar_click_routes_to_body_toolbar_button_at(7.0, 13.0);
+    }
+
+    /// Shared body for `body_toolbar_apply_button_also_routes[_at_nonzero_origin]`
+    /// — see `body_toolbar_click_routes_to_body_toolbar_button_at` for the
+    /// non-zero-origin rationale.
+    fn body_toolbar_apply_button_also_routes_at(origin_x: f32, origin_y: f32) {
+        let d = make_toolbar_dialog();
+        let viewport = crate::event::Rect::new(origin_x, origin_y, 80.0, 30.0);
+        let layout = tui_dialog_layout(&d, viewport);
+
+        let tl = layout
+            .body_toolbar_layout
+            .as_ref()
+            .expect("toolbar layout present");
+        let apply_vis = tl
+            .visible_items
+            .iter()
+            .find(|v| v.action_id.as_ref().map(|id| id.as_str()) == Some("apply"))
+            .expect("apply button visible");
+
+        let cx = apply_vis.bounds.x + 1.0;
+        let cy = apply_vis.bounds.y;
+        match layout.hit_test(cx, cy) {
+            DialogHit::BodyToolbarButton(id) => {
+                assert_eq!(id.as_str(), "apply");
+            }
+            other => panic!("expected BodyToolbarButton(apply), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn body_toolbar_apply_button_also_routes() {
+        body_toolbar_apply_button_also_routes_at(0.0, 0.0);
+    }
+
+    #[test]
+    fn body_toolbar_apply_button_also_routes_at_nonzero_origin() {
+        body_toolbar_apply_button_also_routes_at(7.0, 13.0);
+    }
+
+    // ── Serde round-trip for DialogInput::Toolbar ─────────────────────────
+
+    #[test]
+    fn serde_roundtrip_dialog_input_toolbar() {
+        use crate::types::WidgetId;
+        let input = DialogInput::Toolbar(Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![
+                ToolbarButton::Action {
+                    spec: None,
+                    id: WidgetId::new("preview"),
+                    label: "Preview".into(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: false,
+                    tooltip: String::new(),
+                },
+                ToolbarButton::Separator,
+            ],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&input).unwrap();
+        let back: DialogInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(input, back);
+    }
+
+    #[test]
+    fn serde_roundtrip_dialog_input_text_input() {
+        let input = DialogInput::TextInput(DialogTextInput {
+            value: "hello".into(),
+            placeholder: "placeholder".into(),
+            cursor: Some(5),
+        });
+        let json = serde_json::to_string(&input).unwrap();
+        let back: DialogInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(input, back);
+    }
+}
+
+/// The `Interactive` half's own unit coverage, for the paths a headless
+/// `TuiDriver` test cannot reach: the assistive-technology action route
+/// and a host-driven `FocusIn`.
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    use crate::a11y::A11yAction;
+    use crate::event::{MouseButton, NamedKey, Point};
+    use crate::interactive::{
+        EventCx, EventHost, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent, SubTarget,
+    };
+    use crate::primitive::{LayoutCtx, Primitive, Units};
+    use crate::types::{StyledSpan, StyledText};
+    use crate::PointerShape;
+
+    /// Minimal [`EventHost`] mock — the same shape
+    /// `crate::primitives::tab_bar`'s own module tests use.
+    #[derive(Debug, Default)]
+    struct MockHost {
+        focus_requests: Vec<Option<SubTarget>>,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, sub: Option<SubTarget>) {
+            self.focus_requests.push(sub);
+        }
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, _cursor: PointerShape) {}
+        fn request_redraw(&mut self) {}
+        fn emit(&mut self, _event: crate::UiEvent) {}
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    fn button(id: &str, label: &str, is_default: bool, is_cancel: bool) -> DialogButton {
+        DialogButton {
+            id: WidgetId::new(id),
+            label: label.into(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        }
+    }
+
+    fn dialog() -> Dialog {
+        Dialog {
+            id: WidgetId::new("dlg"),
+            title: StyledText {
+                spans: vec![StyledSpan::plain("Confirm")],
+            },
+            body: vec![StyledText {
+                spans: vec![StyledSpan::plain("Unsaved edits remain.")],
+            }],
+            buttons: vec![
+                button("ok", "Save", true, false),
+                button("no", "Cancel", false, true),
+            ],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        }
+    }
+
+    fn viewport() -> Rect {
+        Rect::new(0.0, 0.0, 60.0, 20.0)
+    }
+
+    fn layout_of(d: &Dialog) -> DialogPrimitiveLayout {
+        Primitive::layout(d, &LayoutCtx::new(1.0, 1.0, false), viewport())
+    }
+
+    fn run(
+        d: &Dialog,
+        state: &mut DialogState,
+        event: RoutedEvent,
+    ) -> (Handled<DialogAction>, MockHost) {
+        let layout = layout_of(d);
+        let mut host = MockHost::default();
+        let outcome = {
+            let mut cx = EventCx::new(d.id, &mut host);
+            d.handle(state, &event, &layout, &mut cx)
+        };
+        (outcome, host)
+    }
+
+    #[test]
+    fn focus_declares_one_stop_per_button() {
+        let d = dialog();
+        match d.focus() {
+            FocusSpec::Children(stops) => {
+                assert_eq!(stops.len(), 2);
+                assert_eq!(stops[0].sub, SubTarget(0));
+                assert_eq!(stops[1].sub, SubTarget(1));
+            }
+            other => panic!("expected per-button stops, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_button_less_dialog_takes_no_focus() {
+        let mut d = dialog();
+        d.buttons.clear();
+        assert_eq!(d.focus(), FocusSpec::None);
+    }
+
+    #[test]
+    fn a11y_click_activates_the_default_button_when_nothing_holds_focus() {
+        let d = dialog();
+        let mut state = DialogState::default();
+        let (outcome, _) = run(&d, &mut state, RoutedEvent::Action(A11yAction::Click));
+        assert_eq!(
+            outcome,
+            Handled::Event(DialogAction::ButtonActivated(WidgetId::new("ok")))
+        );
+    }
+
+    #[test]
+    fn a11y_click_activates_whichever_button_holds_focus() {
+        let d = dialog();
+        let mut state = DialogState {
+            focused_button: Some(1),
+        };
+        let (outcome, _) = run(&d, &mut state, RoutedEvent::Action(A11yAction::Click));
+        assert_eq!(
+            outcome,
+            Handled::Event(DialogAction::ButtonActivated(WidgetId::new("no")))
+        );
+    }
+
+    #[test]
+    fn focus_in_names_the_stop_the_host_moved_to() {
+        let d = dialog();
+        let mut state = DialogState::default();
+        let (outcome, _) = run(&d, &mut state, RoutedEvent::FocusIn(Some(SubTarget(1))));
+        assert_eq!(outcome, Handled::Consumed);
+        assert_eq!(state.focused_button, Some(1));
+    }
+
+    #[test]
+    fn a_focus_in_naming_no_button_is_ignored() {
+        let d = dialog();
+        let mut state = DialogState::default();
+        let (outcome, _) = run(&d, &mut state, RoutedEvent::FocusIn(Some(SubTarget(7))));
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(state.focused_button, None);
+    }
+
+    #[test]
+    fn escape_reports_the_declared_cancel_button() {
+        let d = dialog();
+        let mut state = DialogState::default();
+        let (outcome, _) = run(
+            &d,
+            &mut state,
+            RoutedEvent::Key(KeyEvent {
+                key: Key::Named(NamedKey::Escape),
+                modifiers: crate::types::Modifiers::default(),
+                repeat: false,
+            }),
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(DialogAction::Cancelled {
+                button: Some(WidgetId::new("no")),
+            })
+        );
+    }
+
+    #[test]
+    fn escape_on_a_dialog_with_no_cancel_button_reports_none() {
+        let mut d = dialog();
+        d.buttons = vec![button("ok", "OK", true, false)];
+        let mut state = DialogState::default();
+        let (outcome, _) = run(
+            &d,
+            &mut state,
+            RoutedEvent::Key(KeyEvent {
+                key: Key::Named(NamedKey::Escape),
+                modifiers: crate::types::Modifiers::default(),
+                repeat: false,
+            }),
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(DialogAction::Cancelled { button: None })
+        );
+    }
+
+    #[test]
+    fn sub_regions_are_reported_in_widget_local_space() {
+        let d = dialog();
+        let layout = layout_of(&d);
+        let regions = d.sub_regions(&layout);
+        assert_eq!(regions.len(), 2);
+        for ((rect, sub), vis) in regions.iter().zip(layout.layout.visible_buttons.iter()) {
+            assert_eq!(*sub, SubTarget(vis.button_idx as u64));
+            assert_eq!(rect.x, vis.bounds.x - layout.area.x);
+            assert_eq!(rect.y, vis.bounds.y - layout.area.y);
+        }
+    }
+
+    /// [`dialog`] with a single-action [`DialogInput::Toolbar`] body
+    /// slot: toolbar id `body-toolbar`, action id `preview`.
+    fn dialog_with_body_toolbar() -> Dialog {
+        use crate::primitives::toolbar::{Toolbar, ToolbarButton};
+
+        let mut d = dialog();
+        d.input = Some(DialogInput::Toolbar(Toolbar {
+            id: WidgetId::new("body-toolbar"),
+            buttons: vec![ToolbarButton::Action {
+                spec: None,
+                id: WidgetId::new("preview"),
+                label: "Preview".into(),
+                icon: None,
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        }));
+        d
+    }
+
+    /// A cell-units [`Primitive::layout`] resolves through
+    /// [`cell_layout`] whatever backend features are compiled in, so a
+    /// body toolbar's slots are measured by `cell_item_width` rather
+    /// than collapsing to zero width.
+    #[test]
+    fn a_cell_units_layout_is_the_shared_cell_layout() {
+        let d = dialog_with_body_toolbar();
+        assert_eq!(layout_of(&d).layout, cell_layout(&d, viewport()));
+    }
+
+    #[test]
+    fn a_cell_units_body_toolbar_slot_is_as_wide_as_its_bracketed_label() {
+        let d = dialog_with_body_toolbar();
+        let layout = layout_of(&d);
+        let toolbar_layout = layout
+            .layout
+            .body_toolbar_layout
+            .as_ref()
+            .expect("body toolbar laid out");
+        let item = toolbar_layout
+            .visible_items
+            .iter()
+            .find(|item| item.action_id == Some(WidgetId::new("preview")))
+            .expect("a laid-out slot for the Preview button");
+        // `[ Preview ]` — "Preview" plus `cell_item_width`'s 4 cells of
+        // bracket chrome.
+        assert_eq!(item.bounds.width, "Preview".len() as f32 + 4.0);
+    }
+
+    #[test]
+    fn a_body_toolbar_click_reports_the_toolbars_own_event() {
+        use crate::primitives::toolbar::ToolbarEvent;
+
+        let d = dialog_with_body_toolbar();
+        let toolbar_id = WidgetId::new("body-toolbar");
+        let preview = WidgetId::new("preview");
+
+        let layout = layout_of(&d);
+        let toolbar_layout = layout
+            .layout
+            .body_toolbar_layout
+            .as_ref()
+            .expect("body toolbar laid out");
+        let hit = toolbar_layout
+            .visible_items
+            .iter()
+            .find(|item| item.action_id == Some(preview))
+            .map(|item| item.bounds)
+            .expect("a laid-out slot for the Preview button");
+
+        let mut state = DialogState::default();
+        let (outcome, _) = run(
+            &d,
+            &mut state,
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                sub: None,
+                local: Point::new(
+                    hit.x + hit.width * 0.5 - layout.area.x,
+                    hit.y + hit.height * 0.5 - layout.area.y,
+                ),
+                mods: crate::types::Modifiers::default(),
+            },
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(DialogAction::BodyToolbar {
+                toolbar: toolbar_id,
+                event: ToolbarEvent::ButtonClicked {
+                    id: preview,
+                    is_active: true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_box_parks_focus_on_the_default_button() {
+        let d = dialog();
+        let layout = layout_of(&d);
+        let body = layout.layout.body_bounds;
+        let mut state = DialogState::default();
+        let (outcome, host) = run(
+            &d,
+            &mut state,
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                sub: None,
+                local: Point::new(body.x - layout.area.x, body.y - layout.area.y),
+                mods: crate::types::Modifiers::default(),
+            },
+        );
+        assert_eq!(outcome, Handled::Consumed);
+        assert_eq!(state.focused_button, Some(0));
+        assert_eq!(host.focus_requests, vec![Some(SubTarget(0))]);
+    }
+
+    #[test]
+    fn a_click_outside_the_box_bubbles() {
+        let d = dialog();
+        let mut state = DialogState::default();
+        let (outcome, _) = run(
+            &d,
+            &mut state,
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                sub: None,
+                local: Point::new(0.0, 0.0),
+                mods: crate::types::Modifiers::default(),
+            },
+        );
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    #[test]
+    fn layout_carries_the_backends_nerd_font_state() {
+        let d = dialog();
+        let with = Primitive::layout(&d, &LayoutCtx::new(1.0, 1.0, true), viewport());
+        let without = Primitive::layout(&d, &LayoutCtx::new(1.0, 1.0, false), viewport());
+        assert!(with.nerd_fonts);
+        assert!(!without.nerd_fonts);
+    }
+}
+
+/// Cell-painting entry points used by this module's own `#[cfg(test)]`
+/// rasteriser tests: they build the `Buffer` -> [`crate::CellSurface`]
+/// adapter (private to `crate::tui`) the same way
+/// [`crate::primitive::Primitive::paint_cells`] does, so a test can
+/// paint into a bare ratatui buffer without a backend.
+#[cfg(all(test, feature = "tui"))]
+mod cell_test_paint {
+    use super::*;
+    use crate::theme::Theme;
+    use ratatui::buffer::Buffer;
+
+    fn surface<'a>(
+        buf: &'a mut Buffer,
+        sink: &'a mut Option<(u16, u16, crate::cell_surface::CursorShape)>,
+    ) -> impl crate::CellSurface + 'a {
+        crate::tui::cell_surface::TuiCellSurface::over(
+            buf,
+            crate::backend::ColorDepth::TrueColor,
+            sink,
+        )
+    }
+
+    pub fn tui_dialog_layout(dialog: &Dialog, viewport: Rect) -> DialogLayout {
+        cell_layout(dialog, viewport)
+    }
+
+    pub fn draw_dialog(buf: &mut Buffer, dialog: &Dialog, layout: &DialogLayout, theme: &Theme) {
+        let mut sink = None;
+        cell_paint::paint(dialog, layout, &mut surface(buf, &mut sink), theme, false);
+    }
+}
+
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::event::Rect as QRect;
+    use crate::event::Viewport;
+    use crate::macos::headless::BitmapSurface;
+    use crate::macos::text::make_font;
+    use crate::macos::MacBackend;
+    use crate::primitives::dialog::DialogButton;
+    use crate::primitives::dialog::{Dialog, DialogLayout};
+    use crate::theme::Theme;
+    use crate::types::{Color, StyledText, WidgetId};
+    use crate::Backend;
+    use core_text::font::CTFont;
+
+    const W: u32 = 320;
+    const H: u32 = 200;
+
+    fn font() -> CTFont {
+        make_font("Menlo", 14.0).expect("Menlo installed")
+    }
+
+    fn sample_dialog() -> Dialog {
+        Dialog {
+            id: WidgetId::new("dlg"),
+            title: StyledText::plain("Confirm"),
+            body: vec![StyledText::plain("Delete this file?")],
+            buttons: vec![
+                DialogButton {
+                    spec: None,
+                    id: WidgetId::new("cancel"),
+                    label: "Cancel".into(),
+                    is_default: false,
+                    is_cancel: true,
+                    tint: None,
+                },
+                DialogButton {
+                    spec: None,
+                    id: WidgetId::new("ok"),
+                    label: "Delete".into(),
+                    is_default: true,
+                    is_cancel: false,
+                    tint: None,
+                },
+            ],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        }
+    }
+
+    /// Paint `dialog` centred in the full viewport through the
+    /// widget-contract path and hand back both the pixels and the layout
+    /// the backend resolved, so every probe below reads the geometry that
+    /// was actually painted.
+    fn paint_via_backend(dialog: &Dialog) -> (BitmapSurface, DialogLayout) {
+        let viewport = QRect::new(0.0, 0.0, W as f32, H as f32);
+        let surface = BitmapSurface::new(W, H);
+        surface.fill(0.0, 0.0, 0.0, 0.0);
+        let mut backend = MacBackend::new();
+        backend.set_current_font(font());
+        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
+        let layout = backend.enter_frame_scope(surface.context_ptr(), |b| {
+            b.draw_primitive(viewport, dialog).layout
+        });
+        backend.end_frame();
+        (surface, layout)
+    }
+
+    #[test]
+    fn dialog_paints_surface_bg() {
+        let dialog = sample_dialog();
+        let (surface, layout) = paint_via_backend(&dialog);
+        let theme = Theme::default();
+        let b = layout.bounds;
+        // Probe near the right edge, away from the body text.
+        let (r, g, bp, _) =
+            surface.pixel((b.x + b.width - 8.0) as u32, (b.y + b.height - 4.0) as u32);
+        assert_eq!(
+            (r, g, bp),
+            (theme.surface_bg.r, theme.surface_bg.g, theme.surface_bg.b),
+        );
+    }
+
+    #[test]
+    fn default_button_paints_selected_bg() {
+        let dialog = sample_dialog();
+        let (surface, layout) = paint_via_backend(&dialog);
+        let theme = Theme::default();
+        // "Delete" is the default button — second in visible_buttons.
+        let btn = layout
+            .visible_buttons
+            .iter()
+            .find(|v| v.button_idx == 1)
+            .expect("default button visible");
+        // Probe near top edge of the button (away from label glyphs).
+        let px = (btn.bounds.x + btn.bounds.width / 2.0) as u32;
+        let py = (btn.bounds.y + 1.0) as u32;
+        let (r, g, b, _) = surface.pixel(px, py);
+        assert_eq!(
+            (r, g, b),
+            (
+                theme.selected_bg.r,
+                theme.selected_bg.g,
+                theme.selected_bg.b
+            ),
+        );
+    }
+
+    #[test]
+    fn button_rects_resolved_for_each_visible_button() {
+        let dialog = sample_dialog();
+        let (_surface, layout) = paint_via_backend(&dialog);
+        assert_eq!(layout.visible_buttons.len(), 2);
+    }
+
+    /// Every button now gets a stroked border, not just the
+    /// default button's selected-bg fill — pre-migration macOS drew no
+    /// button border at all (this test would have failed against the
+    /// old per-backend rasteriser: the edge pixel equalled the plain
+    /// surface bg).
+    #[test]
+    fn every_button_paints_a_border_stroke() {
+        let dialog = sample_dialog();
+        let (surface, layout) = paint_via_backend(&dialog);
+        // Cancel (button_idx 0) is NOT the default button, so its
+        // interior is plain surface_bg — its top edge should still
+        // differ (border ink) from a point 3px further in.
+        let btn = layout
+            .visible_buttons
+            .iter()
+            .find(|v| v.button_idx == 0)
+            .expect("cancel button visible");
+        let edge = surface.pixel(
+            (btn.bounds.x + btn.bounds.width / 2.0) as u32,
+            btn.bounds.y as u32,
+        );
+        let inner = surface.pixel(
+            (btn.bounds.x + btn.bounds.width / 2.0) as u32,
+            (btn.bounds.y + 3.0) as u32,
+        );
+        assert_ne!(
+            edge, inner,
+            "button top edge should show border ink, distinct from the button's own \
+             interior (edge={edge:?}, inner={inner:?})"
+        );
+    }
+
+    /// `DialogButton::tint` is now honoured on every backend —
+    /// pre-migration macOS always painted every label in
+    /// `theme.surface_fg`, silently dropping a caller's tint (the field's
+    /// own doc says it's for destructive-action colouring, e.g. "Delete").
+    #[test]
+    fn tinted_button_label_paints_in_the_tint_colour() {
+        let mut dialog = sample_dialog();
+        let tint = Color::rgb(220, 40, 40);
+        dialog.buttons[1].tint = Some(tint); // "Delete" — the default button
+        let (surface, layout) = paint_via_backend(&dialog);
+        let btn = layout
+            .visible_buttons
+            .iter()
+            .find(|v| v.button_idx == 1)
+            .expect("default button visible");
+        // Scan the button row for the tint colour — the label is
+        // centred, so a fixed-x probe risks landing between glyphs.
+        let y = (btn.bounds.y + btn.bounds.height / 2.0) as u32;
+        let found = (btn.bounds.x as u32..(btn.bounds.x + btn.bounds.width) as u32)
+            .map(|x| surface.pixel(x, y))
+            .any(|(r, g, b, _)| (r, g, b) == (tint.r, tint.g, tint.b));
+        assert!(
+            found,
+            "tinted button label should paint at least one pixel in the tint colour \
+             somewhere in its row"
         );
     }
 }

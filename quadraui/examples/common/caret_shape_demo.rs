@@ -7,7 +7,7 @@
 //! primitive defines and calls `backend.set_caret_shape` exactly once per
 //! mode *change* — never every frame — matching
 //! [`quadraui::Backend::set_caret_shape`]'s doc on why debouncing is the
-//! caller's job, not `draw_editor`'s.
+//! caller's job, not the editor paint's.
 //!
 //! There is no paintable, headless-observable effect for the *hardware*
 //! caret itself (DECSCUSR is a raw terminal write with nothing in a
@@ -19,10 +19,11 @@
 //! Keys: `i` Insert (Bar), `r` Replace-pending (Underline), `n` Normal
 //! (Block). Esc quits.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
     AppLogic, Backend, Color, Editor, EditorCursor, EditorCursorPos, EditorCursorShape, EditorLine,
-    EditorStyle, EditorStyledSpan, InteractionState, Key, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, UiEvent, WidgetId,
+    EditorStyle, EditorStyledSpan, Key, NamedKey, Reaction, Rect, StatusBar, StatusBarSegment,
+    UiEvent, WidgetId,
 };
 
 pub struct CaretShapeDemo {
@@ -159,17 +160,13 @@ impl AppLogic for CaretShapeDemo {
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let editor = self.build_editor(backend);
-        backend.draw_editor(editor.rect, &editor);
+        backend.draw_primitive(editor.rect, &editor);
 
         let vp = backend.viewport();
         let lh = backend.line_height();
         let bar_h = if lh > 1.5 { lh * 1.5 } else { lh };
         let bar_rect = Rect::new(0.0, vp.height - bar_h, vp.width, bar_h);
-        let _ = backend.draw_status_bar_interactive(
-            bar_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(bar_rect, &self.status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {

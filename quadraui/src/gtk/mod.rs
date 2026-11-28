@@ -1,24 +1,14 @@
-//! Public GTK (Cairo + Pango) rasterisers for `quadraui` primitives.
+//! GTK backend: GTK4 with Cairo painting and Pango text.
 //!
-//! Enabled via the `gtk` Cargo feature. Apps depend on `quadraui` with
-//! `features = ["gtk"]` and call these `draw_*` functions to paint
-//! primitives onto a [`gtk4::cairo::Context`] using a
-//! [`pango::Layout`] for text measurement.
+//! Enabled via the `gtk` Cargo feature. Every widget paints through its
+//! widget contract (`Backend::draw_dyn`) on `GtkBackend`'s `PaintSurface`
+//! over a [`gtk4::cairo::Context`]; this module carries only the platform
+//! plumbing (window, events, text measurement, services, the run loop and
+//! the test driver).
 //!
-//! Primitives own layout, backends rasterise. Most GTK rasterisers in this
-//! module compute the primitive's `*Layout` internally because Pango
-//! measurement requires the live `pango::Layout` — taking the layout
-//! pre-computed would force callers to share that handle through two
-//! separate phases. The result the layout would have produced is
-//! returned alongside any per-frame hit regions so callers can dispatch
-//! clicks.
-//!
-//! Most of the free functions re-exported at the bottom of this module are
-//! painter internals, not a documented API: **unstable, not covered by
-//! semver** — they can move, split, or disappear between any two 0.1.x
-//! releases with no version bump. The few re-exports with doc comments on
-//! this page (`GtkBackend`, …) are the stable, consumer-depended-on subset;
-//! everything else is `#[doc(hidden)]`.
+//! The re-exports with doc comments on this page (`GtkBackend`, `run`, …)
+//! are the stable, consumer-depended-on subset; everything else is
+//! `#[doc(hidden)]`: **unstable, not covered by semver**.
 
 use gtk4::cairo::Context;
 use gtk4::pango;
@@ -110,180 +100,31 @@ pub(crate) fn test_render_guard() -> TestRenderGuard {
     }
 }
 
-mod activity_bar;
 mod app_font;
 pub mod backend;
-mod board;
-mod chart;
-mod combo_box;
-mod command_center;
-mod command_line;
-mod completions;
-mod context_menu;
-mod data_table;
-mod date_picker;
-mod dialog;
-mod diff_view;
-mod drop_overlay;
-mod editor;
 pub mod events;
-mod form;
-mod image;
-mod list;
-mod menu_bar;
-// `MenuOverlay` is the module's only `pub` item and has zero reachers —
-// see the `pub use` block below for the full unused-flat-re-export
-// inventory this mirrors. `pub mod` (not `mod`): narrowing to `pub(crate)`
-// is the separate, breaking visibility step `CLAUDE.md`'s "Downstream
-// consumers" rule 8 calls out — `#[doc(hidden)]` gets the same "unstable,
-// not covered by semver" result without it.
-#[doc(hidden)]
-pub mod menu_overlay;
-mod message_list;
-mod minimap;
-mod multi_section_view;
-mod number_input;
 mod painted_text;
-mod palette;
-mod panel;
-mod pipeline_view;
-mod progress;
-mod rich_text_popup;
 mod run;
-pub mod scroll_view;
-mod scrollbar;
 pub mod services;
 pub mod shell_runner;
-mod sidebar_panel;
-mod spinner;
-mod split;
-mod split_tree;
-mod status_bar;
-mod surface;
-mod tab_bar;
-mod terminal;
+pub(crate) mod surface;
 pub mod testing;
-mod text_display;
-mod text_input;
-mod toast;
-mod toolbar;
-mod tooltip;
 mod tray;
-mod tree;
 
 // `TabBarHits` is `#[deprecated]` — this re-export stays (a
 // dropped re-export is its own breaking change) until the six-method/
 // four-backend swap to `TabBarLayout` lands.
 #[allow(deprecated)]
 pub use crate::primitives::tab_bar::TabBarHits;
-// The flat re-exports below split into two groups, verified by grepping
-// `~/src/vimcode/src`, `~/src/coord-tui/src`, and every in-tree consumer
-// (`quadraui/examples`, `quadraui/benches`, `quadraui/tests`, `kubeui*`) for
-// `quadraui::gtk::<name>` / `crate::gtk::<name>`: the handful a real caller
-// reaches by this exact flat path stay documented; everything else is a
-// painter internal duplicating what `Backend::draw_*` already exposes, with
-// zero reachers, so it is `#[doc(hidden)]` — unstable, not covered by
-// semver, free to move or disappear without a version bump (see
-// `Cargo.toml`'s `[package.metadata.cargo-semver-checks.lints]`).
-pub use activity_bar::ACTIVITY_ROW_PX;
-#[doc(hidden)]
-pub use activity_bar::{draw_activity_bar, draw_activity_bar_with_style};
+// The flat re-exports below a real caller reaches by this exact path stay
+// documented; the rest are `#[doc(hidden)]` — unstable, not covered by
+// semver (see `Cargo.toml`'s `[package.metadata.cargo-semver-checks.lints]`).
 pub use backend::GtkBackend;
-#[doc(hidden)]
-pub use board::gtk_board_layout;
-#[doc(hidden)]
-pub use chart::gtk_chart_layout;
-#[doc(hidden)]
-pub use command_center::{draw_command_center, gtk_command_center_layout};
-#[doc(hidden)]
-pub use completions::draw_completions;
-#[doc(hidden)]
-pub use context_menu::draw_context_menu;
-pub use data_table::draw_data_table;
-#[doc(hidden)]
-pub use data_table::{
-    draw_data_table_with_glyphs, draw_data_table_with_state, gtk_data_table_layout,
-};
-#[doc(hidden)]
-pub use dialog::draw_dialog;
-pub use editor::{draw_editor, editor_col_at_x};
 #[doc(hidden)]
 pub use events::{wire_da_events, wire_da_events_with_scroll_direction};
 #[doc(hidden)]
-pub use form::draw_settings_chrome;
-#[doc(hidden)]
-pub use image::draw_image;
-#[doc(hidden)]
-pub use list::{draw_list, draw_list_with_state, gtk_list_layout};
-#[doc(hidden)]
-pub use menu_bar::{draw_menu_bar, gtk_menu_bar_layout};
-#[doc(hidden)]
-pub use menu_overlay::MenuOverlay;
-#[doc(hidden)]
-pub use message_list::draw_message_list;
-pub use minimap::draw_minimap;
-// The legibility/render-mode thresholds (`is_legible`, `render_mode`,
-// `minimap_font_px`, `MinimapRenderMode`) and the shared `ROW_PITCH_PX` /
-// `COLUMN_CAPACITY` geometry constants moved to `primitives::minimap` so
-// `win::minimap` (and any future macOS rasteriser) consume the exact same
-// decision logic — see that module's docs. Zero hits for any of those
-// names in `~/src/coord-tui/src` or `~/src/vimcode/src`, so they're
-// dropped from this re-export list rather than kept as a stale alias
-// (CLAUDE.md's "Downstream consumers" rule 8: zero hits ⇒ free to move).
-#[doc(hidden)]
-pub use minimap::gtk_minimap_layout;
-#[doc(hidden)]
-pub use multi_section_view::{
-    draw_multi_section_view, gtk_msv_layout, metrics_for as multi_section_view_metrics,
-};
-#[doc(hidden)]
-pub use palette::{draw_palette, gtk_palette_layout};
-#[doc(hidden)]
-pub use panel::gtk_panel_layout;
-#[doc(hidden)]
-pub use pipeline_view::gtk_pipeline_view_layout;
-#[doc(hidden)]
-pub use progress::gtk_progress_layout;
-#[doc(hidden)]
-pub use rich_text_popup::{
-    draw_rich_text_popup, RICH_TEXT_POPUP_SB_INSET, RICH_TEXT_POPUP_SB_WIDTH,
-};
-#[doc(hidden)]
 pub use run::run_with;
 pub use run::{app_id_is_valid, display_available, run, GtkRunner, RunConfig, StepOutcome};
-#[doc(hidden)]
-pub use sidebar_panel::gtk_sidebar_panel_layout;
-#[doc(hidden)]
-pub use spinner::{draw_spinner, gtk_spinner_layout};
-#[doc(hidden)]
-pub use split::gtk_split_layout;
-#[doc(hidden)]
-pub use split_tree::gtk_split_tree_layout;
-// `draw_status_bar`/`MIN_GAP_PX` have zero reachers (vimcode migrated its
-// last direct caller onto `Backend::draw_status_bar_interactive` — see
-// `status_bar.rs`'s module doc) — `#[doc(hidden)]` like their siblings
-// above.
-#[doc(hidden)]
-pub use status_bar::{draw_status_bar, MIN_GAP_PX};
-#[doc(hidden)]
-pub use tab_bar::{
-    draw_tab_bar, draw_tab_bar_icons, draw_tab_bar_icons_with_chrome,
-    draw_tab_bar_icons_with_chrome_and_glyphs, draw_tab_bar_with_chrome,
-    draw_tab_bar_with_chrome_and_glyphs,
-};
-#[doc(hidden)]
-pub use text_display::{draw_text_display, gtk_text_display_layout};
-#[doc(hidden)]
-pub use text_input::{draw_text_input, gtk_text_input_layout};
-#[doc(hidden)]
-pub use toast::gtk_toast_stack_layout;
-#[doc(hidden)]
-pub use toolbar::{draw_toolbar, draw_toolbar_with_options, gtk_toolbar_layout};
-#[doc(hidden)]
-pub use tooltip::{draw_tooltip, draw_tooltip_with_chrome};
-pub use tree::draw_tree;
-#[doc(hidden)]
-pub use tree::{draw_tree_with_state, gtk_tree_layout, gtk_tree_layout_measured};
 
 /// Convert a `quadraui::Color` (0-255 RGBA) into Cairo's normalised
 /// `(r, g, b)` tuple. Alpha is dropped — Cairo supports
@@ -349,9 +190,8 @@ pub use pango::Layout as PangoLayout;
 /// until [`Backend::set_nerd_font_fallback`][crate::Backend::set_nerd_font_fallback]
 /// overrides it.
 ///
-/// Matches the family [`activity_bar::ICON_FONT_DESC`] and
-/// [`tab_bar::tab_icon_font`] already pin for the activity bar and tab
-/// icons — kept as one named constant so retargeting to a
+/// Matches the family [`tab_icon_font`] already pins for the
+/// activity bar and tab icons — kept as one named constant so retargeting to a
 /// differently-named Nerd Font patch (or a consumer's fontconfig alias)
 /// is a one-line change instead of hunting every rasteriser that
 /// references the literal.
@@ -376,7 +216,7 @@ thread_local! {
 }
 
 /// The family [`with_nerd_font_fallback`]/[`chrome_font_description`]/
-/// [`tab_bar::tab_icon_font`] currently append/substitute for Nerd-Font
+/// [`tab_icon_font`] currently append/substitute for Nerd-Font
 /// glyphs — [`NERD_FONT_FALLBACK_FAMILY`] until
 /// [`set_current_nerd_font_fallback_family`] overrides it.
 pub(crate) fn current_nerd_font_fallback_family() -> String {
@@ -385,7 +225,7 @@ pub(crate) fn current_nerd_font_fallback_family() -> String {
 
 /// Override the family every subsequent call on this thread to
 /// [`with_nerd_font_fallback`]/[`chrome_font_description`]/
-/// [`tab_bar::tab_icon_font`] resolves against — thread-wide, not
+/// [`tab_icon_font`] resolves against — thread-wide, not
 /// process-wide, since the backing store is a `thread_local` (see its
 /// doc above); GTK's single-threaded glib main loop is what makes that
 /// equivalent to "process-wide" in practice for a real app. Backs
@@ -453,6 +293,27 @@ pub(crate) fn with_nerd_font_fallback(base: &pango::FontDescription) -> pango::F
     desc
 }
 
+/// The Nerd-Font-swapped variant of the tab bar's label font, used to
+/// measure [`crate::TabIcon`] glyph widths — the space the tab strip's
+/// layout and its paint must agree to reserve. Painting itself goes
+/// through the ambient font the strip's paint surface already carries.
+///
+/// Unlike [`with_nerd_font_fallback`], this *replaces* the family
+/// entirely rather than appending — tab icons are always measured as a
+/// Nerd-Font glyph with no ASCII-fallback text form (`TabIcon` carries
+/// just one `glyph` field, unlike `Icon`'s `glyph`/`fallback` pair), so
+/// there's no caller-family text to preserve for this geometry-only
+/// pass.
+pub(crate) fn tab_icon_font(base: &pango::FontDescription) -> pango::FontDescription {
+    let mut f = base.clone();
+    f.set_family(&format!(
+        "{}, {}, monospace",
+        current_nerd_font_fallback_family(),
+        crate::codicon::FONT_FAMILY
+    ));
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,9 +351,8 @@ mod tests {
 
     /// [`with_nerd_font_fallback`] mirrors [`chrome_font_description`]
     /// for callers that only have a live `FontDescription` to hand (e.g.
-    /// `gtk::palette::draw_palette`'s icon-glyph swap, which must not
-    /// disturb the row's base font for the label text painted around
-    /// it) — same family-list-append behaviour, size preserved.
+    /// an icon-glyph swap that must not disturb the row's base font for
+    /// the label text painted around it) — same family-list-append behaviour, size preserved.
     #[test]
     fn with_nerd_font_fallback_appends_to_an_existing_description() {
         let base = pango::FontDescription::from_string("Monospace 13");
@@ -539,7 +399,7 @@ mod tests {
         assert_eq!(family, "Sans,Consumer Icons,codicon");
     }
 
-    /// [`tab_bar::tab_icon_font`] replaces the family entirely (see its
+    /// [`tab_icon_font`] replaces the family entirely (see its
     /// own doc for why) rather than appending — confirm it also tracks
     /// the override, not just `with_nerd_font_fallback`'s append path.
     #[test]
@@ -548,7 +408,7 @@ mod tests {
         set_current_nerd_font_fallback_family("Consumer Icons");
 
         let base = pango::FontDescription::from_string("Sans 11");
-        let desc = tab_bar::tab_icon_font(&base);
+        let desc = tab_icon_font(&base);
         let family = desc.family().expect("family set").to_string();
         assert_eq!(family, "Consumer Icons, codicon, monospace");
     }

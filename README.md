@@ -1,90 +1,179 @@
 # quadraui
 
-**One Rust UI codebase that runs in a terminal and as a native desktop window.**
+**A cross-platform UI framework for Rust, Python and Node.js that also runs in a terminal.**
 
-quadraui is a widget toolkit with four rendering backends: **TUI** (via
-ratatui), **GTK4** (Cairo + Pango), **macOS** (Core Graphics + Core Text)
-and **Windows** (Direct2D + DirectWrite). You write your app once, and the
-same code runs over SSH in a terminal or as a native window, with only
-the one-line runner call in `main` changing.
+Write an app once. It runs in a terminal (over SSH too) and as a native
+window on macOS, Linux (GTK4) and Windows, drawn by quadraui's own renderers
+for each.
 
+| Terminal | GTK4 (Linux) | Windows | macOS |
+|:---:|:---:|:---:|:---:|
+| ![The counter app in a terminal](site/src/images/hero-tui.png) | ![The counter app on GTK4](site/src/images/hero-gtk.png) | ![The counter app on Windows](site/src/images/hero-win.png) | ![The counter app on macOS](site/src/images/hero-macos.png) |
+
+*The counter below, as each backend paints it. These are real renders, made
+by `scripts/capture_hero.sh` through each backend's headless test driver.*
+
+If you know **Elm, iced, Textual or React**, you know the shape already:
+**state**, a **view** that turns state into a widget tree each frame, and
+**update** code that changes state when an event arrives. There is no data
+binding and no manual redraw. Here is the same counter in each language,
+built from the same `Column` and `Row` tree:
+
+**Python**
+
+<!-- sample: examples/hero/python/counter.py -->
+```python
+from quadraui.app import App, Button, Column, Row, Text
+
+
+class Counter:
+    def __init__(self):
+        self.count = 0
+
+    def view(self):
+        return Column(
+            Text(f"Count: {self.count}", id="count"),
+            Row(
+                Button("-", id="dec", on_click=self.dec),
+                Button("+", id="inc", on_click=self.inc),
+                size="content",
+            ),
+        )
+
+    def inc(self):
+        self.count += 1
+
+    def dec(self):
+        self.count -= 1
+
+
+if __name__ == "__main__":
+    App(view=Counter().view).run_tui()  # q quits; or .run_native(title="Counter"): same Counter
+```
+
+**TypeScript (JSX)**
+
+<!-- sample: examples/hero/node/counter.tsx -->
+```tsx
+import { App } from "@quadraui/node/app";
+
+class Counter {
+  count = 0;
+
+  view() {
+    return (
+      <column>
+        <text id="count">Count: {this.count}</text>
+        <row size="content">
+          <button id="dec" label="-" onClick={() => this.count--} />
+          <button id="inc" label="+" onClick={() => this.count++} />
+        </row>
+      </column>
+    );
+  }
+}
+
+if (require.main === module) {
+  const counter = new Counter();
+  new App({ view: () => counter.view() }).runTui(); // q quits; or .runNative("Counter"): same Counter
+}
+module.exports = { Counter };
+```
+
+**Rust**: the same tree. A node maps its events to a message, and one
+`update` applies it, as in Elm and iced.
+
+<!-- sample: examples/hero/rust/src/main.rs -->
 ```rust
 use quadraui::prelude::*;
 
-struct Hello { keys_pressed: u32 }
-
-impl Hello {
-    fn config() -> ShellConfig {
-        ShellConfig::new("Hello", Vec::new())
-            .with_status_bar()
-            // No panels, so no activity-bar column to pick one with.
-            .with_activity_bar_width(0.0)
-    }
+#[derive(Default)]
+pub struct Counter {
+    pub count: i32,
 }
 
-impl ShellApp for Hello {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
-        // The shell already computed where the status bar goes —
-        // no viewport arithmetic here. Describe the UI as plain data;
-        // the backend rasterises it natively.
-        let Some(rect) = layout.status_bar_bounds else { return };
-        let bar = StatusBar {
-            id: WidgetId::new("status:bar"),
-            left_segments: vec![StatusBarSegment {
-                text: format!(" Hello, quadraui! (keys: {}) ", self.keys_pressed),
-                fg: Color::rgb(255, 255, 255),
-                bg: Color::rgb(40, 80, 120),
-                bold: true,
-                action_id: None,
-            }],
-            right_segments: vec![],
-        };
-        let mut frame = ScreenLayout::new();
-        frame.push(Surface::StatusBar { rect, bar, hovered: None, pressed: None });
-        frame.draw(backend);
-    }
+#[derive(Clone)]
+pub enum Msg {
+    Inc,
+    Dec,
+}
 
-    fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend, _ctx: &ShellContext) -> Reaction {
-        match event {
-            UiEvent::KeyPressed { key: Key::Char('q'), .. } => Reaction::Exit,
-            UiEvent::KeyPressed { .. } => { self.keys_pressed += 1; Reaction::Redraw }
-            _ => Reaction::Continue,
+impl View for Counter {
+    type Msg = Msg;
+    fn view(&self) -> Node<Msg> {
+        column([
+            text(format!("Count: {}", self.count)).id("count"),
+            row([
+                button("-").id("dec").on_click(Msg::Dec),
+                button("+").id("inc").on_click(Msg::Inc),
+            ])
+            .content(),
+        ])
+    }
+    fn update(&mut self, msg: Msg) -> Command {
+        match msg {
+            Msg::Inc => self.count += 1,
+            Msg::Dec => self.count -= 1,
         }
+        Command::None
     }
 }
 
-fn main() {
-    quadraui::tui::shell_runner::run_with_shell(Hello { keys_pressed: 0 }, Hello::config());
-    // quadraui::gtk::shell_runner::run_with_shell(...), quadraui::macos::... or
-    // quadraui::win::... for a native window: same `Hello`.
+fn main() -> Result<(), quadraui::RunError> {
+    run_tui(Counter::default()) // or run_native: the same Counter in a window
 }
 ```
 
-The full version is `quadraui/examples/hello.rs`:
-`cargo run --example hello --features tui`.
+All three are run headless in CI with the same clicks (`examples/hero/`).
+
+```sh
+cargo add quadraui --features tui   # add gtk, macos or win for a native window
+pip install quadraui
+npm install @quadraui/node          # published with 0.12; until then, build from a clone
+```
+
+These track `develop`, which becomes 0.12: crates.io and PyPI carry 0.11
+today and npm has no package yet, so each quick start below shows how to
+run it from a clone until 0.12 ships.
+
+📖 **[Docs and quick starts](https://jdonaghy.github.io/quadraui)**
+([Rust](https://jdonaghy.github.io/quadraui/quick-start/rust.html) ·
+[Python](https://jdonaghy.github.io/quadraui/quick-start/python.html) ·
+[Node](https://jdonaghy.github.io/quadraui/quick-start/node.html)) ·
+[Widget gallery](https://jdonaghy.github.io/quadraui/gallery/index.html) ·
+[API reference](https://docs.rs/quadraui) ·
+[Examples](examples/hero/) ·
+[Changelog](CHANGELOG.md)
 
 ## Why it is different
 
 - **Terminal and native from one codebase.** Ratatui and Textual have no
   native backend; egui, iced and Slint have no terminal backend. quadraui
   has both, behind one trait.
-- **Paint and click share one layout.** Every primitive exposes a
-  `layout(...)` that the rasteriser paints from and the host hit-tests
-  against. Mouse clicks cannot drift from what is on screen, because both
-  read the same computed rectangles.
+- **One implementation per widget.** A widget is one Rust type that
+  implements two traits: `Primitive` (lay out and paint) and
+  `Interactive` (focus, input, popups). The same code paints on all four
+  backends; a backend supplies drawing verbs and platform services and
+  holds none of any widget's layout, paint or input logic.
+- **Paint and click share one layout.** A widget's `layout(...)` result
+  is what it paints from and what its event handler hit-tests against.
+  Mouse clicks cannot drift from what is on screen, because both read the
+  same computed rectangles.
 - **Small, and idle when idle.** A macOS release binary measured 0.7–2.0 MB
   in the 2026-09-26 audit. The runtime is event-driven: an app with
   nothing to do renders nothing.
-- **Declarative, serialisable widgets.** Primitives are plain data
-  (`Serialize`), events are plain data routed by `WidgetId`, and no
-  closures cross the API. That is what makes scripting practical (vimcode
-  lets Lua extensions declare quadraui views), and later, language
-  bindings.
+- **Declarative, serialisable widgets.** Widgets are plain data
+  (`Serialize`), events are plain data routed by `WidgetId`, and no widget
+  holds a closure. That is what makes scripting practical (vimcode lets
+  Lua extensions declare quadraui views) and what the Python and Node.js
+  bindings are built on. The app layers in all three languages attach
+  handlers to the view's nodes, outside the widgets: callbacks in Python
+  and Node, event-to-message closures in Rust.
 - **Honest about capabilities.** `BackendCaps` tells an app what the
   current backend can do. Where a terminal cannot do something (a tray
   icon, a native dialog) the backend degrades and says so, rather than
   silently doing nothing.
-- **Heavily tested.** Around 7,200 tests, including headless
+- **Heavily tested.** Around 8,600 tests, including headless
   paint-then-click round trips on all four backends, an end-to-end
   `TuiDriver` that drives real example apps through the event loop, and
   benchmarks for 100k-row tables and trees and a 4k-line editor.
@@ -93,8 +182,8 @@ The full version is `quadraui/examples/hello.rs`:
 
 **A good fit:** keyboard-driven developer, ops and data tools (editors,
 dashboards, log viewers, database and HTTP clients) that should run in a
-terminal over SSH *and* as a native window, written in Rust, by people
-comfortable with a pre-1.0 API.
+terminal over SSH *and* as a native window, written in Rust, Python or
+TypeScript, by people comfortable with a pre-1.0 API.
 
 **Not a fit, today:**
 
@@ -108,12 +197,14 @@ comfortable with a pre-1.0 API.
   quadraui#900.
 - **Right-to-left text.** East-Asian character width is handled; RTL,
   bidi and complex shaping are not, and are out of scope.
-- **Multiple windows** (quadraui#1120), and **languages other than Rust**
-  (bindings are a later phase, quadraui#1096).
+- **Multiple windows** (quadraui#1120).
 
 ## Status
 
-`0.11.x` — pre-1.0, published on crates.io. Breaking changes are grouped
+`0.12.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI at
+the same minor version. `@quadraui/node` is first published to npm with
+0.12, the next release, and the docs site already tracks `develop`, which
+becomes 0.12. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
 release may change is D-019 in
 [`quadraui/docs/decisions/DECISIONS.md`](quadraui/docs/decisions/DECISIONS.md);
@@ -121,10 +212,10 @@ the release order and the 1.0 bar are in [`ROADMAP.md`](ROADMAP.md).
 
 | Backend | State |
 |---|---|
-| TUI | In production use in vimcode and coord-tui. Every rasteriser shipped. |
-| GTK4 (Linux) | In production use in vimcode. Every rasteriser shipped. |
+| TUI | In production use in vimcode and coord-tui. Widgets paint onto the cell grid through `CellSurface`. |
+| GTK4 (Linux) | In production use in vimcode. Widgets paint through `PaintSurface` over Cairo + Pango. |
 | macOS | Implements the whole `Backend` trait, including native menus, file dialogs and a client-side title bar. Built and tested on `macos-latest` CI for every PR that touches `quadraui/src`. |
-| Windows | Every rasteriser shipped, with no `todo!()` left in `src/win/backend.rs`. Builds, tests and the cross-backend conformance matrix are all blocking on `windows-latest` CI. |
+| Windows | Implements the whole `Backend` trait, with no `todo!()` left in `src/win/backend.rs`. Builds, tests and the cross-backend conformance matrix are all blocking on `windows-latest` CI. |
 
 The real consumers are [vimcode](https://github.com/JDonaghy/vimcode), a
 Vim-compatible editor that runs on all four backends, and
@@ -153,10 +244,23 @@ tracker.
 
 ## Getting started
 
+**Rust** — add the crate:
+
 ```toml
 [dependencies]
-quadraui = { version = "0.11", features = ["tui", "gtk"] }
+quadraui = { version = "0.12", features = ["tui", "gtk"] }
 ```
+
+**Python and Node.js** — `pip install quadraui`, and
+`npm install @quadraui/node` once 0.12 publishes it (until then the Node
+quick start builds it from a clone). Both bindings are the same Rust renderer
+under a thin app layer (`quadraui.app`, `@quadraui/node/app`, with JSX for
+Node). Each has a five-minute quick start on the docs site:
+[Python](https://jdonaghy.github.io/quadraui/quick-start/python.html),
+[Node](https://jdonaghy.github.io/quadraui/quick-start/node.html).
+A render callback builds any widget kind core registers, by its snake_case
+name (`"list"`, `"tree_table"`, `"cell_grid"`, ...); a layout tree's
+`"sidebar_panel"` is a container node rather than a leaf.
 
 Feature flags, the system packages each backend needs, and every
 platform combination CI verifies are in
@@ -170,18 +274,106 @@ For sibling-checkout development, use
 
 Then:
 
-- Run `hello` (the `ShellApp` path above), then `tui_demo` / `gtk_demo`,
-  which use the same `AppLogic` body under two runners.
+- Run the hero counter above:
+  `cargo run -p quadraui-hero --features tui --bin counter`. It is a
+  `quadraui::app::View`; Step 0 of the guide compares that with the
+  `AppLogic` and `ShellApp` runners. Then try
+  `hello` (`quadraui/examples/hello.rs`, the same idea on `ShellApp`) and
+  `tui_demo` / `gtk_demo`, which use one `AppLogic` body under two runners.
 - Or start a new app from the `templates/app` starter —
   `cargo generate --git https://github.com/JDonaghy/quadraui templates/app`
   — which already has the `hello`/`main.rs` shape above wired to all four
   backend features and a `TuiDriver` test, with no edits needed to build
   and run `--features tui`.
 - Read [`quadraui/docs/GUIDE.md`](quadraui/docs/GUIDE.md) for the app
-  model and [`quadraui/docs/APP_ARCHITECTURE.md`](quadraui/docs/APP_ARCHITECTURE.md)
-  for how a larger app is put together.
+  model, [`quadraui/docs/COMPOSE.md`](quadraui/docs/COMPOSE.md) for the
+  controllers a larger app is assembled from, and the host section of
+  [`quadraui/docs/PRIMITIVE_RULES.md`](quadraui/docs/PRIMITIVE_RULES.md)
+  for how an app paints, routes and tests its widgets.
+- Read [`quadraui/docs/TUI_CONSUMER_TOUR.md`](quadraui/docs/TUI_CONSUMER_TOUR.md)
+  for a short code tour of one widget, from descriptor to click.
 - Browse `quadraui/examples/`. Most examples come in `tui_*` / `gtk_*`
   pairs (some also `macos_*` / `win_*`), so you can compare backends.
+
+## Your own widget
+
+A widget is a type that implements `Primitive` and `Interactive`. This
+one paints a block of colour and has no behaviour, so `non_interactive!`
+supplies its `Interactive` impl:
+
+<!-- sample: quadraui/tests/readme_own_widget.rs -->
+```rust
+use quadraui::prelude::*;
+use quadraui::{
+    A11yInfo, A11yPrimitive, CellSurface, CellSurfaceStyle, LayoutCtx, PaintEnv, PaintSurface,
+    Primitive,
+};
+
+struct Swatch {
+    id: WidgetId,
+    color: Color,
+}
+
+impl A11yPrimitive for Swatch {
+    fn a11y_info(&self) -> A11yInfo {
+        A11yInfo::default()
+    }
+}
+
+impl Primitive for Swatch {
+    // The resolved geometry that paint, and any hit-test, read.
+    type Layout = Rect;
+    type Event = ();
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+        rect
+    }
+
+    // GTK, macOS and Windows.
+    fn paint(&self, layout: &Rect, surface: &mut dyn PaintSurface, _env: &PaintEnv) {
+        surface.surface_fill_rect(*layout, self.color);
+    }
+
+    // The terminal (needs the `tui` feature).
+    fn paint_cells(&self, layout: &Rect, cells: &mut dyn CellSurface, _env: &PaintEnv) {
+        let style = CellSurfaceStyle {
+            bg: Some(self.color),
+            ..Default::default()
+        };
+        cells.fill(*layout, style);
+    }
+}
+
+quadraui::non_interactive!(Swatch);
+
+fn paint_swatch(frame: &mut ScreenLayout, rect: Rect) {
+    let swatch = Swatch {
+        id: WidgetId::new("swatch"),
+        color: Color::rgb(200, 60, 60),
+    };
+    frame.push(Surface::Widget {
+        rect,
+        widget: Box::new(swatch),
+    });
+}
+```
+
+`A11yPrimitive` is the accessibility description every widget declares;
+no backend reads it yet (see "Not a fit, today" above).
+
+`Surface::Widget` paints any widget through `DrawsPrimitives::draw_dyn`,
+on every backend. A widget that reacts to input implements `Interactive`
+itself: it declares its focus stops and sub-regions, handles each
+`RoutedEvent` against its own layout, and keeps whatever it must remember
+between events in its `State`, which the runtime stores per `WidgetId`.
+An app hands the frame's widgets to the runtime through
+`AppLogic::frame_tree`, and the runtime routes pointer, keyboard and
+popup events to them. The rules every widget follows are in
+[`quadraui/docs/PRIMITIVE_RULES.md`](quadraui/docs/PRIMITIVE_RULES.md).
 
 ## Features
 
@@ -190,69 +382,82 @@ Pick the backends you ship; `terminal` is independent of them.
 - `terminal` — PTY + vt100 + scrollback engine (`quadraui::terminal_engine`)
   for embedding a terminal. No rasteriser; pairs with any backend below.
 - `tui` — terminal backend (`quadraui::tui`), via ratatui.
+- `tui-images` — adds raster image decode + downscale (PNG/JPEG/GIF first
+  frame/WebP, via [image](https://github.com/image-rs/image)) to the `tui`
+  backend, feeding the Kitty graphics protocol transport. Implies `tui`;
+  without it a TUI build paints `Image::fallback_text` and pays for no
+  image decoder.
 - `gtk` — GTK4 backend (`quadraui::gtk`), via gtk4-rs + Cairo + Pango.
 - `macos` — macOS backend (`quadraui::macos`), via Core Graphics + Core
   Text. Compiles only on `target_os = "macos"`.
 - `win` — Windows backend (`quadraui::win`), via Direct2D + DirectWrite
   (`windows-rs`). Compiles on every host; only the WinAPI calls are
   `cfg(target_os = "windows")`.
-- `layout` — optional flex/grid layout module (`quadraui::flex`), via
-  [Taffy](https://github.com/DioxusLabs/taffy). Unit-agnostic (plain
-  `f32` in, plain `f32` out); pairs with any backend above, or none.
 - `a11y` — optional accessibility conversions (`From<A11yRole> for
   accesskit::Role` and friends) in `quadraui::a11y`, via
   [AccessKit](https://github.com/AccessKit/accesskit). The `A11yRole`/
   `A11yInfo` data model itself is always compiled; pairs with any
   backend above, or none.
+- `control` — optional backend-neutral control channel
+  (`quadraui::control`): a cloneable, `Send` handle a thread that does not
+  own the event loop uses to snapshot the a11y tree and synthesize
+  actions/keys against a running app, whichever backend is driving it. No
+  extra dependency (`std::sync::mpsc` plus the existing `Backend::waker`
+  seam); pairs with any backend above, or none.
+- `schema` — derives [schemars](https://github.com/GREsau/schemars)
+  `JsonSchema` on every wire-facing descriptor and `UiEvent`, so a binding
+  can export a JSON Schema of its wire format (`quadraui-binding-core`'s
+  `export_wire_schema`). No runtime effect; pairs with any backend above,
+  or none.
 
 ## What's in the box
 
-**50 primitive modules**, one each under `quadraui/src/primitives/`: a
-declarative description and a shared layout, each with a rasteriser per
-backend — except `DatePicker`, which currently ships layout/hit-test
-logic only and has no backend rasteriser yet (it is a seam, exercised
-headlessly via `quadraui/tests/date_picker_driver.rs`), and the two
-shared-math modules `layout_metrics` and `row_stack`, which hold
-arithmetic several primitives reuse rather than a widget of their own.
-Among them:
+**59 primitive modules**, one each under `quadraui/src/primitives/`.
+Each is a widget: a declarative description that implements `Primitive`
+and `Interactive`, painted on every backend by that one implementation.
+The exceptions are the two shared-math modules `layout_metrics` and
+`row_stack`, which hold arithmetic several widgets reuse rather than a
+widget of their own. Among them:
 
-- Content: `TreeView`, `ListView`, `DataTable`, `Form`, `Editor`,
+- Content: `TreeView`, `ListView`, `IconGrid`, `DataTable`, `TreeTable`,
+  `Form`, `Editor`,
   `TextDisplay`, `MessageList`, `DiffView`, `Chart`, `Board`, `Terminal`,
-  `Minimap`, `DatePicker` (layout/hit-test only — no rasteriser yet),
+  `Minimap`, `DatePicker`,
+  `CellGrid` (spreadsheet-style cells with frozen panes),
   `Canvas` (app-defined drawing, painted through the public
   `PaintSurface` seam).
 - Chrome: `TabBar`, `StatusBar`, `MenuBar`, `ActivityBar`, `Toolbar`,
   `CommandCenter`, `Scrollbar`.
-- Containers: `Split`, `SplitTree`, `Panel`, `MultiSectionView`.
+- Containers: `Split`, `SplitTree`, `SidebarPanel`, `MultiSectionView`.
 - Overlays: `Dialog`, `Palette`, `ContextMenu`, `Tooltip`, `Float`
   (anchored overlay above the main layout, stacked via `ModalStack`
   with focus vs. non-focus floats), `Completions`, `FindReplace`,
   `Toast`, plus `ProgressBar` and `Spinner`.
 
-**Compose controllers** in `quadraui::compose` own the interaction state
-machines, so an app matches on semantic events (`MenuEvent::Activated`,
-`SidebarEvent::RowSelected`) instead of raw mouse coordinates:
+**Compose controllers** in `quadraui::compose` coordinate several widgets
+or a whole app-level flow (a shell, a menu system, a form dialog), so an
+app matches on semantic events (`AppMenuEvent::Activated`,
+`SidebarEvent::RowSelected`) instead of raw mouse coordinates. A single
+widget's own input handling lives in its `Interactive` impl, not here:
 
 | Controller | What it handles |
 |---|---|
-| `AppShell` | Activity bar + sidebar + editor area: the VS Code-style application frame. |
-| `BottomPanel` | A tabbed, dockable panel along the bottom of an `AppShell`. |
-| `WorkspaceController` | Many open documents, one visible: open, switch, close. |
-| `TabGroup` | Tabbed split panes. |
-| `MenuSystem` | Menu bar + dropdowns: Alt-key activation, arrows, hover-to-switch, modal stack. |
+| `ShellView` | Activity bar + sidebar + editor area: the VS Code-style application frame, with its gesture state in a `ShellViewState` beside it. |
+| `BottomPanel` | A tabbed, dockable panel along the bottom of a `ShellView`. |
+| `Workspace` | Many open documents, one visible: open, switch, close, preview tabs. |
+| `TabGroup` | Tabbed split panes with divider and tab drags. |
+| `AppMenu` | Menu bar + dropdowns: Alt-key activation, arrows, hover-to-switch, modal stack. |
 | `ContextMenuController` | One call for a context menu, native or painted per platform. |
-| `SidebarSystem` | Multi-section sidebar: per-section scroll and selection, Tab cycling, scrollbar drag. |
+| `Sidebar` | Multi-section sidebar widget: per-section scroll and selection, Tab cycling, scrollbar drag. |
 | `SidebarPanelBody` | The standard layers of a sidebar panel body, composed. |
-| `TreeController` | A keyboard-navigable tree: selection, expand/collapse, scroll-follow. |
-| `FormController` | A form's focus, editing and validation. |
-| `FormDialogController` | A modal dialog hosting a multi-field form: field editing plus focus hand-off to the dialog's buttons. |
-| `DualModePaletteController` | A command palette that switches between modes. |
-| `ChatController` | A chat overlay: transcript plus input. |
-| `FilePickerController` / `FolderPickerController` | In-app file and folder pickers for backends without a native dialog. |
-| `MessageDialogController` | Message and confirmation boxes. |
+| `TreeTableController` | A `TreeTable` driven from a hierarchical node model: expand/collapse, sibling-scoped column sort, and lazy child loading. |
+| `FormDialog` | A modal dialog hosting a multi-field form (laid out as a `ScrolledForm`): field editing plus Tab from the fields onto the dialog's buttons. |
+| `DualModePalette` | A command palette that switches between modes. |
+| `Chat` | A chat overlay: transcript plus input. |
+| `FilePicker` / `FolderPicker` | In-app file and folder pickers for backends without a native dialog. |
+| `MessageDialog` | Message and confirmation boxes. |
 | `ToastStackController` | Keyboard focus for actionable notifications. |
-| `FocusRing` / `FocusGroup` | Tab / Shift+Tab focus cycling. |
-| `HelpOverlayController` | A context-sensitive key-binding help overlay. |
+| `HelpOverlay` | A context-sensitive key-binding help overlay. |
 | `StatusBarInteraction` / `ToolbarHoverTracker` | Hover and press state for status-bar segments and toolbar buttons. |
 | `HoverTooltipTracker` | When a hover tooltip shows: hover delay, dismiss and auto-dismiss. |
 
@@ -264,6 +469,20 @@ See [`quadraui/docs/COMPOSE.md`](quadraui/docs/COMPOSE.md) for what each
 controller owns, the events it emits, the smallest wiring snippet, and
 which example file demonstrates it.
 
+**Shared behaviour** in `quadraui::behaviour` is the single
+implementation of the interaction rules widgets and controllers have in
+common, so none of them re-derives its own: `ensure_visible` /
+`ensure_visible_px` (scroll the minimum amount to bring a target back
+into view), `FlatNav` (clamped or wrapping index movement with
+disabled-item skipping) and `TreeNavCore` (the row-type-agnostic core
+`TreeView` navigates with: selection by path, arrow/page/Home/End
+movement, scroll-follow and scrollbar drag over any flattened rows),
+`Typeahead` (debounced type-to-jump), `text_edit` (the one text-editing
+core, with undo, behind every editable widget) and `row_window` (the
+windowing that lets `ListView`, `TreeView`, `DataTable` and `TextDisplay`
+page through a collection the app sends a slice at a time, asking for
+more rows with `UiEvent::RowsRequested`).
+
 **Platform services:** clipboard, file open/save and folder dialogs,
 message dialogs, notifications, `open_url`, reveal-in-file-manager, move
 to trash, secret storage, OS file drop, window control and a tray icon.
@@ -272,9 +491,16 @@ terminal.
 
 ## Testing
 
-- **Paint-then-click round trips.** Paint a primitive into a headless
+- **Paint-then-click round trips.** Paint a widget into a headless
   surface, find the painted glyphs, click those exact coordinates, and
   assert paint and click identify the same widget.
+- **Widgets addressed by id.** Every identified widget painted through
+  `draw_dyn` records its rect and sub-regions for the frame, so a test
+  targets a widget, or one part of it, by `WidgetId` instead of by
+  coordinates (for example `TuiDriver::tab_center(&bar_id, 2)`). For a
+  button, `TuiDriver::find("label")` gives the painted label's cell to
+  click; the Python and Node harnesses' `click_text` / `clickText` do the
+  same.
 - **Conformance matrix.** `quadraui/tests/conformance.rs` runs the same
   scenarios against every backend and reports a per-primitive matrix.
 - **End-to-end drivers.** `quadraui::tui::testing::TuiDriver` runs a real
@@ -327,7 +553,8 @@ for how to regenerate it.
 
 - [`quadraui/docs/UI_CRATE_DESIGN.md`](quadraui/docs/UI_CRATE_DESIGN.md) — goals, non-goals and the core invariants.
 - [`quadraui/docs/COMPOSE.md`](quadraui/docs/COMPOSE.md) — every compose controller: what it owns, the events it emits, the smallest wiring example, and which example file shows it.
-- [`quadraui/docs/PRIMITIVE_RULES.md`](quadraui/docs/PRIMITIVE_RULES.md) — the rules every primitive follows, including the public-API lifecycle.
+- [`quadraui/docs/PRIMITIVE_RULES.md`](quadraui/docs/PRIMITIVE_RULES.md) — the rules every widget follows, including the public-API lifecycle.
+- [`quadraui/docs/TUI_CONSUMER_TOUR.md`](quadraui/docs/TUI_CONSUMER_TOUR.md) — a code tour of one widget in a TUI app: descriptor, paint, click routing and the test that drives it.
 - [`quadraui/docs/decisions/DECISIONS.md`](quadraui/docs/decisions/DECISIONS.md) — architectural decision log.
 - [`quadraui/docs/NATIVE_GUI_LESSONS.md`](quadraui/docs/NATIVE_GUI_LESSONS.md) — pitfalls found building the native backends.
 - [`quadraui/docs/CLIPBOARD.md`](quadraui/docs/CLIPBOARD.md) — how terminal copy reaches the system clipboard, including tmux setup.

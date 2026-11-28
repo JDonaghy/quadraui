@@ -64,6 +64,7 @@ use crate::dispatch::{DragState, TextRegion};
 use crate::event::{Key, Point, Rect};
 use crate::text_selection::{ActiveTextSelection, TextSelectionState};
 use crate::types::{Modifiers, WidgetId};
+use crate::widget_state::WidgetRoutingState;
 use crate::{Accelerator, AcceleratorId, AcceleratorScope, ParsedBinding, UiEvent};
 
 /// Shared accelerator registry + text-selection bookkeeping. See the
@@ -97,6 +98,21 @@ pub(crate) struct BackendCore {
     ///
     /// [inv]: crate::backend::Backend::invalidate_rect
     invalidation_log: InvalidationLog,
+    /// Hover/capture bookkeeping + per-widget interaction state for the
+    /// widget-contract routing engine — see
+    /// `crate::runtime::PreprocessBackend::widget_routing_mut`'s doc for
+    /// why this field, unlike every other one above, is not yet read by
+    /// every backend's `Backend`/`PreprocessBackend` impl (`TuiBackend`
+    /// and `MacBackend` wire it up today).
+    ///
+    /// `#[allow(dead_code)]` on both this field and
+    /// [`Self::widget_routing_mut`]: a feature combination that embeds
+    /// `BackendCore` but excludes every backend that wires it (`--features
+    /// win`/`--features gtk` alone, this crate's cross-target
+    /// compile-check legs) has no caller for either — same rationale as
+    /// [`Self::register_accelerator`]'s own attribute above.
+    #[allow(dead_code)]
+    widget_routing: WidgetRoutingState,
 }
 
 impl BackendCore {
@@ -222,10 +238,21 @@ impl BackendCore {
     // `Backend`/`PreprocessBackend` impl reads as a one-line delegation
     // to `self.core.foo()`, matching the accelerator methods above.
 
-    /// Clear the per-frame region registry. Call at the start of every
-    /// frame (same lifecycle as a backend's other per-frame caches).
+    /// Clear the per-frame region registry, the painted-layout record and
+    /// the popup queue.
+    /// Call at the start of every frame (same lifecycle as a backend's
+    /// other per-frame caches).
+    ///
+    /// The painted-layout record
+    /// ([`crate::primitive::clear_painted_widgets`]) is cleared here, in
+    /// the one begin-frame step all four backends already share, so a
+    /// widget that stops painting through
+    /// [`crate::DrawsPrimitives::draw_dyn`] stops being addressable —
+    /// and no backend has to remember to clear it itself.
     pub(crate) fn begin_frame(&mut self) {
         self.text_selection.begin_frame();
+        crate::primitive::clear_painted_widgets();
+        crate::popup::clear_popup_frame();
     }
 
     /// Register `region` for the current frame.
@@ -343,6 +370,19 @@ impl BackendCore {
             line_height,
             char_width,
         )
+    }
+
+    // ─── Widget-contract routing ────────────────────────────────────────
+
+    /// Mutable access to the widget-contract routing engine's hover/
+    /// capture bookkeeping + per-widget state — see
+    /// `crate::runtime::PreprocessBackend::widget_routing_mut`.
+    ///
+    /// `#[allow(dead_code)]`: see [`Self::widget_routing`]'s own
+    /// attribute.
+    #[allow(dead_code)]
+    pub(crate) fn widget_routing_mut(&mut self) -> &mut WidgetRoutingState {
+        &mut self.widget_routing
     }
 }
 
@@ -538,6 +578,16 @@ mod tests {
             Point::new(50.0, 5.0),
         );
         assert_eq!(core.extract_selection_text_pixel(20.0, 10.0), "hello");
+    }
+
+    #[test]
+    fn widget_routing_mut_is_stable_across_calls() {
+        let mut core = BackendCore::default();
+        core.widget_routing_mut().hovered = Some(WidgetId::new("hovered"));
+        assert_eq!(
+            core.widget_routing_mut().hovered,
+            Some(WidgetId::new("hovered"))
+        );
     }
 
     #[test]

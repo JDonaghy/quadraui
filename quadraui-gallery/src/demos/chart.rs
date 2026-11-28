@@ -5,14 +5,30 @@
 //! chart — the stacked/grouped pair share one dataset so switching
 //! between them shows the same numbers composed vs. compared.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Chart, ChartKind, Color, InteractionState, Reaction, Rect, Series,
-    StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, BackendCaps, Chart, ChartKind, Color, Reaction, Rect, Series, StatusBar,
+    StatusBarSegment, Style, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("chart.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct ChartDemo {
@@ -48,6 +64,8 @@ impl ChartDemo {
             y_ticks: None,
             x_ticks: None,
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
@@ -84,6 +102,8 @@ impl ChartDemo {
             y_ticks: Some(5),
             x_ticks: None,
             show_grid: true,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
@@ -119,6 +139,8 @@ impl ChartDemo {
             y_ticks: None,
             x_ticks: None,
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
@@ -132,16 +154,21 @@ impl ChartDemo {
     }
 
     fn chart_rect(variant: usize, area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
         if variant == 0 {
-            Rect::new(area.x, area.y, area.width, lh)
+            Rect::new(area.x, area.y, area.width, backend.line_height())
         } else {
-            Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0))
+            let status_h = chrome_strip_height(backend, |s| s.status_bar_height);
+            Rect::new(
+                area.x,
+                area.y,
+                area.width,
+                (area.height - status_h).max(0.0),
+            )
         }
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 
@@ -187,20 +214,21 @@ impl Demo for ChartDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let chart_rect = Self::chart_rect(variant, area, backend);
-        let hp = if variant == 0 {
+        let hovered_point = if variant == 0 {
             None
         } else {
             self.hovered_point
         };
-        let cx = if variant == 0 { None } else { self.crosshair_x };
-        let _ = backend.draw_chart(chart_rect, &self.chart(variant), hp, cx);
+        let crosshair_x = if variant == 0 { None } else { self.crosshair_x };
+        let chart = Chart {
+            hovered_point,
+            crosshair_x,
+            ..self.chart(variant)
+        };
+        let _ = backend.draw_primitive(chart_rect, &chart);
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(variant),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(variant), &());
     }
 
     fn handle(
@@ -227,7 +255,7 @@ impl Demo for ChartDemo {
             UiEvent::MouseMoved { position, .. } if variant != 0 => {
                 let chart_rect = Self::chart_rect(variant, area, backend);
                 let chart = self.chart(variant);
-                let layout = backend.chart_layout(chart_rect, &chart);
+                let layout = backend.layout_primitive(chart_rect, &chart).chart;
                 let snap = backend.line_height() * 2.0;
                 self.hovered_point = layout.nearest_point(position.x, position.y, snap);
                 let data_len = chart.max_data_len();

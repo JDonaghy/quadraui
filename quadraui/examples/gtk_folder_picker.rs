@@ -1,4 +1,4 @@
-//! `FolderPickerController` demo on the GTK runner.
+//! `FolderPicker` demo on the GTK runner.
 //!
 //! Demonstrates cross-backend directory browsing via the compose
 //! controller: filesystem walking, fuzzy filtering, keyboard navigation,
@@ -25,6 +25,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::gtk::run(common::FolderPickerApp::new())
 }

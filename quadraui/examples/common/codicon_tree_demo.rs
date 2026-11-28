@@ -17,10 +17,10 @@
 //!   on every backend)
 //! - `q` / `Esc` quit
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Color, Decoration, Icon, InteractionState, Key, NamedKey, Reaction, Rect,
-    SelectionMode, StatusBar, StatusBarSegment, StyledText, TreeRow, TreeStyle, TreeView, UiEvent,
-    WidgetId,
+    AppLogic, Backend, Color, Decoration, Icon, Key, NamedKey, Reaction, Rect, SelectionMode,
+    StatusBar, StatusBarSegment, StyledText, TreeRow, TreeStyle, TreeView, UiEvent, WidgetId,
 };
 
 const STATUS_BAR_LINES: f32 = 1.0;
@@ -128,6 +128,7 @@ impl Default for CodiconTreeDemo {
 impl AppLogic for CodiconTreeDemo {
     type AreaId = ();
 
+    #[allow(deprecated)]
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         backend.set_nerd_fonts(self.nerd_fonts_enabled);
 
@@ -137,16 +138,14 @@ impl AppLogic for CodiconTreeDemo {
             selection_mode: SelectionMode::Single,
             selected_path: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             style: TreeStyle::default(),
             has_focus: true,
         };
-        backend.draw_tree(Self::tree_rect(backend), &tree);
+        let _ = backend.draw_dyn(Self::tree_rect(backend), &tree, &());
 
-        let _ = backend.draw_status_bar_interactive(
-            Self::status_rect(backend),
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(Self::status_rect(backend), &self.status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {

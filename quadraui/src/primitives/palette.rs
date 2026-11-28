@@ -30,10 +30,13 @@
 //! backend, the very first check should be "is a palette / dialog
 //! open? If yes, route here instead."
 
+use crate::behaviour::nav::NavKey;
+use crate::behaviour::scroll::ensure_visible;
 use crate::event::Rect;
 use crate::primitives::row_stack;
 use crate::primitives::scrollbar::fit_thumb;
 use crate::types::{Icon, Modifiers, StyledText, WidgetId};
+use crate::Handled;
 use serde::{Deserialize, Serialize};
 
 /// Which interaction mode the palette is operating in.
@@ -41,13 +44,15 @@ use serde::{Deserialize, Serialize};
 /// - `List` (default) — the existing search-and-select behaviour: the
 ///   query row filters the item list and Enter activates the selected row.
 /// - `Input` — the query row is a standalone free-text field (e.g. "new
-///   branch name"). The item list is hidden; Enter emits
-///   [`PaletteEvent::InputConfirmed`] with the current query value.
+///   branch name"). The item list is hidden, and Enter is the host's to
+///   interpret: the palette leaves it unclaimed so the app confirms the
+///   raw query text itself.
 ///
 /// Backends that have not yet implemented mode-aware rendering can safely
 /// ignore this field — they will render the list as usual, which is a
 /// graceful degradation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum PaletteMode {
     /// Search + list mode — the default. The query filters the item list.
     #[default]
@@ -92,6 +97,7 @@ pub enum PaletteMode {
 ///     create_label: None,
 ///     preview: None,
 ///     mode: Default::default(),
+///     show_mode_badge: true,
 /// };
 ///
 /// let layout = palette.layout(60.0, 20.0, 1.0, 1.0, 0.0, 1.0, |_| {
@@ -100,6 +106,7 @@ pub enum PaletteMode {
 /// assert_eq!(layout.hit_test(0.0, 2.0), PaletteHit::Item(0));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Palette {
     pub id: WidgetId,
     /// Header text shown above the query input, e.g. `"Commands"` or
@@ -142,10 +149,16 @@ pub struct Palette {
     pub preview: Option<PalettePreview>,
     /// Interaction mode — `List` (default) or `Input`.
     ///
-    /// In `Input` mode the item list is suppressed and Enter emits
-    /// [`PaletteEvent::InputConfirmed`] rather than activating a row.
+    /// In `Input` mode the item list is suppressed and Enter confirms the
+    /// raw query text in the host rather than activating a row — see
+    /// [`PaletteMode::Input`].
     #[serde(default)]
     pub mode: PaletteMode,
+    /// Paint the `[L]`/`[I]` mode badge at the right of the title row.
+    /// Default `true`; a host that never switches [`Self::mode`] turns it
+    /// off, since the badge then names a mode the user cannot change.
+    #[serde(default = "default_true")]
+    pub show_mode_badge: bool,
 }
 
 impl Default for Palette {
@@ -167,12 +180,14 @@ impl Default for Palette {
             create_label: None,
             preview: None,
             mode: PaletteMode::default(),
+            show_mode_badge: true,
         }
     }
 }
 
 /// One row in a `Palette`'s filtered result list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PaletteItem {
     /// Primary row text (file name, command name, buffer label).
     pub text: StyledText,
@@ -208,6 +223,7 @@ fn default_true() -> bool {
 /// Preview pane content shown alongside the item list when the palette
 /// operates in split-layout mode (file pickers, symbol pickers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PalettePreview {
     /// Syntax-highlighted content lines.
     pub lines: Vec<StyledText>,
@@ -326,6 +342,12 @@ impl PaletteLayout {
 }
 
 impl Palette {
+    /// The sub-part address of the pinned create-action row, beside each
+    /// item row's own `SubTarget(item_idx)`. It sits past any index an
+    /// item can have, so the pointer on the create row never reads as
+    /// the pointer on an item.
+    pub const CREATE_ROW: crate::interactive::SubTarget = crate::interactive::SubTarget(u64::MAX);
+
     /// Resolve `scroll_offset` against a viewport that can show
     /// `visible_rows` items at once, keeping `selected_idx` inside the
     /// visible window: scrolls forward when the selection runs past the
@@ -339,18 +361,11 @@ impl Palette {
     /// internally so every backend gets it for free; backends can also
     /// call it directly with their own `visible_rows`.
     pub fn resolved_scroll_offset(&self, visible_rows: usize) -> usize {
-        let total = self.items.len();
-        let max_offset = total.saturating_sub(visible_rows);
-        let effective = if visible_rows == 0 {
-            0
-        } else if self.selected_idx < self.scroll_offset {
-            self.selected_idx
-        } else if self.selected_idx >= self.scroll_offset + visible_rows {
-            self.selected_idx + 1 - visible_rows
-        } else {
-            self.scroll_offset
-        };
-        effective.min(max_offset)
+        if visible_rows == 0 {
+            return 0;
+        }
+        let max_offset = self.items.len().saturating_sub(visible_rows);
+        ensure_visible(self.scroll_offset, visible_rows, self.selected_idx).min(max_offset)
     }
 
     /// Compute the full rendering + hit-test layout.
@@ -538,72 +553,164 @@ impl Palette {
 
 // ── PaintSurface paint ──────────────────────────────────────────
 //
-// `gtk::draw_palette` (Cairo), `macos::palette::draw_palette`
-// (Core Graphics) and `win::palette::draw_palette` (Direct2D) each
-// independently painted the same title/query/item/scrollbar/preview
-// content with their own drawing API, and each independently
-// re-derived the *geometry* those verbs used, which had drifted three
-// ways:
+// One geometry function (`pixel_layout`) and one painter
+// (`native_surface_paint::paint`, written against
+// [`crate::paint_surface::PaintSurface`]) serve every pixel backend, so
+// no backend carries its own copy of either. The decisions they settle:
 //
-// - **`query_height`**: GTK reserved `line_height + 1.0` for the
-//   query/list separator stroke; macOS/Windows both passed plain
-//   `line_height`, making their separator 1px short of the correct
-//   row start.
-// - **Row flooring**: GTK computed `visible_rows` by flooring and fed
-//   `Palette::layout` a reduced `viewport_height` so the item list
-//   never shows a partial last row; macOS/Windows fed the full popup
-//   height, allowing a clipped, partial-height last row.
-// - **Scrollbar width**: GTK/Windows agreed on `(6.0, 8.0)`
-//   (`scrollbar_width`, `min_thumb_len`); macOS alone used `(8.0, 8.0)`.
-// - **Title row reservation**: GTK/macOS both always reserved
-//   `line_height` for the title row; `win_palette_layout` special-cased
-//   `title_h = 0.0` when `palette.title.is_empty()`. `layout` below
-//   always reserves `line_height` for the title, so empty-title popups
-//   now carry a blank title row.
-//
-// `layout` below is the shared geometry function; backend wrappers
-// become thin unit-converting wrappers over it, so no per-backend
-// geometry copy can drift again.
-//
-// `paint` below is the shared paint implementation, written against
-// [`crate::paint_surface::PaintSurface`] instead of any one backend's
-// API. Feature gaps found while unifying (adopting richer/majority
-// behaviour):
-//
-// - **Match-position highlighting** (`PaletteItem::match_positions`):
-//   GTK had it (per-character Pango `AttrColor` spans); Windows had
-//   its own `matched_runs`/`draw_matched_text` run-splitter, ported
-//   below; macOS had none. `paint` carries the run-splitter for every
-//   backend, moving GTK's item labels from one Pango-shaped run to N
-//   adjacent runs at match/non-match boundaries — a subtle text-shaping
-//   change, likely visually negligible for short ASCII labels but not
-//   covered by a shaping-sensitive test.
-
-// - **Icon rendering** (`PaletteItem::icon`): GTK painted it; macOS/Windows
-//   never did. `paint` paints it for every backend via
+// - **`query_height`** is `line_height + 1.0`: the query/list separator
+//   stroke gets its own pixel, so the first item row starts below it.
+// - **Row flooring**: `visible_rows` is floored and `Palette::layout` is
+//   fed the matching reduced `viewport_height`, so the item list never
+//   shows a partial last row.
+// - **Scrollbar width** is `(6.0, 8.0)` (`scrollbar_width`,
+//   `min_thumb_len`).
+// - **Title row**: `line_height` is always reserved for the title, so an
+//   empty-title popup carries a blank title row.
+// - **Match-position highlighting** (`PaletteItem::match_positions`)
+//   splits an item label into adjacent runs at match/non-match
+//   boundaries.
+// - **Icons** (`PaletteItem::icon`) paint through
 //   [`crate::paint_surface::PaintSurface::surface_draw_icon_glyph`].
-// - **Query cursor**: GTK/macOS both painted a filled cursor block
-//   (inverting the character underneath, terminal-style); Windows drew
-//   no cursor. `paint` gives every GUI backend a thin bar caret; the
-//   block-invert treatment is TUI-only (`tui::palette`'s `set_cell`
-//   fg/bg swap).
-// - **`PaletteMode::Input` suppression**: GTK and Windows both hide the
-//   item list in `Input` mode; macOS did not. `paint` suppresses the
-//   item list for every backend.
-// - **Preview line colour**: GTK painted each preview line span in its
-//   own `span.fg` (falling back to `fg`); macOS/Windows always painted
-//   preview lines in a single flat colour. `paint` carries GTK's
-//   per-span treatment.
-// - **Scrollbar colour**: GTK and Windows both painted the track as
-//   `theme.surface_bg * 0.7` and the thumb in flat `theme.border_fg`;
-//   macOS used `theme.scrollbar_track.with_alpha(0.4)` /
-//   `theme.scrollbar_thumb.with_alpha(0.8)`. `paint` adopts macOS's
-//   scheme because it is the only one that uses the theme's dedicated
-//   `scrollbar_track`/`scrollbar_thumb` fields; GTK/Windows's reuse
-//   looks like an accident of not having those fields available when
-//   they were written. Net visible effect: the thumb goes from
-//   `border_fg` (blue-ish, `rgb(120,160,200)`) to `scrollbar_thumb`
-//   (neutral grey, `rgb(110,115,130)`) at 0.8 alpha.
+// - **Query cursor** is a thin bar caret on every GUI backend; the
+//   block-invert treatment is the TUI cell painter's.
+// - **`PaletteMode::Input`** hides the item list.
+// - **Preview lines** paint each span in its own `span.fg`, falling back
+//   to `fg`.
+// - **Scrollbar colour** is `theme.scrollbar_track.with_alpha(0.4)` for
+//   the track and `theme.scrollbar_thumb.with_alpha(0.8)` for the thumb,
+//   the theme's dedicated scrollbar fields.
+// ── Shared pixel geometry ───────────────────────────────────────────────
+//
+// `pixel_layout` and its tokens sit outside the feature-gated
+// `native_surface_paint` module below because `Primitive::layout` resolves
+// the pixel geometry in every build, including one with no backend feature
+// at all. `native_surface_paint` re-exports them under its own names so
+// its painter and tests keep one path to them.
+
+/// Scrollbar track width, shared by [`pixel_layout`] and
+/// [`native_surface_paint::paint`] so the two can't disagree on it — the
+/// `(6.0, 8.0)` pair GTK and Windows already agreed on (macOS's
+/// `(8.0, 8.0)` was the minority choice).
+///
+/// Deliberately not [`crate::style::Style::scrollbar_width`] — see that
+/// field's own doc for why `Palette`'s popup scrollbar stays at its own
+/// narrower convention instead.
+pub(crate) const SB_W: f32 = 6.0;
+/// Minimum scrollbar thumb length, shared by [`pixel_layout`] and
+/// [`native_surface_paint::paint`].
+pub(crate) const MIN_THUMB_LEN: f32 = 8.0;
+/// Breathing room reserved below the item list before the popup's own
+/// bottom edge (there is no bottom border row the way TUI has one — this
+/// is purely visual padding).
+const BOTTOM_INSET: f32 = 4.0;
+
+/// The list/tree row pitch — [`crate::style::Style::row_height`]'s own
+/// default (VS Code's list/tree row height). Item rows (and the pinned
+/// create-action row, which renders like one more item row) pitch at
+/// this instead of the chrome `line_height`, the same way
+/// `GtkBackend::resolved_row_height` floors `List`/`TreeView`/
+/// `DataTable` rows at `Style::row_height`.
+///
+/// [`pixel_layout`]/[`native_surface_paint::paint`] only ever see the
+/// chrome's own `line_height` here (not a live `&Style`), so this is the
+/// *default* token value rather than a resolved override — threading a
+/// live `Style::row_height` through would mean widening every backend's
+/// `*_palette_layout` wrapper.
+const ITEM_ROW_HEIGHT: f32 = 22.0;
+
+/// Item row height for a given chrome `line_height` — [`ITEM_ROW_HEIGHT`],
+/// floored at the font's own line height so a chrome font taller than
+/// the token isn't clipped (same rationale as
+/// `GtkBackend::resolved_row_height`/`MacBackend::resolved_row_height`).
+///
+/// `pub(crate)` so each backend's own tests can assert the painted row
+/// pitch against this token rather than against the raw chrome
+/// `line_height`.
+pub(crate) fn item_row_height(line_height: f32) -> f32 {
+    line_height.max(ITEM_ROW_HEIGHT)
+}
+
+/// Compute the shared pixel-surface [`Palette`] layout — the one geometry
+/// [`native_surface_paint::paint`] paints from and the widget contract's
+/// [`crate::primitive::Primitive::layout`] hands hit-testing, so paint and
+/// hit-test resolve one geometry.
+///
+/// Returns the layout alongside `rows_h` (the item area's full row
+/// capacity in surface-native units, already floored to a whole number of
+/// rows) — the painter needs it for the scrollbar-track / preview-pane /
+/// create-row positions that sit below the last item.
+///
+/// Coordinate frame: **LOCAL** — `(0, 0)` is the popup's own top-left
+/// corner.
+pub(crate) fn pixel_layout(
+    w: f32,
+    h: f32,
+    palette: &Palette,
+    line_height: f32,
+) -> (PaletteLayout, f32) {
+    let title_h = line_height;
+    let query_h = if palette.show_query {
+        line_height + 1.0
+    } else {
+        0.0
+    };
+    let item_h = item_row_height(line_height);
+    let has_create = palette.create_label.is_some();
+    let create_reserved = if has_create { item_h } else { 0.0 };
+    let items_top = title_h + query_h;
+    let raw_items_h = (h - items_top - BOTTOM_INSET - create_reserved).max(0.0);
+    let visible_rows = (raw_items_h / item_h) as usize;
+    let rows_h = visible_rows as f32 * item_h;
+    let viewport_h = items_top + rows_h + create_reserved;
+
+    let resolved = palette.layout(w, viewport_h, title_h, query_h, SB_W, MIN_THUMB_LEN, |_| {
+        PaletteItemMeasure::new(item_h)
+    });
+    (resolved, rows_h)
+}
+
+/// Compute the shared cell-grid [`Palette`] layout — the geometry
+/// [`cell_paint::paint`] paints from and the widget contract's
+/// [`crate::primitive::Primitive::layout`] hands hit-testing on a
+/// terminal, so the two stay synchronized.
+///
+/// Row heights mirror the cell painter's own grid math exactly: title is
+/// always 1 row; the query area is 2 rows (query row + separator) when
+/// `show_query` and not [`PaletteMode::Input`], 1 row alone in `Input`
+/// mode (no separator), 0 rows when `!show_query`; one bottom-border row
+/// is reserved by shrinking the viewport height passed to
+/// [`Palette::layout`] rather than by title/query height, matching the
+/// painter's `items_row_end = (y_end - 1) - create_reserved`.
+///
+/// Coordinate frame: **LOCAL** — `(0, 0)` is the popup's own top-left
+/// corner, matching [`Palette::layout`]'s native contract.
+///
+/// **Scrollbar is deliberately omitted** (`scrollbar_width = 0.0`): the
+/// cell painter draws its scrollbar as a single glyph inside the last
+/// item column (`sb_col = list_w - 1`), using a whole-row thumb formula
+/// (`thumb_len = visible_rows² / total`) that has no equivalent in
+/// [`Palette::layout`]'s continuous-track [`PaletteScrollbar`] — reporting
+/// a `ScrollbarThumb`/`ScrollbarTrack` hit region here would require a
+/// different formula for a click target TUI has never made draggable.
+/// This is a real, documented gap, not a placeholder.
+pub(crate) fn cell_layout(palette: &Palette, w: f32, h: f32) -> PaletteLayout {
+    // Reserve the bottom border row.
+    let h = (h - 1.0).max(0.0);
+    let title_h = 1.0;
+    let query_h = if !palette.show_query {
+        0.0
+    } else if palette.mode == PaletteMode::Input {
+        1.0
+    } else {
+        // Query row + separator row.
+        2.0
+    };
+    palette.layout(w, h, title_h, query_h, 0.0, 1.0, |_| {
+        PaletteItemMeasure::new(1.0)
+    })
+}
+
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -611,9 +718,10 @@ impl Palette {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::{Palette, PaletteItemMeasure, PaletteLayout, PaletteMode};
-    use crate::interaction::InteractionState;
+    use super::{Palette, PaletteLayout, PaletteMode};
+    use crate::interactive::SubTarget;
     use crate::paint_surface::PaintSurface;
+    use crate::primitives::context_menu::PointerTint;
     use crate::primitives::row_stack;
     use crate::style::Style;
     use crate::text_util::safe_prefix;
@@ -622,60 +730,17 @@ pub(crate) mod native_surface_paint {
     use crate::Rect;
     use std::collections::HashSet;
 
-    /// Scrollbar track width, shared by [`layout`] and [`paint`] so the
-    /// two can't disagree on it — the `(6.0, 8.0)` pair GTK and Windows
-    /// already agreed on (macOS's `(8.0, 8.0)` was the minority choice).
-    ///
-    /// Deliberately not [`crate::style::Style::scrollbar_width`] — see
-    /// that field's own doc for why `Palette`'s popup scrollbar stays at
-    /// its own narrower convention instead.
-    pub(crate) const SB_W: f32 = 6.0;
-    /// Minimum scrollbar thumb length, shared by [`layout`] and [`paint`].
-    pub(crate) const MIN_THUMB_LEN: f32 = 8.0;
-    /// Breathing room reserved below the item list before the popup's
-    /// own bottom edge (there is no bottom border row the way TUI has
-    /// one — this is purely visual padding).
-    const BOTTOM_INSET: f32 = 4.0;
+    // The geometry half of this module lives one level up, ungated, so the
+    // widget contract's own `Primitive::layout` can resolve it in a build
+    // with no backend feature. These are the names the per-backend
+    // wrappers address it by.
+    #[cfg(test)]
+    use super::pixel_layout as layout;
+    pub(crate) use super::{item_row_height, SB_W};
+
     /// Query-row insert-cursor width. Matches `text_input`/`command_line`'s
     /// `CURSOR_W`/`CURSOR_WIDTH` bar-caret convention for every GUI backend.
     const QUERY_CURSOR_WIDTH: f32 = 2.0;
-
-    /// Compute the shared [`Palette`] layout — the one geometry `paint`
-    /// paints from and every backend's `Backend::palette_layout` exposes
-    /// for hit-testing, so paint/hit-test/backend can't drift three ways.
-    ///
-    /// Returns the layout alongside `rows_h` (the item area's full row
-    /// capacity in `surface`-native units, already floored to a whole
-    /// number of rows) — `paint` needs it for the scrollbar-track /
-    /// preview-pane / create-row positions that sit below the last item.
-    ///
-    /// Coordinate frame: **LOCAL** — `(0, 0)` is the popup's own
-    /// top-left corner.
-    pub(crate) fn layout(
-        w: f32,
-        h: f32,
-        palette: &Palette,
-        line_height: f32,
-    ) -> (PaletteLayout, f32) {
-        let title_h = line_height;
-        let query_h = if palette.show_query {
-            line_height + 1.0
-        } else {
-            0.0
-        };
-        let has_create = palette.create_label.is_some();
-        let create_reserved = if has_create { line_height } else { 0.0 };
-        let items_top = title_h + query_h;
-        let raw_items_h = (h - items_top - BOTTOM_INSET - create_reserved).max(0.0);
-        let visible_rows = (raw_items_h / line_height) as usize;
-        let rows_h = visible_rows as f32 * line_height;
-        let viewport_h = items_top + rows_h + create_reserved;
-
-        let resolved = palette.layout(w, viewport_h, title_h, query_h, SB_W, MIN_THUMB_LEN, |_| {
-            PaletteItemMeasure::new(line_height)
-        });
-        (resolved, rows_h)
-    }
 
     /// Split `text` into contiguous `(run, highlighted)` chunks based on
     /// `match_positions` (byte offsets, one per highlighted character).
@@ -744,6 +809,13 @@ pub(crate) mod native_surface_paint {
     /// selects `Icon::glyph` vs. `Icon::fallback`. `style` supplies the
     /// corner radius/border width/shadow elevation the
     /// popup box paints with — callers pass `&self.style()`.
+    ///
+    /// `pointer` names the item row (by item index) or the pinned create
+    /// row ([`Palette::CREATE_ROW`]) the pointer hovers and presses.
+    /// Each tints under [`PointerTint::row_bg`]'s rule: the selected row
+    /// keeps [`Theme::selected_bg`] under hover, a pressed row takes
+    /// [`Theme::menu_item_pressed_bg`], and any other hovered row takes
+    /// [`Theme::menu_item_hover_bg`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         palette: &Palette,
@@ -755,82 +827,7 @@ pub(crate) mod native_surface_paint {
         surface: &mut dyn PaintSurface,
         theme: &Theme,
         style: &Style,
-    ) {
-        paint_impl(
-            palette,
-            area,
-            palette_layout,
-            rows_h,
-            line_height,
-            nerd_fonts_enabled,
-            surface,
-            theme,
-            style,
-            None,
-        );
-    }
-
-    /// [`paint`], reading hover/pressed state from a single
-    /// [`InteractionState`] keyed by [`WidgetId`]. [`PaletteItem`]
-    /// carries no `WidgetId` of its own (an unbounded, app-filtered
-    /// list — see `interaction.rs`'s module doc for why `ListView`/
-    /// `TreeView` rows stay out of `InteractionState` for the same
-    /// reason), so the one row this actually tints is the pinned
-    /// create-action row, keyed by `palette.id` itself (the one stable
-    /// id already on this popup): `interaction.is_hovered(&palette.id)`
-    /// / `is_pressed(&palette.id)` swaps its resting
-    /// [`Theme::hover_bg`] fill for [`Theme::menu_item_hover_bg`] /
-    /// [`Theme::menu_item_pressed_bg`] — see
-    /// [`crate::Backend::draw_palette_with_state`]'s own doc.
-    ///
-    /// Keying on `palette.id` conflates "the palette is hovered" with
-    /// "the create row is hovered" for a caller that resolves its hit
-    /// test coarsely: `quadraui-binding-core` avoids this because its
-    /// hover resolver only ever maps to `palette.id` when the hit is
-    /// inside `PaletteLayout::create_bounds` specifically — but a direct
-    /// `AppLogic` that keeps one frame-wide `InteractionState` and
-    /// resolves any point inside the palette body to `palette.id` will
-    /// tint the create row while the cursor is over an item row instead.
-    /// Resolve `palette.id` only for hits inside `create_bounds`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_interactive(
-        palette: &Palette,
-        area: Rect,
-        palette_layout: &PaletteLayout,
-        rows_h: f32,
-        line_height: f32,
-        nerd_fonts_enabled: bool,
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        style: &Style,
-        interaction: &InteractionState,
-    ) {
-        paint_impl(
-            palette,
-            area,
-            palette_layout,
-            rows_h,
-            line_height,
-            nerd_fonts_enabled,
-            surface,
-            theme,
-            style,
-            Some(interaction),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_impl(
-        palette: &Palette,
-        area: Rect,
-        palette_layout: &PaletteLayout,
-        rows_h: f32,
-        line_height: f32,
-        nerd_fonts_enabled: bool,
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        style: &Style,
-        interaction: Option<&InteractionState>,
+        pointer: PointerTint,
     ) {
         if area.width < 20.0 || area.height < line_height * 4.0 {
             return;
@@ -998,21 +995,18 @@ pub(crate) mod native_surface_paint {
             let row_w = vis.bounds.width;
             let row_h = vis.bounds.height;
             let is_selected = vis.item_idx == palette.selected_idx && palette.has_focus;
-
-            if is_selected {
-                surface.surface_fill_rect(Rect::new(row_x, row_y, row_w, row_h), theme.selected_bg);
+            let row_bg = pointer.row_bg(
+                SubTarget(vis.item_idx as u64),
+                true,
+                is_selected.then_some(theme.selected_bg),
+                theme.surface_bg,
+                theme,
+            );
+            if let Some(row_bg) = row_bg {
+                surface.surface_fill_rect(Rect::new(row_x, row_y, row_w, row_h), row_bg);
             }
 
             let mut cursor_x = row_x + style.row_padding_x;
-
-            let prefix = if is_selected { "\u{25b6} " } else { "  " };
-            let (pw, ph) = surface.surface_measure_text(prefix);
-            surface.surface_draw_text_run(
-                Rect::new(cursor_x, row_y + (row_h - ph) / 2.0, pw, ph),
-                prefix,
-                theme.surface_fg,
-            );
-            cursor_x += pw;
 
             cursor_x = row_stack::row_content_paint::paint_row_icon(
                 surface,
@@ -1077,39 +1071,24 @@ pub(crate) mod native_surface_paint {
         // ── Create action row (pinned below items) ─────────────────────
         if let Some(ref label) = palette.create_label {
             let create_y = rows_y + rows_h;
-            let is_pressed = interaction.is_some_and(|i| i.is_pressed(&palette.id));
-            let is_hovered = interaction.is_some_and(|i| i.is_hovered(&palette.id));
-            let create_bg = if is_pressed {
-                theme.menu_item_pressed_bg(theme.hover_bg)
-            } else if is_hovered {
-                theme.menu_item_hover_bg(theme.hover_bg)
-            } else {
-                theme.hover_bg
-            };
+            let create_h = item_row_height(line_height);
+            let create_bg = pointer
+                .row_bg(Palette::CREATE_ROW, true, None, theme.hover_bg, theme)
+                .unwrap_or(theme.hover_bg);
             surface.surface_fill_rect(
-                Rect::new(
-                    area.x,
-                    create_y,
-                    palette_layout.item_list_width,
-                    line_height,
-                ),
+                Rect::new(area.x, create_y, palette_layout.item_list_width, create_h),
                 create_bg,
             );
             let prefix = "+ ";
             let (pw, ph) = surface.surface_measure_text(prefix);
             surface.surface_draw_text_run(
-                Rect::new(area.x + 8.0, create_y + (line_height - ph) / 2.0, pw, ph),
+                Rect::new(area.x + 8.0, create_y + (create_h - ph) / 2.0, pw, ph),
                 prefix,
                 theme.accent_fg,
             );
             let (lw, lh) = surface.surface_measure_text(label);
             surface.surface_draw_text_run(
-                Rect::new(
-                    area.x + 8.0 + pw,
-                    create_y + (line_height - lh) / 2.0,
-                    lw,
-                    lh,
-                ),
+                Rect::new(area.x + 8.0 + pw, create_y + (create_h - lh) / 2.0, lw, lh),
                 label,
                 theme.accent_fg,
             );
@@ -1316,6 +1295,7 @@ pub(crate) mod native_surface_paint {
                 create_label: None,
                 preview: None,
                 mode: PaletteMode::List,
+                show_mode_badge: true,
             }
         }
 
@@ -1332,6 +1312,7 @@ pub(crate) mod native_surface_paint {
                 &mut surface,
                 &Theme::default(),
                 &Style::default(),
+                PointerTint::default(),
             );
             (surface, palette_layout)
         }
@@ -1347,6 +1328,31 @@ pub(crate) mod native_surface_paint {
             let qb = palette_layout.query_bounds.expect("query bounds present");
             assert_eq!(qb.height, LINE_HEIGHT + 1.0);
             assert_eq!(qb.y + qb.height, LINE_HEIGHT * 2.0 + 1.0);
+        }
+
+        /// The issue's acceptance bullet: item rows pitch at the
+        /// `Style::row_height` list/tree token (22px) rather than the raw
+        /// chrome `line_height` — mirroring `GtkBackend::resolved_row_height`
+        /// for `List`/`TreeView`/`DataTable` rows. `LINE_HEIGHT` here (16.0)
+        /// matches `MacBackend::current_line_height`'s own default, so this
+        /// is the exact gap the issue's macOS capture measured.
+        #[test]
+        fn item_rows_pitch_at_the_22px_row_height_token_not_the_chrome_line_height() {
+            let p = sample();
+            let (palette_layout, rows_h) = layout(AREA.width, AREA.height, &p, LINE_HEIGHT);
+            assert!(
+                LINE_HEIGHT < 22.0,
+                "test assumes a chrome line height below the token"
+            );
+            for vis in &palette_layout.visible_items {
+                assert_eq!(
+                    vis.bounds.height, 22.0,
+                    "item row {} must pitch at the 22px row-height token",
+                    vis.item_idx
+                );
+            }
+            let visible_rows = palette_layout.visible_items.len();
+            assert_eq!(rows_h, visible_rows as f32 * 22.0);
         }
 
         /// Regression test: `paint` must stroke the separator at
@@ -1460,6 +1466,7 @@ pub(crate) mod native_surface_paint {
                 &mut surface,
                 &theme,
                 &style,
+                PointerTint::default(),
             );
 
             let expected = theme.surface_bg.with_alpha(0.4);
@@ -1480,15 +1487,15 @@ pub(crate) mod native_surface_paint {
             );
         }
 
-        /// The issue's first acceptance bullet: a row's text starts
-        /// `row_padding_x` in from its rect — the selection-prefix run
-        /// (`"▶ "`/`"  "`) is the first thing `paint` draws at a row's
-        /// leading edge, so its `x` is the inset to assert on. Painted
-        /// with a non-default [`Style::row_padding_x`] (15.0, not the
-        /// 8.0 default) so reverting the token back to the old
-        /// hardcoded `8.0` literal in `paint` would fail this test.
+        /// A row's text starts `row_padding_x` in from its rect. Selection
+        /// is conveyed by `theme.selected_bg` alone, so the row's own label
+        /// text is the first run `paint` draws at a row's leading edge,
+        /// and its `x` is the inset to assert on. Painted with a
+        /// non-default [`Style::row_padding_x`] (15.0, not the 8.0
+        /// default) so a hardcoded `8.0` literal in `paint` would fail
+        /// this test.
         #[test]
-        fn row_prefix_starts_row_padding_x_in_from_the_row_rect() {
+        fn row_text_starts_row_padding_x_in_from_the_row_rect() {
             let p = sample();
             let (palette_layout, rows_h) = layout(AREA.width, AREA.height, &p, LINE_HEIGHT);
             let row = palette_layout.visible_items[0].bounds;
@@ -1505,17 +1512,31 @@ pub(crate) mod native_surface_paint {
                 &mut surface,
                 &Theme::default(),
                 &style,
+                PointerTint::default(),
             );
 
-            let (prefix_rect, _, _) = surface
+            let (label_rect, _, _) = surface
                 .texts
                 .iter()
-                .find(|(_, t, _)| t == "\u{25b6} ")
-                .expect("selected row's prefix run painted");
+                .find(|(r, _, _)| r.y >= AREA.y + row.y && r.y < AREA.y + row.y + row.height)
+                .expect("row label run painted");
             assert_eq!(
-                prefix_rect.x,
+                label_rect.x,
                 AREA.x + row.x + style.row_padding_x,
-                "row prefix must start row_padding_x in from the row's left edge"
+                "row label must start row_padding_x in from the row's left edge"
+            );
+        }
+
+        /// The issue's second acceptance bullet: no `▶` text marker —
+        /// selection is conveyed by `theme.selected_bg` alone.
+        #[test]
+        fn selected_row_paints_no_arrow_marker() {
+            let p = sample();
+            let (surface, _) = paint_sample(&p);
+            assert!(
+                !surface.texts.iter().any(|(_, t, _)| t.contains('\u{25b6}')),
+                "no row text run may contain the retired ▶ selection marker: {:?}",
+                surface.texts
             );
         }
 
@@ -1536,22 +1557,39 @@ pub(crate) mod native_surface_paint {
             );
         }
 
-        /// `PaletteItem` carries no `WidgetId` (see `paint_interactive`'s
-        /// own doc), so the one row `InteractionState` can tint is the
-        /// pinned create-action row, keyed by `palette.id` itself.
         fn with_create_row() -> Palette {
             let mut p = sample();
             p.create_label = Some("Create 'op'".into());
             p
         }
 
-        fn paint_sample_interactive(
+        /// The pinned create-action row renders like one more item row, so
+        /// it must pitch at the same 22px row-height token as the item
+        /// rows above it, not the raw chrome `line_height`.
+        #[test]
+        fn create_row_pitches_at_the_22px_row_height_token() {
+            let p = with_create_row();
+            let (palette_layout, _) = layout(AREA.width, AREA.height, &p, LINE_HEIGHT);
+            let create_bounds = palette_layout.create_bounds.expect("create bounds present");
+            assert_eq!(create_bounds.height, 22.0);
+        }
+
+        /// Paints `palette` with the pointer on sub-part `hovered` and
+        /// pressing sub-part `pressed`, read back through a
+        /// [`crate::PaintEnv`] the way the widget's own paint reads it.
+        fn paint_with_pointer(
             palette: &Palette,
-            interaction: &InteractionState,
+            hovered: Option<SubTarget>,
+            pressed: Option<SubTarget>,
         ) -> RecordingSurface {
             let (palette_layout, rows_h) = layout(AREA.width, AREA.height, palette, LINE_HEIGHT);
+            let theme = Theme::default();
+            let style = Style::default();
+            let at = |sub: Option<SubTarget>| sub.map(|sub| (palette.id, Some(sub)));
+            let interaction = crate::InteractionState::from_targets(at(hovered), at(pressed));
+            let env = crate::PaintEnv::new(&theme, &style).with_interaction(&interaction);
             let mut surface = RecordingSurface::default();
-            paint_interactive(
+            paint(
                 palette,
                 AREA,
                 &palette_layout,
@@ -1559,9 +1597,9 @@ pub(crate) mod native_surface_paint {
                 LINE_HEIGHT,
                 false,
                 &mut surface,
-                &Theme::default(),
-                &Style::default(),
-                interaction,
+                &theme,
+                &style,
+                PointerTint::from_env(&palette.id, &env),
             );
             surface
         }
@@ -1570,9 +1608,7 @@ pub(crate) mod native_surface_paint {
         fn hovered_create_row_paints_menu_item_hover_bg() {
             let p = with_create_row();
             let theme = Theme::default();
-            let mut interaction = InteractionState::new();
-            interaction.set_hovered(Some(p.id));
-            let surface = paint_sample_interactive(&p, &interaction);
+            let surface = paint_with_pointer(&p, Some(Palette::CREATE_ROW), None);
 
             let expected = theme.menu_item_hover_bg(theme.hover_bg);
             assert!(
@@ -1582,12 +1618,58 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        /// The pointer on an item row tints that row, not the create
+        /// row: each has its own sub-part address.
+        #[test]
+        fn hovering_an_item_row_tints_that_row_not_the_create_row() {
+            let p = with_create_row();
+            let theme = Theme::default();
+            let surface = paint_with_pointer(&p, Some(SubTarget(1)), None);
+
+            assert!(
+                surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == theme.menu_item_hover_bg(theme.surface_bg)),
+                "the hovered item row must paint the hover tint: {:?}",
+                surface.fills
+            );
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == theme.menu_item_hover_bg(theme.hover_bg)),
+                "the create row is not hovered and must stay at rest: {:?}",
+                surface.fills
+            );
+        }
+
+        #[test]
+        fn hovering_the_selected_row_keeps_selected_bg() {
+            let p = with_create_row();
+            let theme = Theme::default();
+            let surface = paint_with_pointer(&p, Some(SubTarget(p.selected_idx as u64)), None);
+
+            assert!(
+                surface.fills.iter().any(|(_, c)| *c == theme.selected_bg),
+                "the selected row keeps theme.selected_bg under hover: {:?}",
+                surface.fills
+            );
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == theme.menu_item_hover_bg(theme.surface_bg)),
+                "hover must not weaken the selection: {:?}",
+                surface.fills
+            );
+        }
+
         #[test]
         fn leaving_the_create_row_clears_the_hover_fill() {
             let p = with_create_row();
             let theme = Theme::default();
-            let interaction = InteractionState::new(); // nothing hovered
-            let surface = paint_sample_interactive(&p, &interaction);
+            let surface = paint_with_pointer(&p, None, None);
 
             let hover_bg = theme.menu_item_hover_bg(theme.hover_bg);
             assert!(
@@ -1601,10 +1683,8 @@ pub(crate) mod native_surface_paint {
         fn pressed_create_row_paints_menu_item_pressed_bg_not_hover_bg() {
             let p = with_create_row();
             let theme = Theme::default();
-            let mut interaction = InteractionState::new();
-            interaction.set_hovered(Some(p.id));
-            interaction.set_pressed(Some(p.id));
-            let surface = paint_sample_interactive(&p, &interaction);
+            let surface =
+                paint_with_pointer(&p, Some(Palette::CREATE_ROW), Some(Palette::CREATE_ROW));
 
             let pressed = theme.menu_item_pressed_bg(theme.hover_bg);
             let hover = theme.menu_item_hover_bg(theme.hover_bg);
@@ -1624,6 +1704,7 @@ pub(crate) mod native_surface_paint {
 
 /// Events a `Palette` emits back to the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum PaletteEvent {
     /// The query text changed (user typed, pasted, or deleted).
     QueryChanged { value: String },
@@ -1639,6 +1720,1594 @@ pub enum PaletteEvent {
     /// did not consume it. App may interpret it (e.g. `Ctrl+P` cycles
     /// a history ring).
     KeyPressed { key: String, modifiers: Modifiers },
+}
+
+/// The cell-grid painter for [`Palette`], written against
+/// [`crate::CellSurface`].
+///
+/// Modal-style fuzzy picker with a title bar, query-input row, and a
+/// scrollable result list, in cell-art glyphs:
+///
+/// **List mode** (default):
+/// ```text
+/// ╭ Title  N/M ──[L]╮
+/// │ > query          │
+/// ├──────────────────┤
+/// │  Item 1          │
+/// │  Item 2          │
+/// │  Item 3  detail  │
+/// ╰──────────────────╯
+/// ```
+///
+/// **Input mode** ([`PaletteMode::Input`]):
+/// ```text
+/// ╭ Title ───────[I]╮
+/// │ > free text      │
+/// ╰──────────────────╯
+/// ```
+///
+/// Per-item [`PaletteItem::match_positions`] (byte offsets) get
+/// highlighted with [`crate::Theme::match_fg`] for fuzzy-search emphasis.
+/// The `[L]` / `[I]` badge in the title bar indicates the active mode.
+/// The same content [`native_surface_paint::paint`] puts on a pixel
+/// surface, degraded onto the cell grid (see [`crate::paint_surface`]'s
+/// module doc, "Why TUI stays out"): the query caret is a colour-swapped
+/// block rather than the GUI backends' thin bar, and the scrollbar is a
+/// single `█`/`░` glyph column instead of a continuous track.
+///
+/// Every glyph goes through [`crate::CellSurface::put_char`] one cell at a
+/// time rather than [`crate::CellSurface::put_str_clipped`]: each run here
+/// stops at a per-cell column bound that reserves the popup's own border
+/// column (`col + 1 >= w`), which `put_str_clipped`'s display-width
+/// accounting would round differently for a double-width glyph.
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{Palette, PaletteMode};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::interactive::SubTarget;
+    use crate::primitives::context_menu::PointerTint;
+    use crate::theme::Theme;
+    use crate::types::Color;
+    use crate::Rect;
+
+    fn style(fg: Color, bg: Color) -> CellStyle {
+        CellStyle {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..CellStyle::default()
+        }
+    }
+
+    /// Paint `palette` into `area` (cell units) on `surface`.
+    ///
+    /// `backdrop_opacity` is [`crate::Style::backdrop_opacity`]: a cell
+    /// grid has no compositing primitive, so this pre-blends
+    /// `theme.background.blend(theme.surface_bg, backdrop_opacity)` on the
+    /// CPU before writing opaque cells. At the default `1.0` it reproduces
+    /// `theme.surface_bg` exactly. The blend is against `theme.background`
+    /// — a static theme token, not whatever content the surface already
+    /// holds at those cells — so this is a simulated backdrop tint, not a
+    /// true read-back-and-composite over live screen content.
+    ///
+    /// `nerd_fonts_enabled` selects between item icons'
+    /// [`crate::Icon::glyph`] and [`crate::Icon::fallback`]. `pointer`
+    /// tints the hovered or pressed item row and create row under
+    /// [`PointerTint::row_bg`]'s rule, the same one the pixel painter
+    /// follows.
+    pub(crate) fn paint(
+        palette: &Palette,
+        area: Rect,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+        backdrop_opacity: f32,
+        nerd_fonts_enabled: bool,
+        pointer: PointerTint,
+    ) {
+        if area.width < 4.0 || area.height < 4.0 {
+            return;
+        }
+
+        let bg = theme
+            .background
+            .blend(theme.surface_bg, backdrop_opacity as f64);
+        let fg = theme.surface_fg;
+        let query_fg = theme.query_fg;
+        let border_fg = theme.border_fg;
+        let title_fg = theme.title_fg;
+        let match_fg = theme.match_fg;
+        let sel_bg = theme.selected_bg;
+        let dim_fg = theme.muted_fg;
+        let accent_fg = theme.accent_fg;
+
+        let x0 = area.x as u16;
+        let y0 = area.y as u16;
+        let w = area.width as u16;
+        let h = area.height as u16;
+        let y_end = y0 + h;
+
+        // Clear the popup so cycling between pickers with different
+        // content lengths doesn't leave stale characters behind.
+        surface.fill(
+            Rect::new(x0 as f32, y0 as f32, w as f32, h as f32),
+            style(fg, bg),
+        );
+
+        // ── Mode badge ──────────────────────────────────────────────────
+        // "[L]" or "[I]" appears at the far-right of the title row and acts
+        // as a clickable mode-toggle target.
+        let badge = match palette.mode {
+            PaletteMode::List => "[L]",
+            PaletteMode::Input => "[I]",
+        };
+        let badge_w = if palette.show_mode_badge {
+            badge.chars().count() as u16
+        } else {
+            0
+        };
+
+        // Top border with title overlay.
+        for col in 0..w {
+            let ch = if col == 0 {
+                '╭'
+            } else if col == w - 1 {
+                '╮'
+            } else {
+                '─'
+            };
+            surface.put_char(x0 + col, y0, ch, style(border_fg, bg));
+        }
+        let title_text = if palette.total_count > 0 {
+            format!(
+                " {}  {}/{} ",
+                palette.title,
+                palette.items.len(),
+                palette.total_count
+            )
+        } else {
+            format!(" {} ", palette.title)
+        };
+        for (i, ch) in title_text.chars().enumerate() {
+            let col = 2 + i as u16;
+            if col + 1 >= w {
+                break;
+            }
+            surface.put_char(x0 + col, y0, ch, style(title_fg, bg));
+        }
+
+        // Paint the badge right-aligned inside the title border (before the
+        // ╮). Leave one cell gap between badge and ╮: the badge starts at
+        // `w - 1 - badge_w`.
+        if palette.show_mode_badge && w > badge_w + 2 {
+            let badge_start = w - 1 - badge_w;
+            for (i, ch) in badge.chars().enumerate() {
+                surface.put_char(x0 + badge_start + i as u16, y0, ch, style(accent_fg, bg));
+            }
+        }
+
+        // Preview pane splits the popup horizontally when present.
+        let has_preview = palette.preview.is_some();
+        let list_w = if has_preview {
+            ((w as f32) * 0.4).round() as u16
+        } else {
+            w
+        };
+        let preview_x0 = x0 + list_w;
+
+        // Query line + separator (skipped when `show_query` is false).
+        let items_row0 = if palette.show_query {
+            if h >= 3 {
+                let row = y0 + 1;
+                surface.put_char(x0, row, '│', style(border_fg, bg));
+                if w >= 2 {
+                    surface.put_char(x0 + w - 1, row, '│', style(border_fg, bg));
+                }
+                let prompt = "> ";
+                let mut col = 1u16;
+                for ch in prompt.chars() {
+                    if col + 1 >= w {
+                        break;
+                    }
+                    surface.put_char(x0 + col, row, ch, style(query_fg, bg));
+                    col += 1;
+                }
+                let query_start = col;
+                for ch in palette.query.chars() {
+                    if col + 1 >= w {
+                        break;
+                    }
+                    surface.put_char(x0 + col, row, ch, style(query_fg, bg));
+                    col += 1;
+                }
+                let mut byte = 0usize;
+                let mut char_idx = 0usize;
+                for ch in palette.query.chars() {
+                    if byte >= palette.query_cursor {
+                        break;
+                    }
+                    byte += ch.len_utf8();
+                    char_idx += 1;
+                }
+                let cursor_col = query_start + char_idx as u16;
+                if cursor_col + 1 < w {
+                    let ch = palette.query.chars().nth(char_idx).unwrap_or(' ');
+                    // Block caret: swap the cell's own colours so the glyph
+                    // underneath stays legible in reverse video.
+                    surface.put_char(x0 + cursor_col, row, ch, style(bg, query_fg));
+                }
+            }
+
+            // In Input mode there is no item list, so no separator row.
+            if h >= 4 && palette.mode != PaletteMode::Input {
+                let row = y0 + 2;
+                for col in 0..w {
+                    let ch = if col == 0 {
+                        '├'
+                    } else if col == w - 1 {
+                        '┤'
+                    } else if has_preview && x0 + col == preview_x0 {
+                        '┬'
+                    } else {
+                        '─'
+                    };
+                    surface.put_char(x0 + col, row, ch, style(border_fg, bg));
+                }
+            }
+
+            // Input mode: no separator row between query and bottom border.
+            if palette.mode == PaletteMode::Input {
+                y0 + 2
+            } else {
+                y0 + 3
+            }
+        } else {
+            y0 + 1
+        };
+
+        // ── Input mode: no item list — draw the bottom border and return ─
+        if palette.mode == PaletteMode::Input {
+            // Fill any gap rows between the query row and the bottom border
+            // with side borders (the caller may have given a taller rect).
+            for row in items_row0..y_end - 1 {
+                surface.put_char(x0, row, '│', style(border_fg, bg));
+                if w >= 2 {
+                    surface.put_char(x0 + w - 1, row, '│', style(border_fg, bg));
+                }
+                for col in 1..w - 1 {
+                    surface.put_char(x0 + col, row, ' ', style(fg, bg));
+                }
+            }
+            paint_bottom_border(surface, x0, y_end - 1, w, false, preview_x0, border_fg, bg);
+            return;
+        }
+
+        // Result rows.
+        let has_create = palette.create_label.is_some();
+        let create_reserved = if has_create { 1u16 } else { 0 };
+        let items_row_end = (y_end - 1).saturating_sub(create_reserved);
+        let visible_rows = items_row_end.saturating_sub(items_row0) as usize;
+        let total = palette.items.len();
+        let has_scrollbar = total > visible_rows;
+        let item_end_col = if has_scrollbar {
+            list_w - 1
+        } else if has_preview {
+            list_w
+        } else {
+            w - 1
+        };
+
+        // The renderer is authoritative for row count: resolve
+        // `scroll_offset` against the row count it just computed, keeping
+        // the selected item visible and never leaving empty rows when there
+        // are items above we could show. This painter lays out its own cell
+        // grid rather than calling `Palette::layout`, so it calls the shared
+        // selection-visibility policy directly.
+        let resolved_offset = palette.resolved_scroll_offset(visible_rows);
+
+        for (vis_i, item) in palette
+            .items
+            .iter()
+            .enumerate()
+            .skip(resolved_offset)
+            .take(visible_rows)
+        {
+            let row = items_row0 + (vis_i - resolved_offset) as u16;
+            if row >= items_row_end {
+                break;
+            }
+            let is_selected = vis_i == palette.selected_idx && palette.has_focus;
+            let row_bg = pointer
+                .row_bg(
+                    SubTarget(vis_i as u64),
+                    true,
+                    is_selected.then_some(sel_bg),
+                    bg,
+                    theme,
+                )
+                .unwrap_or(bg);
+
+            surface.put_char(x0, row, '│', style(border_fg, bg));
+            if !has_preview && w >= 2 {
+                surface.put_char(x0 + w - 1, row, '│', style(border_fg, bg));
+            }
+            for col in 1..item_end_col {
+                surface.put_char(x0 + col, row, ' ', style(fg, row_bg));
+            }
+
+            let mut col = 1u16;
+
+            // Selection prefix (▶ when focused, two spaces otherwise —
+            // keeps non-selected text aligned with selected text).
+            let prefix = if is_selected { "▶ " } else { "  " };
+            for ch in prefix.chars() {
+                if col >= item_end_col {
+                    break;
+                }
+                surface.put_char(x0 + col, row, ch, style(fg, row_bg));
+                col += 1;
+            }
+
+            // Icon.
+            if let Some(ref icon) = item.icon {
+                let glyph = if nerd_fonts_enabled {
+                    icon.glyph.as_str()
+                } else {
+                    icon.fallback.as_str()
+                };
+                for ch in glyph.chars() {
+                    if col >= item_end_col {
+                        break;
+                    }
+                    surface.put_char(x0 + col, row, ch, style(fg, row_bg));
+                    col += 1;
+                }
+                if col < item_end_col {
+                    surface.put_char(x0 + col, row, ' ', style(fg, row_bg));
+                    col += 1;
+                }
+            }
+
+            // Text — per-character match highlighting based on byte offsets.
+            let full_text: String = item.text.spans.iter().map(|s| s.text.as_str()).collect();
+            let mut byte = 0usize;
+            for ch in full_text.chars() {
+                if col >= item_end_col {
+                    break;
+                }
+                let is_match = item.match_positions.contains(&byte);
+                let ch_fg = if is_match { match_fg } else { fg };
+                surface.put_char(x0 + col, row, ch, style(ch_fg, row_bg));
+                col += 1;
+                byte += ch.len_utf8();
+            }
+            let text_end_col = col;
+
+            // Detail (right-aligned, dimmed).
+            if let Some(ref detail) = item.detail {
+                let detail_text: String = detail.spans.iter().map(|s| s.text.as_str()).collect();
+                let detail_w = detail_text.chars().count() as u16;
+                if item_end_col > text_end_col + detail_w + 1 {
+                    let start = item_end_col.saturating_sub(detail_w + 1);
+                    for (dcol, ch) in (start..).zip(detail_text.chars()) {
+                        if dcol >= item_end_col {
+                            break;
+                        }
+                        surface.put_char(x0 + dcol, row, ch, style(dim_fg, row_bg));
+                    }
+                }
+            }
+
+            // Scrollbar.
+            if has_scrollbar {
+                let sb_col = list_w - 1;
+                let track_len = visible_rows;
+                let thumb_len = (visible_rows * visible_rows / total.max(1)).max(1);
+                let thumb_start = resolved_offset * track_len / total.max(1);
+                let vi_off = vis_i - resolved_offset;
+                let in_thumb = vi_off >= thumb_start && vi_off < thumb_start + thumb_len;
+                let ch = if in_thumb { '█' } else { '░' };
+                surface.put_char(x0 + sb_col, row, ch, style(border_fg, bg));
+            }
+        }
+
+        // Empty rows between the last item and the bottom border.
+        let drawn = total.saturating_sub(resolved_offset).min(visible_rows) as u16;
+        for row in items_row0 + drawn..items_row_end {
+            surface.put_char(x0, row, '│', style(border_fg, bg));
+            if !has_preview && w >= 2 {
+                surface.put_char(x0 + w - 1, row, '│', style(border_fg, bg));
+            }
+        }
+
+        // ── Create action row (pinned below items) ──────────────────────
+        if let Some(ref label) = palette.create_label {
+            let create_row = items_row_end;
+            if create_row < y_end - 1 {
+                surface.put_char(x0, create_row, '│', style(border_fg, bg));
+                if !has_preview && w >= 2 {
+                    surface.put_char(x0 + w - 1, create_row, '│', style(border_fg, bg));
+                }
+                let end_col = if has_preview { list_w } else { w - 1 };
+                let create_bg = pointer
+                    .row_bg(Palette::CREATE_ROW, true, None, bg, theme)
+                    .unwrap_or(bg);
+                for col in 1..end_col {
+                    surface.put_char(x0 + col, create_row, ' ', style(fg, create_bg));
+                }
+                for (col, ch) in (1u16..).zip("+ ".chars().chain(label.chars())) {
+                    if col >= end_col {
+                        break;
+                    }
+                    surface.put_char(x0 + col, create_row, ch, style(accent_fg, create_bg));
+                }
+            }
+        }
+
+        // ── Preview pane ────────────────────────────────────────────────
+        if let Some(ref preview) = palette.preview {
+            let sep_col = preview_x0;
+            let preview_content_x = sep_col + 1;
+
+            // Vertical separator + right border for all item/preview rows.
+            for row in items_row0..items_row_end {
+                surface.put_char(sep_col, row, '│', style(border_fg, bg));
+                surface.put_char(x0 + w - 1, row, '│', style(border_fg, bg));
+            }
+
+            // Preview title row (reuses the separator row area in the
+            // preview half, or the first content row if there is no title).
+            let mut preview_row0 = items_row0;
+
+            if let Some(ref title_text) = preview.title {
+                let row = items_row0;
+                if row < items_row_end {
+                    for col in preview_content_x..x0 + w - 1 {
+                        surface.put_char(col, row, ' ', style(fg, bg));
+                    }
+                    for (col, ch) in (preview_content_x + 1..).zip(title_text.chars()) {
+                        if col + 1 >= x0 + w - 1 {
+                            break;
+                        }
+                        surface.put_char(col, row, ch, style(dim_fg, bg));
+                    }
+                    preview_row0 = items_row0 + 1;
+                }
+            }
+
+            // Preview content lines.
+            let preview_visible = items_row_end.saturating_sub(preview_row0) as usize;
+            for (vi, line_idx) in (preview.scroll_offset..).take(preview_visible).enumerate() {
+                let row = preview_row0 + vi as u16;
+                if row >= items_row_end {
+                    break;
+                }
+                let is_highlight = preview.highlight_line == Some(line_idx);
+                let line_bg = if is_highlight { sel_bg } else { bg };
+
+                for col in preview_content_x..x0 + w - 1 {
+                    surface.put_char(col, row, ' ', style(fg, line_bg));
+                }
+
+                if line_idx < preview.lines.len() {
+                    let line = &preview.lines[line_idx];
+                    let mut col = preview_content_x + 1;
+                    for span in &line.spans {
+                        let span_fg = span.fg.unwrap_or(fg);
+                        for ch in span.text.chars() {
+                            if col + 1 >= x0 + w - 1 {
+                                break;
+                            }
+                            surface.put_char(col, row, ch, style(span_fg, line_bg));
+                            col += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        paint_bottom_border(
+            surface,
+            x0,
+            y_end - 1,
+            w,
+            has_preview,
+            preview_x0,
+            border_fg,
+            bg,
+        );
+    }
+
+    /// The `╰──┴──╯` closing row, with a `┴` junction under the preview
+    /// separator column when a preview pane is present.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_bottom_border(
+        surface: &mut dyn CellSurface,
+        x0: u16,
+        row: u16,
+        w: u16,
+        has_preview: bool,
+        preview_x0: u16,
+        border_fg: Color,
+        bg: Color,
+    ) {
+        for col in 0..w {
+            let ch = if col == 0 {
+                '╰'
+            } else if col == w - 1 {
+                '╯'
+            } else if has_preview && x0 + col == preview_x0 {
+                '┴'
+            } else {
+                '─'
+            };
+            surface.put_char(x0 + col, row, ch, style(border_fg, bg));
+        }
+    }
+}
+
+// ── Widget contract: `Primitive` + `Interactive` ───────────────────────────
+
+/// [`Palette`]'s fully-resolved widget-contract layout: the absolute
+/// `area` the popup was laid out in, the metrics it was resolved against,
+/// and the popup-local [`PaletteLayout`] itself.
+///
+/// `#[non_exhaustive]`: produced by [`crate::Primitive::layout`], never
+/// built by a consumer via struct literal — the same convention
+/// [`PaletteLayout`] itself follows.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PalettePrimitiveLayout {
+    /// The rect [`crate::Primitive::layout`] was called with — the
+    /// popup's whole box, already placed by the host.
+    pub area: Rect,
+    /// The resolved popup layout. Its bounds and `hit_regions` are
+    /// **local**: `(0, 0)` is [`Self::area`]'s own top-left corner, the
+    /// same frame [`crate::RoutedEvent::Pointer`]'s `local` field uses.
+    pub layout: PaletteLayout,
+    /// Item-row pitch the rows were resolved at: one cell on a cell grid,
+    /// [`item_row_height`] on a pixel surface.
+    pub row_height: f32,
+    /// Chrome line height from [`crate::LayoutCtx::line_height`] — the
+    /// pitch the title and query rows were resolved at.
+    pub line_height: f32,
+    /// The item area's full row capacity in surface-native units, already
+    /// floored to a whole number of rows. Only the pixel painter reads it
+    /// (for the scrollbar-track / preview-pane / create-row positions
+    /// below the last item); on a cell grid it is the visible row count.
+    pub rows_h: f32,
+    /// Nerd-Font toggle from [`crate::LayoutCtx`] — which of
+    /// [`Icon::glyph`]/[`Icon::fallback`] the painters paint.
+    pub nerd_fonts_enabled: bool,
+    /// [`crate::Style::backdrop_opacity`] as resolved for this frame —
+    /// carried on the layout because [`crate::Primitive::paint_cells`]
+    /// receives no [`crate::Style`] of its own.
+    pub backdrop_opacity: f32,
+}
+
+impl PalettePrimitiveLayout {
+    /// Hit-test at a position relative to [`Self::area`]'s own origin —
+    /// the space [`crate::RoutedEvent::Pointer`]'s `local` field uses,
+    /// which is also [`Self::layout`]'s own frame.
+    pub fn hit_test_local(&self, x: f32, y: f32) -> PaletteHit {
+        self.layout.hit_test(x, y)
+    }
+
+    /// How many item rows the popup shows at once — the page size
+    /// `PageUp`/`PageDown` move by. At least `1`, so a box too short for
+    /// a single row still pages one item at a time rather than standing
+    /// still.
+    pub fn page(&self) -> usize {
+        self.layout.visible_items.len().max(1)
+    }
+}
+
+/// The per-row insets each painter lays an item row's content out with,
+/// resolved for one [`crate::LayoutCtx`] — what [`Palette`]'s own
+/// `measure` adds around the widest label so the reported natural width
+/// matches the row the painter will actually draw.
+struct RowInsets {
+    /// Leading inset before the row's first glyph: the two columns the
+    /// `▶ ` selection marker occupies on a cell grid (reserved on every
+    /// row so a moving selection never reflows the text),
+    /// [`crate::Style::row_padding_x`] on a pixel surface.
+    lead: f32,
+    /// Gap between the icon glyph and the label.
+    icon_gap: f32,
+    /// Gap between the label and the right-aligned `detail`, plus the
+    /// trailing inset the painter keeps clear past it.
+    detail_gap: f32,
+}
+
+impl Palette {
+    /// The row insets for `ctx`'s own surface, read from
+    /// [`crate::LayoutCtx::style`] where the pixel painter reads them.
+    fn row_insets(ctx: &crate::LayoutCtx) -> RowInsets {
+        if matches!(ctx.units(), crate::primitive::Units::Cells) {
+            RowInsets {
+                lead: 2.0,
+                icon_gap: 1.0,
+                detail_gap: 1.0,
+            }
+        } else {
+            RowInsets {
+                lead: ctx.style().row_padding_x,
+                // `row_stack::row_content_paint`'s own icon advance and
+                // detail reserve — the two gaps `native_surface_paint`
+                // paints each item row with.
+                icon_gap: 6.0,
+                detail_gap: 12.0,
+            }
+        }
+    }
+
+    /// The widest item row's content in the units `ctx` measures in — the
+    /// leading inset, the icon plus its gap, the label, and (when present)
+    /// a gap plus the right-aligned `detail`.
+    fn widest_row(&self, ctx: &crate::LayoutCtx, insets: &RowInsets) -> f32 {
+        let cells = matches!(ctx.units(), crate::primitive::Units::Cells);
+        let width_of = |text: &str| -> f32 {
+            if cells {
+                crate::text_util::display_width(text) as f32
+            } else {
+                // The role the shared pixel painter paints item text in,
+                // asserted by `gtk_font_role`/`macos_font_role`'s own
+                // palette cases. The icon
+                // glyph measures in the same role because
+                // `row_content_paint::paint_row_icon` sizes it with the
+                // surface's own `surface_measure_text`.
+                ctx.text_width(text, crate::FontRole::Chrome)
+            }
+        };
+        self.items
+            .iter()
+            .map(|item| {
+                let icon = item
+                    .icon
+                    .as_ref()
+                    .map(|icon| {
+                        let glyph = if ctx.nerd_fonts_enabled && !cells {
+                            &icon.glyph
+                        } else {
+                            &icon.fallback
+                        };
+                        width_of(glyph) + insets.icon_gap
+                    })
+                    .unwrap_or(0.0);
+                let label: f32 = item.text.spans.iter().map(|s| width_of(&s.text)).sum();
+                let detail = item
+                    .detail
+                    .as_ref()
+                    .map(|d| {
+                        insets.detail_gap + d.spans.iter().map(|s| width_of(&s.text)).sum::<f32>()
+                    })
+                    .unwrap_or(0.0);
+                insets.lead + icon + label + detail
+            })
+            .fold(0.0_f32, f32::max)
+    }
+}
+
+impl Palette {
+    /// The text line height the popup's title and query rows pitch at:
+    /// on a pixel surface the backend's own [`crate::Backend::line_height`]
+    /// (which item rows floor at [`item_row_height`]), on a cell grid the
+    /// ctx's row height.
+    fn text_line_height(ctx: &crate::LayoutCtx) -> f32 {
+        let line_height = match ctx.units() {
+            crate::primitive::Units::Cells => ctx.line_height,
+            crate::primitive::Units::Pixels => ctx.editor_line_height(),
+        };
+        if line_height > 0.0 {
+            line_height
+        } else {
+            1.0
+        }
+    }
+}
+
+impl crate::primitive::Primitive for Palette {
+    type Layout = PalettePrimitiveLayout;
+    type Event = PaletteEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::Palette(self.clone())
+    }
+
+    /// The popup's drop shadow and the border stroke centred on its edge
+    /// both paint outside its box on a pixel surface.
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        crate::paint_surface::shadow_extent(style.shadow_elevation) + style.border_width
+    }
+
+    /// The box that shows every item at once: the widest row's own
+    /// content ([`Self::widest_row`], with the insets each painter lays a
+    /// row out with) floored at the title and query rows' own widths, plus
+    /// the frame either side; and enough rows for the title, the query
+    /// area, every item, the pinned create row and the bottom chrome —
+    /// the same row reservations [`cell_layout`]/[`pixel_layout`] make.
+    ///
+    /// [`PaletteMode::Input`] suppresses the item list, so it measures
+    /// title plus query only. A palette with a preview pane is scaled up
+    /// by the 40/60 split the layout applies, so the *item* column still
+    /// fits its widest row.
+    fn measure(
+        &self,
+        ctx: &crate::LayoutCtx,
+        _avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let cells = matches!(ctx.units(), crate::primitive::Units::Cells);
+        let line_height = Self::text_line_height(ctx).max(1.0);
+        let insets = Self::row_insets(ctx);
+        let gap = if cells { 1.0 } else { ctx.char_width.max(1.0) };
+        let item_h = if cells {
+            1.0
+        } else {
+            item_row_height(line_height)
+        };
+        let title_h = if cells { 1.0 } else { line_height };
+        let query_h = if !self.show_query {
+            0.0
+        } else if cells {
+            if self.mode == PaletteMode::Input {
+                1.0
+            } else {
+                2.0
+            }
+        } else {
+            line_height + 1.0
+        };
+        let rows = if self.mode == PaletteMode::Input {
+            0
+        } else {
+            self.items.len()
+        };
+        let create_h = if self.create_label.is_some() {
+            item_h
+        } else {
+            0.0
+        };
+        let bottom = if cells { 1.0 } else { BOTTOM_INSET };
+        let height = title_h + query_h + rows as f32 * item_h + create_h + bottom;
+
+        // Title row: the `" {title} "` overlay, the `N/M` count and, when
+        // shown, the three-column `[L]`/`[I]` mode badge with a column of
+        // clearance either side of it.
+        let count_w = if self.total_count > 0 {
+            crate::text_util::display_width(&format!("  {}/{}", self.items.len(), self.total_count))
+                as f32
+        } else {
+            0.0
+        };
+        let badge_w = if self.show_mode_badge { 5.0 } else { 0.0 };
+        let title_w = (crate::text_util::display_width(&self.title) as f32 + 2.0) * gap
+            + count_w * gap
+            + badge_w * gap;
+        // Query row: the `"> "` prompt plus the query text.
+        let query_w = if self.show_query {
+            (2 + crate::text_util::display_width(&self.query)) as f32 * gap
+        } else {
+            0.0
+        };
+        // Two border columns plus one pad column either side.
+        let chrome = 4.0 * gap;
+        let content = self.widest_row(ctx, &insets).max(title_w).max(query_w);
+        let width = if self.preview.is_some() {
+            (content + chrome) / 0.4
+        } else {
+            content + chrome
+        };
+        crate::NaturalSize::new(Some(width), Some(height))
+    }
+
+    /// `rect` is the popup's final box — already placed and sized by the
+    /// host, the way every other overlay primitive is laid out. The
+    /// geometry inside it comes from [`cell_layout`] on a cell grid and
+    /// [`pixel_layout`] on a pixel surface, the same two functions the
+    /// painters lay out with, so paint and hit-testing can never
+    /// disagree.
+    fn layout(&self, ctx: &crate::LayoutCtx, rect: Rect) -> PalettePrimitiveLayout {
+        let line_height = Self::text_line_height(ctx);
+        let (layout, rows_h, row_height) = if matches!(ctx.units(), crate::primitive::Units::Cells)
+        {
+            let layout = cell_layout(self, rect.width, rect.height);
+            let rows = layout.visible_items.len() as f32;
+            (layout, rows, 1.0)
+        } else {
+            let (layout, rows_h) = pixel_layout(rect.width, rect.height, self, line_height);
+            (layout, rows_h, item_row_height(line_height))
+        };
+        PalettePrimitiveLayout {
+            area: rect,
+            layout,
+            row_height,
+            line_height,
+            rows_h,
+            nerd_fonts_enabled: ctx.nerd_fonts_enabled,
+            backdrop_opacity: ctx.style().backdrop_opacity,
+        }
+    }
+
+    /// The shared pixel painter, [`native_surface_paint::paint`], with
+    /// the pointer's tint from `env`.
+    fn paint(
+        &self,
+        layout: &PalettePrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let painted = self.with_painted_caret(env.widget_state_as::<PaletteState>());
+        let style = env.style();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            // Too small to hold the title, query and one item row.
+            if layout.area.width < 20.0 || layout.area.height < layout.line_height * 4.0 {
+                return;
+            }
+            native_surface_paint::paint(
+                &painted,
+                layout.area,
+                &layout.layout,
+                layout.rows_h,
+                layout.line_height,
+                layout.nerd_fonts_enabled,
+                surface,
+                theme,
+                style,
+                crate::primitives::context_menu::PointerTint::from_env(&self.id, env),
+            );
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (&painted, layout, surface, theme, style, env);
+        }
+    }
+
+    /// [`cell_paint::paint`] over `cells`, with the pointer's tint from
+    /// `env`. The backdrop opacity rides on the layout, which resolves it
+    /// from the layout context's [`crate::Style`].
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &PalettePrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        // Snapped to whole cells the way every TUI rect is, so a
+        // fractional popup rect paints where its hit test resolves.
+        let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
+        let painted = self.with_painted_caret(env.widget_state_as::<PaletteState>());
+        cell_paint::paint(
+            &painted,
+            Rect::new(
+                area.x as f32,
+                area.y as f32,
+                area.width as f32,
+                area.height as f32,
+            ),
+            cells,
+            theme,
+            layout.backdrop_opacity,
+            layout.nerd_fonts_enabled,
+            crate::primitives::context_menu::PointerTint::from_env(&self.id, env),
+        );
+    }
+}
+
+/// [`crate::Interactive::State`] for [`Palette`]: the query caret and
+/// selection anchor this widget's own key handling moves, as byte offsets
+/// into [`Palette::query`].
+///
+/// Same division of labour as
+/// [`crate::primitives::command_line::CommandLineState`] — the caret is
+/// interaction state rather than something read back off the descriptor,
+/// because a host that rewrites `query` in response to
+/// [`PaletteEvent::QueryChanged`] has no reason to also track where the
+/// caret landed. [`Palette::query_cursor`] still seeds it, so a host that
+/// *does* drive the caret keeps control.
+pub type PaletteState = crate::behaviour::text_edit::FlatEditState;
+
+impl crate::interactive::WidgetAction for PaletteEvent {
+    /// Every palette outcome already has a home in the crate's one
+    /// palette channel, [`crate::UiEvent::Palette`], so this is a
+    /// straight wrap under the popup's own [`Palette::id`].
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::Palette(id, self)
+    }
+}
+
+impl Palette {
+    /// The item a keyboard accept lands on — [`Self::selected_idx`]
+    /// clamped into `items`, or `None` for an empty list.
+    fn current_idx(&self) -> Option<usize> {
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(self.selected_idx.min(self.items.len() - 1))
+        }
+    }
+
+    /// This palette with the query caret its own editing has walked to,
+    /// for a painter — the descriptor's own when `state` has not moved
+    /// it.
+    fn with_painted_caret(&self, state: Option<&PaletteState>) -> std::borrow::Cow<'_, Self> {
+        match state.and_then(|s| s.cursor) {
+            Some(cursor) if cursor != self.query_cursor => {
+                let mut painted = self.clone();
+                painted.query_cursor = cursor.min(painted.query.len());
+                std::borrow::Cow::Owned(painted)
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// Route one query-editing event — a key the list did not claim,
+    /// committed text, a focus change — through the shared flat-value
+    /// editing handler, reporting a query change as
+    /// [`PaletteEvent::QueryChanged`].
+    fn edit_query(
+        &self,
+        state: &mut PaletteState,
+        event: &crate::interactive::RoutedEvent,
+        cx: &mut crate::interactive::EventCx,
+    ) -> Handled<PaletteEvent> {
+        use crate::behaviour::text_edit::{handle_flat_edit_event, FlatEditOutcome};
+        match handle_flat_edit_event(
+            &self.query,
+            Some(self.query_cursor),
+            None,
+            state,
+            event,
+            &|_| None,
+            cx,
+        ) {
+            FlatEditOutcome::Changed(value) => Handled::Event(PaletteEvent::QueryChanged { value }),
+            FlatEditOutcome::Consumed => Handled::Consumed,
+            FlatEditOutcome::Ignored => Handled::Ignored,
+        }
+    }
+
+    /// Which [`NavKey`] a keystroke means for the *item list*.
+    ///
+    /// With the query row live, only Up/Down/PageUp/PageDown navigate:
+    /// `Home`/`End` (and Left/Right) belong to the query caret, the same
+    /// split VS Code's own command palette uses. With the query hidden
+    /// ([`Palette::show_query`] `false` — a tab switcher or branch picker
+    /// that only shows a list), the full navigation vocabulary applies.
+    fn nav_key_for(&self, key: &crate::interactive::KeyEvent, page: usize) -> Option<NavKey> {
+        use crate::event::{Key, NamedKey};
+        if !self.show_query {
+            return NavKey::from_key(key).map(|nav| magnify_page(nav, page));
+        }
+        match key.key {
+            Key::Named(NamedKey::Up) => Some(NavKey::Up),
+            Key::Named(NamedKey::Down) => Some(NavKey::Down),
+            Key::Named(NamedKey::PageUp) => Some(NavKey::PageUp(page)),
+            Key::Named(NamedKey::PageDown) => Some(NavKey::PageDown(page)),
+            _ => None,
+        }
+    }
+
+    /// Move the item highlight by `nav` and report the new index.
+    fn navigate(&self, nav: NavKey) -> Handled<PaletteEvent> {
+        let target = crate::behaviour::nav::FlatNav::mv(
+            self.items.len(),
+            self.current_idx(),
+            nav,
+            false,
+            |_| true,
+        );
+        match target {
+            Some(idx) if Some(idx) != self.current_idx() => {
+                Handled::Event(PaletteEvent::SelectionChanged { idx })
+            }
+            // Already at the edge the key moves toward: the popup owns the
+            // keystroke (an editor behind it must not also move its caret)
+            // but has nothing to report.
+            Some(_) => Handled::Consumed,
+            None => Handled::Ignored,
+        }
+    }
+
+    /// Resolve one keystroke: Escape dismisses, Enter accepts the
+    /// highlighted row, the navigation keys move the highlight, and every
+    /// remaining key is an edit against the query through the shared
+    /// flat-value editing core — so this popup, [`crate::TextField`] and
+    /// [`crate::CommandLine`] can never disagree about what a key means.
+    ///
+    /// [`PaletteMode::Input`] hides the item list, so Enter there is not
+    /// this widget's to claim: it answers [`Handled::Ignored`] and the
+    /// host's own `UiEvent::KeyPressed` handling confirms the raw query
+    /// text. `Tab` is likewise left alone — toggling
+    /// [`Palette::mode`] is host state, not a palette outcome.
+    fn handle_key(
+        &self,
+        state: &mut PaletteState,
+        key: &crate::interactive::KeyEvent,
+        layout: &PalettePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> Handled<PaletteEvent> {
+        use crate::event::{Key, NamedKey};
+
+        match key.key {
+            Key::Named(NamedKey::Escape) => return Handled::Event(PaletteEvent::Closed),
+            // Claimed in both modes, so the newline `EditOp::from_key`
+            // resolves Enter to never reaches the query.
+            Key::Named(NamedKey::Enter) => {
+                return match self.mode {
+                    PaletteMode::List => match self.current_idx() {
+                        Some(idx) => Handled::Event(PaletteEvent::ItemConfirmed { idx }),
+                        None => Handled::Consumed,
+                    },
+                    PaletteMode::Input => Handled::Ignored,
+                };
+            }
+            _ => {}
+        }
+
+        if self.mode == PaletteMode::List && !self.items.is_empty() {
+            if let Some(nav) = self.nav_key_for(key, layout.page()) {
+                return self.navigate(nav);
+            }
+        }
+
+        if !self.show_query {
+            return Handled::Ignored;
+        }
+
+        self.edit_query(
+            state,
+            &crate::interactive::RoutedEvent::Key(key.clone()),
+            cx,
+        )
+    }
+}
+
+/// Re-magnify a [`NavKey`]'s page step against the rows actually on
+/// screen — [`NavKey::from_key`] can't know a popup's page size, so
+/// it reports the physical Page keys as a one-step move (see its own doc).
+fn magnify_page(nav: NavKey, page: usize) -> NavKey {
+    match nav {
+        NavKey::PageUp(_) => NavKey::PageUp(page),
+        NavKey::PageDown(_) => NavKey::PageDown(page),
+        other => other,
+    }
+}
+
+impl crate::interactive::Interactive for Palette {
+    type State = PaletteState;
+    type Action = PaletteEvent;
+
+    /// One focus stop as a whole: a palette is a modal overlay, so while
+    /// it is on screen it is the keyboard target and routes every
+    /// keystroke internally rather than declaring a stop per row.
+    /// [`Palette::has_focus`] is a *paint* flag (it gates the `▶`
+    /// selection marker), not a routing one — a palette the host chose to
+    /// render is a palette the host wants keys delivered to.
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::Stop
+    }
+
+    /// Keyboard goes through [`Palette::handle_key`]. A single click
+    /// selects the row under the pointer (it does not confirm it — that
+    /// still takes Enter or a double-click), and every other press inside
+    /// the popup's own bounds is swallowed: a modal overlay must never let
+    /// a click fall through to the UI it covers (see this module's own
+    /// doc, "Click intercept is mandatory"). Dismiss-on-click-outside
+    /// stays the host's call, since the routing engine only delivers a
+    /// press that landed inside this widget's rect.
+    ///
+    /// The pinned create-action row ([`Palette::create_label`]) is
+    /// swallowed rather than reported: [`PaletteEvent`] names no
+    /// create outcome, so a host that offers one wires it through its own
+    /// controller.
+    fn handle(
+        &self,
+        state: &mut PaletteState,
+        event: &crate::interactive::RoutedEvent,
+        layout: &PalettePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> Handled<PaletteEvent> {
+        use crate::event::MouseButton;
+        use crate::interactive::{PointerKind, RoutedEvent};
+
+        match event {
+            RoutedEvent::Key(key) => self.handle_key(state, key, layout, cx),
+            RoutedEvent::Text(_) | RoutedEvent::FocusIn(_) | RoutedEvent::FocusOut => {
+                self.edit_query(state, event, cx)
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                local,
+                ..
+            } => {
+                cx.request_focus(None);
+                match layout.hit_test_local(local.x, local.y) {
+                    PaletteHit::Item(idx) if Some(idx) != self.current_idx() => {
+                        Handled::Event(PaletteEvent::SelectionChanged { idx })
+                    }
+                    PaletteHit::ExpandToggle(idx) => {
+                        let expanded = self
+                            .items
+                            .get(idx)
+                            .map(|item| !item.expanded)
+                            .unwrap_or(false);
+                        Handled::Event(PaletteEvent::ExpandToggled { idx, expanded })
+                    }
+                    _ => Handled::Consumed,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(MouseButton::Left),
+                local,
+                ..
+            } => match layout.hit_test_local(local.x, local.y) {
+                PaletteHit::Item(idx) => Handled::Event(PaletteEvent::ItemConfirmed { idx }),
+                _ => Handled::Consumed,
+            },
+            // `A11yAction` carries no row index through this generic seam,
+            // so `Click` activates whichever row is highlighted — the same
+            // one Enter accepts, matching the assistive-technology
+            // default-action convention.
+            RoutedEvent::Action(crate::a11y::A11yAction::Click) => match self.current_idx() {
+                Some(idx) => Handled::Event(PaletteEvent::ItemConfirmed { idx }),
+                None => Handled::Ignored,
+            },
+            RoutedEvent::Action(crate::a11y::A11yAction::Focus) => {
+                cx.request_focus(None);
+                Handled::Consumed
+            }
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// Focus plus the default click action a screen reader invokes to
+    /// accept the highlighted row.
+    fn a11y_actions(&self, _state: &PaletteState) -> Vec<crate::a11y::A11yAction> {
+        let mut actions = vec![crate::a11y::A11yAction::Focus];
+        if !self.items.is_empty() {
+            actions.push(crate::a11y::A11yAction::Click);
+        }
+        actions
+    }
+
+    /// One sub-part per visible item row, addressed by its index into
+    /// [`Palette::items`], plus the pinned create row at
+    /// [`Palette::CREATE_ROW`] when it is shown.
+    /// [`PalettePrimitiveLayout::layout`] is already
+    /// in this widget's own local space, so the bounds pass through
+    /// untranslated.
+    fn sub_regions(
+        &self,
+        layout: &PalettePrimitiveLayout,
+    ) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        layout
+            .layout
+            .visible_items
+            .iter()
+            .map(|vis| {
+                (
+                    vis.bounds,
+                    crate::interactive::SubTarget(vis.item_idx as u64),
+                )
+            })
+            .chain(
+                layout
+                    .layout
+                    .create_bounds
+                    .map(|bounds| (bounds, Palette::CREATE_ROW)),
+            )
+            .collect()
+    }
+}
+
+/// Routes a headless `TuiDriver` test can't reach, plus the intrinsic
+/// measurement a layout container sizes this popup with: the
+/// assistive-technology action path, a host-driven focus transition, the
+/// `Input`-mode Enter the host owns, and `Primitive::measure`.
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_paint_tests;
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    use crate::a11y::A11yAction;
+    use crate::event::{Key, MouseButton, NamedKey, Point};
+    use crate::interactive::{
+        EventCx, EventHost, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent, SubTarget,
+    };
+    use crate::primitive::{LayoutCtx, Primitive, Size, Units};
+    use crate::types::Modifiers;
+    use crate::PointerShape;
+
+    /// Minimal [`EventHost`] mock — the same shape every other widget
+    /// module's own `Interactive` tests use.
+    #[derive(Debug, Default)]
+    struct MockHost {
+        focus_requests: Vec<Option<SubTarget>>,
+        emitted: Vec<crate::UiEvent>,
+        redraws: usize,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+            true
+        }
+        fn request_focus(&mut self, _id: &WidgetId, sub: Option<SubTarget>) {
+            self.focus_requests.push(sub);
+        }
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, _cursor: PointerShape) {}
+        fn request_redraw(&mut self) {
+            self.redraws += 1;
+        }
+        fn emit(&mut self, event: crate::UiEvent) {
+            self.emitted.push(event);
+        }
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    fn row(text: &str) -> PaletteItem {
+        PaletteItem {
+            text: StyledText::plain(text),
+            detail: None,
+            icon: None,
+            match_positions: Vec::new(),
+            depth: 0,
+            expandable: false,
+            expanded: false,
+        }
+    }
+
+    fn popup(query: &str) -> Palette {
+        Palette {
+            id: WidgetId::new("palette"),
+            title: "Commands".into(),
+            query: query.into(),
+            query_cursor: query.len(),
+            items: vec![row("alpha"), row("beta"), row("gamma")],
+            has_focus: true,
+            total_count: 3,
+            ..Palette::default()
+        }
+    }
+
+    fn area() -> Rect {
+        Rect::new(0.0, 0.0, 24.0, 10.0)
+    }
+
+    fn cells_ctx() -> LayoutCtx<'static> {
+        LayoutCtx::new(1.0, 1.0, false)
+    }
+
+    fn layout_of(p: &Palette) -> PalettePrimitiveLayout {
+        Primitive::layout(p, &cells_ctx(), area())
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key,
+            modifiers,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn a_palette_is_one_focus_stop_even_when_the_marker_is_hidden() {
+        assert_eq!(Interactive::focus(&popup("")), FocusSpec::Stop);
+        let mut unfocused = popup("");
+        unfocused.has_focus = false;
+        assert_eq!(Interactive::focus(&unfocused), FocusSpec::Stop);
+    }
+
+    #[test]
+    fn an_a11y_click_confirms_the_highlighted_row() {
+        let mut p = popup("");
+        p.selected_idx = 2;
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &RoutedEvent::Action(A11yAction::Click),
+                &layout,
+                &mut cx
+            ),
+            Handled::Event(PaletteEvent::ItemConfirmed { idx: 2 })
+        );
+    }
+
+    /// Event parity's assistive-technology leg: an [`A11yAction::Click`]
+    /// routed through [`crate::a11y::route_widget_action`] confirms the
+    /// highlighted row with exactly the event Enter produces on the
+    /// `TuiDriver` leg (`tests/palette_form_event_parity.rs`) and the
+    /// binding-host leg (`quadraui-binding-core`'s engine tests).
+    #[test]
+    fn route_widget_action_click_matches_the_enter_parity_event() {
+        let mut p = popup("");
+        p.id = WidgetId::new("pal");
+        let id = p.id;
+        let mut tree = crate::frame_tree::FrameTree::new();
+        tree.push(id, area(), Box::new(p));
+        let mut states = crate::widget_state::WidgetStateStore::new();
+        let events = crate::a11y::route_widget_action(
+            &tree,
+            &mut states,
+            &cells_ctx(),
+            id,
+            A11yAction::Click,
+        );
+        assert_eq!(
+            events,
+            vec![crate::UiEvent::Palette(
+                id,
+                PaletteEvent::ItemConfirmed { idx: 0 }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_a11y_click_on_an_empty_list_reports_nothing() {
+        let mut p = popup("zzz");
+        p.items.clear();
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &RoutedEvent::Action(A11yAction::Click),
+                &layout,
+                &mut cx
+            ),
+            Handled::Ignored
+        );
+        assert_eq!(
+            Interactive::a11y_actions(&p, &state),
+            vec![A11yAction::Focus]
+        );
+    }
+
+    /// A host-driven focus transition re-seeds the caret from the
+    /// descriptor on the way in and releases it on the way out, so the
+    /// next frame follows `query_cursor` again.
+    #[test]
+    fn focus_in_seeds_the_caret_from_the_descriptor_and_focus_out_releases_it() {
+        let p = popup("save");
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState {
+            cursor: Some(1),
+            anchor: Some(0),
+            ..PaletteState::default()
+        };
+        let mut cx = EventCx::new(p.id, &mut host);
+
+        let focus_in = Interactive::handle(
+            &p,
+            &mut state,
+            &RoutedEvent::FocusIn(None),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(focus_in, Handled::Consumed);
+        assert_eq!(state.cursor, Some(4));
+        assert_eq!(state.anchor, None);
+
+        let focus_out =
+            Interactive::handle(&p, &mut state, &RoutedEvent::FocusOut, &layout, &mut cx);
+        assert_eq!(focus_out, Handled::Consumed);
+        assert_eq!(state.cursor, None);
+        assert_eq!(state.anchor, None);
+    }
+
+    /// `Input` mode hides the item list, so Enter is not the palette's to
+    /// claim — the host confirms the raw query text itself.
+    #[test]
+    fn input_mode_leaves_enter_to_the_host() {
+        let mut p = popup("new-branch");
+        p.mode = PaletteMode::Input;
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &key(Key::Named(NamedKey::Enter), Modifiers::default()),
+                &layout,
+                &mut cx
+            ),
+            Handled::Ignored
+        );
+    }
+
+    /// With the query row hidden there is nothing to type into, so
+    /// `Home`/`End` navigate the list instead of parking a caret.
+    #[test]
+    fn a_query_less_palette_navigates_with_home_and_end() {
+        let mut p = popup("");
+        p.show_query = false;
+        p.selected_idx = 1;
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &key(Key::Named(NamedKey::End), Modifiers::default()),
+                &layout,
+                &mut cx
+            ),
+            Handled::Event(PaletteEvent::SelectionChanged { idx: 2 })
+        );
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &key(Key::Char('x'), Modifiers::default()),
+                &layout,
+                &mut cx
+            ),
+            Handled::Ignored,
+            "a hidden query row must not swallow a printable key"
+        );
+    }
+
+    /// A caret-only move changes no text, so it reports `Consumed` plus a
+    /// redraw rather than a `QueryChanged` the host would re-filter on.
+    #[test]
+    fn a_caret_only_move_asks_for_a_redraw_without_reporting_a_change() {
+        let p = popup("save");
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &key(Key::Named(NamedKey::Left), Modifiers::default()),
+                &layout,
+                &mut cx
+            ),
+            Handled::Consumed
+        );
+        assert_eq!(state.cursor, Some(3));
+        drop(cx);
+        assert_eq!(host.redraws, 1);
+    }
+
+    /// Pasted text arrives as `RoutedEvent::Text` and inserts at the
+    /// caret, reporting the whole new query.
+    #[test]
+    fn pasted_text_inserts_at_the_caret() {
+        let p = popup("sa");
+        let layout = layout_of(&p);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &RoutedEvent::Text("ve".into()),
+                &layout,
+                &mut cx
+            ),
+            Handled::Event(PaletteEvent::QueryChanged {
+                value: "save".into()
+            })
+        );
+    }
+
+    /// Clicking the query row focuses the popup and swallows the press,
+    /// rather than letting it reach whatever the overlay covers.
+    #[test]
+    fn a_press_on_the_query_row_focuses_and_is_swallowed() {
+        let p = popup("");
+        let layout = layout_of(&p);
+        assert_eq!(layout.hit_test_local(1.0, 1.0), PaletteHit::Query);
+        let mut host = MockHost::default();
+        let mut state = PaletteState::default();
+        let mut cx = EventCx::new(p.id, &mut host);
+        assert_eq!(
+            Interactive::handle(
+                &p,
+                &mut state,
+                &RoutedEvent::Pointer {
+                    kind: PointerKind::Down(MouseButton::Left),
+                    sub: None,
+                    local: Point::new(1.0, 1.0),
+                    mods: Modifiers::default(),
+                },
+                &layout,
+                &mut cx
+            ),
+            Handled::Consumed
+        );
+        drop(cx);
+        assert_eq!(host.focus_requests, vec![None]);
+    }
+
+    /// Every visible row is an addressable sub-part, in the popup's own
+    /// local space.
+    #[test]
+    fn sub_regions_name_every_visible_row() {
+        let p = popup("");
+        let layout = layout_of(&p);
+        let regions = Interactive::sub_regions(&p, &layout);
+        assert_eq!(regions.len(), 3);
+        for (idx, (rect, target)) in regions.iter().enumerate() {
+            assert_eq!(*target, SubTarget(idx as u64));
+            assert_eq!(rect.y, 3.0 + idx as f32, "items start below the separator");
+        }
+    }
+
+    /// The reported natural size holds every row the popup would paint,
+    /// plus the chrome rows `cell_layout` reserves.
+    #[test]
+    fn measure_reports_a_cell_box_that_holds_every_row_and_the_chrome() {
+        let p = popup("fo");
+        let natural = Primitive::measure(&p, &cells_ctx(), Size::new(80.0, 24.0));
+        // 1 title + 2 query/separator + 3 items + 1 bottom border.
+        assert_eq!(natural.height, Some(7.0));
+        let width = natural.width.expect("a palette measures its own width");
+
+        // Laying the popup out at exactly that size shows all three rows.
+        let layout = Primitive::layout(&p, &cells_ctx(), Rect::new(0.0, 0.0, width, 7.0));
+        assert_eq!(layout.layout.visible_items.len(), 3);
+        // ...and the widest label fits between the two border columns.
+        assert!(
+            width >= "gamma".len() as f32 + 4.0,
+            "measured width {width} must clear the widest label plus chrome"
+        );
+    }
+
+    /// `Input` mode hides the item list, so the measured box reserves no
+    /// item rows for it.
+    #[test]
+    fn measure_drops_the_item_rows_in_input_mode() {
+        let mut p = popup("new-branch");
+        p.mode = PaletteMode::Input;
+        let natural = Primitive::measure(&p, &cells_ctx(), Size::new(80.0, 24.0));
+        // 1 title + 1 query + 1 bottom border, no separator and no items.
+        assert_eq!(natural.height, Some(3.0));
+    }
+
+    /// A pixel surface measures in its own metrics: item rows pitch at
+    /// `item_row_height`, not the chrome line height.
+    #[test]
+    fn measure_pitches_pixel_item_rows_at_the_row_height_token() {
+        let p = popup("");
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let natural = Primitive::measure(&p, &ctx, Size::new(600.0, 400.0));
+        let expected = 16.0 + (16.0 + 1.0) + 3.0 * item_row_height(16.0) + 4.0;
+        assert_eq!(natural.height, Some(expected));
+    }
 }
 
 #[cfg(test)]
@@ -1680,6 +3349,7 @@ mod tests {
             create_label: None,
             preview: None,
             mode: PaletteMode::List,
+            show_mode_badge: true,
         };
         let json = serde_json::to_string(&palette).unwrap();
         let back: Palette = serde_json::from_str(&json).unwrap();
@@ -1745,6 +3415,7 @@ mod tests {
             create_label: None,
             preview: None,
             mode: PaletteMode::List,
+            show_mode_badge: true,
         }
     }
 
@@ -2097,5 +3768,507 @@ mod tests {
         assert_eq!(back.depth, 2);
         assert!(back.expandable);
         assert!(back.expanded);
+    }
+    // ── Cell-path paint (`cell_paint::paint`) ───────────────────────────
+
+    #[cfg(feature = "tui")]
+    mod cells {
+        use super::*;
+        use crate::primitive::Primitive;
+        use crate::primitives::context_menu::PointerTint;
+        use crate::style::Style;
+        use crate::theme::Theme;
+        use crate::tui::ratatui_color;
+        use crate::types::{Color, StyledSpan};
+        use crate::Interactive;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect as RRect;
+
+        fn item(text: &str) -> PaletteItem {
+            PaletteItem {
+                text: StyledText {
+                    spans: vec![StyledSpan::plain(text)],
+                },
+                detail: None,
+                icon: None,
+                match_positions: Vec::new(),
+                depth: 0,
+                expandable: false,
+                expanded: false,
+            }
+        }
+
+        fn make_palette() -> Palette {
+            Palette {
+                id: WidgetId::new("p"),
+                title: "Search".into(),
+                query: "fo".into(),
+                query_cursor: 2,
+                items: vec![item("foo"), item("food"), item("foggy")],
+                selected_idx: 0,
+                scroll_offset: 0,
+                has_focus: true,
+                show_query: true,
+                create_label: None,
+                total_count: 3,
+                preview: None,
+                mode: PaletteMode::List,
+                show_mode_badge: true,
+            }
+        }
+
+        fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+            buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+        }
+
+        fn paint_with_opacity(
+            buf: &mut Buffer,
+            area: RRect,
+            p: &Palette,
+            theme: &Theme,
+            backdrop_opacity: f32,
+        ) {
+            let mut cursor_sink = None;
+            let mut surface = crate::tui::cell_surface::TuiCellSurface::over(
+                buf,
+                crate::backend::ColorDepth::TrueColor,
+                &mut cursor_sink,
+            );
+            cell_paint::paint(
+                p,
+                Rect::new(
+                    area.x as f32,
+                    area.y as f32,
+                    area.width as f32,
+                    area.height as f32,
+                ),
+                &mut surface,
+                theme,
+                backdrop_opacity,
+                false,
+                PointerTint::default(),
+            );
+        }
+
+        fn paint(buf: &mut Buffer, area: RRect, p: &Palette, theme: &Theme) {
+            paint_with_opacity(buf, area, p, theme, Style::default().backdrop_opacity);
+        }
+
+        fn tui_palette_layout(area: RRect, p: &Palette) -> PaletteLayout {
+            cell_layout(p, area.width as f32, area.height as f32)
+        }
+
+        #[test]
+        fn paints_top_and_bottom_borders_with_corners() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 10));
+            let p = make_palette();
+            paint(&mut buf, RRect::new(0, 0, 20, 10), &p, &Theme::default());
+            assert_eq!(cell_char(&buf, 0, 0), '╭');
+            assert_eq!(cell_char(&buf, 19, 0), '╮');
+            assert_eq!(cell_char(&buf, 0, 9), '╰');
+            assert_eq!(cell_char(&buf, 19, 9), '╯');
+        }
+
+        #[test]
+        fn backdrop_opacity_blends_background_and_surface_bg() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 10));
+            let p = make_palette();
+            let theme = Theme::default();
+            paint_with_opacity(&mut buf, RRect::new(0, 0, 20, 10), &p, &theme, 0.5);
+
+            let expected_bg = ratatui_color(theme.background.blend(theme.surface_bg, 0.5));
+            // (1, 1) sits inside the border, below the title row and above
+            // any query/list content — a cell only ever painted with the
+            // blended backdrop fill, never overwritten by a more specific
+            // element.
+            assert_eq!(buf[(1, 1)].bg, expected_bg);
+        }
+
+        #[test]
+        fn default_backdrop_opacity_reproduces_surface_bg_exactly() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 10));
+            let p = make_palette();
+            let theme = Theme::default();
+            paint(&mut buf, RRect::new(0, 0, 20, 10), &p, &theme);
+
+            assert_eq!(buf[(1, 1)].bg, ratatui_color(theme.surface_bg));
+        }
+
+        #[test]
+        fn paints_query_with_prompt() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 10));
+            let p = make_palette();
+            paint(&mut buf, RRect::new(0, 0, 20, 10), &p, &Theme::default());
+            // Query row is y=1; prompt "> " starts at col 1, query "fo"
+            // follows.
+            let row1: String = (1..6).map(|x| cell_char(&buf, x, 1)).collect();
+            assert_eq!(row1, "> fo ");
+        }
+
+        #[test]
+        fn match_positions_use_match_fg() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 10));
+            let mut p = make_palette();
+            // Highlight bytes 0 and 2 of "foo".
+            p.items[0].match_positions = vec![0, 2];
+            let theme = Theme {
+                match_fg: Color::rgb(99, 99, 99),
+                ..Theme::default()
+            };
+            paint(&mut buf, RRect::new(0, 0, 20, 10), &p, &theme);
+            // Items start at row 3. Scan the row's cells for the first 'f'
+            // to get the column index in cells (NOT byte offsets — `▶`
+            // takes 1 cell but 3 bytes when collected into a String).
+            let f_col = (0..20)
+                .find(|&x| buf[(x, 3u16)].symbol().starts_with('f'))
+                .expect("expected 'f' painted in row 3");
+            let fg0 = buf[(f_col, 3u16)].fg;
+            assert_eq!(fg0, ratatui::style::Color::Rgb(99, 99, 99));
+            // 'o' at byte 2 of "foo" → second 'o' → f_col + 2.
+            let fg2 = buf[(f_col + 2, 3u16)].fg;
+            assert_eq!(fg2, ratatui::style::Color::Rgb(99, 99, 99));
+        }
+
+        #[test]
+        fn preview_pane_paints_content_and_separator() {
+            // Wide enough for a 40/60 split: 40 cells → list_w=16,
+            // preview=24.
+            let mut buf = Buffer::empty(RRect::new(0, 0, 40, 12));
+            let mut p = make_palette();
+            p.preview = Some(PalettePreview {
+                lines: vec![
+                    StyledText::plain("line one"),
+                    StyledText::plain("line two"),
+                    StyledText::plain("line three"),
+                ],
+                title: Some("preview.rs".into()),
+                scroll_offset: 0,
+                highlight_line: Some(1),
+            });
+            paint(&mut buf, RRect::new(0, 0, 40, 12), &p, &Theme::default());
+            let list_w = ((40.0_f32) * 0.4).round() as u16; // 16
+                                                            // Vertical separator on item rows.
+            assert_eq!(cell_char(&buf, list_w, 3), '│');
+            // Separator junction on the separator row.
+            assert_eq!(cell_char(&buf, list_w, 2), '┬');
+            // Bottom border junction.
+            assert_eq!(cell_char(&buf, list_w, 11), '┴');
+            // Preview title painted (first char of "preview.rs").
+            let title_col = list_w + 2;
+            assert_eq!(cell_char(&buf, title_col, 3), 'p');
+            // Preview content line 0 ("line one") at row 4 (after title).
+            let content_row = 4;
+            let content_col = list_w + 2;
+            assert_eq!(cell_char(&buf, content_col, content_row), 'l');
+            // Highlight line (line 1) uses selected_bg.
+            let highlight_row = 5;
+            let highlight_bg = buf[(content_col, highlight_row)].bg;
+            let sel_bg_color = ratatui_color(Theme::default().selected_bg);
+            assert_eq!(highlight_bg, sel_bg_color);
+        }
+
+        #[test]
+        fn preview_pane_respects_scroll_offset() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 40, 12));
+            let mut p = make_palette();
+            p.preview = Some(PalettePreview {
+                lines: vec![
+                    StyledText::plain("line zero"),
+                    StyledText::plain("line one"),
+                    StyledText::plain("visible"),
+                ],
+                title: None,
+                scroll_offset: 2,
+                highlight_line: None,
+            });
+            paint(&mut buf, RRect::new(0, 0, 40, 12), &p, &Theme::default());
+            let list_w = ((40.0_f32) * 0.4).round() as u16;
+            let content_col = list_w + 2;
+            // No title → content starts at items_row0 (row 3).
+            // scroll_offset=2 → the first visible line is "visible".
+            assert_eq!(cell_char(&buf, content_col, 3), 'v');
+        }
+
+        #[test]
+        fn show_query_false_hides_query_and_separator() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 10));
+            let mut p = make_palette();
+            p.show_query = false;
+            paint(&mut buf, RRect::new(0, 0, 20, 10), &p, &Theme::default());
+            // Row 1 should be items, not the query prompt. With
+            // show_query=false, items start at y0+1 (right after title).
+            let row1_chars: String = (1..6).map(|x| cell_char(&buf, x, 1)).collect();
+            assert_ne!(row1_chars, "> fo ");
+            // First item "foo" should appear at row 1 (with selection
+            // prefix).
+            let has_item = (0..20).any(|x| cell_char(&buf, x, 1) == 'f');
+            assert!(has_item, "expected item text at row 1 when query hidden");
+            // No separator row (├─┤) should exist at row 2.
+            assert_ne!(cell_char(&buf, 0, 2), '├');
+        }
+
+        #[test]
+        fn create_label_renders_pinned_row() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 30, 10));
+            let mut p = make_palette();
+            p.create_label = Some("Create 'foo'".into());
+            paint(&mut buf, RRect::new(0, 0, 30, 10), &p, &Theme::default());
+            // The create row is pinned at items_row_end (y_end - 1 - 1 =
+            // row 8) and shows "+ Create 'foo'" in accent_fg.
+            let create_row = 8u16;
+            let row_text: String = (1..20).map(|x| cell_char(&buf, x, create_row)).collect();
+            assert!(
+                row_text.contains("+ Create"),
+                "expected create label at pinned row, got: {row_text:?}"
+            );
+        }
+
+        /// Paints `p` at `(0, 0, 30, 10)` through [`Primitive::paint_cells`]
+        /// with the pointer on sub-part `hovered` and pressing sub-part
+        /// `pressed`, and returns the resolved layout.
+        fn paint_with_pointer(
+            buf: &mut Buffer,
+            p: &Palette,
+            theme: &Theme,
+            hovered: Option<crate::interactive::SubTarget>,
+            pressed: Option<crate::interactive::SubTarget>,
+        ) -> PalettePrimitiveLayout {
+            let ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, false);
+            let layout = Primitive::layout(p, &ctx, Rect::new(0.0, 0.0, 30.0, 10.0));
+            let at = |sub: Option<crate::interactive::SubTarget>| sub.map(|sub| (p.id, Some(sub)));
+            let interaction = crate::InteractionState::from_targets(at(hovered), at(pressed));
+            let style = Style::default();
+            let env = crate::PaintEnv::new(theme, &style).with_interaction(&interaction);
+            Primitive::paint_cells(
+                p,
+                &layout,
+                &mut crate::tui::BufferCellSurface::new(buf),
+                &env,
+            );
+            layout
+        }
+
+        /// The background one column inside the popup's left border on
+        /// the row `sub` names in `layout`'s own sub-regions.
+        fn sub_row_bg(
+            buf: &Buffer,
+            p: &Palette,
+            layout: &PalettePrimitiveLayout,
+            sub: crate::interactive::SubTarget,
+        ) -> ratatui::style::Color {
+            let (rect, _) = Interactive::sub_regions(p, layout)
+                .into_iter()
+                .find(|(_, s)| *s == sub)
+                .expect("sub-part painted");
+            buf[(1, rect.y.round() as u16)].bg
+        }
+
+        #[test]
+        fn hovered_item_row_takes_the_menu_hover_tint_on_cells() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 30, 10));
+            let p = make_palette();
+            let theme = Theme::default();
+            let hovered = crate::interactive::SubTarget(1);
+            let layout = paint_with_pointer(&mut buf, &p, &theme, Some(hovered), None);
+            assert_eq!(
+                sub_row_bg(&buf, &p, &layout, hovered),
+                ratatui_color(theme.menu_item_hover_bg(theme.surface_bg))
+            );
+            assert_eq!(
+                sub_row_bg(&buf, &p, &layout, crate::interactive::SubTarget(2)),
+                ratatui_color(theme.surface_bg),
+                "a row the pointer is not on stays at rest"
+            );
+        }
+
+        #[test]
+        fn hovering_the_selected_row_keeps_selected_bg_on_cells() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 30, 10));
+            let p = make_palette(); // selected_idx = 0
+            let theme = Theme::default();
+            let selected = crate::interactive::SubTarget(0);
+            let layout = paint_with_pointer(&mut buf, &p, &theme, Some(selected), None);
+            assert_eq!(
+                sub_row_bg(&buf, &p, &layout, selected),
+                ratatui_color(theme.selected_bg)
+            );
+        }
+
+        /// The create row's sub-region lands on the row the cell painter
+        /// pins it to, and the pointer there tints it — hover, then press.
+        #[test]
+        fn create_row_takes_the_pointer_tint_on_cells() {
+            let mut p = make_palette();
+            p.create_label = Some("Create 'foo'".into());
+            let theme = Theme::default();
+
+            let mut buf = Buffer::empty(RRect::new(0, 0, 30, 10));
+            let layout = paint_with_pointer(&mut buf, &p, &theme, Some(Palette::CREATE_ROW), None);
+            assert_eq!(
+                sub_row_bg(&buf, &p, &layout, Palette::CREATE_ROW),
+                ratatui_color(theme.menu_item_hover_bg(theme.surface_bg))
+            );
+            assert_eq!(cell_char(&buf, 1, 8), '+', "the create row is row 8");
+
+            let mut buf = Buffer::empty(RRect::new(0, 0, 30, 10));
+            let layout = paint_with_pointer(
+                &mut buf,
+                &p,
+                &theme,
+                Some(Palette::CREATE_ROW),
+                Some(Palette::CREATE_ROW),
+            );
+            assert_eq!(
+                sub_row_bg(&buf, &p, &layout, Palette::CREATE_ROW),
+                ratatui_color(theme.menu_item_pressed_bg(theme.surface_bg))
+            );
+        }
+
+        /// The `[L]` / `[I]` badge is painted at the position the formula
+        /// `badge_start = w - 1 - badge_w` (3 chars) predicts.
+        #[test]
+        fn mode_badge_appears_at_computed_right_side_position() {
+            // w=20 → badge_w=3 → badge_start = 20 - 1 - 3 = 16.
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 8));
+            let p = make_palette();
+            paint(&mut buf, RRect::new(0, 0, 20, 8), &p, &Theme::default());
+            // The List-mode badge "[L]" appears at columns 16, 17, 18 of
+            // row 0.
+            assert_eq!(cell_char(&buf, 16, 0), '[', "badge '[' at col 16");
+            assert_eq!(cell_char(&buf, 17, 0), 'L', "badge 'L' at col 17");
+            assert_eq!(cell_char(&buf, 18, 0), ']', "badge ']' at col 18");
+
+            // Input-mode badge "[I]" at the same columns.
+            let mut buf2 = Buffer::empty(RRect::new(0, 0, 20, 8));
+            let mut p2 = make_palette();
+            p2.mode = PaletteMode::Input;
+            paint(&mut buf2, RRect::new(0, 0, 20, 8), &p2, &Theme::default());
+            assert_eq!(cell_char(&buf2, 16, 0), '[', "input badge '[' at col 16");
+            assert_eq!(cell_char(&buf2, 17, 0), 'I', "input badge 'I' at col 17");
+            assert_eq!(cell_char(&buf2, 18, 0), ']', "input badge ']' at col 18");
+        }
+
+        /// `show_mode_badge: false` leaves the title row's right end to
+        /// the border, and the natural width shrinks by the badge.
+        #[test]
+        fn a_hidden_mode_badge_is_not_painted() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 8));
+            let mut p = make_palette();
+            p.show_mode_badge = false;
+            paint(&mut buf, RRect::new(0, 0, 20, 8), &p, &Theme::default());
+            let title: String = (0..20).map(|x| cell_char(&buf, x, 0)).collect();
+            assert!(!title.contains("[L]"), "{title}");
+            assert_eq!(cell_char(&buf, 17, 0), '─');
+
+            use crate::primitive::{LayoutCtx, Primitive, Size};
+            let ctx = LayoutCtx::new(1.0, 1.0, false);
+            let avail = Size::new(200.0, 50.0);
+            let mut shown = make_palette();
+            shown.title = "A long palette title".into();
+            let mut hidden = shown.clone();
+            hidden.show_mode_badge = false;
+            let w = |p: &Palette| Primitive::measure(p, &ctx, avail).width.unwrap();
+            assert!(w(&hidden) < w(&shown));
+        }
+
+        /// `Input` mode paints no `├──┤` separator at row 2, and still
+        /// closes its box at the last row the caller allocated.
+        #[test]
+        fn input_mode_no_separator_row_painted() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 20, 8));
+            let mut p = make_palette();
+            p.mode = PaletteMode::Input;
+            paint(&mut buf, RRect::new(0, 0, 20, 8), &p, &Theme::default());
+            assert_ne!(
+                cell_char(&buf, 0, 2),
+                '├',
+                "separator must not appear in Input mode"
+            );
+            assert_eq!(cell_char(&buf, 0, 7), '╰', "bottom-left corner at last row");
+            assert_eq!(
+                cell_char(&buf, 19, 7),
+                '╯',
+                "bottom-right corner at last row"
+            );
+            assert_eq!(cell_char(&buf, 1, 1), '>', "query prompt in Input mode");
+        }
+
+        // Paint into a buffer, find where a glyph actually lands, then
+        // hit_test that exact cell and assert it resolves to the region the
+        // paint pass used it for, verifying `cell_layout` doesn't drift
+        // from `cell_paint::paint`.
+
+        #[test]
+        fn layout_title_region_covers_the_painted_title_row() {
+            let area = RRect::new(0, 0, 20, 10);
+            let p = make_palette();
+            let mut buf = Buffer::empty(area);
+            paint(&mut buf, area, &p, &Theme::default());
+            // Title text painted at row 0 (verified by the border test).
+            let layout = tui_palette_layout(area, &p);
+            assert_eq!(layout.hit_test(5.0, 0.0), PaletteHit::Title);
+        }
+
+        #[test]
+        fn layout_query_region_covers_the_painted_query_row() {
+            let area = RRect::new(0, 0, 20, 10);
+            let p = make_palette();
+            let mut buf = Buffer::empty(area);
+            paint(&mut buf, area, &p, &Theme::default());
+            // Query prompt "> " painted at row 1.
+            assert_eq!(cell_char(&buf, 1, 1), '>');
+            let layout = tui_palette_layout(area, &p);
+            assert_eq!(layout.hit_test(1.0, 1.0), PaletteHit::Query);
+        }
+
+        #[test]
+        fn layout_item_region_matches_the_painted_item_row() {
+            let area = RRect::new(0, 0, 20, 10);
+            let p = make_palette();
+            let mut buf = Buffer::empty(area);
+            paint(&mut buf, area, &p, &Theme::default());
+            // First item ("foo") painted at row 3 (items_row0 = y0+3 when
+            // show_query and not Input mode).
+            assert!((0..20).any(|x| cell_char(&buf, x, 3) == 'f'));
+            let layout = tui_palette_layout(area, &p);
+            assert_eq!(layout.hit_test(5.0, 3.0), PaletteHit::Item(0));
+        }
+
+        #[test]
+        fn layout_reserves_the_bottom_border_row() {
+            let area = RRect::new(0, 0, 20, 10);
+            let p = make_palette();
+            let layout = tui_palette_layout(area, &p);
+            // Row 9 (y_end - 1) is the bottom border — no hit region should
+            // claim it.
+            assert_eq!(layout.hit_test(5.0, 9.0), PaletteHit::Empty);
+        }
+
+        #[test]
+        fn layout_input_mode_has_no_separator_row_reserved() {
+            let area = RRect::new(0, 0, 20, 8);
+            let mut p = make_palette();
+            p.mode = PaletteMode::Input;
+            p.items = vec![];
+            let layout = tui_palette_layout(area, &p);
+            // The query area is 1 row tall in Input mode — row 1 is Query,
+            // and there is no dedicated item area to claim row 2.
+            assert_eq!(layout.hit_test(1.0, 1.0), PaletteHit::Query);
+        }
+
+        #[test]
+        fn too_small_is_a_no_op() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 10, 10));
+            let p = make_palette();
+            paint(&mut buf, RRect::new(0, 0, 3, 3), &p, &Theme::default());
+            // No corner glyphs anywhere — the painter returned early.
+            for y in 0..10 {
+                for x in 0..10 {
+                    let ch = cell_char(&buf, x, y);
+                    assert_ne!(ch, '╭');
+                    assert_ne!(ch, '╯');
+                }
+            }
+        }
     }
 }

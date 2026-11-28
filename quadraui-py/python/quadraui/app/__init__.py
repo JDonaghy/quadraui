@@ -23,8 +23,20 @@ list index relies on anywhere else. `Toolbar` is the one exception --
 see its own docstring for why it falls back to a weaker, call-order-based
 default instead.
 
+**Layout.** `Column`/`Row` share their space equally between children
+unless a child says otherwise: every node constructor except `Slider`
+(whose `min`/`max` are its value range) takes `size=` (an `int` fixed size
+in portable pixels, where a TUI cell is 8x16, `"30%"`, `"2fr"` or
+`"content"`) and `min=`/`max=` in the same pixels. `Text("...")` is a
+one-line label sized to its content.
+
+**Quitting.** `App.quit()` ends the run from any callback. `q`/Escape
+quit unless the focused widget takes the key (a text field types `q`, a
+list keeps it), and Ctrl-C quits unless a focused text field takes it;
+`App(quit_keys=False)` turns that off.
+
 **Callbacks.** `Button("Save", on_click=self.save)`, `Tree(rows,
-on_row_click=self.select, on_activate=self.open)` -- each node's own
+on_select=self.select, on_activate=self.open)` -- each node's own
 constructor documents which raw `UiEvent` shape each `on_*` keyword
 answers (a tree row click, a double-click, …). `App` rebuilds an
 id -> callback registry on every render and dispatches a later event by
@@ -42,6 +54,16 @@ dict `App` keys by this component's position in the tree (or its explicit
 `key=`) and threads back into every later `view(state)` call unchanged, so
 state a callback mutates survives to the component's next render exactly
 like a plain app's own instance attributes would.
+
+**Widgets.** Reach for `Component` first -- it covers reusable view +
+state built from the nodes already listed above. When a shape truly can't
+be composed from them (its own hit regions, its own painting, its own
+accessibility), subclass `Widget` (`quadraui.app.widget`) instead: override
+`measure`/`paint`, and `on_event`/`a11y` for interaction/accessibility. It
+degrades to TUI the same way every other primitive does, through the same
+`DrawOp`/`CanvasRegion` display-list vocabulary a plain `Canvas` descriptor
+already paints through. See `quadraui-py/examples/rating.py` for a worked
+example.
 
 **Redraw.** Nothing here schedules one explicitly, because nothing needs
 to: `QuiApp` already repaints once per `step()` whenever a render callback
@@ -66,26 +88,42 @@ spelling out a wire event or a coordinate. See that module's own doc.
 from .component import Component
 from .nodes import (
     Button,
+    Checkbox,
     Column,
+    Form,
+    List,
     Node,
+    Password,
+    PasswordField,
     Row,
     Scroll,
+    Select,
+    SelectField,
     SidebarPanel,
+    Slider,
+    SliderField,
     Split,
     StatusBar,
     Tab,
     Table,
     Tabs,
+    TextArea,
+    TextAreaField,
+    Text,
     TextDisplay,
+    TextInputField,
+    ToggleField,
     Toolbar,
     Tree,
 )
 from .runtime import App, key_name
+from .widget import Widget
 
 __all__ = [
     "App",
     "Node",
     "Component",
+    "Widget",
     "key_name",
     "Split",
     "Column",
@@ -96,8 +134,22 @@ __all__ = [
     "Tabs",
     "Tree",
     "Table",
+    "List",
     "StatusBar",
     "TextDisplay",
+    "Text",
     "Button",
     "Toolbar",
+    "Form",
+    "ToggleField",
+    "TextInputField",
+    "SliderField",
+    "PasswordField",
+    "TextAreaField",
+    "SelectField",
+    "Checkbox",
+    "Slider",
+    "Select",
+    "Password",
+    "TextArea",
 ]

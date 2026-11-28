@@ -5,7 +5,7 @@
 //! `examples/common/multi_tree.rs`; only the runner call differs.
 //! Demonstrates the debug-sidebar consumer pattern: a
 //! `MultiSectionView` with four `TreeView` sections (the
-//! `SidebarSystem` compose helper drives focus, scrolling, and
+//! `Sidebar` widget drives focus, scrolling, and
 //! scrollbar drag).
 //!
 //! Controls:
@@ -18,6 +18,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::win::run(common::DebugSidebar::new())
 }

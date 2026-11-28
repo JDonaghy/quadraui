@@ -1,0 +1,281 @@
+name: quadraui-node release
+
+# Publishes `@quadraui/node` to npm. Triggered by a `node-v<version>` tag --
+# deliberately distinct from the `v<version>` tags `release.yml` pushes for
+# the `quadraui` Rust crate's own crates.io releases and from the `py-v*`
+# tags `quadraui-py-release.yml` uses for PyPI: each binding leaf versions
+# independently of the crate (see `BINDING_VERSION_POLICY.md`), so a crate
+# release, a PyPI release and an npm release are three separate events that
+# must not collide on one tag namespace.
+#
+# Four npm packages publish out of this one workflow run: the root
+# `@quadraui/node` facade (no native code of its own -- just `js/**`,
+# compiled to `dist/` with generated declarations by its own `prepack`
+# hook) and one platform package per prebuilt binary
+# (`@quadraui/node-darwin-arm64`, `-linux-x64-gnu`, `-win32-x64-msvc`, each
+# scaffolded once under `quadraui-node/npm/<platform>/` by `napi
+# create-npm-dirs` and checked in). The root package's `optionalDependencies`
+# (one entry per platform package, same version -- written at publish time
+# by `napi pre-publish` below, never checked in, since `npm ci` on every
+# push/PR would otherwise need those packages to already exist on npm) is
+# how `npm install
+# @quadraui/node` on a given OS/arch ends up with exactly that platform's
+# `.node` file and no others -- npm's own install-time `os`/`cpu` matching
+# on each platform package's `package.json` skips the ones that don't
+# apply. `quadraui-node/js/index.ts`'s native `require("../index.js")`
+# resolves to whichever platform package's binary npm actually installed
+# (`napi build --platform`'s own generated loader, not anything this
+# workflow writes).
+#
+# Publishing uses npm Trusted Publishing (OIDC): npm's CLI exchanges this
+# job's GitHub OIDC identity (from the `id-token: write` permission below)
+# for a short-lived upload credential, so no long-lived npm token is stored
+# anywhere -- the same shape `release.yml` uses for crates.io and
+# `quadraui-py-release.yml` uses for PyPI. This requires **operator-side**
+# one-time setup that nothing in this file can perform: on npmjs.com, each
+# of the four packages above needs its own "trusted publisher" entry naming
+# this repo (`JDonaghy/quadraui`), this workflow file
+# (`quadraui-node-release.yml`) and the `npm` environment below -- and,
+# because npm (unlike PyPI) requires the package to already exist before a
+# trusted publisher can be attached to it, the very first publish of each
+# of the four packages needs a one-time manual `npm publish` from an
+# authenticated maintainer account before this workflow's trusted-publishing
+# run can take over for every release after that. Until both are done, the
+# `publish` job fails at whichever `npm publish`/`napi pre-publish` step
+# reaches the not-yet-configured package -- the `build` jobs still succeed
+# and upload the prebuilt binaries as workflow artifacts, so nothing is lost
+# even before that setup lands.
+on:
+  push:
+    tags:
+      - "node-v*"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: Verify tag matches package.json version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read package.json version and compare against the tag
+        id: read
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "package.json version: ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            echo "workflow_dispatch run; skipping tag/version match check"
+            exit 0
+          fi
+          expected_tag="node-v${version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "::error::tag '${GITHUB_REF_NAME}' does not match quadraui-node/package.json's version '${version}' (expected tag '${expected_tag}')" >&2
+            exit 1
+          fi
+        shell: bash
+        working-directory: quadraui-node
+
+  build:
+    name: prebuilt binary (${{ matrix.platform }})
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub-hosted `macos-latest` runners are Apple Silicon (arm64) --
+          # building there with no `--target` produces the
+          # `aarch64-apple-darwin` binary this matrix wants, with no
+          # cross-compilation toolchain needed. Same `macos-latest` leg
+          # `quadraui-py-wheels.yml` uses, one target narrower: this matrix
+          # ships `aarch64` only, no Intel Mac leg.
+          - os: macos-latest
+            platform: darwin-arm64
+          # The Linux binary is linked against `@napi-rs/cross-toolchain`'s
+          # glibc 2.17 sysroot (`--use-napi-cross`), not the runner's own
+          # glibc: built natively on `ubuntu-latest` (glibc 2.39) it would
+          # refuse to load on every older distro, including Debian 12 -- the
+          # base of the official `node` container images -- Ubuntu 22.04 and
+          # RHEL 9. 2.17 is the same floor the `manylinux: auto` wheel in
+          # `quadraui-py-wheels.yml` ships.
+          - os: ubuntu-latest
+            platform: linux-x64-gnu
+            build_args: --target x86_64-unknown-linux-gnu --use-napi-cross
+          - os: windows-latest
+            platform: win32-x64-msvc
+    runs-on: ${{ matrix.os }}
+    # Sized generously for a cold Rust + napi build; a healthy run is a few
+    # minutes once dependencies are warm.
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: quadraui-node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Install npm dependencies
+        run: npm ci
+      # The pinned toolchain (rust-toolchain.toml) ships rust-std for the
+      # host triple only, so an explicit `--target` needs it added.
+      - name: Add the Linux cross target
+        if: matrix.platform == 'linux-x64-gnu'
+        run: rustup target add x86_64-unknown-linux-gnu
+      - name: Build the native addon (release)
+        run: npm run build -- ${{ matrix.build_args }}
+      - name: Check the Linux binary loads on glibc 2.17
+        if: matrix.platform == 'linux-x64-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest=$(objdump -T quadraui-node.linux-x64-gnu.node | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "newest glibc symbol version required: ${newest}"
+          if [ "$(printf '%s\n' "${newest}" GLIBC_2.17 | sort -V | tail -1)" != GLIBC_2.17 ]; then
+            echo "::error::quadraui-node.linux-x64-gnu.node requires ${newest}, newer than the glibc 2.17 floor" >&2
+            exit 1
+          fi
+      # Smoke-tests this platform's own freshly built binary before it ever
+      # reaches an artifact upload -- the same "prove it is loadable" gate
+      # `quadraui-node-build.yml` runs for the build-from-source path, and
+      # `quadraui-py-wheels.yml`'s "import the built wheel" step for the
+      # same reason on the Python side.
+      - name: npm test
+        run: npm test
+      - name: Run every example headlessly
+        shell: bash
+        run: |
+          set -euo pipefail
+          for example in examples/*.ts; do
+            echo "::group::node $example"
+            node "$example"
+            echo "::endgroup::"
+          done
+      - name: Install tmux for the live TUI check (macOS)
+        if: runner.os == 'macOS'
+        run: command -v tmux || brew install tmux
+      # Packs the root and all three platform packages, installs the root
+      # plus this platform's tarball into a clean project and runs the hero
+      # counter from it -- headless everywhere, and live in tmux on Linux
+      # and macOS (Windows has no tmux, so the script reports that step as
+      # skipped there).
+      - name: Pack, clean-install and run the hero counter
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then node scripts/pack_smoke.ts; else node scripts/pack_smoke.ts --live; fi
+      # `napi build --platform`'s own per-platform suffix (e.g.
+      # `quadraui-node.darwin-arm64.node`) makes each leg's artifact name
+      # collision-free without this workflow needing to rename anything.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: quadraui-node/*.node
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: [check-version, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The `npm` environment is where the operator's trusted-publisher config
+    # (see the header comment) is scoped; it is also where a human "required
+    # reviewers" rule could later gate the publish, same as `release.yml`'s
+    # `release` environment does for crates.io.
+    environment: npm
+    permissions:
+      # Needed for `actions/checkout` below -- declaring `permissions:` at
+      # all sets every unlisted scope to `none`, and unlike
+      # `quadraui-py-release.yml`'s publish job this one checks out the repo.
+      contents: read
+      # Lets npm's CLI request the OIDC token npm's trusted publisher
+      # exchanges for an upload credential, for both the per-platform
+      # packages `napi pre-publish` publishes and the root package `npm
+      # publish` below publishes directly.
+      id-token: write
+    defaults:
+      run:
+        working-directory: quadraui-node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # Each matrix leg's artifact is named after its own `platform` (e.g.
+      # `darwin-arm64`), so downloading with no `merge-multiple` nests each
+      # one under `artifacts/<platform>/` -- exactly the layout `napi
+      # artifacts` expects when copying `[name].[platform].node` files into
+      # their matching `npm/<platform>/` package.
+      - name: Download prebuilt binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: quadraui-node/artifacts
+      - name: Install npm dependencies
+        run: npm ci
+      # The root package ships no native code of its own, but it does ship
+      # the generated `index.js`/`index.d.ts` (`package.json`'s own `files`
+      # list) that every platform package's binary loads through --
+      # `js/index.ts`'s `require("../index.js")`. That loader is a static,
+      # platform-independent dispatcher (every target's `require(...)`
+      # branch is generated regardless of which host built it), so one
+      # cheap debug build on this job's own runner is enough to produce it;
+      # its own `.node` output is not part of any shipped package and is
+      # deleted right after.
+      - name: Generate index.js/index.d.ts (debug build, discarded binary)
+        run: npm run build:debug
+      - name: Discard this job's own (unshipped) debug binary
+        run: rm -f *.node
+      - name: Collect binaries into their per-platform packages
+        run: npm run artifacts
+      # Publishes `@quadraui/node-darwin-arm64`/`-linux-x64-gnu`/
+      # `-win32-x64-msvc` (each `npm/<platform>/package.json`'s
+      # `publishConfig.access: public`, needed since every one is scoped)
+      # and writes this checkout's `quadraui-node/package.json`
+      # `optionalDependencies` from the `napi.targets` list -- that rewrite is never committed
+      # back; it only needs to be on disk for the `npm publish` step below,
+      # the same "prepare in the ephemeral checkout, never push it back"
+      # shape `quadraui-py-wheels.yml` uses for its own build-time file
+      # changes. `--no-gh-release` is explicit: `--tag-style npm`'s derived
+      # tag is `v<version>`, the crate's own tag namespace this file's
+      # header says must not collide with, and this job has no
+      # `contents: write`/`GITHUB_TOKEN` to create a GitHub release with
+      # anyway.
+      - name: Publish per-platform optional-dependency packages
+        run: npx napi pre-publish -t npm --no-gh-release
+      # npm refuses to attach a trusted publisher to a package that does not
+      # exist yet, so the first version of each package is published by hand
+      # and this workflow's run for that same tag finds it already on the
+      # registry. `napi pre-publish` above already skips an already-published
+      # platform package; this skips the root one the same way instead of
+      # failing on npm's "cannot publish over the previously published
+      # versions" error. Any other `npm view` outcome (the package or version
+      # is not on npm yet, a registry hiccup) falls through to `npm publish`,
+      # which then reports the real error itself.
+      - name: Publish @quadraui/node
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          if [ "$(npm view "${name}@${version}" version 2>/dev/null || true)" = "${version}" ]; then
+            echo "${name}@${version} is already on npm; skipping publish"
+            exit 0
+          fi
+          npm publish

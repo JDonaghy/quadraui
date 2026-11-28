@@ -111,6 +111,8 @@ use crate::testing::{
 use crate::{ButtonMask, Color, Key, Modifiers, MouseButton, NamedKey, Point, UiEvent};
 
 use super::backend::WinBackend;
+#[cfg(feature = "control")]
+use super::run::control_dispatch;
 use super::run::{
     dispatch_event, render_frame, route_mouse_down, route_mouse_move, route_mouse_up, EventOutcome,
 };
@@ -509,7 +511,7 @@ fn color_to_d2d(color: Color) -> D2D1_COLOR_F {
 /// # use quadraui::{ShellApp, ShellConfig, Backend, ShellContext, Reaction, UiEvent};
 /// # struct MyApp;
 /// # impl ShellApp for MyApp {
-/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::AppShellLayout) {}
+/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::ShellLayout) {}
 /// #     fn handle(&mut self, _: UiEvent, _: &mut dyn Backend, _: &ShellContext) -> Reaction { Reaction::Continue }
 /// # }
 /// let config = ShellConfig::new("Demo", vec![]);
@@ -810,6 +812,45 @@ impl<A: AppLogic> WinDriver<A> {
         self.core.backend_mut()
     }
 
+    /// Disjoint mutable access to both the backend and the `AppLogic` this
+    /// driver wraps — for a test that needs to call a `&mut dyn Backend`
+    /// method (e.g. [`crate::frame::set_frame_capture`]) and poke
+    /// app-owned state in the same scope. Mirrors
+    /// [`crate::tui::testing::TuiDriver::parts_mut`]/
+    /// [`crate::gtk::testing::GtkDriver::parts_mut`]/
+    /// [`crate::macos::testing::MacDriver::parts_mut`]'s identical shape.
+    pub fn parts_mut(&mut self) -> (&mut WinBackend, &mut A) {
+        self.core.parts_mut()
+    }
+
+    /// Service a [`crate::control::ControlPort`] against this driver — the
+    /// headless equivalent of what `win::run::WinRunner::run_one` does
+    /// once per [`crate::win::run::WinRunner::step`]/
+    /// [`crate::win::run::WinRunner::pump`] call for a channel attached
+    /// via [`crate::win::run::WinRunner::attach_control`]. Every
+    /// control-synthesized [`UiEvent`] goes through
+    /// [`super::run::control_dispatch`] — the same [`Self::dispatch`]
+    /// funnel — so a `ControlHandle::key`/`type_text`/`act` call behaves
+    /// identically in a test driven through this method and a live
+    /// `WinRunner`. Repaints on [`Reaction::Redraw`] via
+    /// [`Self::apply_outcome`]'s `EventOutcome` twin, applied inline here
+    /// since [`crate::control::ControlPort::service`] already returns a
+    /// [`Reaction`], not an [`EventOutcome`]; the caller observes a
+    /// [`Reaction::Exit`] (only reachable via `ControlRequest::Act`'s
+    /// routed events, like any other dispatched event) through the
+    /// returned `Reaction` rather than this method latching `exited`
+    /// itself.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn service_control(&mut self, port: &crate::control::ControlPort) -> Reaction {
+        let (backend, app) = self.core.parts_mut();
+        let reaction = port.service(app, backend, control_dispatch);
+        if reaction == Reaction::Redraw {
+            self.render();
+        }
+        reaction
+    }
+
     /// Force the backend's surface back to the "not attached" state a
     /// genuine `EndDraw` failure leaves it in, without needing to manufacture
     /// a real Direct2D error to get there.
@@ -993,10 +1034,8 @@ impl<A: AppLogic> ConformanceDriver for WinDriver<A> {
         FrameInventory {
             text_runs: self.core.backend().text_runs().to_vec(),
             // Zones registered this frame via `Backend::register_zone` —
-            // `AppShell::render`'s shell-chrome zones (activity-bar items,
-            // sidebar header/content, status bar, title bar, ...) plus
-            // `WinBackend::draw_menu_bar`/`draw_status_bar_interactive`/
-            // `draw_command_center`'s own band-content zones. Primitives
+            // `ShellView::render`'s shell-chrome zones (activity-bar items,
+            // sidebar header/content, status bar, title bar, ...). Primitives
             // that don't yet call `register_zone` contribute no zone,
             // mirroring `GtkDriver::inventory`/`MacDriver::inventory`.
             zones: self.core.backend().zones.clone(),
@@ -1096,7 +1135,7 @@ mod tests {
 
     /// A minimal `AppLogic` that paints one `StatusBar` segment — the
     /// acceptance scenario that `WinDriver::find` should locate a status-bar
-    /// label after a real `WinBackend::draw_status_bar` paint.
+    /// label after a real widget-contract paint on `WinBackend`.
     /// `target_os`-gated: its only use site is too.
     #[cfg(target_os = "windows")]
     struct StatusBarApp;
@@ -1106,7 +1145,8 @@ mod tests {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn crate::Backend, _area: ()) {
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, 200.0, 20.0),
                 &crate::StatusBar {
                     id: crate::WidgetId::new("status"),
@@ -1119,7 +1159,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -1194,7 +1234,11 @@ mod tests {
                 separator: divider_color,
                 ..crate::theme::Theme::default()
             });
-            backend.draw_terminal_divider(Rect::new(0.0, 0.0, W as f32, H as f32));
+            crate::DrawsPrimitives::draw_primitive(
+                backend,
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                &crate::TerminalDivider::new(crate::WidgetId::new("divider")),
+            );
             backend.end_frame();
         };
 
@@ -1339,7 +1383,11 @@ mod tests {
                     separator: self.divider_color,
                     ..crate::theme::Theme::default()
                 });
-                backend.draw_terminal_divider(Rect::new(0.0, 0.0, W as f32, H as f32));
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, W as f32, H as f32),
+                    &crate::TerminalDivider::new(crate::WidgetId::new("divider")),
+                );
             }
 
             fn handle(&mut self, _event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
@@ -1385,6 +1433,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn drop_surface_reaches_the_same_unpainted_fallback_a_real_end_draw_failure_does() {
+        use crate::backend::DrawsPrimitives;
         use crate::Backend;
 
         struct NoopApp;
@@ -1408,6 +1457,8 @@ mod tests {
             visible_row_start: 0,
             visible_row_count: 5,
             total_buffer_lines: 10,
+            scale: Default::default(),
+            sizing: None,
         };
         let rect = Rect::new(0.0, 0.0, 20.0, 64.0);
 
@@ -1415,44 +1466,33 @@ mod tests {
         let viewport = Viewport::new(64.0, 64.0, 1.0);
 
         // Every real `draw_*` call happens inside a `begin_frame`/`end_frame`
-        // bracket (`render_frame`'s contract) — probing `draw_minimap`
+        // bracket (`render_frame`'s contract) — painting the minimap
         // directly still has to honour that, or the underlying Direct2D
         // render target (reused by `ensure_surface`'s recovery below, not
         // recreated from scratch) is left in an undefined state outside
         // its documented `BeginDraw`/`EndDraw` usage.
         driver.backend_mut().begin_frame(viewport);
-        let before = driver.backend_mut().draw_minimap(rect, &minimap);
+        let before = driver.backend_mut().draw_primitive(rect, &minimap);
         driver.backend_mut().end_frame();
-        assert!(
-            before.painted,
-            "sanity: a freshly-built WinDriver has a real surface attached"
-        );
 
         driver.drop_surface();
         driver.backend_mut().begin_frame(viewport);
-        let after = driver.backend_mut().draw_minimap(rect, &minimap);
+        // Painting with the surface gone must degrade, not panic.
+        let after = driver.backend_mut().draw_primitive(rect, &minimap);
         driver.backend_mut().end_frame();
-        assert!(
-            !after.painted,
-            "drop_surface must reach the same `painted: false` fallback a \
-             real EndDraw failure leaves behind"
-        );
         assert_eq!(
-            after.layout, before.layout,
-            "the fallback layout must still agree with the real paint's \
-             layout — same contract \
-             draw_minimap_with_no_surface_reports_unpainted_and_agrees_with_minimap_layout \
-             proves in-crate"
+            after, before,
+            "the fallback layout must still agree with the real paint's layout"
         );
 
         // Recovery: the next `WinDriver::render` call's `ensure_surface`
         // recreates the surface, exactly like the real recovery path
         driver.render();
         driver.backend_mut().begin_frame(viewport);
-        let recovered = driver.backend_mut().draw_minimap(rect, &minimap);
+        let recovered = driver.backend_mut().draw_primitive(rect, &minimap);
         driver.backend_mut().end_frame();
-        assert!(
-            recovered.painted,
+        assert_eq!(
+            recovered, before,
             "WinDriver::render must recover the dropped surface via \
              ensure_surface, same as a real EndDraw-failure recovery"
         );

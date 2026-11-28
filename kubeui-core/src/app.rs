@@ -8,9 +8,10 @@
 //! runners already own panic-safe terminal/window teardown, so this
 //! crate doesn't need its own.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Color, InteractionState, Key, MouseButton, NamedKey, Point, Reaction, Rect,
-    StatusBarHit, Theme, UiEvent, PALETTE_CHROME_ROWS,
+    AppLogic, Backend, Color, Key, MouseButton, NamedKey, Point, Reaction, Rect, StatusBarHit,
+    Theme, UiEvent, PALETTE_CHROME_ROWS,
 };
 
 use crate::action::{apply_action, commit_picker_selection, Action};
@@ -130,7 +131,7 @@ impl KubeApp {
 
     /// Resolve a left-click against the status bar — the only
     /// non-picker clickable surface. Walks the same `StatusBar`
-    /// `render` painted via `Backend::status_bar_layout`, so paint and
+    /// `render` painted, laid out by `DrawsPrimitives::layout_primitive`, so paint and
     /// click never drift apart (same convention
     /// `PickerOverlay::handle_mouse` uses for the palette below).
     fn handle_status_bar_click(&mut self, backend: &dyn Backend, position: Point) -> Reaction {
@@ -139,7 +140,7 @@ impl KubeApp {
             return Reaction::Continue;
         }
         let bar = build_status_bar(&self.state, &self.theme);
-        let layout = backend.status_bar_layout(rect, &bar);
+        let layout = backend.layout_primitive(rect, &bar).layout;
         if let StatusBarHit::Segment(id) = layout.hit_test(position.x - rect.x, position.y - rect.y)
         {
             apply_action(
@@ -236,11 +237,11 @@ impl AppLogic for KubeApp {
         // here, not an explicit per-call argument.
         backend.set_theme(self.theme);
         let list = build_list(&self.state, &self.theme);
-        backend.draw_list(list_rect, &list);
+        backend.draw_dyn(list_rect, &list, &());
 
         let yaml = build_yaml_view(&self.state, &self.theme);
         backend.set_theme(Self::yaml_pane_theme(&self.theme));
-        backend.draw_text_display(yaml_rect, &yaml);
+        backend.draw_dyn(yaml_rect, &yaml, &());
         backend.set_theme(self.theme);
 
         let bar = build_status_bar(&self.state, &self.theme);
@@ -248,12 +249,12 @@ impl AppLogic for KubeApp {
         // never shows hover feedback. `compose::StatusBarInteractionController`
         // is the intended holder for that — wiring it up means also
         // handling `UiEvent::MouseMove` to update it between frames.
-        backend.draw_status_bar_interactive(status_rect, &bar, &InteractionState::new());
+        backend.draw_dyn(status_rect, &bar, &());
 
         if let Some(picker) = self.state.picker.as_ref() {
             let popup_rect = Self::popup_rect(backend);
             let palette = picker.build_palette();
-            backend.draw_palette(popup_rect, &palette);
+            quadraui::DrawsPrimitives::draw_primitive(backend, popup_rect, &palette);
         }
     }
 
@@ -295,7 +296,7 @@ mod tests {
     /// seam `KubeApp::with_state` + `KubeApp::state` unlock — to pin
     /// the issue's own acceptance example end to end: opening the
     /// namespace picker and typing `"kbs"` (including the two
-    /// characters a `DualModePaletteController`-backed picker could
+    /// characters a vim-keyed `DualModePalette` picker could
     /// never receive as query text) fuzzy-matches and selects
     /// `kube-system`.
     #[test]

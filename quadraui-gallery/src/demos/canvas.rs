@@ -5,14 +5,30 @@
 //! colours, each with its own independently adjustable value
 //! (`+`/`-`/arrows, or click inside the gauge to jump to a position).
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Canvas, CanvasHit, Color, DrawOp, InteractionState, Key, MouseButton,
-    Point, Reaction, Rect, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, BackendCaps, Canvas, CanvasHit, Color, DrawOp, Key, MouseButton, Point, Reaction,
+    Rect, StatusBar, StatusBarSegment, Style, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("canvas.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct CanvasDemo {
@@ -56,6 +72,8 @@ impl CanvasDemo {
         let text_color = Color::rgb(255, 255, 255);
         Canvas {
             id: WidgetId::new(format!("gallery:canvas:gauge:{variant}")),
+            regions: vec![],
+            focusable: false,
             ops: vec![
                 DrawOp::Rect {
                     rect: Rect::new(0.0, 0.0, w, h),
@@ -98,7 +116,7 @@ impl CanvasDemo {
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -124,14 +142,10 @@ impl Demo for CanvasDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let rect = Self::gauge_rect(area, backend);
-        let _ = backend.draw_canvas(rect, &self.gauge_canvas(variant, rect));
+        let _ = backend.draw_primitive(rect, &self.gauge_canvas(variant, rect));
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(variant),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(variant), &());
     }
 
     fn handle(
@@ -163,7 +177,7 @@ impl Demo for CanvasDemo {
                 ..
             } => {
                 let rect = Self::gauge_rect(area, backend);
-                let layout = backend.canvas_layout(rect, &self.gauge_canvas(variant, rect));
+                let layout = backend.layout_primitive(rect, &self.gauge_canvas(variant, rect));
                 if layout.hit_test(position.x, position.y) == CanvasHit::Inside {
                     let frac = ((position.x - layout.bounds.x) / layout.bounds.width.max(1.0))
                         .clamp(0.0, 1.0);

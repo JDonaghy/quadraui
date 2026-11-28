@@ -7,14 +7,30 @@
 //! severity tint + timestamp, manual scroll disabling auto-scroll) and
 //! an over-wide line that must word-wrap rather than silently truncate.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, Color, Decoration, InteractionState, Key, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, StyledSpan, TextDisplay, TextDisplayLine, UiEvent, WidgetId,
+    Backend, Color, Decoration, Key, NamedKey, Reaction, Rect, StatusBar, StatusBarSegment, Style,
+    StyledSpan, TextDisplay, TextDisplayLine, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("text_display.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 /// Distinctive word placed at the very end of the long line in the
@@ -128,10 +144,10 @@ impl Demo for TextDisplayDemo {
     }
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         let body = Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0));
         let display = self.build(variant);
-        backend.draw_text_display(body, &display);
+        backend.draw_dyn(body, &display, &());
 
         let status_rect = Rect::new(area.x, area.y + body.height, area.width, lh);
         let text = format!(
@@ -149,7 +165,7 @@ impl Demo for TextDisplayDemo {
             }],
             right_segments: vec![],
         };
-        let _ = backend.draw_status_bar_interactive(status_rect, &bar, &InteractionState::new());
+        let _ = backend.draw_dyn(status_rect, &bar, &());
     }
 
     fn handle(

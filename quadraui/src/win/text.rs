@@ -26,21 +26,22 @@ use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection,
     IDWriteFontCollection1, IDWriteFontFallback, IDWriteFontFile, IDWriteLocalizedStrings,
-    IDWriteTextFormat, IDWriteTextFormat1, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
+    IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_RANGE,
     DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows_numerics::Vector2;
 
 use crate::event::Rect;
 use crate::win::msg::pt_to_dip;
-use crate::Color;
+use crate::{Color, TextRunStyle};
 
 /// Live DirectWrite handles for the configured editor font: the shared
 /// factory plus an `IDWriteTextFormat` for the current family + size.
@@ -53,9 +54,8 @@ use crate::Color;
 /// second "is it attached yet" check.
 ///
 /// `pub` (with a `pub` constructor and measure/draw methods) rather than
-/// `pub(crate)`: it appears by reference in the signatures of the chrome
-/// rasterisers `super::mod` re-exports (`draw_status_bar`, `draw_tab_bar`,
-/// `draw_activity_bar`, `draw_menu_bar`, and their `*_layout` twins), so a
+/// `pub(crate)`: it appears by reference in the signatures of the
+/// rasterisers `super::mod` re-exports, so a
 /// crate-private type here is a `private_interfaces` warning — i.e. a build
 /// failure under CI's `-D warnings`. Same posture as
 /// [`crate::macos::text`]'s `pub fn make_font` / `pub fn measure_text`,
@@ -74,17 +74,6 @@ pub struct DWrite {
     /// Nerd-Font fallback this handle was constructed with, if any —
     /// same reuse rationale as `family`.
     fallback: Option<IDWriteFontFallback>,
-    /// Same-family [`IDWriteTextFormat`]s at minimap row-pitch sizes,
-    /// keyed by the rounded DIP size
-    /// [`crate::primitives::minimap::minimap_font_px`] resolved — not by
-    /// the raw `f64` it returns, since that's a continuous function of
-    /// row pitch and a bare-`f64` `HashMap` key would almost never hit on
-    /// a second lookup even when two rows share a pitch (float equality).
-    /// `win::minimap::paint_row_glyphs` is the only reader
-    /// ([`Self::minimap_text_format`]); in practice a surface's rows all
-    /// share one pitch, so this holds at most a couple of entries per
-    /// `DWrite`, not one per row.
-    minimap_formats: RefCell<HashMap<i32, IDWriteTextFormat>>,
     /// `text_format`'s own natural line height — `ascent + descent +
     /// lineGap` scaled to `size_dip`, the same quantity [`Self::new`]
     /// returns to seed `WinBackend::current_line_height` — kept on the
@@ -208,7 +197,6 @@ impl DWrite {
                 bold_text_format,
                 family: family.to_string(),
                 fallback: fallback.cloned(),
-                minimap_formats: RefCell::new(HashMap::new()),
                 natural_line_height: line_height,
             },
             line_height,
@@ -219,11 +207,8 @@ impl DWrite {
     /// `text_format`'s own natural line height in DIPs — `ascent +
     /// descent + lineGap` at this handle's font size, independent of
     /// whatever row pitch a host later sets via
-    /// `WinBackend::set_current_line_height`. `win::editor`'s
-    /// `text_v_offset` centres a row's text inside that (possibly
-    /// taller) pitch by comparing it against this value, the same way
-    /// [`crate::macos::editor::text_v_offset`] compares a host-set
-    /// pitch against `CTFont::ascent() + descent() + leading()`.
+    /// `WinBackend::set_current_line_height`. [`Self::draw_text_line`]
+    /// gives each run's text box at least this height.
     pub(crate) fn natural_line_height(&self) -> f32 {
         self.natural_line_height
     }
@@ -279,105 +264,108 @@ impl DWrite {
         draw_text(target, self.format_for(bold), text, rect, color)
     }
 
+    /// `text` laid out on one line in the regular format, each run's
+    /// weight, slant and font size (its scale times the format's) applied
+    /// over its range.
+    fn line_layout(&self, text: &str, runs: &[TextRunStyle]) -> WinResult<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: `factory`/`text_format` are this handle's live
+        // interfaces; `wide` outlives this synchronous call.
+        let layout = unsafe {
+            self.factory
+                .CreateTextLayout(&wide, &self.text_format, f32::MAX, f32::MAX)?
+        };
+        // SAFETY: `text_format` is this handle's live interface.
+        let size = unsafe { self.text_format.GetFontSize() };
+        for run in runs {
+            let Some(range) = utf16_range(text, run) else {
+                continue;
+            };
+            // SAFETY: `layout` is the live layout built above; `range`
+            // lies within its text.
+            unsafe {
+                if run.bold {
+                    layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+                }
+                if run.italic {
+                    layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
+                }
+                if run.is_scaled() {
+                    layout.SetFontSize(size * run.scale, range)?;
+                }
+            }
+        }
+        Ok(layout)
+    }
+
+    /// Paint `text` as one line with its top-left at `origin`, shaped as
+    /// one DirectWrite layout: each run in its own colour, weight, slant
+    /// and size, every run on the tallest run's baseline. Bytes no run
+    /// covers are left unpainted.
+    pub(crate) fn draw_text_line(
+        &self,
+        target: &ID2D1RenderTarget,
+        origin: crate::Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+    ) -> WinResult<()> {
+        let layout = self.line_layout(text, runs)?;
+        for run in runs {
+            let Some(range) = utf16_range(text, run) else {
+                continue;
+            };
+            if crate::testing::text_run_sink_active() {
+                let bytes = run.byte_range_in(text).unwrap_or_default();
+                let x0 = self.text_x_at_index(text, runs, bytes.start);
+                let w = self.text_x_at_index(text, runs, bytes.end) - x0;
+                let h = self.natural_line_height() * run.scale;
+                crate::testing::record_text_run(
+                    &text[bytes],
+                    Rect::new(origin.x + x0, origin.y, w, h),
+                );
+            }
+            let effect: IUnknown = get_or_create_brush(target, run.fg)?.cast()?;
+            // SAFETY: `layout` is the live layout built above; `effect`
+            // is a live brush borrowed for this call.
+            unsafe { layout.SetDrawingEffect(&effect, range)? };
+        }
+        let unpainted = get_or_create_brush(target, Color::rgba(0, 0, 0, 0))?;
+        // SAFETY: `target` is the live render target; `layout` and
+        // `unpainted` are live interfaces borrowed for this call.
+        unsafe {
+            target.DrawTextLayout(
+                Vector2::new(origin.x, origin.y),
+                &layout,
+                &unpainted,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
+    /// Advance of `text[..byte_idx]` laid out with `runs` applied,
+    /// trailing whitespace included, in DIPs.
+    pub(crate) fn text_x_at_index(
+        &self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        byte_idx: usize,
+    ) -> f32 {
+        let end = crate::text_util::snap_to_char_boundary(text, byte_idx);
+        let mut metrics = Default::default();
+        self.line_layout(&text[..end], runs)
+            // SAFETY: `layout` is the live layout just built; `metrics`
+            // is a plain stack struct the call writes through.
+            .and_then(|layout| unsafe { layout.GetMetrics(&mut metrics) })
+            .map_or(0.0, |()| metrics.widthIncludingTrailingWhitespace)
+    }
+
     fn format_for(&self, bold: bool) -> &IDWriteTextFormat {
         if bold {
             &self.bold_text_format
         } else {
             &self.text_format
         }
-    }
-
-    /// Same-family `IDWriteTextFormat` at `size_px` DIPs, cached by
-    /// rounded size — what
-    /// [`crate::win::minimap::paint_row_glyphs`]'s `Characters` branch
-    /// shapes through, so a minimap row paints at
-    /// [`crate::primitives::minimap::minimap_font_px`]'s resolved size
-    /// rather than this handle's own editor-size [`Self::text_format`].
-    /// `size_px` is rounded to the nearest DIP before the cache lookup —
-    /// row pitch is already a small, mostly-fixed set of values in
-    /// practice (one per `MinimapScale`), so this keeps the cache at a
-    /// couple of entries rather than growing one per float-distinct
-    /// `vline.bounds.height`, and side-steps `f64`-as-a-map-key float
-    /// equality entirely.
-    ///
-    /// No word-wrapping/fallback divergence from [`Self::text_format`]:
-    /// built the same way (`DWRITE_WORD_WRAPPING_NO_WRAP`, this handle's
-    /// own Nerd-Font fallback if any) via [`create_text_format`], just at
-    /// a different size.
-    pub(crate) fn minimap_text_format(&self, size_px: f64) -> WinResult<IDWriteTextFormat> {
-        let key = (size_px.round() as i32).max(1);
-        if let Some(format) = self.minimap_formats.borrow().get(&key) {
-            return Ok(format.clone());
-        }
-
-        let format = create_text_format(
-            &self.factory,
-            &self.family,
-            key as f32,
-            DWRITE_FONT_WEIGHT_NORMAL,
-        )?;
-        // SAFETY: `format` is the live interface just created above;
-        // `SetWordWrapping` takes a plain enum value, no pointers — same
-        // call `DWrite::new` makes on `text_format`/`bold_text_format`,
-        // for the same reason (see that call's own doc comment).
-        unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
-        if let Some(fallback) = &self.fallback {
-            // Same "degrade, don't fail the paint" posture `DWrite::new`
-            // takes for the editor-size formats —
-            // see that call's doc comment.
-            if let Err(err) = apply_fallback_to_format(&format, fallback) {
-                crate::diagnostics::emit(format!(
-                    "quadraui: IDWriteTextFormat1::SetFontFallback failed for a minimap text \
-                     format at {key}px ({err:?}); continuing without a Nerd-Font fallback"
-                ));
-            }
-        }
-
-        self.minimap_formats
-            .borrow_mut()
-            .insert(key, format.clone());
-        Ok(format)
-    }
-
-    /// Paint `text` inside `rect` (DIPs, target-relative) in `color` at
-    /// `size_px` DIPs — [`Self::draw_text`]'s minimap-sized twin,
-    /// via [`Self::minimap_text_format`] rather than this
-    /// handle's editor-size format.
-    pub(crate) fn draw_text_minimap(
-        &self,
-        target: &ID2D1RenderTarget,
-        text: &str,
-        rect: Rect,
-        color: Color,
-        size_px: f64,
-    ) -> WinResult<()> {
-        let format = self.minimap_text_format(size_px)?;
-        draw_text(target, &format, text, rect, color)
-    }
-
-    /// Number of distinct sizes cached by [`Self::minimap_text_format`] so
-    /// far — `#[cfg(test)]` acceptance hook proving a
-    /// `Characters`-mode minimap paint actually requests a minimap-sized
-    /// format (and, together with a same-size/different-size pair of
-    /// calls, that the cache hits rather than reallocating per paint)
-    /// rather than silently falling back to the editor-size
-    /// [`Self::text_format`].
-    #[cfg(test)]
-    pub(crate) fn minimap_format_cache_len(&self) -> usize {
-        self.minimap_formats.borrow().len()
-    }
-
-    /// Is `size_px` (rounded the same way [`Self::minimap_text_format`]
-    /// rounds its cache key) present in the minimap-format cache?
-    /// `#[cfg(test)]` hook that lets a caller pin *which* size got
-    /// cached, not just how many — [`Self::minimap_format_cache_len`]
-    /// alone can't distinguish a paint that cached the resolved minimap
-    /// size from one that accidentally cached the (much larger)
-    /// editor-format size.
-    #[cfg(test)]
-    pub(crate) fn has_cached_minimap_px(&self, size_px: f64) -> bool {
-        let key = (size_px.round() as i32).max(1);
-        self.minimap_formats.borrow().contains_key(&key)
     }
 }
 
@@ -723,6 +711,18 @@ pub fn has_font_family(family: &str) -> WinResult<bool> {
     Ok(exists.as_bool())
 }
 
+/// `run`'s byte range in `text` as the UTF-16 range a DirectWrite layout
+/// of `text` indexes by, or `None` when it covers no bytes.
+fn utf16_range(text: &str, run: &crate::TextRunStyle) -> Option<DWRITE_TEXT_RANGE> {
+    let range = run.byte_range_in(text)?;
+    let start = text[..range.start].encode_utf16().count() as u32;
+    let length = text[range].encode_utf16().count() as u32;
+    Some(DWRITE_TEXT_RANGE {
+        startPosition: start,
+        length,
+    })
+}
+
 /// `IDWriteTextLayout::GetMetrics` for `text` laid out against `format`
 /// with an effectively unbounded box — `(width, height)` DIPs of the
 /// tightest box the text actually occupies. Used both for the
@@ -751,8 +751,7 @@ fn measure_text(
 /// `ID2D1SolidColorBrush` instead of creating a fresh one per call.
 ///
 /// This is the single choke point every Win-GUI chrome rasteriser paints
-/// text through (`win::status_bar`, `win::tab_bar`, `win::activity_bar`,
-/// …, via [`DWrite::draw_text`]/[`DWrite::draw_text_styled`]), so it's
+/// text through (`win::menu_bar`, …, via [`DWrite::draw_text`]/[`DWrite::draw_text_styled`]), so it's
 /// also where paint-time text-run recording hooks in for
 /// [`super::testing::WinDriver::find`]/`find_bounds`/`inventory`
 /// — the Win-GUI counterpart of `gtk::painted_text::show_layout`
@@ -772,13 +771,7 @@ fn draw_text(
     color: Color,
 ) -> WinResult<()> {
     if crate::testing::text_run_sink_active() {
-        // Offset by the active D2D translation so text runs are recorded
-        // in surface-absolute coordinates — the space WinDriver::find
-        // returns and the hit-test path expects. Mirrors
-        // `gtk::painted_text::show_layout`'s `cr.user_to_device()`.
-        let (tx, ty) = CURRENT_TRANSLATION.get();
-        let abs_rect = Rect::new(rect.x + tx, rect.y + ty, rect.width, rect.height);
-        crate::testing::record_text_run(text, abs_rect);
+        crate::testing::record_text_run(text, rect);
     }
     let wide: Vec<u16> = text.encode_utf16().collect();
     let brush = get_or_create_brush(target, color)?;
@@ -1146,80 +1139,6 @@ pub(crate) fn draw_line(
     Ok(())
 }
 
-thread_local! {
-    /// The cumulative D2D translation offset active during the current
-    /// `with_translation` scope — `(0.0, 0.0)` outside any translation.
-    /// [`draw_text`] reads this to record text runs in surface-absolute
-    /// coordinates (mirroring `gtk::painted_text::show_layout`'s
-    /// `cr.user_to_device()` conversion), so [`super::testing::WinDriver::find`]
-    /// returns positions in the same coordinate space the hit-test path uses.
-    static CURRENT_TRANSLATION: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
-}
-
-/// Run `f` with `target`'s transform temporarily set to a translation by
-/// `(dx, dy)` DIPs, then restore the identity transform. Returns `f`'s
-/// own return value.
-///
-/// The Direct2D twin of Cairo's `cr.translate(dx, dy)` /
-/// `CGContextTranslateCTM` (see [`crate::macos::activity_bar`]'s module
-/// doc) — used by callers that paint a bar-relative rasteriser (e.g.
-/// [`crate::win::activity_bar::draw_activity_bar`]) at a non-zero
-/// on-screen origin without threading that origin through every
-/// coordinate the rasteriser itself computes.
-///
-/// Restoring identity unconditionally (rather than the transform that was
-/// active before this call) matches [`with_horizontal_scale`] and every
-/// other rasteriser in this crate, which never leaves a non-identity
-/// transform set on the target between draw calls. **`f` must not itself
-/// leave a non-identity transform active, and callers must not nest this
-/// inside another still-open `with_translation`/`with_horizontal_scale`
-/// call** — doing so would have the inner call's unconditional identity
-/// restore clobber the outer transform rather than composing with it.
-///
-/// Text-run recording: [`draw_text`] records bounds in
-/// **surface-absolute** coordinates so [`super::testing::WinDriver::find`]
-/// returns the same click-space position the hit-test path expects —
-/// mirroring `gtk::painted_text::show_layout`'s `cr.user_to_device()`
-/// adjustment. This function pushes `(dx, dy)` onto
-/// [`CURRENT_TRANSLATION`] so `draw_text` can offset the local rect.
-pub(crate) fn with_translation<F: FnOnce() -> R, R>(
-    target: &ID2D1RenderTarget,
-    dx: f32,
-    dy: f32,
-    f: F,
-) -> R {
-    let translated = windows_numerics::Matrix3x2 {
-        M11: 1.0,
-        M12: 0.0,
-        M21: 0.0,
-        M22: 1.0,
-        M31: dx,
-        M32: dy,
-    };
-    // SAFETY: `target` is the caller's live render target; `translated`
-    // is a plain stack struct borrowed only for this call — infallible
-    // on `ID2D1RenderTarget`, per this function's own doc comment.
-    unsafe { target.SetTransform(&translated) };
-    let prev = CURRENT_TRANSLATION.get();
-    CURRENT_TRANSLATION.set((dx, dy));
-    let result = f();
-    CURRENT_TRANSLATION.set(prev);
-    let identity = windows_numerics::Matrix3x2 {
-        M11: 1.0,
-        M12: 0.0,
-        M21: 0.0,
-        M22: 1.0,
-        M31: 0.0,
-        M32: 0.0,
-    };
-    // SAFETY: same as the `translated` call above — `target` is still
-    // the live render target, `identity` a plain stack struct borrowed
-    // only for this call, restoring the bracket this function's doc
-    // comment guarantees.
-    unsafe { target.SetTransform(&identity) };
-    result
-}
-
 /// Run `f` with `target`'s transform temporarily set to a horizontal
 /// scale of `scale_x`, anchored at `anchor_x` (DIPs) so content at that
 /// x-coordinate doesn't shift — only stretches/shrinks to either side of
@@ -1228,8 +1147,9 @@ pub(crate) fn with_translation<F: FnOnce() -> R, R>(
 /// Direct2D has no per-draw-call scale parameter (unlike Cairo's
 /// `cr.scale` or Core Text's text-matrix `a` component, see
 /// [`crate::macos::text::draw_text_scaled_x`]) — only a render-target-wide
-/// transform via `SetTransform`. [`crate::win::terminal::draw_terminal_cells`]
-/// uses this to stretch or shrink a double-width glyph (CJK / emoji) so it
+/// transform via `SetTransform`. The terminal's shared cell painter (through
+/// `WinBackend`'s `surface_draw_text_run_styled`) uses this to stretch or
+/// shrink a double-width glyph (CJK / emoji) so it
 /// fills its two-column cell box exactly, using the scale factor from
 /// [`crate::terminal_style::wide_glyph_x_scale`] — the same decision GTK
 /// and macOS apply.
@@ -1544,35 +1464,5 @@ mod tests {
              prefix that fits (clipped at the right edge), not vanish entirely because \
              the first word reflowed onto a line this single-line-tall box can't show"
         );
-    }
-
-    /// [`DWrite::minimap_text_format`] must cache by rounded
-    /// px — a second call at the exact same size reuses the cached
-    /// `IDWriteTextFormat` (same underlying COM object, proven via
-    /// `Interface::as_raw` identity) rather than allocating a fresh one
-    /// every row/frame, and a different size still gets its own, distinct
-    /// format.
-    #[test]
-    fn minimap_text_format_caches_by_rounded_px() {
-        let (dwrite, _, _) = DWrite::new("Segoe UI", 10.0, None).expect("create DWrite");
-
-        let a = dwrite.minimap_text_format(6.0).expect("format at 6px");
-        let b = dwrite
-            .minimap_text_format(6.0)
-            .expect("format at 6px again");
-        assert_eq!(
-            a.as_raw(),
-            b.as_raw(),
-            "the same rounded px must reuse the cached format"
-        );
-        assert_eq!(dwrite.minimap_format_cache_len(), 1);
-
-        let c = dwrite.minimap_text_format(12.0).expect("format at 12px");
-        assert_ne!(
-            a.as_raw(),
-            c.as_raw(),
-            "a different rounded px must create a new format"
-        );
-        assert_eq!(dwrite.minimap_format_cache_len(), 2);
     }
 }

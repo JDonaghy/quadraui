@@ -7,34 +7,45 @@
 //!    actions) per view/panel id. "What this column/chip means" lives in
 //!    [`HelpNote`]; "the available actions" (label + description +
 //!    accelerator) live in [`HelpAction`].
-//! 2. **[`HelpOverlayController`]** — a `?`-triggered cheatsheet overlay
+//! 2. **[`HelpOverlay`]** — a `?`-triggered cheatsheet overlay
 //!    rendering the active view's [`ViewHelp`]. Composed from
-//!    [`crate::SidebarPanel`] (chrome: a [`crate::Toolbar`] header carrying
-//!    the title — `Backend::draw_sidebar_panel_interactive` is implemented
-//!    on every backend) framing a [`crate::TextDisplay`] (content: the
-//!    note/action list). Views with no registered help still get a visible
-//!    (if minimal) cheatsheet rather than a silent no-op — see
-//!    [`HelpOverlayController::render`].
+//!    [`crate::Dialog`] (card chrome: padding, border, `Style::corner_radius`,
+//!    rendered in the chrome/UI font on every backend —
+//!    `Backend::draw_dialog` is implemented on every backend) with the
+//!    reference notes in [`Dialog::body`] and the registered actions in a
+//!    [`crate::DialogTable`] (two columns — "Shortcut", "Description" —
+//!    whose widths [`Dialog`]'s shared paint auto-sizes from each cell's
+//!    *real measured text width*, not a fixed character count, so columns
+//!    stay aligned under a proportional font). Views with no registered
+//!    help still get a visible (if minimal) cheatsheet rather than a
+//!    silent no-op — see [`HelpOverlay::help`].
 //! 3. **[`help_actions_to_palette_items`] / [`filter_help_actions`]** — feed
 //!    registered actions into the existing [`crate::Palette`] /
-//!    [`crate::DualModePaletteController`] so they're searchable by label
+//!    [`crate::DualModePalette`] so they're searchable by label
 //!    *and* description.
 //!
 //! # Cross-backend portability
 //!
-//! [`HelpOverlayController::render`] sizes the popup from
-//! `backend.line_height()` / `backend.char_width()` — never hardcoded
-//! cells/pixels — so the same code paints correctly on TUI and GTK.
+//! [`HelpOverlay`] sizes the popup from the backend's real
+//! measurement — never hardcoded cells/pixels — so the same code
+//! paints correctly on every backend. [`Dialog`] classifies as a chrome
+//! primitive (see `primitives::dialog`'s module doc), so the cheatsheet
+//! renders in the UI font everywhere, including macOS/Win, where the
+//! editor font is typically monospace and this content isn't editor
+//! content.
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
+use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive};
 use crate::compose::Handled;
 use crate::event::Rect;
-use crate::types::{Decoration, StyledSpan, StyledText, WidgetId};
-use crate::{
-    Backend, InteractionState, Key, NamedKey, PaletteItem, SidebarPanel, TextDisplay,
-    TextDisplayLine, Toolbar, ToolbarButton, UiEvent,
-};
+use crate::interactive::{EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, WidgetAction};
+use crate::primitive::{LayoutCtx, Primitive, Size};
+use crate::primitives::dialog::DialogPrimitiveLayout;
+use crate::types::{StyledSpan, StyledText, WidgetId};
+use crate::{Dialog, DialogTable, Key, NamedKey, PaletteItem, UiEvent};
 
 // ── Data model ───────────────────────────────────────────────────────────
 
@@ -160,10 +171,11 @@ impl HelpRegistry {
 
 // ── Cheatsheet overlay ──────────────────────────────────────────────────
 
-/// Semantic payload of [`Handled::Event`] returned by
-/// [`HelpOverlayController::handle_event`] / `open_action` / `close_action` /
-/// `toggle_action`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The [`HelpOverlay`] widget's action: what [`HelpOverlay::handle_event`]
+/// and its `Interactive` report, and what [`HelpOverlay::apply`] writes
+/// back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum HelpOverlayAction {
     /// The overlay just opened.
     Opened,
@@ -171,343 +183,328 @@ pub enum HelpOverlayAction {
     Closed,
 }
 
-/// Result of [`HelpOverlayController::handle`] / `open` / `close` /
-/// `toggle`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[deprecated(
-    since = "0.9.0",
-    note = "use `HelpOverlayController::handle_event`'s `Handled<HelpOverlayAction>` instead — `Opened`/`Closed` move to `HelpOverlayAction` under `Handled::Event`, `Consumed`/`Ignored` are `Handled::Consumed`/`Handled::Ignored`"
-)]
-pub enum HelpOverlayEvent {
-    /// The overlay just opened.
-    Opened,
-    /// The overlay just closed.
-    Closed,
-    /// A key was swallowed while the overlay was open (it's modal — keys
-    /// don't fall through to the app underneath).
-    Consumed,
-    /// The event wasn't relevant (overlay closed and the key wasn't the
-    /// open trigger).
-    Ignored,
+impl WidgetAction for HelpOverlayAction {
+    /// Rides [`UiEvent::HelpOverlay`] under the overlay's own id; the host
+    /// applies it onto [`HelpOverlay::open`].
+    fn into_ui_event(self, id: WidgetId) -> UiEvent {
+        UiEvent::HelpOverlay(id, self)
+    }
 }
 
-/// Cross-backend compose controller for a `?`-triggered cheatsheet
-/// overlay. Wraps a [`SidebarPanel`] (chrome) + [`TextDisplay`] (content) —
-/// see the module docs for why not the old `Modal` primitive.
+/// The `?`-triggered cheatsheet as a widget: a [`Dialog`] card showing
+/// one view's [`ViewHelp`] while [`Self::open`] is set, and nothing while
+/// it is not.
 ///
-/// Purely a display + open/close state machine: it does not own a
-/// [`HelpRegistry`] itself. Callers pass the current view's [`ViewHelp`]
-/// to [`Self::render`] each frame (typically
-/// `registry.get(current_view_id)`), so the same controller instance
-/// works across every panel a `ShellApp` has — "context-sensitive"
-/// falls out of the caller picking which `ViewHelp` to hand it.
-#[derive(Debug, Clone)]
-pub struct HelpOverlayController {
-    id: WidgetId,
-    open: bool,
+/// Composed from [`Dialog`] — see the module docs for the card chrome +
+/// aligned-table rendering this gets for free. `open` is the host's: the
+/// overlay reports [`HelpOverlayAction`] and the host writes it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelpOverlay {
+    /// The overlay's id, also the painted [`Dialog`]'s.
+    pub id: WidgetId,
+    /// Whether the cheatsheet is showing.
+    pub open: bool,
+    /// The active view's help, or `None` when the view registered none —
+    /// which still paints a minimal "no help available" card, so an open
+    /// overlay is always a visible one.
+    pub help: Option<ViewHelp>,
 }
 
-impl HelpOverlayController {
-    /// Create a closed overlay controller.
-    pub fn new() -> Self {
+/// [`Interactive::State`] for [`HelpOverlay`]. The overlay has no
+/// interaction state of its own: whether it is open is
+/// [`HelpOverlay::open`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HelpOverlayState {}
+
+/// [`HelpOverlay`]'s resolved layout: the rect it was laid out in, and
+/// the card's own layout while it is open.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelpOverlayLayout {
+    /// The rect [`Primitive::layout`] was called with — the container the
+    /// card centres itself in.
+    pub area: Rect,
+    /// The card's layout, `None` while the overlay is closed.
+    pub dialog: Option<DialogPrimitiveLayout>,
+}
+
+impl HelpOverlay {
+    /// A closed overlay with no help content, under `id`.
+    pub fn new(id: WidgetId) -> Self {
         Self {
-            id: WidgetId::new("help-cheatsheet"),
+            id,
             open: false,
+            help: None,
         }
     }
 
-    /// Override the `WidgetId` used for the rendered [`SidebarPanel`].
-    pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.id = WidgetId::new(id.into());
-        self
-    }
-
-    /// Whether the cheatsheet is currently showing.
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// Open the overlay unconditionally.
-    pub fn open_action(&mut self) -> HelpOverlayAction {
-        self.open = true;
-        HelpOverlayAction::Opened
-    }
-
-    /// Open the overlay unconditionally.
-    #[deprecated(
-        since = "0.9.0",
-        note = "use `open_action`, which returns `HelpOverlayAction` instead of `HelpOverlayEvent`"
-    )]
-    #[allow(deprecated)] // `HelpOverlayEvent` is `#[deprecated]`; this method is its own shim.
-    pub fn open(&mut self) -> HelpOverlayEvent {
-        match self.open_action() {
-            HelpOverlayAction::Opened => HelpOverlayEvent::Opened,
-            HelpOverlayAction::Closed => HelpOverlayEvent::Closed,
-        }
-    }
-
-    /// Close the overlay unconditionally.
-    pub fn close_action(&mut self) -> HelpOverlayAction {
-        self.open = false;
-        HelpOverlayAction::Closed
-    }
-
-    /// Close the overlay unconditionally.
-    #[deprecated(
-        since = "0.9.0",
-        note = "use `close_action`, which returns `HelpOverlayAction` instead of `HelpOverlayEvent`"
-    )]
-    #[allow(deprecated)] // `HelpOverlayEvent` is `#[deprecated]`; this method is its own shim.
-    pub fn close(&mut self) -> HelpOverlayEvent {
-        match self.close_action() {
-            HelpOverlayAction::Opened => HelpOverlayEvent::Opened,
-            HelpOverlayAction::Closed => HelpOverlayEvent::Closed,
-        }
-    }
-
-    /// Flip open/closed.
-    pub fn toggle_action(&mut self) -> HelpOverlayAction {
-        if self.open {
-            self.close_action()
-        } else {
-            self.open_action()
-        }
-    }
-
-    /// Flip open/closed.
-    #[deprecated(
-        since = "0.9.0",
-        note = "use `toggle_action`, which returns `HelpOverlayAction` instead of `HelpOverlayEvent`"
-    )]
-    #[allow(deprecated)] // `HelpOverlayEvent` is `#[deprecated]`; this method is its own shim.
-    pub fn toggle(&mut self) -> HelpOverlayEvent {
-        match self.toggle_action() {
-            HelpOverlayAction::Opened => HelpOverlayEvent::Opened,
-            HelpOverlayAction::Closed => HelpOverlayEvent::Closed,
-        }
-    }
-
-    /// Drive the open/close state machine with a backend-neutral
-    /// [`UiEvent`].
-    ///
-    /// - Closed: `?` opens it (any other event is [`Handled::Ignored`] so
-    ///   callers can fall through to their own handling).
-    /// - Open: `Escape` or `?` closes it; every other key is
-    ///   [`Handled::Consumed`] (modal — nothing leaks through to the view
-    ///   underneath, matching [`crate::Palette`]'s "click intercept is
-    ///   mandatory" contract for keyboard input).
-    pub fn handle_event(&mut self, event: &UiEvent) -> Handled<HelpOverlayAction> {
-        let UiEvent::KeyPressed { key, modifiers, .. } = event else {
-            return if self.open {
-                Handled::Consumed
-            } else {
-                Handled::Ignored
-            };
+    /// The card this overlay paints: the help's title, notes and action
+    /// table, with no buttons — the cheatsheet is dismiss-only, through
+    /// `Esc`/`?`.
+    pub fn dialog(&self) -> Dialog {
+        let title = match &self.help {
+            Some(h) => format!("Help — {}  (Esc to close)", h.title),
+            None => "Help  (Esc to close)".to_string(),
         };
-        // Ignore Ctrl/Alt/Cmd-held combos so this doesn't steal e.g. a
-        // hypothetical Ctrl+? or Cmd+? binding from the app.
-        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.cmd;
+        let (body, table) = build_help_body_and_table(self.help.as_ref());
+        Dialog {
+            id: self.id,
+            title: StyledText::plain(title),
+            body,
+            buttons: Vec::new(),
+            severity: None,
+            vertical_buttons: false,
+            table,
+            input: None,
+        }
+    }
 
+    /// Resolve one backend-neutral event against the overlay: keys
+    /// through [`Self::handle_key`]; any other event is
+    /// [`Handled::Consumed`] while the overlay is open (it is modal, so
+    /// nothing leaks through to the view underneath) and
+    /// [`Handled::Ignored`] while it is closed. The host writes a
+    /// reported action back with [`Self::apply`].
+    pub fn handle_event(&self, event: &UiEvent) -> Handled<HelpOverlayAction> {
+        match event {
+            UiEvent::KeyPressed { key, modifiers, .. } => self.handle_key(key, modifiers),
+            _ if self.open => Handled::Consumed,
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// Write `action` back onto [`Self::open`].
+    pub fn apply(&mut self, action: HelpOverlayAction) {
+        self.open = action == HelpOverlayAction::Opened;
+    }
+
+    /// The action that flips the overlay open or closed from its current
+    /// state; the host applies it like any other.
+    pub fn toggle_action(&self) -> HelpOverlayAction {
+        if self.open {
+            HelpOverlayAction::Closed
+        } else {
+            HelpOverlayAction::Opened
+        }
+    }
+
+    /// Resolve one keystroke: `?` opens a closed overlay; `Escape` or `?`
+    /// closes an open one, and every other key is swallowed while open
+    /// (modal — nothing leaks through to the view underneath). Ctrl/Alt/
+    /// Cmd-held combos never open or close it, so a `Ctrl+?` binding
+    /// stays the app's.
+    pub fn handle_key(
+        &self,
+        key: &Key,
+        modifiers: &crate::Modifiers,
+    ) -> Handled<HelpOverlayAction> {
+        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.cmd;
         if self.open {
             match key {
-                Key::Named(NamedKey::Escape) => Handled::Event(self.close_action()),
-                Key::Char('?') if plain => Handled::Event(self.close_action()),
+                Key::Named(NamedKey::Escape) => Handled::Event(HelpOverlayAction::Closed),
+                Key::Char('?') if plain => Handled::Event(HelpOverlayAction::Closed),
                 _ => Handled::Consumed,
             }
         } else if plain && matches!(key, Key::Char('?')) {
-            Handled::Event(self.open_action())
+            Handled::Event(HelpOverlayAction::Opened)
         } else {
             Handled::Ignored
         }
     }
+}
 
-    /// Drive the open/close state machine with a backend-neutral
-    /// [`UiEvent`].
-    #[deprecated(
-        since = "0.9.0",
-        note = "use `handle_event`, which returns `Handled<HelpOverlayAction>` instead of `HelpOverlayEvent`"
-    )]
-    #[allow(deprecated)] // `HelpOverlayEvent` is `#[deprecated]`; this method is its own shim.
-    pub fn handle(&mut self, event: &UiEvent) -> HelpOverlayEvent {
-        match self.handle_event(event) {
-            Handled::Event(HelpOverlayAction::Opened) => HelpOverlayEvent::Opened,
-            Handled::Event(HelpOverlayAction::Closed) => HelpOverlayEvent::Closed,
-            Handled::Consumed => HelpOverlayEvent::Consumed,
-            Handled::Ignored => HelpOverlayEvent::Ignored,
+impl A11yPrimitive for HelpOverlay {
+    fn a11y_info(&self) -> A11yInfo {
+        if self.open {
+            self.dialog().a11y_info()
+        } else {
+            A11yInfo::new()
         }
     }
 
-    /// Paint the cheatsheet centered over `container` if open; a no-op
-    /// when closed.
-    ///
-    /// `help` is `None` when the caller's `HelpRegistry` has no
-    /// [`ViewHelp`] registered for the currently active view. This
-    /// controller doesn't own the registry (see the type docs), so it
-    /// can't refuse to open in that case — instead it paints a minimal
-    /// "no help available" panel rather than nothing at all. That
-    /// matters because `is_open()` is already `true` by the time
-    /// `render` runs (set by `open`/`toggle`/`handle`), and `handle`
-    /// unconditionally swallows every key while open (see its docs); if
-    /// `render` drew nothing here, the overlay would look "stuck" —
-    /// keys vanish with no on-screen indication anything is open — until
-    /// the user happens to guess `Escape` or `?` again. Painting
-    /// *something* keeps "overlay open" and "overlay visible" the same
-    /// fact.
-    pub fn render(&self, container: Rect, backend: &mut dyn Backend, help: Option<&ViewHelp>) {
-        if !self.open {
-            return;
+    fn a11y_children(&self) -> Vec<A11yChild> {
+        if self.open {
+            self.dialog().a11y_children()
+        } else {
+            Vec::new()
         }
-        let rect = Self::popup_rect(container, backend);
-        let title = match help {
-            Some(h) => format!("Help — {}  (Esc to close)", h.title),
-            None => "Help  (Esc to close)".to_string(),
-        };
-        let theme = backend.theme();
-        let panel = SidebarPanel {
-            id: self.id,
-            toolbar: Some(Toolbar {
-                id: WidgetId::new(format!("{}-toolbar", self.id.as_str())),
-                // A `Toolbar` `Label` paints flush against the toolbar's
-                // own leading edge, with no inset of its own — a leading
-                // space in the label text gives the title the same
-                // one-cell/few-pixel breathing room `Panel`'s own title
-                // bar paints, on every backend, without the
-                // `Toolbar`/`SidebarPanel` paint code itself growing a
-                // title-specific padding knob.
-                buttons: vec![ToolbarButton::Label {
-                    text: format!(" {title}"),
-                    fg: Some(theme.foreground),
-                }],
-                bg: Some(theme.separator),
-                focused_index: None,
-            }),
-            toolbar_height: None,
-        };
-        let layout = backend.draw_sidebar_panel_interactive(rect, &panel, &InteractionState::new());
-        let lines = match help {
-            Some(h) => build_cheatsheet_lines(h),
-            None => vec![TextDisplayLine {
-                spans: vec![StyledSpan::plain(
-                    "No help available for this view. (Esc to close)",
-                )],
-                decoration: Decoration::Normal,
-                timestamp: None,
-            }],
-        };
-        let td = TextDisplay {
-            id: WidgetId::new(format!("{}-content", self.id.as_str())),
-            lines,
-            scroll_offset: 0,
-            auto_scroll: false,
-            max_lines: 0,
-            has_focus: false,
-            title: None,
-            show_scrollbar: false,
-        };
-        backend.draw_text_display(layout.content_bounds, &td);
-    }
-
-    /// Popup geometry: 70% of `container`, floored to a readable minimum
-    /// derived from the backend's own line height / char width (never a
-    /// hardcoded cell/pixel constant — see `docs/LESSONS.md`).
-    fn popup_rect(container: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.chrome_line_height();
-        let cw = backend.char_width();
-        let w = (container.width * 0.7).max(cw * 44.0).min(container.width);
-        let h = (container.height * 0.7)
-            .max(lh * 10.0)
-            .min(container.height);
-        let x = container.x + (container.width - w) * 0.5;
-        let y = container.y + (container.height - h) * 0.5;
-        Rect::new(x, y, w, h)
     }
 }
 
-impl Default for HelpOverlayController {
-    fn default() -> Self {
-        Self::new()
+impl Primitive for HelpOverlay {
+    type Layout = HelpOverlayLayout;
+    type Event = HelpOverlayAction;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        Primitive::paint_bleed(&self.dialog(), style)
+    }
+
+    /// The open card's own size; nothing while closed.
+    fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
+        if self.open {
+            Primitive::measure(&self.dialog(), ctx, avail)
+        } else {
+            crate::NaturalSize::NONE
+        }
+    }
+
+    /// The card centres itself in `rect`, through [`Dialog`]'s own
+    /// layout, sized from the backend's real metrics — never hardcoded
+    /// cells/pixels.
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> HelpOverlayLayout {
+        HelpOverlayLayout {
+            area: rect,
+            dialog: self
+                .open
+                .then(|| Primitive::layout(&self.dialog(), ctx, rect)),
+        }
+    }
+
+    fn paint(
+        &self,
+        layout: &HelpOverlayLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        if let Some(dialog_layout) = &layout.dialog {
+            Primitive::paint(&self.dialog(), dialog_layout, surface, env);
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &HelpOverlayLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        if let Some(dialog_layout) = &layout.dialog {
+            Primitive::paint_cells(&self.dialog(), dialog_layout, cells, env);
+        }
     }
 }
 
-/// Build the cheatsheet body: a "Reference" section from `help.notes`
-/// (when non-empty) followed by an "Actions" section from `help.actions`
-/// (when non-empty), each entry hand-aligned into columns via padded
-/// `format!` widths.
+impl Interactive for HelpOverlay {
+    type State = HelpOverlayState;
+    type Action = HelpOverlayAction;
+
+    /// One stop while open, so keys reach the card; none while closed.
+    fn focus(&self) -> FocusSpec {
+        if self.open {
+            FocusSpec::Stop
+        } else {
+            FocusSpec::None
+        }
+    }
+
+    /// Keys through [`HelpOverlay::handle_key`]; a press on the open card
+    /// is swallowed, since the card is modal.
+    fn handle(
+        &self,
+        _state: &mut HelpOverlayState,
+        event: &RoutedEvent,
+        layout: &HelpOverlayLayout,
+        cx: &mut EventCx,
+    ) -> Handled<HelpOverlayAction> {
+        match event {
+            RoutedEvent::Key(key) => self.handle_key(&key.key, &key.modifiers),
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(_),
+                local,
+                ..
+            } => match &layout.dialog {
+                Some(dialog) => {
+                    let (x, y) = (layout.area.x + local.x, layout.area.y + local.y);
+                    if dialog
+                        .layout
+                        .bounds
+                        .contains(crate::event::Point::new(x, y))
+                    {
+                        cx.request_focus(None);
+                        Handled::Consumed
+                    } else {
+                        Handled::Ignored
+                    }
+                }
+                None => Handled::Ignored,
+            },
+            _ => Handled::Ignored,
+        }
+    }
+}
+
+/// Build the cheatsheet's [`Dialog::body`] (a "Reference" header +
+/// `help.notes`, when non-empty) and its [`DialogTable`] (an "Actions"
+/// header line followed by a `"Shortcut" | "Description"` table built
+/// from `help.actions`, when non-empty).
 ///
-/// That padding is fixed-*character-count*, so it lines up exactly on a
-/// monospace TUI grid — but `quadraui::gtk::text_display` renders
-/// `TextDisplay` spans through Pango with the proportional UI font
-/// (`"Sans 11"` by default; see `gtk/backend.rs`), where two
-/// equal-character-count strings can render to different pixel widths.
-/// The accelerator/description columns are therefore ragged on GTK
-/// today. Accepted for now — it's visual-only and GTK example coverage
-/// waits on `GtkDriver` — but a real fix would render each column
-/// as its own `StyledSpan` sized from a backend-measured text width
-/// instead of character count.
-fn build_cheatsheet_lines(help: &ViewHelp) -> Vec<TextDisplayLine> {
-    let mut lines = Vec::new();
+/// The table is the "aligned two-column shortcut table" this cheatsheet
+/// renders: `Dialog`'s shared paint auto-sizes each column from the
+/// *real measured width* of its widest cell (`PaintSurface::surface_measure_text`),
+/// not a fixed character count, so the columns stay aligned under a
+/// proportional font — unlike hand-padding a `format!` width, which only
+/// lines up on a monospace grid.
+///
+/// Returns a single-line "no help available" body with no table when
+/// `help` is `None`: an open overlay is always a visible one, so a
+/// missing registration still paints something.
+fn build_help_body_and_table(help: Option<&ViewHelp>) -> (Vec<StyledText>, Option<DialogTable>) {
+    let Some(help) = help else {
+        return (
+            vec![StyledText::plain(
+                "No help available for this view. (Esc to close)",
+            )],
+            None,
+        );
+    };
 
+    let mut body = Vec::new();
     if !help.notes.is_empty() {
-        lines.push(header_line("Reference"));
+        body.push(StyledText::plain("Reference"));
         for note in &help.notes {
-            lines.push(entry_line(&note.label, None, &note.description));
+            body.push(StyledText::plain(format!(
+                "{}  —  {}",
+                note.label, note.description
+            )));
         }
     }
 
-    if !help.actions.is_empty() {
-        if !lines.is_empty() {
-            lines.push(blank_line());
+    let table = if help.actions.is_empty() {
+        None
+    } else {
+        if !body.is_empty() {
+            body.push(StyledText::plain(""));
         }
-        lines.push(header_line("Actions"));
-        for action in &help.actions {
-            lines.push(entry_line(
-                &action.label,
-                action.accelerator.as_deref(),
-                &action.description,
-            ));
-        }
-    }
+        body.push(StyledText::plain("Actions"));
+        Some(DialogTable {
+            headers: Some(vec!["Shortcut".to_string(), "Description".to_string()]),
+            rows: help
+                .actions
+                .iter()
+                .map(|action| {
+                    let shortcut = match &action.accelerator {
+                        Some(acc) => format!("{}  ({})", action.label, acc),
+                        None => action.label.clone(),
+                    };
+                    vec![shortcut, action.description.clone()]
+                })
+                .collect(),
+            column_widths: None,
+        })
+    };
 
-    lines
-}
-
-fn header_line(text: &str) -> TextDisplayLine {
-    TextDisplayLine {
-        spans: vec![StyledSpan {
-            bold: true,
-            ..StyledSpan::plain(text)
-        }],
-        decoration: Decoration::Header,
-        timestamp: None,
-    }
-}
-
-fn blank_line() -> TextDisplayLine {
-    TextDisplayLine {
-        spans: vec![StyledSpan::plain("")],
-        decoration: Decoration::Normal,
-        timestamp: None,
-    }
-}
-
-fn entry_line(label: &str, accelerator: Option<&str>, description: &str) -> TextDisplayLine {
-    let text = format!(
-        "  {:<20}{:<14}{}",
-        label,
-        accelerator.unwrap_or(""),
-        description
-    );
-    TextDisplayLine {
-        spans: vec![StyledSpan::plain(text)],
-        decoration: Decoration::Normal,
-        timestamp: None,
-    }
+    (body, table)
 }
 
 // ── Command-palette integration ─────────────────────────────────────────
 
 /// Convert registered actions into [`PaletteItem`]s for
-/// [`crate::Palette`] / [`crate::DualModePaletteController`].
+/// [`crate::Palette`] / [`crate::DualModePalette`].
 ///
 /// Each item's primary text is `"{label}  — {description}"` (bold label
 /// span + dim description span) so the description is visibly searchable
@@ -679,62 +676,79 @@ mod tests {
         assert_eq!(reg.actions_for("v"), &[action]);
     }
 
-    // ── HelpOverlayController ────────────────────────────────────────
+    // ── HelpOverlay open/close ───────────────────────────────────────
+
+    /// Feed `event` to `overlay` and write any reported action back, the
+    /// way a host drives the overlay.
+    fn drive(overlay: &mut HelpOverlay, event: &UiEvent) -> Handled<HelpOverlayAction> {
+        let handled = overlay.handle_event(event);
+        if let Handled::Event(action) = handled {
+            overlay.apply(action);
+        }
+        handled
+    }
+
+    fn overlay() -> HelpOverlay {
+        HelpOverlay::new(WidgetId::new("help-cheatsheet"))
+    }
+
+    fn opened() -> HelpOverlay {
+        HelpOverlay {
+            open: true,
+            ..overlay()
+        }
+    }
 
     #[test]
     fn starts_closed() {
-        let ctrl = HelpOverlayController::new();
-        assert!(!ctrl.is_open());
+        assert!(!overlay().open);
     }
 
     #[test]
     fn question_mark_opens_when_closed() {
-        let mut ctrl = HelpOverlayController::new();
-        let ev = ctrl.handle_event(&key_ev(Key::Char('?')));
+        let mut o = overlay();
+        let ev = drive(&mut o, &key_ev(Key::Char('?')));
         assert_eq!(ev, Handled::Event(HelpOverlayAction::Opened));
-        assert!(ctrl.is_open());
+        assert!(o.open);
     }
 
     #[test]
     fn other_keys_ignored_when_closed() {
-        let mut ctrl = HelpOverlayController::new();
-        let ev = ctrl.handle_event(&key_ev(Key::Char('x')));
+        let mut o = overlay();
+        let ev = drive(&mut o, &key_ev(Key::Char('x')));
         assert_eq!(ev, Handled::Ignored);
-        assert!(!ctrl.is_open());
+        assert!(!o.open);
     }
 
     #[test]
     fn escape_closes_when_open() {
-        let mut ctrl = HelpOverlayController::new();
-        ctrl.open_action();
-        let ev = ctrl.handle_event(&key_ev(Key::Named(NamedKey::Escape)));
+        let mut o = opened();
+        let ev = drive(&mut o, &key_ev(Key::Named(NamedKey::Escape)));
         assert_eq!(ev, Handled::Event(HelpOverlayAction::Closed));
-        assert!(!ctrl.is_open());
+        assert!(!o.open);
     }
 
     #[test]
     fn question_mark_closes_when_open() {
-        let mut ctrl = HelpOverlayController::new();
-        ctrl.open_action();
-        let ev = ctrl.handle_event(&key_ev(Key::Char('?')));
+        let mut o = opened();
+        let ev = drive(&mut o, &key_ev(Key::Char('?')));
         assert_eq!(ev, Handled::Event(HelpOverlayAction::Closed));
     }
 
     #[test]
     fn other_keys_consumed_when_open() {
-        let mut ctrl = HelpOverlayController::new();
-        ctrl.open_action();
-        let ev = ctrl.handle_event(&key_ev(Key::Char('x')));
+        let mut o = opened();
+        let ev = drive(&mut o, &key_ev(Key::Char('x')));
         assert_eq!(ev, Handled::Consumed);
-        assert!(ctrl.is_open(), "unrelated keys must not close the overlay");
+        assert!(o.open, "unrelated keys must not close the overlay");
     }
 
     #[test]
     fn ctrl_question_mark_does_not_open() {
-        let mut ctrl = HelpOverlayController::new();
-        let ev = ctrl.handle_event(&ctrl_ev(Key::Char('?')));
+        let mut o = overlay();
+        let ev = drive(&mut o, &ctrl_ev(Key::Char('?')));
         assert_eq!(ev, Handled::Ignored);
-        assert!(!ctrl.is_open());
+        assert!(!o.open);
     }
 
     // macOS delivers a Cmd-modified letter as a plain `Key::Char` with
@@ -743,61 +757,43 @@ mod tests {
     // app-level Cmd+? binding would be stolen by the overlay.
     #[test]
     fn cmd_question_mark_does_not_open() {
-        let mut ctrl = HelpOverlayController::new();
-        let ev = ctrl.handle_event(&cmd_ev(Key::Char('?')));
+        let mut o = overlay();
+        let ev = drive(&mut o, &cmd_ev(Key::Char('?')));
         assert_eq!(ev, Handled::Ignored);
-        assert!(!ctrl.is_open());
+        assert!(!o.open);
     }
 
     #[test]
-    fn toggle_flips_state() {
-        let mut ctrl = HelpOverlayController::new();
-        assert_eq!(ctrl.toggle_action(), HelpOverlayAction::Opened);
-        assert_eq!(ctrl.toggle_action(), HelpOverlayAction::Closed);
+    fn toggle_action_flips_state() {
+        let mut o = overlay();
+        assert_eq!(o.toggle_action(), HelpOverlayAction::Opened);
+        o.apply(o.toggle_action());
+        assert_eq!(o.toggle_action(), HelpOverlayAction::Closed);
     }
 
     #[test]
     fn non_key_event_consumed_when_open_ignored_when_closed() {
-        let mut ctrl = HelpOverlayController::new();
         let mouse = UiEvent::MouseDown {
             widget: None,
             button: crate::MouseButton::Left,
             position: crate::Point::new(0.0, 0.0),
             modifiers: Modifiers::default(),
         };
-        assert_eq!(ctrl.handle_event(&mouse), Handled::Ignored);
-        ctrl.open_action();
-        assert_eq!(ctrl.handle_event(&mouse), Handled::Consumed);
+        assert_eq!(overlay().handle_event(&mouse), Handled::Ignored);
+        assert_eq!(opened().handle_event(&mouse), Handled::Consumed);
     }
 
-    #[test]
-    #[allow(deprecated)] // covers the `handle`/`open`/`close`/`toggle` shims kept for pre-`Handled` callers.
-    fn deprecated_methods_still_adapt_to_help_overlay_event() {
-        let mut ctrl = HelpOverlayController::new();
-        assert_eq!(ctrl.open(), HelpOverlayEvent::Opened);
-        assert_eq!(
-            ctrl.handle(&key_ev(Key::Char('x'))),
-            HelpOverlayEvent::Consumed
-        );
-        assert_eq!(ctrl.close(), HelpOverlayEvent::Closed);
-        assert_eq!(ctrl.toggle(), HelpOverlayEvent::Opened);
-        assert_eq!(
-            ctrl.handle(&key_ev(Key::Named(NamedKey::Escape))),
-            HelpOverlayEvent::Closed
-        );
-    }
-
-    // ── build_cheatsheet_lines ────────────────────────────────────────
+    // ── build_help_body_and_table ──────────────────────────────────────
 
     #[test]
-    fn cheatsheet_lines_include_notes_and_actions() {
+    fn help_body_and_table_include_notes_and_actions() {
         let help = ViewHelp::new("Explorer")
             .with_notes(vec![HelpNote::new("●", "modified file")])
             .with_actions(vec![
                 HelpAction::new("a.open", "Open", "Open the file").with_accelerator("Enter")
             ]);
-        let lines = build_cheatsheet_lines(&help);
-        let joined: String = lines
+        let (body, table) = build_help_body_and_table(Some(&help));
+        let joined: String = body
             .iter()
             .flat_map(|l| l.spans.iter().map(|s| s.text.as_str()))
             .collect::<Vec<_>>()
@@ -805,15 +801,32 @@ mod tests {
         assert!(joined.contains("Reference"));
         assert!(joined.contains("modified file"));
         assert!(joined.contains("Actions"));
-        assert!(joined.contains("Open"));
-        assert!(joined.contains("Open the file"));
-        assert!(joined.contains("Enter"));
+
+        let table = table.expect("actions should produce a shortcut table");
+        assert_eq!(
+            table.headers,
+            Some(vec!["Shortcut".to_string(), "Description".to_string()])
+        );
+        assert_eq!(table.rows.len(), 1);
+        assert!(table.rows[0][0].contains("Open"));
+        assert!(table.rows[0][0].contains("Enter"));
+        assert!(table.rows[0][1].contains("Open the file"));
     }
 
     #[test]
-    fn cheatsheet_lines_empty_for_empty_help() {
+    fn help_body_and_table_empty_for_empty_help() {
         let help = ViewHelp::new("Empty");
-        assert!(build_cheatsheet_lines(&help).is_empty());
+        let (body, table) = build_help_body_and_table(Some(&help));
+        assert!(body.is_empty());
+        assert!(table.is_none());
+    }
+
+    #[test]
+    fn help_body_and_table_none_help_shows_fallback() {
+        let (body, table) = build_help_body_and_table(None);
+        assert_eq!(body.len(), 1);
+        assert!(body[0].spans[0].text.contains("No help available"));
+        assert!(table.is_none());
     }
 
     // ── help_actions_to_palette_items ─────────────────────────────────

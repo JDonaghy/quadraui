@@ -1,8 +1,8 @@
-//! Backend-agnostic app code for the `FilePickerController` demo
+//! Backend-agnostic app code for the `FilePicker` demo
 //! ([`tui_file_picker`] / [`gtk_file_picker`]).
 //!
 //! [`FilePickerApp`] demonstrates a self-contained `AppLogic` that:
-//! - Opens the `FilePickerController` in [`FilePickerMode::Open`] on
+//! - Opens the `FilePicker` in [`FilePickerMode::Open`] on
 //!   startup (rooted at `env::current_dir()`).
 //! - Shows the picker as a centred palette modal.
 //! - Confirms a selection (`Enter` on a file) and displays the chosen
@@ -23,16 +23,16 @@
 //! - `s` — reopen in Save mode.
 //! - `q` / `Esc` — quit.
 
+use quadraui::DrawsPrimitives;
 use std::path::PathBuf;
 
 use quadraui::{
-    AppLogic, Backend, Color, FilePickerController, FilePickerMode, Handled, InteractionState, Key,
-    NamedKey, PathPickerAction, Reaction, Rect, StatusBar, StatusBarSegment, UiEvent, WidgetId,
-    PALETTE_CHROME_ROWS,
+    AppLogic, Backend, Color, FilePicker, FilePickerMode, Handled, Key, NamedKey, PathPickerAction,
+    Reaction, Rect, StatusBar, StatusBarSegment, UiEvent, WidgetId, PALETTE_CHROME_ROWS,
 };
 
 pub struct FilePickerApp {
-    picker: Option<FilePickerController>,
+    picker: Option<FilePicker>,
     confirmed_path: Option<PathBuf>,
     status: String,
     root: PathBuf,
@@ -49,7 +49,7 @@ impl FilePickerApp {
     /// the checkout happens to sit under.
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        let picker = FilePickerController::new(FilePickerMode::Open, root.clone(), vec![]);
+        let picker = FilePicker::new(FilePickerMode::Open, root.clone(), vec![]);
         Self {
             picker: Some(picker),
             confirmed_path: None,
@@ -111,11 +111,11 @@ impl AppLogic for FilePickerApp {
         let bar_h = lh * 1.5;
         let bar_rect = Rect::new(0.0, vp.height - bar_h, vp.width, bar_h);
         let bar = self.status_bar();
-        let _ = backend.draw_status_bar_interactive(bar_rect, &bar, &InteractionState::new());
+        let _ = backend.draw_dyn(bar_rect, &bar, &());
 
         if let Some(ref picker) = self.picker {
             let popup_rect = Self::popup_rect(backend);
-            picker.render(popup_rect, backend);
+            let _ = backend.draw_dyn(popup_rect, picker, &());
         }
     }
 
@@ -149,6 +149,10 @@ impl AppLogic for FilePickerApp {
                     self.picker = None;
                     return Reaction::Redraw;
                 }
+                Handled::Event(change) => {
+                    picker.apply(&change, visible_rows);
+                    return Reaction::Redraw;
+                }
                 Handled::Consumed => return Reaction::Redraw,
                 Handled::Ignored => {}
             }
@@ -158,7 +162,7 @@ impl AppLogic for FilePickerApp {
                     return Reaction::Exit;
                 }
                 Key::Char('o') => {
-                    self.picker = Some(FilePickerController::new(
+                    self.picker = Some(FilePicker::new(
                         FilePickerMode::Open,
                         self.root.clone(),
                         vec![],
@@ -168,7 +172,7 @@ impl AppLogic for FilePickerApp {
                 }
                 Key::Char('s') => {
                     self.picker = Some(
-                        FilePickerController::new(FilePickerMode::Save, self.root.clone(), vec![])
+                        FilePicker::new(FilePickerMode::Save, self.root.clone(), vec![])
                             .with_initial_filename("untitled.txt"),
                     );
                     self.status = "Save File picker — type a name and press Enter".into();

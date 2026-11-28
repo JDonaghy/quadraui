@@ -20,8 +20,8 @@
 //! The runner uses a **single-DrawingArea** model: one DA, one
 //! `set_draw_func`, one `app.render(backend, AreaId::default())` per
 //! redraw. Zone routing (sidebar, main, status bar, etc.) is handled
-//! entirely by `AppShell::compute_layout` + `FrameHitMap` hit-testing
-//! — not by multiple GTK DAs.
+//! entirely by `ShellView::compute_layout`'s resolved rects, which the
+//! app hit-tests directly — not by multiple GTK DAs.
 //!
 //! This was a deliberate decision. All vimcode paint paths
 //! already go through quadraui primitives, so per-zone
@@ -71,10 +71,9 @@
 //!   operator-run wrapper uses Xvfb.
 //!
 //! Any assertion failure is printed to stderr and flips [`run`]'s return
-//! value to [`std::process::ExitCode::FAILURE`], overriding GLib's own
-//! exit code — see the end of [`run`]. Disabled (zero runtime cost)
-//! unless `QUADRAUI_GTK_SMOKE_MS` is set, so ordinary interactive
-//! launches are unaffected.
+//! value to `Err(RunError::Code(..))`, overriding GLib's own exit code
+//! (see the end of [`run`]). Disabled — zero runtime cost — unless
+//! `QUADRAUI_GTK_SMOKE_MS` is set, so interactive launches are unaffected.
 //!
 //! The size/text assertion *logic* is unit-tested below with no display
 //! required.
@@ -158,6 +157,8 @@ use super::events::{
     gdk_scroll_to_uievent_with_direction, gtk_drop_to_uievent, gtk_open_to_uievent,
 };
 use crate::backend::Backend;
+#[cfg(feature = "control")]
+use crate::control::{self, ControlHandle};
 use crate::desktop::{smoke_clipboard_round_trip_ok, smoke_size_ok, SmokeConfig};
 use crate::dispatch::route_pointer;
 use crate::runner::{AppLogic, Reaction};
@@ -167,7 +168,7 @@ use crate::runtime::{self, ReactionSink, RESIZE_SETTLE};
 // module — keeps working unchanged after the type moved to
 // `crate::runtime`.
 pub(crate) use crate::runtime::EventOutcome;
-use crate::{ButtonMask, Key, Modifiers, MouseButton, Point, UiEvent};
+use crate::{ButtonMask, Key, Modifiers, MouseButton, Point, RunError, SystemTheme, UiEvent};
 
 /// Default window size, in DIPs. Matches the `ApplicationWindow`
 /// builder's `default_width`/`default_height` below. Also used to seed
@@ -217,7 +218,8 @@ const SMOKE_PASTE_VAR: &str = "QUADRAUI_GTK_SMOKE_PASTE";
 /// use quadraui::gtk::RunConfig;
 ///
 /// let config = RunConfig::new("io.github.jdonaghy.kubeui-gtk", "kubeui");
-/// quadraui::gtk::run_with(MyApp, config);
+/// quadraui::gtk::run_with(MyApp, config)?;
+/// # Ok::<(), quadraui::RunError>(())
 /// ```
 ///
 /// ## Downstream impact (CLAUDE.md rule 8): `single_instance` field
@@ -340,18 +342,18 @@ impl Default for RunConfig {
 /// loop polls the queue and dispatches via
 /// [`AppLogic::handle`][crate::AppLogic::handle].
 ///
-/// Returns [`std::process::ExitCode`] so apps can `fn main() ->
-/// std::process::ExitCode { quadraui::gtk::run(app) }` without
-/// translating between `glib::ExitCode` and the stdlib type. Mirrors
-/// the ergonomic shape of `quadraui::tui::run` (which returns
-/// `std::io::Result<()>` so apps' `main` is similarly trivial).
-pub fn run<A: AppLogic + 'static>(app: A) -> std::process::ExitCode {
+/// Returns `Result<(), RunError>` so an app's `main` stays a one-liner
+/// (`fn main() -> Result<(), quadraui::RunError>`), mirroring
+/// `quadraui::tui::run`. A non-success GLib exit code — or a headless
+/// `QUADRAUI_GTK_SMOKE_MS` self-check failure — surfaces as
+/// [`RunError::Code`], the bare-code variant this backend falls back to.
+pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), RunError> {
     run_with(app, RunConfig::default())
 }
 
 /// Same as [`run`], but with a caller-supplied [`RunConfig`] (app id +
 /// window title) instead of the generic quadraui defaults.
-pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::process::ExitCode {
+pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), RunError> {
     let app = Rc::new(RefCell::new(app));
     let backend = Rc::new(RefCell::new(GtkBackend::new()));
     // `None` unless `QUADRAUI_GTK_SMOKE_MS` is set —
@@ -398,6 +400,12 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::proces
                 backend.clone(),
                 smoke.clone(),
                 smoke_failed.clone(),
+                // `run`/`run_with` own the process end to end and return
+                // nothing a caller could later attach a control channel
+                // to — mirrors `tui::run`/`run_with`, which likewise never
+                // call `TuiRunner::attach_control`. `GtkRunner::new_with`
+                // below is the one path that threads a real slot through.
+                ControlSlot::default(),
                 title.clone(),
                 icon_name.clone(),
             );
@@ -432,6 +440,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::proces
                     backend.clone(),
                     smoke.clone(),
                     smoke_failed.clone(),
+                    ControlSlot::default(),
                     title.clone(),
                     icon_name.clone(),
                 );
@@ -459,9 +468,10 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::proces
     // `xvfb-run` caller sees a non-zero status even though the app itself
     // exited "cleanly" (a closed window, not a crash).
     if smoke_failed.get() {
-        return std::process::ExitCode::FAILURE;
+        return Err(RunError::Code(glib::ExitCode::FAILURE.get()));
     }
-    std::process::ExitCode::from(glib_code)
+    let code = glib_code.get();
+    (code == 0).then_some(()).ok_or(RunError::Code(code))
 }
 
 pub use crate::runner::StepOutcome;
@@ -538,6 +548,17 @@ pub struct GtkRunner {
     /// doc for why a caller needs this rather than reaching `backend`
     /// directly the way [`crate::tui::TuiRunner::backend`] does.
     waker: Arc<dyn Fn(crate::UserPayload) + Send + Sync>,
+    /// See [`ControlSlot`]. Filled by [`Self::attach_control`]; serviced by
+    /// [`setup_event_drain`]'s idle-tick closure on every GLib main-context
+    /// iteration, the same cadence `app.tick` already runs on — not by
+    /// `Self::step`/`Self::pump` directly, since this runner holds no
+    /// direct reference to `app`/`backend` to service it against. Without
+    /// the `control` feature this is `()` — kept as a field and not
+    /// dropped at the end of `Self::new_with` so `activate`'s signature
+    /// doesn't need a second, `cfg`-gated shape; unread in that
+    /// configuration since nothing can ever attach to it.
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    control_slot: ControlSlot,
 }
 
 /// Best-effort check for whether a GTK display is currently reachable,
@@ -649,12 +670,15 @@ impl GtkRunner {
         // [`Self::waker`]'s own doc for why a caller needs this.
         let waker = backend.borrow().waker();
 
+        let control_slot = ControlSlot::default();
+
         activate(
             &gapp,
             app,
             backend,
             smoke,
             smoke_failed,
+            control_slot.clone(),
             config.title,
             config.icon_name,
         );
@@ -664,7 +688,28 @@ impl GtkRunner {
             context: glib::MainContext::default(),
             smoke_failed: smoke_failed_handle,
             waker,
+            control_slot,
         }
+    }
+
+    /// Attach a backend-neutral control channel (see [`crate::control`]'s
+    /// module doc) to this runner, returning the cloneable
+    /// [`ControlHandle`] a thread that does not own this event loop uses
+    /// to drive it — snapshot the current [`crate::A11yTree`], route an
+    /// assistive-technology-style action against it, or synthesize key
+    /// input through the same pipeline real keyboard/pointer input goes
+    /// through (see [`control_dispatch`]'s doc). Serviced on every GLib
+    /// main-context iteration by the idle-tick closure
+    /// [`setup_event_drain`] already installs — the GTK counterpart of
+    /// [`crate::tui::run::TuiRunner::attach_control`], serviced there once
+    /// per `step`/`pump` instead. Replaces any previously attached
+    /// channel — only the most recently attached one is serviced.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn attach_control(&mut self) -> ControlHandle {
+        let (handle, port) = control::channel(self.waker.clone());
+        *self.control_slot.port.borrow_mut() = Some(port);
+        handle
     }
 
     /// Whether the app's window is still open — see the type-level doc's
@@ -684,15 +729,14 @@ impl GtkRunner {
 
     /// Whether headless smoke mode (`QUADRAUI_GTK_SMOKE_MS`) detected a
     /// failure — a tiny-window regression or a clipboard round-trip
-    /// mismatch, set by `schedule_smoke_check`. Mirrors `run_with`'s own
-    /// post-`gapp.run()` `smoke_failed.get()` check. [`run`]/[`run_with`]
-    /// fold this into their returned `std::process::ExitCode` automatically,
-    /// but `step`/`pump` return a [`StepOutcome`] with no room for a failure
-    /// signal, so an embedding host must poll this explicitly once the runner
-    /// reaches [`StepOutcome::Exited`] (headless smoke mode always forces the
-    /// window closed after `QUADRAUI_GTK_SMOKE_MS`, so `Exited` is guaranteed
-    /// to arrive) and set its own process exit code from it — see
-    /// `examples/gtk_embedded.rs` for the pairing with `scripts/gtk_smoke.sh`.
+    /// mismatch, set by `schedule_smoke_check`. `run_with` folds it into
+    /// [`run`]/[`run_with`]'s returned `Result<(), RunError>`, but
+    /// `step`/`pump` return a [`StepOutcome`] with no room for a failure
+    /// signal, so an embedding host must poll this once the runner reaches
+    /// [`StepOutcome::Exited`] (smoke mode always forces the window closed
+    /// after `QUADRAUI_GTK_SMOKE_MS`, so `Exited` is guaranteed to arrive)
+    /// and set its own exit code from it — see `examples/gtk_embedded.rs`
+    /// paired with `scripts/gtk_smoke.sh`.
     pub fn smoke_failed(&self) -> bool {
         self.smoke_failed.get()
     }
@@ -861,12 +905,101 @@ fn activate_macos_process() {
 #[cfg(not(target_os = "macos"))]
 fn activate_macos_process() {}
 
+/// Schedules a one-shot check, [`MACOS_SESSION_HINT_DELAY`] after the first
+/// window is presented, for whether [`activate_macos_process`] actually
+/// landed: the window opens behind other windows, there is no Dock icon,
+/// and keystrokes keep landing in the launching terminal, with nothing
+/// printed anywhere. See [`crate::macos_session_hint`]'s module doc for
+/// the diagnosis and the one confirmed trigger.
+///
+/// A fixed delay, not a poll loop: like `macos::run`'s own
+/// `QuadraAppDelegate::schedule_session_hint_check` (same delay,
+/// same reasoning), this is diagnosing a condition that's either true
+/// moments after launch or stays true for the process's whole life, so
+/// one sample is enough.
+///
+/// A `glib::source::timeout_add_local_once` for the delay — mirrors this
+/// file's other one-shot deferrals (`GtkRunner::pump`'s bounded wait,
+/// `setup_resize_controller`'s settle timer) rather than a bespoke
+/// `std::thread::sleep`, which would block the only GTK main-loop thread.
+///
+/// No-op when [`crate::macos_session_hint::session_hint_disabled`] —
+/// set by a headless build/test lane so it stays quiet about a condition
+/// that's expected there, not a regression.
+#[cfg(target_os = "macos")]
+fn schedule_macos_session_hint_check() {
+    if crate::macos_session_hint::session_hint_disabled() {
+        return;
+    }
+    glib::source::timeout_add_local_once(MACOS_SESSION_HINT_DELAY, run_macos_session_hint_check);
+}
+
+/// Backing logic for [`schedule_macos_session_hint_check`]'s timer: reads
+/// `NSApp.isActive()`/`keyWindow()`, consults
+/// [`crate::macos_session_hint::activation_hint`], and `eprintln!`s the
+/// result.
+///
+/// `print_stderr` is denied crate-wide (see `lib.rs`'s module doc) so a
+/// stray print from library code never corrupts a host's live TUI screen
+/// — but here `eprintln!` reaches the terminal that launched this
+/// binary, straight to the person sitting at it: the exact "human
+/// running a tool directly" case that deny's doc carves out.
+#[cfg(target_os = "macos")]
+#[allow(clippy::print_stderr)]
+fn run_macos_session_hint_check() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        // Mirrors `activate_macos_process`'s own guard — this timer only
+        // ever fires on GTK's main thread in practice.
+        return;
+    };
+    let ns_app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let is_active = ns_app.isActive();
+    let has_key_window = ns_app.keyWindow().is_some();
+    let tmux = std::env::var("TMUX").ok();
+    if let Some(hint) =
+        crate::macos_session_hint::activation_hint(is_active, has_key_window, tmux.as_deref())
+    {
+        eprintln!("{hint}");
+    }
+}
+
+/// Non-macOS targets: no AppKit to check against. See the
+/// `#[cfg(target_os = "macos")]` sibling above for the real implementation.
+#[cfg(not(target_os = "macos"))]
+fn schedule_macos_session_hint_check() {}
+
+/// See [`schedule_macos_session_hint_check`]'s doc.
+#[cfg(target_os = "macos")]
+const MACOS_SESSION_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Shared slot a [`control::ControlPort`] gets dropped into once attached
+/// (see [`GtkRunner::attach_control`]), and the one [`setup_event_drain`]'s
+/// idle-tick closure checks on every iteration to service it — see that
+/// function's doc for why servicing happens there rather than in
+/// `GtkRunner::step`/`pump` directly. An `Rc<RefCell<_>>`-backed field
+/// rather than a plain one on `activate`'s caller because `activate`
+/// consumes `app`/`backend` into its own closures before returning, so
+/// there is no struct left for a caller to reach into afterwards; this is
+/// the one piece of that state `GtkRunner` keeps a handle to. Always
+/// constructible (not only when the `control` feature is on) so
+/// `activate`'s signature doesn't need a second, `cfg`-gated shape — a
+/// `GtkRunner` built via [`run`]/[`run_with`] simply never has anything
+/// attach to it, and without the feature this is a zero-field struct with
+/// nothing to hold.
+#[derive(Clone, Default)]
+struct ControlSlot {
+    #[cfg(feature = "control")]
+    port: Rc<RefCell<Option<control::ControlPort>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn activate<A: AppLogic + 'static>(
     gapp: &Application,
     app: Rc<RefCell<A>>,
     backend: Rc<RefCell<GtkBackend>>,
     smoke: Option<SmokeConfig>,
     smoke_failed: Rc<Cell<bool>>,
+    control_slot: ControlSlot,
     title: String,
     icon_name: Option<String>,
 ) {
@@ -985,9 +1118,18 @@ fn activate<A: AppLogic + 'static>(
     setup_scroll_controller(&da, &window, &app, &backend, &pump_depth, &cursor_pos);
     setup_resize_controller(&da, &window, &app, &backend, &pump_depth);
     setup_hidpi_controller(&da, &window, &app, &backend, &pump_depth);
+    setup_system_theme_controller(&da, &window, &app, &backend, &pump_depth);
     setup_file_drop_controller(&da, &window, &app, &backend, &pump_depth);
     setup_close_request(&window, &da, &app, &backend, &pump_depth, &events_handle);
-    setup_event_drain(&da, &window, &app, &backend, &pump_depth, &events_handle);
+    setup_event_drain(
+        &da,
+        &window,
+        &app,
+        &backend,
+        &pump_depth,
+        &events_handle,
+        control_slot,
+    );
     setup_caret_blink(&da, &backend);
 
     window.present();
@@ -995,6 +1137,9 @@ fn activate<A: AppLogic + 'static>(
     // `activate_macos_process`'s doc for why `present()` alone isn't
     // enough and what the two AppKit calls do.
     activate_macos_process();
+    // ...and schedule the delayed check for whether that actually
+    // worked — see `schedule_macos_session_hint_check`'s doc.
+    schedule_macos_session_hint_check();
     // Grab focus only after `present()` realizes/maps the window —
     // calling this any earlier is a well-documented GTK4 foot-gun (the
     // widget isn't part of a mapped surface yet, so the focus request can
@@ -1584,6 +1729,172 @@ fn setup_hidpi_controller<A: AppLogic + 'static>(
     });
 }
 
+/// Wires the OS light/dark theme flip to [`UiEvent::SystemThemeChanged`].
+///
+/// Two independent producers feed the same dedup cell (`last_theme`):
+///
+/// 1. `gtk4::Settings`' own `notify::gtk-application-prefer-dark-theme` —
+///    fires directly from GTK on every desktop that bridges the OS
+///    preference into its own settings store (GNOME's GSettings schema,
+///    chiefly), with no D-Bus round trip needed.
+/// 2. [`setup_portal_theme_watcher`] — a best-effort watch on the
+///    `org.freedesktop.portal.Settings` `SettingChanged` signal, for
+///    desktops that only speak the xdg-desktop-portal colour-scheme
+///    preference with no GTK-side bridge.
+///
+/// Either can fire alone for a given flip, or both (duplicate) for the
+/// same one; [`crate::gtk::backend::system_theme_change_event`] (shared by
+/// both) folds that down to exactly one dispatch per actual change.
+///
+/// The `gtk4::is_initialized_main_thread()` guard below is the same
+/// defensive check `gtk/backend.rs` and `gtk/services.rs` use before
+/// touching display-bound GTK state; this function is only ever called
+/// from `activate`, where GTK is already initialised, so it's a no-op
+/// in practice.
+fn setup_system_theme_controller<A: AppLogic + 'static>(
+    da: &DrawingArea,
+    window: &ApplicationWindow,
+    app: &Rc<RefCell<A>>,
+    backend: &Rc<RefCell<GtkBackend>>,
+    pump_depth: &crate::desktop::ModalPumpDepth,
+) {
+    if !gtk4::is_initialized_main_thread() {
+        return;
+    }
+    let settings = gtk4::Settings::for_display(&gtk4::prelude::WidgetExt::display(window));
+
+    // Shared between both producers — see this function's doc.
+    let last_theme: Rc<Cell<Option<SystemTheme>>> = Rc::new(Cell::new(None));
+
+    // Best-effort; `None` on any host with no session bus or no portal
+    // `Settings` object running (headless CI, a desktop with no
+    // xdg-desktop-portal backend installed) — the primary `GtkSettings`
+    // notify below still covers those hosts on its own.
+    let portal_subscription =
+        setup_portal_theme_watcher(da, window, app, backend, pump_depth, &last_theme);
+
+    let backend = backend.clone();
+    let app = app.clone();
+    let da = da.clone();
+    let window = window.clone();
+    let pump_depth = pump_depth.clone();
+    settings.connect_gtk_application_prefer_dark_theme_notify(move |_settings| {
+        // Captured only to keep `setup_portal_theme_watcher`'s
+        // `SignalSubscription` alive for as long as this closure (and thus
+        // `settings`, the process-wide default/display `Settings`
+        // singleton) is — see `setup_system_theme_controller`'s doc.
+        // Never read otherwise.
+        let _portal_subscription_keep_alive = &portal_subscription;
+
+        if pump_depth.is_pumping() {
+            return;
+        }
+        // `try_borrow`, not `borrow`: degrade instead of panicking on a
+        // double borrow, the same re-entrancy backstop every other
+        // recurring source in this module uses (see `setup_caret_blink`).
+        let Some(current) = backend
+            .try_borrow()
+            .ok()
+            .and_then(|b| b.services().system_theme().ok())
+        else {
+            return;
+        };
+        let Some(event) = crate::gtk::backend::system_theme_change_event(last_theme.get(), current)
+        else {
+            return;
+        };
+        last_theme.set(Some(current));
+        let Some(outcome) = try_dispatch(&backend, &app, event) else {
+            return;
+        };
+        apply_event_outcome(outcome, &backend.borrow(), &da, &window);
+    });
+}
+
+/// Best-effort watch on the `org.freedesktop.portal.Settings`
+/// `SettingChanged` signal's `org.freedesktop.appearance` / `color-scheme`
+/// key — see [`setup_system_theme_controller`]'s doc for why this exists
+/// alongside the `GtkSettings` notify rather than instead of it.
+///
+/// Returns `None` (no-op) when the session bus or the portal `Settings`
+/// object isn't reachable — a missing portal is the common case on a
+/// headless host and on desktops that don't ship one at all, not an
+/// error. The returned subscription must be kept alive by the caller
+/// (dropping it unsubscribes immediately, per
+/// [`gtk4::gio::SignalSubscription`]'s own doc).
+fn setup_portal_theme_watcher<A: AppLogic + 'static>(
+    da: &DrawingArea,
+    window: &ApplicationWindow,
+    app: &Rc<RefCell<A>>,
+    backend: &Rc<RefCell<GtkBackend>>,
+    pump_depth: &crate::desktop::ModalPumpDepth,
+    last_theme: &Rc<Cell<Option<SystemTheme>>>,
+) -> Option<gtk4::gio::SignalSubscription> {
+    let connection =
+        gtk4::gio::bus_get_sync(gtk4::gio::BusType::Session, gtk4::gio::Cancellable::NONE).ok()?;
+    let backend = backend.clone();
+    let app = app.clone();
+    let da = da.clone();
+    let window = window.clone();
+    let pump_depth = pump_depth.clone();
+    let last_theme = last_theme.clone();
+    Some(connection.subscribe_to_signal(
+        None,
+        Some("org.freedesktop.portal.Settings"),
+        Some("SettingChanged"),
+        Some("/org/freedesktop/portal/desktop"),
+        None,
+        gtk4::gio::DBusSignalFlags::NONE,
+        move |signal| {
+            if pump_depth.is_pumping() {
+                return;
+            }
+            // `SettingChanged`'s payload is `(namespace: s, key: s, value: v)`
+            // per the portal spec; anything else (a malformed/future-shaped
+            // signal) is silently ignored rather than panicking.
+            let Some((namespace, key, value)) =
+                signal.parameters.get::<(String, String, glib::Variant)>()
+            else {
+                return;
+            };
+            if namespace != "org.freedesktop.appearance" || key != "color-scheme" {
+                return;
+            }
+            let Some(raw) = value.get::<u32>() else {
+                return;
+            };
+            let Some(dark) = crate::gtk::backend::portal_color_scheme_dark(raw) else {
+                return;
+            };
+            // Re-read the rest of the snapshot (`accent`/`high_contrast`/
+            // `reduce_motion`) from `GtkSettings` — only `dark` travels in
+            // this signal — and override it with the portal's own value,
+            // which may be ahead of whatever `GtkSettings` itself reports
+            // on a desktop with no GTK-side settings bridge (exactly the
+            // gap this watcher covers). `try_borrow`, not `borrow` — see
+            // `setup_system_theme_controller`'s matching comment.
+            let Some(mut current) = backend
+                .try_borrow()
+                .ok()
+                .and_then(|b| b.services().system_theme().ok())
+            else {
+                return;
+            };
+            current.dark = dark;
+            let Some(event) =
+                crate::gtk::backend::system_theme_change_event(last_theme.get(), current)
+            else {
+                return;
+            };
+            last_theme.set(Some(current));
+            let Some(outcome) = try_dispatch(&backend, &app, event) else {
+                return;
+            };
+            apply_event_outcome(outcome, &backend.borrow(), &da, &window);
+        },
+    ))
+}
+
 /// Installs the recurring `glib::timeout_add_local` that drives
 /// `backend`'s [`crate::caret_blink::CaretBlinkState`] — the GTK-specific
 /// timer mechanism [`crate::caret_blink`]'s module doc prescribes for this
@@ -1728,9 +2039,13 @@ fn setup_close_request<A: AppLogic + 'static>(
     });
 }
 
-/// Wires the low-rate idle drain of the backend's event queue, plus the
-/// periodic `AppLogic::tick` call. Signal handlers dispatch synchronously
-/// through `app.handle`; the backend's queue is drained here on idle.
+/// Wires the low-rate idle drain of the backend's event queue, the
+/// periodic `AppLogic::tick` call, and — once per iteration, right after
+/// `tick` — servicing whatever [`control::ControlPort`] is attached via
+/// [`GtkRunner::attach_control`] (see [`ControlSlot`]'s doc for why this
+/// closure, rather than `GtkRunner::step`/`pump`, is where that happens).
+/// Signal handlers dispatch synchronously through `app.handle`; the
+/// backend's queue is drained here on idle.
 fn setup_event_drain<A: AppLogic + 'static>(
     da: &DrawingArea,
     window: &ApplicationWindow,
@@ -1738,6 +2053,7 @@ fn setup_event_drain<A: AppLogic + 'static>(
     backend: &Rc<RefCell<GtkBackend>>,
     pump_depth: &crate::desktop::ModalPumpDepth,
     events_handle: &Rc<RefCell<std::collections::VecDeque<UiEvent>>>,
+    control_slot: ControlSlot,
 ) {
     let drain_da = da.clone();
     let drain_window = window.clone();
@@ -1745,6 +2061,8 @@ fn setup_event_drain<A: AppLogic + 'static>(
     let drain_backend = backend.clone();
     let drain_pump_depth = pump_depth.clone();
     let drain_events_handle = events_handle.clone();
+    #[cfg_attr(not(feature = "control"), allow(unused_variables))]
+    let drain_control_slot = control_slot;
     let drain_and_tick: Rc<dyn Fn()> = Rc::new(move || {
         // This is the callback that produces re-entrancy: a file dialog's
         // nested `pump_until_ready` loop (invoked from `app.handle`, while
@@ -1792,6 +2110,27 @@ fn setup_event_drain<A: AppLogic + 'static>(
                 &drain_da,
                 &drain_window,
             );
+        }
+
+        // Service whatever a background thread queued via
+        // `GtkRunner::attach_control`'s `ControlHandle` since the last
+        // iteration — snapshot/act/key/type requests dispatch through
+        // `control_dispatch`, the same `dispatch_event` funnel every
+        // native signal closure above routes through, so their `Reaction`
+        // is applied the same way the tick's is just above. Degrades
+        // instead of panicking if `backend`/`app` are already borrowed;
+        // the next idle tick (or the next `waker()` call, which a
+        // `ControlHandle::send` already triggers) picks up the request.
+        #[cfg(feature = "control")]
+        if let Some(port) = drain_control_slot.port.borrow().as_ref() {
+            if let Some((mut backend_mut, mut app_mut)) =
+                try_borrow_both(&drain_backend, &drain_app)
+            {
+                let reaction = port.service(&mut *app_mut, &mut *backend_mut, control_dispatch);
+                drop(backend_mut);
+                drop(app_mut);
+                apply_reaction(reaction, &drain_backend.borrow(), &drain_da, &drain_window);
+            }
         }
     });
 
@@ -2017,7 +2356,7 @@ pub(crate) fn render_frame<A: AppLogic>(
     // app-configurable via `Backend::set_editor_font`
     // (`ShellConfig::with_editor_font` for `ShellApp` consumers). Read
     // fresh every frame so a runtime font change takes effect on the
-    // next repaint. Monospace is required because `draw_editor`'s
+    // next repaint. Monospace is required because the editor's
     // scroll formula (`scroll_left * char_width`) assumes uniform glyph
     // width; the untouched default resolves to the fontconfig monospace
     // alias (DejaVu Sans Mono, JetBrains Mono, etc).
@@ -2054,8 +2393,8 @@ pub(crate) fn render_frame<A: AppLogic>(
     backend.set_current_line_height(line_h);
     backend.set_current_char_width(char_w);
     // `ui_font` is set once per app at setup; don't re-seed it every frame.
-    // However, its *advance* needs re-deriving every frame for
-    // `Backend::list_char_width()`, so `set_ui_font` takes effect on the
+    // However, its *advance* needs re-deriving every frame for chrome
+    // measurement, so `set_ui_font` takes effect on the
     // next repaint the same way `set_editor_font` does for `char_width()`.
     backend.refresh_chrome_char_width(&layout);
 
@@ -2076,18 +2415,16 @@ pub(crate) fn render_frame<A: AppLogic>(
     // tab stops before entering the frame scope.
     let focus_ring_rect = runtime::focused_stop_rect(backend, app, A::AreaId::default());
     backend.enter_frame_scope(cr, &layout, |b| {
-        // Single-area runner: pass the default `AreaId`.
         app.render(b, A::AreaId::default());
         // After app.render: paint the focus-ring convention.
         if let Some(rect) = focus_ring_rect {
             b.draw_focus_ring(rect);
         }
+        // Then the selection highlight over the rendered content, and
+        // open popups above everything.
+        b.apply_selection_highlight(cr);
+        crate::popup::paint_open_popups(b);
     });
-
-    // After app.render: overlay selection highlight on top of the
-    // rendered content (mirrors TUI's apply_selection_highlight call in
-    // the terminal.draw closure).
-    backend.apply_selection_highlight(cr);
 
     backend.end_frame();
 }
@@ -2129,6 +2466,34 @@ pub(crate) fn dispatch_event<A: AppLogic>(
         backend.note_caret_activity(std::time::Instant::now());
     }
     crate::runtime::preprocess_event(event, backend, app)
+}
+
+/// The dispatch callback [`control::ControlPort::service`] runs for every
+/// [`UiEvent`] a `ControlRequest` synthesizes — the same funnel
+/// [`crate::gtk::testing::GtkDriver::dispatch`] runs for a scripted test
+/// event, [`dispatch_event`] above. This is what makes
+/// `ControlHandle::key`/`type_text` behave like real keyboard input on
+/// GTK — Tab focus cycling, declared accelerators, Ctrl-C/V/A — instead
+/// of a direct `AppLogic::handle` call that bypasses all of it.
+///
+/// Unlike [`crate::tui::run::control_dispatch`], there is no extra
+/// backend-translation stage to run first: GTK's mouse-routing
+/// (`route_pointer`) and double-click folding happen inside each native
+/// signal closure *before* it calls `dispatch_event`, not as a shared
+/// step every event re-enters — and no `ControlRequest` variant
+/// synthesizes a raw `MouseDown`/`MouseMoved`/`MouseUp` that would need
+/// it (`Key`/`Type` synthesize `KeyPressed`; `Act`'s routed events are
+/// already app-level, via `crate::a11y::route_action`). `dispatch_event`
+/// alone is therefore the complete pipeline, exactly as
+/// [`crate::gtk::testing::GtkDriver::dispatch`] already proves for
+/// scripted key input.
+#[cfg(feature = "control")]
+pub(crate) fn control_dispatch<A: AppLogic>(
+    event: UiEvent,
+    app: &mut A,
+    backend: &mut GtkBackend,
+) -> Reaction {
+    dispatch_event(event, backend, app)
 }
 
 // ── Re-entrancy backstop ──────────────────────────────────────

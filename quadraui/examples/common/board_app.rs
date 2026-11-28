@@ -4,7 +4,7 @@
 //! [`BoardApp`] demonstrates a three-column kanban board with cards in
 //! each column, badge icons showing CI / review status, and a decision
 //! hint on the selected card. It uses [`BoardModel`] for state and
-//! [`Backend::draw_board`] for rendering.
+//! [`crate::DrawsPrimitives::draw_primitive`] for rendering.
 //!
 //! Controls:
 //! - j / ↓  — move selection down
@@ -15,12 +15,13 @@
 //! - G       — jump to last card
 //! - q / Esc — quit
 
+use quadraui::DrawsPrimitives;
 use std::cell::RefCell;
 
 use quadraui::{
     AppLogic, Backend, BadgeStatus, BoardAction, BoardCard, BoardColumn, BoardLayout, BoardModel,
-    CardBadge, InteractionState, Key, MoveDir, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, UiEvent, WidgetId,
+    CardBadge, Key, MoveDir, NamedKey, Reaction, Rect, StatusBar, StatusBarSegment, UiEvent,
+    WidgetId,
 };
 
 pub struct BoardApp {
@@ -31,7 +32,7 @@ pub struct BoardApp {
     /// Wrapped in `RefCell` so that `render(&self, …)` can update it while
     /// keeping the `AppLogic` signature immutable.  The `BoardLayout` is set
     /// every frame by `render` and read in `handle` for mouse hit-testing —
-    /// avoids calling `backend.draw_board` outside an `enter_frame_scope`.
+    /// avoids calling `draw_primitive` outside an `enter_frame_scope`.
     last_layout: RefCell<Option<BoardLayout>>,
 }
 
@@ -101,18 +102,14 @@ impl AppLogic for BoardApp {
         // Status bar at bottom.
         let status_h = lh;
         let status_rect = Rect::new(0.0, viewport.height - status_h, viewport.width, status_h);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(), &());
 
         // Board fills the rest of the screen.
         let board_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height - status_h);
-        let layout = backend.draw_board(board_rect, &self.model);
+        let layout = backend.draw_primitive(board_rect, &self.model);
 
         // Cache the layout so `handle` can hit-test mouse events without
-        // calling `draw_board` outside a frame scope.
+        // calling `draw_primitive` outside a frame scope.
         *self.last_layout.borrow_mut() = Some(layout);
     }
 

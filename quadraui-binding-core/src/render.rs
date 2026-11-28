@@ -1,5 +1,5 @@
-//! Render-to-frame assembly: paints either the six-fixed-slot
-//! [`RenderFrame`]/[`RenderRefs`] shape ([`draw_bands`]) or a decoded
+//! Render-to-frame assembly: paints either a flat [`RenderFrame`]
+//! ([`draw_bands`]) or a decoded
 //! [`crate::layout::LayoutNode`] tree ([`paint_layout`]) into a
 //! [`quadraui::Backend`], recording a [`PaintedHit`] per primitive painted
 //! so a later pointer event can be hit-tested against this frame.
@@ -10,61 +10,43 @@ use std::rc::Rc;
 use serde::{Deserialize, Deserializer};
 
 use quadraui::{
-    Backend, Button, DataTable, FontRole, InteractionState, ListView, Rect, ScrollAxis, ScrollView,
-    Scrollbar, SectionSize, Split, SplitDirection, SplitHit, SplitLayout, Style, TabBar, TabChrome,
-    TextDisplay, TextDisplayLayout, TextRegion, Theme, TreeView, WidgetId,
+    Backend, Button, Rect, ScrollAxis, ScrollView, SectionSize, Split, SplitDirection, Style,
+    TabBar, TabChrome, Theme, WidgetId,
 };
 
-use crate::extra_paint::ExtraPaint;
+use quadraui::primitive::{DynWidget, LayoutCtx as DynLayoutCtx, Size as DynSize};
+use quadraui::DrawsPrimitives;
+
 use crate::hit::{PaintedHit, ScrollChildHit};
 use crate::layout::{
-    align_cross, justify_starts, quantise_horizontal, quantise_vertical, resolve_main_axis_sizes,
-    Align, LayoutContainer, LayoutLeaf, LayoutNode, LayoutScroll, LayoutStyled, LeafDescriptor,
-    MainAxisSpec,
+    LayoutChild, LayoutContainer, LayoutLeaf, LayoutNode, LayoutScroll, LayoutStyled,
+    LeafDescriptor,
 };
+use quadraui::layout::stack::{
+    apply_min_max, apply_split_gap, quantise_horizontal, quantise_vertical, shrink_main_axis,
+    stack_rects, MainAxisSpec, StackChild, StackStyle,
+};
+use quadraui::layout::NaturalSize;
 
-/// Owned decode of a render callback's returned descriptor set — one
-/// optional descriptor per slot, keyed by `"button"`, `"text_display"`,
-/// `"list"`, `"tree"`, `"data_table"`, and `"tab_bar"`. A binding decodes
-/// its own wire format (a Python `dict`, a JS object, ...) into this type;
-/// [`RenderFrame::as_refs`] is the one shape [`draw_bands`] paints from,
-/// regardless of which path produced it.
+/// Owned decode of a flat render callback dict: one optional descriptor
+/// per widget kind, keyed by kind name. A binding decodes its own wire
+/// format (a Python `dict`, a JS object, ...) into this type, and
+/// [`draw_bands`] paints [`Self::widgets`].
 #[derive(Default)]
 pub struct RenderFrame {
-    pub button: Option<Button>,
-    pub text_display: Option<TextDisplay>,
-    pub list: Option<ListView>,
-    pub tree: Option<TreeView>,
-    pub data_table: Option<DataTable>,
-    pub tab_bar: Option<TabBar>,
-    /// Additive primitive slots present in this frame, keyed by kind name.
-    pub extra: HashMap<String, Rc<dyn ExtraPaint>>,
-    /// Optional pixel-precise scroll position lifted out of the `"list"`
-    /// slot's raw dict by [`crate::scroll_px_from_value`] — `None` unless
-    /// the dict set a numeric `"scroll_px"` key, in which case it wins
-    /// over [`ListView::scroll_offset`] in [`draw_bands`].
-    pub list_scroll_px: Option<f32>,
-    /// Same as `list_scroll_px`, for the `"tree"` slot.
-    pub tree_scroll_px: Option<f32>,
-    /// Same as `list_scroll_px`, for the `"data_table"` slot.
-    pub data_table_scroll_px: Option<f32>,
+    /// The widget kinds present in this frame, keyed by kind name.
+    pub widgets: HashMap<String, Rc<dyn DynWidget>>,
 }
 
-/// Decodes a render callback's returned `dict` into a [`RenderFrame`] —
-/// the flat six-slot wire shape (`"button"`, `"text_display"`, `"list"`,
-/// `"tree"`, `"data_table"`, `"tab_bar"`, plus any additive primitive
-/// kind) is a contract of this type, not of any one binding's own decode.
-/// A missing key or a `null` value both mean "draw nothing in this slot
-/// this frame"; every error is labeled `"render"` — the only context a
-/// `RenderFrame` is ever decoded in.
+/// Decodes a render callback's returned `dict` into a [`RenderFrame`]:
+/// each [`crate::widget_kinds::widget_leaf_kinds`] key holds that kind's
+/// descriptor; a missing key or a `null` value both mean "draw nothing in
+/// this slot this frame". Every error is labeled `"render"`.
 ///
 /// Builds a fresh warn-mode [`crate::wire::DecodeDiagnostics`] per call
 /// (unlike [`crate::wire::decode_render_output_with_styles`], which takes a
 /// session-scoped one), so an unknown optional key found through this impl
-/// can never warn-once across calls or honour a binding's `strict` setting.
-/// No binding calls this `Deserialize` impl directly today — each decodes
-/// through `decode_render_output_with_styles` instead — so the gap is
-/// latent, not currently user-visible.
+/// never warns once across calls or honours a binding's `strict` setting.
 impl<'de> Deserialize<'de> for RenderFrame {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -77,59 +59,63 @@ impl<'de> Deserialize<'de> for RenderFrame {
     }
 }
 
-impl RenderFrame {
-    pub fn as_refs(&self) -> RenderRefs<'_> {
-        RenderRefs {
-            button: self.button.as_ref(),
-            text_display: self.text_display.as_ref(),
-            list: self.list.as_ref(),
-            tree: self.tree.as_ref(),
-            data_table: self.data_table.as_ref(),
-            tab_bar: self.tab_bar.as_ref(),
-            extra: &self.extra,
-            list_scroll_px: self.list_scroll_px,
-            tree_scroll_px: self.tree_scroll_px,
-            data_table_scroll_px: self.data_table_scroll_px,
-        }
-    }
+/// Paints a [`LayoutNode::Tabs`]'s strip into `rect` through the widget
+/// contract and records it as a [`PaintedHit::Widget`], so a click or key
+/// on it routes through [`TabBar`]'s own [`quadraui::Interactive`] impl.
+fn paint_tab_bar(
+    backend: &mut dyn Backend,
+    rect: Rect,
+    tab_bar: TabBar,
+    hits: &mut Vec<PaintedHit>,
+) {
+    let id = tab_bar.id;
+    let widget: Rc<dyn DynWidget> = Rc::new(tab_bar);
+    let _ = backend.draw_dyn(rect, widget.as_ref(), &());
+    hits.push(PaintedHit::Widget {
+        id,
+        area: rect,
+        widget,
+    });
 }
 
-/// One descriptor reference per slot, borrowed either from a binding's own
-/// static fields or from a [`RenderFrame`] just decoded from a render
-/// callback's return value — the one shape [`draw_bands`] paints from,
-/// regardless of which path produced it.
-pub struct RenderRefs<'a> {
-    pub button: Option<&'a Button>,
-    pub text_display: Option<&'a TextDisplay>,
-    pub list: Option<&'a ListView>,
-    pub tree: Option<&'a TreeView>,
-    pub data_table: Option<&'a DataTable>,
-    pub tab_bar: Option<&'a TabBar>,
-    /// Additive primitive slots, keyed by kind name. Painted after the six
-    /// fixed bands above, in a binding's own `EXTRA_PRIMITIVES` order.
-    pub extra: &'a HashMap<String, Rc<dyn ExtraPaint>>,
-    /// See [`RenderFrame::list_scroll_px`]. `None` for a `RenderRefs` a
-    /// binding builds by hand from its own static fields (no dict to
-    /// lift a `scroll_px` out of) — [`draw_bands`] paints exactly as
-    /// before in that case.
-    pub list_scroll_px: Option<f32>,
-    /// See [`RenderFrame::tree_scroll_px`].
-    pub tree_scroll_px: Option<f32>,
-    /// See [`RenderFrame::data_table_scroll_px`].
-    pub data_table_scroll_px: Option<f32>,
+/// Paints `panel`'s header through the widget contract and records it as
+/// a [`PaintedHit::Widget`] covering the header slot only, so a click on a
+/// header button routes through `SidebarPanel`'s own
+/// [`quadraui::Interactive`] impl while a click in the content area falls
+/// through to whatever the content subtree paints. Returns the content
+/// rect the subtree paints into.
+fn paint_sidebar_panel(
+    backend: &mut dyn Backend,
+    area: Rect,
+    panel: &quadraui::SidebarPanel,
+    hits: &mut Vec<PaintedHit>,
+) -> Rect {
+    let resolved = backend.draw_dyn(area, panel, &());
+    let Some(layout) = resolved.downcast_ref::<quadraui::SidebarPanelLayout>() else {
+        return area;
+    };
+    if let Some(header) = layout.toolbar_bounds {
+        // The recorded widget is re-laid-out against `header` alone at
+        // click time, so it carries the painted header height explicitly
+        // and the click layout's toolbar matches the painted one exactly.
+        hits.push(PaintedHit::Widget {
+            id: panel.id,
+            area: header,
+            widget: Rc::new(quadraui::SidebarPanel {
+                toolbar_height: Some(header.height),
+                ..panel.clone()
+            }),
+        });
+    }
+    layout.content_bounds
 }
 
 /// Allocates the next `lines`-tall band (scaled by `line_height`),
 /// starting at the mutable cursor `*y` and never exceeding `viewport`'s
 /// remaining height — the sequential top-to-bottom allocation [`draw_bands`]
-/// uses for each of its six fixed slots plus every additive primitive.
-/// [`crate::host::resolve_render_refs`] calls this directly too, so it
-/// computes each occupied slot's pre-paint rect from the exact same band
-/// order and sizes `draw_bands` itself paints into, rather than a second,
-/// independently-drifting copy of this sequence. Returns `None` once the
-/// viewport has run out of vertical room; `*y` is only advanced when a
-/// band is actually returned.
-pub(crate) fn next_band(
+/// uses for each present kind. Returns `None` once the viewport has run out
+/// of vertical room; `*y` is only advanced when a band is actually returned.
+fn next_band(
     y: &mut f32,
     viewport_width: f32,
     viewport_height: f32,
@@ -146,265 +132,102 @@ pub(crate) fn next_band(
     Some(rect)
 }
 
-/// Paints each present slot top-to-bottom in a fixed-height band, skipping
-/// any slot once the viewport runs out of room. Appends a [`PaintedHit`] to
-/// `hits` for every slot painted, so a later pointer event can be routed to
-/// it. `chrome_interaction` supplies the hover/pressed [`InteractionState`]
-/// a chrome-bar extra (`Toolbar`'s buttons, `StatusBar`'s segments) paints
-/// with, keyed by that extra's own id — a binding with no such bookkeeping
-/// (or a test with no extras at all) passes `&|_| InteractionState::default()`.
+/// How many text lines tall [`draw_bands`] makes `kind`'s band: the row
+/// collections get four, every other kind three.
+fn flat_band_lines(kind: &str) -> f32 {
+    if matches!(kind, "list" | "tree" | "data_table") {
+        4.0
+    } else {
+        3.0
+    }
+}
+
+/// Paints each present kind of a flat frame top-to-bottom in a
+/// fixed-height band ([`flat_band_lines`]), in
+/// [`crate::widget_kinds::widget_leaf_kinds`] order so the output is
+/// deterministic regardless of `HashMap` iteration order, skipping any
+/// kind once the viewport runs out of room. Appends a
+/// [`PaintedHit::Widget`] to `hits` for every widget painted, keyed by the
+/// widget's own id (or its kind, for a widget with no id), so a later
+/// pointer event can be routed to it.
 pub fn draw_bands(
     backend: &mut dyn Backend,
-    refs: RenderRefs<'_>,
+    widgets: &HashMap<String, Rc<dyn DynWidget>>,
     hits: &mut Vec<PaintedHit>,
-    chrome_interaction: &dyn Fn(WidgetId) -> InteractionState,
 ) {
     let viewport = backend.viewport();
-    // Band heights below are given in text LINES, not raw viewport units: a
-    // button is 3 lines tall, a tree 4. `viewport` and `line_height` share
-    // the backend's own unit (cells on TUI, where `line_height` is 1.0;
-    // device pixels on the native backends, where it is the font's pixel line
-    // height), so scaling the line count by `line_height` lays the bands out
-    // correctly on every backend instead of collapsing them to a few pixels
-    // tall on native.
+    // Band heights are given in text LINES, not raw viewport units:
+    // `viewport` and `line_height` share the backend's own unit (cells on
+    // TUI, where `line_height` is 1.0; device pixels on the native
+    // backends), so scaling the line count by `line_height` lays the bands
+    // out correctly on every backend.
     let line_height = backend.line_height();
     let mut y = 0.0_f32;
-    let mut band = |lines: f32| -> Option<Rect> {
-        next_band(&mut y, viewport.width, viewport.height, line_height, lines)
-    };
-
-    if let Some(button) = refs.button {
-        if let Some(rect) = band(3.0) {
-            let layout = backend.draw_button(rect, button);
-            hits.push(PaintedHit::Button {
-                id: button.id,
-                layout,
-            });
-        }
-    }
-    if let Some(text_display) = refs.text_display {
-        if let Some(rect) = band(3.0) {
-            hits.push(draw_text_display_hit(
-                backend,
-                text_display.id,
-                rect,
-                text_display,
-            ));
-        }
-    }
-    if let Some(list) = refs.list {
-        if let Some(rect) = band(4.0) {
-            let state = quadraui::ListPaintState::default().with_scroll_px(refs.list_scroll_px);
-            backend.draw_list_with_state(rect, list, &state, false);
-            let layout = backend.list_layout(rect, list);
-            let viewport_rows = list_viewport_rows(backend, rect, list);
-            hits.push(PaintedHit::List {
-                id: list.id,
+    for kind in crate::widget_kinds::widget_leaf_kinds() {
+        let Some(widget) = widgets.get(kind) else {
+            continue;
+        };
+        let Some(rect) = next_band(
+            &mut y,
+            viewport.width,
+            viewport.height,
+            line_height,
+            flat_band_lines(kind),
+        ) else {
+            continue;
+        };
+        if paint_widget_leaf(backend, rect, widget.as_ref()) {
+            let id = widget.id().cloned().unwrap_or_else(|| WidgetId::new(kind));
+            hits.push(PaintedHit::Widget {
+                id,
                 area: rect,
-                clip: rect,
-                layout,
-                selected_idx: list.selected_idx,
-                total_items: list.items.len(),
-                scroll_offset: list.scroll_offset,
-                viewport_rows,
+                widget: Rc::clone(widget),
             });
-        }
-    }
-    if let Some(tree) = refs.tree {
-        if let Some(rect) = band(4.0) {
-            let (content_rect, scrollbar, viewport_rows) =
-                draw_tree_with_scrollbar_and_state(backend, rect, tree, refs.tree_scroll_px);
-            let layout = backend.tree_layout(content_rect, tree);
-            hits.push(PaintedHit::Tree {
-                id: tree.id,
-                area: content_rect,
-                clip: content_rect,
-                layout,
-                row_paths: tree.rows.iter().map(|row| row.path.clone()).collect(),
-                scrollbar,
-                scroll_offset: tree.scroll_offset,
-                viewport_rows,
-                editing: tree
-                    .rows
-                    .iter()
-                    .find_map(|row| row.edit.clone().map(|edit| (row.path.clone(), edit))),
-            });
-        }
-    }
-    if let Some(data_table) = refs.data_table {
-        if let Some(rect) = band(4.0) {
-            let state =
-                quadraui::DataTablePaintState::default().with_scroll_px(refs.data_table_scroll_px);
-            let layout = backend.draw_data_table_with_state(rect, data_table, &state);
-            let viewport_rows = layout.visible_rows;
-            hits.push(PaintedHit::DataTable {
-                id: data_table.id,
-                area: rect,
-                clip: rect,
-                layout,
-                scroll_offset: data_table.scroll_offset,
-                total_rows: data_table.rows.len(),
-                selected_idx: data_table.selected_idx,
-                viewport_rows,
-            });
-        }
-    }
-    if let Some(tab_bar) = refs.tab_bar {
-        if let Some(rect) = band(3.0) {
-            let layout = backend.draw_tab_bar_layout(rect, tab_bar, None);
-            hits.push(PaintedHit::TabBar {
-                id: tab_bar.id,
-                area: rect,
-                clip: rect,
-                layout,
-                focused_index: None,
-                tab_count: tab_bar.tabs.len(),
-            });
-        }
-    }
-    // Additive primitives, painted in canonical `EXTRA_PRIMITIVES` order so
-    // the output is deterministic regardless of `HashMap` iteration order.
-    for kind in crate::extra_paint::EXTRA_PRIMITIVE_KINDS {
-        if let Some(extra) = refs.extra.get(kind) {
-            if let Some(rect) = band(3.0) {
-                let interaction = chrome_interaction(extra.id());
-                let chrome_hits = extra.paint_chrome(backend, rect, &interaction);
-                hits.push(PaintedHit::Extra {
-                    id: extra.id(),
-                    area: rect,
-                    extra: Rc::clone(extra),
-                    chrome_hits,
-                });
-            }
         }
     }
 }
 
-/// How many lines of `td` fit in `rect` at a zero scroll offset — mirrors
-/// [`tree_viewport_rows`] for the same reason: [`quadraui::TextDisplayLayout::visible_lines`]
-/// at `td`'s ACTUAL offset can be shorter near the end of a long buffer, so
-/// the wheel-scroll `max_offset` clamp needs the viewport's true line
-/// capacity instead. Only queries `Backend::text_display_layout` against a
-/// scratch clone — paints nothing — so `draw_text_display_hit` calling it
-/// after its own real `text_display_layout` call means every frame lays
-/// out `td` twice.
-fn text_display_viewport_lines(backend: &mut dyn Backend, rect: Rect, td: &TextDisplay) -> usize {
-    let mut shadow = td.clone();
-    shadow.scroll_offset = 0;
-    shadow.auto_scroll = false;
-    backend
-        .text_display_layout(rect, &shadow)
-        .visible_lines
-        .len()
-}
-
-/// Paints `td` into `area` under hit-map id `id` and records its
-/// [`PaintedHit::TextDisplay`] — shared by [`draw_bands`] (which passes
-/// `td.id`) and `paint_leaf`'s `LeafDescriptor::TextDisplay` arm (which,
-/// like every other leaf, passes the leaf's own tree-address id instead),
-/// so the two paint paths can't drift apart on what gets stored.
-fn draw_text_display_hit(
-    backend: &mut dyn Backend,
-    id: WidgetId,
-    area: Rect,
-    td: &TextDisplay,
-) -> PaintedHit {
-    backend.draw_text_display(area, td);
-    let layout = backend.text_display_layout(area, td);
-    let viewport_lines = text_display_viewport_lines(backend, area, td);
-    let body_offset = if td.title.is_some() {
-        backend.line_height()
-    } else {
-        0.0
-    };
-    // Register a selectable text region every frame so drag-select
-    // (`TextSelectionChanged`) and Ctrl-C copy (`TextCopied`) work against
-    // this `TextDisplay`. `lines` is left empty — see `text_display_region`'s
-    // doc for why a flattened `td.lines` can't stand in for it.
-    backend.register_text_region(text_display_region(id, area, body_offset, &layout));
-    PaintedHit::TextDisplay {
-        id,
-        area,
-        clip: area,
-        layout,
-        body_offset,
-        total_lines: td.lines.len(),
-        viewport_lines,
-    }
-}
-
-/// Builds the [`TextRegion`] registered for a painted `TextDisplay`'s body.
-///
-/// `bounds` is `area` shifted down by `body_offset` (the title row, when
-/// present) and narrowed to exclude the scrollbar gutter `layout`
-/// reserves inside `area` (when `show_scrollbar` is set) — the rect
-/// actually holding painted text, matching how every other caller
-/// registers a region (`examples/common/panel_app.rs`,
-/// `examples/common/selection_app.rs`, `quadraui-gallery`'s own
-/// `text_selection` demo all register the rendered content rect, not the
-/// whole slot). Without this, a drag that reaches the right edge of a
-/// `show_scrollbar` display inverts the gutter's track/thumb glyphs too.
-///
-/// `lines` is always empty: TUI reads its live cell buffer on Ctrl-C and
-/// never touches it, and there is no backend-portable flattening of
-/// `td.lines` to hand pixel backends (GTK/macOS/win) instead. A wrapped
-/// logical line occupies a different number of display rows under each
-/// backend's own wrap width, and `layout.resolved_scroll_offset` shifts
-/// which logical line is on top, so a flattening built against one
-/// backend's wrap/scroll state would misalign the rows another backend
-/// actually painted. Leaving `lines` empty (the documented
-/// [`TextRegion::lines`] escape hatch) makes a pixel backend's Ctrl-C copy
-/// nothing for this region instead of copying the wrong text.
-fn text_display_region(
-    id: WidgetId,
-    area: Rect,
-    body_offset: f32,
-    layout: &TextDisplayLayout,
-) -> TextRegion {
-    let gutter_width = layout.scrollbar_bounds.map(|g| g.width).unwrap_or(0.0);
-    TextRegion {
-        id,
-        bounds: Rect::new(
-            area.x,
-            area.y + body_offset,
-            (area.width - gutter_width).max(0.0),
-            (area.height - body_offset).max(0.0),
-        ),
-        lines: Vec::new(),
-    }
+/// Paints one generic leaf at `area`, unless the platform presents it
+/// itself ([`DynWidget::native_presentation`], a native menu bar), in
+/// which case nothing paints in the window. Returns whether it painted,
+/// so a natively presented leaf records no hit to route window input to.
+fn paint_widget_leaf(backend: &mut dyn Backend, area: Rect, widget: &dyn DynWidget) -> bool {
+    quadraui::frame::draw_widget(backend, area, widget)
 }
 
 /// Paints a layout tree into `area`. A `Row`/`Column` first shrinks `area`
 /// by its own `padding`/`margin` and reserves `gap` between children (see
-/// [`inset_for_spacing`]/[`split_rects_with_gap`] — a no-spacing container
+/// [`inset_for_spacing`]/[`quadraui::layout::stack::split_rects_with_gap`] — a no-spacing container
 /// behaves exactly as before these existed), then divides what's left into
 /// equal shares — one per child, side by side or stacked — and recurses;
 /// equal shares (rather than `draw_bands`'s fixed line-count bands) fill
 /// the whole area regardless of viewport size. A `Leaf` paints its one
 /// descriptor into the whole area its container gave it. A `Split` divides
-/// its area into two unequal panes at `ratio` via `Backend::draw_split`
+/// its area into two unequal panes at `ratio` via `draw_primitive`
 /// (the same divider paint/hit-test every backend already shares for the
 /// Rust-side `Split` primitive) and recurses into each with its resolved
 /// bounds. A `Tabs` reserves a top band for its tab strip (painted via
-/// `Backend::draw_tab_bar_layout`, the same strip every backend already
+/// [`paint_tab_bar`], the `TabBar` widget contract every backend already
 /// shares for the Rust-side `TabBar` primitive) and recurses into the
 /// remaining area with the selected tab's content, so a tab group is just a
-/// `Split` whose panes are each a `Tabs`. A `Panel`/`SidebarPanel` paints its
-/// chrome (title bar + actions, or toolbar) via `Backend::draw_panel`/
-/// `Backend::draw_sidebar_panel_interactive` and recurses into
-/// `content_bounds` with its one content subtree; a `SplitTree` paints its
-/// dividers via `Backend::draw_split_tree` and recurses into each resolved
-/// leaf rect. All four record a [`PaintedHit`] for their own chrome
-/// (divider / title bar / action button / toolbar button), same as `Split`,
-/// so a later pointer event can resolve against it. Per-child flex weights
-/// on `Row`/`Column` are a follow-up; every `Row`/`Column` child gets the
-/// same share for now.
+/// `Split` whose panes are each a `Tabs`. A `SidebarPanel` paints its
+/// chrome (toolbar) through the `SidebarPanel` widget contract
+/// ([`paint_sidebar_panel`]) and recurses into `content_bounds` with its
+/// one content subtree; a
+/// `SplitTree` paints its dividers via `draw_primitive` and
+/// recurses into each resolved leaf rect. All three record a [`PaintedHit`]
+/// for their own chrome (divider / toolbar button), same as `Split`,
+/// so a later pointer event can resolve against it. A `Grid` resolves its
+/// `columns`/`rows` tracks into cell rects via
+/// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and recurses into each with the
+/// matching row-major child; it paints no chrome of its own, so it records
+/// no hit. Per-child flex weights on `Row`/`Column` are a follow-up; every
+/// `Row`/`Column` child gets the same share for now.
 pub fn paint_layout(
     backend: &mut dyn Backend,
     area: Rect,
     node: &LayoutNode,
     hits: &mut Vec<PaintedHit>,
-    chrome_interaction: &dyn Fn(WidgetId) -> InteractionState,
 ) {
     match node {
         LayoutNode::Row(container) => {
@@ -413,7 +236,7 @@ pub fn paint_layout(
             let area = inset_for_spacing(area, container, char_width, line_height);
             let rects = layout_container_rects(backend, area, container, true);
             for (child, rect) in container.children.iter().zip(rects) {
-                paint_layout(backend, rect, &child.node, hits, chrome_interaction);
+                paint_layout(backend, rect, &child.node, hits);
             }
         }
         LayoutNode::Column(container) => {
@@ -422,10 +245,16 @@ pub fn paint_layout(
             let area = inset_for_spacing(area, container, char_width, line_height);
             let rects = layout_container_rects(backend, area, container, false);
             for (child, rect) in container.children.iter().zip(rects) {
-                paint_layout(backend, rect, &child.node, hits, chrome_interaction);
+                paint_layout(backend, rect, &child.node, hits);
             }
         }
-        LayoutNode::Leaf(leaf) => paint_leaf(backend, area, leaf, hits, chrome_interaction),
+        LayoutNode::Grid(grid) => {
+            let rects = grid.cell_rects(area, backend.char_width(), backend.line_height());
+            for (child, rect) in grid.children.iter().zip(rects) {
+                paint_layout(backend, rect, child, hits);
+            }
+        }
+        LayoutNode::Leaf(leaf) => paint_leaf(backend, area, leaf, hits),
         LayoutNode::Split(split) => {
             let char_width = backend.char_width();
             let line_height = backend.line_height();
@@ -459,11 +288,11 @@ pub fn paint_layout(
             };
             // `Split::layout`'s own min-size clamping evaluates against
             // whatever rect it's handed, so the gap is carved out of
-            // `area` BEFORE calling `draw_split` -- `first_min`/
+            // `area` BEFORE laying the split out -- `first_min`/
             // `second_min` apply to the pane after the gap is already
             // subtracted, not before.
             let draw_area = shrink_main_axis(area, horizontal, gap);
-            let mut layout = backend.draw_split(draw_area, &native_split);
+            let mut layout = backend.draw_primitive(draw_area, &native_split);
             apply_split_gap(&mut layout, horizontal, gap);
             // Pushed before recursing so the divider/pane hit only wins
             // over a descendant primitive's own, more specific hit when
@@ -472,20 +301,8 @@ pub fn paint_layout(
             hits.push(PaintedHit::Split {
                 layout: layout.clone(),
             });
-            paint_layout(
-                backend,
-                layout.first_bounds,
-                &split.first,
-                hits,
-                chrome_interaction,
-            );
-            paint_layout(
-                backend,
-                layout.second_bounds,
-                &split.second,
-                hits,
-                chrome_interaction,
-            );
+            paint_layout(backend, layout.first_bounds, &split.first, hits);
+            paint_layout(backend, layout.second_bounds, &split.second, hits);
         }
         LayoutNode::Tabs(tabs) => {
             let char_width = backend.char_width();
@@ -493,31 +310,14 @@ pub fn paint_layout(
             let area = tabs.spacing.inset(area, char_width, line_height);
             let strip_height = (3.0 * backend.line_height()).min(area.height);
             let strip_rect = Rect::new(area.x, area.y, area.width, strip_height);
-            // `focused_index` threads through `TabChrome` rather than
-            // `tabs.tab_bar` itself, so `None` (the common case) composes
-            // to `TabChrome::default()`. Neither `Backend` the bindings
-            // actually render with (`TuiBackend`, `GtkBackend`) takes the
-            // trait-default `draw_tab_bar_with_chrome_layout` passthrough
-            // to `draw_tab_bar_layout` — both override it with their own
-            // measurer and paint call. `TuiBackend`'s override reproduces
-            // plain `draw_tab_bar_layout` exactly for `TabChrome::default()`
-            // — see `tui::backend::tests::draw_tab_bar_with_chrome_layout_default_chrome_matches_draw_tab_bar_layout`,
-            // which asserts this at the trait-method level this call site
-            // uses, not just at the free-function level.
-            // `GtkBackend`'s equivalent is unverified by an equivalent
-            // test; its own `draw_tab_bar_with_chrome_layout` is at
-            // `gtk/backend.rs`.
-            let chrome = TabChrome::default().with_focused_index(tabs.focused_index);
-            let layout =
-                backend.draw_tab_bar_with_chrome_layout(strip_rect, &tabs.tab_bar, None, &chrome);
-            hits.push(PaintedHit::TabBar {
-                id: tabs.tab_bar.id,
-                area: strip_rect,
-                clip: strip_rect,
-                layout,
-                focused_index: tabs.focused_index,
-                tab_count: tabs.tab_bar.tabs.len(),
-            });
+            // `focused_index` threads through the bar's `TabChrome`
+            // rather than the wire `tabs.tab_bar` itself, so `None` (the
+            // common case) composes to `TabChrome::default()`.
+            let bar = TabBar {
+                chrome: TabChrome::default().with_focused_index(tabs.focused_index),
+                ..tabs.tab_bar.clone()
+            };
+            paint_tab_bar(backend, strip_rect, bar, hits);
             let content_rect = Rect::new(
                 area.x,
                 area.y + strip_height,
@@ -525,72 +325,29 @@ pub fn paint_layout(
                 (area.height - strip_height).max(0.0),
             );
             if let Some(selected) = tabs.entries.get(tabs.selected) {
-                paint_layout(
-                    backend,
-                    content_rect,
-                    &selected.content,
-                    hits,
-                    chrome_interaction,
-                );
+                paint_layout(backend, content_rect, &selected.content, hits);
             }
         }
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`; this arm is its own plumbing.
-        LayoutNode::Panel(panel_node) => {
-            let char_width = backend.char_width();
-            let line_height = backend.line_height();
-            let area = panel_node.spacing.inset(area, char_width, line_height);
-            let layout = backend.draw_panel(area, &panel_node.panel);
-            // Pushed before recursing into content, same reasoning as
-            // `LayoutNode::Split`'s own push above: a descendant primitive's
-            // more specific hit wins over this chrome hit (title bar /
-            // action button) only when nothing inside `content_bounds`
-            // claims the point first.
-            hits.push(PaintedHit::Panel {
-                id: panel_node.panel.id,
-                layout: layout.clone(),
-            });
-            paint_layout(
-                backend,
-                layout.content_bounds,
-                &panel_node.content,
-                hits,
-                chrome_interaction,
-            );
-        }
         LayoutNode::SidebarPanel(sidebar_node) => {
-            let layout = backend.draw_sidebar_panel_interactive(
-                area,
-                &sidebar_node.sidebar_panel,
-                &InteractionState::default(),
-            );
-            hits.push(PaintedHit::SidebarPanel {
-                id: sidebar_node.sidebar_panel.id,
-                layout: layout.clone(),
-                toolbar: sidebar_node.sidebar_panel.toolbar.clone(),
-            });
-            paint_layout(
-                backend,
-                layout.content_bounds,
-                &sidebar_node.content,
-                hits,
-                chrome_interaction,
-            );
+            let panel = &sidebar_node.sidebar_panel;
+            let content_bounds = paint_sidebar_panel(backend, area, panel, hits);
+            paint_layout(backend, content_bounds, &sidebar_node.content, hits);
         }
         LayoutNode::SplitTree(split_tree) => {
-            let layout = backend.draw_split_tree(area, &split_tree.tree);
+            let layout = backend.draw_primitive(area, &split_tree.tree);
             hits.push(PaintedHit::SplitTree {
                 id: WidgetId::new(split_tree.id.as_str()),
                 layout: layout.clone(),
             });
             for ((_, rect), content) in layout.leaves.iter().zip(split_tree.leaves.iter()) {
-                paint_layout(backend, *rect, content, hits, chrome_interaction);
+                paint_layout(backend, *rect, content, hits);
             }
         }
         LayoutNode::Scroll(scroll_node) => {
-            paint_scroll(backend, area, scroll_node, hits, chrome_interaction);
+            paint_scroll(backend, area, scroll_node, hits);
         }
         LayoutNode::Styled(styled) => {
-            paint_styled(backend, area, styled, hits, chrome_interaction);
+            paint_styled(backend, area, styled, hits);
         }
     }
 }
@@ -609,10 +366,9 @@ fn paint_styled(
     area: Rect,
     styled: &LayoutStyled,
     hits: &mut Vec<PaintedHit>,
-    chrome_interaction: &dyn Fn(WidgetId) -> InteractionState,
 ) {
     let push = push_styled_override(backend, &styled.style);
-    paint_layout(backend, area, &styled.node, hits, chrome_interaction);
+    paint_layout(backend, area, &styled.node, hits);
     pop_styled_override(backend, push);
 }
 
@@ -715,11 +471,10 @@ fn pop_styled_scope(backend: &mut dyn Backend, pushes: Vec<StyledPush>) {
 /// chrome overflowing by a sub-unit rounding — [`scroll_content_slots`]'s
 /// own per-slot culling already keeps a fully-invisible slot from being
 /// painted, hence from getting a [`PaintedHit`], at all), and paints the
-/// shared scrollbar ([`quadraui::ScrollView::scrollbar`] +
-/// `Backend::draw_scrollbar`, the same geometry
-/// `crate::extra_paint`'s standalone `ScrollView` leaf paints into its own
-/// fixed `line_height`-wide track). `scroll_node.offset` is read as-is —
-/// already resolved against [`crate::widget_state::WidgetState`] by
+/// shared scrollbar ([`quadraui::ScrollView::scrollbar`] painted through
+/// `draw_dyn`, the same geometry a standalone `"scroll_view"` leaf paints
+/// into its own fixed `line_height`-wide track). `scroll_node.offset` is
+/// read as-is — already resolved against [`quadraui::WidgetStateStore`] by
 /// [`crate::host::resolve_layout_node`], which must run on this tree before
 /// this function does (same ordering [`crate::layout`]'s own `Split`/
 /// `Tabs` resolution already requires).
@@ -728,7 +483,6 @@ fn paint_scroll(
     area: Rect,
     scroll_node: &LayoutScroll,
     hits: &mut Vec<PaintedHit>,
-    chrome_interaction: &dyn Fn(WidgetId) -> InteractionState,
 ) {
     let metrics = ScrollMetrics {
         char_width: backend.char_width(),
@@ -829,18 +583,18 @@ fn paint_scroll(
             if let LayoutNode::Row(container) | LayoutNode::Column(container) = content {
                 for (child, slot) in container.children.iter().zip(slots) {
                     if slot.visible {
-                        paint_layout(backend, slot.rect, &child.node, hits, chrome_interaction);
+                        paint_layout(backend, slot.rect, &child.node, hits);
                     }
                 }
             }
         }
         ScrollSlots::Atomic(rect, visible) => {
             if visible {
-                // `TextDisplay`/`List`/`Tree`/`DataTable` each render their
-                // own `scroll_offset..` window into their data regardless
-                // of where their rect sits on screen (see
+                // A widget that scrolls its own rows renders its own
+                // `scroll_offset..` window into its data regardless of
+                // where its rect sits on screen (see
                 // `offset_windowed_leaf_scrolled_to_offset`'s own doc) --
-                // shifting their rect by `-offset` the way every other
+                // shifting its rect by `-offset` the way every other
                 // `Atomic` leaf kind is positioned below would just
                 // repaint from row/line `0` wherever that shifted rect
                 // landed, never the `offset`th one, on every backend.
@@ -851,10 +605,10 @@ fn paint_scroll(
                 match offset_windowed_leaf_scrolled_to_offset(content, offset, metrics.line_height)
                 {
                     Some(shadow) => {
-                        paint_layout(backend, rect, &shadow, hits, chrome_interaction);
+                        paint_layout(backend, rect, &shadow, hits);
                     }
                     None => {
-                        paint_layout(backend, rect, content, hits, chrome_interaction);
+                        paint_layout(backend, rect, content, hits);
                     }
                 }
             }
@@ -865,36 +619,28 @@ fn paint_scroll(
     backend.pop_clip();
 
     if let Some(scrollbar) = &scrollbar {
-        backend.draw_scrollbar(track, scrollbar);
+        let _ = backend.draw_dyn(scrollbar.track, scrollbar, &());
+        backend.register_zone(scrollbar.id, scrollbar.track);
     }
 }
 
-/// `content`, when it is a bare `TextDisplay`/`List`/`Tree`/`DataTable`
-/// leaf — the same four kinds [`scroll_content_slots`]'s own
-/// `is_offset_windowed_leaf` singles out — with a locally mutated clone of
-/// its own descriptor whose `scroll_offset` is advanced to the whole row/
-/// line `offset` native units lands on (`TextDisplay` also gets
-/// `auto_scroll` disabled, so it can't override that). `None` for any
-/// other leaf kind, or a non-leaf node (a `Row`/`Column` reaches
+/// `content`, when it is a bare leaf whose widget scrolls its own rows
+/// ([`quadraui::DynWidget::scrolled_to_row`]), with a clone of that widget
+/// advanced to the whole row/line `offset` native units lands on. `None`
+/// for any other leaf, or a non-leaf node (a `Row`/`Column` reaches
 /// [`ScrollSlots::Children`] instead, never `Atomic`).
 ///
-/// Each of these four kinds renders its own `scroll_offset`-relative
-/// window into its data regardless of where its own rect sits on screen
-/// (`quadraui::TextDisplay`/`ListView`/`TreeView`/`DataTable`'s own doc:
-/// render `items`/`rows`/`lines[scroll_offset..]`) — unlike every other
-/// `Atomic` leaf kind, whose rect `scroll_content_slots` positions by
-/// shifting it `-offset` along the scroll axis, repainting a shadow of
-/// this shape instead is what lets [`paint_scroll`]'s own
-/// `ScrollSlots::Atomic` arm show the right row/line first. `leaf`'s own
-/// `id`/`scroll_px` are threaded through unchanged, so the shadow node
-/// keeps the same hit-map id and (for `List`/`Tree`/`DataTable`, whose
-/// `with_scroll_px` paint states already read it) the same pixel-smooth
-/// sub-row remainder a plain, unscrolled leaf would get. Matches via
-/// [`LayoutNode::unstyled`], so a `Styled` leaf gets the same shadow
-/// treatment as an unstyled one -- the returned shadow carries no
-/// `Styled` wrapper of its own, since [`paint_scroll`]'s own
-/// `push_styled_scope` call already has the matching override active on
-/// `backend` by the time this shadow paints.
+/// Such a widget renders its own `scroll_offset`-relative window into its
+/// data regardless of where its own rect sits on screen — unlike every
+/// other `Atomic` leaf, whose rect `scroll_content_slots` positions by
+/// shifting it `-offset` along the scroll axis, repainting a clone
+/// scrolled this way is what lets [`paint_scroll`]'s own
+/// `ScrollSlots::Atomic` arm show the right row first. The leaf's `id` is
+/// kept, so the clone has the same hit-map id. Matches via
+/// [`LayoutNode::unstyled`], so a `Styled` leaf gets the same treatment as
+/// an unstyled one -- the returned node carries no `Styled` wrapper of its
+/// own, since [`paint_scroll`]'s own `push_styled_scope` call already has
+/// the matching override active on `backend` by the time it paints.
 fn offset_windowed_leaf_scrolled_to_offset(
     content: &LayoutNode,
     offset: f32,
@@ -903,37 +649,12 @@ fn offset_windowed_leaf_scrolled_to_offset(
     let LayoutNode::Leaf(leaf) = content.unstyled() else {
         return None;
     };
+    let LeafDescriptor::Widget { kind, widget } = &leaf.descriptor;
     let row = (offset / line_height.max(1.0)).floor().max(0.0) as usize;
-    let descriptor = match &leaf.descriptor {
-        LeafDescriptor::TextDisplay(td) => {
-            let mut shadow = td.clone();
-            shadow.scroll_offset = row;
-            shadow.auto_scroll = false;
-            LeafDescriptor::TextDisplay(shadow)
-        }
-        LeafDescriptor::List(list) => {
-            let mut shadow = list.clone();
-            shadow.scroll_offset = row;
-            LeafDescriptor::List(shadow)
-        }
-        LeafDescriptor::Tree(tree) => {
-            let mut shadow = tree.clone();
-            shadow.scroll_offset = row;
-            LeafDescriptor::Tree(shadow)
-        }
-        LeafDescriptor::DataTable(table) => {
-            let mut shadow = table.clone();
-            shadow.scroll_offset = row;
-            LeafDescriptor::DataTable(shadow)
-        }
-        LeafDescriptor::Button(_) | LeafDescriptor::TabBar(_) | LeafDescriptor::Extra(_) => {
-            return None
-        }
-    };
+    let widget = widget.scrolled_to_row(row)?;
     Some(LayoutNode::Leaf(LayoutLeaf {
         id: leaf.id.clone(),
-        descriptor,
-        scroll_px: leaf.scroll_px,
+        descriptor: LeafDescriptor::Widget { kind, widget },
     }))
 }
 
@@ -965,8 +686,7 @@ pub(crate) fn scroll_view_at(
 /// Splits a [`LayoutNode::Scroll`]'s own inset area into the content
 /// viewport and the scrollbar gutter: a fixed `line_height`-wide strip
 /// along the scrolling axis's trailing edge, same convention
-/// `crate::extra_paint`'s standalone `ScrollView` leaf already paints its
-/// own track into. Reserved unconditionally (not only when
+/// a standalone `"scroll_view"` leaf already paints its own track into. Reserved unconditionally (not only when
 /// [`quadraui::ScrollView::scrollbar`] actually returns `Some`) so the
 /// viewport a frame paints into never changes shape between a frame with
 /// nothing to scroll and one with something to — [`ScrollView::scrollbar`]
@@ -1015,18 +735,24 @@ pub(crate) struct ScrollMetrics {
 
 /// Natural main-axis length of `node` along `axis`: for a `Leaf`, its own
 /// per-kind intrinsic size via [`natural_size`] (falling back to one
-/// `line_height`/`char_width`-scaled unit when that reports `None` — every
-/// `LeafDescriptor::Extra` and a `List`/`Tree`/`DataTable`'s width); for a
-/// `Row`/`Column` whose own main axis matches `axis` (a `Column` under a
+/// `line_height`/`char_width`-scaled unit when that reports `None` — a
+/// `List`/`Tree`/`DataTable`'s width, and whichever axis a generic
+/// widget's own `Primitive::measure` leaves open);
+/// for a `Row`/`Column` whose own main axis matches `axis` (a `Column` under a
 /// vertical scroll, a `Row` under a horizontal one), the sum of every
 /// child's own natural length along `axis` plus the quantised gap between
-/// them — this container's `padding`/`margin`/`justify`/`align` and each
-/// child's own `size`/`min`/`max` are NOT applied here, unlike
-/// [`layout_container_rects`]'s equal-share division: a `Scroll`'s content
-/// stacks every child at its own natural size, not flexed to fill a fixed
-/// viewport, which is the entire point of putting it in a `Scroll`. For a
-/// `Row`/`Column` on the cross axis, the max over its children's own
-/// natural length along `axis`. For anything else (`Split`/`Tabs`/`Panel`/
+/// them — this container's `padding`/`margin`/`justify`/`align` are NOT
+/// applied here, unlike [`layout_container_rects`]'s equal-share division: a
+/// `Scroll`'s content stacks every child at its own natural size, not
+/// flexed to fill a fixed viewport, which is the entire point of putting it
+/// in a `Scroll`. A child declaring [`SectionSize::Fixed`] on that matching
+/// main axis is the one `size`/`min`/`max` exception: see
+/// [`matching_axis_child_length`]'s own doc for why its declared width
+/// wins over [`natural_size`]'s content-based guess — every other
+/// `SectionSize` is still a relative share with no intrinsic length of its
+/// own, so it keeps falling through to [`natural_size`]. For a `Row`/
+/// `Column` on the cross axis, the max over its children's own natural
+/// length along `axis`. For anything else (`Split`/`Tabs`/
 /// `SidebarPanel`/`SplitTree`, or a nested `Scroll`), the same one-unit
 /// fallback a `Leaf` with no intrinsic size gets — deeper measurement of
 /// those node kinds as `Scroll` content is unimplemented today. `node` is
@@ -1064,6 +790,11 @@ pub(crate) fn natural_main_length(
 /// main axis = height) — compared against `axis` to decide "stack and sum"
 /// (own main axis matches `axis`) vs. "cross-stack and take the max" (it
 /// doesn't).
+///
+/// On the "stack and sum" branch, each child's length comes from
+/// [`matching_axis_child_length`] rather than a bare recursive
+/// [`natural_main_length`] call — see that function's own doc for why a
+/// [`SectionSize::Fixed`] child needs the detour.
 fn container_natural_main_length(
     backend: &mut dyn Backend,
     container: &LayoutContainer,
@@ -1075,26 +806,85 @@ fn container_natural_main_length(
         return 0.0;
     }
     let horizontal = matches!(axis, ScrollAxis::Horizontal);
+    let on_main_axis = container_is_row == horizontal;
     let lengths: Vec<f32> = container
         .children
         .iter()
-        .map(|child| natural_main_length(backend, &child.node, axis, metrics))
+        .map(|child| {
+            if on_main_axis {
+                matching_axis_child_length(backend, child, axis, metrics)
+            } else {
+                natural_main_length(backend, &child.node, axis, metrics)
+            }
+        })
         .collect();
-    if container_is_row == horizontal {
-        let gap_metric = if horizontal {
+    if on_main_axis {
+        let main_metric = if horizontal {
             metrics.char_width
         } else {
             metrics.line_height
         };
-        let gap = if horizontal {
-            quantise_horizontal(container.spacing.gap, gap_metric)
+        let quantise_main: fn(f32, f32) -> f32 = if horizontal {
+            quantise_horizontal
         } else {
-            quantise_vertical(container.spacing.gap, gap_metric)
+            quantise_vertical
         };
+        let gap = quantise_main(container.spacing.gap, main_metric);
         lengths.iter().sum::<f32>() + gap * (lengths.len() - 1) as f32
     } else {
         lengths.into_iter().fold(0.0_f32, f32::max)
     }
+}
+
+/// A `Row`/`Column` child's own main-axis length along `axis`, when that
+/// container's main axis matches `axis` (the "stack and sum" case both
+/// [`container_natural_main_length`] and [`scroll_content_slots`] walk — a
+/// `Row` directly or nested under a horizontal `Scroll`, a `Column` under a
+/// vertical one). A child declaring [`SectionSize::Fixed`] uses that
+/// declared size directly — quantised into native units and clamped by its
+/// own `min`/`max` via [`apply_min_max`], the same treatment
+/// [`layout_container_rects`] gives it when actually painting — instead of
+/// [`natural_main_length`]'s content-based measurement. A `List`/
+/// `DataTable`/`Tree` leaf's [`natural_size`] never reports a width (only a
+/// content-driven height), so without this detour, a `Fixed`-width `list`/
+/// `data_table` child inside a `scroll`+`row` fell back to
+/// [`natural_main_length`]'s one-unit placeholder on the horizontal axis —
+/// the `Row`'s total declared width collapsed to a handful of cells
+/// regardless of how many `Fixed` columns it held, so the `Scroll`'s own
+/// `content_len` never exceeded the viewport and `offset` had nothing to
+/// scroll, and (via [`scroll_content_slots`]) each child's own painted rect
+/// shrank the same way even when `content_len` happened to be big enough.
+/// Every other `SectionSize` (`Percent`/`Weight`/`EqualShare`/`Content`) is
+/// a relative share, not an intrinsic length, so it keeps falling through
+/// to [`natural_main_length`] unchanged.
+fn matching_axis_child_length(
+    backend: &mut dyn Backend,
+    child: &LayoutChild,
+    axis: ScrollAxis,
+    metrics: ScrollMetrics,
+) -> f32 {
+    let horizontal = matches!(axis, ScrollAxis::Horizontal);
+    if let SectionSize::Fixed(raw) = child.size {
+        let main_metric = if horizontal {
+            metrics.char_width
+        } else {
+            metrics.line_height
+        };
+        let quantise_main: fn(f32, f32) -> f32 = if horizontal {
+            quantise_horizontal
+        } else {
+            quantise_vertical
+        };
+        let spec = MainAxisSpec {
+            size: child.size,
+            min: child.min.map(|v| quantise_main(v, main_metric)),
+            max: child.max.map(|v| quantise_main(v, main_metric)),
+            content: 0.0,
+            floor: 0.0,
+        };
+        return apply_min_max(&spec, quantise_main(raw as f32, main_metric));
+    }
+    natural_main_length(backend, &child.node, axis, metrics)
 }
 
 /// One [`LayoutNode::Scroll`]'s content, resolved into paintable/
@@ -1121,7 +911,7 @@ pub(crate) enum ScrollSlots {
 /// painting/recursing/resolving it entirely, which is this container's
 /// whole mechanism for "no cell or pixel outside the viewport is painted"
 /// and "anything scrolled out of view gets no hits": an invisible slot
-/// never gets a [`PaintedHit`] (or a resolved `WidgetState` entry) in the
+/// never gets a [`PaintedHit`] (or a resolved `WidgetStateStore` entry) in the
 /// first place, rather than one that exists and is masked out afterwards.
 /// `start`/`len` are this slot's own main-axis span within the scroll's
 /// content, BEFORE `offset` is subtracted and before a cell-grid backend's
@@ -1156,8 +946,8 @@ pub(crate) fn scroll_content_slots(
     metrics: ScrollMetrics,
 ) -> ScrollSlots {
     let horizontal = matches!(axis, ScrollAxis::Horizontal);
-    // The same cell-grid-backend test `natural_size`'s `Button` arm and
-    // `crate::layout::native_units` already use. A cell-grid `draw_*`
+    // The same cell-grid-backend test `crate::layout::native_units`
+    // already uses. A cell-grid `draw_*`
     // (every TUI one, via `q_rect_to_ratatui`) clamps a negative `x`/`y`
     // to `0.0` without shrinking the matching `width`/`height`, so a slot
     // positioned with a negative main-axis origin repaints its own top
@@ -1188,7 +978,7 @@ pub(crate) fn scroll_content_slots(
         let mut cursor = 0.0_f32;
         let mut rects = Vec::with_capacity(container.children.len());
         for child in &container.children {
-            let len = natural_main_length(backend, &child.node, axis, metrics);
+            let len = matching_axis_child_length(backend, child, axis, metrics);
             let start = cursor;
             cursor += len + gap;
             let visible = scroll.is_visible(start, len);
@@ -1219,14 +1009,14 @@ pub(crate) fn scroll_content_slots(
         ScrollSlots::Children(rects)
     } else {
         let visible = scroll.is_visible(0.0, content_len);
-        // `TextDisplay`/`List`/`Tree`/`DataTable` each render their own
-        // `scroll_offset..` window into their data regardless of where
-        // their own rect sits on screen (see
+        // A widget that scrolls its own rows renders its own
+        // `scroll_offset..` window into its data regardless of where its
+        // own rect sits on screen (see
         // `offset_windowed_leaf_scrolled_to_offset`'s own doc) — shifting
-        // their rect by `-offset` the way every other `Atomic` leaf kind
+        // its rect by `-offset` the way every other `Atomic` leaf kind
         // is positioned below would just repaint from row/line `0`
         // wherever that shifted rect landed, never the `offset`th one, on
-        // every backend. Hand them the viewport itself instead;
+        // every backend. Hand it the viewport itself instead;
         // `paint_scroll`'s own `ScrollSlots::Atomic` arm is what actually
         // advances a painted shadow clone's `scroll_offset` to match.
         if is_offset_windowed_leaf(content) {
@@ -1253,27 +1043,21 @@ pub(crate) fn scroll_content_slots(
     }
 }
 
-/// Whether `content` is a bare leaf kind that renders its own
+/// Whether `content` is a bare leaf whose widget renders its own
 /// `scroll_offset`-relative window into its data regardless of where its
-/// own rect sits on screen — a `TextDisplay`/`List`/`Tree`/`DataTable`.
-/// [`scroll_content_slots`]'s own `Atomic` branch hands these the
-/// viewport itself rather than a rect shifted `-offset` along the scroll
-/// axis (which would just repaint from the first row/line every time);
-/// [`offset_windowed_leaf_scrolled_to_offset`] is what actually advances
-/// the shadow clone `paint_scroll` paints into it to show the right one.
-/// Matches via [`LayoutNode::unstyled`] so a `"style"` key on this leaf
-/// never changes which scroll strategy it gets.
+/// own rect sits on screen ([`quadraui::DynWidget::scrolls_own_rows`]). [`scroll_content_slots`]'s own `Atomic` branch hands
+/// these the viewport itself rather than a rect shifted `-offset` along
+/// the scroll axis (which would just repaint from the first row every
+/// time); [`offset_windowed_leaf_scrolled_to_offset`] is what actually
+/// advances the shadow clone `paint_scroll` paints into it to show the
+/// right one. Matches via [`LayoutNode::unstyled`] so a `"style"` key on
+/// this leaf never changes which scroll strategy it gets.
 fn is_offset_windowed_leaf(content: &LayoutNode) -> bool {
     let LayoutNode::Leaf(leaf) = content.unstyled() else {
         return false;
     };
-    matches!(
-        leaf.descriptor,
-        LeafDescriptor::TextDisplay(_)
-            | LeafDescriptor::List(_)
-            | LeafDescriptor::Tree(_)
-            | LeafDescriptor::DataTable(_)
-    )
+    let LeafDescriptor::Widget { widget, .. } = &leaf.descriptor;
+    widget.scrolls_own_rows()
 }
 
 /// Clips a scroll slot's main-axis span (`origin`, `extent`) to fit
@@ -1293,307 +1077,110 @@ fn clip_main_axis(
     (clipped_origin, (end - clipped_origin).max(0.0))
 }
 
-/// A node's intrinsic `(width, height)`, each `None` when no cheap
-/// measurement exists for that axis on this node kind — see
-/// [`natural_size`], the only producer of this type.
-struct NaturalSize {
-    width: Option<f32>,
-    height: Option<f32>,
-}
-
-impl NaturalSize {
-    /// The extent along whichever axis is `horizontal`'s container's main
-    /// axis (width for a `Row`, height for a `Column`).
-    fn main(&self, horizontal: bool) -> Option<f32> {
-        if horizontal {
-            self.width
-        } else {
-            self.height
-        }
-    }
-
-    /// [`Self::main`]'s counterpart on the container's cross axis.
-    fn cross(&self, horizontal: bool) -> Option<f32> {
-        if horizontal {
-            self.height
-        } else {
-            self.width
-        }
-    }
-}
-
-/// Best-effort intrinsic size of `node`, consulted by
-/// [`layout_container_rects`] for a [`quadraui::SectionSize::Content`]
-/// child's main-axis size and for a non-`Stretch`
-/// [`crate::layout::Align`]'s cross-axis size. Measured directly off the
-/// descriptor already decoded for painting: `Button`/`TabBar` via
-/// `Backend::measure_text` (the same measurer `quadraui::compose::
-/// menu_system` already leans on for its own label widths), `TextDisplay`
-/// via its own line count/widest line, `List`/`Tree`/`DataTable` via their
-/// own row count (height only — none of the three has a cheap intrinsic
-/// width). Every other node kind (a nested `Row`/`Column`/`Split`/`Tabs`/
-/// `Panel`/`SidebarPanel`/`SplitTree`, or an `Extra` additive primitive)
-/// has no cheap measurement at this layer and reports [`None`] on both
-/// axes — see [`NaturalSize::main`]/[`NaturalSize::cross`]'s callers for
-/// how each degrades a `None`.
+/// Best-effort intrinsic size of `node`, for a
+/// [`quadraui::SectionSize::Content`] child's main axis and a non-`Stretch`
+/// [`quadraui::Align`]'s cross axis in [`layout_container_rects`], and for a
+/// `Scroll`'s content in [`natural_main_length`]: a leaf by its widget's own
+/// `Primitive::measure`, and a `Row`/`Column` as [`NaturalSize::stacked`]
+/// over its children plus its padding and margin
+/// ([`quadraui::Spacing::outset`]), as the Rust app layer measures a stack.
+/// Other kinds (`Split`/`Tabs`/`SidebarPanel`/`SplitTree`) report [`None`].
 fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) -> NaturalSize {
-    // A `Styled` wrapper carries no geometry of its own -- unwrap straight
-    // through to whatever it wraps so a styled leaf still measures the
-    // same as an unstyled one. See `crate::layout::StyleOverride`'s own
-    // doc for why a metric override never reaches this measurement pass.
+    // A `Styled` wrapper measures what it wraps, under its own override
+    // (as `paint_styled` paints it), so a `padding` override is measured.
     if let LayoutNode::Styled(styled) = node {
-        return natural_size(backend, &styled.node, line_height);
+        let push = push_styled_override(backend, &styled.style);
+        let size = natural_size(backend, &styled.node, line_height);
+        pop_styled_override(backend, push);
+        return size;
+    }
+    let (container, horizontal) = match node {
+        LayoutNode::Leaf(_) => (None, false),
+        LayoutNode::Row(container) => (Some(container), true),
+        LayoutNode::Column(container) => (Some(container), false),
+        _ => return NaturalSize::NONE,
+    };
+    if let Some(container) = container {
+        let gap = if horizontal {
+            quantise_horizontal(container.spacing.gap, backend.char_width())
+        } else {
+            quantise_vertical(container.spacing.gap, line_height)
+        };
+        let children: Vec<NaturalSize> = container
+            .children
+            .iter()
+            .map(|child| natural_size(backend, &child.node, line_height))
+            .collect();
+        let content = NaturalSize::stacked(children, horizontal, gap);
+        return container
+            .spacing
+            .outset(content, backend.char_width(), line_height);
     }
     let LayoutNode::Leaf(leaf) = node else {
-        return NaturalSize {
-            width: None,
-            height: None,
-        };
+        return NaturalSize::NONE;
     };
-    match &leaf.descriptor {
-        LeafDescriptor::Button(button) => {
-            let (label_w, label_h) = backend.measure_text(&button.label, FontRole::Chrome);
-            // `measure_text` reports the bare label; every non-`Icon`
-            // variant paints chrome around it too (TUI's `"[ Label ]"`
-            // bracket chrome — see `quadraui::tui::button` — a pixel
-            // backend's own left/right `Button` padding). Omitting this
-            // would undersize the natural width enough to clip the
-            // chrome under `Align::Start`/`Center`/`End` or a `Content`
-            // main-axis size, not just misalign it. `char_width <= 1.0`
-            // is the same cell-grid-backend test `layout::native_units`
-            // uses; the pixel-backend branch is a nominal estimate, not
-            // a real `Style::padding` read (this layer has no `Style`
-            // handle), so it's the shakier of the two.
-            let chrome_w = if backend.char_width() <= 1.0 {
-                4.0
-            } else {
-                24.0
-            };
-            NaturalSize {
-                width: Some(label_w + chrome_w),
-                height: Some(label_h),
-            }
-        }
-        LeafDescriptor::TextDisplay(text) => {
-            let width = text
-                .lines
-                .iter()
-                .map(|line| {
-                    let line_text: String =
-                        line.spans.iter().map(|span| span.text.as_str()).collect();
-                    // `TextDisplay` is an `EditorClassPrimitive` (see
-                    // `quadraui::font_role`) -- its own lines paint in
-                    // `FontRole::Editor`, not the chrome font a `Button`/
-                    // `TabBar` label uses.
-                    backend.measure_text(&line_text, FontRole::Editor).0
-                })
-                .fold(0.0_f32, f32::max);
-            NaturalSize {
-                width: Some(width),
-                height: Some(text.lines.len() as f32 * line_height),
-            }
-        }
-        LeafDescriptor::List(list) => NaturalSize {
-            width: None,
-            height: Some(list.items.len() as f32 * line_height),
-        },
-        LeafDescriptor::Tree(tree) => NaturalSize {
-            width: None,
-            height: Some(tree.rows.len() as f32 * line_height),
-        },
-        LeafDescriptor::DataTable(table) => NaturalSize {
-            width: None,
-            height: Some(table.rows.len() as f32 * line_height),
-        },
-        LeafDescriptor::TabBar(tab_bar) => {
-            let width = tab_bar
-                .tabs
-                .iter()
-                .map(|tab| backend.measure_text(&tab.label, FontRole::Chrome).0)
-                .sum::<f32>();
-            // Top border + one row of labels + bottom border, TUI's own
-            // `quadraui::tui::tab_bar` chrome frame -- three line-heights
-            // regardless of backend, since no pixel backend reports a
-            // narrower natural height for the same chrome today.
-            const BORDER_LABEL_BORDER_ROWS: f32 = 3.0;
-            NaturalSize {
-                width: Some(width),
-                height: Some(BORDER_LABEL_BORDER_ROWS * line_height),
-            }
-        }
-        LeafDescriptor::Extra(_) => NaturalSize {
-            width: None,
-            height: None,
-        },
+    let LeafDescriptor::Widget { widget, .. } = &leaf.descriptor;
+    // No final rect exists yet at measurement time, so there is no
+    // `avail` to pass: a widget reports its content's own size, and the
+    // container clamps it.
+    let ctx = DynLayoutCtx::new(
+        line_height,
+        backend.char_width(),
+        backend.nerd_fonts_enabled(),
+    );
+    let natural = widget.measure(&ctx, DynSize::new(0.0, 0.0));
+    NaturalSize {
+        width: natural.width,
+        height: natural.height,
     }
 }
 
-/// Resolves a [`LayoutContainer`]'s children into their final paint rects:
-/// each child's [`quadraui::SectionSize`] main-axis size (clamped by its
-/// own `min`/`max`, both quantised into native units here — the same
-/// treatment [`crate::layout::Spacing`]'s own fields get), the container's
-/// [`crate::layout::Justify`] distributing any leftover main-axis space,
-/// and the container's [`crate::layout::Align`] sizing/positioning each
-/// child on the cross axis. `area` is already the container's own inset
-/// area (post `padding`/`margin` — see [`inset_for_spacing`]); `horizontal`
-/// is `true` for a `Row` (main axis = width), `false` for a `Column` (main
-/// axis = height). The one call site each in [`paint_layout`] and
-/// `crate::host::resolve_layout_node` share this so a click always
-/// resolves against the exact geometry just painted.
+/// Resolves a [`LayoutContainer`]'s children into their final paint rects
+/// through the core stack solver [`stack_rects`], measuring each child's
+/// natural size on demand with [`natural_size`]. `area` is the
+/// container's own inset area (post `padding`/`margin` — see
+/// [`inset_for_spacing`]); `horizontal` is `true` for a `Row`, `false` for
+/// a `Column`. [`paint_layout`] and `crate::host::resolve_layout_node`
+/// share this so a click resolves against the exact geometry just painted.
 pub fn layout_container_rects(
     backend: &mut dyn Backend,
     area: Rect,
     container: &LayoutContainer,
     horizontal: bool,
 ) -> Vec<Rect> {
-    let n = container.children.len();
-    if n == 0 {
-        return Vec::new();
-    }
     let char_width = backend.char_width();
     let line_height = backend.line_height();
-    let (main_metric, quantise_main): (f32, fn(f32, f32) -> f32) = if horizontal {
-        (char_width, quantise_horizontal)
-    } else {
-        (line_height, quantise_vertical)
-    };
-    let gap = quantise_main(container.spacing.gap, main_metric);
-    let container_main = if horizontal { area.width } else { area.height };
-    let usable_main = (container_main - gap * (n - 1) as f32).max(0.0);
-
-    let specs: Vec<MainAxisSpec> = container
+    let children: Vec<StackChild> = container
         .children
         .iter()
-        .map(|child| {
-            // `SectionSize::Fixed`'s own `u16` is decoded in the same
-            // portable surface-native-pixel unit as `min`/`max` below —
-            // quantise it into native units the same way before
-            // `resolve_main_axis_sizes` ever sees it.
-            let size = match child.size {
-                SectionSize::Fixed(raw) => {
-                    SectionSize::Fixed(quantise_main(raw as f32, main_metric).round() as u16)
-                }
-                other => other,
-            };
-            let content = if matches!(size, SectionSize::Content) {
-                natural_size(backend, &child.node, line_height)
-                    .main(horizontal)
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            MainAxisSpec {
-                size,
-                min: child.min.map(|v| quantise_main(v, main_metric)),
-                max: child.max.map(|v| quantise_main(v, main_metric)),
-                content,
-            }
+        .map(|child| StackChild {
+            size: child.size,
+            min: child.min,
+            max: child.max,
         })
         .collect();
-
-    let sizes = resolve_main_axis_sizes(&specs, container_main, usable_main);
-    // `justify_starts` wants the container's full main-axis extent, not
-    // `usable_main` (already gap-reduced for `resolve_main_axis_sizes`'s
-    // own budget) — it reinserts the full gap total itself when computing
-    // its own `leftover`, so passing the gap-reduced value here would
-    // subtract the gap twice.
-    let starts = justify_starts(&sizes, container_main, gap, container.justify);
-
-    let cross_extent = if horizontal { area.height } else { area.width };
-    container
-        .children
-        .iter()
-        .zip(sizes.iter())
-        .zip(starts.iter())
-        .map(|((child, &size), &start)| {
-            // `align_cross` ignores `natural_cross` entirely under the
-            // default `Align::Stretch` -- skip the measurement (a `String`
-            // allocation plus a `Backend::measure_text` call for a
-            // `TextDisplay`) so the pre-`align` default path stays free of
-            // it, the same way the main-axis `Content` size already skips
-            // `natural_size` for every other `SectionSize`.
-            let natural_cross = if container.align == Align::Stretch {
-                None
-            } else {
-                natural_size(backend, &child.node, line_height).cross(horizontal)
-            };
-            let (cross_offset, cross_size) =
-                align_cross(cross_extent, natural_cross, container.align);
-            if horizontal {
-                Rect::new(area.x + start, area.y + cross_offset, size, cross_size)
-            } else {
-                Rect::new(area.x + cross_offset, area.y + start, cross_size, size)
-            }
-        })
-        .collect()
-}
-
-/// Shrinks `area`'s main-axis extent by `gap`, anchored at the same
-/// origin — the rect [`paint_layout`]'s `Split` arm feeds `Backend::draw_split`
-/// so `Split::layout`'s own ratio/min-size clamping evaluates against the
-/// space actually available once the gap between panes is carved out,
-/// matching `Split::first_min`/`second_min`'s "a minimum applies to the
-/// pane" contract. [`apply_split_gap`] reinserts the carved-out space
-/// after painting.
-pub(crate) fn shrink_main_axis(area: Rect, horizontal: bool, gap: f32) -> Rect {
-    if horizontal {
-        Rect::new(area.x, area.y, (area.width - gap).max(0.0), area.height)
-    } else {
-        Rect::new(area.x, area.y, area.width, (area.height - gap).max(0.0))
-    }
-}
-
-/// Reinserts `gap` between a [`SplitLayout`]'s two panes after
-/// `Backend::draw_split` painted it into [`shrink_main_axis`]'s
-/// gap-reduced rect: the divider and first pane stay exactly where they
-/// were painted (so the divider's own visuals/hit region are untouched),
-/// and the second pane — its `second_bounds` plus its `SplitHit::SecondPane`
-/// hit region — shifts forward by `gap` along the main axis, so the two
-/// panes end up visually separated by blank space rather than both
-/// touching the divider. A no-op when `gap` is `0.0`, the overwhelmingly
-/// common case.
-pub(crate) fn apply_split_gap(layout: &mut SplitLayout, horizontal: bool, gap: f32) {
-    if gap <= 0.0 {
-        return;
-    }
-    let shift = |rect: Rect| -> Rect {
-        if horizontal {
-            Rect::new(rect.x + gap, rect.y, rect.width, rect.height)
-        } else {
-            Rect::new(rect.x, rect.y + gap, rect.width, rect.height)
-        }
+    let style = StackStyle {
+        gap: container.spacing.gap,
+        justify: container.justify,
+        align: container.align,
+        wrap: container.wrap,
     };
-    layout.second_bounds = shift(layout.second_bounds);
-    for (rect, hit) in layout.hit_regions.iter_mut() {
-        if matches!(hit, SplitHit::SecondPane(_)) {
-            *rect = shift(*rect);
-        }
-    }
-    // Widen `bounds` back out so it reports the real (pre-shrink) area
-    // this split occupies, not the gap-reduced rect fed to `draw_split`.
-    layout.bounds = if horizontal {
-        Rect::new(
-            layout.bounds.x,
-            layout.bounds.y,
-            layout.bounds.width + gap,
-            layout.bounds.height,
-        )
-    } else {
-        Rect::new(
-            layout.bounds.x,
-            layout.bounds.y,
-            layout.bounds.width,
-            layout.bounds.height + gap,
-        )
-    };
+    stack_rects(
+        area,
+        &children,
+        style,
+        horizontal,
+        char_width,
+        line_height,
+        &mut |i| natural_size(backend, &container.children[i].node, line_height),
+    )
 }
 
-/// Shrinks `area` by `container.spacing` — see [`crate::layout::Spacing::inset`]
+/// Shrinks `area` by `container.spacing` — see [`quadraui::Spacing::inset`]
 /// for the margin-then-padding rule and why `char_width`/`line_height` (the
 /// painting backend's own `Backend::char_width()`/`Backend::line_height()`)
-/// are needed. Kept as its own name for every `Row`/`Column` call site;
-/// `Split`/`Tabs`/`Panel` call `Spacing::inset` directly since they have no
-/// [`LayoutContainer`] to unwrap it from.
+/// are needed. `Split`/`Tabs` call `Spacing::inset` directly since they
+/// have no [`LayoutContainer`] to unwrap it from.
 fn inset_for_spacing(
     area: Rect,
     container: &LayoutContainer,
@@ -1603,190 +1190,13 @@ fn inset_for_spacing(
     container.spacing.inset(area, char_width, line_height)
 }
 
-/// Divides `area` into `n` equal shares, side by side when `horizontal` or
-/// stacked top-to-bottom otherwise, with `gap` native units of space
-/// between adjacent shares — quantised via [`quantise_horizontal`] (using
-/// `char_width`) when `horizontal`, or [`crate::layout::quantise_vertical`]
-/// (using `line_height`) otherwise, so the *distance* between two adjacent
-/// shares is always a whole number of TUI cells. The shares themselves
-/// stay fractional (`(area's main-axis extent - total_gap) / n`), so an
-/// individual share's own start position is not guaranteed to land on a
-/// cell boundary — only the gap carved out of the space between shares
-/// is quantised. Returns an empty `Vec` for `n == 0`. `gap: 0.0` behaves
-/// exactly like the equal-share split this replaced. When `gap` alone
-/// consumes the whole of `area` (so every share clamps to `0.0`), every
-/// returned rect's origin is clamped to `area`'s own far edge instead of
-/// marching past it — a share is always zero-width/height in that case,
-/// so nothing paints either way, but the geometry itself never escapes
-/// `area`.
-pub fn split_rects_with_gap(
-    area: Rect,
-    n: usize,
-    horizontal: bool,
-    gap: f32,
-    char_width: f32,
-    line_height: f32,
-) -> Vec<Rect> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let gap = if horizontal {
-        quantise_horizontal(gap, char_width)
-    } else {
-        quantise_vertical(gap, line_height)
-    };
-    let n_f = n as f32;
-    let total_gap = gap * (n.saturating_sub(1)) as f32;
-    (0..n)
-        .map(|i| {
-            let i_f = i as f32;
-            if horizontal {
-                let share = ((area.width - total_gap) / n_f).max(0.0);
-                let x = (area.x + (share + gap) * i_f).min(area.x + area.width);
-                Rect::new(x, area.y, share, area.height)
-            } else {
-                let share = ((area.height - total_gap) / n_f).max(0.0);
-                let y = (area.y + (share + gap) * i_f).min(area.y + area.height);
-                Rect::new(area.x, y, area.width, share)
-            }
-        })
-        .collect()
-}
-
-/// Divides `area` into `n` equal shares with no gap between them —
-/// [`split_rects_with_gap`] with `gap: 0.0`, kept as its own name for
-/// every caller that has no [`LayoutContainer`] spacing to thread
-/// through. `gap: 0.0` never consults either metric, so `char_width`/
-/// `line_height` here are nominal.
-pub fn split_rects(area: Rect, n: usize, horizontal: bool) -> Vec<Rect> {
-    split_rects_with_gap(area, n, horizontal, 0.0, 1.0, 1.0)
-}
-
-/// How many rows of `tree` fit in `rect` at a zero scroll offset — the
-/// viewport's true row capacity, as distinct from `TreeViewLayout`'s own
-/// `visible_rows.len()` at the tree's ACTUAL offset, which can be shorter
-/// near the end of a long list. Paints into a scratch clone rather than
-/// `tree` itself, so computing this never disturbs the real paint below.
-pub fn tree_viewport_rows(backend: &mut dyn Backend, rect: Rect, tree: &TreeView) -> usize {
-    let mut shadow = tree.clone();
-    shadow.scroll_offset = 0;
-    backend.tree_layout(rect, &shadow).visible_rows.len()
-}
-
-/// How many items of `list` fit in `rect` at a zero scroll offset — the
-/// viewport's true row capacity, mirroring [`tree_viewport_rows`] for the
-/// identical reason: `ListViewLayout::visible_items.len()` at `list`'s
-/// ACTUAL offset can be shorter near the end of a long list. Paints into
-/// no backend at all — only queries `Backend::list_layout` against a
-/// scratch clone — so computing this never disturbs the real paint.
-pub fn list_viewport_rows(backend: &mut dyn Backend, rect: Rect, list: &ListView) -> usize {
-    let mut shadow = list.clone();
-    shadow.scroll_offset = 0;
-    backend.list_layout(rect, &shadow).visible_items.len()
-}
-
-/// How many rows of `table` fit in `rect` at a zero scroll offset,
-/// mirroring [`tree_viewport_rows`]/[`list_viewport_rows`] for the
-/// identical reason: [`quadraui::DataTableLayout::visible_rows`] at
-/// `table`'s ACTUAL offset can be shorter near the end of a long table.
-/// Paints into no backend at all — only queries `Backend::data_table_layout`
-/// against a scratch clone — so computing this never disturbs the real
-/// paint.
-pub fn data_table_viewport_rows(backend: &mut dyn Backend, rect: Rect, table: &DataTable) -> usize {
-    let mut shadow = table.clone();
-    shadow.scroll_offset = 0;
-    backend.data_table_layout(rect, &shadow).visible_rows
-}
-
-/// Paints `tree` into `area`, reserving a right-hand gutter for its
-/// vertical scrollbar when one is needed, and returns `(content_rect,
-/// scrollbar, viewport_rows)` so the caller can hit-test against the SAME
-/// geometry that was actually painted (mirrors
-/// `quadraui::compose::TreeController::split_rect`, minus its drag/selection
-/// state) and drive drag/page/wheel scrolling without re-touching the
-/// backend.
-///
-/// On a backend that paints its own scrollbar overlay inside `draw_tree`
-/// ([`Backend::tree_paints_own_scrollbar`] — GTK, macOS, Win), `tree` is
-/// painted into the full `area` and the returned `Scrollbar` exists purely
-/// for hit-testing; painting it again here would double it. On a backend
-/// with no overlay (TUI), a `line_height`-wide column is reserved on the
-/// right, `tree` is painted into the narrowed rect, and the scrollbar is
-/// built and painted explicitly into the reserved column. Either way,
-/// `None` is returned (and the full `area` painted) when the rows fit
-/// without scrolling.
-pub fn draw_tree_with_scrollbar(
-    backend: &mut dyn Backend,
-    area: Rect,
-    tree: &TreeView,
-) -> (Rect, Option<Scrollbar>, usize) {
-    draw_tree_with_scrollbar_and_state(backend, area, tree, None)
-}
-
-/// [`draw_tree_with_scrollbar`], plus an optional pixel-precise
-/// `scroll_px` (lifted out of the leaf's raw descriptor dict by
-/// [`crate::scroll_px_from_value`]) painted via
-/// [`Backend::draw_tree_with_state`] instead of [`Backend::draw_tree`].
-/// `scroll_px: None` paints exactly as [`draw_tree_with_scrollbar`]
-/// already does; `Some(px)` also moves the scrollbar thumb to the same
-/// continuous position [`crate::primitives::TreeController`]'s own
-/// scrollbar does (`px / line_height`, not quantised to a whole row).
-pub fn draw_tree_with_scrollbar_and_state(
-    backend: &mut dyn Backend,
-    area: Rect,
-    tree: &TreeView,
-    scroll_px: Option<f32>,
-) -> (Rect, Option<Scrollbar>, usize) {
-    let state = quadraui::TreePaintState::default().with_scroll_px(scroll_px);
-    if backend.tree_paints_own_scrollbar() {
-        backend.draw_tree_with_state(area, tree, &state, false);
-        let scrollbar = backend.tree_vscrollbar(area, tree);
-        let viewport_rows = tree_viewport_rows(backend, area, tree);
-        return (area, scrollbar, viewport_rows);
-    }
-    let track_width = backend.line_height();
-    if area.width <= track_width {
-        backend.draw_tree_with_state(area, tree, &state, false);
-        let viewport_rows = tree_viewport_rows(backend, area, tree);
-        return (area, None, viewport_rows);
-    }
-    let content_rect = Rect::new(area.x, area.y, area.width - track_width, area.height);
-    let viewport_rows = tree_viewport_rows(backend, content_rect, tree);
-    if tree.rows.len() <= viewport_rows {
-        backend.draw_tree_with_state(area, tree, &state, false);
-        return (area, None, viewport_rows);
-    }
-    backend.draw_tree_with_state(content_rect, tree, &state, false);
-    let track_rect = Rect::new(
-        area.x + content_rect.width,
-        area.y,
-        track_width,
-        area.height,
-    );
-    let line_height = backend.line_height();
-    let thumb_offset = match scroll_px {
-        Some(px) if line_height > 0.0 => px / line_height,
-        _ => tree.scroll_offset as f32,
-    };
-    let scrollbar = Scrollbar::vertical(
-        format!("{}-scrollbar", tree.id),
-        track_rect,
-        thumb_offset,
-        tree.rows.len() as f32,
-        viewport_rows as f32,
-        track_width.max(1.0),
-    );
-    backend.draw_scrollbar(track_rect, &scrollbar);
-    (content_rect, Some(scrollbar), viewport_rows)
-}
-
 /// Walks `node`'s layout tree collecting the tree-address `id` ->
-/// `Button::tooltip` text of every `Button` leaf that sets one — the
-/// layout-tree counterpart of a `BindingHost`'s own `button` slot read.
-/// [`paint_leaf`] keys a layout-tree leaf's [`PaintedHit::Button`] by this
-/// same tree-address id (not the descriptor's own embedded `Button::id`,
-/// which a render callback may leave at its default and reuse across
-/// leaves — see [`paint_leaf`]'s own doc), so a binding that paints
+/// `Button::tooltip` text of every `"button"`-kind
+/// [`LeafDescriptor::Widget`] leaf that sets one. [`paint_leaf`] keys a
+/// layout-tree leaf's [`PaintedHit::Widget`] by this same tree-address id
+/// (not the descriptor's own embedded `Button::id`, which a render
+/// callback may leave at its default and reuse across leaves — see
+/// [`paint_leaf`]'s own doc), so a binding that paints
 /// through [`paint_layout`] calls this once per render and feeds the
 /// result to `crate::host::BindingHost::set_leaf_tooltips`: one
 /// `crate::host::BindingHost::hover_tooltip_text` lookup then resolves a
@@ -1801,10 +1211,18 @@ pub fn collect_leaf_tooltips(node: &LayoutNode, out: &mut HashMap<WidgetId, Stri
                 collect_leaf_tooltips(&child.node, out);
             }
         }
+        LayoutNode::Grid(grid) => {
+            for child in &grid.children {
+                collect_leaf_tooltips(child, out);
+            }
+        }
         LayoutNode::Leaf(leaf) => {
-            if let LeafDescriptor::Button(button) = &leaf.descriptor {
-                if let Some(tooltip) = &button.tooltip {
-                    out.insert(WidgetId::new(leaf.id.clone()), tooltip.clone());
+            let LeafDescriptor::Widget { kind, widget } = &leaf.descriptor;
+            if *kind == "button" {
+                if let Some(button) = widget.as_ref().downcast_ref::<Button>() {
+                    if let Some(tooltip) = &button.tooltip {
+                        out.insert(WidgetId::new(leaf.id.clone()), tooltip.clone());
+                    }
                 }
             }
         }
@@ -1817,7 +1235,6 @@ pub fn collect_leaf_tooltips(node: &LayoutNode, out: &mut HashMap<WidgetId, Stri
                 collect_leaf_tooltips(&entry.content, out);
             }
         }
-        LayoutNode::Panel(panel_node) => collect_leaf_tooltips(&panel_node.content, out),
         LayoutNode::SidebarPanel(sidebar_node) => collect_leaf_tooltips(&sidebar_node.content, out),
         LayoutNode::SplitTree(split_tree) => {
             for leaf in &split_tree.leaves {
@@ -1829,109 +1246,40 @@ pub fn collect_leaf_tooltips(node: &LayoutNode, out: &mut HashMap<WidgetId, Stri
     }
 }
 
-/// Paints one leaf's descriptor into the whole `area` its container gave
-/// it. Appends a [`PaintedHit`] for it, keyed by the leaf's own tree-address
-/// `id` (not the descriptor's embedded `id`, which a render callback may
-/// leave at its default and reuse across leaves) so a later pointer event
-/// can be routed back to this exact slot in the layout tree.
+/// Paints one leaf's widget into the whole `area` its container gave it.
+/// Appends a [`PaintedHit::Widget`] for it, keyed by the leaf's own
+/// tree-address `id` (not the descriptor's embedded `id`, which a render
+/// callback may leave at its default and reuse across leaves) so a later
+/// pointer event can be routed back to this exact slot in the layout tree.
 pub fn paint_leaf(
     backend: &mut dyn Backend,
     area: Rect,
     leaf: &LayoutLeaf,
     hits: &mut Vec<PaintedHit>,
-    chrome_interaction: &dyn Fn(WidgetId) -> InteractionState,
 ) {
-    let id = WidgetId::new(leaf.id.clone());
-    match &leaf.descriptor {
-        LeafDescriptor::Button(button) => {
-            let layout = backend.draw_button(area, button);
-            hits.push(PaintedHit::Button { id, layout });
-        }
-        LeafDescriptor::TextDisplay(text_display) => {
-            hits.push(draw_text_display_hit(backend, id, area, text_display));
-        }
-        LeafDescriptor::List(list) => {
-            let state = quadraui::ListPaintState::default().with_scroll_px(leaf.scroll_px);
-            backend.draw_list_with_state(area, list, &state, false);
-            let layout = backend.list_layout(area, list);
-            let viewport_rows = list_viewport_rows(backend, area, list);
-            hits.push(PaintedHit::List {
-                id,
-                area,
-                clip: area,
-                layout,
-                selected_idx: list.selected_idx,
-                total_items: list.items.len(),
-                scroll_offset: list.scroll_offset,
-                viewport_rows,
-            });
-        }
-        LeafDescriptor::Tree(tree) => {
-            let (content_rect, scrollbar, viewport_rows) =
-                draw_tree_with_scrollbar_and_state(backend, area, tree, leaf.scroll_px);
-            let layout = backend.tree_layout(content_rect, tree);
-            hits.push(PaintedHit::Tree {
-                id,
-                area: content_rect,
-                clip: content_rect,
-                layout,
-                row_paths: tree.rows.iter().map(|row| row.path.clone()).collect(),
-                scrollbar,
-                scroll_offset: tree.scroll_offset,
-                viewport_rows,
-                editing: tree
-                    .rows
-                    .iter()
-                    .find_map(|row| row.edit.clone().map(|edit| (row.path.clone(), edit))),
-            });
-        }
-        LeafDescriptor::DataTable(data_table) => {
-            let state = quadraui::DataTablePaintState::default().with_scroll_px(leaf.scroll_px);
-            let layout = backend.draw_data_table_with_state(area, data_table, &state);
-            let viewport_rows = layout.visible_rows;
-            hits.push(PaintedHit::DataTable {
-                id,
-                area,
-                clip: area,
-                layout,
-                scroll_offset: data_table.scroll_offset,
-                total_rows: data_table.rows.len(),
-                selected_idx: data_table.selected_idx,
-                viewport_rows,
-            });
-        }
-        LeafDescriptor::TabBar(tab_bar) => {
-            let layout = backend.draw_tab_bar_layout(area, tab_bar, None);
-            hits.push(PaintedHit::TabBar {
-                id,
-                area,
-                clip: area,
-                layout,
-                focused_index: None,
-                tab_count: tab_bar.tabs.len(),
-            });
-        }
-        LeafDescriptor::Extra(extra) => {
-            let interaction = chrome_interaction(id);
-            let chrome_hits = extra.paint_chrome(backend, area, &interaction);
-            hits.push(PaintedHit::Extra {
-                id,
-                area,
-                extra: Rc::clone(extra),
-                chrome_hits,
-            });
-        }
+    let LeafDescriptor::Widget { widget, .. } = &leaf.descriptor;
+    if paint_widget_leaf(backend, area, widget.as_ref()) {
+        hits.push(PaintedHit::Widget {
+            id: WidgetId::new(leaf.id.clone()),
+            area,
+            widget: Rc::clone(widget),
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
-    use crate::layout::{EdgeInsets, Spacing, StyleOverride};
+    use crate::layout::StyleOverride;
+    use quadraui::layout::stack::split_rects_with_gap;
+    use quadraui::{DataTable, ListView, TextDisplay, TreeView};
     use quadraui::{Decoration, StyledSpan, TextDisplayLine};
+    use quadraui::{EdgeInsets, Spacing};
 
     /// A real font's reported char/line metrics (GTK/macOS/Win) — any
-    /// value `> 1.0` takes [`crate::layout::quantise_horizontal`]/
+    /// value `> 1.0` takes [`quadraui::layout::stack::quantise_horizontal`]/
     /// [`quantise_vertical`]'s pixel-backend passthrough branch, so these
     /// particular numbers aren't load-bearing, just plausible ones.
     const PIXEL_CHAR_WIDTH: f32 = 8.0;
@@ -2048,161 +1396,9 @@ mod tests {
         }
     }
 
-    /// When `gap` alone consumes the whole area, every share clamps to
-    /// `0.0` but the geometry itself must still stay inside `area` — see
-    /// [`split_rects_with_gap`]'s doc for why marching origins past the
-    /// far edge is a latent hit-test/overdraw hazard even though nothing
-    /// actually paints into a zero-sized rect.
-    #[test]
-    fn split_rects_with_gap_clamps_origins_when_gap_exceeds_the_area() {
-        let area = Rect::new(0.0, 0.0, 10.0, 10.0);
-        let rects = split_rects_with_gap(area, 5, true, 4.0, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        assert_eq!(rects.len(), 5);
-        for rect in &rects {
-            assert_eq!(rect.width, 0.0);
-            assert!(
-                rect.x <= area.x + area.width,
-                "origin must not escape area: {rect:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn split_rects_with_gap_leaves_whole_unit_gaps_between_shares() {
-        let area = Rect::new(0.0, 0.0, 33.0, 10.0);
-        let rects = split_rects_with_gap(area, 3, true, 3.0, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        assert_eq!(rects.len(), 3);
-        // 33 width, 2 gaps of 3 => 27 left for 3 equal shares of 9 each.
-        assert_eq!(rects[0], Rect::new(0.0, 0.0, 9.0, 10.0));
-        assert_eq!(rects[1], Rect::new(12.0, 0.0, 9.0, 10.0));
-        assert_eq!(rects[2], Rect::new(24.0, 0.0, 9.0, 10.0));
-    }
-
-    #[test]
-    fn split_rects_with_gap_zero_matches_the_plain_equal_split() {
-        let area = Rect::new(0.0, 0.0, 30.0, 10.0);
-        assert_eq!(
-            split_rects_with_gap(area, 3, true, 0.0, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT),
-            split_rects(area, 3, true)
-        );
-    }
-
-    #[test]
-    fn split_rects_with_gap_quantises_a_fractional_gap_up() {
-        let area = Rect::new(0.0, 0.0, 20.0, 10.0);
-        let rects = split_rects_with_gap(area, 2, true, 0.4, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        // 0.4 rounds up to a whole unit of gap (1.0).
-        assert_eq!(rects[1].x - (rects[0].x + rects[0].width), 1.0);
-    }
-
-    /// The same fractional gap from a cell-grid backend's own metrics:
-    /// `0.4` surface-native pixels is nowhere near one nominal 8px-wide
-    /// cell, so it still rounds up to exactly one whole TUI cell of gap —
-    /// same outcome as the pixel-backend case above, by a different route.
-    #[test]
-    fn split_rects_with_gap_quantises_a_fractional_gap_up_on_tui() {
-        let area = Rect::new(0.0, 0.0, 20.0, 10.0);
-        let rects = split_rects_with_gap(area, 2, true, 0.4, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        assert_eq!(rects[1].x - (rects[0].x + rects[0].width), 1.0);
-    }
-
-    // ── Split/Tabs/Panel spacing (issue #2025) ──────────────────────────
+    // ── Split/Tabs spacing ───────────────────────────────────────────────
 
     use quadraui::SplitMeasure;
-
-    /// A `"split"` node's `margin`/`padding` inset the whole split area
-    /// before `Split::layout` divides it — the exact [`Spacing::inset`]
-    /// call `paint_layout`'s `LayoutNode::Split` arm makes, on a pixel
-    /// backend where the padding/margin values pass straight through.
-    #[test]
-    fn split_spacing_insets_the_whole_area_on_a_pixel_backend() {
-        let area = Rect::new(0.0, 0.0, 100.0, 50.0);
-        let spacing = Spacing {
-            padding: EdgeInsets::uniform(5.0),
-            margin: 3.0,
-            gap: 0.0,
-        };
-        let inset = spacing.inset(area, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        assert_eq!(inset, Rect::new(8.0, 8.0, 100.0 - 16.0, 50.0 - 16.0));
-    }
-
-    /// The same inset on TUI shrinks the pixel padding/margin into whole
-    /// cells, same rule as a `"row"`/`"column"` node's own spacing.
-    #[test]
-    fn split_spacing_insets_the_whole_area_on_tui() {
-        let area = Rect::new(0.0, 0.0, 80.0, 24.0);
-        let spacing = Spacing {
-            padding: EdgeInsets::uniform(12.0),
-            margin: 0.0,
-            gap: 0.0,
-        };
-        let inset = spacing.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        // ceil(12 / 8) = 2 columns each side, ceil(12 / 16) = 1 row each side.
-        assert_eq!(inset, Rect::new(2.0, 1.0, 80.0 - 4.0, 24.0 - 2.0));
-    }
-
-    /// [`shrink_main_axis`]/[`apply_split_gap`] together implement a
-    /// split's `gap`: the available space `Split::layout` divides is
-    /// reduced by the gap first (so `first_min`/`second_min` are evaluated
-    /// against the space left AFTER the gap, not before), and the second
-    /// pane is shifted forward by exactly the gap afterwards, landing it
-    /// flush with the original area's far edge.
-    #[test]
-    fn split_gap_is_carved_out_before_dividing_then_reinserted() {
-        let area = Rect::new(0.0, 0.0, 100.0, 40.0);
-        let gap = 10.0;
-        let draw_area = shrink_main_axis(area, true, gap);
-        assert_eq!(draw_area, Rect::new(0.0, 0.0, 90.0, 40.0));
-
-        let split = Split {
-            id: WidgetId::new("s"),
-            direction: SplitDirection::Horizontal,
-            ratio: 0.5,
-            first_min: 0.0,
-            second_min: 0.0,
-        };
-        let mut layout = split.layout(draw_area, SplitMeasure::new(1.0));
-        let first_width_before = layout.first_bounds.width;
-        let second_x_before = layout.second_bounds.x;
-
-        apply_split_gap(&mut layout, true, gap);
-
-        // The divider/first pane painted into `draw_area` stay exactly
-        // where they were -- only the second pane and its hit region move.
-        assert_eq!(layout.first_bounds.width, first_width_before);
-        assert_eq!(layout.second_bounds.x, second_x_before + gap);
-        // The second pane now reaches exactly the far edge of the
-        // original (pre-shrink) area -- the gap didn't leak room outside
-        // it, and didn't leave any slack short of it either.
-        assert_eq!(
-            layout.second_bounds.x + layout.second_bounds.width,
-            area.x + area.width
-        );
-        let second_hit = layout
-            .hit_regions
-            .iter()
-            .find(|(_, hit)| matches!(hit, SplitHit::SecondPane(_)))
-            .expect("a second-pane hit region");
-        assert_eq!(second_hit.0.x, second_x_before + gap);
-    }
-
-    /// `gap: 0.0` is a no-op — [`apply_split_gap`] leaves every rect and
-    /// hit region exactly as `Backend::draw_split` returned it.
-    #[test]
-    fn split_gap_zero_is_a_no_op() {
-        let area = Rect::new(0.0, 0.0, 100.0, 40.0);
-        let split = Split {
-            id: WidgetId::new("s"),
-            direction: SplitDirection::Horizontal,
-            ratio: 0.5,
-            first_min: 0.0,
-            second_min: 0.0,
-        };
-        let mut layout = split.layout(area, SplitMeasure::new(1.0));
-        let before = layout.clone();
-        apply_split_gap(&mut layout, true, 0.0);
-        assert_eq!(layout, before);
-    }
 
     /// Minimal [`quadraui::AppLogic`] around a `LayoutNode::Split` of two
     /// empty `Row` children, with `first_min`/`second_min` both set to
@@ -2239,9 +1435,7 @@ mod tests {
                 spacing: Spacing::default(),
             });
             let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
+            paint_layout(backend, area, &node, &mut hits);
             self.engine.set_hits(hits);
         }
 
@@ -2324,18 +1518,20 @@ mod tests {
             let leaf = |id: &str, label: &str| {
                 LayoutNode::Leaf(LayoutLeaf {
                     id: id.to_string(),
-                    descriptor: LeafDescriptor::Button(Button::new(WidgetId::new(id), label)),
-                    scroll_px: None,
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "button",
+                        widget: Rc::new(Button::new(WidgetId::new(id), label)),
+                    },
                 })
             };
             let row = LayoutNode::Row(LayoutContainer::new(
                 vec![
                     leaf("a", "Alpha"),
                     LayoutNode::Styled(crate::layout::LayoutStyled {
-                        style: StyleOverride {
+                        style: Box::new(StyleOverride {
                             fg: Some(quadraui::Color::rgb(0, 255, 0)),
                             ..StyleOverride::default()
-                        },
+                        }),
                         node: Box::new(leaf("b", "Bravo")),
                     }),
                     leaf("c", "Charlie"),
@@ -2343,16 +1539,14 @@ mod tests {
                 Spacing::default(),
             ));
             let node = LayoutNode::Styled(crate::layout::LayoutStyled {
-                style: StyleOverride {
+                style: Box::new(StyleOverride {
                     fg: Some(quadraui::Color::rgb(255, 0, 0)),
                     ..StyleOverride::default()
-                },
+                }),
                 node: Box::new(row),
             });
             let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
+            paint_layout(backend, area, &node, &mut hits);
             self.engine.set_hits(hits);
         }
 
@@ -2432,18 +1626,20 @@ mod tests {
                 button.variant = quadraui::ButtonVariant::Icon;
                 LayoutNode::Leaf(LayoutLeaf {
                     id: id.to_string(),
-                    descriptor: LeafDescriptor::Button(button),
-                    scroll_px: None,
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "button",
+                        widget: Rc::new(button),
+                    },
                 })
             };
             let row = LayoutNode::Row(LayoutContainer::new(
                 vec![
                     icon_button("a", "Alpha"),
                     LayoutNode::Styled(crate::layout::LayoutStyled {
-                        style: StyleOverride {
+                        style: Box::new(StyleOverride {
                             bg: Some(quadraui::Color::rgb(0, 255, 0)),
                             ..StyleOverride::default()
-                        },
+                        }),
                         node: Box::new(icon_button("b", "Bravo")),
                     }),
                     icon_button("c", "Charlie"),
@@ -2451,16 +1647,14 @@ mod tests {
                 Spacing::default(),
             ));
             let node = LayoutNode::Styled(crate::layout::LayoutStyled {
-                style: StyleOverride {
+                style: Box::new(StyleOverride {
                     bg: Some(quadraui::Color::rgb(255, 0, 0)),
                     ..StyleOverride::default()
-                },
+                }),
                 node: Box::new(row),
             });
             let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
+            paint_layout(backend, area, &node, &mut hits);
             self.engine.set_hits(hits);
         }
 
@@ -2540,34 +1734,34 @@ mod tests {
                 let primary = |id: &str, label: &str| {
                     LayoutNode::Leaf(LayoutLeaf {
                         id: id.to_string(),
-                        descriptor: LeafDescriptor::Button(Button::new(WidgetId::new(id), label)),
-                        scroll_px: None,
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "button",
+                            widget: Rc::new(Button::new(WidgetId::new(id), label)),
+                        },
                     })
                 };
                 let row = LayoutNode::Row(LayoutContainer::new(
                     vec![
                         primary("unstyled", "Unstyled"),
                         LayoutNode::Styled(crate::layout::LayoutStyled {
-                            style: StyleOverride {
+                            style: Box::new(StyleOverride {
                                 bg: Some(quadraui::Color::rgb(0, 255, 0)),
                                 ..StyleOverride::default()
-                            },
+                            }),
                             node: Box::new(primary("bg", "BgOnly")),
                         }),
                         LayoutNode::Styled(crate::layout::LayoutStyled {
-                            style: StyleOverride {
+                            style: Box::new(StyleOverride {
                                 accent_bg: Some(quadraui::Color::rgb(0, 255, 0)),
                                 ..StyleOverride::default()
-                            },
+                            }),
                             node: Box::new(primary("accent_bg", "AccentBg")),
                         }),
                     ],
                     Spacing::default(),
                 ));
                 let mut hits = Vec::new();
-                paint_layout(backend, area, &row, &mut hits, &|id| {
-                    self.engine.chrome_interaction(id)
-                });
+                paint_layout(backend, area, &row, &mut hits);
                 self.engine.set_hits(hits);
             }
             fn handle(
@@ -2660,9 +1854,7 @@ mod tests {
                 )
                 .expect("valid tree");
                 let mut hits = Vec::new();
-                paint_layout(backend, area, &node, &mut hits, &|id| {
-                    self.engine.chrome_interaction(id)
-                });
+                paint_layout(backend, area, &node, &mut hits);
                 self.engine.set_hits(hits);
             }
             fn handle(
@@ -2813,38 +2005,6 @@ mod tests {
         assert_eq!(inset, Rect::new(8.0, 8.0, 200.0 - 16.0, 100.0 - 16.0));
     }
 
-    /// A `"panel"` node's `margin`/`padding` inset the whole panel area —
-    /// chrome and content both — before `Backend::draw_panel` paints it,
-    /// the same [`Spacing::inset`] call every other spacing-aware node
-    /// kind makes. `padding: 12` on an 80×24 terminal must leave real room
-    /// to paint the panel into.
-    #[test]
-    fn panel_spacing_insets_the_whole_area_and_does_not_clip_on_tui() {
-        let area = Rect::new(0.0, 0.0, 80.0, 24.0);
-        let spacing = Spacing {
-            padding: EdgeInsets::uniform(12.0),
-            margin: 0.0,
-            gap: 0.0,
-        };
-        let inset = spacing.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        assert_eq!(inset, Rect::new(2.0, 1.0, 80.0 - 4.0, 24.0 - 2.0));
-        assert!(inset.width > 0.0, "panel must not clip to zero width");
-        assert!(inset.height > 0.0, "panel must not clip to zero height");
-    }
-
-    /// The same inset on a pixel backend.
-    #[test]
-    fn panel_spacing_insets_the_whole_area_on_a_pixel_backend() {
-        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
-        let spacing = Spacing {
-            padding: EdgeInsets::uniform(5.0),
-            margin: 3.0,
-            gap: 0.0,
-        };
-        let inset = spacing.inset(area, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        assert_eq!(inset, Rect::new(8.0, 8.0, 200.0 - 16.0, 100.0 - 16.0));
-    }
-
     // ── `layout_container_rects`: per-child size/min/max/justify/align ──
     //
     // Headless render tests driven straight through `quadraui::tui::
@@ -2853,8 +2013,9 @@ mod tests {
     // terminal sizes per mode so a mode's own math isn't accidentally
     // pinned to one viewport.
 
-    use crate::layout::{Align, Justify, LayoutChild};
+    use crate::layout::LayoutChild;
     use quadraui::tui::TuiBackend;
+    use quadraui::{Align, Justify};
 
     fn tui() -> TuiBackend {
         TuiBackend::new()
@@ -2864,8 +2025,10 @@ mod tests {
         LayoutChild {
             node: LayoutNode::Leaf(LayoutLeaf {
                 id: id.to_string(),
-                descriptor: LeafDescriptor::Button(Button::new(WidgetId::new(id), id)),
-                scroll_px: None,
+                descriptor: LeafDescriptor::Widget {
+                    kind: "button",
+                    widget: Rc::new(Button::new(WidgetId::new(id), id)),
+                },
             }),
             size,
             min,
@@ -2879,6 +2042,7 @@ mod tests {
             spacing: Spacing::default(),
             justify,
             align,
+            wrap: false,
         }
     }
 
@@ -3042,6 +2206,7 @@ mod tests {
             },
             justify: Justify::End,
             align: Align::Stretch,
+            wrap: false,
         };
 
         let end = fixed_with_gap();
@@ -3068,8 +2233,10 @@ mod tests {
             let one = || {
                 vec![LayoutChild::new(LayoutNode::Leaf(LayoutLeaf {
                     id: "x".to_string(),
-                    descriptor: LeafDescriptor::Button(Button::new(WidgetId::new("x"), "x")),
-                    scroll_px: None,
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "button",
+                        widget: Rc::new(Button::new(WidgetId::new("x"), "x")),
+                    },
                 }))]
             };
 
@@ -3095,6 +2262,267 @@ mod tests {
         }
     }
 
+    /// A `wrap: true` row flows its children onto a second line once a
+    /// third `SectionSize::Fixed(80)` (10 cells on `TuiBackend`) child no
+    /// longer fits beside the first two inside a 25-cell-wide area, then
+    /// unwraps back onto a single line once the area widens to fit all
+    /// three — the headless acceptance case this feature exists for.
+    #[test]
+    fn wrap_flows_overflowing_children_onto_a_new_line_and_unwraps_when_widened() {
+        let children = || {
+            vec![
+                leaf_child("a", SectionSize::Fixed(80), None, None),
+                leaf_child("b", SectionSize::Fixed(80), None, None),
+                leaf_child("c", SectionSize::Fixed(80), None, None),
+            ]
+        };
+        let wrapping = LayoutContainer {
+            wrap: true,
+            ..row(children(), Justify::Start, Align::Stretch)
+        };
+
+        // 25 cells: the first two 10-cell children fit on one line, the
+        // third does not and wraps onto a second line.
+        let narrow = Rect::new(0.0, 0.0, 25.0, 10.0);
+        let rects = layout_container_rects(&mut tui(), narrow, &wrapping, true);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[0].y, 0.0);
+        assert_eq!(rects[1].y, 0.0);
+        assert_eq!(rects[2].y, 1.0);
+        assert_eq!(rects[0].x, 0.0);
+        assert_eq!(rects[1].x, 10.0);
+        assert_eq!(rects[2].x, 0.0);
+        for rect in &rects {
+            assert_eq!(rect.width, 10.0);
+        }
+
+        // Widened to 30 cells: all three now fit on a single line.
+        let wide = Rect::new(0.0, 0.0, 30.0, 10.0);
+        let rects = layout_container_rects(&mut tui(), wide, &wrapping, true);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[0].y, 0.0);
+        assert_eq!(rects[1].y, 0.0);
+        assert_eq!(rects[2].y, 0.0);
+        assert_eq!(rects[0].x, 0.0);
+        assert_eq!(rects[1].x, 10.0);
+        assert_eq!(rects[2].x, 20.0);
+    }
+
+    /// The distance between a wrapped row's lines is a *cross-axis* (here,
+    /// vertical) distance, so it is quantised by `quantise_vertical`
+    /// against `line_height`, not `quantise_horizontal` against
+    /// `char_width` the way the gap *within* each line is — `"gap": 16`
+    /// quantises to `2` cells horizontally (`ceil(16 / 8)`) but only `1`
+    /// cell vertically (`ceil(16 / 16)`) on [`TuiBackend`], so the two
+    /// gaps in this test must differ.
+    #[test]
+    fn wrap_line_gap_is_quantised_by_the_cross_axis_rule_not_the_main_axis_one() {
+        let children = vec![
+            leaf_child("a", SectionSize::Fixed(80), None, None),
+            leaf_child("b", SectionSize::Fixed(80), None, None),
+            leaf_child("c", SectionSize::Fixed(80), None, None),
+        ];
+        let wrapping = LayoutContainer {
+            wrap: true,
+            spacing: Spacing {
+                gap: 16.0,
+                ..Spacing::default()
+            },
+            ..row(children, Justify::Start, Align::Stretch)
+        };
+
+        // 25 cells: `a`/`b` are 10 cells each plus a 2-cell horizontal
+        // gap (22 total) fit; a third 10-cell child would need 34 and
+        // wraps onto a second line.
+        let area = Rect::new(0.0, 0.0, 25.0, 10.0);
+        let rects = layout_container_rects(&mut tui(), area, &wrapping, true);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[0].x, 0.0);
+        assert_eq!(rects[1].x, 12.0, "main-axis gap quantises to 2 cells");
+        assert_eq!(rects[0].y, 0.0);
+        assert_eq!(rects[1].y, 0.0);
+        // The first line is 1 cell tall; the second line starts after it
+        // plus a 1-cell *cross*-axis gap, not the 2-cell main-axis one.
+        assert_eq!(
+            rects[2].y, 2.0,
+            "cross-axis line gap quantises to 1 cell, not the main-axis rule's 2"
+        );
+    }
+
+    /// `wrap: true` on a `Column` still wraps along its own main axis
+    /// (vertical), but the resulting lines stack along the *cross* axis —
+    /// horizontally, since a `Column`'s cross axis is its width. Two
+    /// one-cell-tall `Fixed(16)` children inside a one-cell-tall area
+    /// cannot share a line, so the second lands in a new line placed
+    /// beside (not below) the first.
+    #[test]
+    fn wrap_on_a_column_stacks_new_lines_along_its_horizontal_cross_axis() {
+        let children = vec![
+            leaf_child("a", SectionSize::Fixed(16), None, None),
+            leaf_child("b", SectionSize::Fixed(16), None, None),
+        ];
+        let wrapping = LayoutContainer {
+            wrap: true,
+            ..row(children, Justify::Start, Align::Stretch)
+        };
+        let narrow = Rect::new(0.0, 0.0, 10.0, 1.0);
+        let rects = layout_container_rects(&mut tui(), narrow, &wrapping, false);
+        // Both start at the top of their own line (`y`)...
+        assert_eq!(rects[0].y, 0.0);
+        assert_eq!(rects[1].y, 0.0);
+        // ...but the second's line is offset along `x`, not stacked
+        // underneath the first.
+        assert_eq!(rects[0].x, 0.0);
+        assert!(rects[1].x > rects[0].x);
+    }
+
+    /// Every one of the text-entry leaf kinds sizes to its own content
+    /// under a non-`Stretch` `Align`, exactly like a `Button`/
+    /// `TextDisplay`/`TabBar` leaf already does in
+    /// [`align_every_value_at_two_terminal_sizes`] above, through its own
+    /// `Primitive::measure`.
+    /// `Align::Start`/`Center`/`End` each size the child to its reported
+    /// natural height (well under the tall `area` below, so "non-
+    /// stretched" is unambiguous) and position it at the top, middle,
+    /// or bottom of the container respectively; only `Align::Stretch`
+    /// (checked once up front) still fills the whole extent.
+    #[test]
+    fn align_sizes_every_text_entry_leaf_kind_to_its_own_natural_height() {
+        use quadraui::primitive::DynWidget;
+        use quadraui::{PasswordInput, TextArea, TextField, TextInput};
+
+        let kinds: Vec<(&'static str, Rc<dyn DynWidget>)> = vec![
+            (
+                "text_input",
+                Rc::new(TextInput::new(WidgetId::new("text_input"))),
+            ),
+            (
+                "text_field",
+                Rc::new(TextField::new(WidgetId::new("text_field"))),
+            ),
+            (
+                "password",
+                Rc::new(PasswordInput::new(WidgetId::new("password"))),
+            ),
+            (
+                "textarea",
+                Rc::new(TextArea::new(WidgetId::new("textarea"))),
+            ),
+        ];
+
+        let height = 24.0_f32;
+        let area = Rect::new(0.0, 0.0, 80.0, height);
+        for (name, widget) in kinds {
+            let leaf = || {
+                LayoutNode::Leaf(LayoutLeaf {
+                    id: name.to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: name,
+                        widget: widget.clone(),
+                    },
+                })
+            };
+            let child = || vec![LayoutChild::new(leaf())];
+
+            let mut backend = tui();
+            let line_height = backend.line_height();
+            let natural = natural_size(&mut backend, &leaf(), line_height)
+                .height
+                .unwrap_or_else(|| {
+                    panic!("{name} should report a natural height for this test to be meaningful")
+                });
+            assert!(
+                natural < height,
+                "{name}'s natural height {natural} should be well under the container's \
+                 {height} for Start/Center/End to visibly differ from Stretch"
+            );
+
+            let stretch = row(child(), Justify::Start, Align::Stretch);
+            let rects = layout_container_rects(&mut tui(), area, &stretch, true);
+            assert_eq!(
+                rects[0].height, height,
+                "{name}: Stretch should still fill the extent"
+            );
+
+            let start = row(child(), Justify::Start, Align::Start);
+            let rects = layout_container_rects(&mut tui(), area, &start, true);
+            assert_eq!(rects[0].y, 0.0, "{name}: Start should anchor at the top");
+            assert_eq!(rects[0].height, natural, "{name}: Start should not stretch");
+
+            let center = row(child(), Justify::Start, Align::Center);
+            let rects = layout_container_rects(&mut tui(), area, &center, true);
+            assert_eq!(
+                rects[0].y,
+                (height - natural) / 2.0,
+                "{name}: Center should center on the cross axis"
+            );
+            assert_eq!(
+                rects[0].height, natural,
+                "{name}: Center should not stretch"
+            );
+
+            let end = row(child(), Justify::Start, Align::End);
+            let rects = layout_container_rects(&mut tui(), area, &end, true);
+            assert_eq!(
+                rects[0].y,
+                height - natural,
+                "{name}: End should anchor at the bottom"
+            );
+            assert_eq!(rects[0].height, natural, "{name}: End should not stretch");
+        }
+    }
+
+    /// [`Switch`]'s and [`RadioGroup`]'s cross-axis (width) natural size on
+    /// a cell-grid backend has to match the cell count their own TUI
+    /// painter actually paints, not just [`Checkbox`]'s shape: a
+    /// `Switch` under-reporting its `4`-cell `[● ]`/`[ ●]` track collapses
+    /// its own cell painter's knob column so on/off paint identically, and
+    /// a `RadioGroup` under-reporting its `"(x) label"` chrome by even one
+    /// cell truncates the last label character under a non-`Stretch`
+    /// `Column` align. Both resolve through
+    /// [`quadraui::primitive::Primitive::measure`] (the generic
+    /// [`crate::widget_kinds::WIDGET_KINDS`] seam), so this test builds a
+    /// cells-mode `LayoutCtx` from the same backend's own metrics.
+    #[test]
+    fn switch_and_radio_group_natural_width_matches_what_tui_paints() {
+        use quadraui::primitive::{LayoutCtx, Primitive};
+        use quadraui::{RadioGroup, RadioOption, Switch};
+
+        let backend = tui();
+        let char_width = backend.char_width();
+        let ctx = LayoutCtx::new(backend.chrome_line_height(), char_width, false);
+
+        let switch = Switch::new(WidgetId::new("switch"));
+        let switch_width =
+            Primitive::measure(&switch, &ctx, quadraui::primitive::Size::new(0.0, 0.0))
+                .width
+                .expect("Switch reports a natural width");
+        assert_eq!(
+            switch_width, 4.0,
+            "Switch's natural width should match its own cell painter's 4-cell track"
+        );
+
+        let group = RadioGroup::new(
+            WidgetId::new("radio_group"),
+            vec![
+                RadioOption::new(WidgetId::new("radio_group:a"), "Ab"),
+                RadioOption::new(WidgetId::new("radio_group:b"), "C"),
+            ],
+        );
+        let group_width =
+            Primitive::measure(&group, &ctx, quadraui::primitive::Size::new(0.0, 0.0))
+                .width
+                .expect("RadioGroup reports a natural width");
+        // `cell_paint::paint` paints `"({glyph}) {label}"`: `'('`, glyph,
+        // `')'`, a gap, then the widest label -- 4 cells of chrome plus
+        // the label's own width.
+        assert_eq!(
+            group_width,
+            4.0 + 2.0,
+            "RadioGroup's natural width should fit its widest label without truncation"
+        );
+    }
+
     /// A pre-per-child-sizing tree (every child defaults to `EqualShare`,
     /// no min/max, `Justify::Start`/`Align::Stretch`) divides the row the
     /// same way [`split_rects_with_gap`]'s plain equal-share split always
@@ -3112,18 +2540,24 @@ mod tests {
                 vec![
                     LayoutNode::Leaf(LayoutLeaf {
                         id: "a".to_string(),
-                        descriptor: LeafDescriptor::Button(Button::new(WidgetId::new("a"), "a")),
-                        scroll_px: None,
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "button",
+                            widget: Rc::new(Button::new(WidgetId::new("a"), "a")),
+                        },
                     }),
                     LayoutNode::Leaf(LayoutLeaf {
                         id: "b".to_string(),
-                        descriptor: LeafDescriptor::Button(Button::new(WidgetId::new("b"), "b")),
-                        scroll_px: None,
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "button",
+                            widget: Rc::new(Button::new(WidgetId::new("b"), "b")),
+                        },
                     }),
                     LayoutNode::Leaf(LayoutLeaf {
                         id: "c".to_string(),
-                        descriptor: LeafDescriptor::Button(Button::new(WidgetId::new("c"), "c")),
-                        scroll_px: None,
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "button",
+                            widget: Rc::new(Button::new(WidgetId::new("c"), "c")),
+                        },
                     }),
                 ],
                 Spacing::default(),
@@ -3150,11 +2584,10 @@ mod tests {
                     let label = i.to_string();
                     LayoutNode::Leaf(LayoutLeaf {
                         id: label.clone(),
-                        descriptor: LeafDescriptor::Button(Button::new(
-                            WidgetId::new(label.clone()),
-                            label,
-                        )),
-                        scroll_px: None,
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "button",
+                            widget: Rc::new(Button::new(WidgetId::new(label.clone()), label)),
+                        },
                     })
                 })
                 .collect(),
@@ -3187,9 +2620,7 @@ mod tests {
                 spacing: Spacing::default(),
             });
             let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
+            paint_layout(backend, area, &node, &mut hits);
             self.engine.set_hits(hits);
         }
 
@@ -3205,7 +2636,9 @@ mod tests {
     fn painted_button_ids(hits: &[PaintedHit]) -> Vec<String> {
         hits.iter()
             .filter_map(|hit| match hit {
-                PaintedHit::Button { id, .. } => Some(id.as_str().to_string()),
+                PaintedHit::Widget { id, widget, .. } if widget.as_any().is::<Button>() => {
+                    Some(id.as_str().to_string())
+                }
                 _ => None,
             })
             .collect()
@@ -3253,7 +2686,7 @@ mod tests {
         let found = hit_test_painted_for_test(&hits, quadraui::Point { x: 0.0, y: 0.0 });
         assert_eq!(
             found,
-            Some((WidgetId::new("20"), "button_body".to_string()))
+            Some((WidgetId::new("20"), "widget_body".to_string()))
         );
     }
 
@@ -3319,37 +2752,6 @@ mod tests {
         assert_eq!(ids, want);
     }
 
-    /// A two-line `TextDisplay`, labelled `id` — the shared multi-row
-    /// (but non-reflowing: it always paints from its own line `0`,
-    /// however many rows the rect it's given can fit) child the non-
-    /// boundary scroll test below stacks, unlike [`button_column`]'s
-    /// one-line-tall buttons.
-    fn two_line_text_display(id: &str) -> LayoutNode {
-        let mut td = TextDisplay::new(WidgetId::new(id));
-        for text in ["a", "b"] {
-            td.append_line(TextDisplayLine {
-                spans: vec![StyledSpan::plain(text)],
-                decoration: Decoration::default(),
-                timestamp: None,
-            });
-        }
-        td.auto_scroll = false;
-        LayoutNode::Leaf(LayoutLeaf {
-            id: id.to_string(),
-            descriptor: LeafDescriptor::TextDisplay(td),
-            scroll_px: None,
-        })
-    }
-
-    fn text_display_column(count: usize) -> LayoutNode {
-        LayoutNode::Column(LayoutContainer::new(
-            (0..count)
-                .map(|i| two_line_text_display(&i.to_string()))
-                .collect(),
-            Spacing::default(),
-        ))
-    }
-
     struct ScrollTextColumnLogic {
         child_count: usize,
         offset: f32,
@@ -3370,9 +2772,7 @@ mod tests {
                 spacing: Spacing::default(),
             });
             let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
+            paint_layout(backend, area, &node, &mut hits);
             self.engine.set_hits(hits);
         }
 
@@ -3385,13 +2785,460 @@ mod tests {
         }
     }
 
+    struct ScrollTextAtomicLogic {
+        offset: f32,
+        line_count: usize,
+        engine: crate::engine::InteractionEngine,
+    }
+
+    /// [`ScrollTextAtomicLogic`]'s `List` counterpart: a 20-item `List` AS
+    /// the scroll's entire content, in a 5-row viewport at offset `7` —
+    /// the issue's own acceptance scenario for the kind it names
+    /// explicitly. Mirrors [`scroll_atomic_text_display_at_offset_shows_the_offset_line_first`]
+    /// for the same reason: `ListView`'s own backend contract renders
+    /// `items[scroll_offset..]` regardless of where its rect sits on
+    /// screen, so the shadow clone must show item `7` first, not item `0`.
+    struct ScrollListAtomicLogic {
+        offset: f32,
+        item_count: usize,
+        engine: crate::engine::InteractionEngine,
+    }
+
+    /// [`ScrollListAtomicLogic`]'s `Tree` counterpart — same scenario, a
+    /// 20-row `Tree` AS the scroll's entire content, in a 5-row viewport
+    /// at offset `7`.
+    struct ScrollTreeAtomicLogic {
+        offset: f32,
+        row_count: usize,
+        engine: crate::engine::InteractionEngine,
+    }
+
+    /// [`ScrollListAtomicLogic`]'s `DataTable` counterpart — same scenario,
+    /// a 20-row `DataTable` AS the scroll's entire content, in a 5-row
+    /// viewport at offset `7`.
+    struct ScrollDataTableAtomicLogic {
+        offset: f32,
+        row_count: usize,
+        engine: crate::engine::InteractionEngine,
+    }
+
+    impl quadraui::AppLogic for ScrollTextAtomicLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut td = TextDisplay::new(WidgetId::new("log"));
+            for i in 0..self.line_count {
+                td.append_line(TextDisplayLine {
+                    spans: vec![StyledSpan::plain(format!("line {i}"))],
+                    decoration: Decoration::default(),
+                    timestamp: None,
+                });
+            }
+            td.auto_scroll = false;
+            let node = LayoutNode::Scroll(LayoutScroll {
+                id: "scroll".to_string(),
+                axis: ScrollAxis::Vertical,
+                offset: Some(self.offset),
+                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
+                    id: "log".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "text_display",
+                        widget: Rc::new(td),
+                    },
+                })),
+                spacing: Spacing::default(),
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    impl quadraui::AppLogic for ScrollListAtomicLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let list = ListView {
+                id: WidgetId::new("list"),
+                title: None,
+                items: (0..self.item_count)
+                    .map(|i| quadraui::ListItem {
+                        text: quadraui::StyledText::plain(format!("item {i}")),
+                        icon: None,
+                        detail: None,
+                        decoration: Decoration::default(),
+                    })
+                    .collect(),
+                selected_idx: 0,
+                scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                has_focus: true,
+                bordered: false,
+                h_scroll: 0,
+                max_content_width: None,
+                show_v_scrollbar: false,
+                striped: false,
+            };
+            let node = LayoutNode::Scroll(LayoutScroll {
+                id: "scroll".to_string(),
+                axis: ScrollAxis::Vertical,
+                offset: Some(self.offset),
+                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
+                    id: "list".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "list",
+                        widget: Rc::new(list),
+                    },
+                })),
+                spacing: Spacing::default(),
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    impl quadraui::AppLogic for ScrollTreeAtomicLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let tree = TreeView {
+                id: WidgetId::new("tree"),
+                rows: (0..self.row_count)
+                    .map(|i| quadraui::TreeRow {
+                        path: vec![i as u16],
+                        indent: 0,
+                        icon: None,
+                        text: quadraui::StyledText::plain(format!("row {i}")),
+                        badge: None,
+                        is_expanded: None,
+                        decoration: Decoration::default(),
+                        edit: None,
+                    })
+                    .collect(),
+                selection_mode: quadraui::SelectionMode::Single,
+                selected_path: None,
+                scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                style: quadraui::TreeStyle::default(),
+                has_focus: true,
+            };
+            let node = LayoutNode::Scroll(LayoutScroll {
+                id: "scroll".to_string(),
+                axis: ScrollAxis::Vertical,
+                offset: Some(self.offset),
+                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
+                    id: "tree".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "tree",
+                        widget: Rc::new(tree),
+                    },
+                })),
+                spacing: Spacing::default(),
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    impl quadraui::AppLogic for ScrollDataTableAtomicLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            use quadraui::{Column, ColumnWidth, DataRow};
+
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let table = DataTable {
+                selection_mode: Default::default(),
+                selected_indices: Vec::new(),
+                id: WidgetId::new("table"),
+                columns: vec![Column {
+                    title: "col".to_string(),
+                    width: ColumnWidth::FixedCells(10.0),
+                    align: Default::default(),
+                }],
+                rows: (0..self.row_count)
+                    .map(|i| DataRow {
+                        cells: vec![quadraui::StyledText::plain(format!("row {i}"))],
+                        decoration: Decoration::default(),
+                    })
+                    .collect(),
+                selected_idx: None,
+                scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                sort: None,
+                has_focus: true,
+                show_scrollbar: false,
+                min_total_width: None,
+                h_scroll: 0.0,
+                column_overrides: vec![],
+                footer: None,
+                bordered: false,
+                striped: false,
+                glyphs: None,
+            };
+            let node = LayoutNode::Scroll(LayoutScroll {
+                id: "scroll".to_string(),
+                axis: ScrollAxis::Vertical,
+                offset: Some(self.offset),
+                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
+                    id: "table".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "data_table",
+                        widget: Rc::new(table),
+                    },
+                })),
+                spacing: Spacing::default(),
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    /// A 20-line/row collection AS a `Scroll`'s entire content (not
+    /// wrapped in a `Row`/`Column` — `scroll_content_slots`'s `Atomic`
+    /// branch) in a 5-row viewport at offset `7`: a cell-grid backend's
+    /// `Atomic` leaf rect clamps a negative main-axis origin to `0`
+    /// without shrinking, so shifting the rect by `-offset` the way a
+    /// plain leaf is positioned would always repaint row `0` at the
+    /// viewport's top regardless of `offset`. Each of these kinds renders
+    /// its own `scroll_offset..` window, which is what lets the clone
+    /// `offset_windowed_leaf_scrolled_to_offset` builds show row `7`
+    /// first instead.
+    fn assert_scrolled_to_row_seven<A: quadraui::AppLogic<AreaId = ()>>(logic: A, label: &str) {
+        let mut driver = quadraui::tui::testing::TuiDriver::new(logic, 20, 5);
+        driver.render();
+        assert!(
+            driver.screen_contains(&format!("{label} 7")),
+            "row 7 must paint inside the viewport:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen_contains(&format!("{label} 0")),
+            "row 0 is scrolled out of view:\n{}",
+            driver.screen()
+        );
+    }
+
+    #[test]
+    fn scroll_atomic_text_display_at_offset_shows_the_offset_line_first() {
+        let logic = ScrollTextAtomicLogic {
+            offset: 7.0,
+            line_count: 20,
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        assert_scrolled_to_row_seven(logic, "line");
+    }
+
+    #[test]
+    fn scroll_atomic_list_at_offset_shows_the_offset_item_first() {
+        let logic = ScrollListAtomicLogic {
+            offset: 7.0,
+            item_count: 20,
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        assert_scrolled_to_row_seven(logic, "item");
+    }
+
+    #[test]
+    fn scroll_atomic_tree_at_offset_shows_the_offset_row_first() {
+        let logic = ScrollTreeAtomicLogic {
+            offset: 7.0,
+            row_count: 20,
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        assert_scrolled_to_row_seven(logic, "row");
+    }
+
+    #[test]
+    fn scroll_atomic_data_table_at_offset_shows_the_offset_row_first() {
+        let logic = ScrollDataTableAtomicLogic {
+            offset: 7.0,
+            row_count: 20,
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        assert_scrolled_to_row_seven(logic, "row");
+    }
+
+    /// Minimal [`quadraui::AppLogic`] that decodes a `"grid"` wire node
+    /// dict and paints it -- the end-to-end path a Python/TypeScript
+    /// render callback returning that dict actually takes
+    /// (`decode_layout_node` -> [`paint_layout`]), rather than a
+    /// hand-built [`LayoutNode::Grid`].
+    struct GridWireLogic {
+        engine: crate::engine::InteractionEngine,
+    }
+
+    impl quadraui::AppLogic for GridWireLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let value = serde_json::json!({
+                "grid": {
+                    "columns": [{"Weight": 1.0}, {"Weight": 1.0}],
+                    "rows": [{"Weight": 1.0}, {"Weight": 1.0}],
+                    "cells": [
+                        {"id": "nw", "button": {"id": "nw", "label": "Northwest"}},
+                        {"id": "ne", "button": {"id": "ne", "label": "Northeast"}},
+                        {"id": "sw", "button": {"id": "sw", "label": "Southwest"}},
+                        {"id": "se", "button": {"id": "se", "label": "Southeast"}},
+                    ],
+                }
+            });
+            let node = crate::wire::decode_layout_node("render", value)
+                .expect("the grid dict should decode");
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    /// A `"grid"` wire node's four cells tile into two equal columns and
+    /// two equal rows: each cell's label lands in its own quadrant, the
+    /// two rows share one column pitch, and the two columns share one row
+    /// pitch. Asserted relatively (pitch equality and ordering), never
+    /// against hardcoded cell coordinates, so it survives a viewport or
+    /// button-chrome change while still failing on a track-math
+    /// regression.
+    #[test]
+    fn a_grid_wire_node_tiles_its_cells_into_equal_columns_and_rows() {
+        use quadraui::tui::testing::TuiDriver;
+
+        let logic = GridWireLogic {
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 10);
+        driver.render();
+
+        let nw = driver.find("Northwest").expect("Northwest should paint");
+        let ne = driver.find("Northeast").expect("Northeast should paint");
+        let sw = driver.find("Southwest").expect("Southwest should paint");
+        let se = driver.find("Southeast").expect("Southeast should paint");
+
+        assert!(
+            nw.0 < ne.0,
+            "the first cell of a row sits left of the second"
+        );
+        assert!(sw.0 < se.0, "and so does the second row's");
+        assert!(nw.1 < sw.1, "the first row sits above the second");
+        assert!(ne.1 < se.1, "for both columns");
+        assert_eq!(
+            ne.0 - nw.0,
+            se.0 - sw.0,
+            "both rows share the same column pitch -- equal `Weight` columns"
+        );
+        assert_eq!(
+            sw.1 - nw.1,
+            se.1 - ne.1,
+            "both columns share the same row pitch -- equal `Weight` rows"
+        );
+    }
+
+    // ── virtualised `items_window` decode + `RowsRequested` ──
+
+    /// A `"text_display"` leaf `id` holding one line per entry of `texts`.
+    fn text_display_leaf(id: &str, texts: &[&str]) -> LayoutNode {
+        let mut td = TextDisplay::new(WidgetId::new(id));
+        for text in texts {
+            td.append_line(TextDisplayLine {
+                spans: vec![StyledSpan::plain(*text)],
+                decoration: Decoration::default(),
+                timestamp: None,
+            });
+        }
+        td.auto_scroll = false;
+        LayoutNode::Leaf(LayoutLeaf {
+            id: id.to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "text_display",
+                widget: Rc::new(td),
+            },
+        })
+    }
+
+    fn two_line_text_display(id: &str) -> LayoutNode {
+        text_display_leaf(id, &["a", "b"])
+    }
+
+    fn one_line_text_display(id: &str) -> LayoutNode {
+        text_display_leaf(id, &["x"])
+    }
+
+    /// The `(leaf id, area)` of every text display painted into `hits`.
     fn painted_text_displays(hits: &[PaintedHit]) -> Vec<(String, Rect)> {
         hits.iter()
             .filter_map(|hit| match hit {
-                PaintedHit::TextDisplay { id, area, .. } => Some((id.as_str().to_string(), *area)),
+                PaintedHit::Widget { id, area, widget }
+                    if widget.downcast_ref::<TextDisplay>().is_some() =>
+                {
+                    Some((id.as_str().to_string(), *area))
+                }
                 _ => None,
             })
             .collect()
+    }
+
+    fn text_display_column(count: usize) -> LayoutNode {
+        LayoutNode::Column(LayoutContainer::new(
+            (0..count)
+                .map(|i| two_line_text_display(&i.to_string()))
+                .collect(),
+            Spacing::default(),
+        ))
     }
 
     /// A column of five 2-line `TextDisplay`s (ids `"0"`..`"4"`) in a
@@ -3440,371 +3287,6 @@ mod tests {
                 next
             );
         }
-    }
-
-    struct ScrollTextAtomicLogic {
-        offset: f32,
-        line_count: usize,
-        engine: crate::engine::InteractionEngine,
-    }
-
-    impl quadraui::AppLogic for ScrollTextAtomicLogic {
-        type AreaId = ();
-
-        fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            let viewport = backend.viewport();
-            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-            let mut td = TextDisplay::new(WidgetId::new("log"));
-            for i in 0..self.line_count {
-                td.append_line(TextDisplayLine {
-                    spans: vec![StyledSpan::plain(format!("line {i}"))],
-                    decoration: Decoration::default(),
-                    timestamp: None,
-                });
-            }
-            td.auto_scroll = false;
-            let node = LayoutNode::Scroll(LayoutScroll {
-                id: "scroll".to_string(),
-                axis: ScrollAxis::Vertical,
-                offset: Some(self.offset),
-                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
-                    id: "log".to_string(),
-                    descriptor: LeafDescriptor::TextDisplay(td),
-                    scroll_px: None,
-                })),
-                spacing: Spacing::default(),
-            });
-            let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
-            self.engine.set_hits(hits);
-        }
-
-        fn handle(
-            &mut self,
-            _event: quadraui::UiEvent,
-            _backend: &mut dyn Backend,
-        ) -> quadraui::Reaction {
-            quadraui::Reaction::Continue
-        }
-    }
-
-    /// A single 20-line `TextDisplay` AS the scroll's entire content (not
-    /// wrapped in a `Row`/`Column` — `scroll_content_slots`'s `Atomic`
-    /// branch) in a 5-row viewport at offset `7`: a cell-grid backend's
-    /// `Atomic` leaf rect clamps a negative main-axis origin to `0`
-    /// without shrinking (`q_rect_to_ratatui`'s own `.max(0.0)`), so
-    /// shifting the rect by `-offset` the way a plain leaf is positioned
-    /// would always repaint line `0` at the viewport's top regardless of
-    /// `offset`. `TextDisplay`'s own backend contract
-    /// (`quadraui::TextDisplay`'s doc: render `lines[scroll_offset..]`) is
-    /// what lets the shadow clone `offset_windowed_leaf_scrolled_to_offset`
-    /// builds show the right line instead.
-    #[test]
-    fn scroll_atomic_text_display_at_offset_shows_the_offset_line_first() {
-        use quadraui::tui::testing::TuiDriver;
-
-        let logic = ScrollTextAtomicLogic {
-            offset: 7.0,
-            line_count: 20,
-            engine: crate::engine::InteractionEngine::new(),
-        };
-        let mut driver = TuiDriver::new(logic, 20, 5);
-        driver.render();
-        let hits = driver.app().engine.hit_map();
-        let first_visible_line = hits.iter().find_map(|hit| match hit {
-            PaintedHit::TextDisplay { layout, .. } => {
-                layout.visible_lines.first().map(|l| l.line_idx)
-            }
-            _ => None,
-        });
-        assert_eq!(first_visible_line, Some(7));
-    }
-
-    /// [`ScrollTextAtomicLogic`]'s `List` counterpart: a 20-item `List` AS
-    /// the scroll's entire content, in a 5-row viewport at offset `7` —
-    /// the issue's own acceptance scenario for the kind it names
-    /// explicitly. Mirrors [`scroll_atomic_text_display_at_offset_shows_the_offset_line_first`]
-    /// for the same reason: `ListView`'s own backend contract renders
-    /// `items[scroll_offset..]` regardless of where its rect sits on
-    /// screen, so the shadow clone must show item `7` first, not item `0`.
-    struct ScrollListAtomicLogic {
-        offset: f32,
-        item_count: usize,
-        engine: crate::engine::InteractionEngine,
-    }
-
-    impl quadraui::AppLogic for ScrollListAtomicLogic {
-        type AreaId = ();
-
-        fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            let viewport = backend.viewport();
-            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-            let list = ListView {
-                id: WidgetId::new("list"),
-                title: None,
-                items: (0..self.item_count)
-                    .map(|i| quadraui::ListItem {
-                        text: quadraui::StyledText::plain(format!("item {i}")),
-                        icon: None,
-                        detail: None,
-                        decoration: Decoration::default(),
-                    })
-                    .collect(),
-                selected_idx: 0,
-                scroll_offset: 0,
-                has_focus: true,
-                bordered: false,
-                h_scroll: 0,
-                max_content_width: None,
-                show_v_scrollbar: false,
-            };
-            let node = LayoutNode::Scroll(LayoutScroll {
-                id: "scroll".to_string(),
-                axis: ScrollAxis::Vertical,
-                offset: Some(self.offset),
-                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
-                    id: "list".to_string(),
-                    descriptor: LeafDescriptor::List(list),
-                    scroll_px: None,
-                })),
-                spacing: Spacing::default(),
-            });
-            let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
-            self.engine.set_hits(hits);
-        }
-
-        fn handle(
-            &mut self,
-            _event: quadraui::UiEvent,
-            _backend: &mut dyn Backend,
-        ) -> quadraui::Reaction {
-            quadraui::Reaction::Continue
-        }
-    }
-
-    #[test]
-    fn scroll_atomic_list_at_offset_shows_the_offset_item_first() {
-        use quadraui::tui::testing::TuiDriver;
-
-        let logic = ScrollListAtomicLogic {
-            offset: 7.0,
-            item_count: 20,
-            engine: crate::engine::InteractionEngine::new(),
-        };
-        let mut driver = TuiDriver::new(logic, 20, 5);
-        driver.render();
-        let hits = driver.app().engine.hit_map();
-        let painted_scroll_offset = hits.iter().find_map(|hit| match hit {
-            PaintedHit::List { scroll_offset, .. } => Some(*scroll_offset),
-            _ => None,
-        });
-        assert_eq!(painted_scroll_offset, Some(7));
-        let first_visible_item = hits.iter().find_map(|hit| match hit {
-            PaintedHit::List { layout, .. } => {
-                layout.visible_items.first().map(|item| item.item_idx)
-            }
-            _ => None,
-        });
-        assert_eq!(first_visible_item, Some(7));
-    }
-
-    /// [`ScrollListAtomicLogic`]'s `Tree` counterpart — same scenario, a
-    /// 20-row `Tree` AS the scroll's entire content, in a 5-row viewport
-    /// at offset `7`.
-    struct ScrollTreeAtomicLogic {
-        offset: f32,
-        row_count: usize,
-        engine: crate::engine::InteractionEngine,
-    }
-
-    impl quadraui::AppLogic for ScrollTreeAtomicLogic {
-        type AreaId = ();
-
-        fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            let viewport = backend.viewport();
-            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-            let tree = TreeView {
-                id: WidgetId::new("tree"),
-                rows: (0..self.row_count)
-                    .map(|i| quadraui::TreeRow {
-                        path: vec![i as u16],
-                        indent: 0,
-                        icon: None,
-                        text: quadraui::StyledText::plain(format!("row {i}")),
-                        badge: None,
-                        is_expanded: None,
-                        decoration: Decoration::default(),
-                        edit: None,
-                    })
-                    .collect(),
-                selection_mode: quadraui::SelectionMode::Single,
-                selected_path: None,
-                scroll_offset: 0,
-                style: quadraui::TreeStyle::default(),
-                has_focus: true,
-            };
-            let node = LayoutNode::Scroll(LayoutScroll {
-                id: "scroll".to_string(),
-                axis: ScrollAxis::Vertical,
-                offset: Some(self.offset),
-                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
-                    id: "tree".to_string(),
-                    descriptor: LeafDescriptor::Tree(tree),
-                    scroll_px: None,
-                })),
-                spacing: Spacing::default(),
-            });
-            let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
-            self.engine.set_hits(hits);
-        }
-
-        fn handle(
-            &mut self,
-            _event: quadraui::UiEvent,
-            _backend: &mut dyn Backend,
-        ) -> quadraui::Reaction {
-            quadraui::Reaction::Continue
-        }
-    }
-
-    #[test]
-    fn scroll_atomic_tree_at_offset_shows_the_offset_row_first() {
-        use quadraui::tui::testing::TuiDriver;
-
-        let logic = ScrollTreeAtomicLogic {
-            offset: 7.0,
-            row_count: 20,
-            engine: crate::engine::InteractionEngine::new(),
-        };
-        let mut driver = TuiDriver::new(logic, 20, 5);
-        driver.render();
-        let hits = driver.app().engine.hit_map();
-        let painted_scroll_offset = hits.iter().find_map(|hit| match hit {
-            PaintedHit::Tree { scroll_offset, .. } => Some(*scroll_offset),
-            _ => None,
-        });
-        assert_eq!(painted_scroll_offset, Some(7));
-        let first_visible_row_idx = hits.iter().find_map(|hit| match hit {
-            PaintedHit::Tree { layout, .. } => layout.visible_rows.first().map(|r| r.row_idx),
-            _ => None,
-        });
-        assert_eq!(first_visible_row_idx, Some(7));
-    }
-
-    /// [`ScrollListAtomicLogic`]'s `DataTable` counterpart — same scenario,
-    /// a 20-row `DataTable` AS the scroll's entire content, in a 5-row
-    /// viewport at offset `7`.
-    struct ScrollDataTableAtomicLogic {
-        offset: f32,
-        row_count: usize,
-        engine: crate::engine::InteractionEngine,
-    }
-
-    impl quadraui::AppLogic for ScrollDataTableAtomicLogic {
-        type AreaId = ();
-
-        fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            use quadraui::{Column, ColumnWidth, DataRow};
-
-            let viewport = backend.viewport();
-            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-            let table = DataTable {
-                id: WidgetId::new("table"),
-                columns: vec![Column {
-                    title: "col".to_string(),
-                    width: ColumnWidth::FixedCells(10.0),
-                    align: Default::default(),
-                }],
-                rows: (0..self.row_count)
-                    .map(|i| DataRow {
-                        cells: vec![quadraui::StyledText::plain(format!("row {i}"))],
-                        decoration: Decoration::default(),
-                    })
-                    .collect(),
-                selected_idx: None,
-                scroll_offset: 0,
-                sort: None,
-                has_focus: true,
-                show_scrollbar: false,
-                min_total_width: None,
-                h_scroll: 0.0,
-                column_overrides: vec![],
-                footer: None,
-                bordered: false,
-            };
-            let node = LayoutNode::Scroll(LayoutScroll {
-                id: "scroll".to_string(),
-                axis: ScrollAxis::Vertical,
-                offset: Some(self.offset),
-                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
-                    id: "table".to_string(),
-                    descriptor: LeafDescriptor::DataTable(table),
-                    scroll_px: None,
-                })),
-                spacing: Spacing::default(),
-            });
-            let mut hits = Vec::new();
-            paint_layout(backend, area, &node, &mut hits, &|id| {
-                self.engine.chrome_interaction(id)
-            });
-            self.engine.set_hits(hits);
-        }
-
-        fn handle(
-            &mut self,
-            _event: quadraui::UiEvent,
-            _backend: &mut dyn Backend,
-        ) -> quadraui::Reaction {
-            quadraui::Reaction::Continue
-        }
-    }
-
-    #[test]
-    fn scroll_atomic_data_table_at_offset_shows_the_offset_row_first() {
-        use quadraui::tui::testing::TuiDriver;
-
-        let logic = ScrollDataTableAtomicLogic {
-            offset: 7.0,
-            row_count: 20,
-            engine: crate::engine::InteractionEngine::new(),
-        };
-        let mut driver = TuiDriver::new(logic, 20, 5);
-        driver.render();
-        let hits = driver.app().engine.hit_map();
-        let painted_scroll_offset = hits.iter().find_map(|hit| match hit {
-            PaintedHit::DataTable { scroll_offset, .. } => Some(*scroll_offset),
-            _ => None,
-        });
-        assert_eq!(painted_scroll_offset, Some(7));
-    }
-
-    /// A single-line `TextDisplay` child, labelled `id` — `natural_size`'s
-    /// `TextDisplay` arm sizes it to `lines.len() as f32 * line_height`
-    /// using the `line_height` it's PASSED (unlike its `Button`/`TabBar`
-    /// arms, which measure through `Backend::measure_text` against
-    /// whatever real backend is driving the call) — so under a faked
-    /// pixel `ScrollMetrics` this is `1.0 * 16.0 = 16.0` regardless of
-    /// `tui()`'s own real `line_height` of `1.0`.
-    fn one_line_text_display(id: &str) -> LayoutNode {
-        let mut td = TextDisplay::new(WidgetId::new(id));
-        td.append_line(TextDisplayLine {
-            spans: vec![StyledSpan::plain("x")],
-            decoration: Decoration::default(),
-            timestamp: None,
-        });
-        LayoutNode::Leaf(LayoutLeaf {
-            id: id.to_string(),
-            descriptor: LeafDescriptor::TextDisplay(td),
-            scroll_px: None,
-        })
     }
 
     /// A pixel backend's own metrics (`char_width`/`line_height` both

@@ -18,10 +18,11 @@
 
 use quadraui::testing::a11y::A11yScenario;
 use quadraui::{
-    markdown_a11y_children, render_markdown_to_styled, A11yRole, Canvas, Chart, ChartKind, Color,
-    Decoration, DiffEditability, DiffMode, DiffPane, DiffView, Editor, EditorLine, Image, ImageFit,
-    ImageSource, Minimap, Rect, Series, StyledSpan, StyledText, Surface, Terminal, TerminalCell,
-    TerminalCursorShape, TextDisplay, TextDisplayLine, TextInput, Theme, WidgetId,
+    markdown_a11y_children, render_markdown_to_styled, A11yRole, Canvas, Cell, CellGrid, Chart,
+    ChartKind, Color, Decoration, DiffEditability, DiffMode, DiffPane, DiffView, Editor,
+    EditorLine, Image, ImageFit, ImageSource, Minimap, Rect, Series, StyledSpan, StyledText,
+    Surface, Terminal, TerminalCell, TerminalCursorShape, TextDisplay, TextDisplayLine, TextInput,
+    Theme, WidgetId,
 };
 
 const VIEWPORT: Rect = Rect {
@@ -85,9 +86,9 @@ fn editor_line(text: &str, idx: usize) -> EditorLine {
 }
 
 fn editor_with(lines: Vec<EditorLine>) -> Surface {
-    Surface::Editor {
+    Surface::Widget {
         rect: VIEWPORT,
-        editor: Editor::new(WidgetId::from("editor"), rect(10.0)).with_lines(lines),
+        widget: Box::new(Editor::new(WidgetId::from("editor"), rect(10.0)).with_lines(lines)),
     }
 }
 
@@ -200,9 +201,9 @@ fn text_input_typed_text_is_the_value_and_placeholder_is_not_the_label() {
         .with_placeholder("Search");
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextInput {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        ti,
+        widget: Box::new(ti),
     });
 
     scenario.snapshot().assert_matches(
@@ -219,9 +220,9 @@ fn text_input_empty_falls_back_to_the_placeholder_as_its_value() {
         .with_placeholder("Search");
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextInput {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        ti,
+        widget: Box::new(ti),
     });
 
     scenario.snapshot().assert_matches(
@@ -238,9 +239,9 @@ fn text_input_empty_with_no_placeholder_has_no_value() {
     let ti = TextInput::new(WidgetId::from("search")).with_lines(vec![String::new()]);
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextInput {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        ti,
+        widget: Box::new(ti),
     });
 
     scenario.snapshot().assert_matches(
@@ -268,9 +269,9 @@ fn text_display_exposes_title_label_and_lines_as_children() {
     });
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextDisplay {
+    scenario.push(Surface::Widget {
         rect: rect(5.0),
-        td,
+        widget: Box::new(td),
     });
 
     scenario.snapshot().assert_matches(
@@ -297,14 +298,16 @@ fn snapshot_escapes_quotes_backslashes_and_newlines_in_labels_and_values() {
     });
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextDisplay {
+    scenario.push(Surface::Widget {
         rect: rect(5.0),
-        td,
+        widget: Box::new(td),
     });
-    scenario.push(Surface::TextInput {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        ti: TextInput::new(WidgetId::from("search"))
-            .with_lines(vec!["say \"hi\"".to_string(), "line\\two".to_string()]),
+        widget: Box::new(
+            TextInput::new(WidgetId::from("search"))
+                .with_lines(vec!["say \"hi\"".to_string(), "line\\two".to_string()]),
+        ),
     });
 
     scenario.snapshot().assert_matches(
@@ -329,9 +332,9 @@ fn text_display_line_includes_timestamp_prefix() {
     });
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextDisplay {
+    scenario.push(Surface::Widget {
         rect: rect(5.0),
-        td,
+        widget: Box::new(td),
     });
 
     scenario.snapshot().assert_matches(
@@ -359,9 +362,9 @@ fn text_display_with_no_title_has_no_label() {
     });
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextDisplay {
+    scenario.push(Surface::Widget {
         rect: rect(5.0),
-        td,
+        widget: Box::new(td),
     });
 
     scenario.snapshot().assert_matches(
@@ -396,9 +399,9 @@ fn text_display_blank_line_counts_toward_position_but_emits_no_child() {
     });
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::TextDisplay {
+    scenario.push(Surface::Widget {
         rect: rect(5.0),
-        td,
+        widget: Box::new(td),
     });
 
     scenario.snapshot().assert_matches(
@@ -421,9 +424,9 @@ fn terminal_exposes_role_and_visible_grid_as_value() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Terminal {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        term,
+        widget: Box::new(term),
     });
 
     scenario.snapshot().assert_matches(
@@ -460,9 +463,9 @@ fn terminal_trims_trailing_blank_padding_from_each_row() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Terminal {
+    scenario.push(Surface::Widget {
         rect: rect(2.0),
-        term,
+        widget: Box::new(term),
     });
 
     scenario.snapshot().assert_matches(
@@ -492,9 +495,9 @@ fn terminal_drops_the_spacer_column_after_a_wide_glyph() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Terminal {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        term,
+        widget: Box::new(term),
     });
 
     scenario.snapshot().assert_matches(
@@ -515,9 +518,9 @@ fn terminal_keeps_spaces_between_narrow_glyphs() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Terminal {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        term,
+        widget: Box::new(term),
     });
 
     scenario.snapshot().assert_matches(
@@ -538,9 +541,9 @@ fn terminal_with_empty_grid_has_no_value() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Terminal {
+    scenario.push(Surface::Widget {
         rect: rect(1.0),
-        term,
+        widget: Box::new(term),
     });
 
     scenario.snapshot().assert_matches(
@@ -569,9 +572,9 @@ fn diff_view_exposes_read_only_labelled_panes() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::DiffView {
+    scenario.push(Surface::Widget {
         rect: rect(10.0),
-        view,
+        widget: Box::new(view),
     });
 
     scenario.snapshot().assert_matches(
@@ -600,9 +603,9 @@ fn diff_view_right_editable_pane_drops_readonly_token() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::DiffView {
+    scenario.push(Surface::Widget {
         rect: rect(10.0),
-        view,
+        widget: Box::new(view),
     });
 
     scenario.snapshot().assert_matches(
@@ -634,9 +637,9 @@ fn diff_view_unified_pane_stays_read_only_when_right_is_editable() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::DiffView {
+    scenario.push(Surface::Widget {
         rect: rect(10.0),
-        view,
+        widget: Box::new(view),
     });
 
     scenario.snapshot().assert_matches(
@@ -684,9 +687,9 @@ fn diff_view_unified_mode_exposes_single_pane_with_hunk_text() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::DiffView {
+    scenario.push(Surface::Widget {
         rect: rect(10.0),
-        view,
+        widget: Box::new(view),
     });
 
     scenario.snapshot().assert_matches(
@@ -718,14 +721,14 @@ fn chart_with_no_app_label_is_unlabelled() {
         y_ticks: None,
         x_ticks: None,
         show_grid: false,
+        hovered_point: None,
+        crosshair_x: None,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Chart {
+    scenario.push(Surface::Widget {
         rect: rect(3.0),
-        chart,
-        hovered_point: None,
-        crosshair_x: None,
+        widget: Box::new(chart),
     });
 
     // No app-supplied label override: the chart's visual series data has
@@ -767,14 +770,14 @@ fn chart_with_legend_shown_uses_series_labels_as_name() {
         y_ticks: None,
         x_ticks: None,
         show_grid: false,
+        hovered_point: None,
+        crosshair_x: None,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Chart {
+    scenario.push(Surface::Widget {
         rect: rect(3.0),
-        chart,
-        hovered_point: None,
-        crosshair_x: None,
+        widget: Box::new(chart),
     });
 
     scenario.snapshot().assert_matches(
@@ -805,14 +808,14 @@ fn chart_with_axis_label_prefers_it_over_legend() {
         y_ticks: None,
         x_ticks: None,
         show_grid: false,
+        hovered_point: None,
+        crosshair_x: None,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Chart {
+    scenario.push(Surface::Widget {
         rect: rect(3.0),
-        chart,
-        hovered_point: None,
-        crosshair_x: None,
+        widget: Box::new(chart),
     });
 
     scenario.snapshot().assert_matches(
@@ -843,14 +846,14 @@ fn chart_falls_back_to_x_label_when_no_y_label() {
         y_ticks: None,
         x_ticks: None,
         show_grid: false,
+        hovered_point: None,
+        crosshair_x: None,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Chart {
+    scenario.push(Surface::Widget {
         rect: rect(3.0),
-        chart,
-        hovered_point: None,
-        crosshair_x: None,
+        widget: Box::new(chart),
     });
 
     scenario.snapshot().assert_matches(
@@ -882,14 +885,14 @@ fn chart_with_legend_but_blank_series_labels_is_unlabelled() {
         y_ticks: None,
         x_ticks: None,
         show_grid: false,
+        hovered_point: None,
+        crosshair_x: None,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Chart {
+    scenario.push(Surface::Widget {
         rect: rect(3.0),
-        chart,
-        hovered_point: None,
-        crosshair_x: None,
+        widget: Box::new(chart),
     });
 
     scenario.snapshot().assert_matches(
@@ -912,9 +915,9 @@ fn image_falls_back_to_fallback_text_as_label() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Image {
+    scenario.push(Surface::Widget {
         rect: rect(4.0),
-        image,
+        widget: Box::new(image),
     });
 
     scenario.snapshot().assert_matches(
@@ -935,9 +938,9 @@ fn image_with_empty_fallback_text_is_unlabelled() {
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Image {
+    scenario.push(Surface::Widget {
         rect: rect(4.0),
-        image,
+        widget: Box::new(image),
     });
 
     scenario.snapshot().assert_matches(
@@ -958,12 +961,14 @@ fn minimap_is_hidden_presentation() {
         visible_row_start: 0,
         visible_row_count: 0,
         total_buffer_lines: 0,
+        scale: Default::default(),
+        sizing: None,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Minimap {
+    scenario.push(Surface::Widget {
         rect: rect(10.0),
-        minimap,
+        widget: Box::new(minimap),
     });
 
     scenario.snapshot().assert_matches(
@@ -980,12 +985,14 @@ fn canvas_with_no_app_label_is_unlabelled() {
     let canvas = Canvas {
         id: "sparkline".into(),
         ops: Vec::new(),
+        regions: Vec::new(),
+        focusable: false,
     };
 
     let mut scenario = A11yScenario::new();
-    scenario.push(Surface::Canvas {
+    scenario.push(Surface::Widget {
         rect: rect(4.0),
-        canvas,
+        widget: Box::new(canvas),
     });
 
     scenario.snapshot().assert_matches(
@@ -1057,9 +1064,9 @@ fn markdown_a11y_children_wires_into_a_text_display_tree() {
     let widget = td.id;
 
     let mut scenario = A11yScenario::new().with_children(widget, children);
-    scenario.push(Surface::TextDisplay {
+    scenario.push(Surface::Widget {
         rect: rect(5.0),
-        td,
+        widget: Box::new(td),
     });
 
     scenario.snapshot().assert_matches(
@@ -1069,5 +1076,68 @@ window \"quadraui\" [focused]
     heading \"Title\" [level=1 pos=1/2]
     label \"See the docs for more.\" [pos=2/2]
       link \"docs\" [value=\"https://example.com/docs\"]",
+    );
+}
+
+/// A 3×3 `CellGrid` (no frozen panes, no scroll) with a 2×2 selection
+/// anchored at `(0, 0)` and the cursor at `(1, 1)` — small enough that
+/// every windowed position's absolute index is just itself.
+fn cell_grid_3x3_with_selection() -> CellGrid {
+    let row = |label: &str| {
+        (0..3)
+            .map(|c| Cell::plain(format!("{label}{c}")))
+            .collect::<Vec<_>>()
+    };
+    let mut grid = CellGrid::new(WidgetId::new("sheet"));
+    grid.row_count = 3;
+    grid.col_count = 3;
+    grid.default_col_width = 4.0;
+    grid.cursor = (1, 1);
+    grid.selection_anchor = Some((0, 0));
+    grid.cells = vec![row("r0"), row("r1"), row("r2")];
+    grid.has_focus = true;
+    grid
+}
+
+/// Covers the issue's own named acceptance deliverable: an `A11yScenario`
+/// snapshot of a 3×3 grid with a selection, proving the `Table`/`Row`/
+/// `Cell` structure, the selected cells and the focused cursor cell all
+/// reach the tree an agent-control (MCP) snapshot would see — not just
+/// the primitive-local `A11yPrimitive` unit tests in `cell_grid.rs`.
+#[test]
+fn cell_grid_exposes_a_table_with_header_row_and_selected_cells() {
+    let grid = cell_grid_3x3_with_selection();
+    let widget = grid.id;
+    let snapshot = A11yScenario::new()
+        .with_surface(Surface::Widget {
+            rect: rect(4.0),
+            widget: Box::new(grid),
+        })
+        .with_focus(widget)
+        .snapshot();
+
+    snapshot.assert_matches(
+        "\
+window \"quadraui\"
+  table \"Cell grid\" [size=3]
+    row \"Header\"
+      cell \"A\"
+      cell \"B\"
+      cell \"C\"
+    row
+      cell \"1\"
+      cell \"r00\" [selected]
+      cell \"r01\" [selected]
+      cell \"r02\"
+    row
+      cell \"2\"
+      cell \"r10\" [selected]
+      cell \"r11\" [focused selected]
+      cell \"r12\"
+    row
+      cell \"3\"
+      cell \"r20\"
+      cell \"r21\"
+      cell \"r22\"",
     );
 }

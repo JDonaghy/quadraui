@@ -1,4 +1,4 @@
-//! `SidebarSystem::reveal` `AppLogic` + `quadraui::tui::run`
+//! `Sidebar::reveal` `AppLogic` + `quadraui::tui::run`
 //! example. See `examples/common/sidebar_reveal_demo.rs` for the
 //! consumer pattern.
 //!
@@ -15,6 +15,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::io::Result<()> {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::tui::run(common::SidebarRevealDemo::new())
 }

@@ -11,10 +11,10 @@
 //! - r                      reset pipeline to initial state
 //! - q / Esc                quit
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Color, InteractionState, Key, NamedKey, PipelineEvent, PipelineHit,
-    PipelineStage, PipelineView, Reaction, Rect, StageStatus, StatusBar, StatusBarSegment, UiEvent,
-    WidgetId,
+    AppLogic, Backend, Color, Key, NamedKey, PipelineEvent, PipelineHit, PipelineStage,
+    PipelineView, Reaction, Rect, StageStatus, StatusBar, StatusBarSegment, UiEvent, WidgetId,
 };
 
 pub struct PipelineApp {
@@ -106,18 +106,14 @@ impl AppLogic for PipelineApp {
 
         // Status bar at bottom.
         let status_rect = Rect::new(0.0, viewport.height - lh, viewport.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(), &());
 
         // Pipeline view occupying most of the screen, centred vertically.
         let pv_h = lh * 5.0; // roughly 5 rows tall
         let pv_y = (viewport.height - lh - pv_h) / 2.0;
         let margin = lh * 2.0;
         let pv_rect = Rect::new(margin, pv_y, viewport.width - margin * 2.0, pv_h);
-        let _ = backend.draw_pipeline_view(pv_rect, &self.pipeline());
+        let _ = backend.draw_primitive(pv_rect, &self.pipeline());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -175,7 +171,7 @@ impl AppLogic for PipelineApp {
                 let margin = lh * 2.0;
                 let pv_rect = Rect::new(margin, pv_y, viewport.width - margin * 2.0, pv_h);
                 let view = self.pipeline();
-                let layout = backend.pipeline_view_layout(pv_rect, &view);
+                let layout = backend.layout_primitive(pv_rect, &view).layout;
                 match layout.hit_test(position.x, position.y) {
                     PipelineHit::Action(idx) => {
                         self.last_message =
@@ -215,6 +211,9 @@ impl PipelineApp {
             }
             PipelineEvent::KeyPressed { key, .. } => {
                 self.last_message = format!("Key: {}", key);
+            }
+            PipelineEvent::StageFocused { index } => {
+                self.focused_stage = Some(index);
             }
         }
     }

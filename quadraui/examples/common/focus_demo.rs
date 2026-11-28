@@ -1,17 +1,16 @@
-//! Demo for the runner-owned [`quadraui::FocusManager`]:
+//! Demo for the runner-owned [`quadraui::FocusTree`]:
 //! Tab / Shift+Tab cycle keyboard focus through a multi-widget screen,
 //! and the backend paints a focus ring around whichever widget currently
 //! owns it.
 //!
 //! The point of the demo is that **the app maintains no focus state of
-//! its own**. It doesn't track "which pane is active", it doesn't have a
-//! `FocusRing`, and it never sets `has_focus` on a primitive. All it does
-//! is:
+//! its own**. It doesn't track "which pane is active", and it never sets
+//! `has_focus` on a primitive. All it does is:
 //!
 //! 1. hand the runner this frame's tab order via
-//!    [`AppLogic::tab_stops`] — which is literally
-//!    [`ScreenLayout::tab_stops`]'s output, cached at paint time the same
-//!    way `frame_demo` caches its [`FrameHitMap`]; and
+//!    [`AppLogic::extra_tab_stops`] — which is literally
+//!    [`ScreenLayout::tab_stops`]'s output, cached at paint time (see
+//!    `cached_tab_stops` below); and
 //! 2. redraw when [`UiEvent::FocusChanged`] arrives.
 //!
 //! Everything else — cycling, wrap-around, "which rect does the ring go
@@ -19,8 +18,10 @@
 //! backend.
 //!
 //! Layout: two side-by-side lists on the top row plus a status bar along
-//! the bottom, i.e. three tab stops whose rects are pairwise distinct in
-//! *both* axes, so the ring visibly moves right, then down, then wraps.
+//! the bottom. The two lists are the tab stops, so the ring visibly moves
+//! right, then wraps; a status bar takes no keyboard focus
+//! ([`StatusBar`]'s widget contract declares none), so `tab_stops` leaves
+//! it out.
 //!
 //! One deliberate placement: the "which widget is focused" echo lives on an
 //! **interior row of the left list**, not in the status bar. The ring is
@@ -41,7 +42,7 @@ use quadraui::{
 pub const LEFT_ID: &str = "left";
 /// Id of the right-hand list — the second tab stop.
 pub const RIGHT_ID: &str = "right";
-/// Id of the status bar — the third and last tab stop.
+/// Id of the status bar, which is painted but is not a tab stop.
 pub const STATUS_ID: &str = "status";
 
 pub struct FocusDemo {
@@ -49,11 +50,12 @@ pub struct FocusDemo {
     /// Last [`UiEvent::FocusChanged`] payload, echoed in the status bar so
     /// the event is observable in text as well as in the painted ring.
     focused: Option<WidgetId>,
-    /// This frame's tab order, cached at paint time. `AppLogic::tab_stops`
-    /// is `&self`-only and gets no backend, so — exactly like
-    /// `frame_demo`'s `cached_hit_map` — the geometry-derived answer is
-    /// computed inside `render` (where the viewport *is* available) and
-    /// read back out here.
+    /// This frame's tab order, cached at paint time. `AppLogic::extra_tab_stops`
+    /// is `&self`-only and gets no backend, so the geometry-derived answer
+    /// is computed inside `render` (where the viewport *is* available) and
+    /// read back out here — `frame_demo` recomputes its own surface rects
+    /// the same way, in both `render` and `handle`, rather than caching
+    /// them.
     cached_tab_stops: RefCell<Vec<(WidgetId, Rect)>>,
 }
 
@@ -104,14 +106,17 @@ impl FocusDemo {
                 .collect(),
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             // Deliberately `false` on both lists. Keyboard focus is
-            // the runner's `FocusManager`, not a per-primitive bool — the
+            // the runner's `FocusTree`, not a per-primitive bool — the
             // ring is what shows which one has it.
             has_focus: false,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
@@ -121,7 +126,7 @@ impl FocusDemo {
         StatusBar {
             id: WidgetId::new(STATUS_ID),
             left_segments: vec![StatusBarSegment {
-                text: " quadraui #830 — runner-owned FocusManager ".to_string(),
+                text: " quadraui #830 — runner-owned FocusTree ".to_string(),
                 fg,
                 bg,
                 bold: false,
@@ -171,19 +176,17 @@ impl AppLogic for FocusDemo {
         let status = self.status_bar();
 
         let mut frame = ScreenLayout::new();
-        frame.push(Surface::List {
+        frame.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, half_w, body_h),
-            list: left,
+            widget: Box::new(left),
         });
-        frame.push(Surface::List {
+        frame.push(Surface::Widget {
             rect: Rect::new(half_w, 0.0, vp.width - half_w, body_h),
-            list: right,
+            widget: Box::new(right),
         });
-        frame.push(Surface::StatusBar {
+        frame.push(Surface::Widget {
             rect: Rect::new(0.0, body_h, vp.width, status_h),
-            bar: status,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(status),
         });
 
         // The tab order is *derived from the layout* — the app never
@@ -193,7 +196,7 @@ impl AppLogic for FocusDemo {
         frame.draw(backend);
     }
 
-    fn tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+    fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
         self.cached_tab_stops.borrow().clone()
     }
 

@@ -1,23 +1,34 @@
-//! `MessageDialogController` — engine-level message/alert box driver.
+//! [`MessageDialog`] — the in-canvas message/alert box on the widget
+//! contract.
 //!
-//! Owns the interaction state (keyboard button focus, resolve-on-click)
-//! for the in-canvas [`Dialog`] primitive, giving it the same
-//! show → block-until-resolved → return-a-choice contract
+//! A `MessageDialog` composes the custom-drawn [`Dialog`]: it lays out
+//! and paints through `Dialog`'s own [`Primitive`] and hands input to
+//! `Dialog`'s [`Interactive`], adding only the alert-box keyboard model
+//! on top. It gives the dialog the same show → block-until-resolved →
+//! return-a-choice contract
 //! [`crate::backend::PlatformServices::show_message_dialog`] has on a
-//! backend with a native alert facility. Renders via the existing
-//! `Dialog` primitive ([`Backend::draw_dialog`]) — no new `Backend`
-//! trait method needed, mirroring [`crate::compose::FolderPickerController`].
+//! backend with a native alert facility.
 //!
-//! On TUI, `TuiPlatformServices::show_message_dialog` drives this controller
-//! through a nested draw-and-read loop (see `crate::tui::services` module docs)
-//! to return a real [`crate::backend::MessageDialogChoice`] — see
-//! `examples/tui_message_dialog.rs` for the controller used directly by an app.
+//! On TUI, `TuiPlatformServices::show_message_dialog` drives the widget
+//! through a nested draw-and-read loop (see `crate::tui::services` module
+//! docs) to return a real [`crate::backend::MessageDialogChoice`] — see
+//! `examples/tui_message_dialog.rs` for the widget hosted directly by an
+//! app.
 //!
-//! # Usage pattern
+//! # Hosting
+//!
+//! An app on the runtime's routing engine pushes the [`MessageDialog`]
+//! itself as a `Surface::Widget` over the whole viewport and registers it
+//! in its frame tree; the choice then arrives as
+//! [`UiEvent::MessageDialogResolved`].
+//!
+//! A host that reads raw [`UiEvent`]s instead keeps the widget and its
+//! [`MessageDialogState`], paints it with `draw_dyn` over the viewport and
+//! resolves each event through [`MessageDialog::handle_event`]:
 //!
 //! ```rust,ignore
 //! // Instantiate when the user triggers a confirm/alert:
-//! let mut dialog = MessageDialogController::new(MessageDialogOptions {
+//! let dialog = MessageDialog::new(MessageDialogOptions {
 //!     title: "Unsaved Changes".to_string(),
 //!     body: "Do you want to save?".to_string(),
 //!     buttons: vec![
@@ -26,12 +37,13 @@
 //!     ],
 //!     severity: Some(DialogSeverity::Warning),
 //! });
+//! let mut state = MessageDialogState::default();
 //!
 //! // In AppLogic::render, whenever the dialog is open:
-//! dialog.render(backend);
+//! backend.draw_dyn(backend.viewport().rect(), &dialog, &());
 //!
 //! // In AppLogic::handle:
-//! match dialog.handle_event(&event, backend) {
+//! match dialog.handle_event(&mut state, &event, backend) {
 //!     Handled::Event(choice) => { /* choice matches one of the MessageDialogButton::id values */ }
 //!     Handled::Consumed => { /* redraw */ }
 //!     Handled::Ignored => {}
@@ -40,13 +52,13 @@
 //!
 //! # Keyboard model
 //!
-//! Left/Right and Tab/Shift+Tab cycle keyboard focus among the buttons
-//! (wrapping); Enter activates the focused button; Escape resolves to
+//! One focus stop per button. Left/Right and Tab/Shift+Tab cycle
+//! keyboard focus among the buttons (wrapping); Enter activates the
+//! focused button, which starts on the default one; Escape resolves to
 //! [`Dialog::cancel_button_id`], falling back to
-//! [`Dialog::default_button_id`] when no button declares
-//! `is_cancel` — the same "there's always something to degrade to"
-//! principle this controller exists to uphold (a single-button "OK"
-//! alert must still be dismissible with Escape, not just Enter).
+//! [`Dialog::default_button_id`] when no button declares `is_cancel` —
+//! a single-button "OK" alert must still be dismissible with Escape, not
+//! just Enter.
 //!
 //! # No visual keyboard-focus ring (known limitation)
 //!
@@ -55,61 +67,60 @@
 //! so the rendered dialog cannot visually distinguish the keyboard-focused
 //! button from an unfocused one beyond `is_default`'s existing styling.
 //! Enter/click routing is fully correct regardless — this only affects
-//! what a sighted user sees highlighted while tabbing. Extending
-//! `DialogButton` to carry focus is a separate, primitives-layer change
-//! (would touch every backend's `draw_dialog` rasteriser), out of scope
-//! here.
+//! what a sighted user sees highlighted while tabbing.
 
+use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive};
+use crate::backend::DrawsPrimitives;
 use crate::backend::{MessageDialogChoice, MessageDialogOptions};
+use crate::compose::widget_host;
 use crate::compose::Handled;
-use crate::event::{Point, Rect, UiEvent};
-use crate::primitives::dialog::{Dialog, DialogButton, DialogHit, DialogLayout, DialogMeasure};
-use crate::primitives::toolbar::ToolbarItemMeasure;
-use crate::types::StyledText;
-use crate::{Backend, Key, Modifiers, NamedKey};
+use crate::event::{Rect, UiEvent};
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, KeyEvent, RoutedEvent, SubTarget, WidgetAction,
+};
+use crate::primitive::{LayoutCtx, Primitive, Size};
+use crate::primitives::dialog::{
+    Dialog, DialogAction, DialogButton, DialogLayout, DialogPrimitiveLayout, DialogState,
+};
+use crate::types::{StyledText, WidgetId};
+use crate::{Backend, Key, NamedKey};
 
-/// What happened after [`MessageDialogController::handle`] processed an event.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[deprecated(
-    since = "0.9.0",
-    note = "use `MessageDialogController::handle_event`'s `Handled<MessageDialogChoice>` instead — `Resolved(choice)` is `Handled::Event(choice)`, `Consumed`/`Ignored` are `Handled::Consumed`/`Handled::Ignored`"
-)]
-pub enum MessageDialogEvent {
-    /// The user resolved the dialog — via Enter, a click on a button, or
-    /// Escape resolving to the cancel/default button. The consumer should
-    /// close the dialog and act on `choice`, matching it against the
-    /// `id` of the [`crate::backend::MessageDialogButton`] it built the
-    /// dialog from.
-    Resolved(MessageDialogChoice),
-    /// Event consumed — internal state (keyboard focus) changed, caller
-    /// should redraw.
-    Consumed,
-    /// Event not relevant to this controller.
-    Ignored,
-}
+// ── Widget ────────────────────────────────────────────────────────────────
 
-/// Cross-backend compose controller for the in-canvas message/alert box.
+/// The in-canvas message/alert box: a [`Dialog`] with the alert-box
+/// keyboard model of this module's doc.
 ///
-/// See the [module-level documentation](self) for a usage example.
-pub struct MessageDialogController {
-    dialog: Dialog,
-    /// Index into `dialog.buttons` of the keyboard-focused button.
-    /// Seeded from [`Dialog::default_button_id`] (or `0` when there is
-    /// no default and at least one button).
-    focused: usize,
+/// The modal centres itself in the rect it is laid out in, so a host
+/// hands it the whole viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageDialog {
+    /// The dialog this alert paints and routes input through. Its
+    /// [`Dialog::id`] is the widget's id.
+    pub dialog: Dialog,
 }
 
-impl MessageDialogController {
-    /// Build a controller from the same [`MessageDialogOptions`]
+/// [`Interactive::State`] for [`MessageDialog`]: the composed
+/// [`Dialog`]'s own state, which tracks the keyboard-focused button.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MessageDialogState {
+    /// The composed dialog's state. Its `focused_button` stays `None`
+    /// until a key or click moves focus, and the alert then reads its
+    /// default button as the focused one.
+    pub dialog: DialogState,
+}
+
+impl MessageDialog {
+    /// Build an alert from the same [`MessageDialogOptions`]
     /// [`crate::backend::PlatformServices::show_message_dialog`] takes —
     /// so a TUI backend's implementation of that method can construct
     /// one directly from its `opts` argument with no translation step.
     ///
-    /// `opts.body` is split on `\n` into one [`crate::types::StyledText`]
-    /// line per segment, matching [`crate::primitives::dialog::Dialog::body`]'s
-    /// multi-line shape (the inverse of what
-    /// [`crate::primitives::dialog::native_dialog_options`] does when
-    /// going the other way).
+    /// `opts.body` is split on `\n` into one [`StyledText`] line per
+    /// segment, matching [`Dialog::body`]'s multi-line shape (the inverse
+    /// of what [`crate::primitives::dialog::native_dialog_options`] does
+    /// when going the other way). The id defaults to
+    /// `WidgetId::new("message_dialog")`.
     pub fn new(opts: MessageDialogOptions) -> Self {
         let buttons: Vec<DialogButton> = opts
             .buttons
@@ -123,237 +134,261 @@ impl MessageDialogController {
                 spec: b.spec.clone(),
             })
             .collect();
-        let focused = buttons.iter().position(|b| b.is_default).unwrap_or(0);
-        let dialog = Dialog {
-            id: crate::types::WidgetId::new("message_dialog"),
-            title: StyledText::plain(opts.title),
-            body: opts.body.lines().map(StyledText::plain).collect(),
-            buttons,
-            severity: opts.severity,
-            vertical_buttons: false,
-            table: None,
-            input: None,
-        };
-        Self { dialog, focused }
+        Self {
+            dialog: Dialog {
+                id: WidgetId::new("message_dialog"),
+                title: StyledText::plain(opts.title),
+                body: opts.body.lines().map(StyledText::plain).collect(),
+                buttons,
+                severity: opts.severity,
+                vertical_buttons: false,
+                table: None,
+                input: None,
+            },
+        }
     }
 
-    /// Override the [`crate::types::WidgetId`] used by the rendered
-    /// `Dialog`. Defaults to `WidgetId::new("message_dialog")`. Returns
-    /// `self` for builder-style chaining.
+    /// Override the alert's [`WidgetId`]. Returns `self` for
+    /// builder-style chaining.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.dialog.id = crate::types::WidgetId::new(id.into());
+        self.dialog.id = WidgetId::new(id.into());
         self
     }
 
     /// Stack buttons vertically instead of the default right-aligned
-    /// horizontal row — useful for narrow viewports or many-choice
-    /// dialogs. See [`Dialog::vertical_buttons`]. Returns `self` for
-    /// builder-style chaining.
+    /// horizontal row — see [`Dialog::vertical_buttons`]. Returns `self`
+    /// for builder-style chaining.
     pub fn with_vertical_buttons(mut self, vertical: bool) -> Self {
         self.dialog.vertical_buttons = vertical;
         self
     }
 
-    /// The underlying [`Dialog`] descriptor.
-    pub fn dialog(&self) -> &Dialog {
-        &self.dialog
+    /// The button keyboard focus sits on: the one a key or click moved
+    /// it to, else the default button, else the first.
+    pub fn focused_button(&self, state: &MessageDialogState) -> Option<usize> {
+        if self.dialog.buttons.is_empty() {
+            return None;
+        }
+        Some(
+            state
+                .dialog
+                .focused_button
+                .filter(|i| *i < self.dialog.buttons.len())
+                .unwrap_or_else(|| {
+                    self.dialog
+                        .buttons
+                        .iter()
+                        .position(|b| b.is_default)
+                        .unwrap_or(0)
+                }),
+        )
     }
 
-    /// The `WidgetId` of the currently keyboard-focused button, if any.
-    pub fn focused_button_id(&self) -> Option<&crate::types::WidgetId> {
-        self.dialog.buttons.get(self.focused).map(|b| &b.id)
+    /// The `WidgetId` of the button keyboard focus sits on in `state` (see
+    /// [`Self::focused_button`]).
+    pub fn focused_button_id(&self, state: &MessageDialogState) -> Option<&WidgetId> {
+        self.focused_button(state)
+            .map(|i| &self.dialog.buttons[i].id)
     }
 
-    /// The dialog's full on-screen bounds for this backend's current
-    /// viewport — the same [`DialogLayout::bounds`] [`Self::render`] paints
-    /// and [`Self::handle`]'s click routing hit-tests against. A caller
-    /// that tracks a [`crate::ModalStack`] entry for the open dialog (so
-    /// other modal-aware code gets the same hit-test precedence an open
-    /// context menu already has) pushes this.
+    /// The modal's geometry over `backend`'s viewport, resolved through
+    /// the widget contract from the backend's own font metrics — the
+    /// geometry a `draw_dyn` over the viewport's [`crate::Viewport::rect`]
+    /// paints.
+    pub fn dialog_layout(&self, backend: &dyn Backend) -> DialogLayout {
+        backend
+            .layout_primitive(backend.viewport().rect(), self)
+            .layout
+    }
+
+    /// The dialog's full on-screen bounds over `backend`'s viewport. A
+    /// host that tracks a [`crate::ModalStack`] entry for the open alert
+    /// (so other modal-aware code gets the same hit-test precedence an
+    /// open context menu has) pushes this.
     pub fn bounds(&self, backend: &dyn Backend) -> Rect {
-        self.layout(backend).bounds
+        self.dialog_layout(backend).bounds
     }
 
-    // ── Layout ────────────────────────────────────────────────────────
-
-    /// Compute the dialog layout from the backend's own metrics
-    /// ([`Backend::measure`]/[`Backend::viewport`]) — the "one layout fn,
-    /// two callers" pattern `docs/LESSONS.md` documents (also used by
-    /// `examples/common/modal_occlusion_demo.rs`), so paint and hit-test
-    /// can never disagree.
-    ///
-    /// On a pixel backend (`lh > 1.0`), the button row is sized at
-    /// [`crate::Style::control_height`] with VS Code-like horizontal
-    /// label padding, instead of the raw chrome line height/char-width
-    /// estimate — the same "pixel path reads `Style`, TUI's cell grid
-    /// keeps its char-cell geometry" split [`crate::compose::tab_group`]'s
-    /// own `strip_h` already draws for its tab strip.
-    fn layout(&self, backend: &dyn Backend) -> DialogLayout {
-        let m = backend.measure();
-        let lh = m.line_height;
-        let char_w = m.char_width;
-        let viewport = backend.viewport();
-        let has_title = self.dialog.title.spans.iter().any(|s| !s.text.is_empty());
-        let is_pixel = lh > 1.0;
-        let style = backend.style();
-        // VS Code's own dialog-button horizontal label inset, each side
-        // of the label — only meaningful once a real label width is
-        // available (`is_pixel`'s `measure_text` branch below).
-        const BUTTON_PADDING_X: f32 = 14.0;
-        // VS Code's own dialog button minimum width — a short "OK"/"No"
-        // label still gets a VS Code-sized button rather than shrinking
-        // to just its own text + padding.
-        const MIN_BUTTON_WIDTH_PX: f32 = 65.0;
-        let button_width = if is_pixel {
-            self.dialog
-                .buttons
-                .iter()
-                .map(|b| {
-                    let spec = b.resolved_button_spec();
-                    let (label_w, _) = backend.measure_text(&spec.label, crate::FontRole::Chrome);
-                    // An icon reserves its own glyph width plus the gap
-                    // before the label, mirroring
-                    // `button::native_surface_paint::paint`'s own
-                    // `icon_w + gap + label_w` content width — otherwise
-                    // a `Danger`/`Warning` spec's icon has no room and
-                    // clips against the label, the same anti-clipping
-                    // property `min_cell_width()` already pins on TUI.
-                    let icon_w = spec.icon.as_ref().map_or(0.0, |icon| {
-                        backend.measure_text(&icon.glyph, crate::FontRole::Chrome).0
-                    });
-                    let gap = if spec.icon.is_some() && !spec.label.is_empty() {
-                        spec.icon_gap.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    (label_w + icon_w + gap + BUTTON_PADDING_X * 2.0).max(MIN_BUTTON_WIDTH_PX)
-                })
-                .fold(0.0_f32, f32::max)
-        } else {
-            // Floored at today's 10-char-width estimate; widened
-            // per-button via `resolved_button_spec()` so an explicit
-            // `spec`'s icon + longer label never clips its closing
-            // bracket — see `ButtonSpec::min_cell_width`'s own doc.
-            self.dialog
-                .buttons
-                .iter()
-                .map(|b| b.resolved_button_spec().min_cell_width() * char_w)
-                .fold(char_w * 10.0, f32::max)
-        };
-        let button_row_height = if is_pixel { style.control_height } else { lh };
-        // `button_row_height` is a *single* row; `Dialog::layout` itself
-        // multiplies by `self.buttons.len()` when `vertical_buttons` is
-        // set (see that method's own `button_block_h` local) — no need
-        // to pre-multiply here.
-        let measure = DialogMeasure {
-            width: (viewport.width * 0.5).clamp(char_w * 24.0, char_w * 64.0),
-            title_height: if has_title { lh } else { 0.0 },
-            body_height: lh * self.dialog.body.len().max(1) as f32,
-            table_height: 0.0,
-            input_height: 0.0,
-            button_row_height,
-            button_width,
-            button_gap: char_w * 2.0,
-            padding: lh,
-        };
-        let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-        self.dialog
-            .layout(viewport_rect, measure, |_| ToolbarItemMeasure::new(0.0))
-    }
-
-    // ── Render ────────────────────────────────────────────────────────
-
-    /// Paint the dialog, centered in the backend's current viewport.
-    ///
-    /// Call this from `AppLogic::render` whenever the dialog is open.
-    pub fn render(&self, backend: &mut dyn Backend) {
-        let layout = self.layout(backend);
-        backend.draw_dialog(&self.dialog, &layout);
-    }
-
-    // ── Handle ────────────────────────────────────────────────────────
-
-    /// Drive the state machine with a backend-neutral [`UiEvent`].
-    ///
-    /// Needs `backend` (immutably) to recompute the same [`DialogLayout`]
-    /// [`Self::render`] just painted, so a `MouseDown` can hit-test
-    /// against the exact button bounds on screen.
+    /// Resolve one raw key press or mouse press for a host that paints
+    /// the alert over `backend`'s viewport, through the widget's own
+    /// [`Interactive`] against `state`. Every other event is
+    /// [`Handled::Ignored`]. A press anywhere that is not a button is
+    /// [`Handled::Consumed`]: the alert is modal.
     pub fn handle_event(
-        &mut self,
+        &self,
+        state: &mut MessageDialogState,
         event: &UiEvent,
         backend: &dyn Backend,
     ) -> Handled<MessageDialogChoice> {
-        match event {
-            UiEvent::KeyPressed { key, modifiers, .. } => self.handle_key(key, modifiers),
-            UiEvent::MouseDown { position, .. } => self.handle_click(*position, backend),
-            _ => Handled::Ignored,
+        if !matches!(
+            event,
+            UiEvent::KeyPressed { .. } | UiEvent::MouseDown { .. }
+        ) {
+            return Handled::Ignored;
         }
-    }
-
-    /// Drive the state machine with a backend-neutral [`UiEvent`].
-    #[deprecated(
-        since = "0.9.0",
-        note = "use `handle_event`, which returns `Handled<MessageDialogChoice>` instead of `MessageDialogEvent`"
-    )]
-    #[allow(deprecated)] // `MessageDialogEvent` is `#[deprecated]`; this method is its own shim.
-    pub fn handle(&mut self, event: &UiEvent, backend: &dyn Backend) -> MessageDialogEvent {
-        match self.handle_event(event, backend) {
-            Handled::Event(choice) => MessageDialogEvent::Resolved(choice),
-            Handled::Consumed => MessageDialogEvent::Consumed,
-            Handled::Ignored => MessageDialogEvent::Ignored,
-        }
-    }
-
-    fn handle_key(&mut self, key: &Key, modifiers: &Modifiers) -> Handled<MessageDialogChoice> {
-        let n = self.dialog.buttons.len();
-        match key {
-            Key::Named(NamedKey::Escape) => {
-                match self
-                    .dialog
-                    .cancel_button_id()
-                    .or_else(|| self.dialog.default_button_id())
-                {
-                    Some(id) => Handled::Event(*id),
-                    None => Handled::Ignored,
-                }
-            }
-            Key::Named(NamedKey::Enter) => match self.dialog.buttons.get(self.focused) {
-                Some(b) => Handled::Event(b.id),
-                None => Handled::Ignored,
+        match widget_host::drive_ui_event(self, state, event, backend, backend.viewport().rect()) {
+            None => Handled::Ignored,
+            Some(driven) => match (driven.handled, event) {
+                (Handled::Ignored, UiEvent::MouseDown { .. }) => Handled::Consumed,
+                (handled, _) => handled,
             },
-            Key::Named(NamedKey::Left) if n > 0 => {
-                self.focused = crate::focus::cycle_index(self.focused, -1, n);
-                Handled::Consumed
-            }
-            Key::Named(NamedKey::Right) if n > 0 => {
-                self.focused = crate::focus::cycle_index(self.focused, 1, n);
-                Handled::Consumed
-            }
-            Key::Named(NamedKey::Tab) if n > 0 => {
-                self.focused = crate::focus::cycle_index(
-                    self.focused,
-                    if modifiers.shift { -1 } else { 1 },
-                    n,
-                );
-                Handled::Consumed
-            }
-            _ => Handled::Ignored,
         }
     }
 
-    fn handle_click(
-        &mut self,
-        position: Point,
-        backend: &dyn Backend,
+    /// The choice Escape resolves to: the cancel button, else the default.
+    fn escape_choice(&self) -> Option<MessageDialogChoice> {
+        self.dialog
+            .cancel_button_id()
+            .or_else(|| self.dialog.default_button_id())
+            .copied()
+    }
+
+    /// Move keyboard focus `delta` buttons along the row, wrapping.
+    fn cycle(
+        &self,
+        state: &mut MessageDialogState,
+        delta: isize,
+        cx: &mut EventCx,
     ) -> Handled<MessageDialogChoice> {
-        let layout = self.layout(backend);
-        match layout.hit_test(position.x, position.y) {
-            DialogHit::Button(id) => Handled::Event(id),
-            // Modal overlay: swallow clicks on the body or outside rather
-            // than letting them fall through, matching `Dialog`'s own
-            // backend contract ("Modal overlay — intercept all clicks").
-            _ => Handled::Consumed,
+        let n = self.dialog.buttons.len();
+        let Some(current) = self.focused_button(state) else {
+            return Handled::Ignored;
+        };
+        let next = crate::focus::cycle_index(current, delta, n);
+        state.dialog.focused_button = Some(next);
+        cx.request_focus(Some(SubTarget(next as u64)));
+        cx.request_redraw();
+        Handled::Consumed
+    }
+
+    /// The composed dialog's answer, as this alert's choice.
+    fn choice_from(handled: Handled<DialogAction>) -> Handled<MessageDialogChoice> {
+        match handled {
+            Handled::Event(DialogAction::ButtonActivated(id)) => Handled::Event(id),
+            Handled::Event(DialogAction::Cancelled { button: Some(id) }) => Handled::Event(id),
+            Handled::Event(_) | Handled::Consumed => Handled::Consumed,
+            Handled::Ignored => Handled::Ignored,
         }
+    }
+}
+
+impl WidgetAction for MessageDialogChoice {
+    /// A choice is the button the alert resolved to, which
+    /// [`UiEvent::MessageDialogResolved`] carries — the crate's one "an
+    /// in-canvas dialog was answered" channel.
+    fn into_ui_event(self, _id: WidgetId) -> UiEvent {
+        UiEvent::MessageDialogResolved(self)
+    }
+}
+
+impl A11yPrimitive for MessageDialog {
+    fn a11y_info(&self) -> A11yInfo {
+        self.dialog.a11y_info()
+    }
+
+    fn a11y_children(&self) -> Vec<A11yChild> {
+        self.dialog.a11y_children()
+    }
+}
+
+impl Primitive for MessageDialog {
+    type Layout = DialogPrimitiveLayout;
+    type Event = MessageDialogChoice;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.dialog.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        Primitive::capture(&self.dialog)
+    }
+
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        Primitive::paint_bleed(&self.dialog, style)
+    }
+
+    fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
+        Primitive::measure(&self.dialog, ctx, avail)
+    }
+
+    /// The composed dialog's own layout, centred in `rect`.
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> DialogPrimitiveLayout {
+        Primitive::layout(&self.dialog, ctx, rect)
+    }
+
+    fn paint(
+        &self,
+        layout: &DialogPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        Primitive::paint(&self.dialog, layout, surface, env);
+    }
+
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &DialogPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        Primitive::paint_cells(&self.dialog, layout, cells, env);
+    }
+}
+
+impl Interactive for MessageDialog {
+    type State = MessageDialogState;
+    type Action = MessageDialogChoice;
+
+    /// The composed dialog's stops: one per button.
+    fn focus(&self) -> FocusSpec {
+        Interactive::focus(&self.dialog)
+    }
+
+    fn sub_regions(&self, layout: &DialogPrimitiveLayout) -> Vec<(Rect, SubTarget)> {
+        Interactive::sub_regions(&self.dialog, layout)
+    }
+
+    fn a11y_actions(&self, state: &MessageDialogState) -> Vec<crate::a11y::A11yAction> {
+        Interactive::a11y_actions(&self.dialog, &state.dialog)
+    }
+
+    /// Enter, Escape and the arrow/Tab keys follow this module's keyboard
+    /// model; every other event — clicks, focus changes, assistive
+    /// actions — is the composed dialog's, and its outcome is reported as
+    /// the choice it names.
+    fn handle(
+        &self,
+        state: &mut MessageDialogState,
+        event: &RoutedEvent,
+        layout: &DialogPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<MessageDialogChoice> {
+        if let RoutedEvent::Key(KeyEvent { key, modifiers, .. }) = event {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    return match self.escape_choice() {
+                        Some(id) => Handled::Event(id),
+                        None => Handled::Ignored,
+                    };
+                }
+                Key::Named(NamedKey::Enter) => {
+                    return match self.focused_button(state) {
+                        Some(i) => Handled::Event(self.dialog.buttons[i].id),
+                        None => Handled::Ignored,
+                    };
+                }
+                Key::Named(NamedKey::Left) => return self.cycle(state, -1, cx),
+                Key::Named(NamedKey::Right) => return self.cycle(state, 1, cx),
+                Key::Named(NamedKey::Tab) => {
+                    return self.cycle(state, if modifiers.shift { -1 } else { 1 }, cx);
+                }
+                Key::Named(NamedKey::BackTab) => return self.cycle(state, -1, cx),
+                _ => {}
+            }
+        }
+        let handled = Interactive::handle(&self.dialog, &mut state.dialog, event, layout, cx);
+        Self::choice_from(handled)
     }
 }
 
@@ -363,7 +398,7 @@ impl MessageDialogController {
 // module itself, `lib.rs`), but these tests need a concrete `Backend` impl
 // to exercise `layout()`'s `backend.measure()`/`backend.viewport()` calls
 // (`Dialog`'s layout is generic over real backend metrics, unlike
-// `FolderPickerController`, which hardcodes its own popup sizing and never
+// `FolderPicker`, which hardcodes its own popup sizing and never
 // needs one). `TuiBackend` is the cheapest concrete `Backend` in-tree, so
 // this module is gated on the `tui` feature — every CI leg that runs tests
 // enables it (`--features tui` and `--features gtk,tui`, see
@@ -373,7 +408,59 @@ impl MessageDialogController {
 mod tests {
     use super::*;
     use crate::backend::MessageDialogButton;
+    use crate::event::Point;
     use crate::types::WidgetId;
+    use crate::Modifiers;
+
+    /// A raw-event host: the alert plus the state it keeps between events,
+    /// driven through [`MessageDialog::handle_event`].
+    struct Host {
+        widget: MessageDialog,
+        state: MessageDialogState,
+    }
+
+    impl Host {
+        fn new(opts: MessageDialogOptions) -> Self {
+            Self {
+                widget: MessageDialog::new(opts),
+                state: MessageDialogState::default(),
+            }
+        }
+
+        fn with_id(mut self, id: &str) -> Self {
+            self.widget = self.widget.with_id(id);
+            self
+        }
+
+        fn with_vertical_buttons(mut self, vertical: bool) -> Self {
+            self.widget = self.widget.with_vertical_buttons(vertical);
+            self
+        }
+
+        fn dialog(&self) -> &Dialog {
+            &self.widget.dialog
+        }
+
+        fn focused_button_id(&self) -> Option<&WidgetId> {
+            self.widget.focused_button_id(&self.state)
+        }
+
+        fn layout(&self, backend: &dyn Backend) -> DialogLayout {
+            self.widget.dialog_layout(backend)
+        }
+
+        fn bounds(&self, backend: &dyn Backend) -> Rect {
+            self.widget.bounds(backend)
+        }
+
+        fn handle_event(
+            &mut self,
+            event: &UiEvent,
+            backend: &dyn Backend,
+        ) -> Handled<MessageDialogChoice> {
+            self.widget.handle_event(&mut self.state, event, backend)
+        }
+    }
 
     fn opts_two_buttons() -> MessageDialogOptions {
         MessageDialogOptions {
@@ -416,27 +503,27 @@ mod tests {
 
     #[test]
     fn new_splits_body_into_lines() {
-        let controller = MessageDialogController::new(opts_two_buttons());
-        assert_eq!(controller.dialog().body.len(), 2);
+        let host = Host::new(opts_two_buttons());
+        assert_eq!(host.dialog().body.len(), 2);
     }
 
     #[test]
     fn new_focuses_default_button() {
-        let controller = MessageDialogController::new(opts_two_buttons());
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "save");
+        let host = Host::new(opts_two_buttons());
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "save");
     }
 
     #[test]
     fn new_focuses_first_button_when_no_default() {
         let mut opts = opts_two_buttons();
         opts.buttons[0].is_default = false;
-        let controller = MessageDialogController::new(opts);
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "save");
+        let host = Host::new(opts);
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "save");
     }
 
     #[test]
     fn enter_resolves_focused_button() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let ev = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Enter),
             modifiers: Modifiers::default(),
@@ -447,76 +534,76 @@ mod tests {
         // tests always build with.
         let backend = crate::tui::backend::TuiBackend::new();
         assert_eq!(
-            controller.handle_event(&ev, &backend),
+            host.handle_event(&ev, &backend),
             Handled::Event(WidgetId::new("save"))
         );
     }
 
     #[test]
     fn right_then_enter_resolves_second_button() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let right = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Right),
             modifiers: Modifiers::default(),
             repeat: false,
         };
-        assert_eq!(controller.handle_event(&right, &backend), Handled::Consumed);
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "cancel");
+        assert_eq!(host.handle_event(&right, &backend), Handled::Consumed);
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "cancel");
         let enter = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Enter),
             modifiers: Modifiers::default(),
             repeat: false,
         };
         assert_eq!(
-            controller.handle_event(&enter, &backend),
+            host.handle_event(&enter, &backend),
             Handled::Event(WidgetId::new("cancel"))
         );
     }
 
     #[test]
     fn right_wraps_around() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let right = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Right),
             modifiers: Modifiers::default(),
             repeat: false,
         };
-        let _ = controller.handle_event(&right, &backend);
-        let _ = controller.handle_event(&right, &backend);
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "save");
+        let _ = host.handle_event(&right, &backend);
+        let _ = host.handle_event(&right, &backend);
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "save");
     }
 
     #[test]
     fn left_wraps_around_from_first() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let left = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Left),
             modifiers: Modifiers::default(),
             repeat: false,
         };
-        let _ = controller.handle_event(&left, &backend);
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "cancel");
+        let _ = host.handle_event(&left, &backend);
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "cancel");
     }
 
     #[test]
     fn tab_cycles_focus_forward() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let tab = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Tab),
             modifiers: Modifiers::default(),
             repeat: false,
         };
-        let _ = controller.handle_event(&tab, &backend);
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "cancel");
+        let _ = host.handle_event(&tab, &backend);
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "cancel");
     }
 
     #[test]
     fn shift_tab_cycles_focus_backward() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let shift_tab = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Tab),
@@ -526,13 +613,13 @@ mod tests {
             },
             repeat: false,
         };
-        let _ = controller.handle_event(&shift_tab, &backend);
-        assert_eq!(controller.focused_button_id().unwrap().as_str(), "cancel");
+        let _ = host.handle_event(&shift_tab, &backend);
+        assert_eq!(host.focused_button_id().unwrap().as_str(), "cancel");
     }
 
     #[test]
     fn escape_resolves_cancel_button() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let esc = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Escape),
@@ -540,7 +627,7 @@ mod tests {
             repeat: false,
         };
         assert_eq!(
-            controller.handle_event(&esc, &backend),
+            host.handle_event(&esc, &backend),
             Handled::Event(WidgetId::new("cancel"))
         );
     }
@@ -549,7 +636,7 @@ mod tests {
     fn escape_falls_back_to_default_when_no_cancel_button() {
         // A single "OK" button dialog has no `is_cancel` button — Escape
         // must still resolve (to the default), not hang the caller forever.
-        let mut controller = MessageDialogController::new(opts_ok_only());
+        let mut host = Host::new(opts_ok_only());
         let backend = crate::tui::backend::TuiBackend::new();
         let esc = UiEvent::KeyPressed {
             key: Key::Named(NamedKey::Escape),
@@ -557,33 +644,33 @@ mod tests {
             repeat: false,
         };
         assert_eq!(
-            controller.handle_event(&esc, &backend),
+            host.handle_event(&esc, &backend),
             Handled::Event(WidgetId::new("ok"))
         );
     }
 
     #[test]
     fn click_on_button_resolves_it() {
-        let controller = MessageDialogController::new(opts_two_buttons());
+        let host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
-        let layout = controller.layout(&backend);
+        let layout = host.layout(&backend);
         let btn = &layout.visible_buttons[0];
         let cx = btn.bounds.x + 1.0;
         let cy = btn.bounds.y;
-        let mut controller = controller;
+        let mut host = host;
         let ev = UiEvent::MouseDown {
             widget: None,
             button: crate::MouseButton::Left,
             position: Point::new(cx, cy),
             modifiers: Modifiers::default(),
         };
-        let result = controller.handle_event(&ev, &backend);
+        let result = host.handle_event(&ev, &backend);
         assert!(matches!(result, Handled::Event(_)));
     }
 
     #[test]
     fn click_outside_buttons_is_consumed_not_ignored() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let ev = UiEvent::MouseDown {
             widget: None,
@@ -591,7 +678,7 @@ mod tests {
             position: Point::new(-100.0, -100.0),
             modifiers: Modifiers::default(),
         };
-        assert_eq!(controller.handle_event(&ev, &backend), Handled::Consumed);
+        assert_eq!(host.handle_event(&ev, &backend), Handled::Consumed);
     }
 
     /// A `MessageDialogButton::spec` override reaches the built `Dialog`'s
@@ -604,32 +691,29 @@ mod tests {
         spec.variant = crate::primitives::button::ButtonVariant::Danger;
         opts.buttons[0].spec = Some(spec.clone());
 
-        let controller = MessageDialogController::new(opts);
-        assert_eq!(controller.dialog().buttons[0].spec, Some(spec));
+        let host = Host::new(opts);
+        assert_eq!(host.dialog().buttons[0].spec, Some(spec));
     }
 
     /// A `MessageDialogButton` with no `spec` override still builds a
     /// `DialogButton` with `spec: None`, unaffected by this plumbing.
     #[test]
     fn new_leaves_spec_none_when_opts_set_none() {
-        let controller = MessageDialogController::new(opts_ok_only());
-        assert_eq!(controller.dialog().buttons[0].spec, None);
+        let host = Host::new(opts_ok_only());
+        assert_eq!(host.dialog().buttons[0].spec, None);
     }
 
     #[test]
     fn with_id_overrides_widget_id() {
-        let controller = MessageDialogController::new(opts_two_buttons()).with_id("confirm_close");
-        assert_eq!(controller.dialog().id.as_str(), "confirm_close");
+        let host = Host::new(opts_two_buttons()).with_id("confirm_close");
+        assert_eq!(host.dialog().id.as_str(), "confirm_close");
     }
 
     #[test]
     fn bounds_matches_the_layout_render_and_handle_both_use() {
-        let controller = MessageDialogController::new(opts_two_buttons());
+        let host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
-        assert_eq!(
-            controller.bounds(&backend),
-            controller.layout(&backend).bounds
-        );
+        assert_eq!(host.bounds(&backend), host.layout(&backend).bounds);
     }
 
     /// A `DialogButton` with an explicit `Danger` `spec` and a longer
@@ -639,14 +723,14 @@ mod tests {
     /// `Dialog::measure_generic_inner` use.
     #[test]
     fn danger_spec_button_widens_the_button_row_so_it_is_not_clipped() {
-        let mut controller = MessageDialogController::new(opts_ok_only());
+        let mut host = Host::new(opts_ok_only());
         let mut spec = crate::primitives::button::ButtonSpec::new("Move to Trash");
         spec.variant = crate::primitives::button::ButtonVariant::Danger;
-        controller.dialog.buttons[0].label = "Move to Trash".into();
-        controller.dialog.buttons[0].spec = Some(spec.clone());
+        host.widget.dialog.buttons[0].label = "Move to Trash".into();
+        host.widget.dialog.buttons[0].spec = Some(spec.clone());
 
         let backend = crate::tui::backend::TuiBackend::new();
-        let layout = controller.layout(&backend);
+        let layout = host.layout(&backend);
         let vis = &layout.visible_buttons[0];
         let char_w = backend.measure().char_width;
 
@@ -664,7 +748,7 @@ mod tests {
     /// than the dialog's own undersized-pill bug this fix replaces.
     #[test]
     fn pixel_backend_short_label_button_floors_at_the_min_width() {
-        let controller = MessageDialogController::new(opts_two_buttons());
+        let host = Host::new(opts_two_buttons());
         let backend = crate::testing::RecordingBackend {
             line_height: 16.0,
             char_width: 7.0,
@@ -676,7 +760,7 @@ mod tests {
             ..Default::default()
         };
 
-        let layout = controller.layout(&backend);
+        let layout = host.layout(&backend);
 
         for vis in &layout.visible_buttons {
             assert!(
@@ -698,15 +782,15 @@ mod tests {
     fn pixel_backend_icon_spec_button_widens_for_the_icon() {
         let long_label = "A Very Long Button Label Indeed";
 
-        let mut controller = MessageDialogController::new(opts_ok_only());
+        let mut host = Host::new(opts_ok_only());
         let mut spec = crate::primitives::button::ButtonSpec::new(long_label);
         spec.icon = Some(crate::types::Icon::new("\u{f071}", "!"));
-        controller.dialog.buttons[0].label = long_label.into();
-        controller.dialog.buttons[0].spec = Some(spec);
+        host.widget.dialog.buttons[0].label = long_label.into();
+        host.widget.dialog.buttons[0].spec = Some(spec);
 
-        let mut controller_no_icon = MessageDialogController::new(opts_ok_only());
-        controller_no_icon.dialog.buttons[0].label = long_label.into();
-        controller_no_icon.dialog.buttons[0].spec =
+        let mut host_no_icon = Host::new(opts_ok_only());
+        host_no_icon.widget.dialog.buttons[0].label = long_label.into();
+        host_no_icon.widget.dialog.buttons[0].spec =
             Some(crate::primitives::button::ButtonSpec::new(long_label));
 
         let backend = crate::testing::RecordingBackend {
@@ -720,8 +804,8 @@ mod tests {
             ..Default::default()
         };
 
-        let with_icon = controller.layout(&backend).visible_buttons[0].bounds.width;
-        let without_icon = controller_no_icon.layout(&backend).visible_buttons[0]
+        let with_icon = host.layout(&backend).visible_buttons[0].bounds.width;
+        let without_icon = host_no_icon.layout(&backend).visible_buttons[0]
             .bounds
             .width;
 
@@ -738,7 +822,7 @@ mod tests {
     /// control_height row this test pins.
     #[test]
     fn pixel_backend_button_row_height_matches_control_height() {
-        let controller = MessageDialogController::new(opts_two_buttons());
+        let host = Host::new(opts_two_buttons());
         let backend = crate::testing::RecordingBackend {
             line_height: 16.0,
             char_width: 7.0,
@@ -750,7 +834,7 @@ mod tests {
             ..Default::default()
         };
 
-        let layout = controller.layout(&backend);
+        let layout = host.layout(&backend);
 
         assert_eq!(layout.visible_buttons.len(), 2);
         for vis in &layout.visible_buttons {
@@ -763,7 +847,7 @@ mod tests {
     /// path reads the *live* `Style`, not a hardcoded `26.0` literal.
     #[test]
     fn pixel_backend_button_row_height_follows_a_set_style_override() {
-        let controller = MessageDialogController::new(opts_two_buttons());
+        let host = Host::new(opts_two_buttons());
         let mut backend = crate::testing::RecordingBackend {
             line_height: 16.0,
             char_width: 7.0,
@@ -776,7 +860,7 @@ mod tests {
         };
         backend.set_style(crate::Style::default().with_control_height(40.0));
 
-        let layout = controller.layout(&backend);
+        let layout = host.layout(&backend);
 
         assert_eq!(layout.visible_buttons[0].bounds.height, 40.0);
     }
@@ -786,10 +870,10 @@ mod tests {
     /// chrome line height, same as before.
     #[test]
     fn tui_backend_button_row_height_stays_the_raw_line_height() {
-        let controller = MessageDialogController::new(opts_two_buttons());
+        let host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
 
-        let layout = controller.layout(&backend);
+        let layout = host.layout(&backend);
 
         let lh = backend.measure().line_height;
         assert!(lh <= 1.0, "TUI's line_height should stay cell-shaped");
@@ -800,32 +884,15 @@ mod tests {
 
     #[test]
     fn with_vertical_buttons_sets_flag() {
-        let controller =
-            MessageDialogController::new(opts_two_buttons()).with_vertical_buttons(true);
-        assert!(controller.dialog().vertical_buttons);
+        let host = Host::new(opts_two_buttons()).with_vertical_buttons(true);
+        assert!(host.dialog().vertical_buttons);
     }
 
     #[test]
     fn other_events_are_ignored() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
+        let mut host = Host::new(opts_two_buttons());
         let backend = crate::tui::backend::TuiBackend::new();
         let ev = UiEvent::CharTyped('x');
-        assert_eq!(controller.handle_event(&ev, &backend), Handled::Ignored);
-    }
-
-    #[test]
-    #[allow(deprecated)] // covers the `handle` shim kept for pre-`Handled` callers.
-    fn deprecated_handle_still_adapts_to_message_dialog_event() {
-        let mut controller = MessageDialogController::new(opts_two_buttons());
-        let backend = crate::tui::backend::TuiBackend::new();
-        let enter = UiEvent::KeyPressed {
-            key: Key::Named(NamedKey::Enter),
-            modifiers: Modifiers::default(),
-            repeat: false,
-        };
-        assert_eq!(
-            controller.handle(&enter, &backend),
-            MessageDialogEvent::Resolved(WidgetId::new("save"))
-        );
+        assert_eq!(host.handle_event(&ev, &backend), Handled::Ignored);
     }
 }

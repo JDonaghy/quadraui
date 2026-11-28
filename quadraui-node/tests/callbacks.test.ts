@@ -18,7 +18,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { DecodeFailedError, InvalidDescriptorError, QuiApp } = require("../js/index.ts");
+const { DecodeFailedError, InvalidDescriptorError, QuiApp } = require("@quadraui/node");
 
 /** A bespoke layout validation failure: `DecodeFailedError`, still an `InvalidDescriptorError`. */
 function isDecodeFailed(err: unknown): boolean {
@@ -104,7 +104,7 @@ test("a tick handler returning false exits without raising", () => {
   assert.equal(app.step(), false);
 });
 
-test("setRender overrides the fixed slots for every frame", () => {
+test("setRender supplies the layout for every frame", () => {
   const app = new QuiApp(40, 5);
   app.setRender(() => ({
     button: { id: "demo:ok", label: "From render" },
@@ -131,33 +131,13 @@ test("setRender honours a row's padding/gap spacing keys", () => {
   assert.equal(lines[1].trim(), "L");
 });
 
-test("setRender honours a panel's padding/margin spacing keys", () => {
-  // A `"panel"` node's `"padding"`/`"margin"` keys are siblings of the
-  // `"panel"` key, honoured by the same shared layout pass a `"row"`'s own
-  // spacing keys use -- the whole panel (chrome and content both) is
-  // inset before the chrome paints. `padding: 12` insets a panel with no
-  // title bar by `ceil(12 / 8) == 2` columns and `ceil(12 / 16) == 1` row.
-  const app = new QuiApp(10, 5);
-  app.setRender(() => ({
-    panel: {
-      id: "panel:1",
-      content: { id: "text:body", text_display: { id: "text:body", lines: [{ spans: [{ text: "X", fg: null, bg: null }] }] } },
-    },
-    padding: 12,
-  }));
-  const lines = app.screen().split("\n");
-  assert.equal(lines[0].trim(), "", "no padding row stays blank");
-  assert.equal(lines[1].slice(0, 2), "  ", "padding columns stay blank");
-  assert.equal(lines[1].trim(), "X");
-});
-
-test("setRender rejects a gap key on a panel node", () => {
-  // `"gap"` has no meaning on a `"panel"` node -- there's no second
+test("setRender rejects a gap key on a sidebar_panel node", () => {
+  // `"gap"` has no meaning on a `"sidebar_panel"` node -- there's no second
   // sibling to space it from -- so it's a decode error.
   const app = new QuiApp(10, 5);
   app.setRender(() => ({
-    panel: {
-      id: "panel:1",
+    sidebar_panel: {
+      id: "sidebar:1",
       content: { id: "text:body", text_display: { id: "text:body", lines: [] } },
     },
     gap: 8,
@@ -375,15 +355,122 @@ test("a handler calling back into QuiApp (e.g. setRender) mid-dispatch raises in
   assert.ok(!app.screenContains("OK"), "the reentrant setRender call must not have applied");
 });
 
-test("actions().showMessageDialog queues a dialog a handler cannot open directly mid-dispatch", () => {
+test("actions().showOverlay queues a dialog a handler cannot open directly mid-dispatch", () => {
   const app = new QuiApp(40, 20);
   const actions = app.actions();
   app.setHandler(() => {
-    actions.showMessageDialog("Title", "Body", [{ id: "ok", label: "OK" }], null);
+    actions.showOverlay(
+      "message_dialog",
+      { title: "Title", body: "Body", buttons: [{ id: "ok", label: "OK" }] },
+      null,
+    );
   });
   app.pushKeyEvent("a".codePointAt(0));
   app.step();
   assert.ok(app.screenContains("Title"), "the deferred dialog must be painted once step applies the queue");
+});
+
+// `anchor`'s own `{rect, preferred, margin}` shape for a content-bearing
+// `showOverlay("popover"/"layout_dialog", ...)` chrome -- mirrors
+// `quadraui-py`'s own `_anchor` test helper.
+function anchor(x: number, y: number, width = 1.0, height = 1.0, preferred = "Bottom") {
+  return { rect: { x, y, width, height }, preferred, margin: 0.0 };
+}
+
+test("actions().showOverlay/dismissOverlay open and close every kind from a handler", () => {
+  const app = new QuiApp(60, 30);
+  const actions = app.actions();
+
+  const cases: Array<[string, unknown, unknown, string | null]> = [
+    [
+      "context_menu",
+      { items: [{ id: "a", label: { spans: [{ text: "A", fg: null, bg: null }] } }] },
+      { x: 2.0, y: 2.0 },
+      "A",
+    ],
+    [
+      "message_dialog",
+      { title: "Confirm", body: "Really?", buttons: [{ id: "ok", label: "OK" }] },
+      null,
+      "Confirm",
+    ],
+    ["toast", { id: "toast:1", title: "Saved", body: "" }, null, "Saved"],
+    ["tooltip", { id: "tip:1", text: "Hint" }, { x: 0.0, y: 2.0, width: 10.0, height: 1.0 }, "Hint"],
+    [
+      "completions",
+      {
+        id: "comp:1",
+        selected_idx: 0,
+        items: [{ label: { spans: [{ text: "X", fg: null, bg: null }] } }],
+      },
+      { x: 0.0, y: 2.0 },
+      "X",
+    ],
+    ["float", { id: "float:1", anchor: anchor(2.0, 2.0) }, { width: 10.0, height: 3.0 }, "┌"],
+    [
+      "rich_text_popup",
+      {
+        id: "rtp:1",
+        lines: [{ spans: [{ text: "Rich", fg: null, bg: null }] }],
+        line_text: ["Rich"],
+        max_visible_rows: 3,
+      },
+      { x: 0.0, y: 2.0 },
+      "Rich",
+    ],
+    [
+      "popover",
+      {
+        float: { id: "popover:1", anchor: anchor(1.0, 2.0) },
+        content: { id: "p-btn", button: { id: "p-btn", label: "PopBtn" } },
+      },
+      { width: 24.0, height: 8.0 },
+      "PopBtn",
+    ],
+    [
+      "layout_dialog",
+      {
+        dialog: { id: "dialog:1", title: "Prefs" },
+        content: { id: "d-btn", button: { id: "d-btn", label: "DlgBtn" } },
+      },
+      { width: 40.0, height: 6.0 },
+      "Prefs",
+    ],
+  ];
+
+  for (const [kind, descriptor, overlayAnchor, needle] of cases) {
+    // Queued from `setTickHandler` rather than `setHandler` +
+    // `pushKeyEvent`: `"layout_dialog"`/`"popover"` seed keyboard focus
+    // onto their own content and swallow an unmapped key before it ever
+    // reaches a registered `UiEvent` handler -- an idle tick carries no
+    // event at all, so it always runs regardless of what currently holds
+    // focus (mirrors `quadraui-py`'s own version of this test).
+    let queuedId = "";
+    app.setTickHandler(() => {
+      queuedId = actions.showOverlay(kind, descriptor, overlayAnchor as any);
+    });
+    app.step();
+
+    if (needle !== null) {
+      assert.ok(app.screenContains(needle), `${kind} overlay did not paint ${JSON.stringify(needle)}`);
+    }
+
+    // `dismissOverlay`'s own vocabulary: `kind` itself is the recognized
+    // sentinel for every kind but `"toast"` (whose sentinel is the
+    // toast's own returned id).
+    const dismissId = kind === "toast" ? queuedId : kind;
+    app.setTickHandler(() => {
+      actions.dismissOverlay(dismissId);
+    });
+    app.step();
+
+    if (needle !== null) {
+      assert.ok(
+        !app.screenContains(needle),
+        `${kind} overlay still painted ${JSON.stringify(needle)} after dismissOverlay`,
+      );
+    }
+  }
 });
 
 test("actions() raises if called re-entrantly from inside a handler", () => {

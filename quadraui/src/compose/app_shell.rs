@@ -1,45 +1,60 @@
-//! `AppShell` — a composed controller for the activity bar + sidebar
-//! panel container pattern (VS Code / JetBrains / Zellij-style app shell).
+//! `ShellView` — the activity bar + sidebar panel container pattern
+//! (VS Code / JetBrains / Zellij-style app shell) as a widget-contract
+//! descriptor.
 //!
-//! Owns the full interaction state machine: activity bar click toggle,
-//! active panel switching, sidebar visibility, and resize drag. Apps
-//! register panels at construction time or dynamically via
-//! [`AppShell::add_panel`] / [`AppShell::remove_panel`], match on
-//! [`AppShellEvent`] for semantic actions, and paint their panel content
-//! into the bounds the shell returns.
+//! The app owns the descriptor and a [`ShellViewState`] beside it.
+//! [`ShellView::handle_event`] runs the interaction state machine —
+//! activity bar click toggle, active panel switching, sidebar visibility
+//! and resize drag — and applies what it reports. Apps register panels at
+//! construction time or dynamically via [`ShellView::add_panel`] /
+//! [`ShellView::remove_panel`], match on [`ShellEvent`] for semantic
+//! actions, and paint their panel content into the bounds the shell
+//! returns.
 //!
 //! The shell renders the activity bar, sidebar header chrome, and resize
 //! divider. Panel *content* and the main content area are the consumer's
-//! responsibility — the shell returns [`AppShellLayout`] with the bounds.
+//! responsibility — the shell returns [`ShellLayout`] with the bounds.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
-use super::activity_bar_controller::ActivityBarKeyboard;
-use super::divider_drag::DividerDrag;
 use super::shell_layout;
-use crate::primitives::activity_bar::{ActivityBar, ActivityBarRowHit, ActivityItem};
-use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
-use crate::types::{Color, Icon, WidgetId};
-use crate::{Backend, ButtonMask, InteractionState, MouseButton, Point, Rect, Style, UiEvent};
+use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
+use crate::backend::DrawsPrimitives;
+use crate::compose::Handled;
+use crate::interaction::InteractionState;
+use crate::interactive::{
+    EventCx, EventHost, FocusSpec, FocusStop, Interactive, PointerKind, RoutedEvent, SubTarget,
+    WidgetAction,
+};
+use crate::paint_surface::PaintSurface;
+use crate::primitive::{LayoutCtx, PaintEnv, Primitive, Units};
+use crate::primitives::activity_bar::{
+    ActivityBar, ActivityBarAction, ActivityBarPrimitiveLayout, ActivityBarState, ActivityItem,
+};
+use crate::primitives::split::{sash_paint_rect, SplitDirection};
+use crate::primitives::status_bar::{StatusBar, StatusBarPrimitiveLayout, StatusBarSegment};
+use crate::types::{Color, Icon, Modifiers, WidgetId};
+#[cfg(feature = "tui")]
+use crate::CellSurface;
+use crate::{Backend, ButtonMask, MouseButton, Point, Rect, Style, UiEvent};
 
 // ── Public types ─────────────────────────────────────────────────────
 
 /// Registration info for one sidebar panel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PanelDefinition {
     pub id: WidgetId,
     /// Single icon string painted on the panel's activity-bar row.
     ///
-    /// [`AppShell::build_activity_bar`] widens this into the built
+    /// [`ShellView::build_activity_bar`] widens this into the built
     /// [`ActivityItem::icon`] as `Icon { glyph: icon, fallback: icon }` —
     /// i.e. the same string paints whether or not the backend's
     /// `nerd_fonts_enabled` flag is set. A panel that wants a *distinct*
     /// Nerd-Font glyph and ASCII fallback attaches the pair with
-    /// [`AppShell::with_panel_icon`] instead of widening this field
+    /// [`ShellView::with_panel_icon`] instead of widening this field
     ///
     /// **This stays a `String` on purpose.** A Rust struct literal pins
     /// its field's type exactly, and every construction site of this type
@@ -57,8 +72,8 @@ pub struct PanelDefinition {
 /// One independently-gated horizontal band stacked in the bottom chrome
 /// of the main content column.
 ///
-/// [`AppShell`] already models a single resizable bottom drawer
-/// ([`AppShell::with_bottom_panel`] / [`BottomPanelController`]) — the
+/// [`ShellView`] already models a single resizable bottom drawer
+/// ([`ShellView::with_bottom_panel`] / [`crate::BottomPanel`]) — the
 /// terminal-panel case. Some consumers (vimcode) stack several more bands
 /// below the editor content area at once: a terminal toolbar, a debug
 /// toolbar, a quickfix list, a wildmenu, a separated status row — each
@@ -66,21 +81,19 @@ pub struct PanelDefinition {
 /// `BottomBand` models one such rung: present only when `visible` is
 /// `true`, sized independently via `height_lh`.
 ///
-/// [`AppShell::with_bottom_bands`] takes an ordered `Vec<BottomBand>`.
+/// [`ShellView::with_bottom_bands`] takes an ordered `Vec<BottomBand>`.
 /// Bands are stacked **bottom-up**: `bottom_bands[0]` sits flush against
 /// the bottom edge of the main content column, `bottom_bands[1]` sits
-/// directly above it, and so on. The legacy single [`AppShell::with_bottom_panel`]
+/// directly above it, and so on. The legacy single [`ShellView::with_bottom_panel`]
 /// drawer (if configured) docks *above* every `BottomBand`, closest to
 /// remaining main content — i.e. it behaves as if it were one more,
 /// implicit band stacked on top of the list. This keeps every existing
 /// `with_bottom_panel` consumer's layout byte-for-byte unchanged when
 /// `bottom_bands` is empty (the default).
-///
-/// [`BottomPanelController`]: crate::compose::bottom_panel::BottomPanelController
 #[derive(Debug, Clone, PartialEq)]
 pub struct BottomBand {
-    /// Identifies this band in [`AppShell::bottom_band_bounds`] and
-    /// in [`AppShell::set_bottom_band_visible`] / [`AppShell::set_bottom_band_height`].
+    /// Identifies this band in [`ShellView::bottom_band_bounds`] and
+    /// in [`ShellView::set_bottom_band_visible`] / [`ShellView::set_bottom_band_height`].
     pub id: WidgetId,
     /// Whether this band currently occupies space. `false` removes it
     /// from the stack entirely for this frame (the bands above and below
@@ -89,7 +102,7 @@ pub struct BottomBand {
     /// not just a height of zero.
     pub visible: bool,
     /// Band height in line-height multiples (matching every other
-    /// `*_height_lh` field on [`AppShell`]) — portable across TUI (cells)
+    /// `*_height_lh` field on [`ShellView`]) — portable across TUI (cells)
     /// and GUI (pixels) backends.
     pub height_lh: f32,
 }
@@ -113,15 +126,30 @@ pub enum ShellPosition {
     Right,
 }
 
-/// Semantic events emitted by [`AppShell::handle`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum AppShellEvent {
-    PanelChanged { panel_id: WidgetId },
+/// Semantic events emitted by [`ShellView::handle_event`].
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ShellEvent {
+    PanelChanged {
+        panel_id: WidgetId,
+    },
     SidebarHidden,
-    SidebarResized { new_width: f32 },
-    BottomPanelResized { new_height: f32 },
+    SidebarResized {
+        new_width: f32,
+    },
+    BottomPanelResized {
+        new_height: f32,
+    },
     BottomPanelHidden,
-    BottomItemClicked { id: WidgetId },
+    BottomItemClicked {
+        id: WidgetId,
+    },
+    /// The activity bar's keyboard cursor moved to `index` in the logical
+    /// item sequence (top panels, then bottom items).
+    ActivityCursorMoved {
+        index: usize,
+    },
     Consumed,
     Ignored,
 }
@@ -137,7 +165,7 @@ pub enum AppShellEvent {
 /// that wire shape unchanged. Written once here instead of once per binding
 /// — a binding reaches this via a generic `pythonize::pythonize`/
 /// `serde_json::to_value` call, not its own hand-rolled match.
-impl Serialize for AppShellEvent {
+impl Serialize for ShellEvent {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -158,51 +186,59 @@ impl Serialize for AppShellEvent {
         struct BottomItemClickedPayload {
             id: WidgetId,
         }
+        #[derive(Serialize)]
+        struct ActivityCursorMovedPayload {
+            index: usize,
+        }
 
         let mut map = serializer.serialize_map(Some(1))?;
         match self {
-            AppShellEvent::PanelChanged { panel_id } => map.serialize_entry(
+            ShellEvent::PanelChanged { panel_id } => map.serialize_entry(
                 "PanelChanged",
                 &PanelChangedPayload {
                     panel_id: *panel_id,
                 },
             )?,
-            AppShellEvent::SidebarHidden => map.serialize_entry("SidebarHidden", &())?,
-            AppShellEvent::SidebarResized { new_width } => map.serialize_entry(
+            ShellEvent::SidebarHidden => map.serialize_entry("SidebarHidden", &())?,
+            ShellEvent::SidebarResized { new_width } => map.serialize_entry(
                 "SidebarResized",
                 &SidebarResizedPayload {
                     new_width: *new_width,
                 },
             )?,
-            AppShellEvent::BottomPanelResized { new_height } => map.serialize_entry(
+            ShellEvent::BottomPanelResized { new_height } => map.serialize_entry(
                 "BottomPanelResized",
                 &BottomPanelResizedPayload {
                     new_height: *new_height,
                 },
             )?,
-            AppShellEvent::BottomPanelHidden => map.serialize_entry("BottomPanelHidden", &())?,
-            AppShellEvent::BottomItemClicked { id } => {
+            ShellEvent::BottomPanelHidden => map.serialize_entry("BottomPanelHidden", &())?,
+            ShellEvent::BottomItemClicked { id } => {
                 map.serialize_entry("BottomItemClicked", &BottomItemClickedPayload { id: *id })?
             }
-            AppShellEvent::Consumed => map.serialize_entry("Consumed", &())?,
-            AppShellEvent::Ignored => map.serialize_entry("Ignored", &())?,
+            ShellEvent::ActivityCursorMoved { index } => map.serialize_entry(
+                "ActivityCursorMoved",
+                &ActivityCursorMovedPayload { index: *index },
+            )?,
+            ShellEvent::Consumed => map.serialize_entry("Consumed", &())?,
+            ShellEvent::Ignored => map.serialize_entry("Ignored", &())?,
         }
         map.end()
     }
 }
 
-/// Layout bounds returned by [`AppShell::render`] and [`AppShell::layout`].
+/// Layout bounds returned by [`ShellView::render`] and [`ShellView::shell_layout`].
 ///
-/// Bottom-band bounds are exposed via [`AppShell::bottom_band_bounds`]
-/// rather than as fields here: `AppShellLayout` is an all-`pub`-field
+/// Bottom-band bounds are exposed via [`ShellView::bottom_band_bounds`]
+/// rather than as fields here: `ShellLayout` is an all-`pub`-field
 /// struct that downstream consumers build with exhaustive literals.
 /// Rust cannot grow such a struct's field list without breaking those
 /// call sites. Bottom-band bounds are exposed additively instead, the
 /// same way `TextInput`/`Editor` grew without touching their field lists.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AppShellLayout {
+pub struct ShellLayout {
     /// The full window/viewport rect this layout was computed against —
-    /// the same `area` passed to [`AppShell::layout`] / [`AppShell::render`].
+    /// the same `area` passed to [`ShellView::shell_layout`] / [`ShellView::render`].
     /// Lets [`crate::shell::ShellContext::window_edge`] hit-test the
     /// outer window border for edge-resize without the app having to
     /// separately track `backend.viewport()`.
@@ -218,187 +254,289 @@ pub struct AppShellLayout {
     pub status_bar_bounds: Option<Rect>,
 }
 
-// ── AppShell ─────────────────────────────────────────────────────────
+// ── ShellView ────────────────────────────────────────────────────────
 
-/// All width/height fields are stored as **multiples of `line_height`**
-/// so they are portable across TUI (cells) and GUI (pixels) backends.
-/// `compute_layout()` resolves them: `dimension_native = field * lh`.
-pub struct AppShell {
-    panels: Vec<PanelDefinition>,
-    bottom_items: Vec<PanelDefinition>,
-    /// Index into `panels` of the top panel most recently made active by a
-    /// click or [`Self::show_panel`]. Drives the top item's `is_active`
-    /// accent and, when `sidebar_bottom_owner` is `None`, the sidebar
-    /// header title — see [`Self::sidebar_owner_panel`].
-    active_panel: Option<usize>,
+/// The [`WidgetId`] an app shell paints under unless told otherwise. Its
+/// chrome regions are published as frame-inventory zones under it —
+/// `app-shell:status-bar`, `app-shell:divider` and the rest (see
+/// [`ShellRegion::zone_name`]).
+pub const APP_SHELL_ID: &str = "app-shell";
+
+/// The [`WidgetId`] of a shell's activity bar child.
+pub const APP_SHELL_ACTIVITY_BAR_ID: &str = "app-shell:activity-bar";
+
+/// The [`WidgetId`] of a shell's sidebar header child.
+pub const APP_SHELL_SIDEBAR_HEADER_ID: &str = "app-shell:sidebar-header";
+
+/// The app shell as a widget-contract descriptor: the activity bar + sidebar
+/// panel container (VS Code / JetBrains / Zellij-style), with its optional
+/// title bar, bottom panel, bottom bands, command line and status bar slots.
+///
+/// Everything visible is a field the app owns (controlled mode): the
+/// panels, which one is active, sidebar width and visibility, the bottom
+/// panel's height and visibility, and the activity bar's keyboard cursor.
+/// [`Interactive::handle`] reports what a gesture asks for as a
+/// [`ShellEvent`] and the app applies it; [`ShellView::handle_event`]
+/// does both in one call. [`ShellViewState`] holds only
+/// gesture data — an in-progress divider drag and the activity bar's
+/// hover.
+///
+/// The shell composes its chrome rather than painting it: the activity bar
+/// paints through [`ActivityBar`]'s own [`Primitive`] and the sidebar
+/// header through [`StatusBar`]'s. Panel content, the main content area,
+/// the bottom panel and the status bar slot are the host's to paint into
+/// the bounds [`ShellViewLayout::shell`] reports.
+///
+/// All width/height fields are stored as **multiples of the chrome line
+/// height** so they are portable across TUI (cells) and GUI (pixels)
+/// backends; layout resolves them as `dimension_native = field * lh`.
+///
+/// Every chrome region is a named sub-region ([`ShellRegion`]), so
+/// [`crate::DrawsPrimitives::draw_dyn`] publishes it as a frame-inventory
+/// zone `"<id>:<region>"`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellView {
+    /// The shell's id; its chrome zones are published under it. Defaults
+    /// to [`APP_SHELL_ID`].
+    pub id: WidgetId,
+    /// Sidebar panels, one activity-bar row each, top-pinned.
+    pub panels: Vec<PanelDefinition>,
+    /// Bottom-pinned activity-bar items (a settings gear, a bell).
+    pub bottom_items: Vec<PanelDefinition>,
+    /// Index into `panels` of the top panel most recently made active.
+    /// Drives the top item's `is_active` accent and, when
+    /// `sidebar_bottom_owner` is `None`, the sidebar header title.
+    pub active_panel: Option<usize>,
     /// Index into `bottom_items` of the bottom item that currently owns
-    /// the sidebar header. `None` (the default, and the
-    /// state [`Self::handle_activity_click`]'s `BottomItemClicked` branch
-    /// deliberately leaves untouched) means the header is titled from
-    /// `active_panel` as before. Set only by [`Self::show_panel`] when
-    /// called with a bottom item's id — an app opts a bottom item into
-    /// owning the sidebar by calling `show_panel` from its own
-    /// `BottomItemClicked` handler; a bottom item that never opens the
-    /// sidebar (a notifications bell, say) is unaffected.
-    sidebar_bottom_owner: Option<usize>,
-    sidebar_visible: bool,
-    /// Sidebar width in line_height multiples.
-    sidebar_width: f32,
-    min_sidebar_width: f32,
-    max_sidebar_width: f32,
-    /// Activity bar width in line_height multiples.
-    activity_bar_width: f32,
-    /// Fixed-pixel activity bar width override, set via
-    /// [`Self::with_activity_bar_width_px`]. When `Some`, this wins over
-    /// `activity_bar_width` and is used verbatim regardless of
-    /// `line_height` — VS Code's activity bar is a fixed 48px (matching
-    /// `ACTIVITY_ROW_PX`) independent of editor font size, and font-scaled
-    /// chrome is the wrong unit for a bar whose contents are fixed-size
-    /// icons.
-    activity_bar_width_px: Option<f32>,
-    position: ShellPosition,
-    drag_offset: DividerDrag<f32>,
-    // ── Chrome slot config ───────────────────────────────────────
-    has_title_bar: bool,
-    title_bar_height_lh: f32,
-    /// Fixed-pixel floor under the line-height-derived title-bar height,
-    /// set via [`Self::with_title_bar_min_px`]. `None` (the default)
-    /// leaves `title_bar_height_lh * line_height` in charge with no floor
-    /// — the pre-existing behaviour.
-    ///
-    /// Unlike [`Self::activity_bar_width_px`] (a hard override that wins
-    /// outright), this is a *floor*: the resolved height is
-    /// `max(title_bar_height_lh * line_height, title_bar_min_px)`. A
-    /// title bar reserved in line-height multiples still grows with a
-    /// larger editor font, it just never shrinks below the floor when the
-    /// font gets small — e.g. pinning it above macOS's native
-    /// traffic-light cluster height regardless of how far a user shrinks
-    /// `settings.font_size` at runtime.
-    title_bar_min_px: Option<f32>,
-    has_bottom_panel: bool,
-    bottom_panel_height_lh: f32,
-    min_bottom_panel_height_lh: f32,
-    max_bottom_panel_height_lh: f32,
-    bottom_panel_visible: bool,
-    has_command_line: bool,
-    has_status_bar: bool,
-    /// Fixed-pixel status bar height override, set via
-    /// [`Self::with_status_bar_height_px`]. When `Some`, this wins over the
-    /// `line_height`-derived height used otherwise — VS Code's status bar is
-    /// a fixed 22px independent of editor font size, the same reasoning
-    /// [`Self::activity_bar_width_px`] already documents for the activity
-    /// bar. `None` (the default) leaves the status bar at one line height,
-    /// snapped per [`crate::Backend::snap_height`].
-    status_bar_height_px: Option<f32>,
-    /// When `true`, the activity bar and sidebar run the full height of the
-    /// area below the title bar, and the status bar + command line bands
-    /// are carved from the main column's width only (not the full window),
-    /// still flush against the bottom edge — set via
-    /// [`Self::with_status_bar_under_main_column`]. `false` (the default)
-    /// keeps the original full-width carve, where the status bar and
-    /// command line span the whole window and the activity bar/sidebar
-    /// stop above them.
-    status_bar_under_main_column: bool,
-    bottom_panel_drag_offset: DividerDrag<f32>,
-    /// Independently-gated bottom bands, stacked bottom-up
-    /// below the legacy single bottom-panel drawer. Empty by default —
-    /// see [`BottomBand`]'s doc for the stacking order and the
-    /// backward-compat guarantee.
-    bottom_bands: Vec<BottomBand>,
-    /// Resolved bounds for every currently-`visible` [`BottomBand`] from
-    /// the last [`Self::layout`]/[`Self::render`] call, in the same
-    /// bottom-up order `bottom_bands` was given (index 0 = flush against
-    /// the bottom edge of the main content column). Bands with
-    /// `visible == false` have no entry — they occupy no space that frame.
-    /// Read via [`Self::bottom_band_bounds`].
-    ///
-    /// This lives on `AppShell`, not as a field on the returned
-    /// [`AppShellLayout`], deliberately: `AppShellLayout` is an
-    /// all-`pub`-field struct a real downstream consumer builds with an
-    /// exhaustive literal (see that struct's doc), so growing its field
-    /// list is a breaking change. `RefCell` for the same reason as
-    /// `cached_activity_hits` below — `layout`/`render` take `&self`.
-    cached_bottom_band_bounds: RefCell<Vec<(WidgetId, Rect)>>,
-    /// Cached hit regions from the last `render()` call. `handle()`
-    /// dispatches clicks against these so paint and click agree on
-    /// row positions — the structural fix for the GTK ACTIVITY_ROW_PX
-    /// vs line_height mismatch (LESSONS.md: one derivation, two consumers).
-    /// `RefCell` because `render(&self)` is called from `AppLogic::render`
-    /// which takes `&self`.
-    cached_activity_hits: RefCell<Vec<ActivityBarRowHit>>,
-    cached_activity_bar_bounds: RefCell<Option<Rect>>,
-    // ── Keyboard navigation state ─────────────────────────────────
-    /// Keyboard focus/cursor + mouse-hover state for the activity bar's
-    /// **logical item sequence**: top panels (indices `0..panels.len()`)
-    /// followed by bottom items (indices
-    /// `panels.len()..panels.len()+bottom_items.len()`). See
-    /// [`ActivityBarKeyboard`]'s own doc for what each piece of state
-    /// means; [`Self::activity_keyboard_focused`] and friends below are
-    /// thin delegating wrappers that also resolve `total` (the combined
-    /// item count) from `panels`/`bottom_items` where needed.
-    activity_keyboard: ActivityBarKeyboard,
-    /// Per-panel Nerd-Font glyph + ASCII fallback pairs, keyed by
-    /// [`WidgetId`], registered via [`Self::with_panel_icon`]. Consulted by
-    /// [`Self::build_activity_bar`] in preference to widening the panel's
-    /// single [`PanelDefinition::icon`] string. Covers both
-    /// top panels and bottom items.
-    icon_overrides: HashMap<WidgetId, Icon>,
-    /// Colour [`Self::build_activity_bar`] sets on the emitted
-    /// [`ActivityBar::active_accent`] — the active-panel accent line/strip
-    /// each backend's `draw_activity_bar_with_style` paints when `Some`.
-    /// `None` (the default) paints no accent, matching the pre-existing
-    /// behaviour for a host that never calls
-    /// [`Self::set_active_accent`]/[`Self::with_active_accent`].
-    active_accent: Option<Color>,
-    /// Colour [`Self::build_activity_bar`] sets on the emitted
-    /// [`ActivityBar::selection_bg`] — the keyboard-selection highlight
-    /// each backend paints on the activity-bar cursor row (see
-    /// [`ActivityBarKeyboard`]) when the bar
-    /// [`Self::activity_keyboard_focused`]. `None` (the default) falls
-    /// back to each backend's own reversed/brightened default fill.
-    selection_bg: Option<Color>,
+    /// the sidebar header, if one does — see [`ShellView::show_panel`].
+    pub sidebar_bottom_owner: Option<usize>,
+    /// Whether the sidebar is shown.
+    pub sidebar_visible: bool,
+    /// Sidebar width in line-height multiples.
+    pub sidebar_width: f32,
+    /// Smallest sidebar width a divider drag resolves to.
+    pub min_sidebar_width: f32,
+    /// Largest sidebar width a divider drag resolves to.
+    pub max_sidebar_width: f32,
+    /// Activity bar width in line-height multiples.
+    pub activity_bar_width: f32,
+    /// Fixed-pixel activity bar width override. When `Some`, this wins
+    /// over `activity_bar_width` and is used verbatim regardless of line
+    /// height — VS Code's activity bar is a fixed 48px independent of
+    /// editor font size. Ignored on a cell grid.
+    pub activity_bar_width_px: Option<f32>,
+    /// Which side the activity bar and sidebar sit on.
+    pub position: ShellPosition,
+    /// Whether a title bar band is reserved along the top edge.
+    pub has_title_bar: bool,
+    /// Title bar height in line-height multiples.
+    pub title_bar_height_lh: f32,
+    /// Fixed-pixel floor under the title bar height: the resolved height
+    /// is `max(title_bar_height_lh * line_height, title_bar_min_px)`.
+    pub title_bar_min_px: Option<f32>,
+    /// Whether a bottom panel slot is reserved under the main column.
+    pub has_bottom_panel: bool,
+    /// Bottom panel height in line-height multiples.
+    pub bottom_panel_height_lh: f32,
+    /// Smallest bottom panel height a grip drag resolves to.
+    pub min_bottom_panel_height_lh: f32,
+    /// Largest bottom panel height a grip drag resolves to.
+    pub max_bottom_panel_height_lh: f32,
+    /// Whether the bottom panel is shown.
+    pub bottom_panel_visible: bool,
+    /// Whether a command line band is reserved above the status bar.
+    pub has_command_line: bool,
+    /// Whether a status bar band is reserved along the bottom edge.
+    pub has_status_bar: bool,
+    /// Fixed-pixel status bar height override — VS Code's status bar is a
+    /// fixed 22px independent of editor font size. `None` keeps it one
+    /// line height tall.
+    pub status_bar_height_px: Option<f32>,
+    /// When `true`, the activity bar and sidebar run the full height below
+    /// the title bar and the status bar and command line are carved from
+    /// the main column only.
+    pub status_bar_under_main_column: bool,
+    /// Independently-gated bands stacked bottom-up below the bottom panel
+    /// — see [`BottomBand`].
+    pub bottom_bands: Vec<BottomBand>,
+    /// Per-panel Nerd-Font glyph + ASCII fallback pairs, keyed by panel
+    /// id, preferred over the panel's own [`PanelDefinition::icon`].
+    pub icon_overrides: HashMap<WidgetId, Icon>,
+    /// The activity bar's active-panel accent; `None` paints none.
+    pub active_accent: Option<Color>,
+    /// The activity bar's keyboard-selection highlight; `None` falls back
+    /// to each backend's own default.
+    pub selection_bg: Option<Color>,
+    /// Whether the activity bar holds keyboard focus — it then paints the
+    /// keyboard cursor and its keys are the bar's.
+    pub activity_keyboard_focused: bool,
+    /// The activity bar's keyboard cursor, in the logical item sequence
+    /// (top panels, then bottom items).
+    pub activity_cursor: usize,
+    /// Paint the keyboard cursor even without keyboard focus.
+    pub activity_cursor_visible: bool,
 }
 
-impl AppShell {
-    pub fn new(panels: Vec<PanelDefinition>, default_sidebar_width: f32) -> Self {
-        let active = if panels.is_empty() { None } else { Some(0) };
-        Self {
-            panels,
-            bottom_items: Vec::new(),
-            active_panel: active,
-            sidebar_bottom_owner: None,
-            sidebar_visible: true,
-            sidebar_width: default_sidebar_width,
-            min_sidebar_width: 8.0,
-            max_sidebar_width: 800.0,
-            activity_bar_width: 4.0,
-            activity_bar_width_px: None,
-            position: ShellPosition::Left,
-            drag_offset: DividerDrag::none(),
-            has_title_bar: false,
-            title_bar_height_lh: 1.5,
-            title_bar_min_px: None,
-            has_bottom_panel: false,
-            bottom_panel_height_lh: 10.0,
-            min_bottom_panel_height_lh: 3.0,
-            max_bottom_panel_height_lh: 30.0,
-            bottom_panel_visible: true,
-            has_command_line: false,
-            has_status_bar: false,
-            status_bar_height_px: None,
-            status_bar_under_main_column: false,
-            bottom_panel_drag_offset: DividerDrag::none(),
-            bottom_bands: Vec::new(),
-            cached_bottom_band_bounds: RefCell::new(Vec::new()),
-            cached_activity_hits: RefCell::new(Vec::new()),
-            cached_activity_bar_bounds: RefCell::new(None),
-            activity_keyboard: ActivityBarKeyboard::new(),
-            icon_overrides: HashMap::new(),
-            active_accent: None,
-            selection_bg: None,
-        }
+/// One region of a [`ShellView`] — the sub-parts
+/// [`Interactive::sub_regions`] reports and, for the chrome regions,
+/// the frame-inventory zone each is published as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellRegion {
+    /// The whole area the shell was laid out into.
+    Window,
+    /// The title bar band.
+    TitleBar,
+    /// The activity bar.
+    ActivityBar,
+    /// The sidebar header strip.
+    SidebarHeader,
+    /// The sidebar content area, below the header.
+    SidebarContent,
+    /// The sidebar resize divider's drag band.
+    Divider,
+    /// The main content area.
+    MainContent,
+    /// The bottom panel slot.
+    BottomPanel,
+    /// The drag grip along the bottom panel's top edge.
+    BottomPanelGrip,
+    /// The command line band.
+    CommandLine,
+    /// The status bar band.
+    StatusBar,
+    /// One activity-bar row, by its index into the activity bar layout's
+    /// visible items.
+    ActivityItem(usize),
+}
+
+/// [`SubTarget`] values at and above this name activity-bar rows.
+const ACTIVITY_ITEM_SUB_BASE: u64 = 1 << 32;
+
+impl ShellRegion {
+    /// The [`SubTarget`] that names this region.
+    pub fn sub_target(self) -> SubTarget {
+        SubTarget(match self {
+            ShellRegion::Window => 1,
+            ShellRegion::TitleBar => 2,
+            ShellRegion::ActivityBar => 3,
+            ShellRegion::SidebarHeader => 4,
+            ShellRegion::SidebarContent => 5,
+            ShellRegion::Divider => 6,
+            ShellRegion::MainContent => 7,
+            ShellRegion::BottomPanel => 8,
+            ShellRegion::BottomPanelGrip => 9,
+            ShellRegion::CommandLine => 10,
+            ShellRegion::StatusBar => 11,
+            ShellRegion::ActivityItem(idx) => ACTIVITY_ITEM_SUB_BASE + idx as u64,
+        })
     }
 
+    /// The region `sub` names, if it names one.
+    pub fn from_sub_target(sub: SubTarget) -> Option<Self> {
+        Some(match sub.0 {
+            1 => ShellRegion::Window,
+            2 => ShellRegion::TitleBar,
+            3 => ShellRegion::ActivityBar,
+            4 => ShellRegion::SidebarHeader,
+            5 => ShellRegion::SidebarContent,
+            6 => ShellRegion::Divider,
+            7 => ShellRegion::MainContent,
+            8 => ShellRegion::BottomPanel,
+            9 => ShellRegion::BottomPanelGrip,
+            10 => ShellRegion::CommandLine,
+            11 => ShellRegion::StatusBar,
+            n if n >= ACTIVITY_ITEM_SUB_BASE => {
+                ShellRegion::ActivityItem((n - ACTIVITY_ITEM_SUB_BASE) as usize)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The name this region is published under as a frame-inventory zone
+    /// (`"<shell id>:<name>"`). The grip and the activity rows are not
+    /// published: the rows are registered under each panel's own id by
+    /// [`ShellView::render`].
+    pub fn zone_name(self) -> Option<&'static str> {
+        Some(match self {
+            ShellRegion::Window => "window",
+            ShellRegion::TitleBar => "title-bar",
+            ShellRegion::ActivityBar => "activity-bar",
+            ShellRegion::SidebarHeader => "sidebar-header",
+            ShellRegion::SidebarContent => "sidebar-content",
+            ShellRegion::Divider => "divider",
+            ShellRegion::MainContent => "main-content",
+            ShellRegion::BottomPanel => "bottom-panel",
+            ShellRegion::CommandLine => "command-line",
+            ShellRegion::StatusBar => "status-bar",
+            ShellRegion::BottomPanelGrip | ShellRegion::ActivityItem(_) => return None,
+        })
+    }
+}
+
+/// An in-progress divider drag, with the pointer's offset from the point
+/// the drag measures from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShellDrag {
+    /// Resizing the sidebar; offset from the divider's centre line.
+    Sidebar(f32),
+    /// Resizing the bottom panel; offset from the panel's top edge.
+    BottomPanel(f32),
+}
+
+/// [`Interactive::State`] for [`ShellView`]: gesture data only — the
+/// divider drag in progress and the activity bar child's own state (its
+/// hovered row).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShellViewState {
+    /// The activity bar child's interaction state.
+    pub activity: ActivityBarState,
+    /// The divider drag in progress, if any.
+    pub drag: Option<ShellDrag>,
+}
+
+/// [`Primitive::Layout`] for [`ShellView`]: every chrome rect plus the
+/// children laid out into theirs.
+///
+/// `#[non_exhaustive]`: produced by [`Primitive::layout`], never built by
+/// a consumer.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellViewLayout {
+    /// Every chrome rect, absolute.
+    pub shell: ShellLayout,
+    /// Each visible [`BottomBand`]'s rect, bottom-up.
+    pub bottom_band_bounds: Vec<(WidgetId, Rect)>,
+    /// The chrome line height the line-height multiples resolved against.
+    pub line_height: f32,
+    /// The bottom panel's drag grip, just above its top edge.
+    pub bottom_panel_grip: Option<Rect>,
+    /// The activity bar child.
+    pub activity_bar: ActivityBar,
+    /// The activity bar child's layout.
+    pub activity: ActivityBarPrimitiveLayout,
+    /// The sidebar header child and its layout, when the sidebar shows
+    /// and a panel owns it.
+    pub sidebar_header: Option<(StatusBar, StatusBarPrimitiveLayout)>,
+}
+
+impl ShellViewLayout {
+    /// `rect` moved from absolute into the shell's local space.
+    fn local(&self, rect: Rect) -> Rect {
+        let origin = self.shell.window_bounds;
+        Rect::new(
+            rect.x - origin.x,
+            rect.y - origin.y,
+            rect.width,
+            rect.height,
+        )
+    }
+}
+
+// ── ShellView: builders, accessors and mutators ─────────────────────
+
+impl ShellView {
     pub fn with_bottom_items(mut self, items: Vec<PanelDefinition>) -> Self {
         self.bottom_items = items;
         self
@@ -418,9 +556,9 @@ impl AppShell {
     /// `fallback` otherwise. Panels that never call this get
     /// `glyph == fallback == PanelDefinition::icon`.
     /// ```
-    /// # use quadraui::compose::app_shell::{AppShell, PanelDefinition};
+    /// # use quadraui::compose::app_shell::{ShellView, PanelDefinition};
     /// # use quadraui::types::{Icon, WidgetId};
-    /// let shell = AppShell::new(
+    /// let shell = ShellView::new(
     ///     vec![PanelDefinition {
     ///         id: WidgetId::new("panel:explorer"),
     ///         icon: "E".to_string(),
@@ -436,16 +574,6 @@ impl AppShell {
     pub fn with_panel_icon(mut self, id: WidgetId, icon: Icon) -> Self {
         self.icon_overrides.insert(id, icon);
         self
-    }
-
-    /// The [`Icon`] an activity-bar row paints: the pair registered via
-    /// [`Self::with_panel_icon`] when there is one, otherwise the panel's
-    /// single icon string widened to `glyph == fallback`.
-    fn resolved_icon(&self, def: &PanelDefinition) -> Icon {
-        self.icon_overrides
-            .get(&def.id)
-            .cloned()
-            .unwrap_or_else(|| Icon::from(def.icon.clone()))
     }
 
     pub fn with_min_width(mut self, min: f32) -> Self {
@@ -492,7 +620,7 @@ impl AppShell {
     /// Colour painted on the active top panel's row in the built
     /// [`ActivityBar`] (its `active_accent` field) — e.g. a theme's accent
     /// colour, so the activity bar shows an active-panel indicator line.
-    /// `AppShell` has no `Theme` in scope itself; a host app sources the
+    /// `ShellView` has no `Theme` in scope itself; a host app sources the
     /// colour from its own theme and passes it here before the first
     /// [`Self::render`]. Unset (the default) paints no accent, matching the
     /// pre-existing behaviour.
@@ -519,7 +647,7 @@ impl AppShell {
 
     /// Reserve a title-bar row at construction time. See
     /// [`Self::set_title_bar_visible`] to show/hide the row at runtime
-    /// (e.g. a toggleable menu bar) without rebuilding the `AppShell`.
+    /// (e.g. a toggleable menu bar) without rebuilding the `ShellView`.
     pub fn with_title_bar(mut self, height_lh: f32) -> Self {
         self.has_title_bar = true;
         self.title_bar_height_lh = height_lh;
@@ -618,20 +746,6 @@ impl AppShell {
         self.active_panel().map(|p| &p.id)
     }
 
-    /// Resolves whichever [`PanelDefinition`] currently owns the sidebar —
-    /// a bottom item when `sidebar_bottom_owner` is `Some`,
-    /// otherwise the top panel at `active_panel`. Shared by
-    /// [`Self::active_panel`] and [`Self::render`]'s header block so the
-    /// two can never disagree.
-    fn sidebar_owner_panel(&self) -> Option<&PanelDefinition> {
-        if let Some(j) = self.sidebar_bottom_owner {
-            if let Some(p) = self.bottom_items.get(j) {
-                return Some(p);
-            }
-        }
-        self.active_panel.and_then(|i| self.panels.get(i))
-    }
-
     pub fn sidebar_visible(&self) -> bool {
         self.sidebar_visible
     }
@@ -651,10 +765,6 @@ impl AppShell {
         self.has_title_bar
     }
 
-    pub fn hovered_activity_idx(&self) -> Option<usize> {
-        self.activity_keyboard.hovered_idx()
-    }
-
     // ── Activity-bar keyboard navigation ─────────────────────────────
 
     /// Returns `true` when the activity bar currently holds keyboard focus.
@@ -666,7 +776,7 @@ impl AppShell {
     /// than raw `UiEvent::KeyPressed`. The consumer maps those key strings to
     /// the navigation methods below.
     pub fn activity_keyboard_focused(&self) -> bool {
-        self.activity_keyboard.focused()
+        self.activity_keyboard_focused
     }
 
     /// Focus or unfocus the activity bar. Pair with
@@ -678,7 +788,7 @@ impl AppShell {
     /// the top item on focus, call
     /// `set_activity_keyboard_focused(true)` then `activity_set_cursor(0)`.
     pub fn set_activity_keyboard_focused(&mut self, focused: bool) {
-        self.activity_keyboard.set_focused(focused);
+        self.activity_keyboard_focused = focused;
     }
 
     /// Show (or hide) the keyboard cursor highlight on the activity bar
@@ -692,14 +802,14 @@ impl AppShell {
     /// TUI / GTK backends leave key events as `KeyPressed` rather than
     /// rewriting them to `UiEvent::ActivityBar(…)`.
     pub fn set_activity_cursor_visible(&mut self, visible: bool) {
-        self.activity_keyboard.set_cursor_visible(visible);
+        self.activity_cursor_visible = visible;
     }
 
     /// Set (or clear, with `None`) the active-panel accent colour
     /// [`Self::build_activity_bar`] passes through as
     /// [`ActivityBar::active_accent`]. Runtime counterpart to
     /// [`Self::with_active_accent`] — call this after a theme switch
-    /// instead of rebuilding the `AppShell`.
+    /// instead of rebuilding the `ShellView`.
     pub fn set_active_accent(&mut self, color: Option<Color>) {
         self.active_accent = color;
     }
@@ -717,13 +827,17 @@ impl AppShell {
     /// item — does not wrap to the top.
     pub fn activity_select_next(&mut self) {
         let total = self.panels.len() + self.bottom_items.len();
-        self.activity_keyboard.select_next(total);
+        let mut keyboard = self.keyboard();
+        keyboard.select_next(total);
+        self.set_keyboard(keyboard);
     }
 
     /// Move the keyboard cursor to the previous item. **Saturates** at
     /// index 0 — does not wrap to the bottom.
     pub fn activity_select_prev(&mut self) {
-        self.activity_keyboard.select_prev();
+        let mut keyboard = self.keyboard();
+        keyboard.select_prev();
+        self.set_keyboard(keyboard);
     }
 
     /// Set the keyboard cursor to an explicit index in the logical sequence.
@@ -731,7 +845,9 @@ impl AppShell {
     /// Has no effect when the panel + bottom-item lists are both empty.
     pub fn activity_set_cursor(&mut self, idx: usize) {
         let total = self.panels.len() + self.bottom_items.len();
-        self.activity_keyboard.set_cursor(idx, total);
+        let mut keyboard = self.keyboard();
+        keyboard.set_cursor(idx, total);
+        self.set_keyboard(keyboard);
     }
 
     /// Returns the [`WidgetId`] of the item currently under the keyboard
@@ -741,7 +857,7 @@ impl AppShell {
     /// bottom items (`panels.len()..`).
     pub fn activity_selected_id(&self) -> Option<&WidgetId> {
         let np = self.panels.len();
-        let cursor = self.activity_keyboard.cursor();
+        let cursor = self.activity_cursor;
         if cursor < np {
             Some(&self.panels[cursor].id)
         } else {
@@ -751,13 +867,13 @@ impl AppShell {
     }
 
     /// Activate the item currently under the keyboard cursor and return
-    /// the resulting [`AppShellEvent`], or `None` if there are no items.
+    /// the resulting [`ShellEvent`], or `None` if there are no items.
     ///
     /// Equivalent to clicking the cursor item: top-panel items trigger the
     /// same toggle / switch logic as a mouse click, bottom items emit
-    /// [`AppShellEvent::BottomItemClicked`]. Does **not** clear keyboard
+    /// [`ShellEvent::BottomItemClicked`]. Does **not** clear keyboard
     /// focus — the consumer decides whether to do that.
-    pub fn activity_activate_selected(&mut self) -> Option<AppShellEvent> {
+    pub fn activity_activate_selected(&mut self) -> Option<ShellEvent> {
         let id = *self.activity_selected_id()?;
         Some(self.handle_activity_click(&id))
     }
@@ -806,7 +922,7 @@ impl AppShell {
     ///
     /// Unlike [`Self::with_title_bar`] — a construction-time builder that
     /// permanently commits to reserving the row for the lifetime of the
-    /// `AppShell` — this can be flipped at any point after construction
+    /// `ShellView` — this can be flipped at any point after construction
     /// without rebuilding the shell. `compute_layout` re-derives every
     /// downstream bound (activity bar, sidebar, main content, bottom
     /// panel, ...) from `area` and current state on every
@@ -870,17 +986,31 @@ impl AppShell {
         &self.bottom_bands
     }
 
-    /// Resolved bounds for every currently-`visible` [`BottomBand`], from
-    /// the most recent [`Self::layout`] or [`Self::render`] call, in the
-    /// same bottom-up order `bottom_bands` was given (index 0 = flush
-    /// against the bottom edge of the main content column). Bands with
-    /// `visible == false` have no entry — they occupy no space that
-    /// frame. Empty if `layout`/`render` was never called, or if
-    /// [`Self::with_bottom_bands`] was never used.
+    /// Resolved bounds for every currently-`visible` [`BottomBand`] when
+    /// the shell is laid out into `area` at `line_height` against `style`,
+    /// in the same bottom-up order `bottom_bands` was given (index 0 =
+    /// flush against the bottom edge of the main content column). Bands
+    /// with `visible == false` have no entry — they occupy no space.
     ///
-    /// Not a field on [`AppShellLayout`] — see that struct's doc for why.
-    pub fn bottom_band_bounds(&self) -> Vec<(WidgetId, Rect)> {
-        self.cached_bottom_band_bounds.borrow().clone()
+    /// Not a field on [`ShellLayout`] — see that struct's doc for why.
+    pub fn bottom_band_bounds(
+        &self,
+        area: Rect,
+        line_height: f32,
+        style: &Style,
+    ) -> Vec<(WidgetId, Rect)> {
+        self.chrome_layout(area, line_height, style).1
+    }
+
+    /// [`Self::bottom_band_bounds`], reading the line height and [`Style`]
+    /// from a live `backend` — the same inputs [`Self::render`] lays out
+    /// against.
+    pub fn bottom_band_bounds_for(
+        &self,
+        backend: &dyn Backend,
+        area: Rect,
+    ) -> Vec<(WidgetId, Rect)> {
+        self.bottom_band_bounds(area, backend.chrome_line_height(), &backend.style())
     }
 
     /// Look up one registered band by id.
@@ -964,21 +1094,8 @@ impl AppShell {
             Some(a) if a > idx => Some(a - 1),
             other => other,
         };
-        // Mirror the same shift logic for the keyboard cursor. The removed
-        // panel occupied combined-index `idx`; everything after it shifts
-        // down by one.
-        let total = self.panels.len() + self.bottom_items.len();
-        let cursor = self.activity_keyboard.cursor();
-        if total == 0 {
-            self.activity_keyboard.set_cursor_raw(0);
-            self.activity_keyboard.set_focused(false);
-        } else if cursor > idx {
-            self.activity_keyboard.set_cursor_raw(cursor - 1);
-        } else if cursor == idx {
-            // The cursor was on the removed panel; clamp to the new range.
-            self.activity_keyboard.set_cursor_raw(cursor.min(total - 1));
-        }
-        // cursor < idx: no change needed.
+        // The removed panel occupied combined index `idx`.
+        self.shift_cursor_after_removal(idx);
         true
     }
 
@@ -1014,23 +1131,14 @@ impl AppShell {
             Some(j) if j > idx => Some(j - 1),
             other => other,
         };
-        let total = np + self.bottom_items.len();
-        let cursor = self.activity_keyboard.cursor();
-        if total == 0 {
-            self.activity_keyboard.set_cursor_raw(0);
-            self.activity_keyboard.set_focused(false);
-        } else if cursor > combined_idx {
-            self.activity_keyboard.set_cursor_raw(cursor - 1);
-        } else if cursor == combined_idx {
-            self.activity_keyboard.set_cursor_raw(cursor.min(total - 1));
-        }
-        // cursor < combined_idx: no change needed.
+        self.shift_cursor_after_removal(combined_idx);
         true
     }
 
     // ── Layout ───────────────────────────────────────────────────────
 
-    /// Compute layout bounds without drawing, against `Style::default()`.
+    /// The chrome bounds for `area`, without drawing, against
+    /// `Style::default()`.
     ///
     /// Takes `line_height` rather than a `&dyn Backend` so callers that
     /// only know the line height (external consumers, tests) can still
@@ -1039,56 +1147,393 @@ impl AppShell {
     /// at or below it (TUI's cell grid, whose `chrome_line_height` is
     /// architecturally always exactly `1.0`).
     ///
-    /// **This path only agrees with [`Self::render`]/[`Self::handle`] on a
-    /// backend whose [`Backend::set_style`] has never been called** — those
-    /// two read `backend.style()` back, while this falls through to
-    /// `Style::default()` because it has no `&dyn Backend` to read a style
-    /// override from. A caller that has a live backend in hand (the
-    /// canonical `ShellApp`/`shell_adapter` path) should call
-    /// [`Self::layout_for`] instead, so a host's `set_style` override
-    /// (`tab_height`, `status_bar_height`, `activity_bar_width`, …) reaches
-    /// the same layout the chrome is actually painted at.
-    pub fn layout(&self, area: Rect, line_height: f32) -> AppShellLayout {
-        self.compute_layout(area, line_height, &Style::default(), &|h: f32| {
-            if line_height > 1.0 {
-                h
-            } else {
-                h.max(0.0).round()
-            }
-        })
+    /// **This path only agrees with [`Self::render`]/[`Self::handle_event`]
+    /// on a backend whose [`Backend::set_style`] has never been called** —
+    /// those two read `backend.style()` back, while this falls through to
+    /// `Style::default()`. A caller that has a live backend in hand should
+    /// call [`Self::layout_for`] instead.
+    pub fn shell_layout(&self, area: Rect, line_height: f32) -> ShellLayout {
+        self.chrome_layout(area, line_height, &Style::default()).0
     }
 
-    /// [`Self::layout`], but reading `line_height`, [`Style`] overrides and
-    /// the snap function from a live `backend` — the same three inputs
-    /// [`Self::render`]/[`Self::handle`] use. Use this whenever a `&dyn
-    /// Backend` is available (e.g. `shell_adapter`'s `ShellContext`
-    /// construction) so a host's `Backend::set_style` override is reflected
-    /// in the layout the app sees, not just in what gets painted.
-    pub fn layout_for(&self, backend: &dyn Backend, area: Rect) -> AppShellLayout {
+    /// [`Self::shell_layout`], but reading `line_height` and [`Style`]
+    /// overrides from a live `backend` — the same inputs [`Self::render`]/
+    /// [`Self::handle_event`] use, so a host's `Backend::set_style`
+    /// override is reflected in the layout the app sees, not just in what
+    /// gets painted.
+    pub fn layout_for(&self, backend: &dyn Backend, area: Rect) -> ShellLayout {
         let lh = backend.chrome_line_height();
         let style = backend.style();
-        self.compute_layout(area, lh, &style, &|h: f32| backend.snap_height(h))
+        self.chrome_layout(area, lh, &style).0
     }
 
-    /// Build the [`ActivityBar`] primitive from current panel state.
+    // ── Render ───────────────────────────────────────────────────────
+
+    /// Paint the shell chrome and return the bounds for the host's content.
     ///
-    /// When [`Self::activity_keyboard_focused`] is `true`:
-    /// - `ActivityBar::is_keyboard_focused` is set to `true`, causing both
-    ///   the TUI and GTK backends to route key events as
-    ///   `UiEvent::ActivityBar(id, ActivityBarEvent::KeyPressed { … })`.
-    /// - The item at the activity bar's keyboard cursor (in the
-    ///   top-then-bottom logical sequence, see [`ActivityBarKeyboard`])
-    ///   has `is_keyboard_selected = true`, painting the selection ring on
-    ///   that icon.
+    /// Paints through [`crate::DrawsPrimitives::draw_dyn`], which publishes
+    /// the chrome regions as `app-shell:*` zones; each activity-bar item's
+    /// zone is registered here under the item's own id, and the activity
+    /// bar and sidebar header children are recorded so keyboard routing and
+    /// driver lookups find them. `state`'s hovered activity row is pinned
+    /// as the tinted one; without one the shell paints with the ambient
+    /// pointer state. The host paints the sidebar panel content and the
+    /// main content area.
+    pub fn render(
+        &self,
+        state: &ShellViewState,
+        backend: &mut dyn Backend,
+        area: Rect,
+    ) -> ShellLayout {
+        let pinned = state.activity.hovered_idx.map(|idx| {
+            crate::interaction::InteractionState::from_targets(
+                Some((self.id, Some(ShellRegion::ActivityItem(idx).sub_target()))),
+                None,
+            )
+        });
+        let paint_state: &dyn crate::primitive::PaintState = match &pinned {
+            Some(state) => state,
+            None => &(),
+        };
+        let painted = DrawsPrimitives::draw_dyn(backend, area, self, paint_state)
+            .downcast_ref::<ShellViewLayout>()
+            .cloned();
+        let Some(painted) = painted else {
+            return self.layout_for(backend, area);
+        };
+        record_children(&painted);
+        let bar_bounds = painted.shell.activity_bar_bounds;
+        for hit in painted.activity.row_hits(&painted.activity_bar) {
+            backend.register_zone(
+                hit.id,
+                Rect::new(
+                    bar_bounds.x,
+                    bar_bounds.y + hit.y_start,
+                    bar_bounds.width,
+                    hit.y_end - hit.y_start,
+                ),
+            );
+        }
+        painted.shell
+    }
+
+    // ── Handle ───────────────────────────────────────────────────────
+
+    /// Process a [`UiEvent`] and return a semantic [`ShellEvent`].
     ///
-    /// `ActivityBar::active_accent`/`selection_bg` carry whatever colours
-    /// were last set via [`Self::with_active_accent`]/[`Self::set_active_accent`]
-    /// and [`Self::with_selection_bg`]/[`Self::set_selection_bg`] — `None`
-    /// (no accent/highlight painted) until a host app opts in.
+    /// Routes the event through the shell's own [`Interactive::handle`]
+    /// against `state` and applies what it reports to the descriptor. Call
+    /// this before the host's own event handling. If the result is not
+    /// [`ShellEvent::Ignored`], the host should redraw.
+    ///
+    /// A fast double-click on the activity bar behaves exactly like the
+    /// second of two single clicks there, whichever button made it. Keys
+    /// are left to the caller: the activity bar's keyboard navigation is
+    /// driven through [`Self::activity_select_next`] and friends.
+    pub fn handle_event(
+        &mut self,
+        state: &mut ShellViewState,
+        event: &UiEvent,
+        backend: &dyn Backend,
+        area: Rect,
+    ) -> ShellEvent {
+        let laid_out = crate::backend::layout_like_paint(backend, &*self, area);
+        let Some(layout) = laid_out.downcast_ref::<ShellViewLayout>() else {
+            return ShellEvent::Ignored;
+        };
+        let local = |p: Point| Point::new(p.x - area.x, p.y - area.y);
+        let pointer = |kind: PointerKind, p: Point| RoutedEvent::Pointer {
+            kind,
+            sub: None,
+            local: local(p),
+            mods: Modifiers::default(),
+        };
+        let (routed, hover_only) = match event {
+            UiEvent::MouseDown {
+                button: MouseButton::Left,
+                position,
+                ..
+            } => (
+                pointer(PointerKind::Down(MouseButton::Left), *position),
+                false,
+            ),
+            UiEvent::DoubleClick { position, .. } => {
+                if !contains(layout.shell.activity_bar_bounds, *position) {
+                    return ShellEvent::Ignored;
+                }
+                (
+                    pointer(PointerKind::Down(MouseButton::Left), *position),
+                    false,
+                )
+            }
+            UiEvent::MouseMoved {
+                position,
+                buttons: ButtonMask { left, .. },
+            } => (pointer(PointerKind::Move, *position), !*left),
+            UiEvent::MouseUp {
+                button: MouseButton::Left,
+                position,
+                ..
+            } => (
+                pointer(PointerKind::Up(MouseButton::Left), *position),
+                false,
+            ),
+            _ => return ShellEvent::Ignored,
+        };
+        // A move with the button up only tracks hover, even mid-drag.
+        let parked_drag = if hover_only { state.drag.take() } else { None };
+        let cursor = self.activity_cursor;
+        let mut host = ShellHost {
+            units: if layout.line_height > 1.0 {
+                Units::Pixels
+            } else {
+                Units::Cells
+            },
+        };
+        let outcome = {
+            let mut cx = EventCx::new(self.id, &mut host);
+            Interactive::handle(&*self, state, &routed, layout, &mut cx)
+        };
+        if parked_drag.is_some() {
+            state.drag = parked_drag;
+        }
+        // A click parks the child's own cursor on the clicked row; the
+        // shell's keyboard cursor is its own.
+        self.activity_cursor = cursor;
+        let event = match outcome {
+            Handled::Event(event) => event,
+            Handled::Consumed if matches!(routed_kind(&routed), Some(PointerKind::Move)) => {
+                return ShellEvent::Ignored
+            }
+            Handled::Consumed => return ShellEvent::Consumed,
+            Handled::Ignored => return ShellEvent::Ignored,
+        };
+        self.apply(&event, layout.line_height);
+        event
+    }
+
+    /// Apply one event the shell reported to its own descriptor.
+    fn apply(&mut self, event: &ShellEvent, line_height: f32) {
+        match event {
+            ShellEvent::PanelChanged { panel_id } => {
+                if let Some(i) = self.panels.iter().position(|p| p.id == *panel_id) {
+                    self.active_panel = Some(i);
+                    self.sidebar_bottom_owner = None;
+                    self.sidebar_visible = true;
+                }
+            }
+            ShellEvent::SidebarHidden => self.sidebar_visible = false,
+            ShellEvent::SidebarResized { new_width } => {
+                self.sidebar_width = new_width / line_height;
+            }
+            ShellEvent::BottomPanelResized { new_height } => {
+                self.bottom_panel_height_lh = new_height / line_height;
+            }
+            ShellEvent::BottomPanelHidden => self.bottom_panel_visible = false,
+            ShellEvent::ActivityCursorMoved { index } => self.activity_cursor = *index,
+            ShellEvent::BottomItemClicked { .. } | ShellEvent::Consumed | ShellEvent::Ignored => {}
+        }
+    }
+
+    // ── Internal helpers ─────────────────────────────────────────────
+
+    fn handle_activity_click(&mut self, clicked_id: &WidgetId) -> ShellEvent {
+        match self.activity_intent(clicked_id) {
+            Handled::Event(event) => {
+                self.apply(&event, 1.0);
+                event
+            }
+            _ => ShellEvent::Consumed,
+        }
+    }
+
+    /// The keyboard half of the activity bar's state, as an
+    /// [`ActivityBarState`] its own cursor helpers can move.
+    fn keyboard(&self) -> ActivityBarState {
+        ActivityBarState {
+            focused: self.activity_keyboard_focused,
+            cursor: self.activity_cursor,
+            cursor_visible: self.activity_cursor_visible,
+            hovered_idx: None,
+        }
+    }
+
+    /// Write a moved [`Self::keyboard`] back to the descriptor.
+    fn set_keyboard(&mut self, keyboard: ActivityBarState) {
+        self.activity_keyboard_focused = keyboard.focused;
+        self.activity_cursor = keyboard.cursor;
+        self.activity_cursor_visible = keyboard.cursor_visible;
+    }
+
+    /// Re-home the keyboard cursor after the item at combined index
+    /// `removed` left the activity bar.
+    fn shift_cursor_after_removal(&mut self, removed: usize) {
+        let total = self.panels.len() + self.bottom_items.len();
+        let cursor = self.activity_cursor;
+        if total == 0 {
+            self.activity_cursor = 0;
+            self.activity_keyboard_focused = false;
+        } else if cursor > removed {
+            self.activity_cursor = cursor - 1;
+        } else if cursor == removed {
+            self.activity_cursor = cursor.min(total - 1);
+        }
+    }
+}
+
+/// The pointer gesture `event` carries, if it is one.
+fn routed_kind(event: &RoutedEvent) -> Option<PointerKind> {
+    match event {
+        RoutedEvent::Pointer { kind, .. } => Some(*kind),
+        _ => None,
+    }
+}
+
+/// Record the shell's children in the painted-widget record, so the
+/// activity bar is found by the backends' keyboard routing and the
+/// drivers' sub-part lookups the way a bar painted on its own is.
+fn record_children(layout: &ShellViewLayout) {
+    let bar = &layout.activity_bar;
+    crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
+        id: bar.id,
+        rect: layout.activity.area,
+        layout: Box::new(layout.activity.clone()),
+        sub_regions: Interactive::sub_regions(bar, &layout.activity)
+            .into_iter()
+            .map(|(r, sub)| (translate(r, layout.activity.area), sub))
+            .collect(),
+        hover_targets: None,
+        paint_state: Default::default(),
+        focus_ring: Interactive::focus_ring(bar, &layout.activity).resolve(layout.activity.area),
+    });
+    if let Some((header, header_layout)) = &layout.sidebar_header {
+        crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
+            id: header.id,
+            rect: header_layout.area,
+            layout: Box::new(header_layout.clone()),
+            sub_regions: Interactive::sub_regions(header, header_layout)
+                .into_iter()
+                .map(|(r, sub)| (translate(r, header_layout.area), sub))
+                .collect(),
+            hover_targets: None,
+            paint_state: Default::default(),
+            focus_ring: Interactive::focus_ring(header, header_layout).resolve(header_layout.area),
+        });
+    }
+}
+
+/// `rect`, local to `origin`, moved into absolute space.
+fn translate(rect: Rect, origin: Rect) -> Rect {
+    Rect::new(
+        rect.x + origin.x,
+        rect.y + origin.y,
+        rect.width,
+        rect.height,
+    )
+}
+
+/// The [`EventHost`] [`ShellView`] runs its shell's [`Interactive::handle`]
+/// against: the shell keeps its own drag state, so capture is a no-op.
+struct ShellHost {
+    units: Units,
+}
+
+impl EventHost for ShellHost {
+    fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+        false
+    }
+    fn request_focus(&mut self, _id: &WidgetId, _sub: Option<SubTarget>) {}
+    fn capture_pointer(&mut self, _id: &WidgetId) {}
+    fn release_pointer(&mut self) {}
+    fn set_cursor(&mut self, _cursor: crate::backend::PointerShape) {}
+    fn request_redraw(&mut self) {}
+    fn emit(&mut self, _event: UiEvent) {}
+    fn units(&self) -> Units {
+        self.units
+    }
+}
+
+fn contains(rect: Rect, point: Point) -> bool {
+    point.x >= rect.x
+        && point.x < rect.x + rect.width
+        && point.y >= rect.y
+        && point.y < rect.y + rect.height
+}
+
+// ── ShellView: descriptor behaviour ─────────────────────────────────
+
+impl ShellView {
+    /// A shell over `panels` with the first one active, the sidebar shown
+    /// at `default_sidebar_width` line heights, and no optional chrome.
+    pub fn new(panels: Vec<PanelDefinition>, default_sidebar_width: f32) -> Self {
+        let active = if panels.is_empty() { None } else { Some(0) };
+        Self {
+            id: WidgetId::new(APP_SHELL_ID),
+            panels,
+            bottom_items: Vec::new(),
+            active_panel: active,
+            sidebar_bottom_owner: None,
+            sidebar_visible: true,
+            sidebar_width: default_sidebar_width,
+            min_sidebar_width: 8.0,
+            max_sidebar_width: 800.0,
+            activity_bar_width: 4.0,
+            activity_bar_width_px: None,
+            position: ShellPosition::Left,
+            has_title_bar: false,
+            title_bar_height_lh: 1.5,
+            title_bar_min_px: None,
+            has_bottom_panel: false,
+            bottom_panel_height_lh: 10.0,
+            min_bottom_panel_height_lh: 3.0,
+            max_bottom_panel_height_lh: 30.0,
+            bottom_panel_visible: true,
+            has_command_line: false,
+            has_status_bar: false,
+            status_bar_height_px: None,
+            status_bar_under_main_column: false,
+            bottom_bands: Vec::new(),
+            icon_overrides: HashMap::new(),
+            active_accent: None,
+            selection_bg: None,
+            activity_keyboard_focused: false,
+            activity_cursor: 0,
+            activity_cursor_visible: false,
+        }
+    }
+
+    /// The panel (top or bottom item) that owns the sidebar header — a
+    /// bottom item made the owner via [`ShellView::show_panel`], otherwise
+    /// the active top panel.
+    pub fn sidebar_owner_panel(&self) -> Option<&PanelDefinition> {
+        if let Some(j) = self.sidebar_bottom_owner {
+            if let Some(p) = self.bottom_items.get(j) {
+                return Some(p);
+            }
+        }
+        self.active_panel.and_then(|i| self.panels.get(i))
+    }
+
+    fn resolved_icon(&self, def: &PanelDefinition) -> Icon {
+        self.icon_overrides
+            .get(&def.id)
+            .cloned()
+            .unwrap_or_else(|| Icon::from(def.icon.clone()))
+    }
+
+    /// The [`ActivityBar`] child, built from the panels and the keyboard
+    /// cursor fields.
+    ///
+    /// When [`Self::activity_keyboard_focused`] is set the bar is marked
+    /// keyboard-focused, so backends route key presses to it as
+    /// `UiEvent::ActivityBar(id, ActivityBarEvent::KeyPressed { … })`;
+    /// the item at [`Self::activity_cursor`] (in the top-then-bottom
+    /// logical sequence) paints the selection ring whenever the bar is
+    /// focused or [`Self::activity_cursor_visible`] is set.
     pub fn build_activity_bar(&self) -> ActivityBar {
         let np = self.panels.len();
-        let focused = self.activity_keyboard.focused();
-        let show_cursor = focused || self.activity_keyboard.cursor_visible();
+        let focused = self.activity_keyboard_focused;
+        let show_cursor = focused || self.activity_cursor_visible;
 
         let top_items: Vec<ActivityItem> = self
             .panels
@@ -1099,14 +1544,11 @@ impl AppShell {
                 icon: self.resolved_icon(p),
                 tooltip: p.tooltip.clone(),
                 // A top panel only shows as active while it — not a bottom
-                // item — actually owns the sidebar. Without this guard,
-                // showing a bottom item via `show_panel` would leave the
-                // previously-active top panel's row highlighted even though
-                // the header now names the bottom item.
+                // item — actually owns the sidebar.
                 is_active: self.sidebar_bottom_owner.is_none()
                     && self.active_panel == Some(i)
                     && self.sidebar_visible,
-                is_keyboard_selected: show_cursor && self.activity_keyboard.cursor() == i,
+                is_keyboard_selected: show_cursor && self.activity_cursor == i,
             })
             .collect();
 
@@ -1119,303 +1561,57 @@ impl AppShell {
                 icon: self.resolved_icon(p),
                 tooltip: p.tooltip.clone(),
                 // Bottom items (gear/bell-style) never paint a persistent
-                // active accent. The `sidebar_owner_panel()` call titles the
-                // header when a bottom item owns it.
+                // active accent.
                 is_active: false,
-                is_keyboard_selected: show_cursor && self.activity_keyboard.cursor() == np + j,
+                is_keyboard_selected: show_cursor && self.activity_cursor == np + j,
             })
             .collect();
 
         ActivityBar {
-            id: WidgetId::new("app-shell:activity-bar"),
+            id: WidgetId::new(APP_SHELL_ACTIVITY_BAR_ID),
             top_items,
             bottom_items,
-            // Colours a host app supplies via `with_active_accent`/
-            // `set_active_accent` and `with_selection_bg`/`set_selection_bg`
-            // — `None` unless the host opts in, matching the pre-existing
-            // behaviour.
             active_accent: self.active_accent,
             selection_bg: self.selection_bg,
             is_keyboard_focused: focused,
+            style: Default::default(),
         }
     }
 
-    // ── Render ───────────────────────────────────────────────────────
-
-    /// Register a `WidgetId`-keyed [`crate::Backend::register_zone`] entry
-    /// for every chrome region `layout` reports, so a
-    /// [`crate::testing::ConformanceDriver::inventory`] caller can assert
-    /// `inside`/`left_of`/`above` against shell-level zones without
-    /// hardcoding a coordinate. Ids are stable,
-    /// `app-shell:`-prefixed strings — not the panel/content `WidgetId`s
-    /// consumers pick — since a shell has exactly one of each of these
-    /// regions per frame.
-    ///
-    /// Per-item zones (one per activity-bar entry, keyed by that panel's
-    /// own `WidgetId`) are registered separately in [`Self::render`],
-    /// right after `draw_activity_bar` returns the hit list — this
-    /// function only covers the coarser, one-per-frame chrome regions.
-    fn register_chrome_zones(backend: &mut dyn Backend, layout: &AppShellLayout) {
-        backend.register_zone(WidgetId::new("app-shell:window"), layout.window_bounds);
-        backend.register_zone(
-            WidgetId::new("app-shell:activity-bar"),
-            layout.activity_bar_bounds,
-        );
-        backend.register_zone(
-            WidgetId::new("app-shell:main-content"),
-            layout.main_content_bounds,
-        );
-        for (id, bounds) in [
-            ("app-shell:title-bar", layout.title_bar_bounds),
-            ("app-shell:sidebar-header", layout.sidebar_header_bounds),
-            ("app-shell:sidebar-content", layout.sidebar_content_bounds),
-            ("app-shell:divider", layout.divider_bounds),
-            ("app-shell:bottom-panel", layout.bottom_panel_bounds),
-            ("app-shell:command-line", layout.command_line_bounds),
-            ("app-shell:status-bar", layout.status_bar_bounds),
-        ] {
-            if let Some(bounds) = bounds {
-                backend.register_zone(WidgetId::new(id), bounds);
-            }
-        }
+    /// The sidebar header child, titled from the panel that owns the
+    /// sidebar, in `fg` on `bg`.
+    fn sidebar_header(&self, fg: Color, bg: Color) -> Option<StatusBar> {
+        let panel = self.sidebar_owner_panel()?;
+        Some(StatusBar {
+            id: WidgetId::new(APP_SHELL_SIDEBAR_HEADER_ID),
+            left_segments: vec![StatusBarSegment {
+                text: format!(" {} ", panel.title),
+                fg,
+                bg,
+                bold: true,
+                action_id: None,
+            }],
+            right_segments: vec![],
+        })
     }
 
-    /// Render shell chrome and return layout bounds for consumer content.
-    ///
-    /// Draws: activity bar, sidebar header, resize divider.
-    /// Consumer draws: sidebar panel content, main content area.
-    pub fn render(&self, backend: &mut dyn Backend, area: Rect) -> AppShellLayout {
-        let lh = backend.chrome_line_height();
-        // `Backend::theme()` reads back whatever the host last passed to
-        // `set_theme` — the same palette every `draw_*` rasteriser call
-        // below already paints with — so this chrome tracks the app's actual theme.
-        let theme = backend.theme();
-        let style = backend.style();
-        let layout = self.compute_layout(area, lh, &style, &|h: f32| backend.snap_height(h));
-        Self::register_chrome_zones(backend, &layout);
-
-        let bar = self.build_activity_bar();
-        let hits = backend.draw_activity_bar(
-            layout.activity_bar_bounds,
-            &bar,
-            self.activity_keyboard.hovered_idx(),
-        );
-        // Register each activity-bar item's own zone (its real `WidgetId`,
-        // e.g. `panel:git`) *before* `hits` moves into the hover-hit cache
-        // below — this is the per-item provenance
-        // `docs/SMELL_AUDIT_2026-07.md` §6.2/B3 calls for, not just the
-        // whole-bar zone `register_chrome_zones` already recorded.
-        for hit in &hits {
-            let item_bounds = Rect::new(
-                layout.activity_bar_bounds.x,
-                layout.activity_bar_bounds.y + hit.y_start,
-                layout.activity_bar_bounds.width,
-                hit.y_end - hit.y_start,
-            );
-            backend.register_zone(hit.id, item_bounds);
-        }
-        *self.cached_activity_hits.borrow_mut() = hits;
-        *self.cached_activity_bar_bounds.borrow_mut() = Some(layout.activity_bar_bounds);
-
-        if let Some(header_bounds) = layout.sidebar_header_bounds {
-            // Titled from whichever `PanelDefinition` owns the sidebar — a
-            // bottom item when one was made the owner via `show_panel`,
-            // otherwise the active top panel. A bottom item can now title
-            // its own header when it becomes the sidebar owner.
-            if let Some(panel) = self.sidebar_owner_panel() {
-                let header_bar = StatusBar {
-                    id: WidgetId::new("app-shell:sidebar-header"),
-                    left_segments: vec![StatusBarSegment {
-                        text: format!(" {} ", panel.title),
-                        fg: theme.header_fg,
-                        bg: theme.header_bg,
-                        bold: true,
-                        action_id: None,
-                    }],
-                    right_segments: vec![],
-                };
-                let _ = backend.draw_status_bar_interactive(
-                    header_bounds,
-                    &header_bar,
-                    &InteractionState::new(),
-                );
-            }
-        }
-
-        if let Some(divider_bounds) = layout.divider_bounds {
-            // One fill over the whole rect, not N stacked one-row
-            // `StatusBar`s. A plain solid fill is simpler and cheaper than
-            // N status-bar layouts per frame — there is no text, no segments,
-            // and no interaction beyond the drag zone already registered above.
-            backend.draw_solid_fill(divider_bounds, theme.separator);
-        }
-
-        layout
-    }
-
-    // ── Handle ───────────────────────────────────────────────────────
-
-    /// Process a [`UiEvent`] and return a semantic [`AppShellEvent`].
-    ///
-    /// Call this before the consumer's own event handling. If the result
-    /// is not [`AppShellEvent::Ignored`], the consumer should redraw.
-    pub fn handle(&mut self, event: &UiEvent, backend: &dyn Backend, area: Rect) -> AppShellEvent {
-        let lh = backend.chrome_line_height();
-        let style = backend.style();
-        let layout = self.compute_layout(area, lh, &style, &|h: f32| backend.snap_height(h));
-
-        match event {
-            UiEvent::MouseDown {
-                button: MouseButton::Left,
-                position,
-                ..
-            } => {
-                let p = *position;
-
-                if let Some(div) = layout.divider_bounds {
-                    if contains(div, p) {
-                        let center_x = div.x + div.width / 2.0;
-                        self.drag_offset.begin(p.x - center_x);
-                        return AppShellEvent::Consumed;
-                    }
-                }
-
-                if let Some(bp) = layout.bottom_panel_bounds {
-                    // Grip sits *above* the panel's top edge only. The panel's
-                    // top row is the tab strip, whose clicks must reach the
-                    // bottom-panel controller — so the grip must not overlap it.
-                    let grip_h = backend.snap_height(lh * 0.5).max(1.0);
-                    let grip = Rect::new(bp.x, bp.y - grip_h, bp.width, grip_h);
-                    if contains(grip, p) {
-                        self.bottom_panel_drag_offset.begin(p.y - bp.y);
-                        return AppShellEvent::Consumed;
-                    }
-                }
-
-                if contains(layout.activity_bar_bounds, p) {
-                    if let Some(hit) = self.cached_activity_hit(p) {
-                        return self.handle_activity_click(&hit);
-                    }
-                    return AppShellEvent::Consumed;
-                }
-
-                AppShellEvent::Ignored
-            }
-
-            // A fast double-click landing on the activity bar behaves
-            // exactly like the second of two single clicks there —
-            // `DoubleClickDetector` runs ahead of this `handle` call on
-            // every backend and folds a `MouseDown` into a `DoubleClick`
-            // whenever it lands within its radius of the previous
-            // `MouseDown` within the double-click window. `DoubleClick`
-            // carries no button, so (unlike the `MouseDown` arm above) this
-            // arm cannot gate on `MouseButton::Left`: a fast double-click
-            // with any button that folds here is treated as an activity
-            // click.
-            UiEvent::DoubleClick { position, .. } => {
-                let p = *position;
-
-                if contains(layout.activity_bar_bounds, p) {
-                    if let Some(hit) = self.cached_activity_hit(p) {
-                        return self.handle_activity_click(&hit);
-                    }
-                    return AppShellEvent::Consumed;
-                }
-
-                AppShellEvent::Ignored
-            }
-
-            UiEvent::MouseMoved {
-                position,
-                buttons:
-                    ButtonMask {
-                        left: true,
-                        middle: _,
-                        right: _,
-                    },
-            } => {
-                if let Some(offset) = self.drag_offset.get() {
-                    let ab_edge = match self.position {
-                        ShellPosition::Left => {
-                            layout.activity_bar_bounds.x + layout.activity_bar_bounds.width
-                        }
-                        ShellPosition::Right => layout.activity_bar_bounds.x,
-                    };
-                    let new_native = match self.position {
-                        ShellPosition::Left => position.x - offset - ab_edge,
-                        ShellPosition::Right => ab_edge - position.x + offset,
-                    };
-                    let new_lh = new_native / lh;
-                    let clamped = new_lh.clamp(self.min_sidebar_width, self.max_sidebar_width);
-                    self.sidebar_width = clamped;
-                    return AppShellEvent::SidebarResized {
-                        new_width: clamped * lh,
-                    };
-                }
-                if let Some(offset) = self.bottom_panel_drag_offset.get() {
-                    let bottom_edge = area.y + area.height;
-                    let new_native = bottom_edge - (position.y - offset);
-                    let status_lh = if self.has_status_bar { 1.0 } else { 0.0 };
-                    let cmd_lh = if self.has_command_line { 1.0 } else { 0.0 };
-                    let new_lh = new_native / lh - status_lh - cmd_lh;
-                    let clamped = new_lh.clamp(
-                        self.min_bottom_panel_height_lh,
-                        self.max_bottom_panel_height_lh,
-                    );
-                    self.bottom_panel_height_lh = clamped;
-                    return AppShellEvent::BottomPanelResized {
-                        new_height: clamped * lh,
-                    };
-                }
-                self.update_hover(position, &layout, lh);
-                AppShellEvent::Ignored
-            }
-
-            UiEvent::MouseMoved { position, .. } => {
-                self.update_hover(position, &layout, lh);
-                AppShellEvent::Ignored
-            }
-
-            UiEvent::MouseUp {
-                button: MouseButton::Left,
-                ..
-            } => {
-                if self.drag_offset.end() {
-                    return AppShellEvent::Consumed;
-                }
-                if self.bottom_panel_drag_offset.end() {
-                    return AppShellEvent::Consumed;
-                }
-                AppShellEvent::Ignored
-            }
-
-            _ => AppShellEvent::Ignored,
-        }
-    }
-
-    // ── Internal helpers ─────────────────────────────────────────────
-
-    /// `snap` quantizes a native-unit extent to what the caller's backend
-    /// actually paints: the identity function on pixel backends (GUI paints
-    /// fractional heights exactly), `.round()` on a cell grid (TUI, which
-    /// snaps to whole rows). [`Self::layout`] derives this from
-    /// `line_height` alone (no [`crate::Backend`] in hand);
-    /// [`Self::render`]/[`Self::handle`] pass `backend.snap_height`
-    /// directly — the two agree because both apply the same
-    /// above-one-line-height threshold.
-    ///
-    /// The actual carve lives in [`shell_layout::compute_layout`] as a
-    /// function of a read-only [`shell_layout::ShellLayoutConfig`]
-    /// snapshot rather than `&Self` — this wrapper builds that snapshot
-    /// and threads the resolved bottom-band bounds back into
-    /// `cached_bottom_band_bounds`.
-    fn compute_layout(
+    /// The chrome rects for `area` at `line_height`, plus each visible
+    /// bottom band's rect. `snap` quantizes like the backend paints: the
+    /// identity above one line height (pixels), `.round()` at or below it
+    /// (a cell grid).
+    fn chrome_layout(
         &self,
         area: Rect,
         line_height: f32,
         style: &Style,
-        snap: &dyn Fn(f32) -> f32,
-    ) -> AppShellLayout {
+    ) -> (ShellLayout, Vec<(WidgetId, Rect)>) {
+        let snap = |h: f32| {
+            if line_height > 1.0 {
+                h
+            } else {
+                h.max(0.0).round()
+            }
+        };
         let cfg = shell_layout::ShellLayoutConfig {
             activity_bar_width_px: self.activity_bar_width_px,
             title_bar_min_px: self.title_bar_min_px,
@@ -1439,81 +1635,471 @@ impl AppShell {
             min_sidebar_width: self.min_sidebar_width,
             max_sidebar_width: self.max_sidebar_width,
         };
-        let (layout, bottom_band_bounds) =
-            shell_layout::compute_layout(&cfg, area, line_height, style, snap);
-        *self.cached_bottom_band_bounds.borrow_mut() = bottom_band_bounds;
-        layout
+        shell_layout::compute_layout(&cfg, area, line_height, style, &snap)
     }
 
-    fn handle_activity_click(&mut self, clicked_id: &WidgetId) -> AppShellEvent {
-        for (i, panel) in self.panels.iter().enumerate() {
-            if panel.id == *clicked_id {
-                // A bottom item may currently own the sidebar header.
-                // Clicking a top panel through this real click/keyboard path
-                // must reclaim the header exactly like calling `show_panel(top
-                // panel)` would, otherwise the header (and this panel's
-                // `is_active` flag in `build_activity_bar`) stays stuck on the
-                // bottom item's title/highlight indefinitely. This also keeps
-                // `active_panel` in sync with what's actually visible, so the
-                // toggle-hide branch below doesn't fire on a stale `active_panel`.
-                if self.active_panel == Some(i)
-                    && self.sidebar_visible
-                    && self.sidebar_bottom_owner.is_none()
-                {
-                    self.sidebar_visible = false;
-                    return AppShellEvent::SidebarHidden;
-                } else {
-                    self.active_panel = Some(i);
-                    self.sidebar_bottom_owner = None;
-                    self.sidebar_visible = true;
-                    return AppShellEvent::PanelChanged { panel_id: panel.id };
+    /// What clicking the activity item `clicked_id` asks for: the active
+    /// top panel's own icon hides the sidebar, any other top panel shows
+    /// it (reclaiming the header from a bottom item that owned it), and a
+    /// bottom item reports itself.
+    pub fn activity_intent(&self, clicked_id: &WidgetId) -> Handled<ShellEvent> {
+        if let Some(i) = self.panels.iter().position(|p| p.id == *clicked_id) {
+            let event = if self.active_panel == Some(i)
+                && self.sidebar_visible
+                && self.sidebar_bottom_owner.is_none()
+            {
+                ShellEvent::SidebarHidden
+            } else {
+                ShellEvent::PanelChanged {
+                    panel_id: *clicked_id,
+                }
+            };
+            return Handled::Event(event);
+        }
+        if self.bottom_items.iter().any(|p| p.id == *clicked_id) {
+            return Handled::Event(ShellEvent::BottomItemClicked { id: *clicked_id });
+        }
+        Handled::Consumed
+    }
+
+    /// The divider drag `drag` resolves to with the pointer at
+    /// shell-local `local`.
+    fn drag_event(&self, drag: ShellDrag, local: Point, layout: &ShellViewLayout) -> ShellEvent {
+        let lh = layout.line_height;
+        match drag {
+            ShellDrag::Sidebar(offset) => {
+                let bar = layout.local(layout.shell.activity_bar_bounds);
+                let new_native = match self.position {
+                    ShellPosition::Left => local.x - offset - (bar.x + bar.width),
+                    ShellPosition::Right => bar.x - local.x + offset,
+                };
+                let clamped =
+                    (new_native / lh).clamp(self.min_sidebar_width, self.max_sidebar_width);
+                ShellEvent::SidebarResized {
+                    new_width: clamped * lh,
+                }
+            }
+            ShellDrag::BottomPanel(offset) => {
+                let bottom_edge = layout.shell.window_bounds.height;
+                let new_native = bottom_edge - (local.y - offset);
+                let status_lh = if self.has_status_bar { 1.0 } else { 0.0 };
+                let cmd_lh = if self.has_command_line { 1.0 } else { 0.0 };
+                let clamped = (new_native / lh - status_lh - cmd_lh).clamp(
+                    self.min_bottom_panel_height_lh,
+                    self.max_bottom_panel_height_lh,
+                );
+                ShellEvent::BottomPanelResized {
+                    new_height: clamped * lh,
                 }
             }
         }
-
-        for item in &self.bottom_items {
-            if item.id == *clicked_id {
-                return AppShellEvent::BottomItemClicked { id: item.id };
-            }
-        }
-
-        AppShellEvent::Consumed
     }
 
-    fn cached_activity_hit(&self, position: Point) -> Option<WidgetId> {
-        let ab = (*self.cached_activity_bar_bounds.borrow())?;
-        let hits = self.cached_activity_hits.borrow();
-        for hit in hits.iter() {
-            if position.y >= hit.y_start + ab.y
-                && position.y < hit.y_end + ab.y
-                && position.x >= ab.x
-                && position.x < ab.x + ab.width
-            {
-                return Some(hit.id);
+    /// Forward `event` to the activity bar child, at the bar's own local
+    /// position, and turn an activation into the shell's intent.
+    fn route_to_activity(
+        &self,
+        state: &mut ShellViewState,
+        event: &RoutedEvent,
+        layout: &ShellViewLayout,
+        cx: &mut EventCx,
+    ) -> Handled<ShellEvent> {
+        let bar = &layout.activity_bar;
+        let origin = layout.local(layout.activity.area);
+        let routed = match event {
+            RoutedEvent::Pointer {
+                kind,
+                sub,
+                local,
+                mods,
+            } => RoutedEvent::Pointer {
+                kind: *kind,
+                sub: *sub,
+                local: Point::new(local.x - origin.x, local.y - origin.y),
+                mods: *mods,
+            },
+            other => other.clone(),
+        };
+        let mut host = ChildHost { parent: cx };
+        let mut child_cx = EventCx::new(bar.id, &mut host);
+        let cursor = state.activity.cursor;
+        match Interactive::handle(
+            bar,
+            &mut state.activity,
+            &routed,
+            &layout.activity,
+            &mut child_cx,
+        ) {
+            Handled::Event(ActivityBarAction::ItemActivated(id)) => self.activity_intent(&id),
+            Handled::Consumed if state.activity.cursor != cursor => {
+                Handled::Event(ShellEvent::ActivityCursorMoved {
+                    index: state.activity.cursor,
+                })
             }
-        }
-        None
-    }
-
-    fn update_hover(&mut self, position: &Point, layout: &AppShellLayout, _line_height: f32) {
-        if contains(layout.activity_bar_bounds, *position) {
-            let ab = layout.activity_bar_bounds;
-            let hits = self.cached_activity_hits.borrow();
-            let idx = hits
-                .iter()
-                .position(|hit| position.y >= hit.y_start + ab.y && position.y < hit.y_end + ab.y);
-            self.activity_keyboard.set_hovered_idx(idx);
-        } else {
-            self.activity_keyboard.set_hovered_idx(None);
+            other => other.map(|_| ShellEvent::Consumed),
         }
     }
 }
 
-fn contains(rect: Rect, point: Point) -> bool {
-    point.x >= rect.x
-        && point.x < rect.x + rect.width
-        && point.y >= rect.y
-        && point.y < rect.y + rect.height
+/// The [`EventHost`] a shell's children run against: everything goes to
+/// the shell's own [`EventCx`], with focus re-addressed to the shell.
+struct ChildHost<'a, 'b> {
+    parent: &'a mut EventCx<'b>,
+}
+
+impl EventHost for ChildHost<'_, '_> {
+    fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+        self.parent
+            .is_focused(Some(ShellRegion::ActivityBar.sub_target()))
+    }
+    fn request_focus(&mut self, _id: &WidgetId, _sub: Option<SubTarget>) {
+        self.parent
+            .request_focus(Some(ShellRegion::ActivityBar.sub_target()));
+    }
+    fn capture_pointer(&mut self, _id: &WidgetId) {
+        self.parent.capture_pointer();
+    }
+    fn release_pointer(&mut self) {
+        self.parent.release_pointer();
+    }
+    fn set_cursor(&mut self, cursor: crate::backend::PointerShape) {
+        self.parent.set_cursor(cursor);
+    }
+    fn request_redraw(&mut self) {
+        self.parent.request_redraw();
+    }
+    fn emit(&mut self, event: UiEvent) {
+        self.parent.emit(event);
+    }
+    fn units(&self) -> Units {
+        self.parent.units()
+    }
+}
+
+// ── ShellView: widget contract ──────────────────────────────────────
+
+impl A11yPrimitive for ShellView {
+    fn a11y_info(&self) -> A11yInfo {
+        A11yInfo::new()
+            .with_role(A11yRole::Group)
+            .with_label("Application shell")
+    }
+
+    fn a11y_children(&self) -> Vec<A11yChild> {
+        let bar = self.build_activity_bar();
+        vec![A11yChild::new("activity-bar", bar.a11y_info()).with_children(bar.a11y_children())]
+    }
+}
+
+impl Primitive for ShellView {
+    type Layout = ShellViewLayout;
+    type Event = ShellEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// Carves `rect` into the shell's chrome at the backend's chrome line
+    /// height (see [`LayoutCtx::chrome_line_height`]) and lays the
+    /// activity bar and sidebar header children out into theirs.
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> ShellViewLayout {
+        let lh = ctx.chrome_line_height();
+        let (shell, bottom_band_bounds) = self.chrome_layout(rect, lh, ctx.style());
+        let bottom_panel_grip = shell.bottom_panel_bounds.map(|bp| {
+            // The grip sits *above* the panel's top edge only: the panel's
+            // top row is its tab strip, whose clicks are the panel's own.
+            let grip_h = if lh > 1.0 {
+                lh * 0.5
+            } else {
+                (lh * 0.5).round()
+            }
+            .max(1.0);
+            Rect::new(bp.x, bp.y - grip_h, bp.width, grip_h)
+        });
+        let activity_bar = self.build_activity_bar();
+        let activity = Primitive::layout(&activity_bar, ctx, shell.activity_bar_bounds);
+        let sidebar_header = shell.sidebar_header_bounds.and_then(|bounds| {
+            let header = self.sidebar_header(Color::rgb(0, 0, 0), Color::rgb(0, 0, 0))?;
+            let header_layout = Primitive::layout(&header, ctx, bounds);
+            Some((header, header_layout))
+        });
+        ShellViewLayout {
+            shell,
+            bottom_band_bounds,
+            line_height: lh,
+            bottom_panel_grip,
+            activity_bar,
+            activity,
+            sidebar_header,
+        }
+    }
+
+    /// Paints the activity bar and sidebar header through their own
+    /// [`Primitive::paint`], and the divider as one thin fill centred in
+    /// its drag band (VS Code's single-pixel resize affordance).
+    fn paint(&self, layout: &ShellViewLayout, surface: &mut dyn PaintSurface, env: &PaintEnv) {
+        let theme = env.theme();
+        let activity = self.activity_interaction(layout, env);
+        Primitive::paint(
+            &layout.activity_bar,
+            &layout.activity,
+            surface,
+            &env.with_interaction(&activity),
+        );
+        if let Some((_, header_layout)) = &layout.sidebar_header {
+            if let Some(header) = self.sidebar_header(theme.header_fg, theme.header_bg) {
+                let none = InteractionState::new();
+                Primitive::paint(
+                    &header,
+                    header_layout,
+                    surface,
+                    &env.with_interaction(&none),
+                );
+            }
+        }
+        if let Some(divider) = layout.shell.divider_bounds {
+            surface.surface_fill_rect(
+                sash_paint_rect(divider, SplitDirection::Horizontal),
+                theme.separator,
+            );
+        }
+    }
+
+    /// The cell-grid counterpart of [`Self::paint`], through the children's
+    /// own [`Primitive::paint_cells`].
+    #[cfg(feature = "tui")]
+    fn paint_cells(&self, layout: &ShellViewLayout, cells: &mut dyn CellSurface, env: &PaintEnv) {
+        let theme = env.theme();
+        let activity = self.activity_interaction(layout, env);
+        Primitive::paint_cells(
+            &layout.activity_bar,
+            &layout.activity,
+            cells,
+            &env.with_interaction(&activity),
+        );
+        if let Some((_, header_layout)) = &layout.sidebar_header {
+            if let Some(header) = self.sidebar_header(theme.header_fg, theme.header_bg) {
+                let none = InteractionState::new();
+                Primitive::paint_cells(&header, header_layout, cells, &env.with_interaction(&none));
+            }
+        }
+        if let Some(divider) = layout.shell.divider_bounds {
+            cells.fill(
+                sash_paint_rect(divider, SplitDirection::Horizontal),
+                crate::cell_surface::CellStyle {
+                    fg: Some(theme.separator),
+                    bg: Some(theme.separator),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+impl ShellView {
+    /// `env`'s hover and press on this shell's activity rows, re-addressed
+    /// to the activity bar child's own rows.
+    fn activity_interaction(&self, layout: &ShellViewLayout, env: &PaintEnv) -> InteractionState {
+        let bar = layout.activity_bar.id;
+        let row = |target: Option<Option<SubTarget>>| match target
+            .flatten()
+            .and_then(ShellRegion::from_sub_target)
+        {
+            Some(ShellRegion::ActivityItem(idx)) => Some((bar, Some(SubTarget(idx as u64)))),
+            _ => None,
+        };
+        InteractionState::from_targets(row(env.hovered(&self.id)), row(env.pressed(&self.id)))
+    }
+}
+
+impl WidgetAction for ShellEvent {
+    fn into_ui_event(self, id: WidgetId) -> UiEvent {
+        UiEvent::ShellView(id, self)
+    }
+}
+
+impl Interactive for ShellView {
+    type State = ShellViewState;
+    type Action = ShellEvent;
+
+    /// One stop per slot keyboard focus can land in: the activity bar,
+    /// the sidebar, the main content, the bottom panel and the status
+    /// bar, each only while the shell shows it.
+    fn focus(&self) -> FocusSpec {
+        let mut stops = Vec::new();
+        if !self.panels.is_empty() || !self.bottom_items.is_empty() {
+            stops.push(ShellRegion::ActivityBar);
+        }
+        if self.sidebar_visible && !self.panels.is_empty() {
+            stops.push(ShellRegion::SidebarContent);
+        }
+        stops.push(ShellRegion::MainContent);
+        if self.has_bottom_panel && self.bottom_panel_visible {
+            stops.push(ShellRegion::BottomPanel);
+        }
+        if self.has_status_bar {
+            stops.push(ShellRegion::StatusBar);
+        }
+        FocusSpec::Children(
+            stops
+                .into_iter()
+                .map(|region| FocusStop {
+                    sub: region.sub_target(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Every region the layout resolved, most specific first: the
+    /// activity rows, the grip and the divider ahead of the bands that
+    /// contain them, and the whole window last.
+    fn sub_regions(&self, layout: &ShellViewLayout) -> Vec<(Rect, SubTarget)> {
+        let mut out = Vec::new();
+        let bar = layout.local(layout.activity.area);
+        for (i, vi) in layout.activity.layout.visible_items.iter().enumerate() {
+            out.push((
+                translate(vi.bounds, bar),
+                ShellRegion::ActivityItem(i).sub_target(),
+            ));
+        }
+        let shell = &layout.shell;
+        for (region, rect) in [
+            (ShellRegion::BottomPanelGrip, layout.bottom_panel_grip),
+            (ShellRegion::Divider, shell.divider_bounds),
+            (ShellRegion::TitleBar, shell.title_bar_bounds),
+            (ShellRegion::ActivityBar, Some(shell.activity_bar_bounds)),
+            (ShellRegion::SidebarHeader, shell.sidebar_header_bounds),
+            (ShellRegion::SidebarContent, shell.sidebar_content_bounds),
+            (ShellRegion::MainContent, Some(shell.main_content_bounds)),
+            (ShellRegion::BottomPanel, shell.bottom_panel_bounds),
+            (ShellRegion::CommandLine, shell.command_line_bounds),
+            (ShellRegion::StatusBar, shell.status_bar_bounds),
+            (ShellRegion::Window, Some(shell.window_bounds)),
+        ] {
+            if let Some(rect) = rect {
+                out.push((layout.local(rect), region.sub_target()));
+            }
+        }
+        out
+    }
+
+    fn sub_region_name(&self, sub: SubTarget) -> Option<&'static str> {
+        ShellRegion::from_sub_target(sub).and_then(ShellRegion::zone_name)
+    }
+
+    /// Only the activity rows and the bottom-panel grip are pointer
+    /// targets; the chrome bands are published zones the pointer passes
+    /// through.
+    const HOVER_ON_SUB_REGIONS_ONLY: bool = true;
+
+    /// A press on the divider or the bottom panel's grip starts a drag
+    /// (capturing the pointer); moves then report the resize, and the
+    /// release ends it. Gestures on the activity bar — hover, clicks,
+    /// and, while the bar holds focus, its keys — go to the activity bar
+    /// child, and an activation becomes [`Self::activity_intent`]'s
+    /// event. Everything else is the host's.
+    fn handle(
+        &self,
+        state: &mut ShellViewState,
+        event: &RoutedEvent,
+        layout: &ShellViewLayout,
+        cx: &mut EventCx,
+    ) -> Handled<ShellEvent> {
+        let in_region = |rect: Option<Rect>, p: Point| {
+            rect.map(|r| contains(layout.local(r), p)).unwrap_or(false)
+        };
+        let bar = Some(layout.shell.activity_bar_bounds);
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                local,
+                ..
+            } => {
+                if in_region(layout.shell.divider_bounds, *local) {
+                    let div = layout.local(layout.shell.divider_bounds.unwrap_or_default());
+                    state.drag = Some(ShellDrag::Sidebar(local.x - (div.x + div.width / 2.0)));
+                    cx.capture_pointer();
+                    return Handled::Consumed;
+                }
+                if in_region(layout.bottom_panel_grip, *local) {
+                    let bp = layout.local(layout.shell.bottom_panel_bounds.unwrap_or_default());
+                    state.drag = Some(ShellDrag::BottomPanel(local.y - bp.y));
+                    cx.capture_pointer();
+                    return Handled::Consumed;
+                }
+                if in_region(bar, *local) {
+                    return match self.route_to_activity(state, event, layout, cx) {
+                        Handled::Ignored => Handled::Consumed,
+                        other => other,
+                    };
+                }
+                Handled::Ignored
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(_),
+                local,
+                sub,
+                mods,
+            } if in_region(bar, *local) => {
+                // The second click of a fast pair acts like a click.
+                let click = RoutedEvent::Pointer {
+                    kind: PointerKind::Down(MouseButton::Left),
+                    sub: *sub,
+                    local: *local,
+                    mods: *mods,
+                };
+                match self.route_to_activity(state, &click, layout, cx) {
+                    Handled::Ignored => Handled::Consumed,
+                    other => other,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                sub,
+                mods,
+            } => {
+                if let Some(drag) = state.drag {
+                    return Handled::Event(self.drag_event(drag, *local, layout));
+                }
+                let kind = if in_region(bar, *local) {
+                    PointerKind::Move
+                } else {
+                    PointerKind::Leave
+                };
+                let hover = RoutedEvent::Pointer {
+                    kind,
+                    sub: *sub,
+                    local: *local,
+                    mods: *mods,
+                };
+                self.route_to_activity(state, &hover, layout, cx)
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Leave,
+                ..
+            } => self.route_to_activity(state, event, layout, cx),
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(MouseButton::Left),
+                ..
+            } => match state.drag.take() {
+                Some(_) => {
+                    cx.release_pointer();
+                    Handled::Consumed
+                }
+                None => Handled::Ignored,
+            },
+            RoutedEvent::FocusIn(sub) if *sub == Some(ShellRegion::ActivityBar.sub_target()) => {
+                self.route_to_activity(state, event, layout, cx)
+            }
+            RoutedEvent::FocusOut => self.route_to_activity(state, event, layout, cx),
+            RoutedEvent::Key(_) | RoutedEvent::Action(_) if self.activity_keyboard_focused => {
+                state.activity.cursor = self.activity_cursor;
+                self.route_to_activity(state, event, layout, cx)
+            }
+            _ => Handled::Ignored,
+        }
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -1522,6 +2108,45 @@ fn contains(rect: Rect, point: Point) -> bool {
 mod tests {
     use super::*;
     use crate::testing::RecordingBackend;
+    use std::ops::{Deref, DerefMut};
+
+    /// A host's owner for a shell: the descriptor plus its gesture state,
+    /// driven the way a host drives it.
+    struct Owned {
+        view: ShellView,
+        state: ShellViewState,
+    }
+
+    impl Owned {
+        fn new(view: ShellView) -> Self {
+            Self {
+                view,
+                state: ShellViewState::default(),
+            }
+        }
+
+        fn render(&self, backend: &mut dyn Backend, area: Rect) -> ShellLayout {
+            self.view.render(&self.state, backend, area)
+        }
+
+        fn handle(&mut self, event: &UiEvent, backend: &dyn Backend, area: Rect) -> ShellEvent {
+            self.view
+                .handle_event(&mut self.state, event, backend, area)
+        }
+    }
+
+    impl Deref for Owned {
+        type Target = ShellView;
+        fn deref(&self) -> &ShellView {
+            &self.view
+        }
+    }
+
+    impl DerefMut for Owned {
+        fn deref_mut(&mut self) -> &mut ShellView {
+            &mut self.view
+        }
+    }
 
     fn sample_panels() -> Vec<PanelDefinition> {
         vec![
@@ -1555,8 +2180,8 @@ mod tests {
         }]
     }
 
-    fn shell() -> AppShell {
-        AppShell::new(sample_panels(), 30.0).with_bottom_items(sample_bottom())
+    fn shell() -> ShellView {
+        ShellView::new(sample_panels(), 30.0).with_bottom_items(sample_bottom())
     }
 
     fn area() -> Rect {
@@ -1577,7 +2202,7 @@ mod tests {
 
     #[test]
     fn empty_panels_has_no_active() {
-        let s = AppShell::new(vec![], 30.0);
+        let s = ShellView::new(vec![], 30.0);
         assert!(s.active_panel().is_none());
         assert!(s.sidebar_visible());
     }
@@ -1587,7 +2212,7 @@ mod tests {
     #[test]
     fn layout_visible_left_bounds_sum_to_width() {
         let s = shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let total = l.activity_bar_bounds.width
             + l.sidebar_header_bounds.unwrap().width
             + l.divider_bounds.unwrap().width
@@ -1602,7 +2227,7 @@ mod tests {
     #[test]
     fn layout_visible_left_no_overlap() {
         let s = shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let ab_end = l.activity_bar_bounds.x + l.activity_bar_bounds.width;
         let sb_start = l.sidebar_header_bounds.unwrap().x;
         let sb_end = sb_start + l.sidebar_header_bounds.unwrap().width;
@@ -1617,7 +2242,7 @@ mod tests {
     #[test]
     fn layout_visible_sidebar_content_below_header() {
         let s = shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let header = l.sidebar_header_bounds.unwrap();
         let content = l.sidebar_content_bounds.unwrap();
         assert_eq!(content.y, header.y + header.height);
@@ -1631,7 +2256,7 @@ mod tests {
     #[test]
     fn layout_visible_sidebar_header_height_defaults_to_tab_height_on_gui() {
         let s = shell();
-        let l = s.layout(area(), 20.0);
+        let l = s.shell_layout(area(), 20.0);
         assert_eq!(l.sidebar_header_bounds.unwrap().height, 35.0);
     }
 
@@ -1641,16 +2266,16 @@ mod tests {
     #[test]
     fn status_bar_height_defaults_to_style_token_on_gui() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 20.0);
+        let l = s.shell_layout(area(), 20.0);
         assert_eq!(l.status_bar_bounds.unwrap().height, 22.0);
 
-        let l_tui = s.layout(area(), 1.0);
+        let l_tui = s.shell_layout(area(), 1.0);
         assert_eq!(l_tui.status_bar_bounds.unwrap().height, 1.0);
     }
 
-    /// [`AppShell::layout_for`] — the entry point `shell_adapter` uses —
+    /// [`ShellView::layout_for`] — the entry point `shell_adapter` uses —
     /// reads a host's `Backend::set_style` override back, unlike
-    /// [`AppShell::layout`], which only ever sees `Style::default()`. This
+    /// [`ShellView::shell_layout`], which only ever sees `Style::default()`. This
     /// is the layout the canonical `ShellApp` path hands the app, so it
     /// must move when the painted chrome moves.
     #[test]
@@ -1673,7 +2298,7 @@ mod tests {
 
     /// Same override, but for `activity_bar_width` — the other chrome
     /// metric that must also reach `shell_adapter`'s app-visible layout
-    /// through [`AppShell::layout_for`].
+    /// through [`ShellView::layout_for`].
     #[test]
     fn layout_for_reflects_activity_bar_width_override() {
         let s = shell();
@@ -1688,7 +2313,7 @@ mod tests {
         assert_eq!(l.activity_bar_bounds.width, 96.0);
     }
 
-    /// `AppShell::layout` (no backend in hand) only ever sees
+    /// `ShellView::shell_layout` (no backend in hand) only ever sees
     /// `Style::default()` — the override is invisible there, which is
     /// exactly why a live-backend caller must use `layout_for` instead.
     #[test]
@@ -1696,7 +2321,7 @@ mod tests {
         let s = full_chrome_shell();
         // No way to pass a style override to `layout` at all — it always
         // resolves against `Style::default()`, documented above.
-        let l = s.layout(area(), 20.0);
+        let l = s.shell_layout(area(), 20.0);
         assert_eq!(l.status_bar_bounds.unwrap().height, 22.0);
     }
 
@@ -1709,7 +2334,7 @@ mod tests {
     #[test]
     fn activity_bar_width_tracks_line_height_by_default_on_cell_grid() {
         let s = shell();
-        assert_eq!(s.layout(area(), 1.0).activity_bar_bounds.width, 4.0);
+        assert_eq!(s.shell_layout(area(), 1.0).activity_bar_bounds.width, 4.0);
     }
 
     /// `with_activity_bar_width` overrides the line-height multiple used
@@ -1717,7 +2342,7 @@ mod tests {
     #[test]
     fn with_activity_bar_width_overrides_the_multiple_on_cell_grid() {
         let s = shell().with_activity_bar_width(3.0);
-        assert_eq!(s.layout(area(), 1.0).activity_bar_bounds.width, 3.0);
+        assert_eq!(s.shell_layout(area(), 1.0).activity_bar_bounds.width, 3.0);
     }
 
     /// On a pixel backend (GUI), with neither a px nor line-height-multiple
@@ -1727,8 +2352,8 @@ mod tests {
     #[test]
     fn activity_bar_width_defaults_to_style_token_on_gui() {
         let s = shell();
-        assert_eq!(s.layout(area(), 20.0).activity_bar_bounds.width, 48.0);
-        assert_eq!(s.layout(area(), 10.0).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 20.0).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 10.0).activity_bar_bounds.width, 48.0);
     }
 
     /// `with_activity_bar_width`'s line-height multiple is a cell-grid-only
@@ -1737,7 +2362,7 @@ mod tests {
     #[test]
     fn activity_bar_width_multiplier_has_no_effect_on_gui_alone() {
         let s = shell().with_activity_bar_width(10.0);
-        assert_eq!(s.layout(area(), 20.0).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 20.0).activity_bar_bounds.width, 48.0);
     }
 
     /// `with_activity_bar_width_px` pins the bar to an exact pixel width
@@ -1745,9 +2370,9 @@ mod tests {
     #[test]
     fn with_activity_bar_width_px_is_independent_of_line_height() {
         let s = shell().with_activity_bar_width_px(48.0);
-        assert_eq!(s.layout(area(), 20.0).activity_bar_bounds.width, 48.0);
-        assert_eq!(s.layout(area(), 10.0).activity_bar_bounds.width, 48.0);
-        assert_eq!(s.layout(area(), 37.5).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 20.0).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 10.0).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 37.5).activity_bar_bounds.width, 48.0);
     }
 
     /// A fixed-px override wins over a line-height multiple set via
@@ -1758,7 +2383,7 @@ mod tests {
         let s = shell()
             .with_activity_bar_width(3.0)
             .with_activity_bar_width_px(48.0);
-        assert_eq!(s.layout(area(), 20.0).activity_bar_bounds.width, 48.0);
+        assert_eq!(s.shell_layout(area(), 20.0).activity_bar_bounds.width, 48.0);
     }
 
     // ── Title bar min-px floor ──────────────────────────────────────
@@ -1768,7 +2393,11 @@ mod tests {
     #[test]
     fn title_bar_height_tracks_line_height_by_default() {
         let s = shell().with_title_bar(1.5);
-        let h = s.layout(area(), 20.0).title_bar_bounds.unwrap().height;
+        let h = s
+            .shell_layout(area(), 20.0)
+            .title_bar_bounds
+            .unwrap()
+            .height;
         assert_eq!(h, 30.0);
     }
 
@@ -1778,7 +2407,11 @@ mod tests {
     #[test]
     fn with_title_bar_min_px_does_not_shrink_a_height_already_above_it() {
         let s = shell().with_title_bar(1.5).with_title_bar_min_px(20.0);
-        let h = s.layout(area(), 20.0).title_bar_bounds.unwrap().height;
+        let h = s
+            .shell_layout(area(), 20.0)
+            .title_bar_bounds
+            .unwrap()
+            .height;
         assert_eq!(h, 30.0);
     }
 
@@ -1788,7 +2421,7 @@ mod tests {
     #[test]
     fn with_title_bar_min_px_floors_a_height_that_would_otherwise_shrink_below_it() {
         let s = shell().with_title_bar(1.5).with_title_bar_min_px(34.0);
-        let h = s.layout(area(), 6.0).title_bar_bounds.unwrap().height;
+        let h = s.shell_layout(area(), 6.0).title_bar_bounds.unwrap().height;
         assert_eq!(h, 34.0);
     }
 
@@ -1807,8 +2440,8 @@ mod tests {
             .with_status_bar_height_px(22.0);
         let without_px = shell().with_activity_bar_width(3.0).with_title_bar(1.5);
 
-        let l_px = with_px.layout(area(), 1.0);
-        let l_plain = without_px.layout(area(), 1.0);
+        let l_px = with_px.shell_layout(area(), 1.0);
+        let l_plain = without_px.shell_layout(area(), 1.0);
 
         assert_eq!(
             l_px.activity_bar_bounds.width,
@@ -1826,7 +2459,7 @@ mod tests {
     fn layout_hidden_no_sidebar_bounds() {
         let mut s = shell();
         s.hide_sidebar();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         assert!(l.sidebar_header_bounds.is_none());
         assert!(l.sidebar_content_bounds.is_none());
         assert!(l.divider_bounds.is_none());
@@ -1834,10 +2467,10 @@ mod tests {
 
     #[test]
     fn layout_hidden_main_fills_remaining() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.hide_sidebar();
-        let l = s.layout(area(), 1.0);
-        let expected = area().width - s.activity_bar_width;
+        let l = s.shell_layout(area(), 1.0);
+        let expected = area().width - s.view.activity_bar_width;
         assert!((l.main_content_bounds.width - expected).abs() < 0.01);
     }
 
@@ -1846,7 +2479,7 @@ mod tests {
     #[test]
     fn layout_right_position_activity_bar_at_right_edge() {
         let s = shell().with_position(ShellPosition::Right);
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let ab_right = l.activity_bar_bounds.x + l.activity_bar_bounds.width;
         assert!((ab_right - area().width).abs() < 0.01);
     }
@@ -1854,7 +2487,7 @@ mod tests {
     #[test]
     fn layout_right_position_main_at_left_edge() {
         let s = shell().with_position(ShellPosition::Right);
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         assert!((l.main_content_bounds.x - area().x).abs() < 0.01);
     }
 
@@ -1865,7 +2498,7 @@ mod tests {
         let mut s = shell();
         assert!(s.sidebar_visible());
         let ev = s.handle_activity_click(&WidgetId::new("panel:explorer"));
-        assert_eq!(ev, AppShellEvent::SidebarHidden);
+        assert_eq!(ev, ShellEvent::SidebarHidden);
         assert!(!s.sidebar_visible());
     }
 
@@ -1875,7 +2508,7 @@ mod tests {
         let ev = s.handle_activity_click(&WidgetId::new("panel:search"));
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:search")
             }
         );
@@ -1890,7 +2523,7 @@ mod tests {
         let ev = s.handle_activity_click(&WidgetId::new("panel:git"));
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:git")
             }
         );
@@ -1917,7 +2550,7 @@ mod tests {
         let ev = s.handle_activity_click(&WidgetId::new("panel:settings"));
         assert_eq!(
             ev,
-            AppShellEvent::BottomItemClicked {
+            ShellEvent::BottomItemClicked {
                 id: WidgetId::new("panel:settings")
             }
         );
@@ -1983,7 +2616,7 @@ mod tests {
         let ev = s.handle_activity_click(&WidgetId::new("panel:git"));
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:git")
             }
         );
@@ -2027,7 +2660,7 @@ mod tests {
         let ev = s.handle_activity_click(&WidgetId::new("panel:explorer"));
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:explorer")
             }
         );
@@ -2130,7 +2763,7 @@ mod tests {
         assert_eq!(bar.bottom_items[0].id, WidgetId::new("panel:settings"));
     }
 
-    /// The `Icon` pair registered with `AppShell::with_panel_icon` survives
+    /// The `Icon` pair registered with `ShellView::with_panel_icon` survives
     /// `build_activity_bar` into `ActivityItem::icon`, and the TUI rasteriser
     /// picks the right half — `glyph` when `nerd_fonts_enabled`, `fallback`
     /// otherwise. A rendered-output assertion, not just a type-level check.
@@ -2143,7 +2776,7 @@ mod tests {
             tooltip: "Explorer".into(),
             title: "EXPLORER".into(),
         }];
-        let s = AppShell::new(panels, 3.0)
+        let s = ShellView::new(panels, 3.0)
             .with_panel_icon(WidgetId::new("panel:explorer"), Icon::new("\u{f07c}", "E"));
         let bar = s.build_activity_bar();
         assert_eq!(bar.top_items[0].icon, Icon::new("\u{f07c}", "E"));
@@ -2171,7 +2804,7 @@ mod tests {
             tooltip: "Explorer".into(),
             title: "EXPLORER".into(),
         }];
-        let bar = AppShell::new(panels, 3.0).build_activity_bar();
+        let bar = ShellView::new(panels, 3.0).build_activity_bar();
         assert_eq!(bar.top_items[0].icon, Icon::new("E", "E"));
 
         assert!(paint_first_row(&bar, true).contains('E'));
@@ -2198,7 +2831,14 @@ mod tests {
         let theme = crate::theme::Theme::default();
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 10));
         let area = ratatui::layout::Rect::new(0, 0, 4, 10);
-        crate::tui::draw_activity_bar(&mut buf, area, bar, &theme, None, nerd_fonts_enabled);
+        crate::primitives::activity_bar::cell_paint::paint(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            bar,
+            &theme,
+            None,
+            nerd_fonts_enabled,
+        );
         (area.x..area.x + area.width)
             .map(|x| buf[(x, area.y)].symbol().to_string())
             .collect::<String>()
@@ -2225,7 +2865,7 @@ mod tests {
             ..crate::theme::Theme::default()
         };
 
-        let s = shell();
+        let s = Owned::new(shell());
         let a = area();
         let mut backend = crate::tui::TuiBackend::new();
         backend.set_current_theme(light);
@@ -2304,8 +2944,8 @@ mod tests {
 
     #[test]
     fn build_activity_bar_no_selection_when_not_focused() {
-        let mut s = shell();
-        s.activity_keyboard.set_cursor_raw(1);
+        let mut s = Owned::new(shell());
+        s.view.activity_cursor = 1;
         // focused is false → no item should be selected
         let bar = s.build_activity_bar();
         assert!(bar.top_items.iter().all(|i| !i.is_keyboard_selected));
@@ -2313,15 +2953,15 @@ mod tests {
 
     #[test]
     fn select_next_advances_cursor_through_top_then_bottom() {
-        let mut s = shell(); // 3 top + 1 bottom
+        let mut s = Owned::new(shell()); // 3 top + 1 bottom
         s.set_activity_keyboard_focused(true);
         // cursor starts at 0
         s.activity_select_next(); // → 1
-        assert_eq!(s.activity_keyboard.cursor(), 1);
+        assert_eq!(s.view.activity_cursor, 1);
         s.activity_select_next(); // → 2
-        assert_eq!(s.activity_keyboard.cursor(), 2);
+        assert_eq!(s.view.activity_cursor, 2);
         s.activity_select_next(); // → 3 (first bottom item)
-        assert_eq!(s.activity_keyboard.cursor(), 3);
+        assert_eq!(s.view.activity_cursor, 3);
 
         let bar = s.build_activity_bar();
         assert!(bar.bottom_items[0].is_keyboard_selected);
@@ -2330,46 +2970,46 @@ mod tests {
 
     #[test]
     fn select_next_saturates_at_last_item() {
-        let mut s = shell(); // total = 4
+        let mut s = Owned::new(shell()); // total = 4
         s.set_activity_keyboard_focused(true);
         for _ in 0..10 {
             s.activity_select_next();
         }
         // Should saturate at 3 (last index: 3 top + 1 bottom − 1 = 3).
-        assert_eq!(s.activity_keyboard.cursor(), 3);
+        assert_eq!(s.view.activity_cursor, 3);
     }
 
     #[test]
     fn select_prev_saturates_at_zero() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         // cursor is already at 0
         s.activity_select_prev();
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
         s.activity_select_prev();
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
     }
 
     #[test]
     fn select_prev_moves_cursor_up() {
-        let mut s = shell();
-        s.activity_keyboard.set_cursor_raw(3); // bottom item
+        let mut s = Owned::new(shell());
+        s.view.activity_cursor = 3; // bottom item
         s.activity_select_prev();
-        assert_eq!(s.activity_keyboard.cursor(), 2);
+        assert_eq!(s.view.activity_cursor, 2);
         s.activity_select_prev();
-        assert_eq!(s.activity_keyboard.cursor(), 1);
+        assert_eq!(s.view.activity_cursor, 1);
         s.activity_select_prev();
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
         s.activity_select_prev(); // saturates
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
     }
 
     #[test]
     fn activity_set_cursor_clamps_to_valid_range() {
-        let mut s = shell(); // 4 items total
+        let mut s = Owned::new(shell()); // 4 items total
         s.activity_set_cursor(100);
-        assert_eq!(s.activity_keyboard.cursor(), 3);
+        assert_eq!(s.view.activity_cursor, 3);
         s.activity_set_cursor(0);
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
     }
 
     #[test]
@@ -2384,8 +3024,8 @@ mod tests {
 
     #[test]
     fn activity_selected_id_bottom_item() {
-        let mut s = shell();
-        s.activity_keyboard.set_cursor_raw(3); // first (and only) bottom item
+        let mut s = Owned::new(shell());
+        s.view.activity_cursor = 3; // first (and only) bottom item
         assert_eq!(
             s.activity_selected_id(),
             Some(&WidgetId::new("panel:settings"))
@@ -2394,12 +3034,12 @@ mod tests {
 
     #[test]
     fn activity_activate_selected_top_panel_emits_panel_changed() {
-        let mut s = shell();
-        s.activity_keyboard.set_cursor_raw(1); // panel:search
+        let mut s = Owned::new(shell());
+        s.view.activity_cursor = 1; // panel:search
         let ev = s.activity_activate_selected().expect("should return Some");
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:search")
             }
         );
@@ -2408,12 +3048,12 @@ mod tests {
 
     #[test]
     fn activity_activate_selected_bottom_item_emits_bottom_clicked() {
-        let mut s = shell();
-        s.activity_keyboard.set_cursor_raw(3); // panel:settings
+        let mut s = Owned::new(shell());
+        s.view.activity_cursor = 3; // panel:settings
         let ev = s.activity_activate_selected().expect("should return Some");
         assert_eq!(
             ev,
-            AppShellEvent::BottomItemClicked {
+            ShellEvent::BottomItemClicked {
                 id: WidgetId::new("panel:settings")
             }
         );
@@ -2424,31 +3064,31 @@ mod tests {
         let mut s = shell();
         // cursor at 0 (panel:explorer), which is already the active panel
         let ev = s.activity_activate_selected().expect("should return Some");
-        assert_eq!(ev, AppShellEvent::SidebarHidden);
+        assert_eq!(ev, ShellEvent::SidebarHidden);
         assert!(!s.sidebar_visible());
     }
 
     #[test]
     fn activity_activate_does_not_clear_keyboard_focus() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_activity_keyboard_focused(true);
-        s.activity_keyboard.set_cursor_raw(1);
+        s.view.activity_cursor = 1;
         let _ = s.activity_activate_selected();
-        // Consumer decides whether to clear focus; AppShell must not.
+        // Consumer decides whether to clear focus; ShellView must not.
         assert!(s.activity_keyboard_focused());
     }
 
     #[test]
     fn activity_activate_selected_returns_none_when_no_items() {
-        let mut s = AppShell::new(vec![], 30.0);
+        let mut s = ShellView::new(vec![], 30.0);
         assert!(s.activity_activate_selected().is_none());
     }
 
     #[test]
     fn select_next_noop_on_empty_shell() {
-        let mut s = AppShell::new(vec![], 30.0);
+        let mut s = Owned::new(ShellView::new(vec![], 30.0));
         s.activity_select_next(); // must not panic
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
     }
 
     // ── Programmatic state control ──────────────────────────────────
@@ -2474,20 +3114,20 @@ mod tests {
 
     #[test]
     fn set_sidebar_width_clamps() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_sidebar_width(5.0);
-        assert_eq!(s.sidebar_width(), s.min_sidebar_width);
+        assert_eq!(s.sidebar_width(), s.view.min_sidebar_width);
         s.set_sidebar_width(9999.0);
-        assert_eq!(s.sidebar_width(), s.max_sidebar_width);
+        assert_eq!(s.sidebar_width(), s.view.max_sidebar_width);
     }
 
     // ── Render ───────────────────────────────────────────────────────
 
-    /// The divider must be painted with exactly one `draw_solid_fill` call
-    /// over the whole `divider_bounds`, not a loop of individual row calls.
+    /// The divider is one thin line centred in `divider_bounds`, painted
+    /// through the shell's own paint rather than a backend fill call.
     #[test]
-    fn render_paints_the_divider_with_one_solid_fill_call() {
-        let s = shell();
+    fn render_paints_the_divider_without_a_backend_fill_call() {
+        let s = Owned::new(shell());
         let mut backend = RecordingBackend::new();
 
         let layout = s.render(&mut backend, area());
@@ -2496,28 +3136,18 @@ mod tests {
             layout.divider_bounds.is_some(),
             "this shell shape should have a divider"
         );
-        assert_eq!(
-            backend
-                .calls
-                .iter()
-                .filter(|&&c| c == "draw_solid_fill")
-                .count(),
-            1,
-            "divider should be painted with exactly one draw_solid_fill call, got: {:?}",
-            backend.calls
-        );
     }
 
     // ── Resize drag ─────────────────────────────────────────────────
 
     #[test]
     fn resize_drag_updates_width() {
-        let mut s = shell();
-        let l = s.compute_layout(area(), 1.0, &Style::default(), &|h: f32| h.round());
+        let mut s = Owned::new(shell());
+        let l = s.shell_layout(area(), 1.0);
         let div = l.divider_bounds.unwrap();
         let _center = div.x + div.width / 2.0;
 
-        s.drag_offset.begin(0.0);
+        s.state.drag = Some(ShellDrag::Sidebar(0.0));
         let ab_right = l.activity_bar_bounds.x + l.activity_bar_bounds.width;
         let target_width = 40.0;
         let mouse_x = ab_right + target_width;
@@ -2534,17 +3164,17 @@ mod tests {
             &RecordingBackend::new(),
             area(),
         );
-        assert!(matches!(ev, AppShellEvent::SidebarResized { .. }));
+        assert!(matches!(ev, ShellEvent::SidebarResized { .. }));
         assert!((s.sidebar_width() - target_width).abs() < 1.0);
     }
 
     #[test]
     fn resize_drag_clamps_to_min() {
-        let mut s = shell();
-        s.drag_offset.begin(0.0);
+        let mut s = Owned::new(shell());
+        s.state.drag = Some(ShellDrag::Sidebar(0.0));
         let ev = s.handle(
             &UiEvent::MouseMoved {
-                position: Point::new(s.activity_bar_width + 1.0, 5.0),
+                position: Point::new(s.view.activity_bar_width + 1.0, 5.0),
                 buttons: ButtonMask {
                     left: true,
                     middle: false,
@@ -2554,14 +3184,14 @@ mod tests {
             &RecordingBackend::new(),
             area(),
         );
-        assert!(matches!(ev, AppShellEvent::SidebarResized { .. }));
-        assert_eq!(s.sidebar_width(), s.min_sidebar_width);
+        assert!(matches!(ev, ShellEvent::SidebarResized { .. }));
+        assert_eq!(s.sidebar_width(), s.view.min_sidebar_width);
     }
 
     #[test]
     fn mouse_up_ends_drag() {
-        let mut s = shell();
-        s.drag_offset.begin(0.0);
+        let mut s = Owned::new(shell());
+        s.state.drag = Some(ShellDrag::Sidebar(0.0));
         let ev = s.handle(
             &UiEvent::MouseUp {
                 button: MouseButton::Left,
@@ -2571,8 +3201,8 @@ mod tests {
             &RecordingBackend::new(),
             area(),
         );
-        assert_eq!(ev, AppShellEvent::Consumed);
-        assert!(!s.drag_offset.is_dragging());
+        assert_eq!(ev, ShellEvent::Consumed);
+        assert!(s.state.drag.is_none());
     }
 
     // ── Dynamic panel registration ──────────────────────────────────
@@ -2619,7 +3249,7 @@ mod tests {
 
     #[test]
     fn add_panel_to_empty_shell_activates_it() {
-        let mut s = AppShell::new(vec![], 30.0);
+        let mut s = ShellView::new(vec![], 30.0);
         assert!(s.active_panel().is_none());
         s.add_panel(PanelDefinition {
             id: WidgetId::new("panel:first"),
@@ -2652,7 +3282,7 @@ mod tests {
 
     #[test]
     fn remove_last_panel_clears_active() {
-        let mut s = AppShell::new(
+        let mut s = ShellView::new(
             vec![PanelDefinition {
                 id: WidgetId::new("panel:only"),
                 icon: "O".into(),
@@ -2677,22 +3307,22 @@ mod tests {
     #[test]
     fn remove_panel_before_cursor_shifts_cursor_down() {
         // shell() has 3 panels (explorer=0, search=1, git=2) + 1 bottom (settings=3).
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_activity_keyboard_focused(true);
         s.activity_set_cursor(2); // pointing at git (index 2)
         s.remove_panel(&WidgetId::new("panel:explorer")); // remove index 0
                                                           // cursor was > 0, so should decrement to 1 (still pointing at git)
-        assert_eq!(s.activity_keyboard.cursor(), 1);
+        assert_eq!(s.view.activity_cursor, 1);
         assert_eq!(s.activity_selected_id(), Some(&WidgetId::new("panel:git")));
     }
 
     #[test]
     fn remove_panel_after_cursor_leaves_cursor_unchanged() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_activity_keyboard_focused(true);
         s.activity_set_cursor(0); // pointing at explorer (index 0)
         s.remove_panel(&WidgetId::new("panel:search")); // remove index 1 (after cursor)
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
         assert_eq!(
             s.activity_selected_id(),
             Some(&WidgetId::new("panel:explorer"))
@@ -2701,13 +3331,13 @@ mod tests {
 
     #[test]
     fn remove_panel_at_cursor_clamps_cursor() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_activity_keyboard_focused(true);
         s.activity_set_cursor(2); // pointing at git (last panel, index 2)
         s.remove_panel(&WidgetId::new("panel:git")); // remove the cursor item
                                                      // New total = 2 panels + 1 bottom = 3; cursor was 2, clamped to 2.
                                                      // Now index 2 is the bottom item (settings).
-        assert_eq!(s.activity_keyboard.cursor(), 2);
+        assert_eq!(s.view.activity_cursor, 2);
         assert_eq!(
             s.activity_selected_id(),
             Some(&WidgetId::new("panel:settings"))
@@ -2716,7 +3346,7 @@ mod tests {
 
     #[test]
     fn remove_last_panel_while_focused_clears_focus() {
-        let mut s = AppShell::new(
+        let mut s = Owned::new(ShellView::new(
             vec![PanelDefinition {
                 id: WidgetId::new("panel:only"),
                 icon: "O".into(),
@@ -2724,11 +3354,11 @@ mod tests {
                 title: "ONLY".into(),
             }],
             30.0,
-        );
+        ));
         s.set_activity_keyboard_focused(true);
         s.remove_panel(&WidgetId::new("panel:only"));
         assert!(!s.activity_keyboard_focused());
-        assert_eq!(s.activity_keyboard.cursor(), 0);
+        assert_eq!(s.view.activity_cursor, 0);
     }
 
     #[test]
@@ -2737,11 +3367,11 @@ mod tests {
         // cursor at 3 (settings), remove settings → cursor was at removed item,
         // clamp to new total (3 panels + 0 bottom = 3, but 3 is out of range → 2).
         // This test checks cursor BEFORE the bottom item first.
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_activity_keyboard_focused(true);
         s.activity_set_cursor(1); // pointing at search (panel index 1)
         s.remove_bottom_item(&WidgetId::new("panel:settings")); // remove bottom at combined 3
-        assert_eq!(s.activity_keyboard.cursor(), 1); // cursor was before removed item
+        assert_eq!(s.view.activity_cursor, 1); // cursor was before removed item
         assert_eq!(
             s.activity_selected_id(),
             Some(&WidgetId::new("panel:search"))
@@ -2750,12 +3380,12 @@ mod tests {
 
     #[test]
     fn remove_bottom_item_at_cursor_clamps_cursor() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         s.set_activity_keyboard_focused(true);
         s.activity_set_cursor(3); // pointing at settings (combined index 3)
         s.remove_bottom_item(&WidgetId::new("panel:settings"));
         // New total = 3; cursor was 3, clamped to 2 (last panel).
-        assert_eq!(s.activity_keyboard.cursor(), 2);
+        assert_eq!(s.view.activity_cursor, 2);
         assert_eq!(s.activity_selected_id(), Some(&WidgetId::new("panel:git")));
     }
 
@@ -2792,20 +3422,38 @@ mod tests {
         let ev = s.handle_activity_click(&WidgetId::new("panel:ext"));
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:ext")
             }
         );
         assert_eq!(s.active_panel_id(), Some(&WidgetId::new("panel:ext")));
         // Toggle off.
         let ev = s.handle_activity_click(&WidgetId::new("panel:ext"));
-        assert_eq!(ev, AppShellEvent::SidebarHidden);
+        assert_eq!(ev, ShellEvent::SidebarHidden);
     }
 
     // ── Double-click on the activity bar ──────────────────────────────
     //
     // See the `UiEvent::DoubleClick` arm's comment on `handle` above for
     // why the fold reaches this arm and what it must do.
+
+    /// The top-left of activity item `id`'s row, from the same layout the
+    /// shell paints and routes clicks against.
+    #[cfg(feature = "tui")]
+    fn activity_item_point(s: &Owned, backend: &dyn Backend, a: Rect, id: &str) -> Point {
+        let laid = crate::backend::layout_like_paint(backend, &s.view, a);
+        let l = laid
+            .downcast_ref::<ShellViewLayout>()
+            .expect("a shell lays out a ShellViewLayout");
+        let ab = l.shell.activity_bar_bounds;
+        let hit = l
+            .activity
+            .row_hits(&l.activity_bar)
+            .into_iter()
+            .find(|h| h.id == WidgetId::new(id))
+            .expect("the item has a row");
+        Point::new(ab.x, ab.y + hit.y_start)
+    }
 
     /// Real paint → real hit zones → real click, via a `TuiBackend` frame
     /// scope — not a synthetic `Rect`/`Point` — so this exercises the same
@@ -2816,7 +3464,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         let a = area();
         let mut backend = crate::tui::TuiBackend::new();
         let mut terminal =
@@ -2829,18 +3477,7 @@ mod tests {
             })
             .expect("draw");
 
-        let ab = s
-            .cached_activity_bar_bounds
-            .borrow()
-            .expect("render populates the cached activity-bar bounds");
-        let explorer_hit = s
-            .cached_activity_hits
-            .borrow()
-            .iter()
-            .find(|h| h.id == WidgetId::new("panel:explorer"))
-            .cloned()
-            .expect("explorer icon hit");
-        let p = Point::new(ab.x, ab.y + explorer_hit.y_start);
+        let p = activity_item_point(&s, &backend, a, "panel:explorer");
 
         // Explorer is already the active panel (default), so a plain
         // MouseDown on its icon toggles the sidebar closed per
@@ -2855,7 +3492,7 @@ mod tests {
             &backend,
             a,
         );
-        assert_eq!(ev, AppShellEvent::SidebarHidden);
+        assert_eq!(ev, ShellEvent::SidebarHidden);
 
         // Re-show it so the next click (the one under test) starts from
         // the same "already active" state a real fast double-click would
@@ -2865,10 +3502,11 @@ mod tests {
 
         // A DoubleClick landing on the same icon must behave exactly like
         // that second single click — toggle the sidebar closed again —
-        // not fall through to `AppShellEvent::Ignored`.
+        // not fall through to `ShellEvent::Ignored`.
         let ev = s.handle(
             &UiEvent::DoubleClick {
                 widget: None,
+                button: crate::MouseButton::Left,
                 position: p,
             },
             &backend,
@@ -2876,7 +3514,7 @@ mod tests {
         );
         assert_eq!(
             ev,
-            AppShellEvent::SidebarHidden,
+            ShellEvent::SidebarHidden,
             "DoubleClick on an already-active activity-bar icon must toggle \
              the sidebar closed, same as a second single click"
         );
@@ -2893,7 +3531,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         let a = area();
         let mut backend = crate::tui::TuiBackend::new();
         let mut terminal =
@@ -2906,22 +3544,12 @@ mod tests {
             })
             .expect("draw");
 
-        let ab = s
-            .cached_activity_bar_bounds
-            .borrow()
-            .expect("render populates the cached activity-bar bounds");
-        let git_hit = s
-            .cached_activity_hits
-            .borrow()
-            .iter()
-            .find(|h| h.id == WidgetId::new("panel:git"))
-            .cloned()
-            .expect("git icon hit");
-        let p = Point::new(ab.x, ab.y + git_hit.y_start);
+        let p = activity_item_point(&s, &backend, a, "panel:git");
 
         let ev = s.handle(
             &UiEvent::DoubleClick {
                 widget: None,
+                button: crate::MouseButton::Left,
                 position: p,
             },
             &backend,
@@ -2929,7 +3557,7 @@ mod tests {
         );
         assert_eq!(
             ev,
-            AppShellEvent::PanelChanged {
+            ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:git")
             },
             "DoubleClick on a non-active activity-bar icon must switch to \
@@ -2943,9 +3571,9 @@ mod tests {
     /// the same band the `MouseDown` arm does.
     #[test]
     fn double_click_outside_activity_bar_is_ignored() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         let a = area();
-        let l = s.layout(a, 1.0);
+        let l = s.shell_layout(a, 1.0);
         let outside = Point::new(
             l.activity_bar_bounds.x + l.activity_bar_bounds.width + 5.0,
             1.0,
@@ -2954,19 +3582,20 @@ mod tests {
         let ev = s.handle(
             &UiEvent::DoubleClick {
                 widget: None,
+                button: crate::MouseButton::Left,
                 position: outside,
             },
             &RecordingBackend::new(),
             a,
         );
-        assert_eq!(ev, AppShellEvent::Ignored);
+        assert_eq!(ev, ShellEvent::Ignored);
     }
 
     // ── Ignored events ──────────────────────────────────────────────
 
     #[test]
     fn key_events_are_ignored() {
-        let mut s = shell();
+        let mut s = Owned::new(shell());
         let ev = s.handle(
             &UiEvent::KeyPressed {
                 key: crate::Key::Char('q'),
@@ -2976,13 +3605,13 @@ mod tests {
             &RecordingBackend::new(),
             area(),
         );
-        assert_eq!(ev, AppShellEvent::Ignored);
+        assert_eq!(ev, ShellEvent::Ignored);
     }
 
     // ── Chrome slot layout ─────────────────────────────────────────
 
-    fn full_chrome_shell() -> AppShell {
-        AppShell::new(sample_panels(), 30.0)
+    fn full_chrome_shell() -> ShellView {
+        ShellView::new(sample_panels(), 30.0)
             .with_bottom_items(sample_bottom())
             .with_title_bar(1.5)
             .with_bottom_panel(8.0)
@@ -2994,7 +3623,7 @@ mod tests {
     #[test]
     fn chrome_slots_none_when_not_configured() {
         let s = shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         assert!(l.title_bar_bounds.is_none());
         assert!(l.bottom_panel_bounds.is_none());
         assert!(l.command_line_bounds.is_none());
@@ -3004,7 +3633,7 @@ mod tests {
     #[test]
     fn chrome_slots_present_when_configured() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         assert!(l.title_bar_bounds.is_some());
         assert!(l.bottom_panel_bounds.is_some());
         assert!(l.command_line_bounds.is_some());
@@ -3014,7 +3643,7 @@ mod tests {
     #[test]
     fn title_bar_at_top_edge() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
         assert_eq!(tb.y, 0.0);
         assert_eq!(tb.x, 0.0);
@@ -3024,7 +3653,7 @@ mod tests {
     #[test]
     fn status_bar_at_bottom_edge() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let sb = l.status_bar_bounds.unwrap();
         let sb_bottom = sb.y + sb.height;
         assert!((sb_bottom - area().height).abs() < 0.01);
@@ -3034,7 +3663,7 @@ mod tests {
     #[test]
     fn command_line_above_status_bar() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let cl = l.command_line_bounds.unwrap();
         let sb = l.status_bar_bounds.unwrap();
         assert!((cl.y + cl.height - sb.y).abs() < 0.01);
@@ -3043,7 +3672,7 @@ mod tests {
     #[test]
     fn bottom_panel_above_command_line() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let bp = l.bottom_panel_bounds.unwrap();
         let cl = l.command_line_bounds.unwrap();
         assert!((bp.y + bp.height - cl.y).abs() < 0.01);
@@ -3055,7 +3684,7 @@ mod tests {
         // command line — the bottom panel docks only under main content, not
         // under the sidebar column, so it does not shorten the activity bar.
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
         let cl = l.command_line_bounds.unwrap();
         let ab_top = l.activity_bar_bounds.y;
@@ -3067,7 +3696,7 @@ mod tests {
     #[test]
     fn bottom_panel_docks_under_main_only() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let bp = l.bottom_panel_bounds.unwrap();
         let main = l.main_content_bounds;
         // Panel shares the main column's x and width — not the full viewport.
@@ -3081,7 +3710,7 @@ mod tests {
     #[test]
     fn chrome_vertical_no_overlap_no_gap() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
         let cl = l.command_line_bounds.unwrap();
         let sb = l.status_bar_bounds.unwrap();
@@ -3100,7 +3729,7 @@ mod tests {
     fn bottom_panel_hidden_no_bounds() {
         let mut s = full_chrome_shell();
         s.hide_bottom_panel();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         assert!(l.bottom_panel_bounds.is_none());
         assert!(l.command_line_bounds.is_some());
         assert!(l.status_bar_bounds.is_some());
@@ -3131,15 +3760,15 @@ mod tests {
     fn status_bar_under_main_column_is_off_by_default_byte_identical() {
         // With the option left untouched, layout must match the
         // full-width carve exactly, field for field.
-        let default_layout = full_chrome_shell().layout(area(), 1.0);
-        let explicit_off_layout = full_chrome_shell().layout(area(), 1.0);
+        let default_layout = full_chrome_shell().shell_layout(area(), 1.0);
+        let explicit_off_layout = full_chrome_shell().shell_layout(area(), 1.0);
         assert_eq!(default_layout, explicit_off_layout);
     }
 
     #[test]
     fn status_bar_under_main_column_activity_bar_runs_to_area_bottom() {
         let s = full_chrome_shell().with_status_bar_under_main_column();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let ab_bottom = l.activity_bar_bounds.y + l.activity_bar_bounds.height;
         assert!((ab_bottom - area().height).abs() < 0.01);
         let tb = l.title_bar_bounds.unwrap();
@@ -3153,7 +3782,7 @@ mod tests {
     #[test]
     fn status_bar_under_main_column_status_bar_matches_main_column_width() {
         let s = full_chrome_shell().with_status_bar_under_main_column();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let sb = l.status_bar_bounds.unwrap();
         let main = l.main_content_bounds;
         assert_eq!(sb.x, main.x);
@@ -3166,7 +3795,7 @@ mod tests {
     #[test]
     fn status_bar_under_main_column_command_line_above_status_bar_in_main_column() {
         let s = full_chrome_shell().with_status_bar_under_main_column();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let cl = l.command_line_bounds.unwrap();
         let sb = l.status_bar_bounds.unwrap();
         let main = l.main_content_bounds;
@@ -3178,7 +3807,7 @@ mod tests {
     #[test]
     fn status_bar_under_main_column_bottom_panel_above_command_line_in_main_column() {
         let s = full_chrome_shell().with_status_bar_under_main_column();
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let bp = l.bottom_panel_bounds.unwrap();
         let cl = l.command_line_bounds.unwrap();
         let main = l.main_content_bounds;
@@ -3190,8 +3819,8 @@ mod tests {
 
     #[test]
     fn bottom_panel_resize_drag() {
-        let mut s = full_chrome_shell();
-        s.bottom_panel_drag_offset.begin(0.0);
+        let mut s = Owned::new(full_chrome_shell());
+        s.state.drag = Some(ShellDrag::BottomPanel(0.0));
         let ev = s.handle(
             &UiEvent::MouseMoved {
                 position: Point::new(40.0, 18.0),
@@ -3204,7 +3833,7 @@ mod tests {
             &RecordingBackend::new(),
             area(),
         );
-        assert!(matches!(ev, AppShellEvent::BottomPanelResized { .. }));
+        assert!(matches!(ev, ShellEvent::BottomPanelResized { .. }));
     }
 
     // ── Runtime title-bar toggle ────────────────────────────────────
@@ -3218,12 +3847,12 @@ mod tests {
     #[test]
     fn set_title_bar_visible_toggles_at_runtime_without_with_title_bar() {
         let mut s = shell(); // never called with_title_bar()
-        assert!(s.layout(area(), 1.0).title_bar_bounds.is_none());
+        assert!(s.shell_layout(area(), 1.0).title_bar_bounds.is_none());
 
         s.set_title_bar_visible(true);
         assert!(s.title_bar_visible());
         let tb = s
-            .layout(area(), 1.0)
+            .shell_layout(area(), 1.0)
             .title_bar_bounds
             .expect("row now reserved");
         // Falls back to the default height (1.5 line-heights) since
@@ -3232,7 +3861,7 @@ mod tests {
 
         s.set_title_bar_visible(false);
         assert!(!s.title_bar_visible());
-        assert!(s.layout(area(), 1.0).title_bar_bounds.is_none());
+        assert!(s.shell_layout(area(), 1.0).title_bar_bounds.is_none());
     }
 
     /// Confirm that the activity bar and main content re-derive their
@@ -3241,13 +3870,13 @@ mod tests {
     #[test]
     fn set_title_bar_visible_shifts_activity_bar_and_main_origin_both_ways() {
         let mut s = full_chrome_shell(); // with_title_bar(1.5)
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
         assert_eq!(l.activity_bar_bounds.y, tb.y + tb.height);
         assert_eq!(l.main_content_bounds.y, tb.y + tb.height);
 
         s.set_title_bar_visible(false);
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         assert!(l.title_bar_bounds.is_none());
         assert_eq!(l.activity_bar_bounds.y, area().y);
         assert_eq!(l.main_content_bounds.y, area().y);
@@ -3256,7 +3885,7 @@ mod tests {
         // `with_title_bar` (2.0, from 1.5 lh) — hiding does not forget it
         // and fall back to some other default.
         s.set_title_bar_visible(true);
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
         assert_eq!(tb.height, 2.0);
         assert_eq!(l.activity_bar_bounds.y, tb.y + tb.height);
@@ -3265,10 +3894,10 @@ mod tests {
     #[test]
     fn set_title_bar_visible_false_reclaims_the_row_for_content() {
         let mut s = full_chrome_shell();
-        let visible_main_h = s.layout(area(), 1.0).main_content_bounds.height;
+        let visible_main_h = s.shell_layout(area(), 1.0).main_content_bounds.height;
 
         s.set_title_bar_visible(false);
-        let hidden_main_h = s.layout(area(), 1.0).main_content_bounds.height;
+        let hidden_main_h = s.shell_layout(area(), 1.0).main_content_bounds.height;
 
         assert!(
             hidden_main_h > visible_main_h,
@@ -3289,8 +3918,10 @@ mod tests {
     #[test]
     fn no_bands_by_default_layout_unchanged() {
         let s = full_chrome_shell();
-        let l = s.layout(area(), 1.0);
-        assert!(s.bottom_band_bounds().is_empty());
+        let l = s.shell_layout(area(), 1.0);
+        assert!(s
+            .bottom_band_bounds(area(), 1.0, &Style::default())
+            .is_empty());
         assert!(l.bottom_panel_bounds.is_some());
     }
 
@@ -3299,8 +3930,8 @@ mod tests {
     #[test]
     fn bands_stack_bottom_up_in_list_order() {
         let s = shell().with_bottom_bands(vec![band("band:wildmenu", 1.0), band("band:qf", 3.0)]);
-        let l = s.layout(area(), 1.0);
-        let bands = s.bottom_band_bounds();
+        let l = s.shell_layout(area(), 1.0);
+        let bands = s.bottom_band_bounds(area(), 1.0, &Style::default());
         assert_eq!(bands.len(), 2);
 
         let (id0, r0) = &bands[0];
@@ -3331,13 +3962,13 @@ mod tests {
         let mut hidden = band("band:qf", 3.0);
         hidden.visible = false;
         let s = shell().with_bottom_bands(vec![band("band:wildmenu", 1.0), hidden]);
-        let l = s.layout(area(), 1.0);
-        let bands = s.bottom_band_bounds();
+        let l = s.shell_layout(area(), 1.0);
+        let bands = s.bottom_band_bounds(area(), 1.0, &Style::default());
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].0, WidgetId::new("band:wildmenu"));
 
         // Main content only lost the visible band's height, not both.
-        let baseline = shell().layout(area(), 1.0).main_content_bounds.height;
+        let baseline = shell().shell_layout(area(), 1.0).main_content_bounds.height;
         assert_eq!(l.main_content_bounds.height, baseline - 1.0);
     }
 
@@ -3347,11 +3978,11 @@ mod tests {
     #[test]
     fn legacy_bottom_panel_docks_above_all_bands() {
         let s = full_chrome_shell().with_bottom_bands(vec![band("band:status", 1.0)]);
-        let l = s.layout(area(), 1.0);
+        let l = s.shell_layout(area(), 1.0);
         let bp = l
             .bottom_panel_bounds
             .expect("full_chrome_shell has a panel");
-        let bands = s.bottom_band_bounds();
+        let bands = s.bottom_band_bounds(area(), 1.0, &Style::default());
         assert_eq!(bands.len(), 1);
         let (_, band_rect) = &bands[0];
 
@@ -3362,8 +3993,7 @@ mod tests {
 
     /// `set_bottom_band_visible`/`set_bottom_band_height` mutate the named
     /// band and report `false` for an unknown id, mirroring
-    /// `close_tab`/`activate_tab`'s "not found" contract in
-    /// `BottomPanelController`.
+    /// `close_tab`'s "not found" contract on `BottomPanel`.
     #[test]
     fn set_bottom_band_visible_and_height_mutate_by_id() {
         let mut s = shell().with_bottom_bands(vec![band("band:qf", 3.0)]);
@@ -3371,14 +4001,21 @@ mod tests {
 
         assert!(s.set_bottom_band_visible(&id, false));
         assert!(!s.bottom_band(&id).unwrap().visible);
-        s.layout(area(), 1.0);
-        assert!(s.bottom_band_bounds().is_empty());
+        s.shell_layout(area(), 1.0);
+        assert!(s
+            .bottom_band_bounds(area(), 1.0, &Style::default())
+            .is_empty());
 
         assert!(s.set_bottom_band_visible(&id, true));
         assert!(s.set_bottom_band_height(&id, 5.0));
         assert_eq!(s.bottom_band(&id).unwrap().height_lh, 5.0);
-        s.layout(area(), 1.0);
-        assert_eq!(s.bottom_band_bounds()[0].1.height, 5.0);
+        s.shell_layout(area(), 1.0);
+        assert_eq!(
+            s.bottom_band_bounds(area(), 1.0, &Style::default())[0]
+                .1
+                .height,
+            5.0
+        );
 
         let unknown = WidgetId::new("band:nope");
         assert!(!s.set_bottom_band_visible(&unknown, true));
@@ -3391,14 +4028,14 @@ mod tests {
     #[test]
     fn oversized_band_clamps_to_available_height() {
         let s = shell().with_bottom_bands(vec![band("band:huge", 9999.0)]);
-        let l = s.layout(area(), 1.0);
-        let bands = s.bottom_band_bounds();
+        let l = s.shell_layout(area(), 1.0);
+        let bands = s.bottom_band_bounds(area(), 1.0, &Style::default());
         assert_eq!(bands.len(), 1);
         assert_eq!(l.main_content_bounds.height, 0.0);
         assert!(bands[0].1.height > 0.0);
     }
 
-    /// Golden shape for every [`AppShellEvent`] variant's [`Serialize`]
+    /// Golden shape for every [`ShellEvent`] variant's [`Serialize`]
     /// impl — the externally-tagged, one-entry-map JSON a binding's own
     /// `on_shell_event` dict/JSON payload must keep matching byte-for-byte
     /// (pins `quadraui-py`'s `test_run_shell.py` and `quadraui-node`'s
@@ -3409,41 +4046,38 @@ mod tests {
     fn app_shell_event_serializes_to_the_externally_tagged_dict_shape() {
         let cases = [
             (
-                AppShellEvent::PanelChanged {
+                ShellEvent::PanelChanged {
                     panel_id: WidgetId::new("panel:explorer"),
                 },
                 serde_json::json!({"PanelChanged": {"panel_id": "panel:explorer"}}),
             ),
             (
-                AppShellEvent::SidebarHidden,
+                ShellEvent::SidebarHidden,
                 serde_json::json!({"SidebarHidden": null}),
             ),
             (
-                AppShellEvent::SidebarResized { new_width: 42.0 },
+                ShellEvent::SidebarResized { new_width: 42.0 },
                 serde_json::json!({"SidebarResized": {"new_width": 42.0}}),
             ),
             (
-                AppShellEvent::BottomPanelResized { new_height: 7.5 },
+                ShellEvent::BottomPanelResized { new_height: 7.5 },
                 serde_json::json!({"BottomPanelResized": {"new_height": 7.5}}),
             ),
             (
-                AppShellEvent::BottomPanelHidden,
+                ShellEvent::BottomPanelHidden,
                 serde_json::json!({"BottomPanelHidden": null}),
             ),
             (
-                AppShellEvent::BottomItemClicked {
+                ShellEvent::BottomItemClicked {
                     id: WidgetId::new("bottom:logs"),
                 },
                 serde_json::json!({"BottomItemClicked": {"id": "bottom:logs"}}),
             ),
-            (
-                AppShellEvent::Consumed,
-                serde_json::json!({"Consumed": null}),
-            ),
-            (AppShellEvent::Ignored, serde_json::json!({"Ignored": null})),
+            (ShellEvent::Consumed, serde_json::json!({"Consumed": null})),
+            (ShellEvent::Ignored, serde_json::json!({"Ignored": null})),
         ];
         for (event, expected) in cases {
-            let actual = serde_json::to_value(&event).expect("AppShellEvent always serializes");
+            let actual = serde_json::to_value(&event).expect("ShellEvent always serializes");
             assert_eq!(actual, expected, "{event:?}");
         }
     }

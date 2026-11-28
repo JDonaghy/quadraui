@@ -7,21 +7,17 @@
 //! spell out roles, labels and states rather than probing single fields.
 
 use appshell_demo::AppShellDemo;
-use quadraui::compose::app_shell::AppShell;
+use quadraui::compose::app_shell::ShellView;
 use quadraui::testing::a11y::A11yScenario;
 use quadraui::{
     compute_find_replace_hit_regions, ActivityBar, ActivityItem, Color, CommandCenter, CommandLine,
-    ContextMenu, ContextMenuItem, ContextMenuItemMeasure, Dialog, DialogButton, DialogMeasure,
-    DropOverlay, FieldKind, FindReplacePanel, Form, FormField, Icon, MenuBar, MenuBarItem,
-    ProgressBar, Rect, RichTextLink, RichTextPopup, RichTextPopupMeasure, Scrollbar, Spinner,
-    Split, SplitDirection, SplitTree, StatusBar, StatusBarSegment, StyledText, Surface, TabBar,
-    TabBarSegment, TabItem, Toast, ToastCorner, ToastOverlay, ToastSeverity, ToolbarItemMeasure,
-    Tooltip, TooltipMeasure, ValidationState, WidgetId, FR_PANEL_WIDTH,
+    ContextMenu, ContextMenuItem, Dialog, DialogButton, DialogMeasure, DropOverlay, FieldKind,
+    FindReplacePanel, Form, FormField, Icon, MenuBar, MenuBarItem, ProgressBar, Rect, RichTextLink,
+    RichTextPopup, RichTextPopupMeasure, Scrollbar, Spinner, Split, SplitDirection, SplitTree,
+    StatusBar, StatusBarSegment, StyledText, Surface, TabBar, TabBarSegment, TabItem, Toast,
+    ToastCorner, ToastOverlay, ToastSeverity, ToolbarItemMeasure, Tooltip, TooltipMeasure,
+    ValidationState, WidgetId, FR_PANEL_WIDTH,
 };
-// `Panel`/`PanelAction` are `#[deprecated]`; imported separately so the
-// allow stays scoped to the one `Surface::Panel` a11y case below.
-#[allow(deprecated)]
-use quadraui::{Panel, PanelAction};
 
 const VIEWPORT: Rect = Rect {
     x: 0.0,
@@ -63,12 +59,12 @@ fn tab_bar_exposes_tabs_as_a_tab_list() {
         active_accent: None,
         show_tab_close: true,
         compact: false,
+        ..Default::default()
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::TabBar {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 1.0),
-            bar,
-            hovered_close: None,
+            widget: Box::new(bar),
         })
         .snapshot();
 
@@ -108,12 +104,12 @@ fn activity_bar_items_are_tabs_in_a_toolbar() {
         active_accent: None,
         selection_bg: None,
         is_keyboard_focused: false,
+        style: Default::default(),
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::ActivityBar {
+        .with_surface(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 4.0, 24.0),
-            bar,
-            hovered: None,
+            widget: Box::new(bar),
         })
         .snapshot();
 
@@ -147,11 +143,9 @@ fn status_bar_segments_split_into_buttons_and_labels() {
         right_segments: vec![segment("Ln 1, Col 1", None)],
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::StatusBar {
+        .with_surface(Surface::Widget {
             rect: rect(23.0, 1.0),
-            bar,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(bar),
         })
         .snapshot();
 
@@ -169,23 +163,24 @@ window \"quadraui\" [focused]
 #[test]
 fn command_center_and_command_line_expose_their_controls() {
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::CommandCenter {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 1.0),
-            cc: CommandCenter {
+            widget: Box::new(CommandCenter {
                 id: WidgetId::new("cc"),
                 back_enabled: false,
                 forward_enabled: true,
                 search_label: "Search files".to_string(),
-            },
+            }),
         })
-        .with_surface(Surface::CommandLine {
+        .with_surface(Surface::Widget {
             rect: rect(23.0, 1.0),
-            cmd: CommandLine {
+            widget: Box::new(CommandLine {
                 id: WidgetId::new("cmdline"),
                 text: ":w".to_string(),
                 cursor_offset: Some(2),
                 right_align: false,
-            },
+                selection: None,
+            }),
         })
         .snapshot();
 
@@ -241,9 +236,9 @@ fn menu_bar_announces_names_without_alt_markers() {
         focused_item: Some(0),
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::MenuBar {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 1.0),
-            bar,
+            widget: Box::new(bar),
         })
         .with_focus(WidgetId::new("menubar"))
         .snapshot();
@@ -279,12 +274,13 @@ fn context_menu_exposes_items_checks_and_separators() {
         selected_idx: 2,
         bg: None,
         placement: Default::default(),
+        glyphs: Default::default(),
     };
-    let layout = menu.layout(2.0, 2.0, VIEWPORT, 20.0, |_| {
-        ContextMenuItemMeasure::new(1.0)
-    });
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::ContextMenu { menu, layout })
+        .with_surface(Surface::Widget {
+            rect: Rect::new(2.0, 2.0, 20.0, 6.0),
+            widget: Box::new(menu),
+        })
         .snapshot();
 
     snapshot.assert_matches(
@@ -348,9 +344,9 @@ fn form_fields_carry_role_state_and_a_live_validation_alert() {
         spacing: Default::default(),
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::Form {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 6.0),
-            form,
+            widget: Box::new(form),
         })
         .snapshot();
 
@@ -411,9 +407,9 @@ fn a_field_that_owns_its_own_set_size_does_not_borrow_the_forms_position() {
         spacing: Default::default(),
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::Form {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 6.0),
-            form,
+            widget: Box::new(form),
         })
         .snapshot();
 
@@ -476,13 +472,14 @@ fn an_open_dialog_is_modal_and_hides_the_rest_of_the_tree() {
         right_segments: vec![],
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::StatusBar {
+        .with_surface(Surface::Widget {
             rect: rect(23.0, 1.0),
-            bar: status,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(status),
         })
-        .with_surface(Surface::Dialog { dialog, layout })
+        .with_surface(Surface::Widget {
+            rect: layout.bounds,
+            widget: Box::new(dialog),
+        })
         .with_modal(WidgetId::new("dialog:confirm"))
         .snapshot();
 
@@ -516,9 +513,9 @@ fn toasts_are_polite_live_regions() {
         focus: None,
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::Toast {
+        .with_surface(Surface::Widget {
             rect: rect(18.0, 5.0),
-            stack,
+            widget: Box::new(stack),
         })
         .snapshot();
 
@@ -536,37 +533,37 @@ window \"quadraui\" [focused]
 #[test]
 fn purely_visual_parts_are_presentational_not_omitted() {
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::Progress {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 1.0),
-            bar: ProgressBar {
+            widget: Box::new(ProgressBar {
                 id: WidgetId::new("progress"),
                 label: "Indexing".to_string(),
                 value: Some(0.5),
                 frame_idx: 0,
                 cancellable: true,
                 accent: None,
-            },
+            }),
         })
-        .with_surface(Surface::Split {
+        .with_surface(Surface::Widget {
             rect: rect(1.0, 10.0),
-            split: Split {
+            widget: Box::new(Split {
                 id: WidgetId::new("split"),
                 direction: SplitDirection::Horizontal,
                 ratio: 0.5,
                 first_min: 4.0,
                 second_min: 4.0,
-            },
+            }),
         })
-        .with_surface(Surface::Scrollbar {
+        .with_surface(Surface::Widget {
             rect: Rect::new(79.0, 1.0, 1.0, 10.0),
-            sb: Scrollbar::vertical(
+            widget: Box::new(Scrollbar::vertical(
                 WidgetId::new("scroll"),
                 Rect::new(79.0, 1.0, 1.0, 10.0),
                 0.0,
                 20.0,
                 10.0,
                 1.0,
-            ),
+            )),
         })
         .snapshot();
 
@@ -611,64 +608,49 @@ fn overlays_and_containers_report_their_own_structure() {
         padding: 1.0,
         fg: None,
         bg: None,
-    };
-    // `Panel`/`PanelAction` are `#[deprecated]`; `Surface::Panel` keeps its
-    // own a11y coverage until the two-PR removal lands, matching the
-    // `#[allow(deprecated)]` plumbing already in `frame.rs` and `testing/mod.rs`.
-    #[allow(deprecated)]
-    let panel_surface = Surface::Panel {
-        rect: rect(1.0, 8.0),
-        panel: Panel {
-            id: WidgetId::new("panel"),
-            title: Some(StyledText::plain("Problems")),
-            actions: vec![PanelAction {
-                id: WidgetId::new("panel:filter"),
-                icon: "⚑".to_string(),
-                tooltip: "Filter".to_string(),
-                is_active: true,
-            }],
-            accent: None,
-            collapsed: true,
-        },
+        font_role: Default::default(),
     };
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::Spinner {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 1.0),
-            spinner: Spinner {
+            widget: Box::new(Spinner {
                 id: WidgetId::new("spinner"),
                 label: "Connecting".to_string(),
                 frame_idx: 3,
                 accent: None,
-            },
+            }),
         })
-        .with_surface(panel_surface)
-        .with_surface(Surface::SplitTree {
+        .with_surface(Surface::Widget {
             rect: rect(9.0, 10.0),
-            tree: SplitTree::split(
+            widget: Box::new(SplitTree::split(
                 SplitDirection::Vertical,
                 0.25,
                 SplitTree::Leaf(WidgetId::new("editor")),
                 SplitTree::Leaf(WidgetId::new("terminal")),
-            ),
+            )),
         })
-        .with_surface(Surface::Tooltip {
-            layout: tooltip.layout(
-                rect(0.0, 1.0),
-                VIEWPORT,
-                TooltipMeasure::new(26.0, 3.0),
-                1.0,
-            ),
-            tooltip,
+        .with_surface(Surface::Widget {
+            rect: tooltip
+                .layout(
+                    rect(0.0, 1.0),
+                    VIEWPORT,
+                    TooltipMeasure::new(26.0, 3.0),
+                    1.0,
+                )
+                .bounds,
+            widget: Box::new(tooltip),
         })
-        .with_surface(Surface::RichTextPopup {
-            layout: popup.layout(
-                0.0,
-                10.0,
-                VIEWPORT,
-                RichTextPopupMeasure::new(20.0, 1.0),
-                |_, _, _| 8.0,
-            ),
-            popup,
+        .with_surface(Surface::Widget {
+            rect: popup
+                .layout(
+                    0.0,
+                    10.0,
+                    VIEWPORT,
+                    RichTextPopupMeasure::new(20.0, 1.0),
+                    |_, _, _| 8.0,
+                )
+                .bounds,
+            widget: Box::new(popup),
         })
         .snapshot();
 
@@ -677,8 +659,6 @@ fn overlays_and_containers_report_their_own_structure() {
 window \"quadraui\" [focused]
   progress \"Connecting\"
     presentation \"Spinner\"
-  group \"Problems\" [collapsed]
-    button \"Filter\" [checked pos=1/1]
   splitter \"Split tree\"
     splitter \"Split\" [value=\"vertical\" range=0.25/0-1]
       group \"editor\"
@@ -699,9 +679,9 @@ window \"quadraui\" [focused]
 #[test]
 fn nested_split_of_splits_keeps_all_four_panes() {
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::SplitTree {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 10.0),
-            tree: SplitTree::split(
+            widget: Box::new(SplitTree::split(
                 SplitDirection::Horizontal,
                 0.5,
                 SplitTree::split(
@@ -716,7 +696,7 @@ fn nested_split_of_splits_keeps_all_four_panes() {
                     SplitTree::Leaf(WidgetId::new("top-right")),
                     SplitTree::Leaf(WidgetId::new("bottom-right")),
                 ),
-            ),
+            )),
         })
         .snapshot();
 
@@ -737,17 +717,19 @@ window \"quadraui\" [focused]
     );
 }
 
-/// `OwnedContent::FindReplace` and `OwnedContent::DropOverlay` carry no
-/// payload — the frame snapshot cannot clone those two primitives — so
-/// the tree names the surface and stops there rather than dropping it.
+/// A find/replace panel and a drop overlay both capture as
+/// `OwnedContent::Opaque`, which carries no payload, so the tree names
+/// each surface from the role and label its own `a11y_info` reports and
+/// stops there rather than dropping it.
 #[test]
 fn payload_less_overlays_still_appear_in_the_tree() {
     let (hit_regions, _input_width) =
         compute_find_replace_hit_regions(FR_PANEL_WIDTH, false, "1 of 3", 1, 1);
     let snapshot = A11yScenario::new()
-        .with_surface(Surface::FindReplace {
+        .with_surface(Surface::Widget {
             rect: rect(0.0, 3.0),
-            panel: FindReplacePanel {
+            widget: Box::new(FindReplacePanel {
+                id: WidgetId::new("find_replace"),
                 query: "needle".to_string(),
                 replacement: String::new(),
                 show_replace: false,
@@ -765,14 +747,16 @@ fn payload_less_overlays_still_appear_in_the_tree() {
                 replace_one_glyph: "R1".to_string(),
                 replace_all_glyph: "R*".to_string(),
                 hit_regions,
-            },
+                hidden_toggles: Vec::new(),
+            }),
         })
-        .with_surface(Surface::DropOverlay {
-            overlay: DropOverlay {
+        .with_surface(Surface::Widget {
+            rect: rect(4.0, 4.0),
+            widget: Box::new(DropOverlay {
                 highlight: Some(rect(4.0, 4.0)),
                 insertion_bar: None,
                 ghost_position: None,
-            },
+            }),
         })
         .snapshot();
 
@@ -791,9 +775,9 @@ mod appshell_demo;
 
 /// The `appshell_demo` example's shell, built from its own `ShellConfig`
 /// the way `build_shell_adapter` builds it at runtime.
-fn demo_shell() -> AppShell {
+fn demo_shell() -> ShellView {
     let config = AppShellDemo::config();
-    let mut shell = AppShell::new(config.panels, config.default_sidebar_width)
+    let mut shell = ShellView::new(config.panels, config.default_sidebar_width)
         .with_bottom_items(config.bottom_items)
         .with_min_width(config.min_sidebar_width)
         .with_max_width(config.max_sidebar_width)
@@ -815,10 +799,10 @@ fn demo_shell() -> AppShell {
     shell
 }
 
-/// The sidebar header `AppShell::render` paints above the active panel's
+/// The sidebar header `ShellView::render` paints above the active panel's
 /// content. Colours come from the backend theme and are irrelevant to the
 /// accessibility tree, so any palette will do here.
-fn sidebar_header(shell: &AppShell) -> StatusBar {
+fn sidebar_header(shell: &ShellView) -> StatusBar {
     let title = shell
         .active_panel()
         .map(|panel| panel.title.clone())
@@ -836,39 +820,34 @@ fn sidebar_header(shell: &AppShell) -> StatusBar {
     }
 }
 
-/// The whole-window shape an assistive technology sees for the AppShell
+/// The whole-window shape an assistive technology sees for the ShellView
 /// demo: the shell's own chrome (activity bar, sidebar header) plus every
 /// content bar the app paints, in paint order.
 #[test]
 fn appshell_demo_whole_window_tree() {
     let shell = demo_shell();
-    let layout = shell.layout(VIEWPORT, 1.0);
+    let layout = shell.shell_layout(VIEWPORT, 1.0);
     let app = AppShellDemo::new();
 
-    let mut scenario = A11yScenario::new().with_root_label("AppShell Demo");
-    scenario.push(Surface::ActivityBar {
+    let mut scenario = A11yScenario::new().with_root_label("ShellView Demo");
+    scenario.push(Surface::Widget {
         rect: layout.activity_bar_bounds,
-        bar: shell.build_activity_bar(),
-        hovered: None,
+        widget: Box::new(shell.build_activity_bar()),
     });
-    scenario.push(Surface::StatusBar {
+    scenario.push(Surface::Widget {
         rect: layout.sidebar_header_bounds.expect("sidebar header"),
-        bar: sidebar_header(&shell),
-        hovered: None,
-        pressed: None,
+        widget: Box::new(sidebar_header(&shell)),
     });
     for (rect, bar) in app.content_bars(&layout, 1.0) {
-        scenario.push(Surface::StatusBar {
+        scenario.push(Surface::Widget {
             rect,
-            bar,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(bar),
         });
     }
 
     scenario.snapshot().assert_matches(
         "\
-window \"AppShell Demo\" [focused]
+window \"ShellView Demo\" [focused]
   toolbar \"Activity bar\" [size=4]
     tab \"Explorer\" [selected pos=1/4]
     tab \"Search\" [pos=2/4]

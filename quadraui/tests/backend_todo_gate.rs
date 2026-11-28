@@ -2,9 +2,8 @@
 //! the four real per-platform `Backend` implementations (`TuiBackend`,
 //! `GtkBackend`, `MacBackend`, `WinBackend`) is a latent host abort in every
 //! consuming app the instant a generic `AppLogic` calls it through
-//! `&mut dyn Backend`. That already happened once: `MacBackend::draw_minimap`
-//! and related methods were bare, un-gated `todo!()`s that took down the
-//! macOS GUI on first paint.
+//! `&mut dyn Backend` — a bare, un-gated `todo!()` takes down the GUI on
+//! first paint.
 //!
 //! A raw `todo!()` count cannot tell that dangerous case apart from
 //! Win-GUI's dozens of *legitimate* stubs, each shaped like:
@@ -90,6 +89,10 @@ use syn::{
     ItemImpl, ItemMod, Local, Macro, Meta, StmtMacro,
 };
 
+#[path = "common/syn_source.rs"]
+mod syn_source;
+use syn_source::{collect_rs_files, parse_rust_file};
+
 /// `(source subdirectory, this backend's native `target_os`)`. `None` means
 /// the backend has no OS split to reason about (gtk/tui ship cross-platform
 /// today) — a `cfg(target_os = "…")`/`cfg(not(target_os = "…"))` found
@@ -105,65 +108,81 @@ const BACKENDS: &[(&str, Option<&str>)] = &[
 /// un-gated `todo!()`/`unimplemented!()` this test finds in a real backend
 /// today. All such cases are tracked for remediation.
 const KNOWN_DANGEROUS_TODOS: &[(&str, &str, &str)] = &[
-    ("src/win/backend.rs", "fn draw_tree", "\"Direct2D tree rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_list", "\"Direct2D list rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_data_table", "\"Direct2D data table rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn data_table_layout", "\"DirectWrite data table layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_form", "\"Direct2D form rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_palette", "\"Direct2D palette rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_settings_chrome", "\"Direct2D settings chrome rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_status_bar_interactive", "\"Direct2D status bar rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_tab_bar_icons", "\"Direct2D tab bar rasteriser (with per-tab icons) — no surface attached yet\""),
-    ("src/win/backend.rs", "fn draw_tab_bar_icons_layout", "\"Direct2D tab bar rasteriser (TabBarLayout, with per-tab icons) — no surface attached yet\""),
-    ("src/win/backend.rs", "fn draw_activity_bar", "\"Direct2D activity bar rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn status_bar_layout", "\"DirectWrite status bar layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn tab_bar_layout_icons", "\"DirectWrite tab bar layout (with per-tab icons) — no surface attached yet\""),
-    ("src/win/backend.rs", "fn resolve_tab_bar_layout_icons", "\"DirectWrite tab bar layout (TabBarLayout, with per-tab icons) — no surface attached yet\""),
-    ("src/win/backend.rs", "fn draw_terminal", "\"Direct2D terminal cell grid rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_terminal_divider", "\"Direct2D terminal split divider rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_text_display", "\"Direct2D text display rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_command_line", "\"Direct2D command line rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_text_input", "\"Direct2D text input rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_tooltip_with_chrome", "\"Direct2D tooltip rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_context_menu", "\"Direct2D context menu rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_dialog", "\"Direct2D dialog rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_multi_section_view", "\"Direct2D MSV rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn form_layout", "\"DirectWrite form layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_editor", "\"Direct2D editor rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_message_list", "\"Direct2D message list rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_rich_text_popup", "\"Direct2D rich text popup rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_find_replace", "\"Direct2D find/replace rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_completions", "\"Direct2D completions rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_scrollbar", "\"Direct2D scrollbar rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_drop_overlay", "\"Direct2D drop overlay rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_menu_bar", "\"Direct2D menu bar rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn menu_bar_layout", "\"DirectWrite menu bar layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_split", "\"Direct2D split rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_split_tree", "\"Direct2D split-tree rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_board", "\"Direct2D board rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_minimap", "\"Direct2D minimap rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_image", "\"Direct2D image rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_panel", "\"Direct2D panel rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn panel_layout", "\"DirectWrite panel layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_toast_overlay", "\"Direct2D toast stack rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn toast_stack_layout", "\"DirectWrite toast stack layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_pipeline_view", "\"Direct2D pipeline view rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_progress", "\"Direct2D progress bar rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_spinner", "\"Direct2D spinner rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn spinner_layout", "\"DirectWrite spinner layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_command_center", "\"Direct2D command center rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_toolbar_with_options", "\"Direct2D toolbar rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn toolbar_layout", "\"DirectWrite toolbar layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_sidebar_panel_interactive", "\"Direct2D sidebar-panel rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn sidebar_panel_layout", "\"DirectWrite sidebar-panel layout (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_diff_view", "\"Direct2D DiffView rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn draw_chart", "\"Direct2D chart rasteriser (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn surface_fill_rect", "\"Direct2D fill_rect (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn surface_stroke_rect", "\"Direct2D stroke_rect (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn surface_draw_text_run_styled", "\"DirectWrite draw_text_styled (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn surface_draw_line", "\"Direct2D draw_line (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn surface_push_clip", "\"Direct2D push_clip (no surface attached yet)\""),
-    ("src/win/backend.rs", "fn surface_pop_clip", "\"Direct2D pop_clip (no surface attached yet)\""),
+    (
+        "src/win/backend.rs",
+        "fn draw_text_display",
+        "\"Direct2D text display rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_command_line",
+        "\"Direct2D command line rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_text_input",
+        "\"Direct2D text input rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_tooltip_with_chrome",
+        "\"Direct2D tooltip rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_dialog",
+        "\"Direct2D dialog rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_rich_text_popup",
+        "\"Direct2D rich text popup rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_completions",
+        "\"Direct2D completions rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn draw_toast_overlay",
+        "\"Direct2D toast stack rasteriser (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn toast_stack_layout",
+        "\"DirectWrite toast stack layout (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn surface_fill_rect",
+        "\"Direct2D fill_rect (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn surface_stroke_rect",
+        "\"Direct2D stroke_rect (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn surface_draw_text_run_styled",
+        "\"DirectWrite draw_text_styled (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn surface_draw_line",
+        "\"Direct2D draw_line (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn surface_push_clip",
+        "\"Direct2D push_clip (no surface attached yet)\"",
+    ),
+    (
+        "src/win/backend.rs",
+        "fn surface_pop_clip",
+        "\"Direct2D pop_clip (no surface attached yet)\"",
+    ),
 ];
 
 /// Every attribute-bearing [`Expr`] variant, mapped to its `attrs` field.
@@ -509,9 +528,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn scan_file(path: &Path, native_os: Option<&str>) -> Vec<Finding> {
-    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let file = syn::parse_file(&src)
-        .unwrap_or_else(|e| panic!("{}: failed to parse as Rust: {e}", path.display()));
+    let file = parse_rust_file(path);
     let mut walker = Walker {
         file: path,
         native_os,
@@ -521,24 +538,6 @@ fn scan_file(path: &Path, native_os: Option<&str>) -> Vec<Finding> {
     };
     walker.visit_file(&file);
     walker.findings
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    if !dir.exists() {
-        return;
-    }
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.unwrap().path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
 }
 
 /// Scan every `.rs` file under each entry of [`BACKENDS`] and return
@@ -690,7 +689,7 @@ mod self_test {
 
     #[test]
     fn sibling_statement_cfg_does_not_gate_the_next_statement() {
-        // WinBackend::draw_minimap's shape: a sibling `#[cfg(...)]` on one
+        // A Win `draw_*` method's shape: a sibling `#[cfg(...)]` on one
         // statement does not gate the next statement.
         let src = r#"
             impl Backend for WinBackend {
@@ -715,7 +714,7 @@ mod self_test {
 
     #[test]
     fn cfg_on_enclosing_block_gates_everything_inside_it() {
-        // The `minimap_layout`/`list_layout`/… shape: the WHOLE `{ }` arm
+        // The layout-query shape: the WHOLE `{ }` arm
         // carries the cfg, so a todo!() with no attrs of its own, nested
         // inside it, is still excluded from a native build.
         let src = r#"

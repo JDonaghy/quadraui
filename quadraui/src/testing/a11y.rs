@@ -50,7 +50,7 @@ use crate::a11y::{
     A11yTreeBuilder, A11yTreeNode, A11yUpdate,
 };
 use crate::event::UiEvent;
-use crate::focus::FocusManager;
+use crate::focus::FocusTree;
 use crate::frame::{OwnedFrame, ScreenLayout, Surface};
 use crate::WidgetId;
 
@@ -63,7 +63,7 @@ use crate::WidgetId;
 pub struct A11yScenario {
     layout: ScreenLayout,
     overrides: Vec<(usize, A11yInfo)>,
-    focus: FocusManager,
+    focus: FocusTree,
     builder: A11yTreeBuilder,
 }
 
@@ -153,7 +153,7 @@ impl A11yScenario {
 
     /// Sets (or clears) keyboard focus.
     pub fn set_focus(&mut self, id: Option<WidgetId>) {
-        self.focus.set_focus(id);
+        self.focus.set_focus(id.map(|id| (id, None)));
     }
 
     /// The frame this scenario captures, with any
@@ -295,10 +295,12 @@ impl fmt::Display for A11ySnapshot {
 mod tests {
     use super::*;
     use crate::a11y::{frame_to_tree, A11yNodeId};
+    use crate::primitives::cell_grid::{Cell, CellGrid, CellGridEvent};
     use crate::primitives::list::{ListItem, ListView};
     use crate::primitives::toolbar::{Toolbar, ToolbarButton};
     use crate::types::{Decoration, StyledText};
     use crate::Rect;
+    use std::collections::BTreeMap;
 
     fn list(id: &str, title: &str, items: &[&str], selected: usize) -> ListView {
         ListView {
@@ -315,18 +317,21 @@ mod tests {
                 .collect(),
             selected_idx: selected,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
     fn list_surface(id: &str, title: &str, items: &[&str], selected: usize) -> Surface {
-        Surface::List {
+        Surface::Widget {
             rect: Rect::new(0.0, 1.0, 30.0, 11.0),
-            list: list(id, title, items, selected),
+            widget: Box::new(list(id, title, items, selected)),
         }
     }
 
@@ -349,11 +354,9 @@ mod tests {
             ToolbarButton::Separator,
             button("stop", "Stop"),
         ]);
-        Surface::Toolbar {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 1.0),
-            bar,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(bar),
         }
     }
 
@@ -382,7 +385,7 @@ window \"quadraui\" [focused]
         let scenario =
             A11yScenario::new().with_surface(list_surface("files", "Files", &["a.rs"], 0));
         let snapshot = scenario.snapshot();
-        let direct = frame_to_tree(&scenario.frame(), &FocusManager::new());
+        let direct = frame_to_tree(&scenario.frame(), &FocusTree::new());
         assert_eq!(snapshot.text(), direct.to_snapshot());
         assert_eq!(snapshot.to_string(), direct.to_snapshot());
     }
@@ -513,6 +516,68 @@ window \"quadraui\" [focused]
             vec![UiEvent::List(
                 WidgetId::new("files"),
                 crate::primitives::list::ListViewEvent::ItemActivated { idx: 1 }
+            )]
+        );
+    }
+
+    /// A 2×2 `CellGrid` with no frozen panes or scroll — small enough
+    /// that a windowed position's absolute index is just itself.
+    fn cell_grid_surface(id: &str) -> Surface {
+        let row = |label: &str| {
+            (0..2)
+                .map(|c| Cell::plain(format!("{label}{c}")))
+                .collect::<Vec<_>>()
+        };
+        let grid = CellGrid {
+            id: WidgetId::new(id),
+            row_count: 2,
+            col_count: 2,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            row_scroll: 0,
+            col_scroll: 0,
+            default_row_height: 1.0,
+            default_col_width: 4.0,
+            row_heights: BTreeMap::new(),
+            col_widths: BTreeMap::new(),
+            show_row_headers: true,
+            show_col_headers: true,
+            row_labels: BTreeMap::new(),
+            col_labels: BTreeMap::new(),
+            cursor: (0, 0),
+            selection_anchor: None,
+            cells: vec![row("r0"), row("r1")],
+            loaded_row_start: 0,
+            loaded_col_start: 0,
+            has_focus: true,
+            show_scrollbar: false,
+            editing: None,
+            column_separators: false,
+            striped: false,
+        };
+        Surface::Widget {
+            rect: Rect::new(0.0, 1.0, 30.0, 11.0),
+            widget: Box::new(grid),
+        }
+    }
+
+    #[test]
+    fn dispatch_action_routes_a_cell_grid_click_to_a_cursor_moved_event() {
+        let snapshot = A11yScenario::new()
+            .with_surface(cell_grid_surface("sheet"))
+            .snapshot();
+        let cell = snapshot
+            .find("r11")
+            .expect("cell (1, 1)'s own node, labelled with its text")
+            .id;
+
+        let events = snapshot.dispatch_action(cell, A11yAction::Click, None);
+
+        assert_eq!(
+            events,
+            vec![UiEvent::CellGrid(
+                WidgetId::new("sheet"),
+                CellGridEvent::CursorMoved { row: 1, col: 1 }
             )]
         );
     }

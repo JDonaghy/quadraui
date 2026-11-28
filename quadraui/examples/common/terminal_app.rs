@@ -32,7 +32,7 @@
 
 use quadraui::terminal_engine::{default_shell, TerminalMouseKind, TerminalSession};
 use quadraui::{
-    AppLogic, Backend, ButtonMask, Color, InteractionState, Key, Modifiers, MouseButton, NamedKey,
+    AppLogic, Backend, ButtonMask, Color, DrawsPrimitives, Key, Modifiers, MouseButton, NamedKey,
     Reaction, Rect, ScrollDelta, StatusBar, StatusBarSegment, UiEvent, Viewport, WidgetId,
 };
 
@@ -163,7 +163,7 @@ impl TerminalApp {
             }],
             right_segments: vec![],
         };
-        backend.draw_status_bar_interactive(footer_rect, &bar, &InteractionState::new());
+        backend.draw_dyn(footer_rect, &bar, &());
     }
 
     // ── Scrollbar drag helper ─────────────────────────────────────────────────
@@ -227,7 +227,7 @@ impl AppLogic for TerminalApp {
                 None
             };
             let snapshot = sess.to_terminal(WidgetId::new("terminal:0"), sb);
-            backend.draw_terminal(rect, &snapshot);
+            backend.draw_dyn(rect, &snapshot, &());
         } else {
             // No session — show an error in the status bar.
             let msg = if self.error_msg.is_empty() {
@@ -248,7 +248,7 @@ impl AppLogic for TerminalApp {
             };
             let line_h = backend.line_height().max(1.0);
             let bar_rect = Rect::new(0.0, (rect.height - line_h).max(0.0), rect.width, line_h);
-            backend.draw_status_bar_interactive(bar_rect, &bar, &InteractionState::new());
+            backend.draw_dyn(bar_rect, &bar, &());
         }
 
         self.render_footer(backend, vp);

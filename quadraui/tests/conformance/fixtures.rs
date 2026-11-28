@@ -23,6 +23,12 @@ use super::runner::{DriverFactory, DynDriver};
 /// would otherwise only surface as a mysterious "unknown fixture" row in
 /// the matrix.
 pub const FIXTURES: &[&str] = &[
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     "data_table_app",
     "dialog_table_demo",
     "file_dialog_demo",
@@ -32,7 +38,6 @@ pub const FIXTURES: &[&str] = &[
     "mini_app",
     "modal_occlusion_demo",
     "palette_dual_mode_app",
-    "panel_app",
     "pipeline_app",
     "shell_app",
     "split_app",
@@ -52,6 +57,12 @@ pub fn build<F: DriverFactory>(
     viewport: LogicalViewport,
 ) -> Option<Box<dyn DynDriver>> {
     Some(match fixture {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "tui",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
         "data_table_app" => F::make(common::data_table_app::DataTableApp::new(), viewport),
         "dialog_table_demo" => F::make(common::dialog_table_demo::DialogTableDemo::new(), viewport),
         "file_dialog_demo" => F::make(common::file_dialog_demo::FileDialogDemo::new(), viewport),
@@ -67,8 +78,13 @@ pub fn build<F: DriverFactory>(
             common::palette_dual_mode_app::PaletteDualModeApp::new(),
             viewport,
         ),
-        "panel_app" => F::make(common::panel_app::PanelApp::new(), viewport),
         "pipeline_app" => F::make(common::pipeline_app::PipelineApp::new(), viewport),
+        #[cfg(any(
+            feature = "gtk",
+            feature = "tui",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
         "shell_app" => F::make(common::shell_app::ShellApp::new(), viewport),
         "split_app" => F::make(common::split_app::SplitApp::new(), viewport),
         "status_bar_priority_demo" => F::make(

@@ -3,8 +3,8 @@
 //!
 //! On macOS, `MacBackend`'s own `PaintSurface` implementation is the
 //! default surface every non-editor-class primitive paints through —
-//! DataTable, Form, Toast, Panel, Tooltip, Palette, Progress, and Spinner
-//! among them. This file paints each of those eight primitives twice,
+//! DataTable, Form, Toast, Tooltip, Palette, Progress, and Spinner
+//! among them. This file paints each of those seven primitives twice,
 //! with the chrome/editor font sizes swapped between runs, and asserts
 //! the painted text run tracks `chrome_font`'s size every time, proving
 //! the primitive paints in [`quadraui::FontRole::Chrome`] regardless of
@@ -15,7 +15,7 @@
 //! `Terminal` and `DiffView` each paint through `EditorSurface`, the
 //! dedicated adapter that opts them back into `current_font` — so
 //! `draw_text_display_paints_in_editor_font`,
-//! `draw_terminal_paints_in_editor_font` and
+//! `terminal_paints_in_editor_font` and
 //! `draw_diff_view_paints_in_editor_font` run the same paired-run probe
 //! with the assertion flipped, proving each call site tracks the
 //! *editor* font's size regardless of what chrome is set to. Each is
@@ -34,7 +34,7 @@
 //! `mac_backend_paint_surface_draw_text_run_with_role_uses_the_requested_fonts_size`
 //! test uses exactly that for the explicit-role entry point, because the
 //! only thing it paints *is* a glyph. It is the wrong oracle for a whole
-//! primitive: a `Panel`, `ProgressBar` or `DataTable` fills a background,
+//! primitive: a `ProgressBar` or `DataTable` fills a background,
 //! strokes a border and paints a filled track, all of which are ink and
 //! none of which depend on the font. Those font-independent pixels swamp
 //! the few hundred belonging to the label, so the ratio between two font
@@ -64,6 +64,7 @@
 #![cfg(all(feature = "macos", target_os = "macos"))]
 
 use quadraui::macos::testing::MacDriver;
+use quadraui::DrawsPrimitives;
 use quadraui::{
     AppLogic, Backend, Color, Column, ColumnAlign, ColumnWidth, DataRow, DataTable, Decoration,
     DiffEditability, DiffHunk, DiffMode, DiffPane, DiffRow, DiffRowKind, DiffView, FieldKind, Form,
@@ -71,10 +72,6 @@ use quadraui::{
     Terminal, TerminalCell, TerminalCursorShape, TextDisplay, TextDisplayLine, Toast, ToastCorner,
     ToastOverlay, ToastSeverity, Tooltip, TooltipMeasure, TooltipPlacement, UiEvent, WidgetId,
 };
-// `Panel` is `#[deprecated]`; imported separately so the allow stays
-// scoped to the one chrome-font paint case below.
-#[allow(deprecated)]
-use quadraui::Panel;
 
 const W: u32 = 640;
 const H: u32 = 400;
@@ -240,13 +237,14 @@ fn draw_text_display_paints_in_editor_font() {
                 timestamp: None,
             }],
             scroll_offset: 0,
+            items_window: None,
             auto_scroll: true,
             max_lines: 0,
             has_focus: false,
             title: None,
             show_scrollbar: false,
         };
-        b.draw_text_display(area, &td);
+        b.draw_dyn(area, &td, &());
     });
 }
 
@@ -255,9 +253,9 @@ fn draw_text_display_paints_in_editor_font() {
 /// defaults to chrome. One run per cell, so the needle is one glyph —
 /// see this file's module doc.
 #[test]
-fn draw_terminal_paints_in_editor_font() {
+fn terminal_paints_in_editor_font() {
     const CELL: &str = "Z";
-    assert_run_paints_in_editor_font("draw_terminal", CELL, |b, area| {
+    assert_run_paints_in_editor_font("Terminal", CELL, |b, area| {
         let mut term = Terminal::default();
         term.id = id("terminal");
         term.cells = vec![vec![TerminalCell {
@@ -275,7 +273,7 @@ fn draw_terminal_paints_in_editor_font() {
             is_find_match: false,
             is_find_active: false,
         }]];
-        b.draw_terminal(area, &term);
+        quadraui::DrawsPrimitives::draw_primitive(b, area, &term);
     });
 }
 
@@ -284,7 +282,7 @@ fn draw_terminal_paints_in_editor_font() {
 /// stop lining up with the editor the diff was opened from.
 #[test]
 fn draw_diff_view_paints_in_editor_font() {
-    assert_paints_in_editor_font("draw_diff_view", |b, area| {
+    assert_paints_in_editor_font("DiffView", |b, area| {
         let view = DiffView {
             id: id("diff-view"),
             left: LABEL.to_string(),
@@ -306,14 +304,16 @@ fn draw_diff_view_paints_in_editor_font() {
             focused_pane: DiffPane::Left,
             has_focus: false,
         };
-        let _ = b.draw_diff_view(area, &view);
+        let _ = b.draw_primitive(area, &view);
     });
 }
 
 #[test]
 fn draw_data_table_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_data_table", |b, area| {
+    assert_paints_in_chrome_font("DataTable", |b, area| {
         let table = DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: id("data-table"),
             columns: vec![Column {
                 title: "col".to_string(),
@@ -326,6 +326,8 @@ fn draw_data_table_paints_in_chrome_font() {
             }],
             selected_idx: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -334,8 +336,10 @@ fn draw_data_table_paints_in_chrome_font() {
             column_overrides: vec![],
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         };
-        let _ = b.draw_data_table(area, &table, None);
+        let _ = b.draw_primitive(area, &table);
     });
 }
 
@@ -371,7 +375,7 @@ fn draw_form_paints_in_chrome_font() {
             min_control_width: None,
             spacing: Default::default(),
         };
-        b.draw_form(area, &form);
+        quadraui::DrawsPrimitives::draw_dyn(b, area, &form, &());
     });
 }
 
@@ -391,22 +395,7 @@ fn draw_toast_overlay_paints_in_chrome_font() {
             }],
             focus: None,
         };
-        let _ = b.draw_toast_overlay(area, &stack);
-    });
-}
-
-#[test]
-#[allow(deprecated)] // constructs the deprecated `Panel`
-fn draw_panel_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_panel", |b, area| {
-        let panel = Panel {
-            id: id("panel"),
-            title: Some(StyledText::plain(LABEL)),
-            actions: vec![],
-            accent: None,
-            collapsed: false,
-        };
-        let _ = b.draw_panel(area, &panel);
+        b.draw_dyn(area, &stack, &());
     });
 }
 
@@ -420,7 +409,7 @@ fn draw_tooltip_paints_in_chrome_font() {
         tooltip.placement = TooltipPlacement::Bottom;
         let measure = TooltipMeasure::new(cw * 9.0, lh * 3.0);
         let layout = tooltip.layout(anchor, area, measure, lh);
-        b.draw_tooltip(&tooltip, &layout);
+        b.draw_dyn(layout.bounds, &tooltip, &());
     });
 }
 
@@ -439,13 +428,13 @@ fn draw_palette_paints_in_chrome_font() {
             expandable: false,
             expanded: false,
         }];
-        b.draw_palette(area, &palette);
+        quadraui::DrawsPrimitives::draw_dyn(b, area, &palette, &());
     });
 }
 
 #[test]
-fn draw_progress_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_progress", |b, area| {
+fn progress_paints_in_chrome_font() {
+    assert_paints_in_chrome_font("draw_dyn(ProgressBar)", |b, area| {
         let bar = ProgressBar {
             id: id("progress"),
             label: LABEL.to_string(),
@@ -454,19 +443,19 @@ fn draw_progress_paints_in_chrome_font() {
             cancellable: false,
             accent: None,
         };
-        let _ = b.draw_progress(area, &bar);
+        let _ = quadraui::DrawsPrimitives::draw_dyn(b, area, &bar, &());
     });
 }
 
 #[test]
-fn draw_spinner_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_spinner", |b, area| {
+fn spinner_paints_in_chrome_font() {
+    assert_paints_in_chrome_font("draw_dyn(Spinner)", |b, area| {
         let spinner = Spinner {
             id: id("spinner"),
             label: LABEL.to_string(),
             frame_idx: 0,
             accent: None,
         };
-        let _ = b.draw_spinner(area, &spinner);
+        let _ = quadraui::DrawsPrimitives::draw_dyn(b, area, &spinner, &());
     });
 }

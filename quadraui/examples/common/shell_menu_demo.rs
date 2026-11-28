@@ -1,14 +1,14 @@
-//! Backend-agnostic app code for the shell + `MenuSystem` regression demo
+//! Backend-agnostic app code for the shell + `AppMenu` regression demo
 //! ([`tui_shell_menu`] / [`gtk_shell_menu`]).
 //!
-//! When an app-level modal visually overlaps `AppShell` chrome (activity bar,
+//! When an app-level modal visually overlaps `ShellView` chrome (activity bar,
 //! sidebar, dividers, bottom-panel grip), it must still receive its `MouseDown`:
 //! the chrome must not swallow it via pure position-based hit-testing just
 //! because the click's on-screen coordinates land inside a chrome region.
 //!
 //! The menu bar lives in the shell's title-bar band (`ShellConfig::
 //! with_title_bar`) — a plain click on "File" reaches the app normally,
-//! since `AppShell::handle` doesn't intercept title-bar clicks. But the
+//! since `ShellView::handle_event` doesn't intercept title-bar clicks. But the
 //! "File" menu's *dropdown* opens directly below the bar, at the same x
 //! as the leftmost bar item — which puts it squarely over the activity
 //! bar strip underneath. Clicking a dropdown item whose position falls
@@ -22,40 +22,46 @@
 //! - click an activity bar icon  switches panels (when no dropdown is open)
 //! - q / Esc                     quit (when no dropdown is open)
 
-use quadraui::compose::app_shell::{AppShellEvent, AppShellLayout, PanelDefinition};
+use quadraui::compose::app_shell::{PanelDefinition, ShellEvent, ShellLayout};
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, Color, ContextMenuItem, InteractionState, Key, MenuDef, MenuEvent, MenuSystem,
+    AppMenu, AppMenuEvent, AppMenuState, Backend, Color, ContextMenuItem, Handled, Key, MenuDef,
     NamedKey, Reaction, Rect, ShellApp as ShellAppTrait, ShellConfig, ShellContext, StatusBar,
     StatusBarSegment, StyledText, UiEvent, WidgetId,
 };
 
 pub struct ShellMenuDemo {
-    menu_system: MenuSystem,
+    menu: AppMenu,
+    menu_state: AppMenuState,
     last_action: String,
 }
 
 impl ShellMenuDemo {
     pub fn new() -> Self {
         Self {
-            menu_system: MenuSystem::new(vec![
-                MenuDef {
-                    id: WidgetId::new("file"),
-                    label: "&File".into(),
-                    disabled: false,
-                    items: vec![
-                        action("new", "New File"),
-                        action("open", "Open File"),
-                        separator(),
-                        action("quit", "Quit"),
-                    ],
-                },
-                MenuDef {
-                    id: WidgetId::new("edit"),
-                    label: "&Edit".into(),
-                    disabled: false,
-                    items: vec![action("undo", "Undo"), action("redo", "Redo")],
-                },
-            ]),
+            menu: AppMenu::new(
+                WidgetId::new("menu-bar"),
+                vec![
+                    MenuDef {
+                        id: WidgetId::new("file"),
+                        label: "&File".into(),
+                        disabled: false,
+                        items: vec![
+                            action("new", "New File"),
+                            action("open", "Open File"),
+                            separator(),
+                            action("quit", "Quit"),
+                        ],
+                    },
+                    MenuDef {
+                        id: WidgetId::new("edit"),
+                        label: "&Edit".into(),
+                        disabled: false,
+                        items: vec![action("undo", "Undo"), action("redo", "Redo")],
+                    },
+                ],
+            ),
+            menu_state: AppMenuState::default(),
             last_action: "click File, then click an item over the activity bar".into(),
         }
     }
@@ -78,7 +84,7 @@ impl ShellMenuDemo {
                 },
             ],
         )
-        // A title-bar band to host the menu bar. `AppShell::handle` doesn't
+        // A title-bar band to host the menu bar. `ShellView::handle_event` doesn't
         // intercept title-bar clicks, so opening the menu always reaches
         // the app — it's the dropdown *below* it, anchored at the same x
         // as the "File" bar item, that overlaps the activity bar strip
@@ -94,9 +100,9 @@ impl Default for ShellMenuDemo {
 }
 
 impl ShellAppTrait for ShellMenuDemo {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         if let Some(bar_rect) = layout.title_bar_bounds {
-            self.menu_system.render(backend, bar_rect);
+            self.menu.render(backend, bar_rect);
         }
 
         let lh = backend.line_height();
@@ -117,7 +123,7 @@ impl ShellAppTrait for ShellMenuDemo {
             layout.main_content_bounds.width,
             lh.min(layout.main_content_bounds.height),
         );
-        let _ = backend.draw_status_bar_interactive(status_rect, &status, &InteractionState::new());
+        let _ = backend.draw_dyn(status_rect, &status, &());
     }
 
     fn handle(
@@ -130,16 +136,18 @@ impl ShellAppTrait for ShellMenuDemo {
             return Reaction::Continue;
         };
 
-        match self.menu_system.handle(&event, backend, bar_rect) {
-            MenuEvent::Activated(id) => {
+        match self
+            .menu
+            .handle_ui_event(&mut self.menu_state, &event, backend, bar_rect)
+        {
+            Handled::Event(AppMenuEvent::Activated(id)) => {
                 self.last_action = format!("activated: {}", id.as_str());
                 if id.as_str() == "quit" {
                     return Reaction::Exit;
                 }
                 Reaction::Redraw
             }
-            MenuEvent::StateChanged | MenuEvent::Consumed => Reaction::Redraw,
-            MenuEvent::Ignored => match event {
+            Handled::Ignored => match event {
                 UiEvent::KeyPressed {
                     key: Key::Char('q'),
                     ..
@@ -151,15 +159,16 @@ impl ShellAppTrait for ShellMenuDemo {
                 UiEvent::WindowResized { .. } => Reaction::Redraw,
                 _ => Reaction::Continue,
             },
+            _ => Reaction::Redraw,
         }
     }
 
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         match event {
-            AppShellEvent::PanelChanged { panel_id } => {
+            ShellEvent::PanelChanged { panel_id } => {
                 self.last_action = format!("Panel: {}", panel_id.as_str());
             }
-            AppShellEvent::SidebarHidden => {
+            ShellEvent::SidebarHidden => {
                 self.last_action = "Sidebar hidden".into();
             }
             _ => {}

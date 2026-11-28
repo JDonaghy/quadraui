@@ -163,15 +163,16 @@
 //!
 //! Any assertion failure is printed to stderr (`win32::run_smoke_check`
 //! is exempted from the crate-wide `print_stderr` deny for the same
-//! reason `gtk::run`'s equivalent is) and flips [`run`]'s
-//! [`std::process::ExitCode`] to [`std::process::ExitCode::FAILURE`].
-//! Disabled (zero runtime cost — no timer is ever armed) unless
-//! `QUADRAUI_WIN_SMOKE_MS` is set.
+//! reason `gtk::run`'s equivalent is) and flips [`run`]'s return value to
+//! `Err(`[`crate::RunError::Code`]`(1))`. Disabled (zero runtime cost —
+//! no timer is ever armed) unless `QUADRAUI_WIN_SMOKE_MS` is set.
 
 use crate::backend::Backend;
 use crate::event::{Point, Viewport};
 use crate::primitives::image::ImageSource;
 use crate::runner::AppLogic;
+#[cfg(feature = "control")]
+use crate::runner::Reaction;
 // `EventOutcome` — what the caller should do after `dispatch_event`
 // handles one event — is defined once in `crate::runtime` and shared by
 // every backend runner; re-exported (not just imported)
@@ -211,7 +212,7 @@ use crate::{ButtonMask, Modifiers, MouseButton, UiEvent};
 ///
 /// Not `target_os`-gated: none of `WinBackend`'s `PreprocessBackend`
 /// methods touch Direct2D/Win32 directly (they read plain `Option`/`Vec`
-/// fields populated by `register_accelerator`/`draw_activity_bar`, or
+/// fields populated by `register_accelerator`/`end_frame`, or
 /// forward to `dispatch::DoubleClickDetector`/`text_selection`, neither
 /// of which has a WinAPI dependency), so this compiles and behaves
 /// identically on every host — same "compiles everywhere" posture as
@@ -287,6 +288,42 @@ pub(crate) fn dispatch_event<A: AppLogic>(
             );
             EventOutcome::Continue
         }
+    }
+}
+
+/// The dispatch callback [`control::ControlPort::service`] runs for every
+/// [`UiEvent`] a `ControlRequest` synthesizes — the same funnel real
+/// Win32 input goes through via [`dispatch_event`]. This is what makes a
+/// [`ControlHandle::act`]/`key`/`type_text` call behave like real input
+/// on Win-GUI — Tab focus cycling, declared accelerators, Ctrl-C/Ctrl-V/
+/// Ctrl-A — instead of a direct `AppLogic::handle` call that bypasses
+/// all of it, mirroring `gtk::run::control_dispatch`'s and
+/// `macos::run::control_dispatch`'s identical contract (see
+/// `quadraui::control`'s module doc).
+///
+/// Mouse routing (`route_mouse_down`/`route_mouse_move`/`route_mouse_up`,
+/// above) stays out of this funnel on purpose: no `ControlRequest`
+/// variant synthesizes a raw `MouseDown`/`MouseMoved`/`MouseUp` that
+/// would need it (`Key`/`Type` synthesize `KeyPressed`/`CharTyped`;
+/// `Act`'s routed events are already app-level, via
+/// `crate::a11y::route_action`) — mirrors `macos::run::control_dispatch`'s
+/// identical reasoning.
+///
+/// Not itself `#[cfg(target_os = "windows")]`: same "compiles everywhere"
+/// posture as [`dispatch_event`] — `win::testing`'s `WinDriver::service_control`
+/// calls this on every host whenever the `control` feature is on, so it is
+/// genuinely used (not just type-checked) outside `target_os = "windows"` too.
+#[cfg(feature = "control")]
+pub(crate) fn control_dispatch<A: AppLogic>(
+    event: UiEvent,
+    app: &mut A,
+    backend: &mut WinBackend,
+) -> Reaction {
+    match dispatch_event(event, backend, app) {
+        EventOutcome::Continue => Reaction::Continue,
+        EventOutcome::Redraw => Reaction::Redraw,
+        EventOutcome::RedrawAfter(d) => Reaction::RedrawAfter(d),
+        EventOutcome::Exit => Reaction::Exit,
     }
 }
 
@@ -451,9 +488,8 @@ pub(crate) fn route_mouse_up<A: AppLogic>(
 /// `drawRect:`). A caught panic skips the rest of this frame — no focus
 /// ring, no selection highlight, both of which read state a panicking
 /// `render` may have left inconsistent — but `backend.end_frame()` below
-/// still always runs, so the `BeginDraw`/`EndDraw` bracket
-/// `backend.begin_frame` opened above stays balanced for the next
-/// `WM_PAINT` regardless of whether this one panicked.
+/// still always runs, so the `BeginDraw`/`EndDraw` bracket stays
+/// balanced for the next `WM_PAINT` whether or not this one panicked.
 #[allow(dead_code)]
 pub(crate) fn render_frame<A: AppLogic>(backend: &mut WinBackend, app: &A, viewport: Viewport) {
     backend.begin_frame(viewport);
@@ -483,6 +519,8 @@ pub(crate) fn render_frame<A: AppLogic>(backend: &mut WinBackend, app: &A, viewp
     // `apply_selection_highlight(buf)` call, both made at this same point
     // in the frame.
     backend.apply_selection_highlight();
+    // Open popups paint above the frame, the ring and the highlight.
+    crate::popup::paint_open_popups_caught(&mut *backend);
     backend.end_frame();
 }
 
@@ -846,6 +884,8 @@ mod win32 {
     };
 
     use crate::backend::Backend;
+    #[cfg(feature = "control")]
+    use crate::control::{self, ControlHandle, ControlPort};
     use crate::desktop::{
         smoke_clipboard_round_trip_ok, smoke_size_ok, ModalPumpDepth, ModalPumpGuard, SmokeConfig,
     };
@@ -880,7 +920,7 @@ mod win32 {
         dpi_scale_from_wparam, is_repeat_from_lparam, point_from_lparam, size_from_lparam,
         wheel_delta_from_wparam,
     };
-    use crate::{ButtonMask, Key, Modifiers};
+    use crate::{BackendError, ButtonMask, Key, Modifiers, RunError};
 
     use super::RunConfig;
 
@@ -1215,7 +1255,7 @@ mod win32 {
     pub(super) fn run<A: AppLogic + 'static>(
         app: A,
         config: super::RunConfig,
-    ) -> std::process::ExitCode {
+    ) -> Result<(), RunError> {
         // DPI scale factor plumbed to Viewport::scale. Without
         // per-monitor-v2 awareness, Windows silently bitmap-scales the
         // whole window on HiDPI displays and `GetDpiForWindow` always
@@ -1262,7 +1302,7 @@ mod win32 {
         // (dropped unused) or opening a `WNDCLASSEXW` of its own.
         if config.single_instance && !is_primary_instance(&config.title) {
             forward_argv_to_existing_instance(&config.title);
-            return std::process::ExitCode::SUCCESS;
+            return Ok(());
         }
 
         // SAFETY: `run_inner`'s contract (its `# Safety` doc above) is
@@ -1281,18 +1321,21 @@ mod win32 {
             // smoke mode" section. Always `true` when smoke mode is off.
             Ok(smoke_ok) => {
                 if smoke_ok {
-                    std::process::ExitCode::SUCCESS
+                    Ok(())
                 } else {
-                    std::process::ExitCode::FAILURE
+                    Err(RunError::Code(1))
                 }
             }
-            Err(_) => {
-                // `Backend`'s frame/window lifecycle has no error
-                // channel and this crate denies `clippy::print_stderr`
-                // crate-wide, so the `windows::core::Error`'s message
-                // has nowhere to go beyond the process exit code.
-                std::process::ExitCode::FAILURE
-            }
+            // `windows::core::Error` already carries an HRESULT plus a
+            // human-readable message, folded into
+            // `BackendError::PlatformFailure`'s `context` the same way
+            // every other Win32 call site in this backend does (see
+            // `win::backend`'s `SetWindowPos`/`GetWindowRect` call sites)
+            // so the cause survives into the caller's `RunError` instead
+            // of being summarized away into a bare exit code.
+            Err(e) => Err(RunError::Backend(BackendError::PlatformFailure {
+                context: format!("win::run: {e}"),
+            })),
         }
     }
 
@@ -1745,6 +1788,21 @@ mod win32 {
         /// [`StepOutcome::Exited`] instead of touching the dangling
         /// pointer again.
         finished: bool,
+        /// Backend-neutral waker [`Self::attach_control`] hands to
+        /// [`control::channel`], captured in [`Self::new_with`] while
+        /// `state_ptr` is still provably live rather than re-derived from
+        /// it later — the same shape
+        /// [`crate::macos::run::MacRunner`]'s `_boot.waker` field uses.
+        /// Cloning an `Arc` is cheap enough to pay even when no caller
+        /// ever attaches a control channel.
+        #[cfg(feature = "control")]
+        waker: std::sync::Arc<dyn Fn(crate::UserPayload) + Send + Sync>,
+        /// See [`Self::attach_control`]. `None` until a caller opts in —
+        /// most apps never do, so this stays a plain `Option` rather than
+        /// an always-constructed channel nobody drains. Drained once per
+        /// [`Self::run_one`] iteration by `service_control`, above.
+        #[cfg(feature = "control")]
+        control: Option<ControlPort>,
     }
 
     impl<A: AppLogic + 'static> WinRunner<A> {
@@ -1768,12 +1826,64 @@ mod win32 {
             // (documented above) unchanged to `create_window`.
             let created = unsafe { create_window(app, &config.title, config.app_icon.as_ref())? };
             let (hwnd, state_ptr, smoke_failed) = created;
+            // Capture the waker now, while `state_ptr` is provably live
+            // (it was just returned by `create_window` above) — see
+            // `Self::waker`'s doc for why `attach_control` does not
+            // re-derive this from `state_ptr` itself.
+            #[cfg(feature = "control")]
+            let waker = {
+                // SAFETY: `state_ptr` was just produced by `create_window`
+                // on this same line and has not been freed or otherwise
+                // invalidated yet.
+                let ws: &WindowState<A> = unsafe { &*state_ptr };
+                ws.state.borrow().backend.waker()
+            };
             Ok(Self {
                 hwnd,
                 state_ptr,
                 smoke_failed,
                 finished: false,
+                #[cfg(feature = "control")]
+                waker,
+                #[cfg(feature = "control")]
+                control: None,
             })
+        }
+
+        /// Attach a backend-neutral control channel (see
+        /// [`crate::control`]'s module doc) to this runner, returning the
+        /// cloneable [`ControlHandle`] a thread that does not own this
+        /// event loop uses to drive it — snapshot the current
+        /// [`crate::A11yTree`], route an assistive-technology-style
+        /// action against it, or synthesize key input through the same
+        /// pipeline real keyboard input goes through (see
+        /// [`super::control_dispatch`]'s doc). Serviced once per
+        /// [`Self::step`]/[`Self::pump`] call, in [`Self::run_one`] — the
+        /// Win-GUI counterpart of
+        /// [`crate::tui::run::TuiRunner::attach_control`]/
+        /// [`crate::gtk::run::GtkRunner::attach_control`]/
+        /// [`crate::macos::run::MacRunner::attach_control`]. Replaces any
+        /// previously attached channel — only the most recently attached
+        /// one is serviced. Safe to call at any point in this runner's
+        /// lifetime, including after it has observed `WM_QUIT` — it only
+        /// clones [`Self::waker`], never touches `state_ptr`, so there is
+        /// no dangling-pointer concern even though [`Self::finish`] may
+        /// already have freed it. A channel attached that late is simply
+        /// never serviced, since nothing left calls [`Self::step`]/
+        /// [`Self::pump`].
+        ///
+        /// Repaint latency is one `step`/`pump` turn deeper than
+        /// [`crate::tui::run::TuiRunner::attach_control`]: a request that
+        /// yields [`Reaction::Redraw`] only calls `InvalidateRect` in the
+        /// servicing turn, so the actual repaint happens on `WM_PAINT` in
+        /// the *next* turn. A caller pairing an `Act` with a `Snapshot`
+        /// should pump twice, not once, before reading the fresh frame.
+        #[cfg(feature = "control")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+        pub fn attach_control(&mut self) -> ControlHandle {
+            let (handle, port) = control::channel(self.waker.clone());
+            self.control = Some(port);
+            handle
         }
 
         /// Drain any Win32 messages already queued and return
@@ -1822,6 +1932,23 @@ mod win32 {
                 let peeked = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
                 let has_message = peeked.as_bool();
                 if !has_message {
+                    // Drain whatever a background thread queued via
+                    // `Self::attach_control`'s `ControlHandle` since the
+                    // last iteration — a no-op until something attaches.
+                    // Only reached once the native-message queue is
+                    // empty, same cadence as `TuiRunner::run_one`'s
+                    // control drain relative to its own native-event
+                    // batch.
+                    #[cfg(feature = "control")]
+                    if self.drain_control() == Reaction::Exit {
+                        // `apply_reaction`'s `DestroyWindow` call inside
+                        // `drain_control` already ran synchronously,
+                        // which posted `WM_QUIT` onto this thread's
+                        // queue via `WM_DESTROY`'s handler — loop back
+                        // to pick it up in this same call rather than
+                        // waiting for the next `step`/`pump`.
+                        continue;
+                    }
                     return Ok(StepOutcome::Continue);
                 }
                 if msg.message == WM_QUIT {
@@ -1838,6 +1965,22 @@ mod win32 {
                     DispatchMessageW(&msg);
                 }
             }
+        }
+
+        /// Service [`Self::control`] against this runner's live
+        /// `state_ptr`, applying the resulting [`Reaction`] through
+        /// [`service_control`] — a no-op returning [`Reaction::Continue`]
+        /// if nothing has attached via [`Self::attach_control`] yet.
+        #[cfg(feature = "control")]
+        fn drain_control(&self) -> Reaction {
+            let Some(port) = &self.control else {
+                return Reaction::Continue;
+            };
+            // SAFETY: `state_ptr` is valid — this is only reached from
+            // `run_one`, which already returns early for a `finished`
+            // runner above, so `state_ptr` has not yet been freed.
+            let ws: &WindowState<A> = unsafe { &*self.state_ptr };
+            service_control(ws, self.hwnd, port)
         }
 
         /// Idempotent: frees `state_ptr` (if not already freed) and
@@ -1947,30 +2090,51 @@ mod win32 {
         let reaction = match outcome {
             super::EventOutcome::Continue => Reaction::Continue,
             super::EventOutcome::Redraw => Reaction::Redraw,
-            // Arm the scheduled-wake timer. `guarded_call`
-            // above has already released its borrow of `ws.state` by
-            // this point, so a fresh `borrow_mut()` here is safe.
-            super::EventOutcome::RedrawAfter(delay) => {
+            super::EventOutcome::RedrawAfter(delay) => Reaction::RedrawAfter(delay),
+            super::EventOutcome::Exit => Reaction::Exit,
+        };
+        apply_reaction(ws, hwnd, reaction)
+    }
+
+    /// Act on a [`Reaction`] against the live window — the shared tail
+    /// [`dispatch_with`] above and [`service_control`] below both funnel
+    /// into, so a `Reaction` reaches the same `InvalidateRect`/
+    /// `request_frame_in`/`DestroyWindow` handling regardless of whether
+    /// it came from real Win32 input or a serviced
+    /// [`crate::control::ControlPort`] request.
+    fn apply_reaction<A: AppLogic>(
+        ws: &WindowState<A>,
+        hwnd: HWND,
+        reaction: Reaction,
+    ) -> Reaction {
+        // Arm the scheduled-wake timer and report `Continue` upward —
+        // the collapse applied to `EventOutcome::RedrawAfter`, shared by
+        // `dispatch_with` and `service_control`.
+        let reaction = match reaction {
+            Reaction::RedrawAfter(delay) => {
                 ws.state.borrow().backend.request_frame_in(delay);
                 Reaction::Continue
             }
-            super::EventOutcome::Exit => Reaction::Exit,
+            other => other,
         };
         if reaction == Reaction::Redraw {
             // SAFETY: `hwnd` is a caller-supplied still-live window (every
             // call site passes the `hwnd` `wndproc` was itself invoked
-            // with); `InvalidateRect` takes only handles/rects, no raw
-            // pointer arithmetic.
+            // with, or — for `service_control` — the same `hwnd` the
+            // owning `WinRunner` created); `InvalidateRect` takes only
+            // handles/rects, no raw pointer arithmetic.
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
         // This is the only place a `Reaction::Exit` gets acted on: every
-        // `wndproc` arm that routes through `dispatch`/`dispatch_with`
-        // gets the exit handled here, so an app returning `Exit` from
-        // any of them — a drawn-menu "Quit" click delivered as
-        // `WM_LBUTTONUP`, or `:q` via `WM_KEYDOWN`, just as much as
-        // `WM_CLOSE` — tears the window down the same way.
+        // `wndproc` arm that routes through `dispatch`/`dispatch_with`,
+        // and every serviced control request, gets the exit handled
+        // here, so an app returning `Exit` from any of them — a
+        // drawn-menu "Quit" click delivered as `WM_LBUTTONUP`, `:q` via
+        // `WM_KEYDOWN`, a control-channel `Act` routed to the same
+        // "Quit" button, just as much as `WM_CLOSE` — tears the window
+        // down the same way.
         if reaction == Reaction::Exit {
             // SAFETY: `hwnd` is a caller-supplied still-live window (see
             // above); `DestroyWindow` re-enters `wndproc` synchronously
@@ -1985,6 +2149,30 @@ mod win32 {
             }
         }
         reaction
+    }
+
+    /// Service whatever a background thread queued via
+    /// [`WinRunner::attach_control`]'s [`ControlHandle`] since the last
+    /// call — every [`UiEvent`] a request synthesizes dispatches through
+    /// [`super::control_dispatch`], the same pre-processing pipeline
+    /// real Win32 input goes through (see that function's doc), and the
+    /// resulting [`Reaction`] is applied through [`apply_reaction`], the
+    /// same tail `dispatch_with` uses for real input. Called from
+    /// [`WinRunner::run_one`] once per non-blocking drain, mirroring
+    /// `TuiRunner::attach_control`'s once-per-`step`/`pump` cadence and
+    /// `GtkRunner::attach_control`'s once-per-main-context-iteration one.
+    #[cfg(feature = "control")]
+    fn service_control<A: AppLogic>(
+        ws: &WindowState<A>,
+        hwnd: HWND,
+        port: &ControlPort,
+    ) -> Reaction {
+        let reaction = super::guarded_call(&ws.state, &ws.pump_depth, |run_state| {
+            let RunState { app, backend } = run_state;
+            port.service(app, backend, super::control_dispatch)
+        })
+        .unwrap_or(Reaction::Continue);
+        apply_reaction(ws, hwnd, reaction)
     }
 
     /// Fire [`AppLogic::tick`] — the target of both the
@@ -3209,13 +3397,12 @@ mod win32 {
     /// A live-window `WM_NCHITTEST` round trip. Every other test in
     /// this file proves the Rust-side half — `nc_hit_test`'s
     /// classification, and (in `win::backend`'s own test module) that
-    /// `draw_menu_bar`/`draw_status_bar_interactive`/
-    /// `draw_command_center` now call `register_zone` for their own
-    /// clickable bounds — but the regression only showed up once a
+    /// widget-contract menu bars', status bars' and command centres'
+    /// painted sub-regions read as client area — but the regression only showed up once a
     /// real `WM_NCHITTEST` round-trips through a real `wndproc` on a
     /// real `HWND`. This module creates a real top-level window, paints
     /// real menu-bar / status-bar / command-centre widgets into its
-    /// title-bar band via the real `WinBackend::draw_*` calls (so it
+    /// title-bar band via the real `WinBackend` paint calls (so it
     /// exercises the actual fix, not a hand-registered zone), then
     /// drives `WM_NCHITTEST` with `SendMessageW` at each widget's real
     /// resolved centre and at an empty strip of the band between them.
@@ -3228,7 +3415,7 @@ mod win32 {
 
         /// Real DIP centre points [`LiveWindowApp::render`] resolves each
         /// frame from the real `MenuBarLayout`/`StatusBarLayout`/
-        /// `CommandCenterLayout` the real `WinBackend` `draw_*` calls hand
+        /// `CommandCenterLayout` the real `WinBackend` paint calls hand
         /// back, plus the real `Viewport::scale` those bounds are in —
         /// shared with the probing thread so it computes real screen
         /// coordinates instead of guessing font-metric-dependent pixel
@@ -3270,8 +3457,10 @@ mod win32 {
                     open_item: None,
                     focused_item: None,
                 };
-                let menu_layout = backend
-                    .draw_menu_bar(crate::event::Rect::new(0.0, 0.0, 100.0, band_height), &bar);
+                let bar_rect = crate::event::Rect::new(0.0, 0.0, 100.0, band_height);
+                let _ = crate::DrawsPrimitives::draw_dyn(&mut *backend, bar_rect, &bar, &());
+                let menu_layout =
+                    crate::DrawsPrimitives::layout_primitive(&*backend, bar_rect, &bar).layout;
 
                 let status = crate::StatusBar {
                     id: crate::types::WidgetId::new("probe:status"),
@@ -3286,11 +3475,11 @@ mod win32 {
                 };
                 let status_rect =
                     crate::event::Rect::new(viewport.width - 40.0, 0.0, 40.0, band_height);
-                let status_layout = backend.draw_status_bar_interactive(
-                    status_rect,
-                    &status,
-                    &crate::interaction::InteractionState::new(),
-                );
+                let status_layout =
+                    crate::backend::DrawsPrimitives::draw_dyn(backend, status_rect, &status, &())
+                        .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+                        .map(|painted| painted.layout.clone())
+                        .expect("a StatusBar lays out as StatusBarPrimitiveLayout");
 
                 let cc = crate::CommandCenter {
                     id: crate::types::WidgetId::new("probe:cc"),
@@ -3299,7 +3488,11 @@ mod win32 {
                     search_label: "probe".into(),
                 };
                 let cc_rect = crate::event::Rect::new(160.0, 0.0, 240.0, band_height);
-                let cc_layout = backend.draw_command_center(cc_rect, &cc);
+                let cc_layout =
+                    crate::backend::DrawsPrimitives::draw_dyn(backend, cc_rect, &cc, &())
+                        .downcast_ref::<crate::CommandCenterLayout>()
+                        .cloned()
+                        .expect("a CommandCenter lays out as a CommandCenterLayout");
 
                 let file_item = menu_layout
                     .visible_items
@@ -3311,15 +3504,12 @@ mod win32 {
                             v.bounds.y + v.bounds.height / 2.0,
                         )
                     });
-                // `status_layout`'s `hit_regions` bounds are
-                // bar-local (see `register_status_bar_segment_zones`'s
-                // doc in `win::backend`), so the real absolute probe
-                // point needs `status_rect`'s own origin added back in —
-                // deriving it from the bar-local bounds alone would (pre-
-                // fix) have landed near this band's *left* edge instead
-                // of the close button's real position near the right
-                // edge, and could pass "for the wrong reason" by luck
-                // landing inside an unrelated zone.
+                // `status_layout`'s `hit_regions` bounds are bar-local,
+                // so the real absolute probe point needs `status_rect`'s
+                // own origin added back in — deriving it from the
+                // bar-local bounds alone would land near this band's
+                // *left* edge instead of the close button's real position
+                // near the right edge.
                 let close_button = status_layout.hit_regions.iter().find_map(|(r, hit)| {
                     matches!(hit, crate::primitives::status_bar::StatusBarHit::Segment(_)).then(
                         || {
@@ -3505,38 +3695,35 @@ mod win32 {
         /// A real click at the File menu's position inside a combined
         /// title/menu band must reach the app as an ordinary `MouseDown`,
         /// not get swallowed as a title-bar drag. The test above proves
-        /// `nc_hit_test`'s classification is right when the band and its
-        /// widgets are hand-registered (`LiveWindowApp::render` calls
-        /// `Backend::register_zone`/`draw_menu_bar` directly) — this one
-        /// proves the same real `WM_NCHITTEST` round trip when the band
-        /// comes from the actual consumer-shaped composition instead:
-        /// `AppShell`'s title-bar band (`ShellConfig::with_title_bar`)
-        /// hosting a `MenuSystem` menu bar, run through the real
-        /// `win::shell_runner::run_with_shell` — the same path
-        /// `examples/win_shell_menu.rs` exercises. A gap in how
-        /// `AppShell::render`/`MenuSystem::render` register their own
-        /// band-content zones (as opposed to a gap in `nc_hit_test`
-        /// itself, which the test above already covers) would show up
-        /// here even if that one still passed.
+        /// `nc_hit_test`'s classification when the band's widgets are
+        /// painted directly (`LiveWindowApp::render` calls
+        /// `Backend::register_zone`/`draw_dyn` itself); this one proves the
+        /// same real `WM_NCHITTEST` round trip when the band comes from a
+        /// consumer-shaped composition: `ShellView`'s title-bar band
+        /// (`ShellConfig::with_title_bar`) hosting an `AppMenu` menu bar,
+        /// run through `win::shell_runner::run_with_shell` as
+        /// `examples/win_shell_menu.rs` does. A gap in how `ShellView`/
+        /// `AppMenu` register their band-content zones shows up here.
         struct ShellProbeTargets {
             file_item: Option<(f32, f32)>,
             scale: f32,
         }
 
         struct LiveShellMenuApp {
-            menu_system: crate::MenuSystem,
+            menu: (crate::AppMenu, crate::AppMenuState),
             targets: Arc<Mutex<ShellProbeTargets>>,
         }
 
         impl crate::ShellApp for LiveShellMenuApp {
-            fn render_content(&self, backend: &mut dyn Backend, layout: &crate::AppShellLayout) {
+            fn render_content(&self, backend: &mut dyn Backend, layout: &crate::ShellLayout) {
                 let Some(bar_rect) = layout.title_bar_bounds else {
                     return;
                 };
-                self.menu_system.render(backend, bar_rect);
+                self.menu.0.render(backend, bar_rect);
 
-                let bar = self.menu_system.menu_bar();
-                let menu_layout = backend.menu_bar_layout(bar_rect, &bar);
+                let bar = self.menu.0.build_menu_bar();
+                let menu_layout =
+                    crate::DrawsPrimitives::layout_primitive(&*backend, bar_rect, &bar).layout;
                 let file_item = menu_layout
                     .visible_items
                     .iter()
@@ -3565,8 +3752,9 @@ mod win32 {
                 let Some(bar_rect) = ctx.title_bar_bounds() else {
                     return Reaction::Continue;
                 };
-                match self.menu_system.handle(&event, backend, bar_rect) {
-                    crate::MenuEvent::Ignored => Reaction::Continue,
+                let (menu, state) = &mut self.menu;
+                match menu.handle_ui_event(state, &event, backend, bar_rect) {
+                    crate::Handled::Ignored => Reaction::Continue,
                     _ => Reaction::Redraw,
                 }
             }
@@ -3582,17 +3770,19 @@ mod win32 {
                 file_item: None,
                 scale: 1.0,
             }));
+            let menus = vec![crate::MenuDef {
+                id: crate::types::WidgetId::new("probe:file"),
+                label: "&File".into(),
+                disabled: false,
+                items: vec![crate::ContextMenuItem {
+                    id: Some(crate::types::WidgetId::new("probe:new")),
+                    label: crate::StyledText::plain("New File"),
+                    ..Default::default()
+                }],
+            }];
+            let menu = crate::AppMenu::new("probe".into(), menus);
             let app = LiveShellMenuApp {
-                menu_system: crate::MenuSystem::new(vec![crate::MenuDef {
-                    id: crate::types::WidgetId::new("probe:file"),
-                    label: "&File".into(),
-                    disabled: false,
-                    items: vec![crate::ContextMenuItem {
-                        id: Some(crate::types::WidgetId::new("probe:new")),
-                        label: crate::StyledText::plain("New File"),
-                        ..Default::default()
-                    }],
-                }]),
+                menu: (menu, Default::default()),
                 targets: targets.clone(),
             };
             let title = format!(
@@ -3683,7 +3873,7 @@ mod win32 {
 
             assert!(
                 !is_caption,
-                "File menu item (through AppShell + MenuSystem): expected \
+                "File menu item (through ShellView + AppMenu): expected \
                  not HTCAPTION (HTCLIENT) but WM_NCHITTEST returned {:#x} — \
                  a real click here would be swallowed as a title-bar drag \
                  instead of opening the dropdown (quadraui#1307)",
@@ -5024,7 +5214,7 @@ mod win32 {
 pub use win32::WinRunner;
 
 #[cfg(target_os = "windows")]
-pub fn run<A: AppLogic + 'static>(app: A) -> std::process::ExitCode {
+pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), crate::RunError> {
     win32::run(app, RunConfig::default())
 }
 
@@ -5032,12 +5222,12 @@ pub fn run<A: AppLogic + 'static>(app: A) -> std::process::ExitCode {
 /// of the hardcoded `"quadraui"` default. `run(app)` is equivalent to
 /// `run_with(app, RunConfig::default())`.
 #[cfg(target_os = "windows")]
-pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::process::ExitCode {
+pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), crate::RunError> {
     win32::run(app, config)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn run<A: AppLogic + 'static>(_app: A) -> std::process::ExitCode {
+pub fn run<A: AppLogic + 'static>(_app: A) -> Result<(), crate::RunError> {
     todo!(
         "Win32 message loop: RegisterClassEx, CreateWindowEx, \
          Direct2D render target, translate WM_* → UiEvent, \
@@ -5048,7 +5238,7 @@ pub fn run<A: AppLogic + 'static>(_app: A) -> std::process::ExitCode {
 /// Like [`run`], but with a custom window title via [`RunConfig`] — see
 /// [`run`]'s non-Windows stub for why this is `todo!()` off Windows too.
 #[cfg(not(target_os = "windows"))]
-pub fn run_with<A: AppLogic + 'static>(_app: A, _config: RunConfig) -> std::process::ExitCode {
+pub fn run_with<A: AppLogic + 'static>(_app: A, _config: RunConfig) -> Result<(), crate::RunError> {
     todo!(
         "Win32 message loop: RegisterClassEx, CreateWindowEx, \
          Direct2D render target, translate WM_* → UiEvent, \

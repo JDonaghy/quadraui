@@ -6,15 +6,30 @@
 //! a bespoke popup needs in order to keep its border and title rather
 //! than losing them. `t` toggles the title on the `Full` variant.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, InteractionState, Key, Reaction, Rect, StatusBar,
-    StatusBarSegment, Tooltip, TooltipBorder, TooltipChrome, TooltipMeasure, TooltipPlacement,
-    UiEvent, WidgetId,
+    Backend, BackendCaps, Color, Key, Reaction, Rect, StatusBar, StatusBarSegment, Style, Tooltip,
+    TooltipBorder, TooltipChrome, TooltipMeasure, TooltipPlacement, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("tooltip.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 const ANCHOR_TEXT: &str = "hover target";
@@ -46,9 +61,15 @@ impl TooltipDemo {
         }
     }
 
-    fn tooltip() -> Tooltip {
+    /// The descriptor for `variant`, carrying the border/title chrome
+    /// the painter reads — one `Tooltip` is the whole paint input.
+    fn tooltip(&self, variant: usize) -> Tooltip {
         let mut tip = Tooltip::new(WidgetId::new("gallery:tooltip:tip"), TOOLTIP_TEXT);
         tip.placement = TooltipPlacement::Bottom;
+        tip.chrome = TooltipChrome::new(Self::border(variant));
+        if self.show_title && variant == 1 {
+            tip.chrome.title = Some(TOOLTIP_TITLE.to_string());
+        }
         tip
     }
 
@@ -122,25 +143,17 @@ impl Demo for TooltipDemo {
     }
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         let cw = backend.char_width();
 
         // Anchor bar at the top — the element the tooltip "describes".
         let anchor = Rect::new(area.x, area.y, area.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            anchor,
-            &Self::anchor_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(anchor, &Self::anchor_bar(), &());
 
         // Status bar at the bottom shows the current border/title choice
         // plus the key hint.
         let status_rect = Rect::new(area.x, area.y + area.height - lh, area.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(variant),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(variant), &());
 
         // Tooltip renders between the two bars, below the anchor.
         let clamp = Rect::new(
@@ -149,17 +162,13 @@ impl Demo for TooltipDemo {
             area.width,
             (area.height - 2.0 * lh).max(0.0),
         );
-        let tooltip = Self::tooltip();
+        let tooltip = self.tooltip(variant);
         let measure = TooltipMeasure::new(
             cw * (TOOLTIP_TEXT.chars().count() as f32 + 4.0),
             lh * Self::rows(variant),
         );
         let layout = tooltip.layout(anchor, clamp, measure, lh);
-        let mut chrome = TooltipChrome::new(Self::border(variant));
-        if self.show_title && variant == 1 {
-            chrome.title = Some(TOOLTIP_TITLE.to_string());
-        }
-        backend.draw_tooltip_with_chrome(&tooltip, &layout, &chrome);
+        backend.draw_dyn(layout.bounds, &tooltip, &());
     }
 
     fn handle(

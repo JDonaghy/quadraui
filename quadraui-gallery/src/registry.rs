@@ -11,6 +11,7 @@ use crate::demos::board::BoardDemo;
 use crate::demos::bottom_panel::BottomPanelDemo;
 use crate::demos::canvas::CanvasDemo;
 use crate::demos::caret_shape::CaretShapeDemo;
+use crate::demos::cell_grid::CellGridDemo;
 use crate::demos::chart::ChartDemo;
 use crate::demos::chat::ChatDemo;
 use crate::demos::clipboard::ClipboardDemo;
@@ -27,6 +28,7 @@ use crate::demos::float::FloatDemo;
 use crate::demos::focus::FocusDemo;
 use crate::demos::form::FormDemo;
 use crate::demos::help_overlay::HelpOverlayDemo;
+use crate::demos::icon_grid::IconGridDemo;
 use crate::demos::image::ImageDemo;
 use crate::demos::indicators::IndicatorsDemo;
 use crate::demos::markdown::MarkdownDemo;
@@ -35,7 +37,6 @@ use crate::demos::message_dialog::MessageDialogDemo;
 use crate::demos::message_list::MessageListDemo;
 use crate::demos::minimap::MinimapDemo;
 use crate::demos::palette::PaletteDemo;
-use crate::demos::panel::PanelDemo;
 use crate::demos::pipeline::PipelineDemo;
 use crate::demos::search_panel::SearchPanelDemo;
 use crate::demos::sidebar::SidebarDemo;
@@ -45,12 +46,14 @@ use crate::demos::tab_bar::TabBarDemo;
 #[cfg(feature = "terminal")]
 use crate::demos::terminal::TerminalDemo;
 use crate::demos::text_display::TextDisplayDemo;
+use crate::demos::text_field::TextFieldDemo;
 use crate::demos::text_input::TextInputDemo;
 use crate::demos::text_selection::TextSelectionDemo;
 use crate::demos::toast::ToastDemo;
 use crate::demos::toolbar::ToolbarDemo;
 use crate::demos::tooltip::TooltipDemo;
 use crate::demos::tree::TreeDemo;
+use crate::demos::tree_table::TreeTableDemo;
 use crate::demos::window_control::WindowControlDemo;
 use crate::demos::workspace::WorkspaceDemo;
 use crate::Demo;
@@ -80,7 +83,6 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(StatusBarDemo::new()),
         Box::new(TabBarDemo::new()),
         Box::new(BottomPanelDemo::new()),
-        Box::new(PanelDemo::new()),
         Box::new(SidebarDemo::new()),
         Box::new(SplitDemo::new()),
         Box::new(FloatDemo::new()),
@@ -88,6 +90,7 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(WorkspaceDemo::new()),
         // Input & forms.
         Box::new(TextInputDemo::new()),
+        Box::new(TextFieldDemo::new()),
         Box::new(FormDemo::new()),
         Box::new(CaretShapeDemo::new()),
         Box::new(CommandLineDemo::new()),
@@ -103,7 +106,9 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(ChatDemo::new()),
         // Data views.
         Box::new(DataTableDemo::new()),
+        Box::new(CellGridDemo::new()),
         Box::new(TreeDemo::new()),
+        Box::new(TreeTableDemo::new()),
         Box::new(ChartDemo::new()),
         Box::new(BoardDemo::new()),
         Box::new(PipelineDemo::new()),
@@ -114,6 +119,7 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(ImageDemo::new()),
         Box::new(SearchPanelDemo::new()),
         Box::new(MessageListDemo::new()),
+        Box::new(IconGridDemo::new()),
     ];
     // Spawns a real PTY (quadraui::terminal_engine) — only registered
     // when the `terminal` feature is enabled, so a plain `tui`/`gtk`

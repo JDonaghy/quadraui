@@ -32,7 +32,7 @@
 //! rather than going through the queue.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -52,8 +52,7 @@ use objc2_app_kit::{
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use crate::backend::{
-    Backend, BackendError, EditorPaintResult, PointerShape, ResizeEdge, ServiceResult,
-    WindowControl,
+    Backend, BackendError, PointerShape, ResizeEdge, ServiceResult, WindowControl,
 };
 use crate::desktop::WindowDragArm;
 use crate::dispatch::{DoubleClickDetector, DragState, TextRegion};
@@ -61,58 +60,16 @@ use crate::event::{Point, Rect, UiEvent, UserPayload, Viewport};
 use crate::generic_font::GenericFamily;
 use crate::modal_stack::ModalStack;
 use crate::paint_surface::PaintSurface;
-use crate::primitives::activity_bar::ActivityBarRowHit;
-use crate::primitives::board::{BoardLayout, BoardModel};
-use crate::primitives::button::{Button, ButtonLayout};
-use crate::primitives::canvas::{Canvas, CanvasLayout};
-use crate::primitives::chart::{Chart, ChartLayout};
-use crate::primitives::command_center::{CommandCenter, CommandCenterLayout};
-use crate::primitives::command_line::CommandLine;
-use crate::primitives::completions::{Completions, CompletionsLayout};
-use crate::primitives::context_menu::{ContextMenu, ContextMenuLayout};
-use crate::primitives::data_table::{DataTable, DataTableLayout};
-use crate::primitives::dialog::{Dialog, DialogInput, DialogLayout};
-use crate::primitives::editor::Editor;
-use crate::primitives::find_replace::FindReplacePanel;
-use crate::primitives::form::FormLayout;
-use crate::primitives::menu_bar::{MenuBar, MenuBarLayout};
-use crate::primitives::message_list::MessageList;
-use crate::primitives::multi_section_view::{
-    MsvLayoutMetrics, MultiSectionView, MultiSectionViewLayout,
-};
-// `Panel` is `#[deprecated]` (use `SidebarPanel` + `Toolbar` instead);
-// `MacBackend::draw_panel`/`panel_layout` are this type's own plumbing.
-#[allow(deprecated)]
-use crate::primitives::panel::{Panel, PanelLayout};
-use crate::primitives::progress::{ProgressBar, ProgressBarLayout};
-use crate::primitives::radio_group::{
-    RadioGroup, RadioGroupLayout, RadioOption, RadioOptionMeasure,
-};
-use crate::primitives::rich_text_popup::{RichTextPopup, RichTextPopupLayout};
-use crate::primitives::scrollbar::Scrollbar;
-use crate::primitives::spinner::{Spinner, SpinnerLayout};
-use crate::primitives::split::{Split, SplitLayout};
-use crate::primitives::split_tree::{SplitTree, SplitTreeLayout};
-use crate::primitives::status_bar::StatusBarLayout;
-use crate::primitives::switch::{Switch, SwitchLayout};
-// `TabBarHits` is deprecated — this backend constructs it directly
-// (per the audit: `macos::tab_bar` has no intermediate `TabBarLayout`),
-// so the import needs the same allow every use site below does.
-#[allow(deprecated)]
-use crate::primitives::tab_bar::TabBarHits;
-use crate::primitives::text_display::TextDisplayLayout;
-use crate::primitives::toast::{ToastCorner, ToastOverlay, ToastStackLayout};
-use crate::primitives::tooltip::{Tooltip, TooltipLayout};
-use crate::primitives::tree::TreeViewLayout;
+use crate::primitives::menu_bar::MenuBar;
 use crate::testing::{TextRun, ZoneRec};
-use crate::transition::{lerp, Transition};
 use crate::types::{Color, WidgetId};
 use crate::KeyBinding;
-use crate::{
-    Accelerator, AcceleratorId, ActivityBar, FieldKind, Form, Key, ListView, Modifiers, Palette,
-    ParsedBinding, PlatformServices, StatusBar, TabBar, TabBarLayout, Terminal, TextDisplay, Theme,
-    TreeView,
-};
+use crate::{Accelerator, AcceleratorId, Key, Modifiers, ParsedBinding, PlatformServices, Theme};
+// The `TabBar` family is only named by `#[cfg(test)]` code below — a tab
+// strip paints through its widget contract, not a method on this
+// backend.
+#[cfg(test)]
+use crate::TabBar;
 
 use super::services::MacPlatformServices;
 
@@ -174,21 +131,13 @@ pub struct MacBackend {
     /// [`crate::Style`]'s module doc for why this is a separate field
     /// rather than folded into `Theme`.
     current_style: crate::Style,
-    /// Decoded-`CGImage` cache for [`Backend::draw_image`]
-    /// — see [`crate::image_cache`]'s module doc and
-    /// [`super::image::draw_image`]'s "Decode cache" section for why
+    /// Decoded-`CGImage` cache for [`PaintSurface::surface_draw_image`]
+    /// — see [`crate::image_cache`]'s module doc and the "Decode cache"
+    /// section of `super::surface::image` for why
     /// this backend keys on source only (a `CGImage` decode is reused at
     /// every paint size, unlike GTK's already-scaled `Pixbuf`). Survives
     /// across frames, mirroring `GtkBackend::image_cache`.
     image_cache: crate::image_cache::ImageCache<CGImage>,
-    /// Downsampled Core Text glyph atlas for [`Backend::draw_minimap`]'s
-    /// [`MinimapRenderMode::Characters`] branch — see
-    /// [`super::minimap`]'s "Glyph atlas" module doc section and
-    /// [`crate::primitives::minimap::MinimapAtlasCache`]'s doc. Survives
-    /// across frames, mirroring `GtkBackend::minimap_atlas_cache`.
-    ///
-    /// [`MinimapRenderMode::Characters`]: crate::primitives::minimap::MinimapRenderMode::Characters
-    minimap_atlas_cache: crate::primitives::minimap::MinimapAtlasCache,
     /// Set once via [`Self::set_current_font`] during app setup.
     /// `draw_*` methods recover this for text rendering +
     /// measurement. Wrapped in `Option` so apps that don't paint
@@ -203,10 +152,6 @@ pub struct MacBackend {
     current_font: Option<CTFont>,
     current_line_height: f64,
     current_char_width: f64,
-    /// Editor vertical scrollbar column width set through
-    /// [`Backend::set_editor_v_scrollbar_width`]; `None` = one
-    /// `current_char_width` wide.
-    editor_v_scrollbar_w: Option<f32>,
     /// Timestamp of the most recent trackpad/wheel scroll, fed in by
     /// `super::run`'s `scrollWheel:` handler via
     /// [`Self::note_scroll_activity`]. [`Self::new`] seeds this with its
@@ -258,15 +203,11 @@ pub struct MacBackend {
     /// call. Holds it alive so action selectors on installed `NSMenuItem`s
     /// don't dangle. Replaced wholesale on each re-install.
     menu_target: Option<objc2::rc::Retained<super::menu_bar_install::QuadraMenuTarget>>,
-    /// Last [`MenuBar`] installed via the native-default
-    /// [`Backend::draw_menu_bar`] path. Compared against
-    /// the incoming `bar` on every call so a generic caller (`frame.rs`,
-    /// `MenuSystem::render`) can call `draw_menu_bar` unconditionally
-    /// every frame without reinstalling an unchanged `NSMenu` tree each
-    /// tick — see [`Self::install_menu_bar_if_changed`]. `None` until
-    /// the native path installs for the first time; also `None` on a
-    /// backend that never takes the native path (e.g. `Custom` style),
-    /// which never reads this field.
+    /// Last [`MenuBar`] installed through [`Backend::install_menu_bar`].
+    /// Compared against the incoming `bar` on every call so a per-frame
+    /// caller (`AppMenu::render`) does not reinstall an unchanged
+    /// `NSMenu` tree each tick — see [`Self::install_menu_bar_if_changed`].
+    /// `None` until the first install.
     last_native_menu_bar: Option<MenuBar>,
     /// Tray/status-bar icon state — see [`super::tray`]'s
     /// module doc and `impl TrayService for MacBackend` below.
@@ -327,18 +268,11 @@ pub struct MacBackend {
     text_runs: Vec<TextRun>,
     /// `WidgetId` of the [`ActivityBar`] that painted itself with
     /// `is_keyboard_focused = true` this frame, if any. Set by
-    /// [`Backend::draw_activity_bar`], cleared by [`Backend::begin_frame`]
+    /// [`Backend::end_frame`] from the painted-widget record, cleared by [`Backend::begin_frame`]
     /// (same per-frame lifecycle as `zones`), read by
     /// [`super::run::dispatch_event`] to redirect the next `KeyPressed`
     /// into the bar. Mirrors `GtkBackend::focused_activity_bar`.
     focused_activity_bar: Option<WidgetId>,
-    /// [`crate::backend::Backend::minimap_scale`]'s backing field — read by
-    /// [`Backend::draw_minimap`]/[`Backend::minimap_layout`] to resolve
-    /// the row pitch (and per-column width) a paint or layout call uses.
-    /// Defaults to [`crate::primitives::minimap::MinimapScale::One`],
-    /// the fixed pitch, so a host that never calls
-    /// [`Backend::set_minimap_scale`] sees no behaviour change.
-    minimap_scale: crate::primitives::minimap::MinimapScale,
     /// Top-level window handle, set once by `macos::run::run` via
     /// [`Self::set_window`]. `None` until the runner finishes
     /// constructing the window (and in unit tests, which never call
@@ -375,7 +309,7 @@ pub struct MacBackend {
     requested_cursor: PointerShape,
     /// Mirrors `TuiBackend::nerd_fonts_enabled` / `GtkBackend::nerd_fonts_enabled`
     // /. Picks `Icon::glyph` vs `Icon::fallback` in
-    /// `draw_activity_bar` and (since #804) `draw_tree`. Set via
+    /// the activity bar and `TreeView`'s paint. Set via
     /// [`Backend::set_nerd_fonts`]; defaults to `true` on this backend —
     /// see `GtkBackend`'s matching field doc for why a
     /// GUI backend with the bundled codicon font always available
@@ -383,15 +317,16 @@ pub struct MacBackend {
     /// [`Backend::set_nerd_fonts`]'s own doc gives for keeping TUI's
     /// default at `false`.
     nerd_fonts_enabled: bool,
-    /// Single owner of keyboard focus — see
-    /// [`crate::focus`]'s module doc. Mutated only by the shared
-    /// Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]
-    /// via [`crate::runtime::PreprocessBackend::focus_manager_mut`];
-    /// read elsewhere via [`Backend::focus_manager`].
-    focus: crate::focus::FocusManager,
+    /// Single owner of keyboard focus — see [`crate::focus`]'s module
+    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
+    /// and by the shared Tab/Shift+Tab intercept in
+    /// [`crate::runtime::preprocess_event`] via
+    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
+    /// elsewhere via [`Backend::focus_tree`].
+    focus_tree: crate::focus::FocusTree,
     /// Mirrors `TuiBackend::nerd_fonts_enabled` / `GtkBackend::nerd_fonts_enabled`.
-    /// Picks `Icon::glyph` vs `Icon::fallback` in `draw_activity_bar` and
-    /// `draw_tree`. Set via [`Backend::set_nerd_fonts`]; defaults to `true`
+    /// Picks `Icon::glyph` vs `Icon::fallback` in the activity bar and
+    /// `TreeView`'s paint. Set via [`Backend::set_nerd_fonts`]; defaults to `true`
     /// on this backend — see `GtkBackend`'s matching field doc for why a
     /// GUI backend with the bundled codicon font always available carries
     /// none of the "terminal with no Nerd Font installed" risk
@@ -419,24 +354,15 @@ pub struct MacBackend {
     /// does. [`Self::poll_events`] drains this into its output alongside
     /// `events` and `user_events`, on the AppKit main thread.
     notification_events: Arc<Mutex<VecDeque<UiEvent>>>,
-    /// Per-toast entrance-slide animation, keyed by [`Toast::id`]. Inserted
-    /// in [`Self::draw_toast_overlay`] the first time a toast id is seen and
-    /// retained only while that id is still present in the
-    /// [`ToastOverlay`] passed in; drives the x-offset
-    /// `crate::primitives::toast::native_surface_paint::paint_with_x_offset`
-    /// slides a toast in from its stack's off-screen edge. Toasts are
-    /// removed from the overlay (not animated out) on dismissal, so this
-    /// only ever covers the entrance half of the motion: there is no
-    /// lingering `Toast` to sample geometry from once dismissal removes it,
-    /// so an exit slide has nothing to paint.
-    toast_enter: HashMap<WidgetId, Transition>,
-    /// Per-toolbar-item hover-fade-in animation, keyed by
-    /// [`crate::primitives::toolbar::VisibleToolbarItem::action_id`].
-    /// Inserted in [`Self::draw_toolbar_with_options`] the first frame an
-    /// item is hovered and dropped the frame it stops being hovered — same
-    /// entrance-only scoping as `toast_enter` above, since there is no
-    /// hover-exit state to keep animating once the pointer has moved on.
-    hover_fade: HashMap<WidgetId, Transition>,
+    /// Opt-in retention of the frame this backend last painted, handed
+    /// out by [`Backend::frame_capture`] and read by
+    /// [`Backend::last_frame`]. Disabled and empty by default, so a live
+    /// app that never opts in never pays for the clone
+    /// [`crate::frame::ScreenLayout::draw`] would otherwise build. Mirrors
+    /// `GtkBackend::frame_capture`/`TuiBackend::frame_capture` exactly —
+    /// see `crate::frame`'s module doc, "Live-frame capture for
+    /// accessibility".
+    frame_capture: crate::frame::FrameCapture,
 }
 
 /// The wake-target [`MacBackend::waker`] invokes — see
@@ -819,11 +745,9 @@ impl MacBackend {
             current_theme: Theme::default(),
             current_style: crate::Style::default(),
             image_cache: crate::image_cache::ImageCache::default(),
-            minimap_atlas_cache: crate::primitives::minimap::MinimapAtlasCache::default(),
             current_font: None,
             current_line_height: 16.0,
             current_char_width: 8.0,
-            editor_v_scrollbar_w: None,
             scroll_fade_last_interaction: Some(std::time::Instant::now()),
             scroll_fade_clock_override: None,
             chrome_font,
@@ -844,18 +768,16 @@ impl MacBackend {
             skip_animations: false,
             text_runs: Vec::new(),
             focused_activity_bar: None,
-            minimap_scale: crate::primitives::minimap::MinimapScale::default(),
             window: None,
             pending_window_press: WindowDragArm::new(),
             requested_cursor: PointerShape::Default,
             nerd_fonts_enabled: true,
-            focus: crate::focus::FocusManager::new(),
+            focus_tree: crate::focus::FocusTree::new(),
             user_events: crate::runtime::UserEventQueue::new(),
             wake_callback,
             tick_callback: Arc::new(std::sync::OnceLock::new()),
             notification_events,
-            toast_enter: HashMap::new(),
-            hover_fade: HashMap::new(),
+            frame_capture: crate::frame::FrameCapture::default(),
         }
     }
 
@@ -879,17 +801,18 @@ impl MacBackend {
     }
 
     /// Install the closure [`Backend::waker`]'s returned handle invokes on
-    /// the AppKit main thread. `macos::run::run` calls this
-    /// once, right after constructing the `QuadraView`, with a closure
-    /// that calls `view.setNeedsDisplay(true)` — the same
+    /// the AppKit main thread. `macos::run::run` calls this once, right
+    /// after constructing the `QuadraView`, with a closure that drains the
+    /// queue (`QuadraView::dispatch_queued_events`) and then calls
+    /// `view.setNeedsDisplay(true)` — the same
     /// `ReactionSink::request_redraw` path `EventOutcome::Redraw` already
     /// uses for every other event, so a background-thread wake schedules a
     /// repaint through one call site rather than a second bespoke one.
     /// `mtm` proves the call happens on the main thread, matching
     /// [`dispatch2::MainThreadBound::new`]'s contract. [`Self::redraw_kicker`]
     /// hands a clone of this same closure to the menu/tray action
-    /// selectors, which need the identical "repaint the view itself,
-    /// not whatever window happens to be key" behaviour.
+    /// selectors, which need the identical "drain and repaint the view
+    /// itself, not whatever window happens to be key" behaviour.
     ///
     /// A second call is a no-op ([`std::sync::OnceLock::set`] silently
     /// ignores it) — `run` only ever calls this once per backend instance.
@@ -911,15 +834,15 @@ impl MacBackend {
     }
 
     /// Clone of the installed [`Self::set_wake_callback`] closure, if
-    /// `macos::run::run` has installed one. Calling it schedules a
-    /// repaint via `view.setNeedsDisplay(true)` on the view itself —
-    /// which AppKit services regardless of whether that view's window
-    /// is `keyWindow()` — rather than the live window needing to be
-    /// frontmost.
+    /// `macos::run::run` has installed one. Calling it drains the queued
+    /// events through `AppLogic::handle` and schedules a repaint via
+    /// `view.setNeedsDisplay(true)` on the view itself — which AppKit
+    /// services regardless of whether that view's window is `keyWindow()`
+    /// — rather than the live window needing to be frontmost.
     ///
     /// Menu/tray action selectors (`menu_bar_install::quadra_menu_action`,
     /// `tray::quadra_tray_action`) hold this directly so a queued
-    /// activation gets drained this run-loop turn without first
+    /// activation gets dispatched this run-loop turn without first
     /// checking `NSApplication::keyWindow()`, which is `None` whenever
     /// the app isn't frontmost — the common case for a tray-icon
     /// interaction. `None` for a `MacBackend` never handed to
@@ -1011,7 +934,7 @@ impl MacBackend {
             .unwrap_or_else(std::time::Instant::now)
     }
 
-    /// Opacity multiplier [`Backend::draw_scrollbar`] paints the track
+    /// Opacity multiplier the overlay scrollbars paint the track
     /// and thumb at: `0.0` if [`Self::scroll_last_interaction`] has been
     /// explicitly cleared to `None`, otherwise
     /// [`idle_fade_opacity`](crate::primitives::scrollbar::idle_fade_opacity)
@@ -1054,8 +977,7 @@ impl MacBackend {
     /// Unlike previous versions, `chrome_font` now *does* consult
     /// [`Self::nerd_font_fallback_family`] — the same `font_with_fallback`
     /// cascade [`Self::set_current_font`] applies. Icon glyphs in
-    /// `draw_tree`/`draw_tab_bar_icons`/`draw_activity_bar_with_style`/
-    /// `draw_toolbar_interactive`/`draw_sidebar_panel_interactive` now
+    /// `TreeView`'s paint and the activity-bar and toolbar widgets now
     /// paint through `chrome_font`, not `current_font` — without this,
     /// a host that calls `set_nerd_font_fallback` would see icon glyphs
     /// render correctly in the editor but as tofu in every chrome
@@ -1132,37 +1054,6 @@ impl MacBackend {
     /// The current style. Mirrors [`Self::current_theme`].
     pub fn current_style(&self) -> &crate::Style {
         &self.current_style
-    }
-
-    /// Resolve the row pitch `draw_list`/`draw_tree`/`draw_data_table`
-    /// lay their rows out at: `Style::row_height` on a pixel backend
-    /// (`candidate_line_height > 1.0`), floored at the font's own line
-    /// height so a chrome/editor font large enough to need more than
-    /// `Style::row_height` still gets it — a huge UI font size never
-    /// clips row content against a fixed slot. On a cell grid
-    /// (`candidate_line_height <= 1.0`, which never reaches this code on
-    /// macOS but is kept symmetric with the TUI-shared formula other
-    /// chrome strips use), `Style` tokens are a documented no-op (see
-    /// that module's "Where each token maps on TUI"), so the raw
-    /// candidate passes through unchanged.
-    pub(crate) fn resolved_row_height(&self, candidate_line_height: f64) -> f64 {
-        if candidate_line_height > 1.0 {
-            candidate_line_height.max(self.current_style.row_height as f64)
-        } else {
-            candidate_line_height
-        }
-    }
-
-    /// Resolve a `SidebarPanel`'s default toolbar-header slot height:
-    /// `Style::toolbar_height` on a pixel backend, floored the same way
-    /// [`Self::resolved_row_height`] is — same shape, for the toolbar
-    /// chrome metric instead of the row metric.
-    fn resolved_toolbar_height(&self, candidate_line_height: f64) -> f64 {
-        if candidate_line_height > 1.0 {
-            candidate_line_height.max(self.current_style.toolbar_height as f64)
-        } else {
-            candidate_line_height
-        }
     }
 
     /// Shared handle to the backend's event queue. The runner clones
@@ -1254,6 +1145,37 @@ impl MacBackend {
     /// shape as `GtkBackend::current_cr`.
     pub(crate) fn current_cg(&self) -> CGContextRef {
         self.current_cg_ptr.get() as CGContextRef
+    }
+
+    /// A [`super::surface::CgSurface`] over the current frame painting in
+    /// `role`'s font: the chrome font for every chrome role, the editor
+    /// font (falling back to chrome before one is set) for `Editor`.
+    fn text_surface_for(&self, role: crate::FontRole) -> super::surface::CgSurface<'_> {
+        let font = match role {
+            crate::FontRole::Editor => self.current_font.as_ref().unwrap_or(&self.chrome_font),
+            _ => &self.chrome_font,
+        };
+        super::surface::CgSurface {
+            ctx: self.current_cg(),
+            font: Some(font),
+        }
+    }
+
+    /// Builds a [`super::surface::CgSurface`] over the current frame's
+    /// `CGContextRef`, painting through [`Self::chrome_font`] — the
+    /// null-context debug assert every chrome-surface painter in this
+    /// file repeats, written once here. `caller` is only for the
+    /// "outside `enter_frame_scope`" panic message.
+    fn chrome_surface(&self, caller: &str) -> super::surface::CgSurface<'_> {
+        let ctx = self.current_cg();
+        debug_assert!(
+            !ctx.is_null(),
+            "MacBackend::{caller} called outside enter_frame_scope",
+        );
+        super::surface::CgSurface {
+            ctx,
+            font: Some(&self.chrome_font),
+        }
     }
 
     // ── Accelerator matching ─────────────────────────────────────────
@@ -1424,89 +1346,11 @@ impl MacBackend {
         }
     }
 
-    /// Shared body of [`Backend::draw_status_bar_interactive`] /
-    /// [`Backend::draw_status_bar_interactive_scaled`]. `font_scale`
-    /// multiplies `chrome_font`'s point size for this paint only — `1.0`
-    /// is the unscaled case.
-    ///
-    /// Temporarily swaps `chrome_font`/`chrome_line_height`/
-    /// `chrome_char_width` (restored in every case, including the
-    /// `font_scale == 1.0` no-op path, which skips the swap entirely
-    /// rather than swap-then-immediately-restore the same values) rather
-    /// than calling [`Self::set_chrome_font`] — that setter also
-    /// re-applies [`Self::nerd_font_fallback_family`]'s cascade, which
-    /// `chrome_font` already carries; re-running it here would append the
-    /// fallback family to the family list a second time.
-    fn status_bar_paint_scaled(
-        &mut self,
-        rect: Rect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-        font_scale: f32,
-    ) -> StatusBarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-        let saved = if font_scale != 1.0 {
-            // `.max(0.1)` guards against a degenerate `font_scale` (e.g.
-            // `0.0` or negative) handing `clone_with_font_size` a
-            // zero/negative point size — `CTFont` has no documented
-            // fallback for that, so without a floor the behaviour would be
-            // backend-inconsistent with GTK's own `.max(1)` guard on its
-            // (integer, `PANGO_SCALE`-ths-of-a-point) size for the same
-            // input. `0.1pt` mirrors GTK's intent of "paint (nearly)
-            // nothing, honestly" rather than silently falling back to some
-            // ambient size.
-            let scaled_size = (self.chrome_font.pt_size() * font_scale as f64).max(0.1);
-            let scaled_font = self.chrome_font.clone_with_font_size(scaled_size);
-            let metrics = super::text::font_metrics(&scaled_font);
-            let saved_font = std::mem::replace(&mut self.chrome_font, scaled_font);
-            let saved_lh = self.chrome_line_height;
-            let saved_cw = self.chrome_char_width;
-            self.chrome_line_height = metrics.line_height;
-            self.chrome_char_width = metrics.char_width;
-            Some((saved_font, saved_lh, saved_cw))
-        } else {
-            None
-        };
-        // The status bar is chrome, not editor content, so it paints
-        // through `ChromeSurface` (routes text through
-        // `chrome_font`/`chrome_line_height`/`chrome_char_width`) —
-        // self-documenting at this call site that the *scaled* chrome
-        // font swapped in above, not whatever `self`'s own `PaintSurface`
-        // impl happens to default to, is what this paint must use. See
-        // `ChromeSurface`'s doc.
-        let theme = self.current_theme;
-        // Pass the rect's own height, not just the chrome line height,
-        // so a caller that hands this a `rect` taller than the chrome
-        // font's own line height (e.g. a fixed-height breadcrumb row)
-        // gets a background fill that covers `rect.height` entirely,
-        // matching `WinBackend`'s already-correct call.
-        let line_height = rect.height;
-        let mut surface = ChromeSurface { backend: self };
-        let layout = crate::primitives::status_bar::native_surface_paint::paint(
-            bar,
-            &mut surface,
-            &theme,
-            rect.x,
-            rect.y,
-            rect.width,
-            line_height,
-            hovered_id,
-            pressed_id,
-        );
-        if let Some((saved_font, saved_lh, saved_cw)) = saved {
-            self.chrome_font = saved_font;
-            self.chrome_line_height = saved_lh;
-            self.chrome_char_width = saved_cw;
-        }
-        layout
-    }
-
-    /// Install `bar` as the real system `NSMenu` via
-    /// [`Self::install_menu_bar`] unless it's unchanged from the last
-    /// native-path install — see the `Backend::draw_menu_bar` impl's
-    /// "Per-frame idempotence" doc section below for why a per-frame
-    /// caller needs this to be idempotent rather than rebuilding the
-    /// whole `NSMenu` tree on every call.
+    /// Install `bar` as the real system `NSMenu` unless it's unchanged
+    /// from the last install, so a caller that installs every frame
+    /// ([`crate::compose::AppMenu::render`] under the native style)
+    /// rebuilds the `NSMenu` tree only on an actual menu-state change (a
+    /// new accelerator, a toggled checkmark, …).
     ///
     /// Returns `true` when the `NSMenu` tree was (re)built, `false` when
     /// the call was a no-op because `bar` matched the last install.
@@ -1514,78 +1358,31 @@ impl MacBackend {
         if self.last_native_menu_bar.as_ref() == Some(bar) {
             return false;
         }
-        self.install_menu_bar(bar);
+        self.install_native_menu(bar);
         self.last_native_menu_bar = Some(bar.clone());
         true
     }
 
-    /// The in-window painted menu-bar strip. Reachable as the
-    /// `Custom`-style fallback from the `Backend::draw_menu_bar` trait
-    /// method below, and directly by tests that want the painted pixels
-    /// regardless of `menu_style`.
-    fn draw_menu_bar_painted(&mut self, rect: Rect, bar: &MenuBar) -> MenuBarLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_menu_bar called outside enter_frame_scope",
+    /// Builds `bar`'s `NSMenu` tree and installs it as the application's
+    /// main menu. A silent no-op off the main thread: Rust's test runner
+    /// hands every `#[test]` fn its own spawned thread, and a harness
+    /// driving `ShellApp::setup` must not panic over menus — the same
+    /// posture the helpers in [`super::menu_bar_install`] and
+    /// `request_frame_in`'s "no callback yet" no-op take.
+    fn install_native_menu(&mut self, bar: &MenuBar) {
+        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+            return;
+        };
+        // Replacing wholesale — the previous target drops when this
+        // assignment runs, after the new menu is installed.
+        let target = super::menu_bar_install::install_menu_bar(
+            mtm,
+            bar,
+            self.events.clone(),
+            self.redraw_kicker(mtm),
         );
-        // The menu bar is chrome (`ChromePrimitive::MenuBar`)
-        // — see `draw_tree`'s comment for why this reads `chrome_font`
-        // instead of `current_font`.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx non-null inside frame scope.
-        unsafe {
-            super::menu_bar::draw_menu_bar(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-            )
-        }
+        self.menu_target = Some(target);
     }
-}
-
-/// The in-window layout of a menu bar AppKit draws natively: zero
-/// height and no items, since the real menu bar lives outside the window.
-fn native_menu_bar_layout(rect: Rect) -> MenuBarLayout {
-    MenuBarLayout {
-        bounds: Rect::new(rect.x, rect.y, rect.width, 0.0),
-        visible_items: Vec::new(),
-        hit_regions: Vec::new(),
-    }
-}
-
-/// Defensive clamp for [`MacBackend::draw_editor`]: both `editor.rect`
-/// and `viewport` are already in points (see [`Viewport`]'s doc), so no
-/// scale conversion is needed — this only ever shrinks `editor.rect`'s
-/// right/bottom edge back inside `viewport`, never moves its origin or
-/// grows it.
-///
-/// Returns `None` when `editor.rect` already fits (the overwhelmingly
-/// common case — no clone), and `None` rather than clamping at all when
-/// `viewport` is the all-zero default (`MacBackend::new` before its first
-/// `begin_frame`), so a backend used outside the normal
-/// `begin_frame` → `enter_frame_scope` → `draw_editor` sequence keeps
-/// unclamped behaviour instead of silently painting nothing.
-fn clamp_editor_rect_to_viewport(editor: &Editor, viewport: Viewport) -> Option<Editor> {
-    if viewport.width <= 0.0 || viewport.height <= 0.0 {
-        return None;
-    }
-    let rect = editor.rect;
-    let max_width = (viewport.width - rect.x).max(0.0);
-    let max_height = (viewport.height - rect.y).max(0.0);
-    if rect.width <= max_width && rect.height <= max_height {
-        return None;
-    }
-    let mut clamped = editor.clone();
-    clamped.rect.width = rect.width.min(max_width);
-    clamped.rect.height = rect.height.min(max_height);
-    Some(clamped)
 }
 
 impl Default for MacBackend {
@@ -1623,10 +1420,6 @@ impl crate::runtime::PreprocessBackend for MacBackend {
         self.focused_activity_bar_id()
     }
 
-    fn focus_manager_mut(&mut self) -> &mut crate::focus::FocusManager {
-        &mut self.focus
-    }
-
     fn match_keypress(&self, key: &Key, modifiers: Modifiers) -> Option<AcceleratorId> {
         self.match_keypress(key, modifiers)
     }
@@ -1643,6 +1436,18 @@ impl crate::runtime::PreprocessBackend for MacBackend {
     fn paste_modifier(&self) -> crate::desktop::PasteModifier {
         crate::desktop::PasteModifier::Cmd
     }
+
+    /// Forwards to the [`crate::widget_state::WidgetRoutingState`] in
+    /// this backend's [`crate::backend_core::BackendCore`] — see
+    /// [`crate::runtime::PreprocessBackend::widget_routing_mut`]'s doc
+    /// for what a backend keeping the trait's `None` default opts out of.
+    fn widget_routing_mut(&mut self) -> Option<&mut crate::widget_state::WidgetRoutingState> {
+        Some(self.core.widget_routing_mut())
+    }
+
+    fn focus_tree_mut(&mut self) -> &mut crate::focus::FocusTree {
+        &mut self.focus_tree
+    }
 }
 
 impl crate::backend::sealed::Sealed for MacBackend {}
@@ -1650,6 +1455,13 @@ impl crate::backend::sealed::Sealed for MacBackend {}
 impl Backend for MacBackend {
     fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    fn cell_grid(&self) -> bool {
+        // Core Graphics draws in points on a continuous surface:
+        // `viewport` is in points, scaled by the screen's backing-scale
+        // factor, not in whole terminal cells.
+        false
     }
 
     fn begin_frame(&mut self, viewport: Viewport) {
@@ -1664,12 +1476,12 @@ impl Backend for MacBackend {
         // `overlay_bounds_this_frame`'s own doc. Same per-frame lifecycle
         // as `zones`.
         self.overlay_bounds_this_frame.clear();
-        // Clear the focused activity bar — re-set by `draw_activity_bar`
+        // Clear the focused activity bar — re-set by `end_frame`
         // during this render pass if a bar is still keyboard-focused. Same
         // per-frame lifecycle as `zones`, matching `GtkBackend::begin_frame`.
         self.focused_activity_bar = None;
         // Clear last frame's modal paint marks so this frame has
-        // to earn them again (via draw_dialog/draw_palette/draw_context_menu).
+        // to earn them again (via draw_primitive/draw_dyn).
         self.modal_stack.borrow_mut().reset_frame_paint();
         // Clear per-frame text regions so stale registrations from the
         // previous frame don't linger. Mirrors `GtkBackend`/`TuiBackend`/
@@ -1678,6 +1490,9 @@ impl Backend for MacBackend {
     }
 
     fn end_frame(&mut self) {
+        // The rail that holds keyboard focus is whichever activity bar this
+        // frame painted with `is_keyboard_focused` set.
+        self.focused_activity_bar = crate::primitives::activity_bar::painted_keyboard_focused_bar();
         // No-op flush-wise. AppKit's `drawRect:` flushes when it returns;
         // this method exists for parity with backends that need an
         // explicit flush.
@@ -1854,10 +1669,10 @@ impl Backend for MacBackend {
         let mut out: Vec<UiEvent> = self.events.borrow_mut().drain(..).collect();
         // Fold in any `UiEvent::User` payloads a background thread queued
         // via `waker()` since the last drain. Unconditional, matching
-        // `TuiBackend`/`GtkBackend::poll_events` — `macos::run`'s `paint`
-        // closure calls this on every repaint, and `waker()`'s
-        // `DispatchQueue::main().exec_async` nudge schedules exactly such
-        // a repaint out-of-band the moment a background thread wakes.
+        // `TuiBackend`/`GtkBackend::poll_events` — `macos::run`'s
+        // `QuadraView::dispatch_queued_events` calls this from the wake
+        // callback, which `waker()`'s `DispatchQueue::main().exec_async`
+        // nudge invokes the moment a background thread wakes.
         self.user_events.drain_into(&mut out);
         // Fold in any `UiEvent::NotificationActivated` a notification
         // delegate callback queued via `NotificationEventSink::deliver`
@@ -1885,14 +1700,12 @@ impl Backend for MacBackend {
 
     /// See [`Backend::waker`]'s doc for the full cross-backend contract.
     /// macOS's implementation, like GTK's, can't rely on a bounded poll
-    /// alone: `macos::run`'s `paint` closure only drains
-    /// [`Self::poll_events`] when AppKit actually calls `drawRect:`, and
-    /// nothing periodic forces that — unlike GTK's 33ms idle timer or
-    /// TUI's bounded `wait_events(timeout)`, a `MacBackend` app with no
-    /// unrelated user input or timer would never repaint at all, so a
-    /// background result would sit in the queue forever with nothing to
-    /// surface it. `dispatch2::DispatchQueue::main().exec_async` is GCD's
-    /// own thread-safe "run this on the main thread" primitive.
+    /// alone: AppKit's run loop is callback-driven, and unlike GTK's 33ms
+    /// idle timer or TUI's bounded `wait_events(timeout)` nothing in it
+    /// periodically drains [`Self::poll_events`] on its own, so without a
+    /// nudge a background result would sit in the queue until some
+    /// unrelated event arrived. `dispatch2::DispatchQueue::main()
+    /// .exec_async` is GCD's own "run this on the main thread" primitive.
     ///
     /// The dispatched closure can't touch `Rc<RefCell<MacBackend>>`/
     /// `Rc<RefCell<App>>`/the `QuadraView` directly (none are `Send`, and
@@ -1900,7 +1713,8 @@ impl Backend for MacBackend {
     /// `objc2` — `waker()` only has `&self` in any case, no handle to the
     /// app or view at all). It instead calls back into
     /// [`Self::wake_callback`], the `Rc<dyn Fn()>` `macos::run::run`
-    /// installs via [`Self::set_wake_callback`] that calls
+    /// installs via [`Self::set_wake_callback`]: it drains the queue
+    /// through `AppLogic::handle`, then calls
     /// `view.setNeedsDisplay(true)` — the same repaint request
     /// [`crate::runtime::ReactionSink::request_redraw`] issues for every
     /// other event. [`dispatch2::MainThreadBound`] is what makes carrying
@@ -2018,33 +1832,14 @@ impl Backend for MacBackend {
         self.core.set_menu_style(style);
     }
 
-    /// This used to `.expect()` the `MainThreadMarker`, which panics
-    /// whenever called off the main thread. Every *real* call site
-    /// (`macos::shell_runner`) is already on the main thread — but Rust's
-    /// test runner hands every `#[test]` fn its own spawned thread, so any
-    /// harness driving `ShellApp::setup` through a call to this method
-    /// panicked, taking down a `setup()` that has nothing else to do with
-    /// menus. The sibling helpers in [`super::menu_bar_install`] already
-    /// degrade gracefully instead of panicking; this matches that shape —
-    /// a silent no-op off the main thread, same posture as
-    /// `request_frame_in`'s "no callback yet" no-op.
+    /// Installs `bar` as the system menu bar; an unchanged `bar` is a
+    /// no-op — see [`Self::install_menu_bar_if_changed`].
     fn install_menu_bar(&mut self, bar: &crate::primitives::menu_bar::MenuBar) {
-        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
-            return;
-        };
-        // Replacing wholesale — the previous target drops when this
-        // assignment runs, after the new menu is installed.
-        let target = super::menu_bar_install::install_menu_bar(
-            mtm,
-            bar,
-            self.events.clone(),
-            self.redraw_kicker(mtm),
-        );
-        self.menu_target = Some(target);
+        let _ = self.install_menu_bar_if_changed(bar);
     }
 
-    /// See [`Self::install_menu_bar`]'s doc — same off-main-thread
-    /// degradation, same rationale.
+    /// A silent no-op off the main thread — see
+    /// [`Self::install_native_menu`]'s doc for the rationale.
     fn show_context_menu(
         &mut self,
         menu: &crate::primitives::context_menu::ContextMenu,
@@ -2074,12 +1869,20 @@ impl Backend for MacBackend {
         self.drag_state.clone()
     }
 
-    fn focus_manager(&self) -> &crate::focus::FocusManager {
-        &self.focus
+    fn focus_tree(&self) -> &crate::focus::FocusTree {
+        &self.focus_tree
     }
 
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
-        self.focus.set_focus(id)
+        self.focus_tree.set_focus(id.map(|id| (id, None)))
+    }
+
+    fn frame_capture(&mut self) -> Option<&mut crate::frame::FrameCapture> {
+        Some(&mut self.frame_capture)
+    }
+
+    fn last_frame(&self) -> Option<&crate::frame::OwnedFrame> {
+        self.frame_capture.last_frame()
     }
 
     /// Strokes the generic tab-stop focus-ring convention around `rect`.
@@ -2426,8 +2229,7 @@ impl Backend for MacBackend {
 
     /// `NSEvent.scrollingDeltaY` is already in real points, not row
     /// notches like every other backend reports — divide by
-    /// `row_height` (on `TreeController`, [`Self::tree_scroll_row_height`]'s
-    /// result, the *same* basis the caller multiplies back by) to land
+    /// `row_height` (the *same* basis the caller multiplies back by) to land
     /// in row-unit currency without losing the real-pixel round-trip.
     /// Guards a non-positive or non-finite `row_height` (degenerate font
     /// state) by falling back to the trait default (pass delta through
@@ -2438,20 +2240,6 @@ impl Backend for MacBackend {
         } else {
             delta_y
         }
-    }
-
-    /// The tree's real painted row pitch: [`Self::resolved_row_height`]
-    /// of the chrome font metric, run through the same
-    /// [`crate::primitives::layout_metrics::tree_row_pitch`] formula
-    /// [`Self::tree_layout`]/[`Self::draw_tree_with_state`] paint rows
-    /// at — not [`Self::line_height`] (the *editor* font metric), which
-    /// disagrees with that painted pitch whenever the chrome font's
-    /// line height differs from the editor font's.
-    fn tree_scroll_row_height(&self, tree: &TreeView) -> f32 {
-        crate::primitives::layout_metrics::tree_row_pitch(
-            tree,
-            self.resolved_row_height(self.chrome_line_height),
-        ) as f32
     }
 
     /// Forwards to [`Self::set_current_line_height`] — the
@@ -2468,17 +2256,6 @@ impl Backend for MacBackend {
         MacBackend::set_current_char_width(self, char_width as f64);
     }
 
-    /// `chrome_char_width`, not `current_char_width` — [`Self::draw_list`]
-    /// paints row text with `chrome_font`, and
-    /// `chrome_char_width` is that font's real advance, kept in sync by
-    /// [`Self::set_chrome_font`] whenever [`Backend::set_ui_font`]
-    /// changes it. This is exactly the metric-mismatch hazard `chrome_font`
-    /// / `current_font`'s separate cached widths exist to avoid —
-    /// see `chrome_font`'s field doc.
-    fn list_char_width(&self) -> f32 {
-        self.chrome_char_width as f32
-    }
-
     /// Real Core Text measurement via [`super::text::measure_text`]
     /// against `chrome_font`/`current_font` — the same per-role `CTFont`
     /// resolution [`Self::surface_draw_text_run_with_role`] uses,
@@ -2487,2539 +2264,12 @@ impl Backend for MacBackend {
     /// has been called.
     fn measure_text(&self, text: &str, role: crate::FontRole) -> (f32, f32) {
         let font = match role {
-            crate::FontRole::Chrome => &self.chrome_font,
+            crate::FontRole::Chrome | crate::FontRole::ChromeBold => &self.chrome_font,
+            crate::FontRole::Icon => &self.chrome_font,
             crate::FontRole::Editor => self.current_font.as_ref().unwrap_or(&self.chrome_font),
         };
         let (w, h) = super::text::measure_text(font, text);
         (w as f32, h as f32)
-    }
-
-    // ── Drawing ────────────────────────────────────────────────────
-
-    fn draw_tree(&mut self, rect: Rect, tree: &TreeView) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tree called outside enter_frame_scope",
-        );
-        // Row labels/badges/chevrons are chrome (`ChromePrimitive::Tree`),
-        // so row spacing uses the chrome metric — same reason as the MSV
-        // fix in 7dfbad5e.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.chrome_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::tree::draw_tree(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                tree,
-                &theme,
-                &self.current_style,
-                line_height,
-                self.nerd_fonts_enabled,
-            );
-        }
-    }
-    /// [`Self::draw_tree`], plus hover/press tinting, a focus-visible
-    /// ring, and — when `state.scroll_px` is `Some` — a pixel-precise
-    /// scroll position instead of only [`TreeView::scroll_offset`]'s
-    /// whole-row value, via [`super::tree::draw_tree_with_state`].
-    /// `state.scroll_px: None` paints pixel-identically to
-    /// [`Self::draw_tree`].
-    fn draw_tree_with_state(
-        &mut self,
-        rect: Rect,
-        tree: &TreeView,
-        state: &crate::primitives::tree::TreePaintState,
-        focus_ring_visible: bool,
-    ) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tree_with_state called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.chrome_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::tree::draw_tree_with_state(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                tree,
-                &theme,
-                &self.current_style,
-                line_height,
-                self.nerd_fonts_enabled,
-                state,
-                focus_ring_visible,
-            );
-        }
-    }
-    fn draw_list(&mut self, rect: Rect, list: &ListView) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_list called outside enter_frame_scope",
-        );
-        // The list is chrome (`ChromePrimitive::List`) — paint through
-        // `chrome_font` at `chrome_line_height`, matching the compose
-        // layer's layout and `list_layout` hit regions.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.chrome_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::list::draw_list(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                list,
-                &theme,
-                &self.current_style,
-                line_height,
-                self.nerd_fonts_enabled,
-            );
-        }
-    }
-    /// [`Self::draw_list`], plus hover/press tinting, a focus-visible
-    /// ring, and — when `state.scroll_px` is `Some` — a pixel-precise
-    /// scroll position instead of only [`ListView::scroll_offset`]'s
-    /// whole-row value, via [`super::list::draw_list_with_state`].
-    /// `state.scroll_px: None` paints pixel-identically to
-    /// [`Self::draw_list`].
-    fn draw_list_with_state(
-        &mut self,
-        rect: Rect,
-        list: &ListView,
-        state: &crate::primitives::list::ListPaintState,
-        focus_ring_visible: bool,
-    ) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_list_with_state called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.chrome_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::list::draw_list_with_state(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                list,
-                &theme,
-                &self.current_style,
-                line_height,
-                self.nerd_fonts_enabled,
-                state,
-                focus_ring_visible,
-            );
-        }
-    }
-    fn draw_data_table(
-        &mut self,
-        rect: Rect,
-        table: &DataTable,
-        hovered_idx: Option<usize>,
-    ) -> DataTableLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_data_table called outside enter_frame_scope",
-        );
-        // `DataTable` is chrome, not editor content — paint through
-        // `chrome_font`, matching `draw_tree`'s comment above.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.current_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::data_table::draw_data_table(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                table,
-                &theme,
-                line_height,
-                hovered_idx,
-            )
-        }
-    }
-    /// [`Self::draw_data_table`], but honouring an optional
-    /// [`crate::primitives::data_table::DataTableGlyphs`] override for the
-    /// sort-direction glyphs — `glyphs: None` reproduces
-    /// [`Self::draw_data_table`] exactly.
-    fn draw_data_table_with_glyphs(
-        &mut self,
-        rect: Rect,
-        table: &DataTable,
-        hovered_idx: Option<usize>,
-        glyphs: Option<&crate::primitives::data_table::DataTableGlyphs>,
-    ) -> DataTableLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_data_table_with_glyphs called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.current_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::data_table::draw_data_table_with_glyphs(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                table,
-                &theme,
-                line_height,
-                hovered_idx,
-                glyphs,
-                self.nerd_fonts_enabled,
-            )
-        }
-    }
-    /// [`Self::draw_data_table`], plus — when `state.scroll_px` is
-    /// `Some` — a pixel-precise scroll position instead of only
-    /// [`DataTable::scroll_offset`]'s whole-row value, via
-    /// [`super::data_table::draw_data_table_with_state`].
-    /// `state.scroll_px: None` paints pixel-identically to
-    /// [`Self::draw_data_table`].
-    fn draw_data_table_with_state(
-        &mut self,
-        rect: Rect,
-        table: &DataTable,
-        state: &crate::primitives::data_table::DataTablePaintState,
-    ) -> DataTableLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_data_table_with_state called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.resolved_row_height(self.current_line_height);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::data_table::draw_data_table_with_state(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                table,
-                &theme,
-                line_height,
-                state,
-            )
-        }
-    }
-    fn data_table_layout(&self, rect: Rect, table: &DataTable) -> DataTableLayout {
-        // No-paint twin of `draw_data_table` — must agree with what
-        // that method painted.
-        let font = &self.chrome_font;
-        super::data_table::mac_data_table_layout(
-            table,
-            font,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.resolved_row_height(self.current_line_height),
-        )
-    }
-    fn list_hscrollbar(&self, rect: Rect, list: &ListView) -> Option<crate::Scrollbar> {
-        // `ListView::h_scroll` and `max_content_width` are in character columns,
-        // but macOS works in pixels.  Convert with `current_char_width` so the
-        // returned `Scrollbar` track/thumb are in pixel units — matching what
-        // `macos::draw_list` paints and what mouse-event coords use.
-        let char_w = self.current_char_width as f32;
-        let max_w_chars = list.max_content_width? as f32;
-        let content_px = max_w_chars * char_w;
-        let border_inset = if list.bordered { char_w } else { 0.0 };
-        let visible_px = (rect.width - 2.0 * border_inset).max(0.0);
-        if content_px <= visible_px {
-            return None;
-        }
-        // Row pitch must match `draw_list`'s own (`resolved_row_height`
-        // over the chrome metric), or the thumb geometry drifts from the
-        // rows it is meant to track.
-        let row_h = self.resolved_row_height(self.chrome_line_height() as f64) as f32;
-        let track = crate::primitives::list::hscrollbar_track(rect, list.bordered, char_w, row_h);
-        Some(crate::Scrollbar::horizontal(
-            list.id,
-            track,
-            list.h_scroll as f32 * char_w,
-            content_px,
-            visible_px,
-            row_h,
-        ))
-    }
-    fn list_vscrollbar(&self, rect: Rect, list: &ListView) -> Option<crate::Scrollbar> {
-        // macOS ListView vertical-scrollbar rasteriser not yet implemented.
-        // Delegate to the primitive's geometry method using pixel units:
-        // each "row" is `resolved_row_height` tall, matching `draw_list`'s
-        // own row pitch. `scrollbar_width` sets the track's column width so
-        // this hit-test agrees exactly with what `draw_list` paints.
-        let row_h = self.resolved_row_height(self.chrome_line_height() as f64) as f32;
-        list.vscrollbar_with_track_width(
-            crate::event::Rect::new(rect.x, rect.y, rect.width, rect.height),
-            row_h,
-            self.current_style.scrollbar_width,
-        )
-    }
-    fn list_layout(&self, rect: Rect, list: &ListView) -> crate::ListViewLayout {
-        // Lists are sidebar chrome — use the chrome metric so
-        // hit regions match `draw_list`'s painted row positions.
-        super::list::mac_list_layout(
-            list,
-            rect.width as f64,
-            rect.height as f64,
-            self.resolved_row_height(self.chrome_line_height),
-            self.chrome_char_width,
-        )
-    }
-    /// Shared field-kind painting lives in
-    /// [`crate::primitives::form::paint`] now — see that fn's doc for why
-    /// `FieldKind::Toolbar` is the one variant painted here instead,
-    /// after `paint` releases its exclusive borrow of `self`.
-    fn draw_form(&mut self, rect: Rect, form: &Form) {
-        debug_assert!(
-            !self.current_cg().is_null(),
-            "MacBackend::draw_form called outside enter_frame_scope",
-        );
-        // `Form` is chrome, not editor content — see `draw_data_table`'s
-        // comment. `crate::primitives::form::paint` below paints through
-        // `self` as `&mut dyn PaintSurface`, which defaults to
-        // `chrome_font` too (see `MacBackend`'s own `PaintSurface` impl),
-        // so this `font` variable — used only for layout/measurement
-        // here — has to agree with it.
-        let font = self.chrome_font.clone();
-        let theme = self.current_theme;
-        let flayout = super::form::mac_form_layout(form, rect, self.current_line_height, &font);
-        let origin = Point::new(rect.x, rect.y);
-        crate::primitives::form::paint(form, &flayout, self, &theme, origin);
-
-        for vf in &flayout.visible_fields {
-            let Some(field) = form.fields.get(vf.field_idx) else {
-                continue;
-            };
-            let FieldKind::Toolbar(toolbar) = &field.kind else {
-                continue;
-            };
-            let label_text: String = field.label.spans.iter().map(|s| s.text.as_str()).collect();
-            let no_label = label_text.is_empty();
-            let (label_w, _) = super::text::measure_text(&font, &label_text);
-            let row_x = (origin.x + vf.bounds.x) as f64;
-            let row_y = (origin.y + vf.bounds.y) as f64;
-            let row_w = vf.bounds.width as f64;
-            let row_h = vf.bounds.height as f64;
-            let toolbar_x = if no_label {
-                row_x + 6.0
-            } else {
-                row_x + 6.0 + label_w + 12.0
-            };
-            let toolbar_w = row_x + row_w - toolbar_x;
-            if toolbar_w > 0.0 {
-                let ctx = self.current_cg();
-                debug_assert!(
-                    !ctx.is_null(),
-                    "MacBackend::draw_form called outside enter_frame_scope",
-                );
-                // SAFETY: ctx is non-null inside the frame scope.
-                unsafe {
-                    super::toolbar::draw_toolbar(
-                        ctx, &font, toolbar_x, row_y, toolbar_w, row_h, toolbar, &theme, None, None,
-                    );
-                }
-            }
-        }
-    }
-    fn draw_palette(&mut self, rect: Rect, palette: &Palette) {
-        // See `modal_stack.rs`'s "Paint-consistency detection" docs —
-        // records that this palette's surface was actually painted this frame.
-        self.modal_stack.borrow_mut().mark_painted(&palette.id);
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_palette called outside enter_frame_scope",
-        );
-        // `Palette` is chrome, not editor content — see
-        // `draw_data_table`'s comment.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let style = self.style();
-        let line_height = self.current_line_height;
-        if rect.width < 20.0 || rect.height < line_height as f32 * 4.0 {
-            return;
-        }
-        let (palette_layout, rows_h) = crate::primitives::palette::native_surface_paint::layout(
-            rect.width,
-            rect.height,
-            palette,
-            line_height as f32,
-        );
-        // Calls the shared paint directly (rather than through
-        // `super::palette::draw_palette`, whose public signature stays
-        // additive-only and so cannot take a live `&Style`) so this live
-        // backend path honours `Self::set_style` overrides.
-        let mut surface = super::surface::CgSurface {
-            ctx,
-            font: Some(font),
-        };
-        crate::primitives::palette::native_surface_paint::paint(
-            palette,
-            rect,
-            &palette_layout,
-            rows_h,
-            line_height as f32,
-            self.nerd_fonts_enabled,
-            &mut surface,
-            &theme,
-            &style,
-        );
-    }
-
-    fn palette_layout(&self, rect: Rect, palette: &Palette) -> crate::PaletteLayout {
-        super::palette::mac_palette_layout(
-            palette,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.current_line_height,
-        )
-    }
-
-    fn draw_settings_chrome(
-        &mut self,
-        rect: Rect,
-        header_text: &str,
-        query: &str,
-        placeholder: &str,
-        active: bool,
-    ) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_settings_chrome called outside enter_frame_scope",
-        );
-        // The settings header/search bar is chrome (part of `Form`),
-        // not editor content — see `draw_data_table`'s comment.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.current_line_height;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::form::draw_settings_chrome(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                line_height,
-                header_text,
-                query,
-                placeholder,
-                active,
-                &theme,
-            );
-        }
-    }
-
-    fn draw_status_bar_interactive(
-        &mut self,
-        rect: Rect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-    ) -> StatusBarLayout {
-        self.status_bar_paint_scaled(rect, bar, interaction, 1.0)
-    }
-
-    /// Same paint as [`Self::draw_status_bar_interactive`], scaling only
-    /// this call's chrome font size — see
-    /// [`crate::Backend::draw_status_bar_interactive_scaled`]'s doc for
-    /// the full rationale. Both this and the unscaled method above funnel
-    /// through [`Self::status_bar_paint_scaled`] so a fix to one applies
-    /// to both; `1.0` there is exactly the unscaled call with no scaling.
-    fn draw_status_bar_interactive_scaled(
-        &mut self,
-        rect: Rect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-        font_scale: f32,
-    ) -> StatusBarLayout {
-        self.status_bar_paint_scaled(rect, bar, interaction, font_scale)
-    }
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarHits {
-        // Icon-less spelling of `draw_tab_bar_icons` — an empty sidecar
-        // reproduces this bar pixel for pixel, so the two share
-        // one implementation rather than two paint paths that can drift.
-        self.draw_tab_bar_icons(rect, bar, &[], hovered_close_tab)
-    }
-    /// Per-tab icon glyphs, implemented on macOS via [`super::tab_bar::mac_tab_icon_extras`]
-    /// which measures each glyph with CoreText and every geometry consumer
-    /// reserves that width, so a decorated tab's label and close-button hit
-    /// box shift together and a click on the painted × still closes the tab.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_icons(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarHits {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tab_bar called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` — see
-        // `draw_tree`'s comment. This method covers both `draw_tab_bar`
-        // and `draw_tab_bar_with_chrome`: both delegate here with
-        // an empty icon sidecar. The centring math below must use
-        // `chrome_line_height`, not `current_line_height` (the editor
-        // metric) — same hazard `Self::draw_text_input`'s doc documents —
-        // or the label centres against a line height that doesn't
-        // describe the font actually painting it, leaving the row taller
-        // than the label needs and the label off-centre within it.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        // SAFETY: `ctx` is non-null inside the frame scope.
-        // `super::tab_bar::draw_tab_bar_icons` honours `rect.y`
-        // via its own `y_offset` parameter, but is never handed `rect.x`
-        // and always paints/measures from `x = 0`. The
-        // `CGContextTranslateCTM` X-only shift places the ink at
-        // `rect.x` (mirroring `Self::draw_activity_bar`'s CTM treatment);
-        // `y_offset` stays `rect.y` as before. `shift_tab_bar_hits`
-        // afterward makes the returned `TabBarHits` honour
-        // `Backend::tab_bar_layout`'s documented absolute-x contract.
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, 0.0);
-            let mut hits = super::tab_bar::draw_tab_bar_icons(
-                ctx,
-                font,
-                rect.width as f64,
-                line_height,
-                rect.y as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                &self.current_style,
-                hovered_close_tab,
-                icons,
-            );
-            CGContextRestoreGState(ctx);
-            crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-            hits
-        }
-    }
-    /// Trait-level entry point the gallery and `quadraui-binding-core`'s
-    /// render path actually call (`draw_tab_bar_with_chrome_layout`'s
-    /// sibling) — delegates to [`Self::draw_tab_bar_with_chrome_and_glyphs`]
-    /// with `glyphs: None` so `chrome.focused_index`'s ring paints from
-    /// this entry point too, not only from the `_and_glyphs` spelling.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits`
-    fn draw_tab_bar_with_chrome(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &crate::primitives::tab_bar::TabChrome,
-    ) -> TabBarHits {
-        self.draw_tab_bar_with_chrome_and_glyphs(rect, bar, hovered_close_tab, chrome, None)
-    }
-    /// `TabBarLayout`-returning counterpart to [`Self::draw_tab_bar_with_chrome`]
-    /// — the twin `quadraui-binding-core`'s `render.rs` actually calls
-    /// (`TabChrome::default().with_focused_index(tabs.focused_index)`).
-    /// Paints through [`super::tab_bar::draw_tab_bar_icons_with_glyphs`]
-    /// directly, honouring `chrome.focused_index`, even though the ring
-    /// it paints plays no part in the returned [`TabBarLayout`] — then
-    /// resolves that layout the same icon-less way
-    /// [`Self::draw_tab_bar_layout`] does.
-    fn draw_tab_bar_with_chrome_layout(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &crate::primitives::tab_bar::TabChrome,
-    ) -> TabBarLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tab_bar_with_chrome_layout called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        // SAFETY: `ctx` is non-null inside the frame scope. Same X-only
-        // CTM translate as `Self::draw_tab_bar_icons_layout` — this call
-        // discards the painted `TabBarHits`, so only the ink needs to
-        // land at `rect.x`.
-        #[allow(deprecated)] // discarded `TabBarHits`
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, 0.0);
-            let _ = super::tab_bar::draw_tab_bar_icons_with_glyphs(
-                ctx,
-                font,
-                rect.width as f64,
-                line_height,
-                rect.y as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                &self.current_style,
-                hovered_close_tab,
-                &[],
-                None,
-                self.nerd_fonts_enabled,
-                None,
-                None,
-                chrome.focused_index,
-            );
-            CGContextRestoreGState(ctx);
-        }
-        super::tab_bar::mac_tab_bar_native_layout_icons(
-            font,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            &self.current_style,
-        )
-    }
-    /// [`Self::draw_tab_bar_icons`], but honouring an optional
-    /// [`crate::primitives::tab_bar::TabBarGlyphs`] override for the
-    /// close/dirty mark — `glyphs: None` reproduces
-    /// [`Self::draw_tab_bar_icons`] exactly. `chrome.active_frame` is
-    /// unused: this rasteriser has no bracket-chrome support, matching the
-    /// trait default's own posture of ignoring that knob on backends
-    /// without it. `chrome.focused_index` *is* honoured: it paints a
-    /// focus-visible ring on the named tab (see
-    /// [`super::tab_bar::draw_tab_bar_icons_with_glyphs`]'s paint-loop
-    /// comment for the ring geometry).
-    #[allow(deprecated)] // returns the deprecated `TabBarHits`
-    fn draw_tab_bar_with_chrome_and_glyphs(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &crate::primitives::tab_bar::TabChrome,
-        glyphs: Option<&crate::primitives::tab_bar::TabBarGlyphs>,
-    ) -> TabBarHits {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tab_bar_with_chrome_and_glyphs called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        // SAFETY: `ctx` is non-null inside the frame scope. See
-        // `Self::draw_tab_bar_icons`'s doc for the CTM-translate / hit-shift
-        // dance this mirrors.
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, 0.0);
-            let mut hits = super::tab_bar::draw_tab_bar_icons_with_glyphs(
-                ctx,
-                font,
-                rect.width as f64,
-                line_height,
-                rect.y as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                &self.current_style,
-                hovered_close_tab,
-                &[],
-                glyphs,
-                self.nerd_fonts_enabled,
-                None,
-                None,
-                chrome.focused_index,
-            );
-            CGContextRestoreGState(ctx);
-            crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-            hits
-        }
-    }
-    /// `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar`]. Paints exactly as that method does
-    /// (discarding the deprecated `TabBarHits` it returns), then
-    /// separately resolves the real `TabBarLayout` via
-    /// [`super::tab_bar::mac_tab_bar_native_layout_icons`] — see that
-    /// function's doc for why macOS can't share one measurement path
-    /// between its `TabBarHits` and `TabBarLayout` accessors the way
-    /// TUI/GTK/Win do.
-    fn draw_tab_bar_layout(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        // Icon-less spelling of `draw_tab_bar_icons_layout` — see
-        // `draw_tab_bar` above for why the empty sidecar shares one path.
-        self.draw_tab_bar_icons_layout(rect, bar, &[], hovered_close_tab)
-    }
-    /// `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar_icons`] — same CoreText icon-width pass
-    /// applied to both the paint and the separately-computed
-    /// [`super::tab_bar::mac_tab_bar_native_layout_icons`] so the
-    /// returned layout describes the pixels this call just painted.
-    fn draw_tab_bar_icons_layout(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tab_bar_layout called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` — see
-        // `draw_tab_bar_icons`' comment, including why centring uses
-        // `chrome_line_height` rather than the editor's.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        // SAFETY: `ctx` is non-null inside the frame scope. Same X-only
-        // CTM translate as `Self::draw_tab_bar_icons` above — this call
-        // discards the painted `TabBarHits` anyway, so there is no return
-        // value left to shift; only the ink needs to land at `rect.x`.
-        #[allow(deprecated)] // discarded `TabBarHits` — issue #823
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, 0.0);
-            let _ = super::tab_bar::draw_tab_bar_icons(
-                ctx,
-                font,
-                rect.width as f64,
-                line_height,
-                rect.y as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                &self.current_style,
-                hovered_close_tab,
-                icons,
-            );
-            CGContextRestoreGState(ctx);
-        }
-        super::tab_bar::mac_tab_bar_native_layout_icons(
-            font,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            icons,
-            &self.current_style,
-        )
-    }
-    /// [`Self::draw_tab_bar_icons`], plus `hovered_tab`/`pressed_tab`
-    /// indices naming the whole tab (not its close glyph) the mouse is
-    /// over/held down on. Paints a tinted background behind the hovered
-    /// or pressed tab — `Theme::list_hover_bg`/`list_pressed_bg`, the
-    /// same derivation [`super::tab_bar::draw_tab_bar_icons_with_glyphs`]'s
-    /// own doc explains — rather than only tinting the close glyph the
-    /// way [`Self::draw_tab_bar`] already does.
-    ///
-    /// Calls [`super::tab_bar::draw_tab_bar_icons_with_glyphs`] directly
-    /// (icon-less, glyph-less) instead of widening [`Self::draw_tab_bar_icons`]'s
-    /// own signature — the same choice [`Self::draw_tab_bar_with_chrome_and_glyphs`]
-    /// already makes to reach the same painter.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits`
-    fn draw_tab_bar_with_state(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> TabBarHits {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tab_bar_with_state called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        // SAFETY: `ctx` is non-null inside the frame scope. See
-        // `Self::draw_tab_bar_icons`'s doc for the CTM-translate /
-        // hit-shift dance this mirrors.
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, 0.0);
-            let mut hits = super::tab_bar::draw_tab_bar_icons_with_glyphs(
-                ctx,
-                font,
-                rect.width as f64,
-                line_height,
-                rect.y as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                &self.current_style,
-                hovered_close_tab,
-                &[],
-                None,
-                self.nerd_fonts_enabled,
-                hovered_tab,
-                pressed_tab,
-                None,
-            );
-            CGContextRestoreGState(ctx);
-            crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-            hits
-        }
-    }
-    /// `TabBarLayout`-returning counterpart to [`Self::draw_tab_bar_with_state`]
-    /// — the twin the `quadraui-binding-core` paint path can actually
-    /// reach, since it calls `draw_tab_bar_layout`, never the deprecated
-    /// `draw_tab_bar`. Same hover/pressed tint as
-    /// [`Self::draw_tab_bar_with_state`]; only the returned type differs.
-    fn draw_tab_bar_layout_with_state(
-        &mut self,
-        rect: Rect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> TabBarLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tab_bar_layout_with_state called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        // SAFETY: `ctx` is non-null inside the frame scope. Same X-only
-        // CTM translate as `Self::draw_tab_bar_icons` above — this call
-        // discards the painted `TabBarHits` anyway, so there is no
-        // return value left to shift; only the ink needs to land at
-        // `rect.x`.
-        #[allow(deprecated)] // discarded `TabBarHits`
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, 0.0);
-            let _ = super::tab_bar::draw_tab_bar_icons_with_glyphs(
-                ctx,
-                font,
-                rect.width as f64,
-                line_height,
-                rect.y as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                &self.current_style,
-                hovered_close_tab,
-                &[],
-                None,
-                self.nerd_fonts_enabled,
-                hovered_tab,
-                pressed_tab,
-                None,
-            );
-            CGContextRestoreGState(ctx);
-        }
-        super::tab_bar::mac_tab_bar_native_layout_icons(
-            font,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            &self.current_style,
-        )
-    }
-    fn draw_activity_bar(
-        &mut self,
-        rect: Rect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-    ) -> Vec<ActivityBarRowHit> {
-        // Track keyboard focus so `run::dispatch_event` can redirect the
-        // next `KeyPressed` into this bar — same contract
-        // `GtkBackend::draw_activity_bar` implements.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_activity_bar called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap. This is the mandatory,
-        // non-default method real hosts reach. It painted its icon glyph
-        // through `current_font` (the editor font) until fixed to use
-        // `chrome_font`, matching every other chrome primitive's swap.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx non-null inside frame scope. `super::activity_bar`'s
-        // rasteriser is bar-relative by contract — it always
-        // paints into `(0, 0, width, height)` and returns bar-relative hit
-        // spans — so the CTM translate below is what actually places the
-        // ink at `rect`'s absolute origin, matching
-        // `GtkBackend::draw_activity_bar`'s `cr.translate(rect.x, rect.y)`.
-        // The returned `ActivityBarRowHit`s are untouched by the
-        // translate — they stay bar-relative, per contract.
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, rect.y as f64);
-            let hits = super::activity_bar::draw_activity_bar(
-                ctx,
-                font,
-                rect.width as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                hovered_idx,
-                self.nerd_fonts_enabled,
-            );
-            CGContextRestoreGState(ctx);
-            hits
-        }
-    }
-
-    fn draw_activity_bar_with_style(
-        &mut self,
-        rect: Rect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-        style: &crate::ActivityBarStyle,
-    ) -> Vec<ActivityBarRowHit> {
-        // Track keyboard focus — same contract as `draw_activity_bar` above.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_activity_bar_with_style called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap. This method also paints
-        // its icon glyph through `chrome_font`, matching `draw_activity_bar`
-        // above and every other chrome primitive.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx non-null inside frame scope. See `draw_activity_bar`
-        // above for why the CTM translate is what makes this bar-relative
-        // rasteriser paint at `rect`'s absolute origin.
-        unsafe {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, rect.x as f64, rect.y as f64);
-            let hits = super::activity_bar::draw_activity_bar_with_style(
-                ctx,
-                font,
-                rect.width as f64,
-                rect.height as f64,
-                bar,
-                style,
-                &theme,
-                hovered_idx,
-                self.nerd_fonts_enabled,
-            );
-            CGContextRestoreGState(ctx);
-            hits
-        }
-    }
-
-    fn status_bar_layout(&self, rect: Rect, bar: &StatusBar) -> StatusBarLayout {
-        // No-paint twin of `draw_status_bar`: same `mac_status_bar_layout`
-        // call, so hit regions match the painted frame exactly. Hit
-        // regions are bar-local, so `rect.x` / `rect.y` are deliberately
-        // not folded in. Measures against `chrome_font`/`chrome_line_height`,
-        // matching `draw_status_bar_interactive`'s resolution.
-        super::status_bar::mac_status_bar_layout(
-            &self.chrome_font,
-            rect.width as f64,
-            self.chrome_line_height,
-            bar,
-        )
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout(&self, rect: Rect, bar: &TabBar) -> TabBarHits {
-        // No-paint twin of `draw_tab_bar`, routed through the same
-        // `mac_tab_bar_layout_icons` + `shift_tab_bar_hits` pair
-        // `tab_bar_layout_icons` below uses, so both agree on the
-        // documented absolute contract.
-        self.tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    /// No-paint twin of [`Self::draw_tab_bar_icons`], routed through the
-    /// same [`super::tab_bar::mac_tab_bar_layout_icons`] with the same
-    /// sidecar — so the load-bearing macOS invariant (`tab_bar_layout*`
-    /// returns exactly what `draw_tab_bar*` painted) holds for decorated
-    /// tabs too, not just icon-less ones.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_icons(
-        &self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> TabBarHits {
-        // No-paint twin of `draw_tab_bar_icons` — must agree with what
-        // that method painted, so it measures against `chrome_font` too.
-        let mut hits = super::tab_bar::mac_tab_bar_layout_icons(
-            &self.chrome_font,
-            rect.width as f64,
-            bar,
-            icons,
-            &self.current_style,
-        );
-        // Bar-relative → target-surface-absolute, the same
-        // shift `Self::draw_tab_bar_icons` applies to its own returned
-        // hits after painting, so a caller that measures here and paints
-        // there sees one agreed geometry.
-        crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-        hits
-    }
-
-    /// `TabBarLayout`-returning counterpart to
-    /// [`Self::tab_bar_layout`], routed through
-    /// [`super::tab_bar::mac_tab_bar_native_layout_icons`] — see that
-    /// function's doc for why macOS can't share one measurement path
-    /// between its `TabBarHits` and `TabBarLayout` accessors.
-    fn resolve_tab_bar_layout(&self, rect: Rect, bar: &TabBar) -> TabBarLayout {
-        self.resolve_tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    /// No-paint twin of [`Self::draw_tab_bar_icons_layout`], routed
-    /// through [`super::tab_bar::mac_tab_bar_native_layout_icons`] with
-    /// the same sidecar — so a consumer that measures with this
-    /// and paints with `draw_tab_bar_icons` gets one agreed geometry.
-    fn resolve_tab_bar_layout_icons(
-        &self,
-        rect: Rect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> TabBarLayout {
-        // No-paint twin of `draw_tab_bar_icons_layout` — must agree with
-        // what that method painted, so it measures against `chrome_font` too.
-        super::tab_bar::mac_tab_bar_native_layout_icons(
-            &self.chrome_font,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            icons,
-            &self.current_style,
-        )
-    }
-
-    fn activity_bar_layout(&self, rect: Rect, bar: &ActivityBar) -> Vec<ActivityBarRowHit> {
-        // No-paint twin of `draw_activity_bar`; both walk the same
-        // activity-bar layout, so the returned bar-relative spans
-        // are exactly the rows that were painted.
-        super::activity_bar::mac_activity_bar_layout(rect.width as f64, rect.height as f64, bar)
-    }
-
-    /// Shared cell-grid painting lives in
-    /// [`crate::primitives::terminal::paint`] now — see that fn's doc
-    /// for the divergences resolved while unifying
-    /// `gtk::terminal::draw_terminal_cells`,
-    /// `macos::terminal::draw_terminal_cells` and
-    /// `win::terminal::draw_terminal_cells` into one implementation.
-    fn draw_terminal(&mut self, rect: Rect, term: &Terminal) {
-        let theme = self.current_theme;
-        let line_height = self.current_line_height;
-        let char_width = self.current_char_width;
-
-        let sb_width = match &term.scrollbar {
-            Some(sb) => sb.width.map(|w| w as f64).unwrap_or(8.0),
-            None => 0.0,
-        };
-        let cell_area_w = (rect.width as f64 - sb_width).max(0.0);
-
-        // The terminal is editor-class — paint through `EditorSurface`
-        // so its cell glyphs paint in `current_font` even though the
-        // plain `self` surface defaults to `chrome_font` (see
-        // `EditorSurface`'s doc). Scoped to a block so `self` is free
-        // again for the scrollbar paint below, which has no text of its
-        // own and is fine through the plain (chrome) surface.
-        {
-            let mut surface = EditorSurface { backend: self };
-            crate::primitives::terminal::paint(
-                term,
-                &mut surface,
-                &theme,
-                rect.x,
-                rect.y,
-                cell_area_w as f32,
-                rect.height,
-                line_height as f32,
-                char_width as f32,
-                None,
-            );
-        }
-
-        if let Some(ref sb_state) = term.scrollbar {
-            let sb = crate::primitives::scrollbar::Scrollbar::vertical(
-                term.id,
-                Rect::new(
-                    rect.x + cell_area_w as f32,
-                    rect.y,
-                    sb_width as f32,
-                    rect.height,
-                ),
-                sb_state.effective_scroll_offset() as f32,
-                sb_state.total_lines as f32,
-                sb_state.visible_lines as f32,
-                line_height as f32,
-            );
-            crate::primitives::scrollbar::native_surface_paint::paint(&sb, self, &theme);
-        }
-    }
-    /// Shared divider painting lives in
-    /// [`crate::primitives::terminal::paint_divider`] now.
-    fn draw_terminal_divider(&mut self, rect: Rect) {
-        let theme = self.current_theme;
-        crate::primitives::terminal::paint_divider(self, rect.x, rect.y, rect.height, &theme);
-    }
-    /// See `Backend::draw_solid_fill`'s doc — a pixel backend can
-    /// honor `rect` exactly via `PaintSurface::surface_fill_rect`.
-    fn draw_solid_fill(&mut self, rect: Rect, color: Color) {
-        self.surface_fill_rect(rect, color);
-        // Chrome-only paint (no text of its own) — see
-        // `TuiBackend::draw_solid_fill`'s identical registration for why.
-        self.register_zone(WidgetId::new("chrome:solid-fill"), rect);
-    }
-    /// Shared text-display painting lives in
-    /// [`crate::primitives::text_display::paint`] now — see that fn's
-    /// doc for the divergence resolved while unifying
-    /// `gtk::text_display::draw_text_display`,
-    /// `macos::text_display::draw_text_display` and
-    /// `win::text_display::draw_text_display` into one implementation.
-    fn draw_text_display(&mut self, rect: Rect, td: &TextDisplay) {
-        let theme = self.current_theme;
-        let line_height = self.current_line_height as f32;
-        let char_width = self.current_char_width as f32;
-        // `TextDisplay` is editor-class — see `draw_terminal`'s comment
-        // / `EditorSurface`'s doc.
-        let mut surface = EditorSurface { backend: self };
-        crate::primitives::text_display::paint(
-            td,
-            rect,
-            &mut surface,
-            &theme,
-            line_height,
-            char_width,
-        );
-    }
-    fn draw_command_line(&mut self, rect: Rect, cmd: &CommandLine) {
-        self.draw_command_line_selection(rect, cmd, None);
-    }
-    /// Real selection-highlight paint via the shared
-    /// `primitives::command_line::native_surface_paint::paint`.
-    fn draw_command_line_selection(
-        &mut self,
-        rect: Rect,
-        cmd: &CommandLine,
-        selection: Option<(usize, usize)>,
-    ) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_command_line_selection called outside enter_frame_scope",
-        );
-        let font = self.current_font.as_ref().unwrap_or(&self.chrome_font);
-        let theme = self.current_theme;
-        let line_height = self.current_line_height;
-        let char_width = self.current_char_width as f32;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::command_line::draw_command_line_selection(
-                ctx,
-                font,
-                cmd,
-                &theme,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                line_height,
-                char_width,
-                selection,
-            );
-        }
-    }
-    fn command_line_layout(
-        &self,
-        rect: Rect,
-        cmd: &CommandLine,
-    ) -> crate::primitives::command_line::CommandLineLayout {
-        cmd.layout(
-            rect,
-            crate::primitives::command_line::CommandLineMeasure::from_metrics(&self.measure()),
-        )
-    }
-    fn text_display_layout(&self, rect: Rect, td: &TextDisplay) -> TextDisplayLayout {
-        super::text_display::mac_text_display_layout(
-            td,
-            rect,
-            self.current_line_height,
-            self.current_char_width,
-        )
-    }
-    /// Was a layout-only stub — no background, text, or cursor
-    /// ever painted. Now builds the layout via
-    /// [`super::text_input::mac_text_input_layout`] and hands it to the
-    /// shared [`crate::primitives::text_input::paint`] through this
-    /// backend's own [`PaintSurface`] impl below, mirroring
-    /// `draw_text_display`'s / `draw_form`'s shape.
-    fn draw_text_input(
-        &mut self,
-        rect: Rect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        debug_assert!(
-            !self.current_cg().is_null(),
-            "MacBackend::draw_text_input called outside enter_frame_scope",
-        );
-        // `TextInput` is chrome: it paints through plain `self`, which
-        // resolves `chrome_font` for every glyph (see
-        // `Self::surface_measure_text`'s doc). The grid this layout
-        // builds has to use that same font's advance — `chrome_char_width`
-        // / `chrome_line_height`, not `current_char_width` /
-        // `current_line_height` — or the caret and click-to-column grid
-        // disagree with the glyphs they sit between. Same hazard
-        // `Self::list_char_width`'s doc documents for `draw_list`.
-        let theme = self.current_theme;
-        let style = self.style();
-        let line_height = self.chrome_line_height as f32;
-        let char_width = self.chrome_char_width as f32;
-        let layout = super::text_input::mac_text_input_layout(ti, rect, line_height, char_width);
-        crate::primitives::text_input::paint(ti, &layout, self, &theme, &style);
-        layout
-    }
-    fn text_input_layout(
-        &self,
-        rect: Rect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        // No-paint twin of `draw_text_input` — must agree with what that
-        // method painted, so it resolves the same chrome metrics.
-        super::text_input::mac_text_input_layout(
-            ti,
-            rect,
-            self.chrome_line_height as f32,
-            self.chrome_char_width as f32,
-        )
-    }
-    fn draw_tooltip(&mut self, tooltip: &Tooltip, layout: &TooltipLayout) {
-        self.draw_tooltip_with_chrome(tooltip, layout, &crate::TooltipChrome::default());
-    }
-
-    fn draw_tooltip_with_chrome(
-        &mut self,
-        tooltip: &Tooltip,
-        layout: &TooltipLayout,
-        chrome: &crate::TooltipChrome,
-    ) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_tooltip called outside enter_frame_scope",
-        );
-        // `Tooltip` is chrome, not editor content — see
-        // `draw_data_table`'s comment.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let style = self.style();
-        let line_height = self.current_line_height;
-        let char_width = self.current_char_width;
-        // Calls the shared paint directly (rather than through
-        // `super::tooltip::draw_tooltip_with_chrome`, whose public
-        // signature stays additive-only and so cannot take a live
-        // `&Style`) so this live backend path honours `Self::set_style`
-        // overrides — see that free function's own doc.
-        let mut surface = super::surface::CgSurface {
-            ctx,
-            font: Some(font),
-        };
-        crate::primitives::tooltip::native_surface_paint::paint(
-            tooltip,
-            layout,
-            chrome,
-            line_height as f32,
-            char_width as f32,
-            &mut surface,
-            &theme,
-            &style,
-        );
-        // See `overlay_bounds_this_frame`'s own doc: a later
-        // `draw_focus_ring` call this same frame must not stroke over this
-        // tooltip.
-        self.overlay_bounds_this_frame.push(layout.bounds);
-    }
-    fn draw_context_menu(
-        &mut self,
-        menu: &ContextMenu,
-        layout: &ContextMenuLayout,
-    ) -> Vec<(Rect, WidgetId)> {
-        // See draw_palette for why this happens before the CG borrow.
-        self.modal_stack.borrow_mut().mark_painted(&menu.id);
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_context_menu called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let style = self.style();
-        // Calls the shared paint directly (rather than through
-        // `super::context_menu::draw_context_menu`, whose public
-        // signature stays additive-only and so cannot take a live
-        // `&Style`) so this live backend path honours `Self::set_style`
-        // overrides.
-        let mut surface = super::surface::CgSurface {
-            ctx,
-            font: Some(font),
-        };
-        // `None` keeps `paint_with_glyphs`'s check/arrow defaults; the
-        // flag resolves an item's own `ContextMenuItem::icon`.
-        crate::primitives::context_menu::native_surface_paint::paint_with_glyphs(
-            menu,
-            layout,
-            crate::accelerator::Platform::Macos,
-            &mut surface,
-            &theme,
-            &style,
-            None,
-            self.nerd_fonts_enabled,
-        )
-    }
-    /// [`Self::draw_context_menu`], but honouring an optional
-    /// [`crate::primitives::context_menu::ContextMenuGlyphs`] override for
-    /// the check-mark / submenu-arrow glyphs — `glyphs: None` reproduces
-    /// [`Self::draw_context_menu`] exactly.
-    fn draw_context_menu_with_glyphs(
-        &mut self,
-        menu: &ContextMenu,
-        layout: &ContextMenuLayout,
-        glyphs: Option<&crate::primitives::context_menu::ContextMenuGlyphs>,
-    ) -> Vec<(Rect, WidgetId)> {
-        // See draw_palette for why this happens before the CG borrow.
-        self.modal_stack.borrow_mut().mark_painted(&menu.id);
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_context_menu_with_glyphs called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let style = self.style();
-        // Calls the shared paint directly — see `Self::draw_context_menu`'s
-        // comment for why.
-        let mut surface = super::surface::CgSurface {
-            ctx,
-            font: Some(font),
-        };
-        crate::primitives::context_menu::native_surface_paint::paint_with_glyphs(
-            menu,
-            layout,
-            crate::accelerator::Platform::Macos,
-            &mut surface,
-            &theme,
-            &style,
-            glyphs,
-            self.nerd_fonts_enabled,
-        )
-    }
-    fn draw_dialog(&mut self, dialog: &Dialog, layout: &DialogLayout) -> Vec<Rect> {
-        // See draw_palette for why this happens before the CG borrow.
-        self.modal_stack.borrow_mut().mark_painted(&dialog.id);
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_dialog called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap and why `line_height`
-        // stays the editor pitch.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let style = self.style();
-        let line_height = self.current_line_height;
-        // Calls the shared paint directly (rather than through
-        // `super::dialog::draw_dialog`, whose public signature stays
-        // additive-only and so cannot take a live `&Style`) so this live
-        // backend path honours `Self::set_style` overrides — the
-        // toolbar-sub-paint step below mirrors that free function's own
-        // body exactly.
-        let mut surface = super::surface::CgSurface {
-            ctx,
-            font: Some(font),
-        };
-        let button_rects = crate::primitives::dialog::native_surface_paint::paint(
-            dialog,
-            layout,
-            line_height as f32,
-            &mut surface,
-            &theme,
-            &style,
-        );
-        if let (Some(input_b), Some(DialogInput::Toolbar(toolbar))) =
-            (layout.input_bounds, dialog.input.as_ref())
-        {
-            // SAFETY: ctx is non-null inside the frame scope.
-            unsafe {
-                super::toolbar::draw_toolbar(
-                    ctx,
-                    font,
-                    input_b.x as f64,
-                    input_b.y as f64,
-                    input_b.width as f64,
-                    input_b.height as f64,
-                    toolbar,
-                    &theme,
-                    None,
-                    None,
-                );
-            }
-        }
-        button_rects
-    }
-    fn draw_float(
-        &mut self,
-        float: &crate::primitives::float::Float,
-        layout: &crate::primitives::float::FloatLayout,
-    ) {
-        // See draw_palette for why this happens before the CG borrow.
-        self.modal_stack.borrow_mut().mark_painted(&float.id);
-        let theme = self.current_theme;
-        crate::primitives::float::native_surface_paint::paint(float, layout, self, &theme);
-        // Same convention `draw_minimap`/`draw_image` use for a
-        // chrome-only primitive: register the float's own bounds under
-        // its id so it's inventory-observable.
-        self.register_zone(float.id, layout.bounds);
-    }
-    fn draw_number_input(
-        &mut self,
-        number_input: &crate::primitives::number_input::NumberInput,
-        layout: &crate::primitives::number_input::NumberInputLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::number_input::native_surface_paint::paint(
-            number_input,
-            layout,
-            self,
-            &theme,
-        );
-        self.register_zone(number_input.id, layout.bounds);
-    }
-    /// Same shape as [`Self::draw_number_input`] above.
-    fn draw_combo_box(
-        &mut self,
-        combo_box: &crate::primitives::combo_box::ComboBox,
-        layout: &crate::primitives::combo_box::ComboBoxLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::combo_box::native_surface_paint::paint(combo_box, layout, self, &theme);
-        self.register_zone(combo_box.id, layout.field_bounds);
-    }
-    fn draw_date_picker(
-        &mut self,
-        date_picker: &crate::primitives::date_picker::DatePicker,
-        layout: &crate::primitives::date_picker::DatePickerLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::date_picker::native_surface_paint::paint(
-            date_picker,
-            layout,
-            self,
-            &theme,
-        );
-        self.register_zone(date_picker.id, layout.bounds());
-    }
-    fn draw_multi_section_view(&mut self, rect: Rect, view: &MultiSectionView) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_multi_section_view called outside enter_frame_scope",
-        );
-        // Section headers and Tree/List body rows are sidebar chrome
-        // (`ChromePrimitive::MultiSectionView`). The font swaps to chrome,
-        // and `line_height` uses the chrome metric so row spacing matches
-        // the compose layer's `chrome_line_height()`-based hit regions.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.chrome_line_height;
-        let char_width = self.chrome_char_width;
-        let caret_visible = self.caret_visible.get();
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::multi_section_view::draw_multi_section_view(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                view,
-                &theme,
-                &self.current_style,
-                line_height,
-                char_width,
-                caret_visible,
-            )
-        }
-    }
-    fn msv_layout(&self, rect: Rect, view: &MultiSectionView) -> MultiSectionViewLayout {
-        super::multi_section_view::mac_msv_layout(view, rect, self.chrome_line_height)
-    }
-    fn msv_metrics(&self) -> MsvLayoutMetrics {
-        super::multi_section_view::mac_msv_metrics(self.chrome_line_height, false)
-    }
-    fn tree_layout(&self, rect: Rect, tree: &TreeView) -> TreeViewLayout {
-        super::tree::mac_tree_layout(
-            tree,
-            rect,
-            self.resolved_row_height(self.chrome_line_height),
-            &self.chrome_font,
-            self.current_style.row_padding_x,
-        )
-    }
-    fn tree_vscrollbar(&self, rect: Rect, tree: &TreeView) -> Option<crate::Scrollbar> {
-        let row_h = crate::primitives::layout_metrics::tree_row_pitch(
-            tree,
-            self.resolved_row_height(self.chrome_line_height),
-        );
-        tree.vscrollbar_with_track_width(
-            rect,
-            row_h as f32,
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH,
-        )
-    }
-    fn tree_paints_own_scrollbar(&self) -> bool {
-        true
-    }
-    fn form_layout(&self, rect: Rect, form: &Form) -> FormLayout {
-        // No-paint twin of `draw_form` — must agree with what that
-        // method painted.
-        let font = &self.chrome_font;
-        super::form::mac_form_layout(form, rect, self.current_line_height, font)
-    }
-    fn draw_editor(&mut self, _rect: Rect, editor: &Editor) -> EditorPaintResult {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_editor called outside enter_frame_scope",
-        );
-        let font = self.current_font.as_ref().unwrap_or(&self.chrome_font);
-        let theme = self.current_theme;
-        let line_height = self.current_line_height;
-        let char_width = self.current_char_width;
-        let v_scrollbar_w = self.editor_v_scrollbar_w;
-        // `editor.rect` is the sole geometry
-        // `draw_editor_with_options_and_v_scrollbar_w` reads (see that
-        // function's module doc) — this trait method's own `_rect`
-        // argument is unused by design, same as `GtkBackend::draw_editor`
-        // (see `Backend::draw_editor`'s doc for the caller invariant that
-        // the two are expected to agree). A host's `editor.rect` can
-        // disagree with this backend's real window bounds (e.g. a
-        // rounding/DPI mismatch making `editor.rect` wider than the
-        // window); painting straight into it lays the reserved scrollbar
-        // column mostly or wholly past the right edge, leaving only a
-        // sliver visible. Clamp a defensive copy so nothing this
-        // rasteriser paints — least of all the scrollbar track — can
-        // extend past the real viewport.
-        let clamped = clamp_editor_rect_to_viewport(editor, self.viewport);
-        let editor = clamped.as_ref().unwrap_or(editor);
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::editor::draw_editor_with_options_and_v_scrollbar_w(
-                ctx,
-                font,
-                editor,
-                &theme,
-                char_width,
-                line_height,
-                crate::primitives::editor::EditorPaintOptions::default(),
-                v_scrollbar_w,
-            )
-        }
-    }
-    fn set_editor_v_scrollbar_width(&mut self, px: Option<f32>) {
-        self.editor_v_scrollbar_w = px;
-    }
-    fn editor_v_scrollbar_width(&self) -> Option<f32> {
-        self.editor_v_scrollbar_w
-    }
-    fn draw_message_list(&mut self, rect: Rect, list: &MessageList) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_message_list called outside enter_frame_scope",
-        );
-        // `MessageList` is chrome, not editor content — see
-        // `draw_data_table`'s comment.
-        let font = &self.chrome_font;
-        let line_height = self.current_line_height;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::message_list::draw_message_list(
-                ctx,
-                font,
-                list,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                (rect.y + rect.height) as f64,
-                line_height,
-            );
-        }
-    }
-    fn draw_rich_text_popup(&mut self, popup: &RichTextPopup, layout: &RichTextPopupLayout) {
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap.
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_rich_text_popup called outside enter_frame_scope",
-        );
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe { super::rich_text_popup::draw_rich_text_popup(ctx, font, popup, layout, &theme) }
-    }
-
-    fn draw_rich_text_popup_with_font_role(
-        &mut self,
-        popup: &RichTextPopup,
-        layout: &RichTextPopupLayout,
-        role: crate::FontRole,
-    ) {
-        // `role` picks which live `CTFont` this call
-        // paints the popup in — `FontRole::Chrome` keeps `chrome_font`
-        // (same as plain `draw_rich_text_popup`); `FontRole::Editor`
-        // swaps in `current_font`, the same resolution
-        // `Self::measure_text`/`Self::surface_draw_text_run_with_role`
-        // already use per role.
-        if role == crate::FontRole::Chrome {
-            self.draw_rich_text_popup(popup, layout);
-            return;
-        }
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_rich_text_popup_with_font_role called outside enter_frame_scope",
-        );
-        let font = self.current_font.as_ref().unwrap_or(&self.chrome_font);
-        let theme = self.current_theme;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe { super::rich_text_popup::draw_rich_text_popup(ctx, font, popup, layout, &theme) }
-    }
-    fn draw_find_replace(&mut self, _rect: Rect, panel: &FindReplacePanel) {
-        debug_assert!(
-            !self.current_cg().is_null(),
-            "MacBackend::draw_find_replace called outside enter_frame_scope",
-        );
-        // No `set_current_font` precondition here —
-        // `crate::primitives::find_replace::paint` reaches text
-        // rendering through `PaintSurface`, whose
-        // `surface_measure_text`/`surface_draw_text_run*` read
-        // `chrome_font` unconditionally (see those methods' docs), so
-        // there is nothing for this call to precondition on.
-        let theme = self.current_theme;
-        crate::primitives::find_replace::paint(panel, self, &theme);
-    }
-    fn draw_completions(&mut self, completions: &Completions, layout: &CompletionsLayout) {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_completions called outside enter_frame_scope",
-        );
-        // The completions popup chrome (labels, icons) is chrome, not
-        // editor content — see `draw_data_table`'s comment.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe { super::completions::draw_completions(ctx, font, completions, layout, &theme) }
-    }
-    fn draw_scrollbar(&mut self, _rect: Rect, scrollbar: &Scrollbar) {
-        let theme = self.current_theme;
-        let opacity = self.scrollbar_fade_opacity();
-        crate::primitives::scrollbar::native_surface_paint::paint_with_opacity(
-            scrollbar, self, &theme, opacity,
-        );
-    }
-
-    fn draw_drop_overlay(&mut self, overlay: &crate::primitives::drop_zone::DropOverlay) {
-        let theme = self.current_theme;
-        crate::primitives::drop_zone::native_surface_paint::paint(overlay, self, &theme);
-    }
-    /// macOS's own idiomatic default for a top-level menu bar:
-    /// presents `bar` as the real system `NSMenu` whenever
-    /// [`Backend::effective_menu_style`] resolves to
-    /// [`crate::backend::ResolvedMenuStyle::Native`] — the default on
-    /// macOS, since [`Backend::backend_caps`] declares `native_menu:
-    /// true` here — falling back to [`Self::draw_menu_bar_painted`]'s
-    /// in-window strip once the app opts out via
-    /// [`Backend::set_menu_style`]`(`[`crate::backend::MenuStyle::Custom`]`)`.
-    ///
-    /// Every generic caller of this trait method — [`crate::frame`]'s
-    /// `Surface::MenuBar` dispatch, [`crate::compose::MenuSystem::render`]
-    /// — gets this for free through `&mut dyn Backend`, with no
-    /// macOS-specific call site required: macOS has no Alt-mnemonic
-    /// convention and VS Code itself defers to the system menu bar
-    /// there, so a painted `File Edit View` strip is the one that needs
-    /// opting into, not the other way round.
-    ///
-    /// # Layout contract
-    ///
-    /// The native path paints nothing and returns a layout whose
-    /// `bounds.height` is `0.0` — a caller computing "content starts
-    /// below the menu bar" from that height reserves no blank strip,
-    /// since AppKit's own menu bar lives outside the window entirely.
-    /// The painted (`Custom`) path returns exactly what
-    /// [`Self::draw_menu_bar_painted`] always has.
-    ///
-    /// # Per-frame idempotence
-    ///
-    /// Called every frame by the generic callers above, but
-    /// [`Self::install_menu_bar_if_changed`] only actually reinstalls
-    /// the `NSMenu` tree when `bar` differs from the last install — so
-    /// this does not churn `NSApp.setMainMenu:` on every tick, only on
-    /// an actual menu-state change (a new accelerator, a toggled
-    /// checkmark, …).
-    fn draw_menu_bar(&mut self, rect: Rect, bar: &MenuBar) -> MenuBarLayout {
-        match self.effective_menu_style() {
-            crate::backend::ResolvedMenuStyle::Native => {
-                self.install_menu_bar_if_changed(bar);
-                native_menu_bar_layout(rect)
-            }
-            crate::backend::ResolvedMenuStyle::Custom => self.draw_menu_bar_painted(rect, bar),
-        }
-    }
-    /// No-paint twin of [`Self::draw_menu_bar`] — must agree with what
-    /// that method returns, including its `MenuStyle` branch. Under the
-    /// native style the in-window strip has no items, so a hit-test
-    /// against this layout (as [`crate::compose::MenuSystem`]'s mouse
-    /// handling does) finds nothing to open instead of a painted
-    /// dropdown over content the strip never covered.
-    fn menu_bar_layout(&self, rect: Rect, bar: &MenuBar) -> MenuBarLayout {
-        if self.effective_menu_style() == crate::backend::ResolvedMenuStyle::Native {
-            return native_menu_bar_layout(rect);
-        }
-        let font = &self.chrome_font;
-        super::menu_bar::mac_menu_bar_layout(
-            font,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-        )
-    }
-    fn draw_split(&mut self, rect: Rect, split: &Split) -> SplitLayout {
-        let layout = super::split::mac_split_layout(
-            split,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        let theme = self.current_theme;
-        crate::primitives::split::native_surface_paint::paint(&layout, self, &theme);
-        layout
-    }
-    fn split_layout(&self, rect: Rect, split: &Split) -> SplitLayout {
-        super::split::mac_split_layout(
-            split,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-    fn draw_split_tree(&mut self, rect: Rect, tree: &SplitTree) -> SplitTreeLayout {
-        let theme = self.current_theme;
-        let layout = super::split_tree::mac_split_tree_layout(
-            tree,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        crate::primitives::split_tree::native_surface_paint::paint(&layout, self, &theme);
-        layout
-    }
-    fn split_tree_layout(&self, rect: Rect, tree: &SplitTree) -> SplitTreeLayout {
-        super::split_tree::mac_split_tree_layout(
-            tree,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn draw_panel(&mut self, rect: Rect, panel: &Panel) -> PanelLayout {
-        let theme = self.current_theme;
-        let line_height = self.current_line_height;
-        let layout = super::panel::mac_panel_layout(
-            panel,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            line_height,
-        );
-
-        // Paint the title bar through the mapped `SidebarPanel` +
-        // `Toolbar` header instead of `panel::native_surface_paint::
-        // paint`'s own title-bar painter. `layout` itself (this method's
-        // hit-test contract) stays `mac_panel_layout(...)`, unaffected
-        // by the swap.
-        //
-        // Only the title label and the title-bar background go through
-        // the delegate (`sidebar_panel::native_surface_paint::paint`).
-        // Action buttons are stripped out of the mapped header and
-        // painted here directly against `layout.visible_actions[i]`
-        // instead: the delegate measures each `Action` button by its
-        // own label width (`toolbar::measure_button`), while
-        // `layout.visible_actions` comes from `mac_panel_layout`'s fixed
-        // `PANEL_ACTION_BUTTON` width — the two widths only agree for
-        // glyphs that happen to measure exactly `PANEL_ACTION_BUTTON`
-        // wide, so delegating action paint too would let a glyph's
-        // painted pixels land outside its own hit-test rect.
-        if let Some(tb) = layout.title_bar_bounds {
-            let measure = crate::primitives::panel::PanelMeasure {
-                title_bar_height: tb.height,
-                action_button_width: crate::primitives::layout_metrics::pixel::PANEL_ACTION_BUTTON,
-                content_padding: 0.0,
-            };
-            if let Some(mut header) = panel.header_toolbar(tb, measure) {
-                // `header_toolbar` maps `panel.accent` straight onto
-                // `Toolbar::bg`, leaving it `None` (backend-picked
-                // default) when `panel.accent` is unset. `panel::
-                // native_surface_paint::paint`'s own contract instead
-                // fell back to `theme.separator` in that case — pin
-                // that default explicitly so an unaccented panel's
-                // title bar keeps its separator-coloured background
-                // rather than `sidebar_panel`'s own `theme.header_bg`
-                // default.
-                header.bg = Some(panel.accent.unwrap_or(theme.separator));
-                // `sidebar_panel`'s `ToolbarButton::Label` resolves an
-                // unset `fg` to `theme.muted_fg`; the title keeps
-                // `theme.foreground`, the same colour
-                // `panel::native_surface_paint::paint` drew it in.
-                if let Some(crate::ToolbarButton::Label { fg, .. }) = header.buttons.first_mut() {
-                    *fg = Some(theme.foreground);
-                }
-                // Drop the mapped `Action` buttons — painted below with
-                // the fixed-width hit-test bounds instead, see this
-                // block's own doc.
-                header
-                    .buttons
-                    .retain(|b| !matches!(b, crate::ToolbarButton::Action { .. }));
-                let sidebar = crate::primitives::sidebar_panel::SidebarPanel {
-                    id: panel.id,
-                    toolbar: Some(header),
-                    toolbar_height: Some(tb.height),
-                };
-                crate::primitives::sidebar_panel::native_surface_paint::paint(
-                    &sidebar, self, &theme, tb, tb.height, None, None,
-                );
-
-                let title_bg = panel.accent.unwrap_or(theme.separator);
-                for va in &layout.visible_actions {
-                    let Some(action) = panel.actions.get(va.action_idx) else {
-                        continue;
-                    };
-                    let action_bg = if action.is_active {
-                        theme.accent_bg
-                    } else {
-                        title_bg
-                    };
-                    self.surface_fill_rect(va.bounds, action_bg);
-                    let (gw, gh) = self.surface_measure_text(&action.icon);
-                    let glyph_x = va.bounds.x + (va.bounds.width - gw) / 2.0;
-                    self.surface_draw_icon_glyph(
-                        Rect::new(glyph_x, va.bounds.y, gw, gh),
-                        &action.icon,
-                        theme.foreground,
-                    );
-                }
-            }
-        }
-
-        layout
-    }
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn panel_layout(&self, rect: Rect, panel: &Panel) -> PanelLayout {
-        super::panel::mac_panel_layout(
-            panel,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.current_line_height,
-        )
-    }
-    fn draw_canvas(&mut self, rect: Rect, canvas: &Canvas) -> CanvasLayout {
-        let layout = canvas.layout(rect);
-        crate::primitives::canvas::native_surface_paint::paint(canvas, &layout, self);
-        layout
-    }
-    /// Paint via the shared [`crate::primitives::button::native_surface_paint::paint`].
-    fn draw_button(&mut self, rect: Rect, button: &Button) -> ButtonLayout {
-        self.draw_button_with_state(rect, button, &crate::InteractionState::new())
-    }
-
-    /// Paint via the shared [`crate::primitives::button::native_surface_paint::paint`],
-    /// passing through `interaction`'s resolved hover/pressed state for
-    /// `button.id`.
-    fn draw_button_with_state(
-        &mut self,
-        rect: Rect,
-        button: &Button,
-        interaction: &crate::InteractionState,
-    ) -> ButtonLayout {
-        let theme = self.current_theme;
-        let style = self.style();
-        let layout = crate::primitives::button::native_surface_paint::paint(
-            button,
-            self,
-            &theme,
-            rect,
-            &style,
-            interaction.is_hovered(&button.id),
-            interaction.is_pressed(&button.id),
-        );
-        self.register_zone(button.id, rect);
-        layout
-    }
-    fn button_layout(&self, rect: Rect, button: &Button) -> ButtonLayout {
-        button.layout(rect)
-    }
-    /// Paint via the shared [`crate::primitives::radio_group::native_surface_paint::paint`].
-    /// The per-option measure is nominal (`rect.width` × the chrome
-    /// line height) since there is no native text-metrics surface to
-    /// measure against yet.
-    fn draw_radio_group(&mut self, rect: Rect, group: &RadioGroup) -> RadioGroupLayout {
-        let theme = self.current_theme;
-        let row_height = self.current_line_height as f32;
-        let layout = crate::primitives::radio_group::native_surface_paint::paint(
-            group, self, &theme, rect, row_height,
-        );
-        for (option, item) in group.options.iter().zip(layout.items.iter()) {
-            self.register_zone(option.id, *item);
-        }
-        layout
-    }
-    fn radio_group_layout(&self, rect: Rect, group: &RadioGroup) -> RadioGroupLayout {
-        let row_height = self.current_line_height as f32;
-        group.layout(rect, |_option: &RadioOption| RadioOptionMeasure {
-            width: rect.width,
-            height: row_height,
-        })
-    }
-    /// Paint via the shared [`crate::primitives::switch::native_surface_paint::paint`].
-    /// Chrome-only (no label of its own), so this also registers a
-    /// click zone — same "paint + register" pairing as
-    /// [`Self::draw_focus_ring`].
-    fn draw_switch(&mut self, rect: Rect, switch: &Switch) -> SwitchLayout {
-        let theme = self.current_theme;
-        let layout =
-            crate::primitives::switch::native_surface_paint::paint(switch, self, &theme, rect);
-        self.register_zone(switch.id, rect);
-        layout
-    }
-    fn switch_layout(&self, rect: Rect, switch: &Switch) -> SwitchLayout {
-        switch.layout(rect)
-    }
-    fn draw_toast_overlay(&mut self, rect: Rect, stack: &ToastOverlay) -> ToastStackLayout {
-        // `PaintSurface::surface_fill_rect`/`surface_draw_text_run` (etc)
-        // each debug_assert their own frame + font internally, so
-        // this method needs no separate ctx/font fetch of its own.
-        let theme = self.current_theme;
-        let style = self.style();
-        let line_height = self.current_line_height as f32;
-
-        let toast_slide_duration = if self.skip_animations {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(220)
-        };
-        let now = std::time::Instant::now();
-
-        // Track one entrance transition per live toast id: drop any whose
-        // toast has disappeared (dismissed toasts are removed from `stack`
-        // immediately, so there is nothing left to animate out), and start
-        // a fresh one for any id seen for the first time this frame.
-        let live_ids: HashSet<WidgetId> = stack.toasts.iter().map(|t| t.id).collect();
-        self.toast_enter.retain(|id, _| live_ids.contains(id));
-        for id in &live_ids {
-            self.toast_enter
-                .entry(*id)
-                .or_insert_with(|| Transition::start(toast_slide_duration));
-        }
-
-        // Toasts slide in from their stack's off-screen edge: right corners
-        // from beyond the viewport's right edge, left corners from beyond
-        // its left edge.
-        let start_dx = match stack.corner {
-            ToastCorner::BottomRight | ToastCorner::TopRight => rect.width,
-            ToastCorner::BottomLeft | ToastCorner::TopLeft => -rect.width,
-        };
-
-        let mut still_animating = false;
-        let offsets: HashMap<WidgetId, f32> = self
-            .toast_enter
-            .iter()
-            .map(|(id, transition)| {
-                let progress = transition.progress_at(now);
-                if progress < 1.0 {
-                    still_animating = true;
-                }
-                (*id, lerp(start_dx, 0.0, progress))
-            })
-            .collect();
-
-        let layout = crate::primitives::toast::native_surface_paint::paint_with_x_offset(
-            stack,
-            self,
-            &theme,
-            &style,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            line_height,
-            |id| offsets.get(id).copied().unwrap_or(0.0),
-        );
-
-        if still_animating {
-            self.request_frame_in(Duration::from_millis(16));
-        }
-
-        // See `overlay_bounds_this_frame`'s own doc: a later
-        // `draw_focus_ring` call this same frame must not stroke over any
-        // of these. `layout.visible_toasts[].bounds` is the toast's
-        // *resting* position (`paint_with_x_offset`'s own doc: it stays
-        // there "without perturbing the returned `ToastStackLayout`"), but
-        // during the entrance slide this frame actually painted each box
-        // shifted by `offsets[id]` — record the rect that's actually on
-        // screen, not the one it's sliding toward.
-        self.overlay_bounds_this_frame
-            .extend(layout.visible_toasts.iter().map(|t| {
-                let dx = offsets.get(&t.id).copied().unwrap_or(0.0);
-                Rect::new(t.bounds.x + dx, t.bounds.y, t.bounds.width, t.bounds.height)
-            }));
-
-        layout
-    }
-    fn toast_stack_layout(&self, rect: Rect, stack: &ToastOverlay) -> ToastStackLayout {
-        // No-paint twin of `draw_toast_overlay` — that method paints
-        // through `self` as `&mut dyn PaintSurface`, which defaults to
-        // `chrome_font` (`Toast` is chrome, not editor content) — see
-        // `draw_data_table`'s comment and `MacBackend`'s own
-        // `PaintSurface` impl.
-        let font = &self.chrome_font;
-        super::toast::mac_toast_stack_layout(
-            stack,
-            font,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            self.current_line_height,
-        )
-    }
-    /// Paint via the shared
-    /// [`crate::primitives::pipeline_view::native_surface_paint::paint`]
-    /// — see that fn's doc for the seven named divergences found while
-    /// unifying `gtk::pipeline_view::draw_pipeline_view`,
-    /// `macos::pipeline_view::draw_pipeline_view` and
-    /// `win::pipeline_view::draw_pipeline_view` into one implementation.
-    fn draw_pipeline_view(
-        &mut self,
-        rect: Rect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        let theme = self.current_theme;
-        crate::primitives::pipeline_view::native_surface_paint::paint(view, self, &theme, rect)
-    }
-    fn pipeline_view_layout(
-        &self,
-        rect: Rect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        super::pipeline_view::mac_pipeline_view_layout(
-            view,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-    /// Paint via the shared
-    /// [`crate::primitives::progress::native_surface_paint::paint`].
-    fn draw_progress(&mut self, rect: Rect, bar: &ProgressBar) -> ProgressBarLayout {
-        let theme = self.current_theme;
-        let style = self.style();
-        crate::primitives::progress::native_surface_paint::paint(bar, self, &theme, rect, &style)
-    }
-    fn progress_layout(&self, rect: Rect, bar: &ProgressBar) -> ProgressBarLayout {
-        super::progress::mac_progress_layout(
-            bar,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-    fn draw_spinner(&mut self, rect: Rect, spinner: &Spinner) -> SpinnerLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_spinner called outside enter_frame_scope",
-        );
-        // `Spinner` is chrome, not editor content — see
-        // `draw_data_table`'s comment.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::spinner::draw_spinner(ctx, font, rect.x as f64, rect.y as f64, spinner, &theme)
-        }
-    }
-    fn spinner_layout(&self, rect: Rect, spinner: &Spinner) -> SpinnerLayout {
-        // No-paint twin of `draw_spinner` — must agree with what that
-        // method painted.
-        let font = &self.chrome_font;
-        super::spinner::mac_spinner_layout(spinner, font, rect.x as f64, rect.y as f64)
-    }
-    fn draw_command_center(&mut self, rect: Rect, cc: &CommandCenter) -> CommandCenterLayout {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_command_center called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap. `line_height` stays
-        // the editor pitch (used only for vertical centring).
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        let line_height = self.current_line_height;
-        // SAFETY: ctx non-null inside frame scope.
-        unsafe {
-            super::command_center::draw_command_center(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                cc,
-                &theme,
-                line_height,
-            )
-        }
-    }
-    fn command_center_layout(&self, rect: Rect, cc: &CommandCenter) -> CommandCenterLayout {
-        // No-paint twin of `draw_command_center` — must agree with what
-        // that method painted.
-        let font = &self.chrome_font;
-        super::command_center::mac_command_center_layout(
-            cc,
-            font,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-    /// Shared chart painting lives in
-    /// [`crate::primitives::chart::paint`] now — see that fn's doc for
-    /// the divergences resolved while unifying `gtk::chart::draw_chart`,
-    /// `macos::chart::draw_chart` and `win::chart::draw_chart` into one
-    /// implementation.
-    fn draw_chart(
-        &mut self,
-        rect: Rect,
-        chart: &Chart,
-        hovered_point: Option<(usize, usize)>,
-        crosshair_x: Option<f64>,
-    ) -> ChartLayout {
-        let theme = self.current_theme;
-        let layout = self.chart_layout(rect, chart);
-        crate::primitives::chart::paint(chart, &layout, self, &theme, hovered_point, crosshair_x);
-        layout
-    }
-    /// Measured in `chrome_line_height`/`chrome_char_width`, not the
-    /// editor pitch: the geometry this returns reserves room for text —
-    /// the y-axis tick gutter is `char_width * (longest_label + 1)`, and
-    /// the x-tick, x-label and legend rows are each one `line_height`
-    /// tall — and every one of those labels is painted by
-    /// [`crate::primitives::chart::paint`] through plain `self`, whose
-    /// [`PaintSurface`] impl resolves `chrome_font` (see
-    /// [`Self::surface_measure_text`]). Sizing the gutter and rows from
-    /// the editor font while the glyphs that land in them come from the
-    /// chrome font is the metric mismatch the two cached widths exist to
-    /// avoid: axis and legend labels would clip against the plot area or
-    /// spill outside the chart's own bounds whenever the two fonts
-    /// differ in size. [`Self::surface_line_height`] reports the same
-    /// chrome pitch `paint` re-reads for the x-label offset, so layout
-    /// and paint agree on every row.
-    fn chart_layout(&self, rect: Rect, chart: &Chart) -> ChartLayout {
-        super::chart::mac_chart_layout(
-            chart,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.chrome_line_height,
-            self.chrome_char_width,
-        )
-    }
-
-    fn draw_toolbar_with_options(
-        &mut self,
-        rect: Rect,
-        bar: &crate::primitives::toolbar::Toolbar,
-        interaction: &crate::interaction::InteractionState,
-        options: crate::primitives::toolbar::ToolbarPaintOptions,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-
-        let hover_fade_duration = if self.skip_animations {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(120)
-        };
-        let now = std::time::Instant::now();
-
-        // Track a fade-in transition for whichever item is currently
-        // hovered; at most one id is hovered at a time, and there is no
-        // hover-exit state to keep animating once the pointer moves on —
-        // same entrance-only scoping as `toast_enter`.
-        if let Some(id) = hovered_id {
-            self.hover_fade.retain(|k, _| k == id);
-            self.hover_fade
-                .entry(*id)
-                .or_insert_with(|| Transition::start(hover_fade_duration));
-        } else {
-            self.hover_fade.clear();
-        }
-        let fade_progress =
-            hovered_id.and_then(|id| self.hover_fade.get(id).map(|t| t.progress_at(now)));
-        let still_fading = matches!(fade_progress, Some(p) if p < 1.0);
-
-        // While the fade-in is still animating, suppress the shared paint
-        // code's binary hover highlight (it would otherwise snap straight
-        // to full opacity) in favor of the translucent overlay painted
-        // below at `fade_progress` alpha.
-        let painted_hovered_id = if still_fading { None } else { hovered_id };
-
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_toolbar called outside enter_frame_scope",
-        );
-        // Chrome primitives are drawn through `chrome_font` —
-        // `draw_tree`'s comment explains the swap.
-        let font = &self.chrome_font;
-        let theme = self.current_theme;
-        // SAFETY: ctx is non-null inside the frame scope.
-        let layout = unsafe {
-            super::toolbar::draw_toolbar_with_options(
-                ctx,
-                font,
-                rect.x as f64,
-                rect.y as f64,
-                rect.width as f64,
-                rect.height as f64,
-                bar,
-                &theme,
-                painted_hovered_id,
-                pressed_id,
-                options,
-            )
-        };
-
-        if still_fading {
-            if let (Some(id), Some(progress)) = (hovered_id, fade_progress) {
-                if let Some(vis) = layout
-                    .visible_items
-                    .iter()
-                    .find(|v| v.action_id.as_ref() == Some(id))
-                {
-                    let item = vis.bounds;
-                    if item.width > 0.0 && item.height > 0.0 {
-                        // Mirrors `primitives::toolbar::native_surface_paint`'s
-                        // own hover-highlight geometry exactly, so the faded
-                        // overlay lines up with the opaque highlight it eases
-                        // into.
-                        const CORNER_RADIUS: f32 = 4.0;
-                        let inset = Rect::new(
-                            item.x + 2.0,
-                            item.y + 2.0,
-                            (item.width - 4.0).max(0.0),
-                            (item.height - 4.0).max(0.0),
-                        );
-                        let color = theme.hover_bg.with_alpha(progress as f64);
-                        // SAFETY: ctx is the same non-null frame-scope
-                        // pointer used by the paint call above.
-                        let mut surface = super::surface::CgSurface {
-                            ctx,
-                            font: Some(font),
-                        };
-                        surface.surface_fill_rounded_rect(inset, CORNER_RADIUS, color);
-                    }
-                }
-            }
-            self.request_frame_in(Duration::from_millis(16));
-        }
-
-        layout
-    }
-
-    fn toolbar_layout(
-        &self,
-        rect: Rect,
-        bar: &crate::primitives::toolbar::Toolbar,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        // No-paint twin of `draw_toolbar_interactive` — must agree with
-        // what that method painted, so it measures against `chrome_font` too.
-        super::toolbar::mac_toolbar_layout(
-            bar,
-            &self.chrome_font,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    fn draw_sidebar_panel_interactive(
-        &mut self,
-        rect: Rect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-        interaction: &crate::interaction::InteractionState,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let (hovered_toolbar_id, pressed_toolbar_id) =
-            (interaction.hovered(), interaction.pressed());
-        debug_assert!(
-            !self.current_cg().is_null(),
-            "MacBackend::draw_sidebar_panel called outside enter_frame_scope",
-        );
-        // `SidebarPanel` composes a `Toolbar` header — its icon glyphs
-        // are chrome (`ChromePrimitive::SidebarPanel`), not editor
-        // content — so this paints through `ChromeSurface` (routes text
-        // through `chrome_font`), the same switch
-        // `draw_status_bar_interactive` makes. The default header slot
-        // height is `Style::toolbar_height` on a pixel backend — VS
-        // Code's own toolbar height — rather than the raw
-        // `chrome_line_height` metric, which is usually shorter.
-        let theme = self.current_theme;
-        let line_height = self.resolved_toolbar_height(self.chrome_line_height) as f32;
-        let mut surface = ChromeSurface { backend: self };
-        crate::primitives::sidebar_panel::native_surface_paint::paint(
-            panel,
-            &mut surface,
-            &theme,
-            rect,
-            line_height,
-            hovered_toolbar_id,
-            pressed_toolbar_id,
-        )
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::diff_view::native_surface_paint::paint`] —
-    /// see that fn's doc for the two named divergences (row/header text
-    /// vertical alignment; header-label ellipsize vs. hard-clip) found
-    /// while unifying `gtk::diff_view::draw_diff_view`,
-    /// `macos::diff_view::draw_diff_view` and
-    /// `win::diff_view::draw_diff_view` into one implementation.
-    fn draw_diff_view(
-        &mut self,
-        rect: Rect,
-        view: &crate::primitives::diff_view::DiffView,
-    ) -> crate::primitives::diff_view::DiffViewLayout {
-        // `PaintSurface::surface_fill_rect`/`surface_draw_text_run` (etc)
-        // each debug_assert their own `!ctx.is_null()` internally, so
-        // this method needs no separate ctx/font fetch of its own.
-        //
-        // `DiffView` is editor-class — see `draw_terminal`'s comment /
-        // `EditorSurface`'s doc.
-        let theme = self.current_theme;
-        let line_height = self.current_line_height as f32;
-        let mut surface = EditorSurface { backend: self };
-        crate::primitives::diff_view::native_surface_paint::paint(
-            view,
-            &mut surface,
-            &theme,
-            rect,
-            line_height,
-        )
-    }
-
-    fn sidebar_panel_layout(
-        &self,
-        rect: Rect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        // No-paint twin of `draw_sidebar_panel_interactive` — must agree
-        // with what that method painted, so its header toolbar both
-        // measures against `chrome_font` and sizes its default slot
-        // height via `resolved_toolbar_height`, matching
-        // `draw_sidebar_panel_interactive` above. `chrome_font` is never
-        // `None` (seeded at construction — see its field doc), so there
-        // is no "no font installed yet" fallback to guard against here.
-        super::sidebar_panel::mac_sidebar_panel_layout(
-            panel,
-            &self.chrome_font,
-            self.resolved_toolbar_height(self.chrome_line_height),
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    /// Override of the trait's no-op default, which returns an empty
-    /// `BoardLayout` and paints nothing. Paint via the shared
-    /// [`crate::primitives::board::native_surface_paint::paint`].
-    fn draw_board(&mut self, rect: Rect, model: &BoardModel) -> BoardLayout {
-        let theme = self.current_theme;
-        crate::primitives::board::native_surface_paint::paint(model, self, &theme, rect)
-    }
-
-    fn board_layout(&self, rect: Rect, model: &BoardModel) -> BoardLayout {
-        super::board::mac_board_layout(
-            model,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    /// Paints through [`super::minimap::draw_minimap_cached`] (Core
-    /// Graphics fills and `CTLine` glyph runs), using the shared
-    /// `crate::primitives::minimap` legibility and span helpers GTK and
-    /// Win-GUI also use. Only the cached, atlas-backed path shapes glyphs
-    /// small enough to fit their row band once
-    /// [`crate::primitives::minimap::MinimapScale::Two`] clears the
-    /// legibility floor; the plain `draw_minimap_scaled` would use the
-    /// full editor-size font.
-    fn draw_minimap(
-        &mut self,
-        rect: Rect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::backend::MinimapPaintResult {
-        let ctx = self.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "MacBackend::draw_minimap called outside enter_frame_scope",
-        );
-        self.register_zone(minimap.id, rect);
-        let font = self.current_font.as_ref().unwrap_or(&self.chrome_font);
-        let theme = self.current_theme;
-        let dpi_scale = self.viewport.scale as f64;
-        // SAFETY: ctx is non-null inside the frame scope (checked above).
-        let layout = unsafe {
-            super::minimap::draw_minimap_cached(
-                ctx,
-                font,
-                rect,
-                minimap,
-                &theme,
-                self.minimap_scale,
-                &mut self.minimap_atlas_cache,
-                dpi_scale,
-            )
-        };
-        crate::backend::MinimapPaintResult {
-            layout,
-            painted: true,
-        }
-    }
-
-    /// The no-paint layout query — same geometry `draw_minimap` computes
-    /// internally, exposed standalone for click-routing callers that don't
-    /// need a repaint. See [`Self::draw_minimap`]'s doc comment.
-    fn minimap_layout(
-        &self,
-        rect: Rect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::primitives::minimap::MinimapLayout {
-        super::minimap::mac_minimap_layout_scaled(minimap, rect, self.minimap_scale)
-    }
-
-    fn minimap_scale(&self) -> crate::primitives::minimap::MinimapScale {
-        self.minimap_scale
-    }
-
-    fn set_minimap_scale(&mut self, scale: crate::primitives::minimap::MinimapScale) {
-        self.minimap_scale = scale;
-    }
-
-    /// The macOS `Image` rasteriser uses Core Graphics/ImageIO to
-    /// decode and paint images, the same shape of backend-specific work
-    /// that Win-GUI does. This backend also maintains a decode cache.
-    fn draw_image(
-        &mut self,
-        rect: Rect,
-        image: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        self.register_zone(image.id, rect);
-        let ctx = self.current_cg();
-        let scale = self.viewport.scale;
-        // Unlike `draw_minimap`, `draw_image` can legitimately return
-        // `Unsupported` (a decode failure, or a zero-size `rect`) without
-        // ever touching `ctx` — so the null-context guard lives inside
-        // `super::image::draw_image_cached` itself, right before the
-        // CoreGraphics calls that actually need it, rather than an
-        // unconditional upfront `debug_assert!` here.
-        //
-        // SAFETY: `super::image::draw_image_cached` only dereferences
-        // `ctx` after confirming it's non-null.
-        unsafe { super::image::draw_image_cached(ctx, rect, image, &mut self.image_cache, scale) }
     }
 
     // ─── Clipping ────────────────────────────────────────────────────────
@@ -5293,170 +2543,15 @@ impl crate::backend::TrayService for MacBackend {
 // every existing rasteriser keeps using its own private copy untouched.
 // See `paint_surface`'s module doc for the full scope note and why these
 // methods are `surface_`-prefixed instead of colliding with `Backend`'s.
-/// Adapts `&mut MacBackend` to [`PaintSurface`], routing text
-/// measurement and painting through `chrome_font`/`chrome_line_height`/
-/// `chrome_char_width` explicitly — the same resolution
-/// `MacBackend`'s own `PaintSurface` impl (below) now defaults to for
-/// every non-editor-class primitive. A call site reaches for this
-/// adapter instead of plain `self` when it needs a *scoped* chrome
-/// font — [`Self::status_bar_paint_scaled`] temporarily swaps
-/// `chrome_font`/`chrome_line_height`/`chrome_char_width` to a scaled
-/// variant and restores them afterward, and wrapping `self` in this
-/// type for the paint keeps that swap's intent self-documenting at the
-/// call site regardless of what `MacBackend`'s own default happens to
-/// resolve to. See `chrome_font`'s field doc for why `chrome_font` and
-/// `current_font` must stay separate, and [`EditorSurface`] for the
-/// mirror-image adapter that opts an editor-class primitive back into
-/// `current_font`.
-///
-/// Every font-agnostic method (fills, strokes, clip, lines, images, frame
-/// lifecycle) forwards straight through to `MacBackend`'s own impl, which
-/// doesn't touch the font either way — only the three text-shaped methods
-/// below actually differ.
-struct ChromeSurface<'a> {
-    backend: &'a mut MacBackend,
-}
-
-impl PaintSurface for ChromeSurface<'_> {
-    fn surface_begin_frame(&mut self, viewport: Viewport) {
-        self.backend.surface_begin_frame(viewport)
-    }
-
-    fn surface_end_frame(&mut self) {
-        self.backend.surface_end_frame()
-    }
-
-    fn surface_viewport(&self) -> Viewport {
-        self.backend.surface_viewport()
-    }
-
-    fn surface_line_height(&self) -> f32 {
-        self.backend.chrome_line_height as f32
-    }
-
-    fn surface_char_width(&self) -> f32 {
-        self.backend.chrome_char_width as f32
-    }
-
-    fn surface_measure_text(&self, text: &str) -> (f32, f32) {
-        let (w, h) = super::text::measure_text(&self.backend.chrome_font, text);
-        (w as f32, h as f32)
-    }
-
-    fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
-        self.backend.surface_fill_rect(rect, color)
-    }
-
-    fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.backend.surface_fill_rounded_rect(rect, radius, color)
-    }
-
-    fn surface_stroke_rect(&mut self, rect: Rect, color: Color, stroke_width: f32) {
-        self.backend.surface_stroke_rect(rect, color, stroke_width)
-    }
-
-    fn surface_stroke_rounded_rect(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        color: Color,
-        stroke_width: f32,
-    ) {
-        self.backend
-            .surface_stroke_rounded_rect(rect, radius, color, stroke_width)
-    }
-
-    fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
-        let ctx = self.backend.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "ChromeSurface::surface_draw_text_run called outside enter_frame_scope",
-        );
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::text::draw_text(
-                ctx,
-                &self.backend.chrome_font,
-                text,
-                rect.x as f64,
-                rect.y as f64,
-                ns_color_to_cg(color),
-            );
-        }
-    }
-
-    /// The chrome twin of `MacBackend`'s own override — same
-    /// `bold`/`italic`/`underline`-unsupported posture, same `scale_x`
-    /// support via [`super::text::draw_text_scaled_x`], just against
-    /// `chrome_font`.
-    ///
-    /// Not optional: this is the method the shared status-bar paint
-    /// actually calls. Without it the adapter would inherit the trait
-    /// default (forward to [`Self::surface_draw_text_run`]) — right font,
-    /// but `scale_x` silently dropped.
-    #[allow(clippy::too_many_arguments)]
-    fn surface_draw_text_run_styled(
-        &mut self,
-        rect: Rect,
-        text: &str,
-        color: Color,
-        bold: bool,
-        italic: bool,
-        underline: bool,
-        scale_x: f32,
-    ) {
-        let _ = (bold, italic, underline);
-        let ctx = self.backend.current_cg();
-        debug_assert!(
-            !ctx.is_null(),
-            "ChromeSurface::surface_draw_text_run_styled called outside enter_frame_scope",
-        );
-        // SAFETY: ctx is non-null inside the frame scope.
-        unsafe {
-            super::text::draw_text_scaled_x(
-                ctx,
-                &self.backend.chrome_font,
-                text,
-                rect.x as f64,
-                rect.y as f64,
-                scale_x as f64,
-                ns_color_to_cg(color),
-            );
-        }
-    }
-
-    fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
-        self.backend
-            .surface_draw_line(from, to, color, stroke_width)
-    }
-
-    fn surface_push_clip(&mut self, rect: Rect) {
-        self.backend.surface_push_clip(rect)
-    }
-
-    fn surface_pop_clip(&mut self) {
-        self.backend.surface_pop_clip()
-    }
-
-    fn surface_draw_image(
-        &mut self,
-        rect: Rect,
-        image: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        self.backend.surface_draw_image(rect, image)
-    }
-}
-
-/// The editor-class twin of [`ChromeSurface`] just above. That adapter
-/// exists to reach `chrome_font` from a primitive-generic call site.
-/// This one exists to reach `current_font` from one, since
+/// Adapts `&mut MacBackend` to [`PaintSurface`] so a primitive-generic
+/// call site reaches `current_font`, since
 /// [`MacBackend`]'s own [`PaintSurface`] impl (below) defaults to
 /// `chrome_font` and a handful of primitives still need the editor font.
 /// The terminal and the plain text display paint through this trait and
 /// need `EditorSurface`; the diff view also paints through this trait
 /// and needs it too. The full-screen editor paints through its own
-/// dedicated Core Text calls instead of this trait at all, so it needs
-/// neither adapter.
+/// dedicated Core Text calls instead of this trait at all, so it does
+/// not need this adapter.
 ///
 /// Every font-agnostic method (fills, strokes, clip, lines, images, frame
 /// lifecycle) forwards straight through to [`MacBackend`]'s own impl,
@@ -5563,12 +2658,11 @@ impl PaintSurface for EditorSurface<'_> {
     /// [`super::text::draw_text_scaled_x`] (which fits the terminal's
     /// wide glyphs to their cell advance), just against `current_font`.
     ///
-    /// No `surface_draw_text_run_with_role` override here (nor on
-    /// [`ChromeSurface`]): both adapters are already constructed against
-    /// one specific, caller-chosen font, so the trait default's
-    /// "answered before this verb is reached" reasoning
-    /// ([`crate::PaintSurface::surface_draw_text_run_with_role`]'s doc)
-    /// applies to both. An explicit `FontRole::Chrome` request made
+    /// No `surface_draw_text_run_with_role` override here: this adapter is
+    /// already constructed against one specific, caller-chosen font, so
+    /// the trait default's "answered before this verb is reached"
+    /// reasoning ([`crate::PaintSurface::surface_draw_text_run_with_role`]'s
+    /// doc) applies. An explicit `FontRole::Chrome` request made
     /// through a live `EditorSurface` would still paint in
     /// `current_font` — there is no call site that does this today.
     #[allow(clippy::too_many_arguments)]
@@ -5607,6 +2701,30 @@ impl PaintSurface for EditorSurface<'_> {
         }
     }
 
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+    ) {
+        self.backend
+            .text_surface_for(crate::FontRole::Editor)
+            .surface_draw_text_line(origin, text, runs, role);
+    }
+
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        self.backend
+            .text_surface_for(crate::FontRole::Editor)
+            .surface_text_x_at_index(text, runs, role, byte_idx)
+    }
+
     fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
         self.backend
             .surface_draw_line(from, to, color, stroke_width)
@@ -5620,6 +2738,32 @@ impl PaintSurface for EditorSurface<'_> {
         self.backend.surface_pop_clip()
     }
 
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        self.backend.surface_overlay_scrollbar_opacity()
+    }
+
+    fn surface_blit_alpha(
+        &mut self,
+        dest: Rect,
+        alpha: &[u8],
+        width: u32,
+        height: u32,
+        color: Color,
+    ) {
+        self.backend
+            .surface_blit_alpha(dest, alpha, width, height, color);
+    }
+
+    fn surface_glyph_alpha_sheet(
+        &mut self,
+        chars: &str,
+        _role: crate::FontRole,
+        cell: crate::primitive::Size,
+    ) -> Option<crate::AlphaSheet> {
+        self.backend
+            .surface_glyph_alpha_sheet(chars, crate::FontRole::Editor, cell)
+    }
+
     fn surface_draw_image(
         &mut self,
         rect: Rect,
@@ -5630,8 +2774,41 @@ impl PaintSurface for EditorSurface<'_> {
 }
 
 impl PaintSurface for MacBackend {
+    /// Remembers the box so a later [`Backend::draw_focus_ring`] this
+    /// frame keeps clear of it — see `overlay_bounds_this_frame`.
+    fn surface_note_overlay(&mut self, rect: Rect) {
+        self.overlay_bounds_this_frame.push(rect);
+    }
+
     fn surface_begin_frame(&mut self, viewport: Viewport) {
         Backend::begin_frame(self, viewport);
+    }
+
+    /// Paints through [`EditorSurface`], this backend's editor-font twin.
+    fn surface_with_editor_font(&mut self, paint: &mut dyn FnMut(&mut dyn PaintSurface)) -> bool {
+        paint(&mut EditorSurface { backend: self });
+        true
+    }
+
+    /// Paints through a [`super::surface::CgSurface`] carrying
+    /// `chrome_font` resized to `size_px` — Core Text points are
+    /// device-independent pixels 1:1, so no point conversion applies.
+    /// The resized font keeps `chrome_font`'s Nerd Font fallback cascade.
+    fn surface_with_icon_font(
+        &mut self,
+        size_px: f32,
+        paint: &mut dyn FnMut(&mut dyn PaintSurface),
+    ) -> bool {
+        let ctx = self.current_cg();
+        if ctx.is_null() {
+            return false;
+        }
+        let icon_font = self.chrome_font.clone_with_font_size(size_px as f64);
+        paint(&mut super::surface::CgSurface {
+            ctx,
+            font: Some(&icon_font),
+        });
+        true
     }
 
     fn surface_end_frame(&mut self) {
@@ -5658,8 +2835,8 @@ impl PaintSurface for MacBackend {
     }
 
     /// `self` is the surface every non-editor-class primitive paints
-    /// through unwrapped (`draw_panel`, `draw_toast_overlay`,
-    /// `draw_progress`, …), so this reads `chrome_font` unconditionally
+    /// through unwrapped (toasts, progress bars, …), so
+    /// this reads `chrome_font` unconditionally
     /// rather than `current_font` — see [`EditorSurface`]'s doc for the
     /// three editor-class primitives that opt back into `current_font`
     /// via a dedicated adapter instead, and `crate::font_role`'s module
@@ -5670,10 +2847,7 @@ impl PaintSurface for MacBackend {
         (w as f32, h as f32)
     }
 
-    // The trait default (ignore `bold`, forward here) already reproduces
-    // this backend's pre-#860 `status_bar` rasteriser exactly: it measured
-    // and rendered every segment at the same weight regardless of `bold`.
-
+    // The trait default (ignore `bold`) is this backend's measurement.
     fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
         let ctx = self.current_cg();
         debug_assert!(
@@ -5785,7 +2959,7 @@ impl PaintSurface for MacBackend {
     /// and `current_font` are already genuinely different `CTFont`s on
     /// this backend (see `chrome_font`'s field doc), so a `dyn
     /// PaintSurface` caller holding a live `MacBackend` can now paint
-    /// either without a separate [`ChromeSurface`] wrapper. `italic` is
+    /// either without a separate wrapper. `italic` is
     /// dropped, matching [`Self::surface_draw_text_run_styled`]'s own
     /// documented "not rendered yet" posture — adding real italic
     /// support is out of this issue's scope.
@@ -5804,7 +2978,8 @@ impl PaintSurface for MacBackend {
             "MacBackend::surface_draw_text_run_with_role called outside enter_frame_scope",
         );
         let font = match role {
-            crate::FontRole::Chrome => &self.chrome_font,
+            crate::FontRole::Chrome | crate::FontRole::ChromeBold => &self.chrome_font,
+            crate::FontRole::Icon => &self.chrome_font,
             // Falls back to `chrome_font` — never `None` — instead of
             // panicking when a host draws `FontRole::Editor` text before
             // calling `set_current_font`.
@@ -5831,6 +3006,28 @@ impl PaintSurface for MacBackend {
     /// glyph the same way this verb would.
     fn surface_draw_icon_glyph(&mut self, rect: Rect, text: &str, color: Color) {
         self.surface_draw_text_run(rect, text, color)
+    }
+
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+    ) {
+        self.text_surface_for(role)
+            .surface_draw_text_line(origin, text, runs, role);
+    }
+
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        self.text_surface_for(role)
+            .surface_text_x_at_index(text, runs, role, byte_idx)
     }
 
     fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
@@ -5874,12 +3071,53 @@ impl PaintSurface for MacBackend {
         unsafe { CGContextRestoreGState(ctx) };
     }
 
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        self.scrollbar_fade_opacity()
+    }
+
+    fn surface_blit_alpha(
+        &mut self,
+        dest: Rect,
+        alpha: &[u8],
+        width: u32,
+        height: u32,
+        color: Color,
+    ) {
+        self.chrome_surface("surface_blit_alpha")
+            .surface_blit_alpha(dest, alpha, width, height, color);
+    }
+
+    fn surface_glyph_alpha_sheet(
+        &mut self,
+        chars: &str,
+        role: crate::FontRole,
+        cell: crate::primitive::Size,
+    ) -> Option<crate::AlphaSheet> {
+        self.text_surface_for(role)
+            .surface_glyph_alpha_sheet(chars, role, cell)
+    }
+
+    /// Decodes through Core Graphics/ImageIO, keeping the decoded image
+    /// in this backend's cache.
     fn surface_draw_image(
         &mut self,
         rect: Rect,
         image: &crate::primitives::image::Image,
     ) -> crate::backend::ImagePaintResult {
-        Backend::draw_image(self, rect, image)
+        let ctx = self.current_cg();
+        let scale = self.viewport.scale;
+        // An image paint can legitimately return
+        // `Unsupported` (a decode failure, or a zero-size `rect`) without
+        // ever touching `ctx` — so the null-context guard lives inside
+        // `super::surface::image::draw_image_cached` itself, right before the
+        // CoreGraphics calls that actually need it, rather than an
+        // unconditional upfront `debug_assert!` here.
+        //
+        // SAFETY: `super::surface::image::draw_image_cached` only dereferences
+        // `ctx` after confirming it's non-null.
+        unsafe {
+            super::surface::image::draw_image_cached(ctx, rect, image, &mut self.image_cache, scale)
+        }
     }
 }
 
@@ -5928,8 +3166,8 @@ pub(crate) unsafe fn ns_fill_rect(ctx: CGContextRef, rect: Rect, c: Color) {
 /// [`crate::paint_surface::PaintSurface::surface_fill_rounded_rect`]'s
 /// doc for why every implementation of that verb does this.
 ///
-/// A degenerate (zero or negative width/height) `rect` is a no-op,
-/// same guard as [`super::cg::fill_rect_alpha`] — unlike a plain
+/// A degenerate (zero or negative width/height) `rect` is a no-op —
+/// unlike a plain
 /// `CGContextFillRect`, which CoreGraphics itself no-ops harmlessly on
 /// such a rect, the `AddArcToPoint` path below would otherwise build a
 /// malformed path from a negative `r`.
@@ -6067,7 +3305,6 @@ pub(crate) unsafe fn ns_pop_clip(ctx: CGContextRef) {
 extern "C" {
     fn CGContextSaveGState(c: CGContextRef);
     fn CGContextRestoreGState(c: CGContextRef);
-    fn CGContextTranslateCTM(c: CGContextRef, tx: CGFloat, ty: CGFloat);
     fn CGContextClipToRect(c: CGContextRef, rect: CGRect);
     fn CGContextSetRGBFillColor(
         c: CGContextRef,
@@ -6105,11 +3342,16 @@ extern "C" {
 
 #[cfg(test)]
 mod tests {
+    // Tests exercise the deprecated row-family `Backend::draw_*`/`*_layout`
+    // methods directly, alongside their `DrawsPrimitives::draw_primitive`
+    // replacements — this deprecation targets callers, not
+    // this file's own coverage of the methods it deprecates.
+    #![allow(deprecated)]
     use super::*;
     use crate::accelerator::{Accelerator, AcceleratorScope};
     use crate::event::Point;
     use crate::types::Modifiers;
-    use crate::KeyBinding;
+    use crate::{DrawsPrimitives, KeyBinding, ListView};
 
     fn acc(id: &str, key: &str) -> Accelerator {
         Accelerator {
@@ -6293,6 +3535,7 @@ mod tests {
             selected_idx: 0,
             bg: None,
             placement: Default::default(),
+            glyphs: Default::default(),
         };
         let handle = std::thread::spawn(move || {
             let mut backend = MacBackend::new();
@@ -6367,42 +3610,6 @@ mod tests {
         assert_eq!(b.wheel_delta_rows(10.0, 0.0), 10.0);
         assert_eq!(b.wheel_delta_rows(10.0, -4.0), 10.0);
         assert_eq!(b.wheel_delta_rows(10.0, f32::NAN), 10.0);
-    }
-
-    #[test]
-    fn tree_scroll_row_height_is_the_real_painted_pitch_not_the_editor_line_height() {
-        let b = MacBackend::new();
-        assert_eq!(b.line_height(), 16.0);
-        let tree = TreeView {
-            id: WidgetId::new("tree"),
-            rows: vec![crate::primitives::tree::TreeRow {
-                path: vec![0],
-                indent: 0,
-                icon: None,
-                text: crate::types::StyledText::plain("a"),
-                badge: None,
-                is_expanded: None,
-                decoration: crate::Decoration::Normal,
-                edit: None,
-            }],
-            selection_mode: crate::SelectionMode::Single,
-            selected_path: None,
-            scroll_offset: 0,
-            style: crate::TreeStyle::default(),
-            has_focus: true,
-        };
-        let row_height = b.tree_scroll_row_height(&tree);
-        // The real painted pitch is floored at `Style::row_height` and
-        // run through the tree's own 1.4x row-pitch formula, so it must
-        // not equal the raw editor `line_height()`.
-        assert_ne!(row_height, b.line_height());
-        assert_eq!(
-            row_height as f64,
-            crate::primitives::layout_metrics::tree_row_pitch(
-                &tree,
-                b.resolved_row_height(b.chrome_line_height() as f64)
-            )
-        );
     }
 
     /// The registry itself now lives in `BackendCore` — its
@@ -6657,6 +3864,26 @@ mod tests {
         assert_eq!(ev, UiEvent::WindowFocused(true));
     }
 
+    // ── Widget-contract routing engine ───────────────────────────────
+
+    /// `MacBackend::widget_routing_mut` resolves to the same persistent
+    /// `WidgetRoutingState` on every call — the counterpart of
+    /// `backend_core::tests::widget_routing_mut_is_stable_across_calls`,
+    /// proving this backend's `PreprocessBackend` override actually
+    /// forwards to `self.core` rather than, say, handing back a fresh
+    /// default each time.
+    #[test]
+    fn widget_routing_mut_is_stable_across_calls() {
+        use crate::runtime::PreprocessBackend;
+
+        let mut b = MacBackend::new();
+        b.widget_routing_mut().unwrap().hovered = Some(WidgetId::new("hovered"));
+        assert_eq!(
+            b.widget_routing_mut().unwrap().hovered,
+            Some(WidgetId::new("hovered"))
+        );
+    }
+
     #[test]
     fn poll_events_drains_queue_fifo() {
         let b = MacBackend::new();
@@ -6780,7 +4007,7 @@ mod tests {
         assert_eq!(b.char_width(), overridden_char_width);
 
         // The override doesn't clear `current_font` — draw_* methods that
-        // require a font (see e.g. `draw_tree`'s `.expect(...)`) must
+        // require a font (see e.g. `TreeView`'s paint's `.expect(...)`) must
         // keep working after a metrics override.
         assert!(b.current_font.is_some());
     }
@@ -7270,125 +4497,11 @@ mod tests {
         assert!(b.backend_caps().native_dialogs);
     }
 
-    /// Build a flat `ListView` whose widest row is `content_width` chars
-    /// wide, scrolled to `h_scroll`, with `max_content_width` populated so
-    /// it always overflows a narrow viewport. Mirrors
-    /// `primitives::list::hscrollbar_tests::list`.
-    fn bordered_overflow_list(content_width: usize, h_scroll: usize, bordered: bool) -> ListView {
-        ListView {
-            id: crate::types::WidgetId::new("l"),
-            title: None,
-            items: vec![crate::ListItem {
-                text: crate::types::StyledText::plain("x".repeat(content_width)),
-                detail: None,
-                icon: None,
-                decoration: crate::types::Decoration::default(),
-            }],
-            selected_idx: 0,
-            scroll_offset: 0,
-            has_focus: true,
-            bordered,
-            h_scroll,
-            max_content_width: Some(content_width),
-            show_v_scrollbar: false,
-        }
-    }
-
-    /// `MacBackend::list_hscrollbar` must inset the track for bordered
-    /// lists, matching the shared `primitives::list::hscrollbar_track`
-    /// helper and the GTK/Windows implementations. The vertical sibling
-    /// bug was fixed in #712, but the horizontal geometry was missed.
-    #[test]
-    fn list_hscrollbar_insets_track_for_bordered_list() {
-        let mut b = MacBackend::new();
-        b.current_char_width = 8.0;
-        b.current_line_height = 16.0;
-        // The hscrollbar's row pitch now follows `draw_list`'s own
-        // (`resolved_row_height` over the chrome metric, which defaults
-        // to `Style::row_height` on a pixel backend) — not the raw
-        // editor `current_line_height` set above, which this test keeps
-        // only for `track.x`/`track.width`'s char-width-based inset math.
-        let row_h = b.current_style.row_height;
-        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-
-        let flat = bordered_overflow_list(40, 0, false);
-        let flat_sb = b
-            .list_hscrollbar(rect, &flat)
-            .expect("overflowing content should yield a scrollbar");
-        assert_eq!(flat_sb.track.x, 0.0);
-        assert_eq!(flat_sb.track.width, 200.0);
-
-        let bordered = bordered_overflow_list(40, 0, true);
-        let bordered_sb = b
-            .list_hscrollbar(rect, &bordered)
-            .expect("overflowing content should yield a scrollbar");
-        // Inset by one char width (8px) on each side, and the thumb
-        // (contained within the track) must therefore sit strictly inside
-        // the border rather than overpainting it.
-        assert_eq!(bordered_sb.track.x, 8.0);
-        assert_eq!(bordered_sb.track.width, 184.0);
-        assert_eq!(bordered_sb.track.y, 100.0 - 2.0 * row_h);
-        assert!(bordered_sb.track.x >= rect.x + 8.0);
-        assert!(bordered_sb.track.x + bordered_sb.track.width <= rect.x + rect.width - 8.0);
-    }
-
-    // ── Style::row_height governs list/tree/table row pitch ────────────
-
-    /// On a pixel backend, `resolved_row_height` defaults to
-    /// `Style::row_height` (22, the default) rather than the raw chrome
-    /// line height, but never shrinks below it.
-    #[test]
-    fn resolved_row_height_defaults_to_style_token_but_never_shrinks_the_font_metric() {
-        let b = MacBackend::new();
-        assert_eq!(
-            b.resolved_row_height(10.0),
-            b.current_style.row_height as f64
-        );
-        assert_eq!(b.resolved_row_height(40.0), 40.0);
-        // A cell grid (TUI's architectural `1.0`) is a documented no-op.
-        assert_eq!(b.resolved_row_height(1.0), 1.0);
-    }
-
-    /// `Backend::set_style` overriding `row_height` changes the row pitch
-    /// `list_layout` resolves — the acceptance bar for this chrome metric.
-    #[test]
-    fn list_layout_row_pitch_follows_a_set_style_override() {
-        use crate::Backend;
-        let mut b = MacBackend::new();
-        b.chrome_line_height = 10.0;
-        let list = bordered_overflow_list(5, 0, false);
-        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-
-        let default_layout = b.list_layout(rect, &list);
-        assert_eq!(
-            default_layout.visible_items[0].bounds.height,
-            b.current_style.row_height
-        );
-
-        b.set_style(crate::Style::default().with_row_height(30.0));
-        let overridden_layout = b.list_layout(rect, &list);
-        assert_eq!(overridden_layout.visible_items[0].bounds.height, 30.0);
-    }
-
-    // ── #802/#961/#962: Minimap/Image must not panic on macOS, and both
-    // must actually paint ────────────────────────────────────────────────
+    // ── Minimap/Image paint real pixels on macOS ─────────────────────────
     //
-    // Before #802, `MacBackend::draw_minimap`/`draw_image` were `todo!()`
-    // — any `AppLogic` calling either generically through `&mut dyn
-    // Backend` (exactly what `examples/common/minimap_app.rs` /
-    // `image_app.rs` do, the same fixtures `tests/macos_example_driver.rs`
-    // now drives) panicked and took the whole host down on macOS while
-    // working fine on TUI/GTK/Win-GUI. #802 replaced that with an honest
-    // `painted: false` no-op / `Unsupported` result. #961 replaced the
-    // minimap no-op with a real Core Graphics/Core Text paint
-    // (`super::minimap::draw_minimap`); #962 does the same for `draw_image`
-    // via `super::image::draw_image` (Core Graphics + ImageIO). macOS is
-    // no longer the only backend painting nothing for either primitive, so
-    // `draw_minimap_paints_and_reports_painted` and
-    // `draw_image_paints_and_reports_painted` below assert pixels actually
-    // landed, not just "didn't panic" — the corrupt/missing-source cases
-    // still assert the clean `Unsupported` degrade (`draw_image_from_*`
-    // below).
+    // Both paint through their widget contracts on this backend's
+    // `PaintSurface`; the corrupt/missing-source cases still degrade to a
+    // clean `Unsupported` (`image_from_*` below).
 
     fn sample_minimap() -> crate::primitives::minimap::Minimap {
         crate::primitives::minimap::Minimap {
@@ -7403,16 +4516,18 @@ mod tests {
             visible_row_start: 0,
             visible_row_count: 10,
             total_buffer_lines: 40,
+            scale: Default::default(),
+            sizing: None,
         }
     }
 
-    /// `draw_minimap` must paint pixels and report `painted: true`.
-    /// This replaced an earlier `draw_minimap_does_not_panic_and_reports_unpainted`
-    /// test after macOS gained a real Core Graphics/Core Text minimap rasteriser.
+    /// A minimap painted through its contract paints pixels, resolves a
+    /// real layout and registers its click zone.
     #[test]
-    fn draw_minimap_paints_and_reports_painted() {
+    fn minimap_paints_and_registers_its_zone() {
         use super::super::headless::BitmapSurface;
         use super::super::text::make_font;
+        use crate::backend::DrawsPrimitives;
 
         const W: u32 = 100;
         const H: u32 = 200;
@@ -7426,19 +4541,14 @@ mod tests {
 
         let result = std::cell::RefCell::new(None);
         b.enter_frame_scope(surface.context_ptr(), |backend| {
-            *result.borrow_mut() = Some(backend.draw_minimap(rect, &minimap));
+            *result.borrow_mut() = Some(backend.draw_primitive(rect, &minimap));
         });
-        let result = result
+        let layout = result
             .into_inner()
-            .expect("draw_minimap ran inside the frame scope");
+            .expect("the minimap painted inside the frame scope");
 
         assert!(
-            result.painted,
-            "macOS now has a Core Graphics/Core Text minimap rasteriser (#961) -- \
-             `painted` must report `true`"
-        );
-        assert!(
-            !result.layout.visible_lines.is_empty(),
+            !layout.visible_lines.is_empty(),
             "the layout must be real geometry"
         );
         assert!(
@@ -7452,16 +4562,16 @@ mod tests {
                 (r, g, bl) != (255, 255, 255)
             })
         });
-        assert!(painted_any, "draw_minimap must paint non-background pixels");
+        assert!(painted_any, "the minimap must paint non-background pixels");
     }
 
-    /// `minimap_layout` (the no-paint query `AppLogic::handle` calls for
-    /// click routing) must agree with the layout `draw_minimap` just
-    /// returned — same contract every other backend upholds.
+    /// The no-paint layout query `AppLogic::handle` calls for click routing
+    /// agrees with the layout the paint just returned.
     #[test]
-    fn minimap_layout_agrees_with_draw_minimap() {
+    fn minimap_layout_agrees_with_its_paint() {
         use super::super::headless::BitmapSurface;
         use super::super::text::make_font;
+        use crate::backend::DrawsPrimitives;
 
         let surface = BitmapSurface::new(100, 200);
         let mut b = MacBackend::new();
@@ -7471,22 +4581,22 @@ mod tests {
 
         let painted = std::cell::RefCell::new(None);
         b.enter_frame_scope(surface.context_ptr(), |backend| {
-            *painted.borrow_mut() = Some(backend.draw_minimap(rect, &minimap));
+            *painted.borrow_mut() = Some(backend.draw_primitive(rect, &minimap));
         });
         let painted = painted
             .into_inner()
-            .expect("draw_minimap ran inside the frame scope");
-        let layout_only = b.minimap_layout(rect, &minimap);
+            .expect("the minimap painted inside the frame scope");
+        let layout_only = b.layout_primitive(rect, &minimap);
 
-        assert_eq!(painted.layout, layout_only);
+        assert_eq!(painted, layout_only);
     }
 
     /// Empty byte source is a clean `Unsupported` result: the decoder was
     /// tried and had nothing to decode. Deliberately called outside
     /// `enter_frame_scope` (no `ctx`) to prove decoding is attempted before
-    /// `draw_image` ever needs a live CoreGraphics context.
+    /// the paint ever needs a live CoreGraphics context.
     #[test]
-    fn draw_image_from_empty_bytes_reports_unsupported() {
+    fn image_from_empty_bytes_reports_unsupported() {
         let mut b = MacBackend::new();
         let image = crate::primitives::image::Image {
             id: WidgetId::new("logo"),
@@ -7497,7 +4607,7 @@ mod tests {
         };
         let rect = Rect::new(0.0, 0.0, 24.0, 24.0);
 
-        let result = b.draw_image(rect, &image);
+        let result = b.surface_draw_image(rect, &image);
 
         assert_eq!(
             result,
@@ -7505,18 +4615,11 @@ mod tests {
             "an empty byte source has nothing to decode -- this must be a clean \
              Unsupported result, not a panic"
         );
-        assert!(
-            b.zones().iter().any(|z| z.id == image.id),
-            "a click/hover zone must still be registered even though nothing painted"
-        );
     }
 
-    /// A tiny solid-colour PNG, generated at test time — same fixture
-    /// shape `super::super::image::tests::tiny_png_bytes` /
-    /// `win::image::tests::tiny_png_bytes` build, duplicated here (rather
-    /// than shared) because it's a test-only fixture with no runtime
-    /// purpose, matching how each backend's own `image.rs` test module
-    /// already keeps its own copy.
+    /// A tiny solid-colour PNG, generated at test time — the same fixture
+    /// the image pixel tests in `super::super::surface` build, duplicated
+    /// here because it's a test-only fixture with no runtime purpose.
     fn tiny_png_bytes() -> Vec<u8> {
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -7539,8 +4642,7 @@ mod tests {
         // `clippy::same_item_push` misreads the filter-byte push as a
         // "replace this loop with vec![0; N]" candidate — the loop body
         // also appends the row's actual pixel bytes right after it, so
-        // that rewrite doesn't apply (see `macos::image::tests::tiny_png_bytes`,
-        // whose scanline loop has the same shape).
+        // that rewrite doesn't apply.
         #[allow(clippy::same_item_push)]
         let raw = {
             let mut raw = Vec::new();
@@ -7592,12 +4694,12 @@ mod tests {
         !crc
     }
 
-    /// `draw_image` must paint pixels and report `Painted`. This replaced
-    /// an earlier degrade-to-`Unsupported` test after macOS gained a real
-    /// Core Graphics/ImageIO image rasteriser.
+    /// An image painted through its contract paints real pixels and
+    /// registers its zone.
     #[test]
-    fn draw_image_paints_and_reports_painted() {
+    fn image_paints_and_registers_its_zone() {
         use super::super::headless::BitmapSurface;
+        use crate::backend::DrawsPrimitives;
 
         const W: u32 = 64;
         const H: u32 = 64;
@@ -7614,20 +4716,10 @@ mod tests {
         };
         let rect = Rect::new(10.0, 10.0, 20.0, 20.0);
 
-        let result = std::cell::RefCell::new(None);
         b.enter_frame_scope(surface.context_ptr(), |backend| {
-            *result.borrow_mut() = Some(backend.draw_image(rect, &image));
+            backend.draw_primitive(rect, &image);
         });
-        let result = result
-            .into_inner()
-            .expect("draw_image ran inside the frame scope");
 
-        assert_eq!(
-            result,
-            crate::backend::ImagePaintResult::Painted,
-            "macOS now has a Core Graphics/ImageIO image rasteriser (#962) -- a \
-             decodable source must report Painted"
-        );
         assert!(
             b.zones().iter().any(|z| z.id == image.id),
             "a click/hover zone must be registered"
@@ -7639,7 +4731,7 @@ mod tests {
                 (r, g, bl) != (255, 255, 255)
             })
         });
-        assert!(painted_any, "draw_image must paint non-background pixels");
+        assert!(painted_any, "the image must paint non-background pixels");
     }
 
     // ── Text selection ───────────────────────────────────────────────
@@ -7910,7 +5002,8 @@ mod tests {
         b.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         let layout = std::cell::RefCell::new(None);
         b.enter_frame_scope(surface.context_ptr(), |bk| {
-            let l = bk.draw_status_bar_interactive(
+            let l = crate::DrawsPrimitives::draw_dyn(
+                bk,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &StatusBar {
                     id: WidgetId::new("bg"),
@@ -7923,11 +5016,15 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
-            );
+                &(),
+            )
+            .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+            .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+            .layout
+            .clone();
             *layout.borrow_mut() = Some(l);
         });
-        let layout = layout.into_inner().expect("draw_status_bar ran");
+        let layout = layout.into_inner().expect("the status bar painted");
         let seg = layout
             .visible_segments
             .first()
@@ -8101,8 +5198,8 @@ mod tests {
                 fallback_text: "[i]".to_string(),
             };
             // Empty bytes have nothing to decode, so this stays `Unsupported`
-            // even with a real decoder. This call proves it reaches the same code
-            // `Backend::draw_image` does (inside a live frame scope).
+            // even with a real decoder. This call proves it reaches the decoder
+            // inside a live frame scope.
             let _ = b.surface_draw_image(Rect::new(0.0, 40.0, 8.0, 8.0), &image);
         });
 
@@ -8138,7 +5235,12 @@ mod tests {
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         backend.enter_frame_scope(surface.context_ptr(), |b| {
             Backend::push_clip(b, Rect::new(0.0, 0.0, 10.0, 10.0));
-            b.draw_solid_fill(Rect::new(0.0, 0.0, W as f32, H as f32), red);
+            crate::backend::DrawsPrimitives::draw_dyn(
+                b,
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                &crate::testing::solid_canvas(Rect::new(0.0, 0.0, W as f32, H as f32), red),
+                &(),
+            );
             Backend::pop_clip(b);
         });
         backend.end_frame();
@@ -8183,13 +5285,23 @@ mod tests {
             // this reaches (0,0)..(20,20) but not past it; if it dropped
             // clipping entirely, it would reach the whole 40x40 surface,
             // including (30,30) checked below.
-            b.draw_solid_fill(Rect::new(0.0, 0.0, W as f32, H as f32), green);
+            crate::backend::DrawsPrimitives::draw_dyn(
+                b,
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                &crate::testing::solid_canvas(Rect::new(0.0, 0.0, W as f32, H as f32), green),
+                &(),
+            );
             Backend::pop_clip(b);
             // Paint only after the outer pop, confined to pixels
             // (20,20)..(40,40) — entirely outside the now-popped outer clip,
             // so this fill can only land there if the outer pop actually
             // cleared clipping rather than leaving the outer rect active.
-            b.draw_solid_fill(Rect::new(20.0, 20.0, 20.0, 20.0), white);
+            crate::backend::DrawsPrimitives::draw_dyn(
+                b,
+                Rect::new(20.0, 20.0, 20.0, 20.0),
+                &crate::testing::solid_canvas(Rect::new(20.0, 20.0, 20.0, 20.0), white),
+                &(),
+            );
         });
         backend.end_frame();
 
@@ -8422,7 +5534,8 @@ mod tests {
 
     // ── Form (#808, PaintSurface Phase 2a) ──────────────────────────
 
-    /// `macos::form::draw_form` routes every `FieldKind` through the
+    /// A form painted through its widget contract routes every `FieldKind`
+    /// through the
     /// shared `primitives::form::paint`, which never silently drops a
     /// variant. This scans each field's row past where its shared
     /// label column ends — `primitives::form::left_control_column_start`,
@@ -8514,17 +5627,16 @@ mod tests {
         backend.set_current_font(font());
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
 
-        // From `Backend::form_layout`, the no-paint twin `draw_form` is
-        // contractually required to agree with, rather than a local
-        // `mac_form_layout` call with a font of this test's own
-        // choosing: a `Form` is chrome, so the paint measures its
-        // per-field rows in `chrome_font`, and re-deriving them here
-        // against the editor face installed above would drift every
-        // row-relative probe below by the two advances' difference.
-        // Same reasoning as `macos::form::tests::paint_via_backend`.
-        let flayout = backend.form_layout(rect, &form);
+        // From the widget contract's own no-paint layout, which the
+        // paint is contractually required to agree with, rather than a
+        // local layout call with a font of this test's own choosing: a
+        // `Form` is chrome, so the paint measures its per-field rows in
+        // `chrome_font`, and re-deriving them here against the editor
+        // face installed above would drift every row-relative probe
+        // below by the two advances' difference.
+        let flayout = crate::DrawsPrimitives::layout_primitive(&backend, rect, &form).layout;
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            b.draw_form(rect, &form);
+            crate::DrawsPrimitives::draw_dyn(b, rect, &form, &());
         });
         backend.end_frame();
 
@@ -8535,7 +5647,7 @@ mod tests {
         // re-derived here: every field in this form has a non-empty
         // label and the default (`Left`) label position, which is
         // exactly `left_control_column_start`'s domain. `backend` is
-        // the same `PaintSurface` `draw_form` painted through, so the
+        // the same `PaintSurface` the form painted through, so the
         // label column it measures is the one that was painted.
         for vf in &flayout.visible_fields {
             let field = &form.fields[vf.field_idx];
@@ -8561,32 +5673,26 @@ mod tests {
                 painted_beyond_label,
                 "field {:?} ({:?}) must paint something past its shared label \
                  column (x >= {x0}) — a `_ => {{}}` fallthrough for Slider/\
-                 ColorPicker/Dropdown/TextArea in `macos::form::draw_form` would \
+                 ColorPicker/Dropdown/TextArea in the form painter would \
                  paint only the row background there",
                 field.id, field.kind,
             );
         }
     }
 
-    // ── find_replace (#809, `PaintSurface` Phase 2b) ──────────────────
+    // ── find_replace ───────────────────────────────────────────────────
     //
-    // `macos::find_replace` used to carry its own `#[cfg(test)]` module
-    // with `panel_paints_surface_bg`, `panel_with_multibyte_query_does_not_panic`
-    // and `hit_regions_present_for_basic_panel`, exercising
-    // `macos::find_replace::draw_find_replace` against a real
-    // `BitmapSurface`/Core Text stack. That module (and the whole file)
-    // is deleted — the paint logic it tested now lives in
-    // `crate::primitives::find_replace::paint`, already covered on every
-    // host by that module's own `RecordingSurface` tests. These two
-    // tests are the twin that stays macOS-only for a reason: they prove
-    // the *plumbing* — `MacBackend::draw_find_replace` really does reach
-    // `paint` and `paint` really does land real Core Text pixels through
-    // `MacBackend`'s `PaintSurface` impl — not the paint logic itself.
+    // The shared painter is covered on every host by
+    // `primitives::find_replace`'s own `RecordingSurface` tests; these
+    // two prove the plumbing — `draw_dyn` on a `FindReplacePanel` reaches
+    // that painter and lands real Core Text pixels through `MacBackend`'s
+    // `PaintSurface` impl.
 
-    fn find_replace_sample_panel(w: f32, h: f32) -> FindReplacePanel {
+    fn find_replace_sample_panel(w: f32, h: f32) -> crate::FindReplacePanel {
         let (hit_regions, _input_width) =
             crate::primitives::find_replace::compute_hit_regions(50, false, "1 of 3", 2, 2);
-        FindReplacePanel {
+        crate::FindReplacePanel {
+            id: crate::WidgetId::new("find_replace"),
             query: "needle".into(),
             replacement: String::new(),
             show_replace: false,
@@ -8604,28 +5710,21 @@ mod tests {
             replace_one_glyph: "R1".into(),
             replace_all_glyph: "R*".into(),
             hit_regions,
+            hidden_toggles: Vec::new(),
         }
     }
 
-    /// End-to-end pixel probe: `Backend::draw_find_replace` on a real
-    /// `MacBackend`, over a headless `BitmapSurface`, must actually paint
-    /// the popup background — proving `MacBackend`'s `PaintSurface`
+    /// End-to-end pixel probe: `draw_dyn` of a `FindReplacePanel` on a
+    /// real `MacBackend`, over a headless `BitmapSurface`, must actually
+    /// paint the popup background — proving `MacBackend`'s `PaintSurface`
     /// impl really reaches Core Graphics, not just that the shared
     /// painter emits the right verb (the primitive-level
     /// `RecordingSurface` test already covers that half, portably).
     ///
     /// Both fonts are pinned to the same face and size, so the popup
-    /// rect this test re-derives is a fixed, host-independent
-    /// geometry. `primitives::find_replace::paint` sizes the panel on
-    /// the `PaintSurface` grid, which this backend reports in the
-    /// chrome font (see [`MacBackend::surface_line_height`]'s doc);
-    /// leaving chrome on the CoreText system-UI default would make the
-    /// probe coordinates below depend on whatever that face happens to
-    /// measure on the host. Which font the panel paints in is
-    /// `tests/macos_font_role.rs`'s subject, not this test's — here the
-    /// only claim is that the fill lands real Core Graphics pixels.
+    /// rect this test re-derives is a fixed, host-independent geometry.
     #[test]
-    fn mac_backend_draw_find_replace_paints_popup_background() {
+    fn mac_backend_draw_dyn_find_replace_paints_popup_background() {
         use super::super::headless::BitmapSurface;
 
         const W: u32 = 600;
@@ -8639,39 +5738,34 @@ mod tests {
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         let panel = find_replace_sample_panel(W as f32, H as f32);
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            b.draw_find_replace(
-                crate::event::Rect::new(0.0, 0.0, W as f32, H as f32),
-                &panel,
-            );
+            let rect =
+                panel.anchored_rect(&*b, crate::event::Rect::new(0.0, 0.0, W as f32, H as f32));
+            let _ = crate::DrawsPrimitives::draw_dyn(b, rect, &panel, &());
         });
         backend.end_frame();
 
         let theme = crate::theme::Theme::default();
-        // The popup's geometry comes from the metrics the paint itself
-        // reads — `MacBackend`'s `PaintSurface` grid, which is the chrome
-        // advance and line height — not `Backend::char_width`/
-        // `line_height`, which report the editor font's metrics.
-        let cw = PaintSurface::surface_char_width(&backend).max(1.0);
-        let lh = PaintSurface::surface_line_height(&backend).max(1.0);
-        let popup_w = panel.panel_width as f32 * cw;
-        let popup_h = 3.0 * lh; // show_replace == false: 1 content row + 2 border rows
-        let popup_x = (panel.group_bounds.x + panel.group_bounds.width - popup_w - 10.0)
-            .max(panel.group_bounds.x);
-        let popup_y = panel.group_bounds.y + 2.0;
+        // The box `anchored_rect` placed the panel in.
+        let cw = backend.char_width();
+        let lh = backend.chrome_line_height();
+        let popup = panel.anchored_rect(
+            &backend,
+            crate::event::Rect::new(0.0, 0.0, W as f32, H as f32),
+        );
 
         // A few px inside the popup's bottom-right corner: past the
         // border stroke and below the single (`row == 0`) content row,
         // so nothing but the background fill can have painted here.
-        let probe_x = (popup_x + popup_w - 4.0) as u32;
-        let probe_y = (popup_y + popup_h - 4.0) as u32;
+        let probe_x = (popup.x + popup.width - 4.0) as u32;
+        let probe_y = (popup.y + popup.height - 4.0) as u32;
         assert!(
             probe_x < W
                 && probe_y < H
-                && (probe_x as f32) >= popup_x
-                && (probe_y as f32) >= popup_y,
+                && (probe_x as f32) >= popup.x
+                && (probe_y as f32) >= popup.y,
             "test setup: the probe ({probe_x}, {probe_y}) must sit inside both the \
-             {W}×{H} surface and the popup ({popup_w}×{popup_h} at ({popup_x}, \
-             {popup_y}), chrome advance {cw}, line height {lh})",
+             {W}×{H} surface and the popup ({popup:?}, chrome advance {cw}, line \
+             height {lh})",
         );
         let (r, g, b, _a) = surface.pixel(probe_x, probe_y);
         assert_eq!(
@@ -8679,8 +5773,7 @@ mod tests {
             (theme.surface_bg.r, theme.surface_bg.g, theme.surface_bg.b),
             "find/replace popup background must be painted through MacBackend's \
              real PaintSurface impl — probed ({probe_x}, {probe_y}) inside the \
-             popup ({popup_w}×{popup_h} at ({popup_x}, {popup_y}), chrome advance \
-             {cw}, line height {lh})",
+             popup ({popup:?}, chrome advance {cw}, line height {lh})",
         );
     }
 
@@ -8690,7 +5783,7 @@ mod tests {
     /// abstract; this proves real Core Text measurement/drawing of the
     /// same multibyte text through `MacBackend` doesn't panic either.
     #[test]
-    fn mac_backend_draw_find_replace_with_multibyte_query_does_not_panic() {
+    fn mac_backend_draw_dyn_find_replace_with_multibyte_query_does_not_panic() {
         use super::super::headless::BitmapSurface;
 
         const W: u32 = 600;
@@ -8705,30 +5798,24 @@ mod tests {
         panel.cursor = 3;
         panel.sel_anchor = Some(6);
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            b.draw_find_replace(
-                crate::event::Rect::new(0.0, 0.0, W as f32, H as f32),
-                &panel,
-            );
+            let rect =
+                panel.anchored_rect(&*b, crate::event::Rect::new(0.0, 0.0, W as f32, H as f32));
+            let _ = crate::DrawsPrimitives::draw_dyn(b, rect, &panel, &());
         });
         backend.end_frame();
     }
 
-    // ── #1093: draw_text_input real-pixel driver test ────────────────────
+    // ── TextInput real-pixel driver tests ───────────────────────────────
     //
-    // Regression for #1093: pre-fix, `MacBackend::draw_text_input` was a
-    // bare layout-only stub — `ti.layout(..)` and nothing else — so a
-    // text input was completely invisible on macOS: no background, no
-    // value, no cursor, and no `BackendCaps` flag said so. Confirmed to
-    // reproduce (both assertions below fail) against the unfixed stub.
-    // `draw_text_input` now routes through the shared
+    // `TextInput` paints through the shared
     // `primitives::text_input::paint` via this backend's own
-    // `PaintSurface` impl — this drives that real Core Text/CoreGraphics
-    // path end to end, the same "acceptance bar" shape
-    // `mac_backend_draw_find_replace_paints_popup_background` and
+    // `PaintSurface` impl — these drive that real Core
+    // Text/CoreGraphics path end to end, the same "acceptance bar" shape
+    // `mac_backend_draw_dyn_find_replace_paints_popup_background` and
     // `mac_backend_draw_form_paints_the_four_field_kinds_macos_used_to_drop`
     // use above.
     #[test]
-    fn mac_backend_draw_text_input_paints_value_and_cursor() {
+    fn mac_backend_text_input_paints_value_and_cursor() {
         use super::super::headless::BitmapSurface;
         use crate::primitives::text_input::TextInput;
 
@@ -8747,13 +5834,10 @@ mod tests {
         ti.has_focus = true;
 
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-        let layout_cell = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(surface.context_ptr(), |b| {
-            let l = b.draw_text_input(rect, &ti);
-            *layout_cell.borrow_mut() = Some(l);
+        let layout = backend.enter_frame_scope(surface.context_ptr(), |b| {
+            crate::DrawsPrimitives::draw_primitive(b, rect, &ti).layout
         });
         backend.end_frame();
-        let layout = layout_cell.into_inner().expect("draw_text_input ran");
 
         let theme = Theme::default();
         let bg = (theme.background.r, theme.background.g, theme.background.b);
@@ -8774,8 +5858,8 @@ mod tests {
         }
         assert!(
             painted_any,
-            "expected draw_text_input to paint the value's glyphs, not just \
-             background/border — this is exactly #1093's silent-stub bug",
+            "expected the input to paint the value's glyphs, not just \
+             background/border",
         );
 
         // The insert cursor must paint at exactly `cursor_bounds` — the
@@ -8807,7 +5891,7 @@ mod tests {
     /// probe below needs — an odd width would antialias the probe pixel
     /// for a reason unrelated to the ring's presence.
     #[test]
-    fn mac_backend_draw_text_input_paints_focus_ring_when_focused() {
+    fn mac_backend_text_input_paints_focus_ring_when_focused() {
         use super::super::headless::BitmapSurface;
         use crate::primitives::button::native_surface_paint::focus_ring_geometry;
         use crate::primitives::text_input::TextInput;
@@ -8836,7 +5920,7 @@ mod tests {
             ti.has_focus = has_focus;
 
             backend.enter_frame_scope(surface.context_ptr(), |b| {
-                b.draw_text_input(rect, &ti);
+                crate::DrawsPrimitives::draw_primitive(b, rect, &ti);
             });
             backend.end_frame();
             surface.pixel(probe_x, probe_y)
@@ -8867,25 +5951,19 @@ mod tests {
         );
     }
 
-    /// `TextInput` paints through plain `self`, which resolves
-    /// `chrome_font` for its glyphs — so its caret grid has to use
-    /// `chrome_char_width`, not `current_char_width`, or the caret lands
-    /// somewhere other than where the glyphs it sits between actually
-    /// are. Installs a Menlo editor font and a deliberately much
-    /// narrower Menlo chrome font so the two advances can't agree by
-    /// coincidence, then checks `cursor_bounds.x` against each.
+    /// `TextInput` is a chrome primitive, so it paints through plain
+    /// `self` — which resolves `chrome_font` for its glyphs. Its caret
+    /// grid therefore has to sit on the *chrome* advance, not
+    /// `current_char_width`, or the caret lands somewhere other than
+    /// where the glyphs it sits between actually are. Installs a Menlo
+    /// editor font and a deliberately much narrower Menlo chrome font so
+    /// the two advances can't agree by coincidence, then checks
+    /// `cursor_bounds.x` against each.
     #[test]
-    fn text_input_layout_cursor_grid_uses_chrome_char_width_not_editor() {
+    fn text_input_layout_cursor_grid_uses_the_chrome_advance_not_the_editor_one() {
         let mut backend = MacBackend::new();
         backend.set_current_font(font()); // Menlo 14pt — a wide editor advance.
         backend.set_ui_font("Menlo 6"); // Menlo 6pt — a narrow chrome advance.
-        assert!(
-            (backend.chrome_char_width - backend.current_char_width).abs() > 1.0,
-            "chrome and editor char widths must differ enough that a grid built from \
-             the wrong one can't pass by coincidence: chrome={}, editor={}",
-            backend.chrome_char_width,
-            backend.current_char_width,
-        );
 
         let mut ti =
             crate::primitives::text_input::TextInput::new(WidgetId::new("chrome-grid-regression"));
@@ -8894,28 +5972,39 @@ mod tests {
         ti.cursor_col = 3;
         ti.has_focus = true;
 
+        // The advance the glyphs are actually shaped at: one character
+        // measured in the role `TextInput` paints in, through the same
+        // `Backend::measure_text` the widget contract's own measurer
+        // calls.
+        let chrome_advance = Backend::measure_text(&backend, "0", crate::FontRole::Chrome).0;
+        let editor_advance = Backend::measure_text(&backend, "0", crate::FontRole::Editor).0;
+        assert!(
+            (chrome_advance - editor_advance).abs() > 1.0,
+            "chrome and editor advances must differ enough that a grid built from \
+             the wrong one can't pass by coincidence: chrome={chrome_advance}, \
+             editor={editor_advance}",
+        );
+
         let rect = Rect::new(0.0, 0.0, 200.0, 40.0);
-        let layout = backend.text_input_layout(rect, &ti);
+        let layout = crate::DrawsPrimitives::layout_primitive(&backend, rect, &ti).layout;
         let cursor = layout.cursor_bounds.expect("cursor visible when has_focus");
 
-        let expected_x = layout.content_bounds.x + 3.0 * backend.chrome_char_width as f32;
-        let wrong_x = layout.content_bounds.x + 3.0 * backend.current_char_width as f32;
+        let expected_x = layout.content_bounds.x + 3.0 * chrome_advance;
+        let wrong_x = layout.content_bounds.x + 3.0 * editor_advance;
         assert!(
             (cursor.x - expected_x).abs() < 0.01,
-            "cursor_bounds.x must sit on the chrome_char_width grid \
-             `draw_text_input` actually paints glyphs on: got {}, expected {expected_x} \
-             (the current_char_width grid would have put it at {wrong_x})",
+            "cursor_bounds.x must sit on the chrome advance grid the painter actually \
+             places glyphs on: got {}, expected {expected_x} (the editor advance would \
+             have put it at {wrong_x})",
             cursor.x,
         );
     }
 
-    // ── #810: draw_chart real-pixel driver tests ────────────────────────
+    // ── Chart real-pixel driver tests ───────────────────────────────────
     //
-    // Ported from the deleted `macos::chart::tests` (that module already
-    // drove the real `MacBackend::draw_chart` via its own local
-    // `paint_via_backend` helper — the shape every other backend's #810
-    // migration now also uses) to live alongside every other
-    // `draw_*`-family driver test in this module.
+    // Drive a chart through `draw_primitive` end to end on a real
+    // CoreGraphics bitmap, alongside every other driver test in this
+    // module.
 
     use super::super::headless::BitmapSurface;
     use crate::primitives::chart::{
@@ -8943,13 +6032,15 @@ mod tests {
             y_ticks: Some(0),
             x_ticks: Some(0),
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
     fn paint_chart_via_backend(
         chart: &ChartModel,
         hovered: Option<(usize, usize)>,
-    ) -> (BitmapSurface, ChartLayout) {
+    ) -> (BitmapSurface, crate::primitives::chart::ChartLayout) {
         let surface = BitmapSurface::new(CHART_W, CHART_H);
         surface.fill(0.0, 0.0, 0.0, 0.0);
         let mut backend = MacBackend::new();
@@ -8957,13 +6048,16 @@ mod tests {
         backend.begin_frame(Viewport::new(CHART_W as f32, CHART_H as f32, 1.0));
         let layout = std::cell::RefCell::new(None);
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            let l = b.draw_chart(
+            let chart = ChartModel {
+                hovered_point: hovered,
+                ..chart.clone()
+            };
+            let l = crate::backend::DrawsPrimitives::draw_primitive(
+                b,
                 Rect::new(0.0, 0.0, CHART_W as f32, CHART_H as f32),
-                chart,
-                hovered,
-                None,
+                &chart,
             );
-            *layout.borrow_mut() = Some(l);
+            *layout.borrow_mut() = Some(l.chart);
         });
         backend.end_frame();
         (surface, layout.into_inner().unwrap())
@@ -9045,6 +6139,8 @@ mod tests {
             y_ticks: Some(0),
             x_ticks: Some(0),
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
@@ -9141,11 +6237,14 @@ mod tests {
                 Rect::new(0.0, 0.0, canvas_w as f32, canvas_h as f32),
                 sentinel,
             );
-            b.draw_chart(
+            let chart = ChartModel {
+                hovered_point: Some((0, 0)),
+                ..chart.clone()
+            };
+            crate::backend::DrawsPrimitives::draw_primitive(
+                b,
                 Rect::new(chart_x, chart_y, chart_w, chart_h),
                 &chart,
-                Some((0, 0)),
-                None,
             );
         });
         backend.end_frame();
@@ -9161,7 +6260,7 @@ mod tests {
         );
     }
 
-    /// `chart_layout` reserves the y-axis tick gutter and the
+    /// The chart layout reserves the y-axis tick gutter and the
     /// x-tick/legend rows from cached font metrics, but every label that
     /// lands in those regions is painted by `primitives::chart::paint`
     /// through plain `self`, whose `PaintSurface` impl resolves
@@ -9201,6 +6300,8 @@ mod tests {
             y_ticks: Some(2),
             x_ticks: Some(2),
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         };
 
         let surface = BitmapSurface::new(CW, CH);
@@ -9223,16 +6324,15 @@ mod tests {
         backend.begin_frame(Viewport::new(CW as f32, CH as f32, 1.0));
         let layout_cell = std::cell::RefCell::new(None);
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            let l = b.draw_chart(
+            let l = crate::backend::DrawsPrimitives::draw_primitive(
+                b,
                 Rect::new(0.0, 0.0, CW as f32, CH as f32),
                 &chart,
-                None,
-                None,
             );
-            *layout_cell.borrow_mut() = Some(l);
+            *layout_cell.borrow_mut() = Some(l.chart);
         });
         backend.end_frame();
-        let layout = layout_cell.into_inner().expect("draw_chart ran");
+        let layout = layout_cell.into_inner().expect("the chart painted");
         let runs = backend.text_runs();
         let run_for = |label: &str| {
             runs.iter()
@@ -9346,7 +6446,8 @@ mod tests {
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
         backend.enter_frame_scope(surface.context_ptr(), |b| {
             b.surface_fill_rect(Rect::new(0.0, 0.0, W as f32, H as f32), sentinel);
-            b.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                b,
                 Rect::new(10.0, 10.0, 0.0, 15.0),
                 &StatusBar {
                     id: WidgetId::new("test:status-bar"),
@@ -9359,7 +6460,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         });
         backend.end_frame();
@@ -9377,12 +6478,11 @@ mod tests {
         }
     }
 
-    // ── #810: draw_text_display real-pixel driver tests ─────────────────
+    // ── TextDisplay real-pixel driver tests ─────────────────────────────
     //
-    // Ported from the deleted `macos::text_display::tests` (that module
-    // already drove the real `MacBackend::draw_text_display` via its own
-    // local `paint`/`paint_at` helpers) to live alongside every other
-    // `draw_*`-family driver test in this module.
+    // These live alongside every other real-pixel driver test in this
+    // module, driving `TextDisplay` through the widget-contract paint
+    // path on a live Core Graphics context.
 
     use crate::primitives::text_display::{
         TextDisplay as TextDisplayModel, TextDisplayHit, TextDisplayLine as TextDisplayLineModel,
@@ -9405,6 +6505,7 @@ mod tests {
             id: WidgetId::new("td"),
             lines: (0..lines).map(|i| td_line(&format!("ln{i}"))).collect(),
             scroll_offset: 0,
+            items_window: None,
             auto_scroll: false,
             max_lines: 0,
             has_focus: false,
@@ -9425,18 +6526,15 @@ mod tests {
         let mut backend = MacBackend::new();
         backend.set_current_font(font());
         backend.begin_frame(Viewport::new(TD_W as f32, TD_H as f32, 1.0));
-        let layout = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(surface.context_ptr(), |b| {
-            b.draw_text_display(rect, td);
-            let l = b.text_display_layout(rect, td);
-            *layout.borrow_mut() = Some(l);
+        let layout = backend.enter_frame_scope(surface.context_ptr(), |b| {
+            crate::DrawsPrimitives::draw_primitive(b, rect, td).layout
         });
         backend.end_frame();
-        (surface, layout.into_inner().unwrap())
+        (surface, layout)
     }
 
     #[test]
-    fn mac_backend_draw_text_display_background_fills_theme_background() {
+    fn mac_backend_text_display_background_fills_theme_background() {
         let td = make_td(0, false);
         let (s, _) = paint_td_via_backend(&td, Rect::new(0.0, 0.0, TD_W as f32, TD_H as f32));
         let theme = Theme::default();
@@ -9448,7 +6546,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_backend_draw_text_display_scrollbar_gutter_paints_track_colour() {
+    fn mac_backend_text_display_scrollbar_gutter_paints_track_colour() {
         let td = make_td(100, true);
         let (s, layout) = paint_td_via_backend(&td, Rect::new(0.0, 0.0, TD_W as f32, TD_H as f32));
         let gutter = layout.scrollbar_bounds.expect("gutter present");
@@ -9467,7 +6565,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_backend_draw_text_display_scrollbar_thumb_paints_thumb_colour() {
+    fn mac_backend_text_display_scrollbar_thumb_paints_thumb_colour() {
         let td = make_td(100, true);
         let (s, layout) = paint_td_via_backend(&td, Rect::new(0.0, 0.0, TD_W as f32, TD_H as f32));
         let thumb = layout.thumb_bounds.expect("thumb present");
@@ -9486,7 +6584,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_backend_draw_text_display_layout_hit_test_resolves_lines() {
+    fn mac_backend_text_display_layout_hit_test_resolves_lines() {
         let td = make_td(20, false);
         let (_, layout) = paint_td_via_backend(&td, Rect::new(0.0, 0.0, TD_W as f32, TD_H as f32));
         let vis = &layout.visible_lines[0];
@@ -9502,7 +6600,7 @@ mod tests {
     /// origin with a title row present, round-tripping an absolute click
     /// the way a real host does.
     #[test]
-    fn mac_backend_draw_text_display_layout_hit_test_resolves_lines_at_nonzero_origin() {
+    fn mac_backend_text_display_layout_hit_test_resolves_lines_at_nonzero_origin() {
         let mut td = make_td(20, false);
         td.title = Some(crate::types::StyledText::plain("Logs"));
 
@@ -9539,8 +6637,8 @@ mod tests {
     // Acceptance coverage: macOS now carries a `chrome_font` distinct
     // from `current_font` (the editor font), defaulting to the CoreText
     // system UI font, and `Backend::set_ui_font`/`set_editor_font` are no
-    // longer no-ops. See `ChromeSurface`'s doc for the paint-time wiring
-    // these tests exercise through `draw_status_bar_interactive`.
+    // longer no-ops. The tests below exercise the paint-time wiring
+    // through a status bar painted with the widget contract.
 
     /// A `MacBackend` that never received a `set_ui_font` call must still
     /// default its chrome to the CoreText system UI font, not a monospace
@@ -9881,12 +6979,12 @@ mod tests {
     }
 
     /// Black-box acceptance test: paint a `StatusBar`
-    /// through the real `Backend::draw_status_bar_interactive` path and
+    /// through the widget contract and
     /// prove its painted geometry tracks `set_ui_font`, not
     /// `set_editor_font` — the two-font separation actually reaching a
     /// rasteriser, not just backend-internal state.
     #[test]
-    fn draw_status_bar_interactive_paints_with_chrome_font_not_editor_font() {
+    fn status_bar_paints_with_chrome_font_not_editor_font() {
         use super::super::headless::BitmapSurface;
         use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
         use crate::Backend;
@@ -9914,11 +7012,16 @@ mod tests {
             };
             let layout = std::cell::RefCell::new(None);
             b.enter_frame_scope(surface.context_ptr(), |backend| {
-                let l = backend.draw_status_bar_interactive(
+                let l = crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, W as f32, H as f32),
                     &bar,
-                    &crate::InteractionState::new(),
-                );
+                    &(),
+                )
+                .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+                .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+                .layout
+                .clone();
                 *layout.borrow_mut() = Some(l);
             });
             b.end_frame();
@@ -9953,7 +7056,7 @@ mod tests {
     /// top edge, when the band (`Style::status_bar_height`-sized, 22px by
     /// default — wider still here at `H`) is taller than the chrome
     /// font's own line height. Mirrors
-    /// `sidebar_panel::toolbar_icon_glyph_is_vertically_centered_in_header_band`'s
+    /// `primitives::sidebar_panel`'s `toolbar_icon_glyph_is_vertically_centered_in_header_band`'s
     /// pixel-scan approach: the band is flat-filled with the segment's own
     /// `bg` before text is painted, so any pixel that doesn't match that
     /// fill colour is glyph ink.
@@ -9984,11 +7087,16 @@ mod tests {
         };
         let layout = std::cell::RefCell::new(None);
         b.enter_frame_scope(surface.context_ptr(), |backend| {
-            let l = backend.draw_status_bar_interactive(
+            let l = crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &bar,
-                &crate::InteractionState::new(),
-            );
+                &(),
+            )
+            .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+            .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+            .layout
+            .clone();
             *layout.borrow_mut() = Some(l);
         });
         b.end_frame();
@@ -10027,86 +7135,9 @@ mod tests {
         );
     }
 
-    /// `draw_status_bar_interactive_scaled` must paint narrower text at a
-    /// smaller `font_scale`, and must not leave the ambient chrome font
-    /// perturbed for the next call. An unscaled paint immediately after
-    /// must come back to exactly its own pre-scaled width.
-    #[test]
-    fn draw_status_bar_interactive_scaled_shrinks_without_perturbing_later_unscaled_paints() {
-        use super::super::headless::BitmapSurface;
-        use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
-        use crate::Backend;
-
-        const W: u32 = 600;
-        const H: u32 = 40;
-
-        fn sample_bar() -> StatusBar {
-            StatusBar {
-                id: WidgetId::new("status"),
-                left_segments: vec![StatusBarSegment {
-                    text: "Save".into(),
-                    fg: Color::rgb(255, 255, 255),
-                    bg: Color::rgb(10, 10, 10),
-                    bold: false,
-                    action_id: None,
-                }],
-                right_segments: vec![],
-            }
-        }
-
-        let surface = BitmapSurface::new(W, H);
-        let mut b = MacBackend::new();
-        Backend::set_ui_font(&mut b, "Menlo 40");
-        b.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
-
-        let bar = sample_bar();
-        let unscaled_w = std::cell::RefCell::new(0.0f32);
-        let scaled_w = std::cell::RefCell::new(0.0f32);
-        let unscaled_w_again = std::cell::RefCell::new(0.0f32);
-        b.enter_frame_scope(surface.context_ptr(), |backend| {
-            let l1 = backend.draw_status_bar_interactive(
-                Rect::new(0.0, 0.0, W as f32, H as f32),
-                &bar,
-                &crate::InteractionState::new(),
-            );
-            *unscaled_w.borrow_mut() = l1.visible_segments[0].bounds.width;
-
-            let l2 = backend.draw_status_bar_interactive_scaled(
-                Rect::new(0.0, 0.0, W as f32, H as f32),
-                &bar,
-                &crate::InteractionState::new(),
-                0.5,
-            );
-            *scaled_w.borrow_mut() = l2.visible_segments[0].bounds.width;
-
-            let l3 = backend.draw_status_bar_interactive(
-                Rect::new(0.0, 0.0, W as f32, H as f32),
-                &bar,
-                &crate::InteractionState::new(),
-            );
-            *unscaled_w_again.borrow_mut() = l3.visible_segments[0].bounds.width;
-        });
-        b.end_frame();
-
-        let unscaled_w = unscaled_w.into_inner();
-        let scaled_w = scaled_w.into_inner();
-        let unscaled_w_again = unscaled_w_again.into_inner();
-
-        assert!(
-            scaled_w < unscaled_w * 0.75,
-            "font_scale=0.5 should paint noticeably narrower: {scaled_w} vs {unscaled_w}",
-        );
-        assert!(
-            (unscaled_w_again - unscaled_w).abs() < 0.01,
-            "an unscaled paint after a scaled one must match the original unscaled width \
-             exactly — chrome font state must be restored, not left scaled: \
-             {unscaled_w_again} vs {unscaled_w}",
-        );
-    }
-
-    /// `status_bar_layout` (the no-paint twin) must agree with what
-    /// `draw_status_bar_interactive` actually painted once both read
-    /// `chrome_font`, keeping the two call sites in sync.
+    /// `layout_primitive` (the no-paint twin) must agree with what
+    /// `draw_dyn` actually painted once both read `chrome_font`, keeping
+    /// the two call sites in sync.
     #[test]
     fn status_bar_layout_matches_painted_layout_after_set_ui_font() {
         use super::super::headless::BitmapSurface;
@@ -10136,17 +7167,27 @@ mod tests {
         let surface = BitmapSurface::new(W, H);
         let painted = std::cell::RefCell::new(None);
         b.enter_frame_scope(surface.context_ptr(), |backend| {
-            let l = backend.draw_status_bar_interactive(
+            let l = crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &bar,
-                &crate::InteractionState::new(),
-            );
+                &(),
+            )
+            .downcast_ref::<crate::primitives::status_bar::StatusBarPrimitiveLayout>()
+            .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+            .layout
+            .clone();
             *painted.borrow_mut() = Some(l);
         });
         b.end_frame();
         let painted = painted.into_inner().unwrap();
 
-        let computed = b.status_bar_layout(Rect::new(0.0, 0.0, W as f32, H as f32), &bar);
+        let computed = crate::DrawsPrimitives::layout_primitive(
+            &b,
+            Rect::new(0.0, 0.0, W as f32, H as f32),
+            &bar,
+        )
+        .layout;
         assert_eq!(
             painted.visible_segments.len(),
             computed.visible_segments.len(),
@@ -10200,10 +7241,11 @@ mod tests {
             right_segments: vec![],
         };
         b.enter_frame_scope(surface.context_ptr(), |backend| {
-            let _ = backend.draw_status_bar_interactive(
+            let _ = crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &bar,
-                &crate::InteractionState::new(),
+                &(),
             );
         });
         b.end_frame();
@@ -10219,7 +7261,7 @@ mod tests {
     }
 
     /// Acceptance test: paint a `TreeView` through the real
-    /// `Backend::draw_tree` path and verify its painted row-label extent
+    /// `TreeView`'s paint path and verify its painted row-label extent
     /// tracks `set_ui_font`, not `set_editor_font`. Same structure as
     /// `GtkBackend`'s `gtk_backend_draw_tree_uses_ui_font_not_editor_font`
     /// (`gtk/backend.rs`): paint the same single-row tree under two
@@ -10233,11 +7275,11 @@ mod tests {
     /// Pango layout's font description there changes only the glyphs.
     /// `MacBackend` **derives** them, inside `set_editor_font` — and row
     /// pitch (`line_height * 1.4`) plus the leaf row's own horizontal
-    /// chevron reservation (`macos::tree::draw_tree`'s
+    /// chevron reservation (the tree paint's
     /// `cursor_x += line_height * 0.8`) both read that derived value, by
     /// design: row pitch tracking the editor line height is the
     /// deliberately-deferred half of #624/#1003 (see
-    /// `MacBackend::draw_tree`'s comment), not part of the font swap under
+    /// the tree paint's comment), not part of the font swap under
     /// test. So the two cached metrics are pinned to fixed values after
     /// each `set_editor_font`, leaving the *glyph font* as the only thing
     /// that varies between calls. Without that pin, a `Menlo 60` editor
@@ -10271,7 +7313,7 @@ mod tests {
             if let Some(f) = ui_font {
                 Backend::set_ui_font(&mut b, f);
             }
-            // White `tab_bar_bg`/`background` so `draw_tree`'s own
+            // White `tab_bar_bg`/`background` so `TreeView`'s paint's own
             // row-background fill doesn't itself read as "non-white" and
             // saturate the rightmost-painted-pixel scan below — mirrors
             // `GtkBackend`'s `gtk_backend_draw_tree_uses_ui_font_not_editor_font`.
@@ -10283,7 +7325,7 @@ mod tests {
             });
             b.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
 
-            let tree = TreeView {
+            let tree = crate::TreeView {
                 id: WidgetId::new("test:tree"),
                 rows: vec![crate::primitives::tree::TreeRow {
                     path: vec![0],
@@ -10298,11 +7340,18 @@ mod tests {
                 selection_mode: SelectionMode::Single,
                 selected_path: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 style: TreeStyle::default(),
                 has_focus: false,
             };
             b.enter_frame_scope(surface.context_ptr(), |backend| {
-                backend.draw_tree(Rect::new(0.0, 0.0, W as f32, H as f32), &tree);
+                let _ = crate::backend::DrawsPrimitives::draw_dyn(
+                    backend,
+                    Rect::new(0.0, 0.0, W as f32, H as f32),
+                    &tree,
+                    &(),
+                );
             });
             b.end_frame();
 
@@ -10338,85 +7387,7 @@ mod tests {
         );
     }
 
-    /// Build a flat tree of `n_rows` leaf rows for `tree_vscrollbar`
-    /// integration tests.
-    fn flat_tree(n_rows: usize) -> TreeView {
-        TreeView {
-            id: WidgetId::new("test:tree:vscrollbar"),
-            rows: (0..n_rows)
-                .map(|i| crate::primitives::tree::TreeRow {
-                    path: vec![i as u16],
-                    indent: 0,
-                    icon: None,
-                    text: crate::types::StyledText::plain(format!("row{i}")),
-                    badge: None,
-                    is_expanded: None,
-                    decoration: crate::types::Decoration::Normal,
-                    edit: None,
-                })
-                .collect(),
-            selection_mode: crate::types::SelectionMode::Single,
-            selected_path: None,
-            scroll_offset: 0,
-            style: crate::types::TreeStyle::default(),
-            has_focus: false,
-        }
-    }
-
-    /// `tree_vscrollbar` must pass `line_height * 1.4` pitch (not raw
-    /// `line_height`) as `TreeView::vscrollbar`'s `row_height`, since that
-    /// is what `mac_tree_layout` actually paints for non-header rows.
-    /// With `current_line_height` at 16px default, 15 rows painted at the
-    /// real 22.4px→22px pitch only fit 13 into a 300px-tall viewport
-    /// (300/22 = 13), so an overflow scrollbar must appear. The row pitch
-    /// governs the minimum thumb length, not the track's (fixed 10px)
-    /// width.
-    #[test]
-    fn mac_backend_tree_vscrollbar_uses_tree_layout_row_pitch_not_raw_line_height() {
-        let backend = MacBackend::new();
-        let row_pitch = (backend.chrome_line_height * 1.4).round();
-        let n_rows = ((250.0 / row_pitch).ceil() as usize) + 2;
-        let tree = flat_tree(n_rows);
-        let rect = Rect::new(0.0, 0.0, 20.0, 250.0);
-
-        let sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("rows at chrome_line_height row pitch must overflow a 250px viewport");
-
-        let expected_row_h = row_pitch as f32;
-        assert_eq!(
-            sb.track.width,
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH,
-            "track width must stay the fixed VS Code list/tree scrollbar width"
-        );
-        assert!(
-            sb.thumb_len >= expected_row_h,
-            "minimum thumb length (and row pitch) must match tree_layout's \
-             non-header item_height, not the raw line_height"
-        );
-    }
-
-    /// A host-set `TreeStyle::row_height` must be honored
-    /// by `tree_vscrollbar`, exactly as `mac_tree_layout`/`draw_tree`
-    /// honor it — not silently ignored in favor of `line_height`. It
-    /// governs the minimum thumb length, not the track's (fixed 10px)
-    /// width.
-    #[test]
-    fn mac_backend_tree_vscrollbar_honors_tree_style_row_height_override() {
-        let backend = MacBackend::new();
-        let mut tree = flat_tree(15);
-        tree.style.row_height = Some(50);
-        let rect = Rect::new(0.0, 0.0, 20.0, 300.0);
-
-        let sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at a 50px override overflow a 300px viewport (6 visible)");
-        assert_eq!(
-            sb.track.width,
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH
-        );
-        assert!(sb.thumb_len >= 50.0);
-    }
-
-    /// `list_vscrollbar`'s track width must follow a host-set
+    /// A list's reported vertical scrollbar track width must follow a host-set
     /// `Style::scrollbar_width`, the same live field
     /// `native_surface_paint::paint` reads — so the painted track and
     /// the hit-tested track can never drift apart, at the default width
@@ -10437,15 +7408,20 @@ mod tests {
                 .collect(),
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: true,
+            striped: false,
         };
         let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
 
-        let default_sb = Backend::list_vscrollbar(&backend, rect, &list)
+        let default_sb = backend
+            .layout_primitive(rect, &list)
+            .vscrollbar
             .expect("30 rows must overflow a 100px viewport");
         assert_eq!(
             default_sb.track.width,
@@ -10453,18 +7429,19 @@ mod tests {
         );
 
         backend.set_style(crate::Style::default().with_scrollbar_width(24.0));
-        let overridden_sb = Backend::list_vscrollbar(&backend, rect, &list)
+        let overridden_sb = backend
+            .layout_primitive(rect, &list)
+            .vscrollbar
             .expect("30 rows must overflow a 100px viewport");
         assert_eq!(overridden_sb.track.width, 24.0);
     }
 
-    /// `menu_bar_layout`/`draw_menu_bar` twin of
-    /// `draw_tree_uses_ui_font_not_editor_font`: verify the returned
-    /// `MenuBarLayout`'s measured item width is correct. `draw_menu_bar`
-    /// hands back real geometry, so there is no need to rasterise and
-    /// re-measure.
+    /// The menu bar's twin of `draw_tree_uses_ui_font_not_editor_font`:
+    /// the widget contract's layout measures item labels in the chrome
+    /// font, so an item's width tracks `set_ui_font` and ignores
+    /// `set_editor_font`.
     #[test]
-    fn draw_menu_bar_uses_ui_font_not_editor_font() {
+    fn menu_bar_measures_in_ui_font_not_editor_font() {
         use super::super::headless::BitmapSurface;
 
         const W: u32 = 800;
@@ -10475,9 +7452,6 @@ mod tests {
             let mut b = MacBackend::new();
             Backend::set_editor_font(&mut b, editor.0, editor.1);
             Backend::set_ui_font(&mut b, ui_font);
-            // The painted strip is the `Custom` opt-out on macOS; `Auto`
-            // installs the native menu bar and lays out no in-window items.
-            Backend::set_menu_style(&mut b, crate::backend::MenuStyle::Custom);
             b.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
 
             let bar = MenuBar {
@@ -10493,8 +7467,12 @@ mod tests {
             };
             let width = std::cell::RefCell::new(0.0f32);
             b.enter_frame_scope(surface.context_ptr(), |backend| {
-                let layout = backend.draw_menu_bar(Rect::new(0.0, 0.0, W as f32, H as f32), &bar);
-                *width.borrow_mut() = layout.visible_items[0].bounds.width;
+                let layout = crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, W as f32, H as f32),
+                    &bar,
+                );
+                *width.borrow_mut() = layout.layout.visible_items[0].bounds.width;
             });
             b.end_frame();
             width.into_inner()
@@ -10530,156 +7508,12 @@ mod tests {
         }
     }
 
-    /// `Backend::draw_menu_bar`'s default (`Auto`, unresolved by any
-    /// `set_menu_style` call) must take the native path — paint nothing
-    /// in-window and report a zero-height layout, so a caller sizing
-    /// content from `layout.bounds.height` reserves no blank strip
-    /// (AppKit's own menu bar lives outside the window entirely).
-    /// `install_menu_bar` itself silently no-ops off the main thread —
-    /// every `#[test]` fn runs on one; see
-    /// `install_menu_bar_off_main_thread_does_not_panic` above — so this
-    /// test only proves the layout/no-paint half of the contract. Going
-    /// through the trait method (`b.draw_menu_bar`, not a sidecar) is
-    /// itself part of what this pins: every generic caller gets the
-    /// native default for free.
-    #[test]
-    fn draw_menu_bar_defaults_to_native_and_zeroes_height_on_auto() {
-        use super::super::headless::BitmapSurface;
-
-        const W: u32 = 300;
-        const H: u32 = 24;
-        let surface = BitmapSurface::new(W, H);
-        surface.fill(1.0, 1.0, 1.0, 1.0);
-
-        let bar = sample_menu_bar_for_native_default_tests();
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-        let mut backend = MacBackend::new();
-        assert_eq!(backend.menu_style(), crate::backend::MenuStyle::Auto);
-
-        let layout = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(surface.context_ptr(), |b| {
-            *layout.borrow_mut() = Some(b.draw_menu_bar(rect, &bar));
-        });
-        let layout = layout
-            .into_inner()
-            .expect("draw_menu_bar ran inside the frame scope");
-
-        assert_eq!(
-            layout.bounds.height, 0.0,
-            "native path must reserve no vertical space for an in-window strip"
-        );
-        assert_eq!(layout.bounds.width, rect.width);
-        assert!(layout.visible_items.is_empty());
-        assert!(layout.hit_regions.is_empty());
-
-        let painted_any = (0..W).any(|x| {
-            (0..H).any(|y| {
-                let (r, g, b, _) = surface.pixel(x, y);
-                (r, g, b) != (255, 255, 255)
-            })
-        });
-        assert!(
-            !painted_any,
-            "native path must not paint the in-window strip at all"
-        );
-    }
-
-    /// `menu_bar_layout` is `draw_menu_bar`'s no-paint twin, so it must
-    /// follow the same `MenuStyle` branch: empty under the native
-    /// default (a `MenuSystem` click on the unpainted strip must not
-    /// hit-test into a painted dropdown), the painted geometry under the
-    /// `Custom` opt-out.
-    #[test]
-    fn menu_bar_layout_agrees_with_draw_menu_bar_under_each_menu_style() {
-        use super::super::headless::BitmapSurface;
-
-        const W: u32 = 300;
-        const H: u32 = 24;
-        let bar = sample_menu_bar_for_native_default_tests();
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-
-        for style in [
-            crate::backend::MenuStyle::Auto,
-            crate::backend::MenuStyle::Custom,
-        ] {
-            let surface = BitmapSurface::new(W, H);
-            let mut backend = MacBackend::new();
-            backend.set_menu_style(style);
-            let no_paint = backend.menu_bar_layout(rect, &bar);
-            let painted =
-                backend.enter_frame_scope(surface.context_ptr(), |b| b.draw_menu_bar(rect, &bar));
-
-            assert_eq!(no_paint, painted, "{style:?}");
-            if style == crate::backend::MenuStyle::Custom {
-                assert!(
-                    !no_paint.visible_items.is_empty(),
-                    "the painted opt-out lays out its items"
-                );
-            }
-        }
-    }
-
-    /// Companion to the test above: once an app opts out via
-    /// `set_menu_style(MenuStyle::Custom)`, `Backend::draw_menu_bar`
-    /// must fall back to exactly what the painted strip
-    /// (`draw_menu_bar_painted`) always has — same non-zero-height
-    /// layout, same pixels — so the opt-out really is a
-    /// no-behaviour-change escape hatch, not a degraded one.
-    #[test]
-    fn draw_menu_bar_falls_back_to_painted_strip_on_custom() {
-        use super::super::headless::BitmapSurface;
-
-        const W: u32 = 300;
-        const H: u32 = 24;
-        let bar = sample_menu_bar_for_native_default_tests();
-        let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
-
-        // Reference: the painted strip directly, bypassing style
-        // resolution — what the `Custom` path must match exactly.
-        let direct_surface = BitmapSurface::new(W, H);
-        direct_surface.fill(1.0, 1.0, 1.0, 1.0);
-        let mut direct_backend = MacBackend::new();
-        let direct_layout = std::cell::RefCell::new(None);
-        direct_backend.enter_frame_scope(direct_surface.context_ptr(), |b| {
-            *direct_layout.borrow_mut() = Some(b.draw_menu_bar_painted(rect, &bar));
-        });
-        let direct_layout = direct_layout.into_inner().unwrap();
-
-        // Under test: the same bar, via the trait method with the
-        // `Custom` opt-out set.
-        let surface = BitmapSurface::new(W, H);
-        surface.fill(1.0, 1.0, 1.0, 1.0);
-        let mut backend = MacBackend::new();
-        backend.set_menu_style(crate::backend::MenuStyle::Custom);
-        let layout = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(surface.context_ptr(), |b| {
-            *layout.borrow_mut() = Some(b.draw_menu_bar(rect, &bar));
-        });
-        let layout = layout.into_inner().unwrap();
-
-        assert_eq!(layout, direct_layout);
-        assert!(
-            layout.bounds.height > 0.0,
-            "the painted strip must reserve real vertical space"
-        );
-
-        for y in 0..H {
-            for x in 0..W {
-                assert_eq!(
-                    surface.pixel(x, y),
-                    direct_surface.pixel(x, y),
-                    "pixel ({x}, {y}) must match a direct draw_menu_bar_painted call once opted out",
-                );
-            }
-        }
-    }
-
     /// The "call once per frame" contract for the native
-    /// path: calling `Backend::draw_menu_bar` twice in a row with an
-    /// unchanged `bar` must not reinstall the `NSMenu` tree the second
-    /// time — `install_menu_bar_if_changed` must see `last_native_menu_bar`
-    /// already matching and skip straight past `install_menu_bar`.
-    /// `install_menu_bar`'s own AppKit half no-ops off the main thread
+    /// path: installing an unchanged `bar` twice in a row must not
+    /// reinstall the `NSMenu` tree the second time —
+    /// `install_menu_bar_if_changed` must see `last_native_menu_bar`
+    /// already matching and skip straight past `install_native_menu`.
+    /// `install_native_menu`'s own AppKit half no-ops off the main thread
     /// (every `#[test]` fn runs off it), so `menu_target` can't be used
     /// as the signal here; the helper's return value reports whether the
     /// `NSMenu` rebuild was entered at all, which is exactly the
@@ -10712,17 +7546,39 @@ mod tests {
         assert_eq!(backend.last_native_menu_bar.as_ref(), Some(&other));
     }
 
-    /// Regression test for `draw_activity_bar` — the mandatory,
-    /// non-default `Backend` method (see its own comment for why
-    /// `draw_activity_bar_with_style`, which already had equivalent review
-    /// attention, doesn't cover this path: `AppShell::render` and
-    /// `ScreenLayout::draw`'s `Surface::ActivityBar` arm both call this
-    /// method directly, never the styled one).
-    ///
-    /// Verifies that `draw_activity_bar` paints through `chrome_font`,
-    /// never `current_font`/the editor font. Icon extent is pinned to
-    /// `ActivityBarStyle::resolved_icon_size_px()` regardless of font point
-    /// size (see `macos::activity_bar` module doc). This test uses three
+    /// A standalone `MenuBar` in a frame tree, live or replayed from its
+    /// captured `OwnedFrame`, installs as the native menu bar under the
+    /// default menu style instead of painting an in-window strip, and
+    /// reports a zero-height layout.
+    #[test]
+    fn a_frame_tree_menu_bar_installs_natively_under_the_default_menu_style() {
+        let bar = sample_menu_bar_for_native_default_tests();
+        let rect = Rect::new(0.0, 0.0, 400.0, 22.0);
+        let mut layout = crate::frame::ScreenLayout::new();
+        layout.push(crate::frame::Surface::Widget {
+            rect,
+            widget: Box::new(bar.clone()),
+        });
+
+        let mut live = MacBackend::new();
+        assert_eq!(
+            live.effective_menu_style(),
+            crate::backend::ResolvedMenuStyle::Native
+        );
+        let _ = layout.draw(&mut live);
+        assert_eq!(live.last_native_menu_bar.as_ref(), Some(&bar));
+
+        let mut replayed = MacBackend::new();
+        let _ = crate::frame::OwnedFrame::from_layout(&layout).draw(&mut replayed);
+        assert_eq!(replayed.last_native_menu_bar.as_ref(), Some(&bar));
+
+        assert_eq!(bar.presented_layout(&replayed, rect).bounds.height, 0.0);
+    }
+
+    /// Verifies that an activity bar painted through the widget contract
+    /// paints through `chrome_font`, never `current_font`/the editor font.
+    /// Icon extent is pinned to `ActivityBarStyle::resolved_icon_size_px()`
+    /// regardless of font point size. This test uses three
     /// probes:
     /// - icon extent is independent of `editor_font`'s size;
     /// - icon extent is independent of `editor_font`'s family — a
@@ -10730,7 +7586,7 @@ mod tests {
     ///   glyph;
     /// - icon extent is independent of `ui_font`'s size.
     #[test]
-    fn draw_activity_bar_uses_ui_font_not_editor_font() {
+    fn activity_bar_uses_ui_font_not_editor_font() {
         use super::super::headless::BitmapSurface;
 
         const W: u32 = 200;
@@ -10775,9 +7631,15 @@ mod tests {
                 active_accent: None,
                 selection_bg: None,
                 is_keyboard_focused: false,
+                style: Default::default(),
             };
             b.enter_frame_scope(surface.context_ptr(), |backend| {
-                backend.draw_activity_bar(Rect::new(0.0, 0.0, W as f32, H as f32), &bar, None);
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
+                    Rect::new(0.0, 0.0, W as f32, H as f32),
+                    &bar,
+                    &(),
+                );
             });
             b.end_frame();
 
@@ -10809,7 +7671,7 @@ mod tests {
         );
 
         // Editor *family* must be just as inert as editor *size* — if
-        // `draw_activity_bar` ever regressed to reading `current_font`
+        // the rail painter ever regressed to reading `current_font`
         // instead of `chrome_font`, a family swap this different
         // (monospace code font vs a decorative display face) would move
         // the rendered glyph.
@@ -10820,10 +7682,7 @@ mod tests {
              menlo_editor={small_editor_extent}, papyrus_editor={other_editor_family_extent}"
         );
 
-        // Icon extent must also be ui_font-*size* independent —
-        // the fix this issue shipped, exercised through the mandatory
-        // `draw_activity_bar` entry point rather than only the styled
-        // one.
+        // Icon extent must also be ui_font-*size* independent.
         let huge_ui_font_extent = icon_extent(("Menlo", 8.0), Some("Helvetica 60"));
         assert!(
             small_editor_extent.abs_diff(huge_ui_font_extent) <= 1,
@@ -10832,12 +7691,12 @@ mod tests {
         );
     }
 
-    /// `draw_tab_bar_icons` paints labels through `chrome_font`, so the
-    /// vertical-centring math it feeds `tab_bar::draw_tab_bar_icons` must
-    /// use `chrome_line_height`, not the editor's `current_line_height` —
-    /// otherwise a tab bar painted with a chrome font that differs from
-    /// the editor font centres the label against a line height that
-    /// doesn't describe the font actually painting it.
+    /// A tab strip paints labels through `chrome_font`, so the
+    /// vertical-centring math behind it must use `chrome_line_height`,
+    /// not the editor's `current_line_height` — otherwise a tab bar
+    /// painted with a chrome font that differs from the editor font
+    /// centres the label against a line height that doesn't describe the
+    /// font actually painting it.
     ///
     /// Pins a tiny editor font against a much larger chrome font (mirrors
     /// `mac_backend_chart_axis_label_space_is_reserved_in_chrome_metrics`'s
@@ -10846,7 +7705,6 @@ mod tests {
     /// asserts the painted label's recorded top edge matches centring on
     /// `chrome_line_height`.
     #[test]
-    #[allow(deprecated)] // `draw_tab_bar` returns the deprecated `TabBarHits` — issue #823
     fn mac_backend_tab_bar_label_centres_on_chrome_line_height() {
         const CW: u32 = 320;
         const CH: u32 = 80;
@@ -10878,12 +7736,13 @@ mod tests {
             active_accent: None,
             show_tab_close: false,
             compact: false,
+            ..Default::default()
         };
 
         backend.set_painted_text_recording(true);
         backend.begin_frame(Viewport::new(CW as f32, CH as f32, 1.0));
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            b.draw_tab_bar(Rect::new(0.0, ROW_Y, CW as f32, ROW_H), &bar, None);
+            crate::DrawsPrimitives::draw_dyn(b, Rect::new(0.0, ROW_Y, CW as f32, ROW_H), &bar, &());
         });
         backend.end_frame();
 
@@ -10910,7 +7769,9 @@ mod tests {
         );
     }
 
-    // ── toast overlay entrance slide ─────────────────────────────────────
+    // ── toast overlay paint ──────────────────────────────────────────────
+
+    use crate::primitives::toast::{ToastCorner, ToastOverlay, ToastStackLayout};
 
     const TOAST_W: u32 = 400;
     const TOAST_H: u32 = 200;
@@ -10931,10 +7792,8 @@ mod tests {
         }
     }
 
-    /// Paints `overlay` through `MacBackend::draw_toast_overlay` on a fresh
-    /// frame and returns both the surface and the resolved layout, which
-    /// stays pinned to each toast's resting bounds regardless of any
-    /// in-flight slide offset (see `paint_with_x_offset`'s own doc).
+    /// Paints `overlay` through the widget-contract paint path on a
+    /// fresh frame and returns both the surface and the resolved layout.
     fn paint_toast_overlay(
         backend: &mut MacBackend,
         overlay: &ToastOverlay,
@@ -10944,59 +7803,27 @@ mod tests {
         let surface = BitmapSurface::new(TOAST_W, TOAST_H);
         surface.fill(0.0, 0.0, 0.0, 0.0);
         backend.begin_frame(Viewport::new(TOAST_W as f32, TOAST_H as f32, 1.0));
-        let layout = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(surface.context_ptr(), |b| {
-            let l =
-                b.draw_toast_overlay(Rect::new(0.0, 0.0, TOAST_W as f32, TOAST_H as f32), overlay);
-            *layout.borrow_mut() = Some(l);
+        let layout = backend.enter_frame_scope(surface.context_ptr(), |b| {
+            crate::DrawsPrimitives::draw_primitive(
+                b,
+                Rect::new(0.0, 0.0, TOAST_W as f32, TOAST_H as f32),
+                overlay,
+            )
+            .layout
         });
         backend.end_frame();
-        (surface, layout.into_inner().unwrap())
+        (surface, layout)
     }
 
-    /// `MacBackend::draw_toast_overlay` slides a newly-shown toast in from
-    /// its stack's off-screen edge via `Transition`, instead of painting it
-    /// at full, resting position on the very first frame: sampling the
-    /// toast's resting-position centre on frame one must not show its
-    /// (deterministic, severity-driven) fill colour, since the box is still
-    /// painted off-canvas at that point.
+    /// A toast paints at the resting bounds its own resolved layout
+    /// reports, on the first frame it is shown: sampling that box's
+    /// centre must show the toast's (deterministic, severity-driven)
+    /// fill colour.
     #[test]
-    fn toast_overlay_slides_in_from_off_screen_on_first_frame() {
+    fn toast_overlay_paints_at_its_resting_position() {
         let overlay = sample_toast_overlay();
         let mut backend = MacBackend::new();
         backend.set_current_font(super::super::text::make_font("Menlo", 14.0).expect("Menlo"));
-
-        let (surface, layout) = paint_toast_overlay(&mut backend, &overlay);
-        let vt = &layout.visible_toasts[0];
-        let cx = (vt.bounds.x + vt.bounds.width / 2.0) as u32;
-        let cy = (vt.bounds.y + vt.bounds.height / 2.0) as u32;
-        let (r, g, b, _a) = surface.pixel(cx, cy);
-        let success_bg = Theme::default().success_bg();
-        assert_ne!(
-            (r, g, b),
-            (success_bg.r, success_bg.g, success_bg.b),
-            "first frame should paint the toast off-screen, slid in from the stack's edge, \
-             not already at its resting position",
-        );
-    }
-
-    /// Once a toast has been visible for longer than its slide's duration,
-    /// it should be painted at its resting position — the animation hands
-    /// off to a static layout once it finishes, same contract as the
-    /// toolbar hover fade
-    /// (`toolbar::tests::hover_highlight_reaches_full_opacity_after_fade_duration`).
-    #[test]
-    fn toast_overlay_reaches_resting_position_after_slide_duration() {
-        let overlay = sample_toast_overlay();
-        let mut backend = MacBackend::new();
-        backend.set_current_font(super::super::text::make_font("Menlo", 14.0).expect("Menlo"));
-
-        let _first = paint_toast_overlay(&mut backend, &overlay);
-
-        // The slide's duration (220ms) plus generous margin for scheduler
-        // jitter — mirrors the sleep-based timing tests elsewhere in this
-        // crate (e.g. `toolbar::tests`, `tui::backend`, `win::run`).
-        std::thread::sleep(Duration::from_millis(320));
 
         let (surface, layout) = paint_toast_overlay(&mut backend, &overlay);
         let vt = &layout.visible_toasts[0];
@@ -11010,7 +7837,7 @@ mod tests {
         assert_eq!(
             (r, g, b),
             (success_bg.r, success_bg.g, success_bg.b),
-            "toast should be painted at its resting position once the slide finishes",
+            "toast should be painted at the resting position its layout reports",
         );
     }
 
@@ -11036,22 +7863,22 @@ mod tests {
         let surface = BitmapSurface::new(TOAST_W, TOAST_H);
         surface.fill(0.0, 0.0, 0.0, 0.0);
         backend.begin_frame(Viewport::new(TOAST_W as f32, TOAST_H as f32, 1.0));
-        let toast_bounds = std::cell::RefCell::new(Rect::new(0.0, 0.0, 0.0, 0.0));
-        backend.enter_frame_scope(surface.context_ptr(), |b| {
-            let layout = b.draw_toast_overlay(
+        let vt = backend.enter_frame_scope(surface.context_ptr(), |b| {
+            let layout = crate::DrawsPrimitives::draw_primitive(
+                b,
                 Rect::new(0.0, 0.0, TOAST_W as f32, TOAST_H as f32),
                 &overlay,
-            );
+            )
+            .layout;
             let vt = layout.visible_toasts[0].bounds;
-            *toast_bounds.borrow_mut() = vt;
             // A tab-stop focus ring whose rect is the toast's own bounds —
             // the worst case, a toast that lands exactly over the focused
             // widget it was raised from.
             b.draw_focus_ring(vt);
+            vt
         });
         backend.end_frame();
 
-        let vt = *toast_bounds.borrow();
         let theme = Theme::default();
         let success_bg = theme.success_bg();
         // Probe right at the toast's edge, where the ring would have
@@ -11082,7 +7909,7 @@ mod tests {
     /// The ring is a perimeter stroke
     /// ([`focus_ring_band_overlaps`]), not a filled rect, so a toast that
     /// lands strictly *inside* a large focused widget — the issue's own
-    /// headline scenario, e.g. `draw_toast_overlay` insetting the stack by
+    /// headline scenario, e.g. a toast overlay insetting the stack by
     /// `TOAST_MARGIN` from a focused editor/list that spans the whole
     /// viewport — must leave the ring (and its `chrome:focus-ring` zone)
     /// intact: there is no pixel conflict to suppress.
@@ -11104,7 +7931,7 @@ mod tests {
         // focused rect's edges — the stroke band the ring actually paints.
         let focused_rect = Rect::new(0.0, 0.0, TOAST_W as f32, TOAST_H as f32);
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            let _layout = b.draw_toast_overlay(focused_rect, &overlay);
+            crate::DrawsPrimitives::draw_primitive(b, focused_rect, &overlay);
             b.draw_focus_ring(focused_rect);
         });
         backend.end_frame();
@@ -11141,7 +7968,7 @@ mod tests {
     #[test]
     fn draw_focus_ring_does_not_paint_over_a_tooltip_from_the_same_frame() {
         use super::super::headless::BitmapSurface;
-        use crate::primitives::tooltip::{ResolvedPlacement, Tooltip, TooltipLayout};
+        use crate::primitives::tooltip::Tooltip;
 
         const W: u32 = 200;
         const H: u32 = 100;
@@ -11154,12 +7981,8 @@ mod tests {
         backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
 
         let tooltip = Tooltip::new(WidgetId::new("tip"), "Hover text");
-        let layout = TooltipLayout {
-            bounds: rect,
-            resolved_placement: ResolvedPlacement::Bottom,
-        };
         backend.enter_frame_scope(surface.context_ptr(), |b| {
-            b.draw_tooltip(&tooltip, &layout);
+            crate::DrawsPrimitives::draw_primitive(b, rect, &tooltip);
             // The focused widget this tooltip is anchored to shares the
             // tooltip's own bounds exactly — the ring must yield.
             b.draw_focus_ring(rect);

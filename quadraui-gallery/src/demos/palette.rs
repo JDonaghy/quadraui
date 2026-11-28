@@ -4,17 +4,36 @@
 //! A pretend Git branch picker: **List mode** fuzzy-filters existing
 //! branches; `Tab` switches to **Input mode**, a free-text field for
 //! naming a new one. Two variants show the popup at two sizes.
+//!
+//! The gallery hands each demo raw events, so the demo drives its
+//! [`DualModePalette`] with [`drive_ui_event`] and applies what it reports.
 
 use quadraui::compose::{DualModePaletteAction, Handled};
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, DualModePaletteController, InteractionState, PaletteItem,
-    PaletteMode, Reaction, Rect, StatusBar, StatusBarSegment, StyledSpan, StyledText, UiEvent,
-    WidgetId, PALETTE_CHROME_ROWS,
+    drive_ui_event, Backend, BackendCaps, Color, DualModePalette, DualModePaletteState,
+    MouseButton, PaletteItem, PaletteMode, Reaction, Rect, StatusBar, StatusBarSegment, Style,
+    StyledSpan, StyledText, UiEvent, WidgetId, PALETTE_CHROME_ROWS,
 };
 
-use crate::demo::{extract_region, Demo};
+use crate::demo::{extract_region, CaptureAction, Demo};
 
 const SOURCE: &str = include_str!("palette.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 static BRANCHES: &[&str] = &[
@@ -29,7 +48,9 @@ static BRANCHES: &[&str] = &[
 ];
 
 pub struct PaletteDemo {
-    picker: DualModePaletteController,
+    picker: DualModePalette,
+    /// The state the picker routes through: its live query caret.
+    picker_state: DualModePaletteState,
     current_branch: String,
     status: String,
 }
@@ -38,6 +59,7 @@ impl PaletteDemo {
     pub fn new() -> Self {
         Self {
             picker: make_picker(BRANCHES),
+            picker_state: DualModePaletteState::default(),
             current_branch: "main".into(),
             status: "Tab=toggle mode  Enter=confirm".into(),
         }
@@ -53,7 +75,7 @@ impl PaletteDemo {
     }
 
     fn status_bar(&self) -> StatusBar {
-        let mode_label = match self.picker.mode() {
+        let mode_label = match self.picker.mode {
             PaletteMode::List => " [LIST] ",
             PaletteMode::Input => " [INPUT] ",
         };
@@ -106,17 +128,17 @@ impl Demo for PaletteDemo {
     }
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
-        let lh = backend.line_height();
-        let bar_h = lh * 1.5;
+        let bar_h = chrome_strip_height(backend, |s| s.status_bar_height);
         let bar_rect = Rect::new(area.x, area.y + area.height - bar_h, area.width, bar_h);
-        let _ = backend.draw_status_bar_interactive(
-            bar_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(bar_rect, &self.status_bar(), &());
 
+        // The picker's state lives on this demo, not in the runtime's
+        // store, so it is lent to the store for the paint, which draws the
+        // caret from it.
         let popup_rect = Self::popup_rect(variant, area, backend);
-        self.picker.render(popup_rect, backend);
+        quadraui::lend_widget_state(self.picker.id, self.picker_state.clone(), || {
+            backend.draw_dyn(popup_rect, &self.picker, &())
+        });
     }
 
     fn handle(
@@ -135,17 +157,38 @@ impl Demo for PaletteDemo {
         };
         let visible_rows = popup_rows.saturating_sub(PALETTE_CHROME_ROWS);
 
-        let ev = match event {
-            UiEvent::MouseDown { .. } => {
-                self.picker
-                    .handle_mouse_event(event, backend, popup_rect, visible_rows)
+        // Keys always reach the picker, a paste only while it takes free
+        // text, and a left press or a move only inside the popup.
+        let routed = match event {
+            UiEvent::KeyPressed { .. } => true,
+            UiEvent::ClipboardPaste(_) => self.picker.mode == PaletteMode::Input,
+            UiEvent::MouseDown {
+                button: MouseButton::Left,
+                position,
+                ..
             }
-            _ => self.picker.handle_event(event, visible_rows),
+            | UiEvent::MouseMoved { position, .. } => popup_rect.contains(*position),
+            _ => false,
         };
+        let ev = if routed {
+            drive_ui_event(
+                &self.picker,
+                &mut self.picker_state,
+                event,
+                backend,
+                popup_rect,
+            )
+            .map_or(Handled::Ignored, |driven| driven.handled)
+        } else {
+            Handled::Ignored
+        };
+        if let Handled::Event(action) = &ev {
+            self.picker.apply(action, visible_rows);
+        }
 
         match ev {
             Handled::Event(DualModePaletteAction::ItemConfirmed { idx }) => {
-                let query = self.picker.query().to_lowercase();
+                let query = self.picker.query.to_lowercase();
                 let matched: Vec<&&str> = BRANCHES
                     .iter()
                     .filter(|b| b.to_lowercase().contains(&query))
@@ -179,7 +222,7 @@ impl Demo for PaletteDemo {
                     PaletteMode::List => "Type to filter, Enter to select".into(),
                 };
                 if new_mode == PaletteMode::List {
-                    let q = self.picker.query().to_lowercase();
+                    let q = self.picker.query.to_lowercase();
                     let matching: Vec<&str> = BRANCHES
                         .iter()
                         .copied()
@@ -193,7 +236,7 @@ impl Demo for PaletteDemo {
                 self.status = "Dismissed — reopen by switching variants".into();
                 Reaction::Redraw
             }
-            Handled::Consumed => Reaction::Redraw,
+            Handled::Event(_) | Handled::Consumed => Reaction::Redraw,
             // Escape falls through to `Reaction::Continue` — the
             // gallery shell quits on an unconsumed Escape, matching
             // every other gallery demo's convention of not re-handling
@@ -208,8 +251,8 @@ impl Demo for PaletteDemo {
 
     fn data(&self, _variant: usize) -> serde_json::Value {
         serde_json::json!({
-            "mode": format!("{:?}", self.picker.mode()),
-            "query": self.picker.query(),
+            "mode": format!("{:?}", self.picker.mode),
+            "query": self.picker.query.as_str(),
             "current_branch": self.current_branch,
             "status": self.status,
         })
@@ -218,12 +261,25 @@ impl Demo for PaletteDemo {
     fn caps_note(&self, _variant: usize, _caps: &BackendCaps) -> Option<String> {
         None
     }
+
+    fn hover_action(&self, _variant: usize) -> Option<CaptureAction> {
+        // A pointer move over a row moves the highlighted row
+        // (`selected`) the same way a click does: this palette has no
+        // hover channel distinct from `selected`. A real `MouseMoved` over
+        // "develop" (not the default `selected == 0` "main" row) is
+        // enough to tell this capture apart from the idle "rest" one.
+        Some(CaptureAction::HoverText("develop"))
+    }
 }
 
-fn make_picker(branches: &[&str]) -> DualModePaletteController {
-    let items = branches_as_items(branches);
-    DualModePaletteController::new("Switch Branch", Some("New branch:".into()), items)
-        .with_id("gallery:branch-picker")
+fn make_picker(branches: &[&str]) -> DualModePalette {
+    DualModePalette::new(
+        WidgetId::new("gallery:branch-picker"),
+        "Switch Branch",
+        Some("New branch:".into()),
+        branches_as_items(branches),
+    )
+    .with_vim_keys(true)
 }
 
 fn branches_as_items(branches: &[&str]) -> Vec<PaletteItem> {
@@ -260,6 +316,6 @@ mod tests {
     fn new_starts_on_main_branch_in_list_mode() {
         let demo = PaletteDemo::new();
         assert_eq!(demo.current_branch, "main");
-        assert_eq!(demo.picker.mode(), PaletteMode::List);
+        assert_eq!(demo.picker.mode, PaletteMode::List);
     }
 }

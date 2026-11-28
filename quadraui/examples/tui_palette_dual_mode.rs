@@ -1,6 +1,6 @@
 //! TUI runner for the dual-mode palette demo.
 //!
-//! Demonstrates [`quadraui::DualModePaletteController`] — a palette that
+//! Demonstrates [`quadraui::DualModePalette`] — a palette that
 //! toggles between:
 //!
 //! - **List mode** (default): fuzzy-search existing Git branches, `Enter` to switch.
@@ -19,6 +19,6 @@ mod palette_dual_mode_app;
 
 use palette_dual_mode_app::PaletteDualModeApp;
 
-fn main() -> std::io::Result<()> {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::tui::run(PaletteDualModeApp::new())
 }

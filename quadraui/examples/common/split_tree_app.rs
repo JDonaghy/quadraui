@@ -13,9 +13,10 @@
 //! - r                        reset both ratios to 0.5
 //! - q / Esc                  quit
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Color, DragState, DragTarget, InteractionState, Key, NamedKey, Reaction,
-    Rect, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    AppLogic, Backend, Color, DragState, DragTarget, Key, NamedKey, Reaction, Rect, StatusBar,
+    StatusBarSegment, UiEvent, WidgetId,
 };
 
 const TREE_ID: &str = "demo-tree";
@@ -107,7 +108,7 @@ impl SplitTreeApp {
             }],
             right_segments: vec![],
         };
-        let _ = backend.draw_status_bar_interactive(label_rect, &bar, &InteractionState::new());
+        let _ = backend.draw_dyn(label_rect, &bar, &());
     }
 }
 
@@ -122,7 +123,7 @@ impl AppLogic for SplitTreeApp {
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let rect = self.tree_rect(backend);
-        let layout = backend.draw_split_tree(rect, &self.tree);
+        let layout = backend.draw_primitive(rect, &self.tree);
 
         let colors = [
             (Color::rgb(255, 255, 255), Color::rgb(60, 60, 100)),
@@ -137,11 +138,7 @@ impl AppLogic for SplitTreeApp {
         let viewport = backend.viewport();
         let lh = backend.line_height();
         let status_rect = Rect::new(0.0, viewport.height - lh, viewport.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -163,7 +160,7 @@ impl AppLogic for SplitTreeApp {
             }
             UiEvent::MouseDown { position, .. } => {
                 let rect = self.tree_rect(backend);
-                let layout = backend.split_tree_layout(rect, &self.tree);
+                let layout = backend.layout_primitive(rect, &self.tree);
                 if let Some(split_index) = layout.hit_test_divider(position, DIVIDER_TOLERANCE) {
                     if let Some(div) = layout
                         .dividers
@@ -172,10 +169,7 @@ impl AppLogic for SplitTreeApp {
                     {
                         self.drag.begin(DragTarget::SplitDivider {
                             tree: WidgetId::new(TREE_ID),
-                            split_index,
-                            direction: div.direction,
-                            axis_start: div.axis_start,
-                            axis_size: div.axis_size,
+                            divider: *div,
                         });
                     }
                 }
@@ -186,9 +180,9 @@ impl AppLogic for SplitTreeApp {
                     return Reaction::Continue;
                 }
                 // The exact machinery a backend's mouse-move handler
-                // calls — DragTarget::SplitDivider carries enough state
-                // (axis_start/axis_size) to resume the ratio math
-                // without re-walking the tree.
+                // calls — DragTarget::SplitDivider carries the grabbed
+                // divider, enough to resume the ratio math without
+                // re-walking the tree.
                 let events = quadraui::dispatch_mouse_drag(&self.drag, position, buttons);
                 let mut redraw = false;
                 for ev in events {

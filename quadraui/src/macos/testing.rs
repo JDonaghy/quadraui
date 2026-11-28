@@ -69,11 +69,11 @@ use super::text::make_font;
 /// Use this constructor in tests that need to verify the full
 /// `ShellApp → ShellAdapter → dispatch_event` integration path on the macOS
 /// backend — e.g. confirming that shell chrome (activity bar, sidebar
-/// panel) renders and that panel switches reach the real [`AppShell`]
+/// panel) renders and that panel switches reach the real [`ShellView`]
 /// instance [`crate::shell_adapter::ShellAdapter`] paints, not a shadow
 /// copy.
 ///
-/// [`AppShell`]: crate::compose::app_shell::AppShell
+/// [`ShellView`]: crate::compose::app_shell::ShellView
 ///
 /// # Example
 ///
@@ -82,7 +82,7 @@ use super::text::make_font;
 /// # use quadraui::{ShellApp, ShellConfig, Backend, ShellContext, Reaction, UiEvent};
 /// # struct MyApp;
 /// # impl ShellApp for MyApp {
-/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::AppShellLayout) {}
+/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::ShellLayout) {}
 /// #     fn handle(&mut self, _: UiEvent, _: &mut dyn Backend, _: &ShellContext) -> Reaction { Reaction::Continue }
 /// # }
 /// let config = ShellConfig::new("Demo", vec![]);
@@ -306,6 +306,41 @@ impl<A: AppLogic> MacDriver<A> {
         self.core.backend()
     }
 
+    /// Disjoint mutable access to both the backend and the `AppLogic` this
+    /// driver wraps — for a test that needs to call a `&mut dyn Backend`
+    /// method (e.g. [`crate::frame::set_frame_capture`]) and poke
+    /// app-owned state in the same scope. Mirrors
+    /// [`crate::tui::testing::TuiDriver::parts_mut`]/
+    /// [`crate::gtk::testing::GtkDriver::parts_mut`]'s identical shape.
+    pub fn parts_mut(&mut self) -> (&mut MacBackend, &mut A) {
+        self.core.parts_mut()
+    }
+
+    /// Service a [`crate::control::ControlPort`] against this driver — the
+    /// headless equivalent of what `macos::run::MacRunner::run_one` does
+    /// once per [`crate::macos::run::MacRunner::step`]/
+    /// [`crate::macos::run::MacRunner::pump`] call for a channel attached
+    /// via [`crate::macos::run::MacRunner::attach_control`]. Every
+    /// control-synthesized [`UiEvent`] goes through
+    /// [`super::run::control_dispatch`] — the same [`Self::dispatch`]
+    /// funnel — so a `ControlHandle::key`/`type_text`/`act` call behaves
+    /// identically in a test driven through this method and a live
+    /// `MacRunner`. Repaints on [`Reaction::Redraw`], same as
+    /// [`Self::dispatch`]; the caller observes a [`Reaction::Exit`] (only
+    /// reachable via `ControlRequest::Act`'s routed events, like any other
+    /// dispatched event) through the returned [`Reaction`] rather than
+    /// this method latching `exited` itself.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn service_control(&mut self, port: &crate::control::ControlPort) -> Reaction {
+        let (backend, app) = self.core.parts_mut();
+        let reaction = port.service(app, backend, super::run::control_dispatch);
+        if reaction == Reaction::Redraw {
+            self.render();
+        }
+        reaction
+    }
+
     /// Access the underlying offscreen surface, e.g. for
     /// [`BitmapSurface::write_ppm_and_open`]-based visual debugging.
     pub fn surface(&self) -> &BitmapSurface {
@@ -475,7 +510,8 @@ mod tests {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &StatusBar {
                     id: WidgetId::new("status"),
@@ -488,7 +524,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -569,7 +605,8 @@ mod tests {
             if !self.panicked_yet.replace(true) {
                 panic!("PanicsOnceThenPaints: deliberate panic for #922 coverage");
             }
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &StatusBar {
                     id: WidgetId::new("status"),
@@ -582,7 +619,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -662,7 +699,8 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             let width = if self.wide { W as f32 } else { (W / 2) as f32 };
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, width, H as f32),
                 &StatusBar {
                     id: WidgetId::new("status"),
@@ -675,7 +713,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -755,10 +793,11 @@ mod tests {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &self.bar(),
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -793,6 +832,10 @@ mod tests {
         let (x, y) = driver.find("Toggle").expect("Toggle label painted");
         let reaction = driver.click(x, y);
         assert_eq!(reaction, Reaction::Redraw, "click should trigger a redraw");
+        // The pointer is still pressed on the segment; clear the ambient
+        // press and repaint so the probe reads the resting ON colour.
+        crate::interaction::reset_ambient_interaction();
+        driver.render();
 
         let bounds = driver
             .find_bounds("Toggle")
@@ -854,7 +897,8 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             use crate::primitives::activity_bar::{ActivityBar, ActivityItem};
-            backend.draw_activity_bar(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &ActivityBar {
                     id: WidgetId::new("bar"),
@@ -869,8 +913,9 @@ mod tests {
                     active_accent: None,
                     selection_bg: None,
                     is_keyboard_focused: self.focused,
+                    style: Default::default(),
                 },
-                None,
+                &(),
             );
         }
 
@@ -967,10 +1012,11 @@ mod tests {
     const SELECTABLE_BG: Color = Color::rgb(10, 10, 10);
 
     /// One line of selectable text filling the whole surface, registered
-    /// as a single `TextRegion` each frame — the minimal fixture
-    /// `panel_app`'s conformance scenario (`panel.drag_select_copy`)
-    /// already exercises end-to-end; this is the pixel-level twin that
-    /// asserts the highlight itself, not just the app's confirmation text.
+    /// as a single `TextRegion` each frame — a minimal fixture exercising
+    /// the same drag-select-and-copy pipeline `tests/tui_example_driver.rs`'s
+    /// `shell_runner_path_drag_and_ctrl_c_copies_text` proves end-to-end;
+    /// this is the pixel-level twin that asserts the highlight itself,
+    /// not just the app's confirmation text.
     struct SelectableApp;
 
     impl AppLogic for SelectableApp {
@@ -978,7 +1024,8 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             let bounds = Rect::new(0.0, 0.0, W as f32, H as f32);
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 bounds,
                 &StatusBar {
                     id: WidgetId::new("bg"),
@@ -999,7 +1046,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
             backend.register_text_region(crate::TextRegion {
                 id: WidgetId::new("bg"),
@@ -1089,7 +1136,8 @@ mod tests {
             if !self.drained.get() {
                 return;
             }
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &StatusBar {
                     id: WidgetId::new("status"),
@@ -1102,7 +1150,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 

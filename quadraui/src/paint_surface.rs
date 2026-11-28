@@ -69,6 +69,187 @@
 use crate::backend::ImagePaintResult;
 use crate::{Color, Image, Point, Rect, Viewport};
 
+/// A row-major coverage bitmap, `0` transparent to `255` opaque: `width`
+/// by `height` bytes in `alpha`. [`PaintSurface::surface_glyph_alpha_sheet`]
+/// returns one, and [`PaintSurface::surface_blit_alpha`] paints one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AlphaSheet {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl AlphaSheet {
+    /// A `width` by `height` sheet over `alpha`, which must hold
+    /// `width * height` bytes.
+    pub fn new(width: u32, height: u32, alpha: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            alpha,
+        }
+    }
+}
+
+/// One styled byte range of a line of text, for
+/// [`PaintSurface::surface_draw_text_line`].
+///
+/// `range` is a byte range into the line's text; an end past the text or
+/// off a char boundary snaps back to the nearest boundary.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TextRunStyle {
+    pub range: std::ops::Range<usize>,
+    pub fg: Color,
+    pub bold: bool,
+    pub italic: bool,
+    /// Multiplier on the role font's size for this run (1.0 = the role
+    /// font as-is). The line box grows to fit the tallest run, and every
+    /// run shares one baseline.
+    pub scale: f32,
+}
+
+impl TextRunStyle {
+    /// `range` painted in `fg`, regular weight, upright and unscaled.
+    pub fn new(range: std::ops::Range<usize>, fg: Color) -> Self {
+        Self {
+            range,
+            fg,
+            bold: false,
+            italic: false,
+            scale: 1.0,
+        }
+    }
+
+    /// This run at `scale` times the role font's size. A non-finite or
+    /// non-positive `scale` paints at 1.0.
+    #[must_use]
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Whether this run paints at a size other than the role font's.
+    pub fn is_scaled(&self) -> bool {
+        (self.scale - 1.0).abs() > f32::EPSILON
+    }
+
+    /// This run in bold when `bold` is true.
+    #[must_use]
+    pub fn with_bold(mut self, bold: bool) -> Self {
+        self.bold = bold;
+        self
+    }
+
+    /// This run in italic when `italic` is true.
+    #[must_use]
+    pub fn with_italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
+        self
+    }
+
+    /// [`Self::range`] snapped onto `text`'s char boundaries, or `None`
+    /// when it covers no bytes.
+    pub(crate) fn byte_range_in(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        let start = crate::text_util::snap_to_char_boundary(text, self.range.start);
+        let end = crate::text_util::snap_to_char_boundary(text, self.range.end);
+        (start < end).then_some(start..end)
+    }
+}
+
+/// The byte index in `text` of the cluster boundary whose advance
+/// `x_at` reports nearest to `x`. A boundary in front of a zero-width
+/// char (a combining mark) is skipped, so the result never splits a base
+/// character from its marks.
+pub(crate) fn nearest_text_boundary(
+    text: &str,
+    x: f32,
+    x_at: &mut dyn FnMut(usize) -> f32,
+) -> usize {
+    let mut best = (0usize, (x_at(0) - x).abs());
+    for (i, ch) in text.char_indices().skip(1) {
+        if crate::text_util::char_cell_width(ch) == 0 {
+            continue;
+        }
+        let d = (x_at(i) - x).abs();
+        if d < best.1 {
+            best = (i, d);
+        }
+    }
+    let d = (x_at(text.len()) - x).abs();
+    if !text.is_empty() && d < best.1 {
+        best = (text.len(), d);
+    }
+    best.0
+}
+
+/// Walk `text[..byte_idx]` segment by segment in range order, handing
+/// `visit` each segment's byte range with its run, or `None` for bytes no
+/// run covers. Bytes a later run shares with an earlier one belong to the
+/// earlier run.
+pub(crate) fn styled_segments<'r>(
+    text: &str,
+    runs: &'r [TextRunStyle],
+    byte_idx: usize,
+    visit: &mut dyn FnMut(std::ops::Range<usize>, Option<&'r TextRunStyle>),
+) {
+    let end = crate::text_util::snap_to_char_boundary(text, byte_idx);
+    let prefix = &text[..end];
+    let mut ordered: Vec<&TextRunStyle> = runs.iter().collect();
+    ordered.sort_by_key(|r| r.range.start);
+    let mut cursor = 0usize;
+    for run in ordered {
+        let Some(range) = run.byte_range_in(prefix) else {
+            continue;
+        };
+        if range.end <= cursor {
+            continue;
+        }
+        let start = range.start.max(cursor);
+        if start > cursor {
+            visit(cursor..start, None);
+        }
+        visit(start..range.end, Some(run));
+        cursor = range.end;
+    }
+    if cursor < prefix.len() {
+        visit(cursor..prefix.len(), None);
+    }
+}
+
+/// Advance of `text[..byte_idx]` laid out segment by segment: each
+/// [`styled_segments`] segment measured by `measure` with its run.
+pub(crate) fn styled_prefix_x(
+    text: &str,
+    runs: &[TextRunStyle],
+    byte_idx: usize,
+    measure: &mut dyn FnMut(&str, Option<&TextRunStyle>) -> f32,
+) -> f32 {
+    let mut x = 0.0;
+    styled_segments(text, runs, byte_idx, &mut |range, run| {
+        x += measure(&text[range], run);
+    });
+    x
+}
+
+/// [`styled_prefix_x`] on a monospace grid of `char_width`-wide cells:
+/// each byte range's display width in cells, times its run's scale.
+pub(crate) fn monospace_text_x(
+    text: &str,
+    runs: &[TextRunStyle],
+    byte_idx: usize,
+    char_width: f32,
+) -> f32 {
+    styled_prefix_x(text, runs, byte_idx, &mut |seg, run| {
+        crate::text_util::display_width(seg) as f32 * char_width * run.map_or(1.0, |r| r.scale)
+    })
+}
+
 /// A single segment of the open or closed polyline [`PaintSurface::surface_draw_path`]
 /// strokes.
 ///
@@ -90,6 +271,23 @@ pub enum PathVerb {
     /// recent [`PathVerb::MoveTo`] point. A no-op if no `MoveTo` has
     /// been seen yet.
     Close,
+}
+
+/// Widest spread of [`PaintSurface::surface_draw_shadow`]'s outermost
+/// layer, per elevation step.
+const SHADOW_SPREAD_PER_ELEVATION: f32 = 1.5;
+
+/// Downward offset of [`PaintSurface::surface_draw_shadow`]'s outermost
+/// layer, per elevation step.
+const SHADOW_OFFSET_PER_ELEVATION: f32 = 2.0;
+
+/// How far beyond its `rect` [`PaintSurface::surface_draw_shadow`] paints
+/// at `elevation`, on the side it reaches furthest (below the rect: the
+/// outermost layer's spread plus its downward offset). A primitive that
+/// paints a shadow reports this through
+/// [`crate::primitive::Primitive::paint_bleed`].
+pub(crate) fn shadow_extent(elevation: u8) -> f32 {
+    f32::from(elevation.min(3)) * (SHADOW_SPREAD_PER_ELEVATION + SHADOW_OFFSET_PER_ELEVATION)
 }
 
 /// The ~15 drawing verbs shared by every pixel backend, extracted from
@@ -331,6 +529,41 @@ pub trait PaintSurface {
         self.surface_draw_text_run_styled(rect, text, color, false, italic, false, 1.0)
     }
 
+    /// Run `paint` against this surface's editor-font twin — the same
+    /// target, with every text verb painting in [`crate::FontRole::Editor`]
+    /// and [`Self::surface_line_height`]/[`Self::surface_char_width`]
+    /// reporting the editor metrics — and return `true`. An editor-class
+    /// primitive (`crate::font_role::EditorClassPrimitive`) paints its
+    /// text through it.
+    ///
+    /// Defaults to returning `false` without calling `paint`: a surface
+    /// with a single font has no twin, and the caller paints through the
+    /// surface itself. Every pixel backend's own impl overrides this with
+    /// its `EditorSurface` adapter.
+    fn surface_with_editor_font(&mut self, paint: &mut dyn FnMut(&mut dyn PaintSurface)) -> bool {
+        let _ = paint;
+        false
+    }
+
+    /// Run `paint` against this surface's icon-font twin — the same
+    /// target, with every text verb measuring and painting in the icon
+    /// glyph font at `size_px` device-independent pixels — and return
+    /// `true`. A rail of icon buttons (an activity bar) paints its glyphs
+    /// through it, so the icon size stays independent of the chrome
+    /// font's size.
+    ///
+    /// Defaults to returning `false` without calling `paint`: a surface
+    /// with a single font has no twin, and the caller paints through the
+    /// surface itself. Every pixel backend's own impl overrides this.
+    fn surface_with_icon_font(
+        &mut self,
+        size_px: f32,
+        paint: &mut dyn FnMut(&mut dyn PaintSurface),
+    ) -> bool {
+        let _ = (size_px, paint);
+        false
+    }
+
     /// Paint `text` (conventionally one glyph from an icon font's
     /// Private-Use-Area range, e.g. a Nerd Font codepoint) at `rect`'s
     /// top-left corner in `color`, resolving through this surface's
@@ -371,7 +604,159 @@ pub trait PaintSurface {
     /// `stroke_width`.
     fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32);
 
+    // ─── Shaped text lines ─────────────────────────────────────────────
+    /// Shape and draw `text` as one line at `origin` (the top-left of
+    /// the line box; the baseline sits the tallest run's ascent below
+    /// it), in `role`'s font. Each [`TextRunStyle`] styles its byte
+    /// range; bytes no run covers are left unpainted, so a caller covers
+    /// the gaps with runs in its default colour.
+    ///
+    /// Defaults to one [`Self::surface_draw_text_run_styled`] per run,
+    /// placed at [`Self::surface_text_x_at_index`], with a scaled run
+    /// stretched horizontally by its scale — correct for a surface with
+    /// one monospace font. Every pixel backend overrides it with its
+    /// platform shaper, which sizes a scaled run's glyphs in full.
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[TextRunStyle],
+        role: crate::FontRole,
+    ) {
+        for run in runs {
+            let Some(range) = run.byte_range_in(text) else {
+                continue;
+            };
+            let x = self.surface_text_x_at_index(text, runs, role, range.start);
+            let slice = &text[range];
+            let (w, h) = self.surface_measure_text(slice);
+            self.surface_draw_text_run_styled(
+                Rect::new(origin.x + x, origin.y, w * run.scale, h),
+                slice,
+                run.fg,
+                run.bold,
+                run.italic,
+                false,
+                run.scale,
+            );
+        }
+    }
+
+    /// Advance width of `text[..byte_idx]` shaped in `role` with `runs`
+    /// applied (weight, slant and [`TextRunStyle::scale`] all change a
+    /// glyph's advance); `byte_idx` snaps back onto a char boundary.
+    ///
+    /// Defaults to monospace arithmetic: each byte range's display width
+    /// in cells times [`Self::surface_char_width`], times the covering
+    /// run's scale.
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[TextRunStyle],
+        role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        let _ = role;
+        monospace_text_x(text, runs, byte_idx, self.surface_char_width())
+    }
+
+    /// Byte index of the grapheme boundary nearest to `x` in `text`
+    /// shaped in `role` with `runs` applied, where `x` is measured from
+    /// the start of the line.
+    ///
+    /// Defaults to searching the boundaries
+    /// [`Self::surface_text_x_at_index`] reports.
+    fn surface_text_index_at_x(
+        &mut self,
+        text: &str,
+        runs: &[TextRunStyle],
+        role: crate::FontRole,
+        x: f32,
+    ) -> usize {
+        nearest_text_boundary(text, x, &mut |i| {
+            self.surface_text_x_at_index(text, runs, role, i)
+        })
+    }
+
+    // ─── Alpha bitmaps ─────────────────────────────────────────────────
+    /// Paint the `width` by `height` coverage bitmap `alpha` stretched over
+    /// `dest`, tinted `color`: each byte is the opacity of `color` over
+    /// its share of `dest`.
+    ///
+    /// Defaults to one [`Self::surface_fill_rect_alpha`] per horizontal
+    /// run of equal, non-zero coverage. The GTK and macOS surfaces
+    /// override it with a native mask blit.
+    fn surface_blit_alpha(
+        &mut self,
+        dest: Rect,
+        alpha: &[u8],
+        width: u32,
+        height: u32,
+        color: Color,
+    ) {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || alpha.len() < w * h {
+            return;
+        }
+        let px_w = dest.width / width as f32;
+        let px_h = dest.height / height as f32;
+        for row in 0..h {
+            let line = &alpha[row * w..(row + 1) * w];
+            let mut col = 0;
+            while col < w {
+                let a = line[col];
+                let start = col;
+                while col < w && line[col] == a {
+                    col += 1;
+                }
+                if a == 0 {
+                    continue;
+                }
+                self.surface_fill_rect_alpha(
+                    Rect::new(
+                        dest.x + start as f32 * px_w,
+                        dest.y + row as f32 * px_h,
+                        (col - start) as f32 * px_w,
+                        px_h,
+                    ),
+                    color,
+                    f32::from(a) / 255.0,
+                );
+            }
+        }
+    }
+
+    /// Shape each char of `chars` once, bold, in `role`'s font family, into
+    /// its own `cell`-sized slot of one sheet laid left to right, and
+    /// return the sheet's coverage: `cell.width * chars.chars().count()`
+    /// wide and `cell.height` tall. A glyph is sized to fit the cell
+    /// height, not at the role's own point size.
+    ///
+    /// Defaults to `None`: the surface cannot rasterise text offscreen,
+    /// and a caller falls back to painting without glyph shapes. The GTK
+    /// and macOS surfaces implement it.
+    fn surface_glyph_alpha_sheet(
+        &mut self,
+        chars: &str,
+        role: crate::FontRole,
+        cell: crate::primitive::Size,
+    ) -> Option<AlphaSheet> {
+        let _ = (chars, role, cell);
+        None
+    }
+
     // ─── Shadow + path ─────────────────────────────────────────────────
+    /// Record `rect` as a floating overlay (a tooltip or toast box)
+    /// painted into this frame, so chrome drawn later in the same frame
+    /// can keep clear of it.
+    ///
+    /// Default: a no-op. A terminal has no sub-cell chrome to collide
+    /// with, so TUI never needs it; `GtkBackend`/`MacBackend`/
+    /// `WinBackend` each override it to remember the box, and their
+    /// `Backend::draw_focus_ring` skips a ring whose stroke band would
+    /// cross one — an overlay has to stay topmost.
+    fn surface_note_overlay(&mut self, _rect: Rect) {}
+
     /// Paint an elevation-based drop shadow behind the rounded box
     /// described by `rect`/`radius`, in `color` (typically a near-black
     /// translucent tint the caller already has to hand — this trait has
@@ -408,8 +793,8 @@ pub trait PaintSurface {
         const LAYERS: u8 = 3;
         for layer in (1..=LAYERS).rev() {
             let t = f32::from(layer) / f32::from(LAYERS);
-            let spread = elevation * t * 1.5;
-            let offset_y = elevation * t * 2.0;
+            let spread = elevation * t * SHADOW_SPREAD_PER_ELEVATION;
+            let offset_y = elevation * t * SHADOW_OFFSET_PER_ELEVATION;
             let alpha = base_alpha * f64::from(1.0 - t) * 0.35 + base_alpha * 0.05;
             let shadow_rect = Rect::new(
                 rect.x - spread,
@@ -468,13 +853,40 @@ pub trait PaintSurface {
     /// content from bleeding into neighbours).
     fn surface_push_clip(&mut self, rect: Rect);
 
-    /// Pop the clip most recently pushed by [`Self::surface_push_clip`].
+    /// Pop the clip most recently pushed by [`Self::surface_push_clip`]
+    /// or [`Self::surface_push_rounded_clip`].
     fn surface_pop_clip(&mut self);
 
+    /// Push a clip to `rect` with its corners rounded at `radius`, so a
+    /// framed widget's fills stay inside the rounded frame it strokes.
+    /// Balanced by [`Self::surface_pop_clip`] like
+    /// [`Self::surface_push_clip`].
+    ///
+    /// Default: the square [`Self::surface_push_clip`], ignoring
+    /// `radius` — a surface with no rounded clip paints square corners
+    /// under the frame, the same fallback
+    /// [`Self::surface_stroke_rounded_rect`] takes.
+    fn surface_push_rounded_clip(&mut self, rect: Rect, radius: f32) {
+        let _ = radius;
+        self.surface_push_clip(rect);
+    }
+
+    // ─── Overlay scrollbars ────────────────────────────────────────────
+    /// The opacity (`0.0..=1.0`) an overlay scrollbar paints at on this
+    /// surface right now — the platform's idle fade, which hides the bar
+    /// until the user scrolls and fades it out again once they stop
+    /// ([`crate::primitives::scrollbar::idle_fade_opacity`]).
+    ///
+    /// Default: `1.0`, always visible — a surface with no fade clock.
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        1.0
+    }
+
     // ─── Images ────────────────────────────────────────────────────────
-    /// Paint `image` into `rect`. Phase 1 implementations forward to
-    /// [`crate::Backend::draw_image`] — see that method's doc comment
-    /// for the per-backend decode contract.
+    /// Paint `image` into `rect`, decoding it through this surface's
+    /// platform image service. Reports [`ImagePaintResult::Unsupported`]
+    /// and paints nothing on a decode failure, a zero-size `rect`, or a
+    /// surface with no image support.
     fn surface_draw_image(&mut self, rect: Rect, image: &Image) -> ImagePaintResult;
 }
 
@@ -510,6 +922,31 @@ pub(crate) fn fit_text_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_segments_visit_each_byte_once_in_range_order() {
+        let fg = Color::rgb(1, 2, 3);
+        let runs = [
+            TextRunStyle::new(6..9, fg),
+            TextRunStyle::new(1..4, fg).with_scale(2.0),
+            TextRunStyle::new(2..5, fg),
+        ];
+        let mut seen = Vec::new();
+        styled_segments("abcdefghij", &runs, 10, &mut |range, run| {
+            seen.push((range, run.map(|r| r.range.clone())));
+        });
+        assert_eq!(
+            seen,
+            vec![
+                (0..1, None),
+                (1..4, Some(1..4)),
+                (4..5, Some(2..5)),
+                (5..6, None),
+                (6..9, Some(6..9)),
+                (9..10, None),
+            ]
+        );
+    }
 
     /// Minimal mock recording every call it receives — proves the
     /// *default* decompositions of [`PaintSurface::surface_draw_shadow`]

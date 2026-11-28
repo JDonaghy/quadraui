@@ -442,16 +442,16 @@ fn classify_c0_case(
 ///
 /// A registered backend with nothing to say for a given primitive prints
 /// as a row here, same as a tier-1 `FAIL` — never silence. A backend this
-/// build doesn't compile in simply has no column. `win` is registered as
-/// [`runner::Gating::BurnDown`] rather than blocking; see `docs/TESTING.md`
-/// → *Burn-down columns* for why a half-built backend gets a column.
+/// build doesn't compile in simply has no column. Every column gates; see
+/// `docs/TESTING.md` → *Burn-down columns* for how a half-built backend
+/// joins as [`runner::Gating::BurnDown`] until its column passes.
 ///
 /// ## What this tier does *not* yet catch
 ///
 /// `MacBackend` is deliberately *not* added to this tier's `columns`:
 /// it lacks a real `ConformanceDriver` and its known fakes would turn
 /// straight into failures on macOS, which is its own follow-up.
-/// The `draw_diff_view` row is proven on TUI and GTK only. Until the macOS
+/// The `DiffView` row is proven on TUI and GTK only. Until the macOS
 /// `ConformanceDriver` lands, C0's coverage claim is "every primitive, on
 /// every backend wired into this tier", not "on every backend".
 // `vec_init_then_push`: each push is behind its own `#[cfg]`, so the
@@ -485,16 +485,11 @@ fn c0_paint_smoke() {
         outcomes: c0::run::<GtkFactory>(),
         gating: Gating::Blocking,
     });
-    // Win-GUI: registered burn-down, not blocking. `WinFactory`/`WinDriver`
-    // exist, but `WinBackend`'s painted-text-run recording and `register_zone`
-    // are stubs and several `draw_*` methods are still `todo!()`. Gating on
-    // that would red windows-latest for every unrelated PR; the row detail
-    // below is the burn-down checklist this registration produces.
     #[cfg(all(feature = "win", target_os = "windows"))]
     columns.push(Column {
         name: "win",
         outcomes: c0::run::<WinFactory>(),
-        gating: Gating::BurnDown,
+        gating: Gating::Blocking,
     });
 
     // With a C0 driver compiled in, an empty column set means the
@@ -1055,6 +1050,22 @@ fn every_capability_is_required_by_some_scenario_or_named_as_unused() {
              reached over D-Bus/StatusNotifierItem rather than any paint this suite's \
              paint-and-click vocabulary could assert on",
         ),
+        (
+            "text_selection",
+            "the only two scenarios ever gating on it (`panel.drag_select_copy`, \
+             `panel.select_all_copy_via_keyboard`) drove `panel_app`'s `register_text_region` \
+             call, removed with the `Panel` primitive it demonstrated — `fixtures::build` only \
+             wraps a plain `AppLogic`, and the surviving text-selection demo \
+             (`examples/common/selection_app.rs`'s `SelectionDemo`) implements `ShellApp` \
+             instead, so it isn't `DriverFactory::make`-compatible. End-to-end coverage for the \
+             same drag/Ctrl-A/Ctrl-C pipeline lives on in \
+             `tests/tui_example_driver.rs::shell_runner_path_drag_and_ctrl_c_copies_text`.",
+        ),
+        (
+            "drag",
+            "`panel.drag_select_copy` was the only scenario gating on it, removed alongside \
+             `panel_app` for the same reason `text_selection` above names — see that entry.",
+        ),
     ];
 
     let required: std::collections::BTreeSet<String> = load_scenarios()
@@ -1122,7 +1133,7 @@ mod c0_verdict_tests {
 
     #[test]
     fn survived_text_ok_observable_is_a_clean_pass() {
-        let v = classify_c0_case(&outcome(true, true, true), "draw_panel", None, "win");
+        let v = classify_c0_case(&outcome(true, true, true), "draw_focus_ring", None, "win");
         assert_eq!(v.cell, "pass");
         assert!(v.gap_line.is_none());
     }
@@ -1132,11 +1143,11 @@ mod c0_verdict_tests {
         // `survived: false` must win even when the other two flags claim
         // success — a panic mid-paint means those flags describe a frame
         // that was never actually produced.
-        let v = classify_c0_case(&outcome(false, true, true), "draw_editor", None, "win");
+        let v = classify_c0_case(&outcome(false, true, true), "draw_focus_ring", None, "win");
         assert_eq!(v.cell, "PANIC");
         assert_eq!(
             v.gap_line.as_deref(),
-            Some("win/draw_editor: panicked mid-paint")
+            Some("win/draw_focus_ring: panicked mid-paint")
         );
     }
 

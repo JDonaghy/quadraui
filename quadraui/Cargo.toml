@@ -1,6 +1,6 @@
 [package]
 name = "quadraui"
-version = "0.11.0"
+version = "0.12.0"
 edition.workspace = true
 description = "Cross-platform Rust UI toolkit: write one AppLogic and run it unmodified on TUI, GTK4 (Linux), macOS, and Windows backends"
 license.workspace = true
@@ -93,7 +93,8 @@ rust-version = "1.92.0"
 #   stays shipping since it's reachable from `lib.rs`'s own rustdoc
 #   (`See [`Backend`]'s own rustdoc ... see BACKEND.md`).
 # - `docs/IME_INPUT_PROPOSAL.md`, `docs/ROWS_PROVIDER_PROPOSAL.md`,
-#   `docs/WEB_BACKEND_PROPOSAL.md` — unimplemented design proposals.
+#   `docs/WASM_BACKEND_PROPOSAL.md`, `docs/WEB_BACKEND_PROPOSAL.md` —
+#   unimplemented design proposals.
 # - `docs/LESSONS.md`, `docs/NATIVE_GUI_LESSONS.md` — contributor-facing
 #   "what not to do" postmortems from building the in-tree backends.
 # - `docs/PRIMITIVE_RULES.md` — rules for authoring a new primitive
@@ -188,6 +189,7 @@ exclude = [
     "docs/SMELL_AUDIT_2026-07.md",
     "docs/TESTING.md",
     "docs/UI_CRATE_DESIGN.md",
+    "docs/WASM_BACKEND_PROPOSAL.md",
     "docs/WEB_BACKEND_PROPOSAL.md",
     "docs/audits/",
     "docs/decisions/BINDING_CORE_PUBLISH_POLICY.md",
@@ -195,10 +197,11 @@ exclude = [
     "docs/decisions/BINDING_VERSION_POLICY.md",
 ]
 
-# docs.rs builds every optional feature (`tui`/`gtk`/`macos`/`win`/`terminal`/
-# `layout`) so a published crate actually renders all backends' public API
-# instead of just the always-on core (none of them are default features —
-# see the `[features]` table below). `rustdoc-args` sets `--cfg docsrs`, which
+# docs.rs builds every optional feature (`tui`/`tui-images`/`gtk`/`macos`/
+# `win`/`terminal`/`layout`/`a11y`/`control`) so a published crate actually
+# renders all backends' public API instead of just the always-on core (none
+# of them are default features — see the `[features]` table below).
+# `rustdoc-args` sets `--cfg docsrs`, which
 # is what `src/lib.rs`'s `#![cfg_attr(docsrs, feature(doc_cfg))]` and each
 # feature-gated `pub mod`'s `#[cfg_attr(docsrs, doc(cfg(feature = "...")))]`
 # key off of, so the rendered docs show each backend module's feature
@@ -241,8 +244,7 @@ exclude = [
 # removing the item. Downgraded to `allow` here so hiding — or later
 # moving/splitting — a painter internal never requires a version bump; the
 # handful of re-exports a consumer actually depends on (`crate::macos::
-# MacBackend`, `crate::tui::TuiBackend`, `crate::gtk::draw_data_table`'s
-# siblings, …) are untouched by `#[doc(hidden)]` on their source and stay
+# MacBackend`, `crate::tui::TuiBackend`, …) are untouched by `#[doc(hidden)]` on their source and stay
 # fully tracked. Every name below is confirmed against a real `cargo
 # semver-checks --list` run (v0.51.0) — none are guessed.
 [package.metadata.cargo-semver-checks.lints]
@@ -267,7 +269,7 @@ union_now_doc_hidden = "allow"
 union_pub_field_now_doc_hidden = "allow"
 
 [package.metadata.docs.rs]
-features = ["tui", "gtk", "win", "terminal", "macos", "layout", "a11y"]
+features = ["tui", "tui-images", "gtk", "win", "terminal", "macos", "a11y", "control"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
@@ -308,6 +310,16 @@ tui = [
     "dep:libc",
     "dep:directories",
 ]
+
+# Image decode + downscale for the Kitty terminal graphics protocol
+# (issue #2574): `quadraui::tui::image_decode`. Kept off the bare `tui`
+# feature above so a plain terminal-chrome TUI build never pays for a
+# raster image decoder it never calls — only an app that opts into
+# `tui-images` pulls in `dep:image`. `quadraui::tui::kitty_graphics` (the
+# protocol-byte encoder consuming `image_decode`'s output) needs no
+# image-format decoder of its own and so stays on the bare `tui` feature
+# instead of this one.
+tui-images = ["tui", "dep:image"]
 
 # Public GTK rasterisers in `quadraui::gtk`. Pulls in gtk4 + pangocairo.
 # `arboard/image-data` (issue #954): `GtkClipboard::read_image`/
@@ -444,24 +456,6 @@ macos = [
     "dep:objc2-user-notifications",
     "dep:block2",
 ]
-# Optional flex/grid layout module, `quadraui::flex`. Pulls in `taffy` —
-# unit-agnostic (plain `f32` in, plain `f32` out, same as `event::Rect`),
-# so it pairs with any backend feature or none at all; see
-# `src/flex.rs`'s module doc for the design.
-#
-# `AppShell`'s chrome-band carve, `Form`'s field stacking, and `Toolbar`'s
-# item packing each delegate their 1D position arithmetic through
-# `crate::flex::pack_1d` when this feature is enabled, and fall
-# back to the identical hand-rolled arithmetic when it is not — verified
-# byte-identical under both configurations by each primitive's own test
-# suite. Enable `layout` alongside `tui`/`gtk`/`win`/`macos` to route that
-# packing through the shared flex engine; leaving it off keeps those three
-# primitives working exactly as before, just without `taffy` in the
-# dependency graph. It is deliberately NOT bundled into any backend
-# feature above — see the `[features]` table's own "No `default` key"
-# comment for why no feature here pulls in another opt-in feature.
-layout = ["dep:taffy"]
-
 # Optional accessibility conversions: `From<A11yRole> for accesskit::Role`
 # and friends, in `src/a11y.rs`'s `accesskit_convert` submodule. Pulls in
 # `accesskit`. The `A11yRole`/`A11yInfo` data model itself is always
@@ -469,6 +463,24 @@ layout = ["dep:taffy"]
 # whether the `accesskit`-facing conversions exist — pairs with any
 # backend feature or none at all, same as `layout` above.
 a11y = ["dep:accesskit"]
+
+# Backend-neutral control channel (`quadraui::control`): a cloneable,
+# `Send` handle a thread that does not own the event loop uses to drive a
+# running `AppLogic` app the same way a user's mouse/keyboard would —
+# snapshot via `a11y::tree`, synthesize input via
+# `a11y::action::route_action` — without knowing which backend is running
+# it. No extra dependency: built entirely on `std::sync::mpsc` plus the
+# existing `Backend::waker` seam, so this only toggles whether
+# `quadraui::control` compiles, pairing with any backend feature or none,
+# same as `layout`/`a11y` above. `tui::run`/`tui::shell_runner` wire it
+# into the TUI runner; the other backends wire their own runners
+# separately.
+control = []
+
+# Derives `schemars::JsonSchema` on every wire-facing descriptor, event and
+# style type, so `quadraui-binding-core`'s `export_wire_schema` binary can
+# emit the binding wire schema from the Rust types themselves.
+schema = ["dep:schemars"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -479,6 +491,8 @@ serde = { version = "1.0", features = ["derive"] }
 # `src/primitives/*`); this promotes it to a real dependency so the same
 # crate/version is available outside `#[cfg(test)]` too.
 serde_json = "1.0"
+# Optional — pulled in by the `schema` feature.
+schemars = { version = "1", optional = true }
 # Optional — pulled in by the `gtk` feature.
 gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
 # Bumped alongside gtk4 (#796): pangocairo/pango/glib are one version
@@ -554,16 +568,6 @@ keyring = { version = "4", optional = true }
 # session" reasoning as `trash`'s and `keyring`'s own comments above,
 # which is why this pulls in on TUI too instead of degrading.
 directories = { version = "6", optional = true }
-# Optional — pulled in by the `layout` feature:
-# `quadraui::flex`'s flex/grid layout engine. `default-features = false`
-# drops taffy's own `serde`/`parse`/`profile`/`debug` extras this crate
-# never uses; `taffy_tree` is the owned-tree API `FlexLayout` wraps,
-# `flexbox`/`grid` are the two layout algorithms this module exposes,
-# `content_size` is needed for `Layout::scrollable_overflow_rect` to
-# exist at all (read internally by `taffy`'s own grid/flex code even
-# though `FlexLayout::compute` doesn't surface it), and `std` is this
-# crate's existing baseline (no `no_std` target in this workspace).
-taffy = { version = "0.14.0", default-features = false, features = ["taffy_tree", "flexbox", "grid", "std", "content_size"], optional = true }
 # Optional — pulled in by the `a11y` feature: typed
 # `From<A11yRole> for accesskit::Role` and friends in `src/a11y.rs`'s
 # `accesskit_convert` submodule. The data model itself (`A11yRole`,
@@ -576,6 +580,25 @@ taffy = { version = "0.14.0", default-features = false, features = ["taffy_tree"
 # `Toggled`/`Live` enums, so plain `optional = true` with no feature list
 # pulls in exactly that.
 accesskit = { version = "0.25", optional = true }
+# Optional — pulled in by the `tui-images` feature (issue #2574):
+# `quadraui::tui::image_decode`'s PNG/JPEG/GIF(first frame)/WebP decode +
+# downscale, feeding the Kitty graphics protocol transmit step in
+# `quadraui::tui::kitty_graphics`. Already present in this crate's
+# dependency graph transitively (`arboard/image-data`, for
+# `Clipboard::read_image`/`write_image`'s own decode), but that pull-in
+# is unconditional-feature-list-free (whatever `arboard` itself
+# resolves) and gated on `gtk`/`macos`, not `tui`; this is `tui-images`'s
+# own direct, explicit dependency so a `tui-images`-only build (no
+# `gtk`/`macos`) still gets it, with a `features` list limited to
+# exactly the four source formats the issue asks for rather than
+# `image`'s whole default format matrix (bmp/ico/tiff/tga/dds/hdr/
+# farbfeld/openexr/qoi).
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+], optional = true }
 
 # Unconditional (not feature-gated), same reasoning as `serde_json` above:
 # `quadraui::expr::Expr::Matches` needs a real regex engine for every
@@ -828,7 +851,7 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     # WIC (#739): `IWICImagingFactory`/`IWICBitmapDecoder`/
-    # `IWICFormatConverter` in `src/win/image.rs`'s `draw_image` — decodes
+    # `IWICFormatConverter` in `src/win/surface.rs`'s image decode — decodes
     # PNG/JPEG/... bytes to a pixel buffer Direct2D can consume via
     # `ID2D1RenderTarget::CreateBitmapFromWicBitmap` (that method, and
     # `ID2D1DeviceContext::CreateBitmapFromWicBitmap`, are both cfg-gated
@@ -964,6 +987,18 @@ quote = "1"
 # call-site-only with no line info) — needed so a failure names a line a
 # human can jump to instead of just a byte-order description.
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# `examples/tui_mcp_demo.rs` starts a real `quadraui-mcp` server on a Unix
+# socket, and `tests/tui_example_driver.rs`'s driver test for it attaches
+# to that server exactly the way an agent would. `quadraui-mcp` itself
+# depends on this crate (`control` feature) as a normal dependency, so
+# this entry closes a cycle — one Cargo explicitly allows, because a
+# dev-dependency builds only this crate's own tests/examples/benches,
+# never the library `quadraui-mcp` links against. No features to name
+# here — `quadraui-mcp` has none of its own; its own `tui`+`control`
+# requirement on *this* crate is carried by its `[dependencies]`/
+# `[dev-dependencies]` tables and unifies with whatever this crate's own
+# build already activated, since it's the same path-dependency package.
+quadraui-mcp = { path = "../quadraui-mcp" }
 # criterion benches (issue #1118): 100k-row DataTable/Tree + 4k-line
 # Editor `frame_build`/`layout`/`paint` stages, one bench binary per
 # workload under `benches/`. `default-features = false` +
@@ -1000,6 +1035,11 @@ harness = false
 [[bench]]
 name = "editor_bench"
 path = "benches/editor_bench.rs"
+harness = false
+
+[[bench]]
+name = "cell_grid_bench"
+path = "benches/cell_grid_bench.rs"
 harness = false
 
 # Issue #340: `TerminalSession` throughput — `process_with_capture`'s
@@ -1091,11 +1131,6 @@ path = "examples/gtk_multi_tree.rs"
 required-features = ["gtk"]
 
 [[example]]
-name = "tui_panel"
-path = "examples/tui_panel.rs"
-required-features = ["tui"]
-
-[[example]]
 name = "tui_palette_dual_mode"
 path = "examples/tui_palette_dual_mode.rs"
 required-features = ["tui"]
@@ -1104,11 +1139,6 @@ required-features = ["tui"]
 name = "tui_selection"
 path = "examples/tui_selection.rs"
 required-features = ["tui"]
-
-[[example]]
-name = "gtk_panel"
-path = "examples/gtk_panel.rs"
-required-features = ["gtk"]
 
 [[example]]
 name = "tui_toast"
@@ -1273,11 +1303,6 @@ required-features = ["macos"]
 [[example]]
 name = "macos_split"
 path = "examples/macos_split.rs"
-required-features = ["macos"]
-
-[[example]]
-name = "macos_panel"
-path = "examples/macos_panel.rs"
 required-features = ["macos"]
 
 [[example]]
@@ -1561,16 +1586,6 @@ path = "examples/gtk_focus_ring.rs"
 required-features = ["gtk"]
 
 [[example]]
-name = "tui_hit_map_recover"
-path = "examples/tui_hit_map_recover.rs"
-required-features = ["tui"]
-
-[[example]]
-name = "gtk_hit_map_recover"
-path = "examples/gtk_hit_map_recover.rs"
-required-features = ["gtk"]
-
-[[example]]
 name = "tui_full_chrome_demo"
 path = "examples/tui_full_chrome_demo.rs"
 required-features = ["tui"]
@@ -1598,6 +1613,16 @@ required-features = ["tui"]
 [[example]]
 name = "gtk_pipeline"
 path = "examples/gtk_pipeline.rs"
+required-features = ["gtk"]
+
+[[example]]
+name = "tui_grid"
+path = "examples/tui_grid.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "gtk_grid"
+path = "examples/gtk_grid.rs"
 required-features = ["gtk"]
 
 [[example]]
@@ -1641,6 +1666,16 @@ path = "examples/tui_toolbar.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_toolbar_overflow"
+path = "examples/tui_toolbar_overflow.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "macos_toolbar_overflow"
+path = "examples/macos_toolbar_overflow.rs"
+required-features = ["macos"]
+
+[[example]]
 name = "tui_terminal"
 path = "examples/tui_terminal.rs"
 required-features = ["tui", "terminal"]
@@ -1654,6 +1689,16 @@ required-features = ["gtk", "terminal"]
 name = "gtk_toolbar"
 path = "examples/gtk_toolbar.rs"
 required-features = ["gtk"]
+
+[[example]]
+name = "gtk_toolbar_overflow"
+path = "examples/gtk_toolbar_overflow.rs"
+required-features = ["gtk"]
+
+[[example]]
+name = "win_toolbar_overflow"
+path = "examples/win_toolbar_overflow.rs"
+required-features = ["win"]
 
 [[example]]
 name = "tui_tabgroup"
@@ -1741,6 +1786,11 @@ path = "examples/gtk_message_dialog.rs"
 required-features = ["gtk"]
 
 [[example]]
+name = "tui_modal_focus_demo"
+path = "examples/tui_modal_focus_demo.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_modal_occlusion"
 path = "examples/tui_modal_occlusion.rs"
 required-features = ["tui"]
@@ -1799,7 +1849,7 @@ name = "gtk_tab_chrome"
 path = "examples/gtk_tab_chrome.rs"
 required-features = ["gtk"]
 
-# #595 — `SidebarSystem::reveal`. Both entries are mandatory, not
+# #595 — `Sidebar::reveal`. Both entries are mandatory, not
 # cosmetic: without an explicit `[[example]]`, cargo's autodiscovery
 # picks the file up with NO `required-features`, so
 # `gtk_sidebar_reveal.rs` gets compiled by `cargo test --features tui`
@@ -1857,11 +1907,6 @@ required-features = ["win"]
 [[example]]
 name = "win_split"
 path = "examples/win_split.rs"
-required-features = ["win"]
-
-[[example]]
-name = "win_panel"
-path = "examples/win_panel.rs"
 required-features = ["win"]
 
 [[example]]
@@ -1924,7 +1969,7 @@ name = "win_appshell_demo"
 path = "examples/win_appshell_demo.rs"
 required-features = ["win"]
 
-# Shell + `MenuSystem` regression demo, Win-GUI leg — same `ShellMenuDemo`
+# Shell + `AppMenu` regression demo, Win-GUI leg — same `ShellMenuDemo`
 # `tui_shell_menu`/`gtk_shell_menu` already run.
 [[example]]
 name = "win_shell_menu"
@@ -1974,8 +2019,19 @@ name = "gtk_canvas_shapes"
 path = "examples/gtk_canvas_shapes.rs"
 required-features = ["gtk"]
 
-# #596 — `WorkspaceController` (open-N-view-one document tabs) mounted
-# inside an `AppShell` panel. Both entries are mandatory (see #595's note
+# `Canvas::regions`/`Canvas::focusable` (named hit regions + Tab-to-focus).
+# TUI-only — see `examples/tui_canvas_regions.rs`'s own doc for why there is
+# no `gtk_canvas_regions` pairing. Still needs an explicit `[[example]]`
+# for the same reason as `tui_canvas` above: without one, autodiscovery
+# gives it no `required-features` and it fails `cargo test --features win`
+# (or any build without `tui`) on `quadraui::tui` being configured out.
+[[example]]
+name = "tui_canvas_regions"
+path = "examples/tui_canvas_regions.rs"
+required-features = ["tui"]
+
+# #596 — `Workspace` (open-N-view-one document tabs) mounted
+# inside a `ShellView` panel. Both entries are mandatory (see #595's note
 # above): without an explicit `[[example]]`, `gtk_workspace.rs` gets
 # autodiscovered with no `required-features` and fails
 # `cargo test --features tui` on `quadraui::gtk` being configured out.
@@ -2156,3 +2212,38 @@ required-features = ["gtk"]
 name = "tui_form_spacing"
 path = "examples/tui_form_spacing.rs"
 required-features = ["tui"]
+
+# `CellGridController` spreadsheet-navigation demo. Without an explicit
+# `[[example]]`, autodiscovery picks up `tui_cell_grid.rs` with no
+# `required-features`, and `cargo check -p quadraui --all-targets` (no
+# `--features tui`) then fails on `quadraui::tui` being configured out.
+[[example]]
+name = "tui_cell_grid"
+path = "examples/tui_cell_grid.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "gtk_cell_grid"
+path = "examples/gtk_cell_grid.rs"
+required-features = ["gtk"]
+
+# "Level 2" named-command demo (`quadraui::control`). Without an explicit
+# `[[example]]`, autodiscovery picks up `tui_commands_demo.rs` with no
+# `required-features`, and `cargo check -p quadraui --all-targets` (no
+# `--features tui,control`) then fails on `quadraui::tui`/`quadraui::control`
+# being configured out.
+[[example]]
+name = "tui_commands_demo"
+path = "examples/tui_commands_demo.rs"
+required-features = ["tui", "control"]
+
+# Agent-drivable reference demo (`quadraui-mcp`'s crate doc, "Driving a
+# quadraui app from an agent"). Without an explicit `[[example]]`,
+# autodiscovery picks up `tui_mcp_demo.rs` with no `required-features`,
+# and `cargo check -p quadraui --all-targets` (no `--features
+# tui,control`) then fails on `quadraui::tui`/`quadraui::control` being
+# configured out.
+[[example]]
+name = "tui_mcp_demo"
+path = "examples/tui_mcp_demo.rs"
+required-features = ["tui", "control"]

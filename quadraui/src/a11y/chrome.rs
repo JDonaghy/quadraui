@@ -27,6 +27,8 @@
 use super::tree::{in_set, non_empty, plain_text, A11yChild, A11yPrimitive};
 use crate::a11y::{A11yChecked, A11yInfo, A11yLive, A11yRole, A11yValueRange};
 use crate::primitives::activity_bar::{ActivityBar, ActivityItem};
+use crate::primitives::button::Button;
+use crate::primitives::checkbox::Checkbox;
 use crate::primitives::combo_box::ComboBox;
 use crate::primitives::command_center::CommandCenter;
 use crate::primitives::command_line::CommandLine;
@@ -36,20 +38,21 @@ use crate::primitives::dialog::{Dialog, DialogInput, DialogTable};
 use crate::primitives::form::{FieldKind, Form, FormField, ValidationState};
 use crate::primitives::menu_bar::MenuBar;
 use crate::primitives::number_input::NumberInput;
-// `Panel` is `#[deprecated]` (use `SidebarPanel` + `Toolbar` instead); its
-// `A11yPrimitive` impl below is this type's own plumbing.
-#[allow(deprecated)]
-use crate::primitives::panel::Panel;
+use crate::primitives::password_input::PasswordInput;
 use crate::primitives::progress::ProgressBar;
 use crate::primitives::radio_group::RadioGroup;
 use crate::primitives::rich_text_popup::RichTextPopup;
 use crate::primitives::scrollbar::{ScrollAxis, Scrollbar};
+use crate::primitives::select::Select;
 use crate::primitives::sidebar_panel::SidebarPanel;
+use crate::primitives::slider::Slider;
 use crate::primitives::spinner::Spinner;
 use crate::primitives::split::{Split, SplitDirection};
 use crate::primitives::split_tree::SplitTree;
 use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
+use crate::primitives::switch::Switch;
 use crate::primitives::tab_bar::TabBar;
+use crate::primitives::text_area::TextArea;
 use crate::primitives::toast::{Toast, ToastOverlay, ToastSeverity};
 use crate::primitives::tooltip::Tooltip;
 
@@ -467,7 +470,10 @@ impl A11yPrimitive for Dialog {
                     A11yChild::new("input", form.a11y_info()).with_children(form.a11y_children()),
                 );
             }
-            None => {}
+            // A host-painted content slot has no descriptor the dialog
+            // can describe — whatever the host paints into it exposes
+            // its own a11y tree.
+            Some(DialogInput::ContentSlot(_)) | None => {}
         }
         let total = self.buttons.len();
         for (idx, button) in self.buttons.iter().enumerate() {
@@ -867,6 +873,79 @@ impl A11yPrimitive for NumberInput {
     }
 }
 
+// ------------------------------------------------------------------ switch
+
+impl A11yPrimitive for Switch {
+    /// `A11yRole::CheckBox` — this crate's `A11yRole` has no dedicated
+    /// toggle-switch variant, and a standalone on/off control maps onto
+    /// the same AT contract a checkbox already uses (mirrors
+    /// [`FieldKind::Toggle`]'s own mapping, which this type is the
+    /// standalone counterpart of).
+    fn a11y_info(&self) -> A11yInfo {
+        A11yInfo::new()
+            .with_role(A11yRole::CheckBox)
+            .with_checked(if self.value {
+                A11yChecked::True
+            } else {
+                A11yChecked::False
+            })
+            .with_disabled(self.disabled)
+    }
+}
+
+// ------------------------------------------------- standalone field controls
+//
+// `Checkbox`, `Slider`, `Select`, `PasswordInput` and `TextArea` are the
+// standalone forms of a form field kind, so each answers with the role and state that field kind's
+// own form row reports (`field_kind`), plus its disabled flag.
+
+/// A standalone control's info: `kind`'s role and state, disabled as given.
+pub(crate) fn bare_field_info(kind: &FieldKind, disabled: bool) -> A11yInfo {
+    let (role, info, _) = field_kind(kind);
+    info.with_role(role).with_disabled(disabled)
+}
+
+impl A11yPrimitive for Checkbox {
+    fn a11y_info(&self) -> A11yInfo {
+        bare_field_info(&self.field_kind(), self.disabled)
+    }
+}
+
+impl A11yPrimitive for Slider {
+    fn a11y_info(&self) -> A11yInfo {
+        bare_field_info(&self.field_kind(), self.disabled)
+    }
+}
+
+impl A11yPrimitive for Select {
+    fn a11y_info(&self) -> A11yInfo {
+        bare_field_info(&self.field_kind(), self.disabled)
+    }
+}
+
+impl A11yPrimitive for PasswordInput {
+    fn a11y_info(&self) -> A11yInfo {
+        bare_field_info(&self.field_kind(None), false)
+    }
+}
+
+impl A11yPrimitive for TextArea {
+    fn a11y_info(&self) -> A11yInfo {
+        bare_field_info(&self.field_kind(None), false)
+    }
+}
+
+// ------------------------------------------------------------------ button
+
+impl A11yPrimitive for Button {
+    fn a11y_info(&self) -> A11yInfo {
+        A11yInfo::new()
+            .with_role(A11yRole::Button)
+            .with_label(&self.label)
+            .with_disabled(self.disabled)
+    }
+}
+
 // -------------------------------------------------------------- radio group
 
 impl A11yPrimitive for RadioGroup {
@@ -1191,42 +1270,6 @@ fn split_tree_node(tree: &SplitTree, key: impl Into<String>) -> A11yChild {
 }
 
 // ------------------------------------------------------------------- panel
-
-#[allow(deprecated)] // `Panel` is `#[deprecated]`; this impl is its own plumbing.
-impl A11yPrimitive for Panel {
-    fn a11y_info(&self) -> A11yInfo {
-        let label = self
-            .title
-            .as_ref()
-            .and_then(|title| non_empty(plain_text(title)))
-            .unwrap_or_else(|| "Panel".to_string());
-        A11yInfo::new()
-            .with_role(A11yRole::Group)
-            .with_label(label)
-            .with_expanded(!self.collapsed)
-    }
-
-    fn a11y_children(&self) -> Vec<A11yChild> {
-        let total = self.actions.len();
-        self.actions
-            .iter()
-            .enumerate()
-            .map(|(idx, action)| {
-                let mut info = in_set(
-                    A11yInfo::new()
-                        .with_role(A11yRole::Button)
-                        .with_label(&action.tooltip),
-                    idx,
-                    total,
-                );
-                if action.is_active {
-                    info = info.with_checked(A11yChecked::True);
-                }
-                A11yChild::new(format!("action.{}", action.id.as_str()), info)
-            })
-            .collect()
-    }
-}
 
 impl A11yPrimitive for SidebarPanel {
     fn a11y_info(&self) -> A11yInfo {

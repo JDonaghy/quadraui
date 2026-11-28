@@ -10,23 +10,15 @@ back headlessly with ``screen()`` / ``screen_contains()``, or call
 alternate screen, live redraw on real keyboard/resize events -- until a
 registered handler raises to quit.
 
-The older fixed-slot ``insert_button``/``insert_text_display``/
-``insert_list``/``insert_tree``/``insert_data_table``/``insert_tab_bar``,
-the additive ``insert_extra(kind, descriptor)``/``clear_extra(kind)`` (and
-its typed ``insert_progress``/``insert_spinner``/``insert_image``
-convenience wrappers), and ``slot_clear`` still work but are **deprecated**:
-each one raises a ``DeprecationWarning`` naming the inline layout leaf that
-replaces it, and is scheduled for removal in a future breaking release.
-
 Every error ``QuiApp`` raises itself (as opposed to one a registered
 Python callback raised, which passes through unchanged) is a
-``QuadrauiError`` subclass: ``InvalidDescriptorError``, ``SlotOccupiedError``,
-``UnknownSlotError``, ``InvalidDimensionsError``, ``InvalidCharError``,
+``QuadrauiError`` subclass: ``InvalidDescriptorError``,
+``InvalidDimensionsError``, ``InvalidCharError``,
 ``PanicError``, ``PoisonedError``, ``InternalError``,
 ``NativeAlreadyRunError``, ``NoDisplayError``, ``NotOnMainThreadError``,
 ``InvalidAppIdError``, ``InvalidFontRoleError``, ``UnsupportedError``, and
 ``ReentrantCallError`` (a restricted ``QuiApp`` method -- one with a
-matching ``QuiAppActions`` method, e.g. ``show_message_dialog`` --  called
+matching ``QuiAppActions`` method, e.g. ``show_overlay`` --  called
 from inside that same app's own registered handler/tick/render callback;
 use the ``actions()`` handle passed to the handler instead).
 A descriptor-decode failure (``quadraui_binding_core::DecodeError``) raises
@@ -64,8 +56,7 @@ keys (``"app_version"``, ``"upload_endpoint"``, ``"metadata"``,
 ``"log_dir"``) are all optional.
 
 ``QuiApp.viewport()``, ``line_height()``, ``char_width()``,
-``list_char_width()``, ``chrome_line_height()``, ``scrollbar_reserve()``,
-``scales_text_rows()``, ``snap_height(h)``, ``measure_text(text, role)``,
+``chrome_line_height()``, ``scales_text_rows()``, ``snap_height(h)``, ``measure_text(text, role)``,
 and ``backend_caps()`` expose the headless backend's own layout metrics and
 declared capabilities, so an app can size and scroll content against real
 measurements instead of a hardcoded guess.
@@ -122,10 +113,21 @@ these take effect immediately and are replayed onto a real backend a later
 ``SystemThemeChanged`` event by recording it and calling ``set_theme``
 once ``step``/``run`` returns (not from inside the handler itself -- the
 same restriction as mutating any other ``QuiApp`` state mid-callback).
+
+``quadraui.__version__`` reports the installed distribution's version (read
+from the wheel's own packaging metadata), the same string that appears in
+``pyproject.toml``'s ``[project] version`` at release time.
 """
 
 import sys
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _metadata_version
 
+# Loads the compiled extension -- the GTK-enabled build when the system can
+# load it, the GTK-free one otherwise -- and registers it as
+# `quadraui._quadraui`, so every `from ._quadraui import ...` below (and in
+# `aio`) reaches that one module. See `_ext`'s module doc.
+from . import _ext
 from . import aio as asyncio
 
 # `from . import aio as asyncio` above only binds `quadraui.asyncio` as an
@@ -157,20 +159,56 @@ from ._quadraui import (
     QuiAppWaker,
     QuiShellApp,
     ReentrantCallError,
-    SlotOccupiedError,
+    RenderCtx,
+    StaleRenderCtxError,
     TypeMismatchError,
     UnknownKeyError,
-    UnknownSlotError,
     UnknownVariantError,
     UnsupportedError,
     VersionMismatchError,
     app_path,
+    current_ctx,
     install_crash_handler,
     set_app_identifier,
 )
 
+_quadraui = _ext.ext
+
+if _ext.native_unavailable_reason is not None and not hasattr(QuiApp, "run_native"):
+
+    def _run_native_unavailable(
+        self: QuiApp,
+        title: "str | None" = None,
+        app_id: "str | None" = None,
+        icon_name: "str | None" = None,
+        single_instance: bool = False,
+    ) -> None:
+        """Raises ``UnsupportedError`` naming why no native backend loaded."""
+        raise UnsupportedError(_ext.native_unavailable_reason)
+
+    _run_native_unavailable.__name__ = "run_native"
+    _run_native_unavailable.__qualname__ = "QuiApp.run_native"
+    setattr(QuiApp, "run_native", _run_native_unavailable)
+
+try:
+    # Reads the version PyPI's own installer metadata recorded for this
+    # distribution -- the wheel's `quadraui-<version>.dist-info/`, written
+    # from `pyproject.toml`'s `[project] version` at build time -- rather
+    # than hardcoding a second copy of the version string here that could
+    # drift from the one that actually got published.
+    __version__ = _metadata_version("quadraui")
+except PackageNotFoundError:
+    # `python/quadraui/` imported straight off a source checkout with no
+    # `pip install`/`maturin develop` run first (no `dist-info` to read)
+    # -- e.g. a doctest runner pointed at this tree directly. Not the
+    # normal path; every CI job and every documented install command goes
+    # through `maturin develop`/`pip install`, which both write the
+    # `dist-info` this `try` is for.
+    __version__ = "0+unknown"
+
 __all__ = [
     "asyncio",
+    "__version__",
     "QuiApp",
     "QuiAppWaker",
     "QuiShellApp",
@@ -182,8 +220,6 @@ __all__ = [
     "UnknownKeyError",
     "VersionMismatchError",
     "DecodeFailedError",
-    "SlotOccupiedError",
-    "UnknownSlotError",
     "InvalidDimensionsError",
     "InvalidCharError",
     "PanicError",
@@ -196,6 +232,9 @@ __all__ = [
     "InvalidFontRoleError",
     "UnsupportedError",
     "ReentrantCallError",
+    "RenderCtx",
+    "StaleRenderCtxError",
+    "current_ctx",
     "app_path",
     "set_app_identifier",
     "install_crash_handler",

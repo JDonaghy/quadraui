@@ -9,6 +9,7 @@
 //! exact code a user runs, not a test-only copy.
 #![cfg(feature = "tui")]
 
+use quadraui::primitives::tab_bar::TabBarSubPart;
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::{
     Backend, ButtonMask, FieldKind, Key, Modifiers, NamedKey, Point, Reaction, UiEvent,
@@ -28,9 +29,37 @@ use shell_app_ex::ShellApp as ShellAppEx;
 mod hello_ex;
 use hello_ex::Hello;
 
+// `tui_commands_demo.rs` also has no `examples/common/` module: its
+// point is that one `AppLogic` serves the interactive runner, a live
+// control channel and the `--json` CLI helper with no per-entrypoint
+// code, so there is no second backend runner to share a shape with. It
+// needs the `control` feature for `quadraui::control::cli`, and its own
+// `fn main()` rides along unused under the `#[path]` include.
+#[cfg(feature = "control")]
+#[path = "../examples/tui_commands_demo.rs"]
+#[allow(dead_code)]
+mod tui_commands_demo_ex;
+
+// `tui_mcp_demo.rs` is the reference example for `quadraui-mcp`'s crate
+// doc ("Driving a quadraui app from an agent"): it starts a real
+// `quadraui-mcp` server on a Unix socket alongside its interactive TUI.
+// It needs `control` for the same reason `tui_commands_demo.rs` does,
+// plus this crate's `quadraui-mcp` dev-dependency for `quadraui_mcp`
+// itself — see that dependency's own comment in `Cargo.toml` for why a
+// dev-dependency can point back at this crate without a real cycle. Its
+// own `fn main()` rides along unused under the `#[path]` include.
+#[cfg(feature = "control")]
+#[path = "../examples/tui_mcp_demo.rs"]
+#[allow(dead_code)]
+mod tui_mcp_demo_ex;
+
 #[path = "../examples/common/toolbar_app.rs"]
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
+
+#[path = "../examples/common/toolbar_overflow_demo.rs"]
+mod toolbar_overflow_demo;
+use toolbar_overflow_demo::ToolbarOverflowDemo;
 
 #[path = "../examples/common/activity_style_demo.rs"]
 mod activity_style_demo;
@@ -42,10 +71,14 @@ mod appshell_demo;
 mod bottom_panel_demo;
 #[path = "../examples/common/canvas_app.rs"]
 mod canvas_app;
+#[path = "../examples/common/canvas_regions_demo.rs"]
+mod canvas_regions_demo;
 #[path = "../examples/common/canvas_shapes_app.rs"]
 mod canvas_shapes_app;
 #[path = "../examples/common/caret_shape_demo.rs"]
 mod caret_shape_demo;
+#[path = "../examples/common/cell_grid_demo.rs"]
+mod cell_grid_demo;
 #[path = "../examples/common/codicon_tree_demo.rs"]
 mod codicon_tree_demo;
 // `ChartApp::last_chart_rect` is write-only in the shared example source
@@ -116,10 +149,10 @@ mod form_visibility;
 mod frame_demo;
 #[path = "../examples/common/full_chrome_demo.rs"]
 mod full_chrome_demo;
+#[path = "../examples/common/grid.rs"]
+mod grid;
 #[path = "../examples/common/help_layer_demo.rs"]
 mod help_layer_demo;
-#[path = "../examples/common/hit_map_recover_demo.rs"]
-mod hit_map_recover_demo;
 #[path = "../examples/common/hscroll_editor.rs"]
 mod hscroll_editor;
 #[path = "../examples/common/image_app.rs"]
@@ -140,14 +173,14 @@ mod message_list_demo;
 mod mini_app;
 #[path = "../examples/common/minimap_app.rs"]
 mod minimap_app;
+#[path = "../examples/common/modal_focus_demo.rs"]
+mod modal_focus_demo;
 #[path = "../examples/common/modal_occlusion_demo.rs"]
 mod modal_occlusion_demo;
 #[path = "../examples/common/multi_tree.rs"]
 mod multi_tree;
 #[path = "../examples/common/palette_dual_mode_app.rs"]
 mod palette_dual_mode_app;
-#[path = "../examples/common/panel_app.rs"]
-mod panel_app;
 #[path = "../examples/common/pipeline_app.rs"]
 mod pipeline_app;
 #[path = "../examples/common/platform_seams_demo.rs"]
@@ -206,8 +239,10 @@ use ai_transcript::AiTranscript;
 use appshell_demo::AppShellDemo;
 use bottom_panel_demo::BottomPanelDemo;
 use canvas_app::CanvasApp;
+use canvas_regions_demo::CanvasRegionsDemo;
 use canvas_shapes_app::CanvasShapesApp;
 use caret_shape_demo::CaretShapeDemo;
+use cell_grid_demo::CellGridDemo;
 use chart_app::ChartApp;
 use chat_demo::ChatDemo;
 use clipboard_demo::ClipboardDemo;
@@ -238,8 +273,8 @@ use form_spacing::FormSpacingApp;
 use form_visibility::FormVisibilityApp;
 use frame_demo::FrameDemo;
 use full_chrome_demo::FullChromeDemo;
+use grid::GridApp;
 use help_layer_demo::HelpLayerDemo;
-use hit_map_recover_demo::HitMapRecoverDemo;
 use hscroll_editor::HScrollEditor;
 use image_app::ImageApp;
 use indicators_app::IndicatorsApp;
@@ -250,10 +285,10 @@ use message_dialog_demo::MessageDialogDemo;
 use message_list_demo::MessageListApp;
 use mini_app::MiniApp;
 use minimap_app::MinimapApp;
+use modal_focus_demo::ModalFocusDemo;
 use modal_occlusion_demo::ModalOcclusionDemo;
 use multi_tree::DebugSidebar;
 use palette_dual_mode_app::PaletteDualModeApp;
-use panel_app::PanelApp;
 use pipeline_app::PipelineApp;
 use platform_seams_demo::PlatformSeamsDemo;
 use search_panel::SearchPanelApp;
@@ -424,7 +459,7 @@ fn hello_renders_the_greeting_and_quit_hint_on_the_first_frame() {
     );
 }
 
-/// The status bar's rect comes from `AppShellLayout::status_bar_bounds` —
+/// The status bar's rect comes from `ShellLayout::status_bar_bounds` —
 /// computed by the shell, not by any viewport arithmetic in
 /// `examples/hello.rs` itself — and still anchors to the bottom row of the
 /// viewport the way the primitive's own doc says a status bar should.
@@ -476,7 +511,7 @@ fn hello_example_has_no_manual_geometry_or_raw_draw_calls() {
         assert!(
             !src.contains(needle),
             "examples/hello.rs should compute no geometry by hand (found `{needle}`) — \
-             use AppShellLayout's precomputed fields instead"
+             use ShellLayout's precomputed fields instead"
         );
     }
     assert!(
@@ -1189,8 +1224,8 @@ fn caret_shape_demo_escape_exits() {
 // ─── FileDialogDemo: TUI open/save/folder all return a real path ───────────
 //
 // `show_file_open_dialog` / `show_file_save_dialog` / `show_folder_open_dialog`
-// each drive a real `compose::FilePickerController` /
-// `compose::FolderPickerController` through a nested draw-and-read loop and
+// each drive a real `compose::FilePicker` /
+// `compose::FolderPicker` through a nested draw-and-read loop and
 // resolve to whichever path the (scripted, via
 // `TuiDriver::queue_dialog_events`) input actually picked. These tests
 // pin that positive contract. The GTK path (a real, modal,
@@ -1440,7 +1475,7 @@ fn file_dialog_demo_escape_exits() {
 
 // ─── MessageDialogDemo: TUI now returns a real button choice ───────────────
 //
-// `show_message_dialog` drives a real `compose::MessageDialogController`
+// `show_message_dialog` drives a real `compose::MessageDialog`
 // through a nested draw-and-read loop and resolves to whichever button the
 // (scripted, via `TuiDriver::queue_dialog_events`) input actually chose.
 // These tests pin that positive contract — a real button id reaches the
@@ -1562,10 +1597,11 @@ fn message_list_demo_q_exits() {
     assert!(driver.exited(), "'q' should exit the message list demo");
 }
 
-// ─── FindReplaceApp: click routes through FindReplacePanel::hit_test ─
+// ─── FindReplaceApp: clicks route through the panel's frame-tree widget ─
 
-/// Clicking a toggle button resolves through `FindReplacePanel::hit_test`
-/// and is reported in the status bar.
+/// Clicking a toggle button resolves through the panel's own
+/// `Interactive::handle` and the flipped switch is reported in the status
+/// bar.
 #[test]
 fn find_replace_click_on_toggle_case_reports_it() {
     let mut driver = TuiDriver::new(FindReplaceApp::new(), 100, 20);
@@ -1582,8 +1618,8 @@ fn find_replace_click_on_toggle_case_reports_it() {
 
     let after = driver.screen();
     assert!(
-        after.contains("clicked ToggleCase"),
-        "clicking the 'Aa' glyph should report ToggleCase in the status bar:\n{after}"
+        after.contains("CaseSensitive on"),
+        "clicking the 'Aa' glyph should report CaseSensitive on in the status bar:\n{after}"
     );
 }
 
@@ -1606,7 +1642,7 @@ fn find_replace_click_chevron_reveals_replace_row() {
 
     let after = driver.screen();
     assert!(
-        after.contains("clicked Chevron"),
+        after.contains("ShowReplace on"),
         "clicking the chevron should report it in the status bar:\n{after}"
     );
     assert!(
@@ -1615,13 +1651,10 @@ fn find_replace_click_chevron_reveals_replace_row() {
     );
 }
 
-/// `FindReplacePanel::hit_test` compares clicks against px rects; TUI
-/// always calls it with `char_width = line_height = 1.0`, so px space and
-/// cell space are numerically identical here. The find row's "ab"
-/// (whole-word) and ".*" (regex) toggles are otherwise uncovered by any
-/// regression test — only "Aa" is pinned above — so both are exercised end
-/// to end here: located via `driver.find`, clicked, and confirmed via the
-/// status bar.
+/// The panel's layout projects its cell regions at one cell per unit on
+/// TUI. The find row's "ab" (whole-word) and ".*" (regex) toggles are
+/// exercised end to end here: located via `driver.find`, clicked, and
+/// confirmed via the status bar.
 #[test]
 fn find_replace_click_on_toggle_whole_word_and_regex_report_them() {
     let mut driver = TuiDriver::new(FindReplaceApp::new(), 100, 20);
@@ -1634,8 +1667,8 @@ fn find_replace_click_on_toggle_whole_word_and_regex_report_them() {
     });
     driver.click(x, y);
     assert!(
-        driver.screen_contains("clicked ToggleWholeWord"),
-        "clicking the 'ab' glyph should report ToggleWholeWord in the status bar:\n{}",
+        driver.screen_contains("WholeWord on"),
+        "clicking the 'ab' glyph should report WholeWord on in the status bar:\n{}",
         driver.screen()
     );
 
@@ -1644,8 +1677,8 @@ fn find_replace_click_on_toggle_whole_word_and_regex_report_them() {
         .unwrap_or_else(|| panic!("the '.*' regex glyph must be visible:\n{}", driver.screen()));
     driver.click(x, y);
     assert!(
-        driver.screen_contains("clicked ToggleRegex"),
-        "clicking the '.*' glyph should report ToggleRegex in the status bar:\n{}",
+        driver.screen_contains("Regex on"),
+        "clicking the '.*' glyph should report Regex on in the status bar:\n{}",
         driver.screen()
     );
 }
@@ -1653,9 +1686,8 @@ fn find_replace_click_on_toggle_whole_word_and_regex_report_them() {
 /// The replace row's toggle ("AB", preserve-case) lives at `row = 1` in
 /// `hit_regions` — unlike the find-row toggles above, which all sit at
 /// `row = 0`. Revealing it via `r` (rather than clicking the chevron,
-/// already covered above) and clicking it end to end exercises
-/// `hit_test`'s px projection of a non-zero `region.row` — the other
-/// half of the px rewrite the find-row cases above can't reach.
+/// already covered above) and clicking it end to end exercises the
+/// layout's projection of a non-zero `region.row`.
 #[test]
 fn find_replace_click_on_replace_row_toggle_preserve_case_reports_it() {
     let mut driver = TuiDriver::new(FindReplaceApp::new(), 100, 20);
@@ -1675,8 +1707,8 @@ fn find_replace_click_on_replace_row_toggle_preserve_case_reports_it() {
     driver.click(x, y);
 
     assert!(
-        driver.screen_contains("clicked TogglePreserveCase"),
-        "clicking the 'AB' glyph on the replace row should report TogglePreserveCase \
+        driver.screen_contains("PreserveCase on"),
+        "clicking the 'AB' glyph on the replace row should report PreserveCase on \
          in the status bar:\n{}",
         driver.screen()
     );
@@ -1715,248 +1747,6 @@ fn demo_n_opens_a_new_scratch_tab() {
         driver.screen_contains("scratch"),
         "'n' should open a new scratch tab:\n{}",
         driver.screen()
-    );
-}
-
-// ─── PanelApp: mouse-DRAG text selection + Ctrl-C copy ───────────────────────
-//
-// This is the case the simpler click tests can't reach: a drag is a
-// MouseDown → MouseMoved(held) → MouseUp sequence whose translation into
-// `TextSelectionChanged` lives in the backend dispatch layer
-// (`apply_dispatch`/`DragState`). The driver routes injected mouse events
-// through that exact layer, so a scripted drag exercises the real
-// selection machinery end-to-end.
-
-/// Ctrl-A selects the entire panel content without any prior drag.
-///
-/// Verifies the full select-all flow:
-/// 1. Ctrl-A resolves the sole registered `TextRegion` (fallback path).
-/// 2. The active selection covers all rows (Ctrl-C copies all content).
-/// 3. Existing drag-selection tests are unaffected (both paths reach the
-///    same `set_active_text_selection` call).
-#[test]
-fn panel_ctrl_a_selects_all_and_ctrl_c_copies_all() {
-    let mut driver = TuiDriver::new(PanelApp::new(), 80, 24);
-
-    // No drag — just press Ctrl-A. The runner intercepts it, resolves
-    // the sole registered TextRegion, and sets the full-bounds selection.
-    driver.ctrl_char('a');
-
-    // The screen should now show a selection highlight (inverted cells).
-    // The simplest observable side-effect is that Ctrl-C immediately
-    // copies all content and PanelApp echoes it via TextCopied.
-    driver.ctrl_char('c');
-    let screen = driver.screen();
-    assert!(
-        screen.contains("Copied:"),
-        "Ctrl-A then Ctrl-C should copy the full selection:\n{screen}"
-    );
-
-    // Verify that content from multiple lines is present in the copied
-    // preview. PanelApp previews up to 40 chars; the first line starts
-    // with "The quick brown fox…" which is 44 chars so preview is 40.
-    assert!(
-        screen.contains("quick") || screen.contains("brown"),
-        "copied preview should contain text from the first content line:\n{screen}"
-    );
-}
-
-/// After a drag-select, Ctrl-A expands the selection to all rows.
-#[test]
-fn panel_drag_then_ctrl_a_expands_to_all() {
-    let mut driver = TuiDriver::new(PanelApp::new(), 80, 24);
-
-    // Drag over just the first content line.
-    let (x0, y0) = driver
-        .find("brown")
-        .unwrap_or_else(|| panic!("content line 0 not painted:\n{}", driver.screen()));
-    driver.mouse_down(x0, y0);
-    driver.mouse_move(x0 + 5.0, y0);
-    driver.mouse_up(x0 + 5.0, y0);
-
-    // Now press Ctrl-A — the selection should expand to cover all rows.
-    // The copied text should contain lines from both the start and end
-    // of CONTENT_LINES.
-    driver.ctrl_char('a');
-    driver.ctrl_char('c');
-    let screen = driver.screen();
-    assert!(
-        screen.contains("Copied:"),
-        "Ctrl-A after drag should still copy:\n{screen}"
-    );
-    // The last CONTENT_LINE contains "judge" — if select-all covered
-    // all rows, this word should appear in the status bar preview or
-    // the full copied text contains it. We check for "quick" (first line)
-    // which is always in the 40-char preview for the full content.
-    assert!(
-        screen.contains("quick") || screen.contains("brown"),
-        "select-all should copy from the beginning of the content:\n{screen}"
-    );
-}
-
-#[test]
-fn panel_drag_selects_text_and_ctrl_c_copies_it() {
-    let mut driver = TuiDriver::new(PanelApp::new(), 80, 24);
-
-    // Two distinct painted content lines (substrings unique to lines 0 and 3).
-    let (x0, y0) = driver
-        .find("brown")
-        .unwrap_or_else(|| panic!("content line 0 not painted:\n{}", driver.screen()));
-    let (x1, y1) = driver
-        .find("wizards")
-        .unwrap_or_else(|| panic!("content line 3 not painted:\n{}", driver.screen()));
-
-    // Drag down across the content lines → backend begins a TextSelection
-    // drag on MouseDown and emits TextSelectionChanged on MouseMoved.
-    driver.mouse_down(x0, y0);
-    driver.mouse_move(x1, y1);
-    assert!(
-        driver.screen_contains("Selecting"),
-        "dragging over the content region should show selection feedback:\n{}",
-        driver.screen()
-    );
-    driver.mouse_up(x1, y1);
-
-    // Ctrl-C with an active selection → runner copies it and emits
-    // TextCopied, which PanelApp echoes as `Copied: "..."`.
-    driver.ctrl_char('c');
-    let screen = driver.screen();
-    assert!(
-        screen.contains("Copied:"),
-        "Ctrl-C after a selection should copy it:\n{screen}"
-    );
-    assert!(
-        screen.contains("quick"),
-        "the copied preview should contain selected text:\n{screen}"
-    );
-}
-
-/// Pressing `c` toggles `PanelApp`'s collapsed state. Collapsing sets
-/// `layout.content_bounds` to a zero-size rect (see
-/// `src/tui/panel.rs::collapsed_panel_has_no_content_hit`), so
-/// `fill_content` — which bails out early when `bounds.width < 1.0` —
-/// stops painting the content lines entirely. Content reappearing (or
-/// not) is the observable proxy for the content rect actually
-/// shrinking/growing: a handler that forgot to flip `collapsed`, or a
-/// `render` that ignored it, would leave "quick" on screen throughout.
-#[test]
-fn panel_c_toggles_collapsed_and_hides_then_restores_content() {
-    let mut driver = TuiDriver::new(PanelApp::new(), 80, 24);
-    assert!(
-        driver.screen_contains("quick"),
-        "content should be painted before any collapse:\n{}",
-        driver.screen()
-    );
-
-    driver.type_char('c');
-    let collapsed_screen = driver.screen();
-    assert!(
-        collapsed_screen.contains("Collapsed"),
-        "status bar should confirm the collapse:\n{collapsed_screen}"
-    );
-    assert!(
-        !collapsed_screen.contains("quick"),
-        "a collapsed panel's zero-size content rect must stop painting content:\n{collapsed_screen}"
-    );
-
-    driver.type_char('c');
-    let expanded_screen = driver.screen();
-    assert!(
-        expanded_screen.contains("Expanded"),
-        "status bar should confirm re-expansion:\n{expanded_screen}"
-    );
-    assert!(
-        expanded_screen.contains("quick"),
-        "re-expanding must restore the content rect and repaint content:\n{expanded_screen}"
-    );
-}
-
-/// Clicking the maximize action button (rather than pressing `c`) drives the
-/// same collapse toggle through `PanelHit::Action("maximize")` in
-/// `PanelApp::handle`'s `MouseDown` arm — a distinct code path from the
-/// keyboard shortcut that a routing bug could break independently.
-#[test]
-fn panel_maximize_button_click_toggles_collapsed() {
-    let mut driver = TuiDriver::new(PanelApp::new(), 80, 24);
-    let before = driver.screen();
-
-    let (x, y) = driver
-        .find("□")
-        .unwrap_or_else(|| panic!("maximize action button not painted:\n{before}"));
-    driver.click(x, y);
-
-    let after = driver.screen();
-    assert!(
-        after.contains("Collapsed"),
-        "clicking maximize should collapse the panel:\n{after}"
-    );
-    assert!(
-        !after.contains("quick"),
-        "collapsed content rect must stop painting content:\n{after}"
-    );
-}
-
-/// `PanelApp` paints its title bar through a `SidebarPanel` with a
-/// `Toolbar` header (a `Label` title, a `Spacer`, then the close/maximize
-/// `Action` buttons) — the same shape `Panel::header_toolbar` maps a
-/// deprecated `Panel` onto. Pins the two visible effects of that shape: the
-/// title still sits exactly one cell right of the panel's own left edge
-/// (the same x the status bar's flush-left leading space paints at — both
-/// rects start at `viewport.x == 0` in `PanelApp::render`), and every
-/// painted action glyph still resolves through `SidebarPanelHit::ToolbarButton`
-/// for its own id, not some other action's.
-#[test]
-fn panel_title_inset_and_action_glyphs_resolve_through_header_toolbar_seam() {
-    let mut driver = TuiDriver::new(PanelApp::new(), 80, 24);
-
-    let (title_x, _) = driver
-        .find("Demo Panel")
-        .unwrap_or_else(|| panic!("panel title not painted:\n{}", driver.screen()));
-    let (edge_x, _) = driver.find(" Click-drag").unwrap_or_else(|| {
-        panic!(
-            "status bar's flush-left leading space not painted:\n{}",
-            driver.screen()
-        )
-    });
-    assert_eq!(
-        title_x,
-        edge_x + 1.0,
-        "title should sit exactly one cell right of the panel's own left \
-         edge, not flush against it:\n{}",
-        driver.screen()
-    );
-
-    // Clicking the maximize glyph resolves to
-    // SidebarPanelHit::ToolbarButton("maximize"), toggling collapsed state —
-    // not SidebarPanelHit::ToolbarButton("close")'s Exit.
-    let (mx, my) = driver
-        .find("□")
-        .unwrap_or_else(|| panic!("maximize action glyph not painted:\n{}", driver.screen()));
-    let reaction = driver.click(mx, my);
-    assert_eq!(reaction, Reaction::Redraw);
-    let collapsed_screen = driver.screen();
-    assert!(
-        collapsed_screen.contains("Collapsed"),
-        "clicking the maximize glyph should resolve to SidebarPanelHit::ToolbarButton(\"maximize\"):\n{collapsed_screen}"
-    );
-
-    // Re-expand via the now-repainted "+" glyph, then click the close glyph —
-    // it must resolve to SidebarPanelHit::ToolbarButton("close")
-    // (Reaction::Exit), proving the two action glyphs hit-test to their own
-    // distinct ids.
-    let (ex, ey) = driver
-        .find("+")
-        .unwrap_or_else(|| panic!("expand action glyph not painted:\n{collapsed_screen}"));
-    driver.click(ex, ey);
-
-    let (cx, cy) = driver
-        .find("×")
-        .unwrap_or_else(|| panic!("close action glyph not painted:\n{}", driver.screen()));
-    let reaction = driver.click(cx, cy);
-    assert_eq!(
-        reaction,
-        Reaction::Exit,
-        "clicking the close glyph should resolve to SidebarPanelHit::ToolbarButton(\"close\")"
     );
 }
 
@@ -2121,7 +1911,7 @@ fn appshell_demo_escape_cancels_focus_without_switching_panel() {
 
 /// An app can queue a panel switch from inside its own `handle()` via
 /// `ShellApp::take_requested_panel` — no ActivityBar click, no keyboard-cursor
-/// mode — and `ShellAdapter` must apply it to the *real* `AppShell` state
+/// mode — and `ShellAdapter` must apply it to the *real* `ShellView` state
 /// (sidebar header) and re-notify `on_shell_event_ctx`, not just let the
 /// app's own internal view state drift out of sync with the chrome.
 #[test]
@@ -2248,12 +2038,12 @@ fn appshell_demo_bottom_item_show_panel_retitles_sidebar_header() {
     );
 }
 
-/// `ctx.shell_mut()` reaches the real `AppShell` instance `ShellAdapter`
+/// `ctx.shell_mut()` reaches the real `ShellView` instance `ShellAdapter`
 /// renders — `AppShellDemo` binds `Ctrl+B` to `ctx.shell_mut().toggle_sidebar()`,
 /// exactly the call a consumer like vimcode needs for a toggle-sidebar
-/// keybinding. A `ShellApp` can now reach the rendered `AppShell` and push
+/// keybinding. A `ShellApp` can now reach the rendered `ShellView` and push
 /// state back to it. Driving this through `driver_with_shell` — the same
-/// `ShellApp` → `ShellAdapter` → `AppShell` dispatch `run_with_shell` uses in
+/// `ShellApp` → `ShellAdapter` → `ShellView` dispatch `run_with_shell` uses in
 /// production — proves the fix on the real path.
 #[test]
 fn appshell_demo_ctrl_b_toggles_the_real_rendered_sidebar() {
@@ -2273,7 +2063,7 @@ fn appshell_demo_ctrl_b_toggles_the_real_rendered_sidebar() {
     assert_eq!(
         reaction,
         Reaction::Redraw,
-        "Ctrl+B toggling the real AppShell must redraw"
+        "Ctrl+B toggling the real ShellView must redraw"
     );
     assert!(
         !driver.screen_contains("(sidebar content"),
@@ -2306,7 +2096,7 @@ fn appshell_demo_ctrl_b_toggles_the_real_rendered_sidebar() {
 
 /// `t` reveals/hides the title bar at runtime via
 /// `ctx.shell_mut().set_title_bar_visible(..)`. Reserving that row shifts
-/// everything below it down — `AppShell::compute_layout` re-derives
+/// everything below it down — `ShellView::compute_layout` re-derives
 /// `sidebar_content_bounds` (and other layout bounds) from `band_y` on
 /// every call rather than caching an offset, so this is a real layout
 /// reflow. Tracking the sidebar-content label's row (rather than asserting
@@ -2357,7 +2147,7 @@ fn appshell_demo_t_toggles_title_bar_and_reflows_sidebar_content_row() {
 }
 
 /// `ShellApp::on_shell_event_ctx` receives a `&ShellContext`, so an app can
-/// push state back into the real `AppShell` on the *same* frame the shell
+/// push state back into the real `ShellView` on the *same* frame the shell
 /// event fires — no intervening `ShellApp::handle` dispatch required.
 /// `AppShellDemo::on_shell_event_ctx` reveals the title bar via
 /// `ctx.shell_mut().set_title_bar_visible(true)` the moment a PanelChanged
@@ -2535,30 +2325,22 @@ fn form_dialog_typing_edits_the_focused_name_field() {
 #[test]
 fn form_dialog_tab_cycles_through_fields_then_buttons_then_wraps() {
     let mut driver = TuiDriver::new(FormDialogApp::new(), 60, 20);
-    assert!(driver.app().controller().is_form_focused());
+    assert!(driver.app().form_focused());
     driver.press_named(NamedKey::Tab); // Name -> Description
-    assert!(driver.app().controller().is_form_focused());
+    assert!(driver.app().form_focused());
     driver.press_named(NamedKey::Tab); // Description -> Cancel
-    assert!(!driver.app().controller().is_form_focused());
+    assert!(!driver.app().form_focused());
     assert_eq!(
-        driver
-            .app()
-            .controller()
-            .focused_button_id()
-            .map(|id| id.as_str()),
+        driver.app().focused_button_id().map(|id| id.as_str()),
         Some("cancel")
     );
     driver.press_named(NamedKey::Tab); // Cancel -> Create
     assert_eq!(
-        driver
-            .app()
-            .controller()
-            .focused_button_id()
-            .map(|id| id.as_str()),
+        driver.app().focused_button_id().map(|id| id.as_str()),
         Some("create")
     );
     driver.press_named(NamedKey::Tab); // Create -> (wraps) Name
-    assert!(driver.app().controller().is_form_focused());
+    assert!(driver.app().form_focused());
 }
 
 /// Shift-Tab from the first field (Name) moves focus straight to the
@@ -2568,11 +2350,7 @@ fn form_dialog_shift_tab_from_first_field_focuses_last_button() {
     let mut driver = TuiDriver::new(FormDialogApp::new(), 60, 20);
     form_dialog_shift_tab(&mut driver);
     assert_eq!(
-        driver
-            .app()
-            .controller()
-            .focused_button_id()
-            .map(|id| id.as_str()),
+        driver.app().focused_button_id().map(|id| id.as_str()),
         Some("create")
     );
 }
@@ -2657,13 +2435,12 @@ fn form_dialog_entering_form_from_a_button_keeps_the_apps_focus_mirror_in_sync()
     form_dialog_shift_tab(&mut driver); // Create -> Cancel
     form_dialog_shift_tab(&mut driver); // Cancel -> (wraps back) Description
     assert!(
-        driver.app().controller().is_form_focused(),
+        driver.app().form_focused(),
         "third shift-tab should land back on the form"
     );
     assert_eq!(
         driver
             .app()
-            .controller()
             .form()
             .and_then(|f| f.focused_field)
             .map(|id| id.as_str()),
@@ -2673,11 +2450,7 @@ fn form_dialog_entering_form_from_a_button_keeps_the_apps_focus_mirror_in_sync()
     driver.type_char('a');
     driver.type_char('b');
     driver.type_char('c');
-    let form = driver
-        .app()
-        .controller()
-        .form()
-        .expect("controller should have a form set");
+    let form = driver.app().form().expect("dialog should have a form set");
     let name_value = form
         .fields
         .iter()
@@ -2979,141 +2752,6 @@ fn toolbar_click_fires_action_without_focus() {
     );
 }
 
-/// Hover state now flows through `InteractionState` — this asserts the
-/// *visual* consequence, not just that the field exists. A regression that
-/// dropped the hover-changed signal (e.g. always returning `Reaction::Continue`
-/// from `MouseMoved`) would leave the button's background at its resting
-/// colour after the mouse moved over it.
-#[test]
-fn toolbar_hover_paints_hover_background_at_the_cursor() {
-    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
-
-    let before = driver.screen();
-    let (x, y) = driver
-        .find("Filter")
-        .unwrap_or_else(|| panic!("Filter button must be visible:\n{before}"));
-    let resting_bg = driver
-        .style_at(x as u16, y as u16)
-        .expect("Filter cell should be inside the screen")
-        .bg;
-
-    driver.mouse_move(x, y);
-
-    let hovered_bg = driver
-        .style_at(x as u16, y as u16)
-        .expect("Filter cell should be inside the screen")
-        .bg;
-
-    assert_ne!(
-        hovered_bg,
-        resting_bg,
-        "hovering the Filter button should paint theme.hover_bg, visibly \
-         changing its background:\n{}",
-        driver.screen()
-    );
-
-    // Moving off the button again should restore the resting background
-    // — `InteractionState` clears hover, not just sets it once.
-    driver.mouse_move(0.0, 0.0);
-    let after_bg = driver
-        .style_at(x as u16, y as u16)
-        .expect("Filter cell should be inside the screen")
-        .bg;
-    assert_eq!(
-        after_bg,
-        resting_bg,
-        "moving off the button should clear the hover background:\n{}",
-        driver.screen()
-    );
-}
-
-/// `InteractionState::handle_mouse` only presses on the **left**
-/// button. The hand-rolled `matches!(UiEvent::MouseDown { .. })` arm
-/// `ToolbarApp` used before matched any button, so a right-click lit the
-/// pressed highlight. This pins the new behaviour black-box: the painted
-/// background under a right-pressed button must equal the background
-/// under a left-pressed one only if it is *not* the pressed colour, i.e.
-/// right-press must leave the cell at its resting colour while
-/// left-press must not.
-#[test]
-fn toolbar_press_highlights_only_on_the_left_button() {
-    // Two fresh drivers, deliberately: completing a click on "Filter"
-    // toggles `is_active`, which repaints the button in the *active*
-    // colour and would make "back to resting" unmeasurable afterwards.
-    // Each driver therefore sees exactly one press and no release.
-    let locate = |d: &mut TuiDriver<ToolbarApp>| {
-        let screen = d.screen();
-        d.find("Filter")
-            .unwrap_or_else(|| panic!("Filter button must be visible:\n{screen}"))
-    };
-    let bg = |d: &TuiDriver<ToolbarApp>, x: f32, y: f32| {
-        d.style_at(x as u16, y as u16)
-            .expect("Filter cell should be inside the screen")
-            .bg
-    };
-
-    let mut left = TuiDriver::new(ToolbarApp::new(), 120, 10);
-    let (x, y) = locate(&mut left);
-    let resting = bg(&left, x, y);
-    left.mouse_down(x, y);
-    assert_ne!(
-        bg(&left, x, y),
-        resting,
-        "a left press should tint the pressed button:\n{}",
-        left.screen()
-    );
-
-    let mut right = TuiDriver::new(ToolbarApp::new(), 120, 10);
-    let (rx, ry) = locate(&mut right);
-    assert_eq!((rx, ry), (x, y), "both drivers paint the same layout");
-    right.right_click(rx, ry);
-    assert_eq!(
-        bg(&right, rx, ry),
-        resting,
-        "a right press must not paint the pressed tint — `InteractionState` \
-         is left-button-only (#819):\n{}",
-        right.screen()
-    );
-}
-
-/// A left `MouseDown` that resolves to no widget clears whatever
-/// was pressed, rather than leaving a stale highlight lit. The
-/// hand-rolled arm this replaced only *set* `pressed_id` on a hit and
-/// left it untouched on a miss, so a press → drag-off → press-on-empty
-/// sequence stranded the tint on the first button forever.
-#[test]
-fn toolbar_press_then_press_empty_space_clears_the_stale_highlight() {
-    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
-    let screen = driver.screen();
-    let (x, y) = driver
-        .find("Filter")
-        .unwrap_or_else(|| panic!("Filter button must be visible:\n{screen}"));
-    let bg = |d: &TuiDriver<ToolbarApp>| {
-        d.style_at(x as u16, y as u16)
-            .expect("Filter cell should be inside the screen")
-            .bg
-    };
-    let resting = bg(&driver);
-
-    driver.mouse_down(x, y);
-    assert_ne!(
-        bg(&driver),
-        resting,
-        "press should tint the button first:\n{}",
-        driver.screen()
-    );
-
-    // Press again far to the right of the last button — inside the
-    // toolbar row, but on no button at all.
-    driver.mouse_down(115.0, y);
-    assert_eq!(
-        bg(&driver),
-        resting,
-        "pressing empty space must clear the stale pressed tint (#819):\n{}",
-        driver.screen()
-    );
-}
-
 #[test]
 fn palette_dual_mode_tab_switches_to_input_mode() {
     // Pressing Tab should toggle from List mode to Input mode, which:
@@ -3314,14 +2952,121 @@ fn toolbar_v_cycles_valign_and_moves_the_button_row() {
     );
 }
 
-/// Pressing `f` rebuilds the controller via `from_layout`, producing a
+// ─── ToolbarOverflowDemo: Clip / Wrap / Menu ────────────────────────────────
+
+/// A 50-column driver makes the demo's (viewport-width/2, floored at 24)
+/// toolbar rect 25 cells wide — narrower than the five buttons' combined
+/// ~58 cells, so every mode below actually has something to overflow.
+const OVERFLOW_DEMO_WIDTH: u16 = 50;
+
+#[test]
+fn toolbar_overflow_clip_shows_only_the_leading_buttons() {
+    // Default mode is Clip: the bar paints as many leading buttons as
+    // fit and clips the rest — no wrap, no `»`.
+    let driver = TuiDriver::new(ToolbarOverflowDemo::new(), OVERFLOW_DEMO_WIDTH, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("New File"),
+        "leading button:\n{screen}"
+    );
+    assert!(
+        !driver.screen_contains("»"),
+        "Clip never shows the affordance:\n{screen}"
+    );
+}
+
+/// `m` once (Clip → Wrap) makes the overflow buttons continue on
+/// additional terminal rows instead of clipping — every button becomes
+/// visible, just not all on the same row.
+#[test]
+fn toolbar_overflow_wrap_paints_buttons_on_additional_rows() {
+    let mut driver = TuiDriver::new(ToolbarOverflowDemo::new(), OVERFLOW_DEMO_WIDTH, 10);
+    driver.type_char('m');
+    assert!(
+        driver.screen_contains("Mode: Wrap"),
+        "status line should confirm Wrap:\n{}",
+        driver.screen()
+    );
+
+    let screen = driver.screen();
+    assert!(driver.screen_contains("New File"), "{screen}");
+    assert!(
+        driver.screen_contains("Deploy"),
+        "Deploy must still paint in Wrap mode, just on a later row:\n{screen}"
+    );
+
+    let new_file_y = driver
+        .find_bounds("New File")
+        .unwrap_or_else(|| panic!("New File must be visible:\n{screen}"))
+        .y;
+    let deploy_y = driver
+        .find_bounds("Deploy")
+        .unwrap_or_else(|| panic!("Deploy must be visible:\n{screen}"))
+        .y;
+    assert!(
+        deploy_y > new_file_y,
+        "Deploy should wrap onto a row below New File (new_file_y={new_file_y}, deploy_y={deploy_y})"
+    );
+}
+
+/// `m` twice (Clip → Wrap → Menu) drops the lowest-priority buttons and
+/// replaces them with a trailing `[ » ]` affordance; clicking it
+/// hit-tests to `ToolbarHit::Overflow` and lists what was dropped.
+#[test]
+fn toolbar_overflow_menu_hit_tests_overflow_and_lists_dropped_items() {
+    let mut driver = TuiDriver::new(ToolbarOverflowDemo::new(), OVERFLOW_DEMO_WIDTH, 10);
+    driver.type_char('m');
+    driver.type_char('m');
+    assert!(
+        driver.screen_contains("Mode: Menu"),
+        "status line should confirm Menu:\n{}",
+        driver.screen()
+    );
+
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("»"),
+        "Menu mode should show the overflow affordance once something is dropped:\n{screen}"
+    );
+    // "Build Project" is this demo's lowest-priority button — it should
+    // have been dropped, not painted.
+    assert!(
+        !driver.screen_contains("Build Project"),
+        "lowest-priority button should be dropped, not painted:\n{screen}"
+    );
+    // "Save" is this demo's highest-priority button among the ones that
+    // don't fit — it survives.
+    assert!(driver.screen_contains("Save"), "{screen}");
+
+    let (ox, oy) = driver
+        .find("»")
+        .unwrap_or_else(|| panic!("overflow affordance must be visible:\n{screen}"));
+    // `click` is a bare press with no release (see `DriverInput::click`'s
+    // own doc); the demo's dispatch fires on `MouseUp`, so press and
+    // release explicitly, same as `DriverInput::drag`'s down → up shape.
+    driver.mouse_down(ox, oy);
+    driver.mouse_up(ox, oy);
+
+    assert!(
+        driver.screen_contains("Overflowed:"),
+        "clicking the affordance should report the dropped items:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Build Project"),
+        "the dropped item's label should appear in the report:\n{}",
+        driver.screen()
+    );
+}
+
+/// Pressing `f` rebuilds the group via `from_layout`, producing a
 /// 3-pane mixed H/V tree (left | top-right / bottom-right).
 ///
 /// Verifies that after pressing 'f':
 /// - All three pane tab labels are visible on screen.
 /// - The pane count shown in the status bar reflects 3 panes.
 ///
-/// This is the primary smoke-test for `TabGroupController::from_layout`.
+/// This is the primary smoke-test for `TabGroup::from_layout`.
 #[test]
 fn tab_group_f_key_switches_to_from_layout_3_pane() {
     let mut driver = TuiDriver::new(TabGroupDemo::new(), 120, 30);
@@ -3438,12 +3183,10 @@ fn tab_group_drag_start_does_not_panic() {
 /// The default two-pane layout's root divider lands on a half-cell
 /// position at this driver width: `content width = 120`, divider
 /// thickness 1 → `available = 119`, `ratio = 0.5` → `position = 59.5`,
-/// which `tui::split::draw_split` paints at the truncated cell `59`.
-/// `TabGroupController::handle_drag_start` hit-tests
-/// `DividerInfo::divider_bounds` by hand (not through
-/// `SplitLayout::hit_test`), so it must use the backend's snapped click
-/// target rather than the raw unsnapped `59.5` position, or clicking the
-/// visible divider glyph at cell 59 would silently miss.
+/// which the split's cell paint lands on the truncated cell `59`. A press
+/// on that painted cell must start the drag — the group hit-tests the
+/// divider's snapped band, not the raw unsnapped `59.5` position — so
+/// dragging from it resizes the divider.
 #[test]
 fn tab_group_divider_drag_starts_at_the_half_cell_divider_s_painted_cell() {
     let mut driver = TuiDriver::new(TabGroupDemo::new(), 120, 30);
@@ -3454,13 +3197,40 @@ fn tab_group_divider_drag_starts_at_the_half_cell_divider_s_painted_cell() {
     let y = 10.0;
 
     driver.mouse_down(divider_cell_x, y);
+    driver.mouse_move(70.0, y);
     let after = driver.screen();
     assert!(
-        after.contains("divider drag start"),
-        "clicking the painted divider cell (59) must start a drag:\n{after}"
+        after.contains("divider 0 resized"),
+        "pressing the painted divider cell (59) must start a drag:\n{after}"
     );
+    driver.mouse_up(70.0, y);
+    assert_eq!(
+        driver.styled_row(y as u16)[70].0,
+        '│',
+        "the divider paints where it was dropped:\n{}",
+        driver.screen()
+    );
+}
 
-    driver.mouse_up(divider_cell_x, y);
+/// A press in the body of a pane moves keyboard focus there, so Ctrl-W
+/// closes that pane's active tab.
+#[test]
+fn tab_group_clicking_a_pane_body_focuses_it_for_ctrl_w() {
+    let mut driver = TuiDriver::new(TabGroupDemo::new(), 120, 30);
+    assert!(driver.screen_contains("focus: 0"), "{}", driver.screen());
+    driver.click(90.0, 10.0);
+    assert!(
+        driver.screen_contains("focus: 1"),
+        "a body press focuses the right pane:\n{}",
+        driver.screen()
+    );
+    driver.ctrl_char('w');
+    assert!(
+        !driver.screen_contains("Cargo.toml"),
+        "Ctrl-W closes the focused pane's tab:\n{}",
+        driver.screen()
+    );
+    assert!(driver.screen_contains("main.rs"), "{}", driver.screen());
 }
 
 #[test]
@@ -3489,12 +3259,12 @@ fn palette_dual_mode_typing_in_input_mode_updates_query() {
     );
 }
 
-// ─── ShellApp: AppShell keyboard activity-bar nav ───────────────────────────
+// ─── ShellApp: ShellView keyboard activity-bar nav ───────────────────────────
 //
-// `ShellApp` uses `AppShell` (not the raw `ActivityBar` primitive directly).
+// `ShellApp` uses `ShellView` (not the raw `ActivityBar` primitive directly).
 // These tests verify that the new keyboard navigation API (`set_activity_keyboard_focused`,
 // `activity_select_next/prev`, `activity_activate_selected`) is correctly wired
-// through `AppShell::build_activity_bar()` → TUI backend → `UiEvent::ActivityBar`
+// through `ShellView::build_activity_bar()` → TUI backend → `UiEvent::ActivityBar`
 // → `ShellApp::handle()` round-trip.
 
 #[test]
@@ -3762,9 +3532,9 @@ fn shell_app_activity_bar_active_hovered_and_keyboard_selected_rows_paint_distin
 /// `NamedKey::BackTab` keycode (not `Tab` plus a shift modifier) — this
 /// raw `KeyPressed` event isn't intercepted by the Tab-focuses-activity-bar
 /// special case (which matches only `NamedKey::Tab`) or by
-/// `AppShell::handle` (no `BackTab` arm at all), so it falls through to
-/// `SidebarSystem::handle`'s own `NamedKey::BackTab` arm, which calls
-/// `cycle_active(-1)`. `SidebarSystem::build_view` prefixes the active
+/// `ShellView::handle_event` (no `BackTab` arm at all), so it falls through to
+/// `Sidebar`'s own `NamedKey::BackTab` handling, which makes the previous
+/// visible section active. `Sidebar::view` prefixes the active
 /// section's title with `"▶ "` — the focus indicator this test follows
 /// as it moves from one sidebar region to another.
 #[test]
@@ -3836,6 +3606,7 @@ fn full_chrome_title_bar_double_click_requests_maximize_toggle() {
 
     driver.dispatch(UiEvent::DoubleClick {
         widget: None,
+        button: quadraui::MouseButton::Left,
         position: Point::new(x, y),
     });
     assert!(
@@ -3928,14 +3699,14 @@ fn full_chrome_title_bar_close_button_exits() {
 
 // ─── FullChromeDemo: runtime title-bar visibility toggle ───────────────────
 //
-// `AppShell::set_title_bar_visible` is the runtime counterpart to the
+// `ShellView::set_title_bar_visible` is the runtime counterpart to the
 // construction-time `ShellConfig::with_title_bar` builder — see its doc
 // comment in `compose/app_shell.rs` for the motivating vimcode case (a menu
 // bar painted into the title-bar row that the app shows/hides at runtime).
-// Unit tests alongside `AppShell::layout()` already prove the layout math
+// Unit tests alongside `ShellView::shell_layout()` already prove the layout math
 // directly; these tests prove the `ctx.shell_mut()` integration point a
 // `ShellApp` actually uses works end-to-end through the real
-// `ShellAdapter`-rendered `AppShell` — the same precedent
+// `ShellAdapter`-rendered `ShellView` — the same precedent
 // `appshell_demo_ctrl_b_toggles_the_real_rendered_sidebar` set for
 // `toggle_sidebar()`.
 
@@ -3961,7 +3732,7 @@ fn full_chrome_ctrl_t_hides_and_shows_the_real_rendered_title_bar() {
     assert_eq!(
         reaction,
         Reaction::Redraw,
-        "Ctrl+T toggling the real AppShell must redraw"
+        "Ctrl+T toggling the real ShellView must redraw"
     );
     assert!(
         !driver.screen_contains("TITLE BAR"),
@@ -4038,7 +3809,7 @@ fn full_chrome_ctrl_t_hands_the_title_bar_row_to_the_activity_bar() {
 ///
 /// The *left* border isn't a usable equivalent here: `FullChromeDemo`'s
 /// activity bar sits flush against column 0 and spans the full band
-/// height, and `AppShell::handle` already claims the whole
+/// height, and `ShellView::handle_event` already claims the whole
 /// `activity_bar_bounds` rect for panel-switching before `ShellApp::handle`
 /// (and thus `window_edge`) ever sees the event — so West/NorthWest/
 /// SouthWest resize is unreachable in this particular demo layout. That's
@@ -4188,16 +3959,16 @@ fn full_chrome_bottom_panel_and_command_line_clicks_update_status_line() {
 
 // ─── ShellMenuDemo: modal-over-chrome MouseDown routing ─────────────────────
 //
-// `ShellMenuDemo` opens a `MenuSystem` dropdown whose bar spans the full
+// `ShellMenuDemo` opens an `AppMenu` dropdown whose bar spans the full
 // viewport width, so the dropdown sits directly over the activity bar strip.
-// Before the fix, `ShellAdapter::handle` ran `AppShell::handle` first, which
+// Before the fix, `ShellAdapter::handle` ran `ShellView::handle_event` first, which
 // hit-tested `MouseDown` purely by screen position and swallowed any click
 // whose x fell inside the activity bar's width, even though the event was
 // tagged for the open modal.
 
 /// Clicking a dropdown item whose x lands inside the activity bar's width
 /// must still activate it — the regression this issue is about. Before the
-/// fix this click was silently swallowed by `AppShell`'s chrome hit-test
+/// fix this click was silently swallowed by `ShellView`'s chrome hit-test
 /// and the app never saw it.
 #[test]
 fn shell_menu_dropdown_item_over_activity_bar_activates() {
@@ -4267,77 +4038,8 @@ fn shell_menu_activity_bar_click_still_switches_panel_when_no_modal_open() {
         driver.screen_contains("Sidebar hidden"),
         "clicking the active panel's activity-bar row with no modal open \
          should still be handled by shell chrome \
-         (AppShellEvent::SidebarHidden):\n{}",
+         (ShellEvent::SidebarHidden):\n{}",
         driver.screen()
-    );
-}
-
-// ─── HitMapRecoverDemo: ScreenLayout::hit_map() ─────────────────────────────
-
-/// `HitMapRecoverDemo::render` paints the TabBar/List/StatusBar via direct
-/// `backend.draw_*()` calls, then builds a `ScreenLayout` from the same
-/// objects and calls `.hit_map()` — never `.draw()` — to recover a
-/// `FrameHitMap`. This proves the driver's initial paint already exercises
-/// `hit_map()` without error: all three surfaces render, and the demo's own
-/// status line (which only knows those labels via its `tab_bar()` /
-/// `list_view()` builders) shows up on screen.
-#[test]
-fn hit_map_recover_initial_screen_paints_tabs_and_list() {
-    let driver = TuiDriver::new(HitMapRecoverDemo::new(), 100, 30);
-    let screen = driver.screen();
-    assert!(driver.screen_contains("Resources"), "tab bar:\n{screen}");
-    assert!(driver.screen_contains("Pods"), "list:\n{screen}");
-    assert!(
-        driver.screen_contains("via hit_map(), not draw()"),
-        "status bar:\n{screen}"
-    );
-}
-
-/// Clicking a list row must resolve through the `FrameHitMap` produced by
-/// `hit_map()` alone — `render()` never calls `ScreenLayout::draw()`, so if
-/// click dispatch works here it can only be because `hit_map()` registered
-/// the same zone `draw()` would have.
-#[test]
-fn hit_map_recover_clicking_a_list_row_routes_through_hit_map() {
-    let mut driver = TuiDriver::new(HitMapRecoverDemo::new(), 100, 30);
-    let before = driver.screen();
-
-    let (x, y) = driver
-        .find("Services")
-        .unwrap_or_else(|| panic!("'Services' row not painted:\n{before}"));
-    driver.click(x, y);
-
-    let after = driver.screen();
-    assert_ne!(before, after, "clicking a row should change the screen");
-    assert!(
-        after.contains("last-hit:List(2)"),
-        "clicking 'Services' (row 2) should route through the hit_map()-built \
-         FrameHitMap to FrameZone::List{{ idx: .. }}:\n{after}"
-    );
-}
-
-/// Clicking the tab bar must resolve to `FrameZone::TabBar`, proving
-/// `hit_map()` distinguishes zones exactly as `draw()`'s inline
-/// registration would — the same `zone_for()` helper backs both.
-#[test]
-fn hit_map_recover_clicking_the_tab_bar_routes_through_hit_map() {
-    let mut driver = TuiDriver::new(HitMapRecoverDemo::new(), 100, 30);
-    let before = driver.screen();
-
-    let (x, y) = driver
-        .find("Resources")
-        .unwrap_or_else(|| panic!("tab bar not painted:\n{before}"));
-    driver.click(x, y);
-
-    let after = driver.screen();
-    assert_ne!(
-        before, after,
-        "clicking the tab bar should change the screen"
-    );
-    assert!(
-        after.contains("last-hit:TabBar"),
-        "clicking the tab bar should route through the hit_map()-built \
-         FrameHitMap to FrameZone::TabBar:\n{after}"
     );
 }
 
@@ -4859,10 +4561,11 @@ fn help_layer_demo_question_mark_opens_cheatsheet_for_active_panel() {
     );
 }
 
-/// The cheatsheet title sits one cell to the right of the content area's
-/// own left edge (the "Reference" section header, which paints flush
-/// against `content_bounds.x` — the same x as the toolbar header's own
-/// bounds) rather than flush against the popup's leading edge.
+/// The cheatsheet card's title — drawn inline in the top border row,
+/// `tui::dialog`'s own " {title} " convention — sits two cells to the
+/// right of the content area's own left edge (the "Reference" section
+/// header, which paints flush against `body_bounds.x`): one cell for the
+/// border column itself, one more for the leading space in " {title} ".
 #[test]
 fn help_layer_demo_cheatsheet_title_keeps_leading_inset() {
     let config = HelpLayerDemo::config();
@@ -4882,8 +4585,8 @@ fn help_layer_demo_cheatsheet_title_keeps_leading_inset() {
 
     assert_eq!(
         title_x,
-        reference_x + 1.0,
-        "title should sit exactly one cell right of the content area's \
+        reference_x + 2.0,
+        "title should sit exactly two cells right of the content area's \
          own left edge, not flush against it"
     );
 }
@@ -5004,9 +4707,9 @@ fn help_layer_demo_palette_query_matches_description_not_label() {
 }
 
 /// A panel with no registered help still lets `?` open a visible cheatsheet
-/// and `Escape` still closes it. `HelpOverlayController::render` draws nothing
-/// when the active view has no `ViewHelp`, but `handle()` still accepts input
-/// to dismiss the modal — without this, an unregistered panel would appear frozen.
+/// and `Escape` still closes it. An open `HelpOverlay` with no `ViewHelp`
+/// still paints a card and still accepts input to dismiss the modal —
+/// without this, an unregistered panel would appear frozen.
 #[test]
 fn help_layer_demo_no_registered_help_still_dismisses_via_escape() {
     let config = HelpLayerDemo::config();
@@ -5069,14 +4772,14 @@ fn help_layer_demo_no_registered_help_still_dismisses_via_escape() {
 /// that field every frame. Tracking the divider glyph's own painted
 /// column (rather than reading `SplitApp.ratio` directly, which has no
 /// public accessor) is what makes this a real paint round-trip: a drag
-/// handler that updated `ratio` but never affected `backend.draw_split`'s
+/// handler that updated `ratio` but never affected `draw_primitive`'s
 /// layout — or vice versa — would fail this, not just a hand-inspected
 /// field.
 ///
 /// Clicks land on `find_bounds("│")`'s left edge, not its center like
 /// most tests in this file: an 80-wide area with a 1-cell divider gives
 /// `available = 79`, so a 0.5 ratio places the divider at the half-cell
-/// position `39.5`. `tui/split.rs::draw_split` paints the glyph at the
+/// position `39.5`. The split's cell paint puts the glyph at the
 /// truncated cell `39`, and the click target
 /// (`SplitLayout::divider_hit_bounds()`) is snapped to that same cell —
 /// `[39.0, 40.0)` — so either the left edge (`39.0`, used here) or the
@@ -5273,6 +4976,151 @@ fn split_tree_q_exits() {
     assert!(driver.exited());
 }
 
+// ─── ModalFocusDemo: FocusTree modal trapping + fallback-on-disappear ──────
+//
+// `ModalFocusDemo` owns a `FocusTree` directly (no `AppLogic::tab_stops`,
+// no `AppLogic::frame_tree`) — see its module doc. These are the
+// acceptance tests #2899's own "Acceptance" section names for "modal
+// trap" and "fallback-on-disappear", driven end to end through a real
+// running app rather than only against a hand-built list in
+// `quadraui::focus`'s own unit tests.
+
+fn modal_focus_driver() -> TuiDriver<ModalFocusDemo> {
+    TuiDriver::new(ModalFocusDemo::new(), 60, 10)
+}
+
+#[test]
+fn modal_focus_demo_tab_cycles_through_the_three_rows_and_wraps() {
+    let mut driver = modal_focus_driver();
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Alpha"),
+        "{}",
+        driver.screen()
+    );
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Bravo"),
+        "{}",
+        driver.screen()
+    );
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Charlie"),
+        "{}",
+        driver.screen()
+    );
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Alpha"),
+        "Tab wraps from the last row back to the first:\n{}",
+        driver.screen()
+    );
+}
+
+/// The "modal trap" acceptance scenario: once the confirm dialog is
+/// open, Tab must never escape to a base-layer row even though those
+/// rows' own stops are still present in the same `FocusTree` — only
+/// `FocusTree::restrict`'s containment filter against the dialog's
+/// `ModalStack` bounds keeps cycling confined to its two buttons.
+#[test]
+fn modal_focus_demo_opening_the_dialog_traps_tab_cycling_to_its_own_buttons() {
+    let mut driver = modal_focus_driver();
+
+    // A dialog opening takes focus itself.
+    driver.type_char('m');
+    assert!(
+        driver.screen_contains("focus: Cancel"),
+        "opening the dialog moves focus into it:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Tab);
+    assert!(driver.screen_contains("focus: OK"), "{}", driver.screen());
+
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Cancel"),
+        "Tab wraps between the dialog's own two buttons:\n{}",
+        driver.screen()
+    );
+
+    // More Tabs than there are base rows: if trapping ever lapsed and
+    // let cycling fall through to the base layer, one of these would
+    // show a row's name instead of bouncing between the two buttons.
+    for _ in 0..5 {
+        driver.press_named(NamedKey::Tab);
+        assert!(
+            driver.screen_contains("focus: Cancel") || driver.screen_contains("focus: OK"),
+            "Tab escaped the open dialog to a base-layer row:\n{}",
+            driver.screen()
+        );
+    }
+}
+
+#[test]
+fn modal_focus_demo_closing_the_dialog_restores_row_cycling() {
+    let mut driver = modal_focus_driver();
+    driver.type_char('m');
+    assert!(
+        driver.screen_contains("focus: Cancel"),
+        "{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        !driver.screen_contains("[ Cancel ]"),
+        "the dialog's own chrome should be gone once it's closed:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Alpha"),
+        "Tab reaches the base rows again once the trap is lifted:\n{}",
+        driver.screen()
+    );
+}
+
+/// The "fallback-on-disappear" acceptance scenario: deleting the
+/// focused row removes its stop from the next `FocusTree::sync_tab_order`
+/// call along with it, so focus falls back to "nothing" — the
+/// documented contract — rather than a dangling address pointing at a
+/// row that no longer exists.
+#[test]
+fn modal_focus_demo_deleting_the_focused_row_falls_back_to_no_focus() {
+    let mut driver = modal_focus_driver();
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Alpha"),
+        "{}",
+        driver.screen()
+    );
+
+    driver.type_char('d');
+    assert!(
+        driver.screen_contains("focus: none"),
+        "the focused row's stop vanished, so focus falls back to none \
+         rather than a dangling address:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains("Alpha"),
+        "the deleted row's own text should no longer be painted:\n{}",
+        driver.screen()
+    );
+
+    // Recovery: Tab from "nothing focused" still lands on the first
+    // remaining row rather than getting stuck.
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("focus: Bravo"),
+        "{}",
+        driver.screen()
+    );
+}
+
 // ─── ModalOcclusionDemo: modal click-through guard ─────────────────────────
 //
 // `ModalOcclusionDemo` is the fixture behind
@@ -5455,14 +5303,13 @@ fn modal_occlusion_q_exits() {
     assert!(driver.exited());
 }
 
-// ─── ChatDemo: ChatController submit round-trip ─────────────────────────────
+// ─── ChatDemo: Chat submit round-trip ─────────────────────────────
 //
-// `ChatDemo` wraps a `ChatController`; typing goes through
-// `ChatController::handle`'s `Key::Char(c) if !ctrl && !alt` arm (character
-// insertion). `ChatDemo` opts into `submit_on_enter`, so plain
-// `Enter` submits — `Ctrl+S` remains a working alternative in both modes.
-// A missed `ChatDemo::sync_controller()` call or a dropped
-// `Reaction::Redraw` on `ChatControllerEvent::Submit` would leave the typed
+// `ChatDemo` owns a `Chat`; typing goes through the chat's shared
+// text-edit core (character insertion). `ChatDemo` opts into
+// `submit_on_enter`, so plain `Enter` submits — `Ctrl+S` remains a
+// working alternative in both modes. A dropped transcript push or a dropped
+// `Reaction::Redraw` on `ChatEvent::Submit` would leave the typed
 // text stuck in the input box and never reach the transcript — exactly
 // what this test would catch.
 
@@ -5500,9 +5347,9 @@ fn chat_typing_and_ctrl_s_submits_message_into_transcript() {
 // ─── ChatDemo: submit_on_enter, hint line, Send/Stop segment ────────────────
 //
 // `ChatDemo::new` opts into `set_submit_on_enter(true)` and a persistent
-// hint line via `set_hint`, and `ChatController::render` always paints the
+// hint line via `set_hint`, and `Chat`'s paint always paints the
 // Send/Stop segment when the row is wide enough. These drive the real
-// `ChatController::handle`/`render` path through those affordances.
+// `Chat`'s `Interactive::handle`/paint path through those affordances.
 
 #[test]
 fn chat_plain_enter_submits_when_submit_on_enter_is_set() {
@@ -5638,7 +5485,7 @@ fn chat_clicking_stop_segment_while_busy_cancels_the_reply() {
 
 // ─── ChatDemo: input soft-wrap + auto-grow ──────────────────────────────────
 //
-// `ChatController::build_text_input` pre-wraps to `TextInput::content_cols`,
+// `Chat`'s input layout pre-wraps to `TextInput::content_cols`,
 // so a long message's words all paint across multiple visual rows inside the
 // (now auto-grown) box, rather than scrolling horizontally off-screen.
 
@@ -5709,7 +5556,7 @@ fn chat_input_box_grows_taller_as_wrapped_row_count_increases() {
 
 // ─── ChatDemo: the "thinking" spinner schedules its own frames ─
 //
-// `ChatController` must call `Backend::request_frame_in` to animate the
+// `ChatDemo` must call `Backend::request_frame_in` to animate the
 // thinking spinner — without it, the spinner freezes on macOS/Windows (no
 // idle poll) and stutters at 250ms on TUI/GTK (coarse fallback ceiling).
 
@@ -5792,8 +5639,8 @@ fn chat_thinking_countdown_rearms_a_frame_per_tick_and_stops_when_the_reply_land
 
 // ─── ChatDemo: per-turn hit regions + collapsible turns ─────────────────────
 //
-// `ChatDemo::handle` wires `ChatControllerEvent::TurnClicked { row_in_turn: 0,
-// .. }` to `ChatController::toggle_turn_collapsed` (the demo's own choice —
+// `ChatDemo::handle` wires `ChatEvent::TurnClicked { row_in_turn: 0,
+// .. }` to `Chat::toggle_turn_collapsed` (the demo's own choice —
 // the controller never toggles this itself). These drive the real
 // click → handle → render path, exercising both the mouse (click the role
 // header) and keyboard (`Tab` to focus, `Enter` to toggle) affordances the
@@ -5804,7 +5651,7 @@ fn chat_click_turn_header_collapses_then_reexpands_via_click() {
     let mut driver = TuiDriver::new(ChatDemo::new(), 100, 30);
     // Two deliberate, separate single clicks on the same spot — without
     // this they'd fold into a `DoubleClick`, which
-    // `ChatController::handle` doesn't special-case for the transcript.
+    // `Chat`'s `Interactive::handle` doesn't special-case for the transcript.
     driver.set_double_click_folding(false);
 
     for c in "hello world".chars() {
@@ -5855,7 +5702,7 @@ fn chat_click_turn_header_collapses_then_reexpands_via_click() {
 
 #[test]
 fn chat_click_then_enter_toggles_the_same_turn_the_mouse_focused() {
-    // A click must move `ChatController::focused_turn` onto the clicked turn
+    // A click must move `Chat::focused_turn` onto the clicked turn
     // so a following `Enter` (no mouse involved) acts on it.
     let mut driver = TuiDriver::new(ChatDemo::new(), 100, 30);
 
@@ -5900,9 +5747,9 @@ fn chat_tab_then_enter_toggles_focused_turn_without_a_mouse() {
     assert!(driver.screen_contains("keyboard only"));
 
     // `Tab` from the input moves focus onto turn 0 (the just-submitted
-    // turn) — see `ChatController::focus_next_turn`'s cycle order.
-    // `ChatController::handle` reports this as `Consumed`, which
-    // `ChatDemo::handle` maps to `Reaction::Redraw`.
+    // turn) — see `Chat`'s Tab cycle order.
+    // The chat reports this as `ChatEvent::FocusedTurnChanged`, which
+    // `ChatDemo::handle` applies and answers with `Reaction::Redraw`.
     let reaction = driver.press_named(NamedKey::Tab);
     assert_eq!(reaction, Reaction::Redraw);
 
@@ -5978,10 +5825,10 @@ fn form_groups_click_toggle_flips_rendered_value() {
 
 // ─── FormScrollApp: keyboard editing of Form text fields ──────────────────
 //
-// `FormController::handle_inner` decodes `KeyPressed`/`CharTyped` for the
+// `Form`'s own `Interactive` decodes `KeyPressed`/`CharTyped` for the
 // focused field itself. `FormScrollApp::handle` (unlike `FormGroupsApp`
 // above) has no key-decoding arm of its own for its `name` field — every
-// assertion below exercises `fc.handle_cached` alone turning raw keystrokes
+// assertion below exercises `ScrolledForm::handle_event` alone turning raw keystrokes
 // into `FormEvent::TextInputChanged`/`TextInputCommitted`/`FocusChanged`,
 // proving "no app-side key plumbing is needed to edit a field".
 
@@ -6094,7 +5941,7 @@ fn form_scroll_typing_q_while_editing_name_does_not_quit() {
 // ─── FormVisibilityApp: declarative visible_when / enabled_when ───────────
 //
 // `FormVisibilityApp` declares its `FormVisibility` rules exactly once, in
-// `new()`; every assertion below exercises `FormController::set_form`
+// `new()`; every assertion below exercises `build_form`'s `apply_visibility`
 // re-evaluating those same rules against the latest `ship`/`agree` values
 // on each event — there is no app-side rebuild of the field list per
 // keystroke (see `quadraui::visibility`'s module doc).
@@ -6147,7 +5994,7 @@ fn form_visibility_agree_toggle_enables_submit_render_and_click_action() {
         .expect("Submit cell should be inside the screen")
         .fg;
 
-    // FormController's click routing emits FormEvent::ButtonClicked
+    // The form's click routing emits FormEvent::ButtonClicked
     // regardless of `disabled` (the same posture a disabled toolbar
     // button takes) — this pins that the *app* declines to honor it
     // while enabled_when (agree == true) is false.
@@ -6364,11 +6211,11 @@ fn form_control_width_content_sizes_to_its_own_value() {
     );
 }
 
-// ─── FormComboBoxApp: FieldKind::ComboBox routed through FormController ──────
+// ─── FormComboBoxApp: FieldKind::ComboBox hosted in a ScrolledForm ───────────
 //
-// `FormController` forwards every key straight into the embedded
+// The form forwards every key straight into the embedded
 // `ComboBox` and translates its `ComboBoxEvent` into one of the four
-// `FormEvent::ComboBox*` events (see `compose::form_controller`'s
+// `FormEvent::ComboBox*` events (see `primitives::form::contract`'s
 // "ComboBox fields" doc section). The app only *applies* those events —
 // these tests exercise that routing, and the app's own dropdown-overlay
 // paint, end to end through the real example and the TUI renderer.
@@ -6557,14 +6404,14 @@ fn form_combo_box_q_quits_only_when_the_dropdown_is_closed() {
     );
 }
 
-// ─── FormDropdownApp: FieldKind::Dropdown routed through FormController ─────
+// ─── FormDropdownApp: FieldKind::Dropdown hosted in a ScrolledForm ──────────
 //
 // Unlike `FieldKind::ComboBox`, a `Dropdown`'s popup is drawn by the TUI
 // backend itself (`draw_form`) the instant the field is focused — there's
 // no app-owned overlay-draw call, and no open/close toggle: `focused` is
 // the only visibility signal, and `Up`/`Down` live-commit `selected_idx`
 // via `FormEvent::DropdownChanged` on every keystroke (see
-// `compose::form_controller`'s "Dropdown fields" doc section).
+// `primitives::form::contract`'s "Dropdown fields" doc section).
 
 #[test]
 fn form_dropdown_shows_the_popup_for_the_initially_focused_field() {
@@ -6637,11 +6484,11 @@ fn form_dropdown_q_quits() {
     );
 }
 
-// ─── FormDatePickerApp: FieldKind::DatePicker routed through FormController ──
+// ─── FormDatePickerApp: FieldKind::DatePicker hosted in a ScrolledForm ───────
 //
-// `FormController::handle_cached` forwards arrow/page keys straight into the
+// The form forwards arrow/page keys straight into the
 // embedded `DatePicker`'s own `navigate` method (see
-// `compose::form_controller`'s "Date picker fields" doc section) rather than
+// `primitives::form::contract`'s "Date picker fields" doc section) rather than
 // decoding them itself — these tests exercise that routing end to end
 // through the real example app and TUI renderer.
 
@@ -6669,7 +6516,7 @@ fn form_date_picker_right_arrow_scrubs_the_focused_day_without_confirming() {
     assert!(
         after.contains("2024-03-16"),
         "Right should move the picker's in-flight focused day forward by \
-         one, rendered via FormController's date-edit overlay even though \
+         one, rendered via the FormState date-edit overlay even though \
          the app has not persisted anything yet:\n{after}"
     );
     assert!(
@@ -6932,7 +6779,7 @@ fn chart_grouped_bar_view_paints_series_side_by_side() {
 // ─── IndicatorsApp: toggling cancellable paints/clears '×' ─────────────────
 //
 // `IndicatorsApp::handle`'s `'c'` arm flips `self.cancellable`, which
-// `tui::progress::draw_progress` uses to decide whether to reserve a
+// the progress bar's cell painter uses to decide whether to reserve a
 // 3-cell cancel affordance and paint the '×' glyph into it. This is the
 // "toggle indicator state, assert symbol change" scenario named in the
 // issue — a dropped `cancellable` flag (or a cancel-bounds calc that never
@@ -6969,9 +6816,10 @@ fn indicators_toggling_cancellable_paints_and_clears_cancel_symbol() {
 
 // ─── ControlsApp: button/radio/switch focus, activation and clicks ────────
 //
-// `tui_controls` is the first example to exercise the `draw_button`,
-// `draw_radio_group` and `draw_switch` `Backend` trait methods together.
-// It stacks one button per `ButtonVariant` (Primary, Secondary, Danger,
+// `tui_controls` is the first example to exercise the `draw_button`
+// `Backend` trait method alongside `RadioGroup`'s and `Switch`'s own
+// widget-contract paint (`DrawsPrimitives::draw_primitive`). It stacks
+// one button per `ButtonVariant` (Primary, Secondary, Danger,
 // Warning, Icon) above the radio group and the switch, so Tab walks all
 // five buttons before it reaches the group. These tests drive the real
 // `ControlsApp` through Tab-focus, Space/Enter activation, arrow-key
@@ -7624,9 +7472,9 @@ fn tooltip_demo_key_t_toggles_the_title_independently_of_the_border() {
 
 // ─── AiTranscript: appended turn renders below prior turns ─────────────────
 //
-// `AiTranscript::send_next` (invoked on `ChatControllerEvent::Submit`)
+// `AiTranscript::send_next` (invoked on `ChatEvent::Submit`)
 // pushes a user turn followed by a markdown-rendered assistant turn onto
-// the `ChatController`'s transcript, on top of the seeded system greeting.
+// the `Chat`'s transcript, on top of the seeded system greeting.
 // This is the "append a turn, assert it renders below prior turns"
 // scenario named in the issue: the seeded greeting must still be present
 // (prior turns aren't clobbered) and the new turns' text must appear after
@@ -7634,7 +7482,7 @@ fn tooltip_demo_key_t_toggles_the_title_independently_of_the_border() {
 // `push_turn`/`push_turn_markdown` call that overwrote instead of
 // appended would leave this failing.
 //
-// `ChatController::handle_key`'s Ctrl+S arm is a no-op on an empty
+// `Chat`'s Ctrl+S submit is a no-op on an empty
 // `input_buf` (`ctrl_s_on_empty_input_ignored`, chat_controller.rs), even
 // though `AiTranscript::send_next` ignores the *typed* text and always
 // sends the next canned `EXCHANGES` entry — so a character has to be
@@ -7718,7 +7566,7 @@ fn text_input_backspacing_to_empty_restores_placeholder() {
 }
 
 /// folder_picker: `FolderPickerApp` flattens the whole
-/// directory tree up front (see `FolderPickerController::new`'s
+/// directory tree up front (see `FolderPicker::rooted_at`'s
 /// `collect_dir_entries` walk) rather than descending one level at a
 /// time, so "navigate down a directory" here means selecting a real
 /// subdirectory entry (not `.` or `..`) and confirming it — the picker
@@ -7800,9 +7648,9 @@ fn folder_picker_confirmed_status_survives_a_path_longer_than_the_screen() {
     );
 }
 
-// ─── FilePickerApp: compose::FilePickerController demo ─────────────────────
+// ─── FilePickerApp: compose::FilePicker demo ─────────────────────
 //
-// Drives `FilePickerController` directly — no `PlatformServices` involved
+// Drives `FilePicker` directly — no `PlatformServices` involved
 // — the same "app owns the controller, no backend branching" shape
 // `FolderPickerApp` above already has. See `tui_file_picker.rs`.
 
@@ -7862,7 +7710,7 @@ fn file_picker_app_save_mode_confirms_seeded_filename() {
 
 /// Open mode: `j`/`k` move the selection the same way `Down`/`Up` do,
 /// driven through the real example path (not just the controller's own
-/// unit tests) so the vim shortcuts unified with `FolderPickerController`
+/// unit tests) so the vim shortcuts unified with `FolderPicker`
 /// are pinned end to end.
 #[test]
 fn file_picker_app_open_mode_vim_keys_navigate_and_confirm() {
@@ -7916,9 +7764,9 @@ fn file_picker_app_save_mode_vim_chars_type_into_filename() {
     );
 }
 
-// ─── MessageDialogApp: compose::MessageDialogController demo ──
+// ─── MessageDialogApp: compose::MessageDialog demo ──
 //
-// Drives `MessageDialogController` directly — no `PlatformServices`
+// Drives `MessageDialog` directly — no `PlatformServices`
 // involved. See `tui_message_dialog_app.rs`.
 
 /// Enter with no navigation activates the default-focused button ("Save").
@@ -7939,7 +7787,7 @@ fn message_dialog_app_enter_resolves_default_button() {
 }
 
 /// Escape resolves to the cancel button ("Discard") even though it isn't
-/// the keyboard-focused one — `MessageDialogController`'s "there's always
+/// the keyboard-focused one — `MessageDialog`'s "there's always
 /// something to degrade to" contract.
 #[test]
 fn message_dialog_app_escape_resolves_cancel_button() {
@@ -7953,7 +7801,7 @@ fn message_dialog_app_escape_resolves_cancel_button() {
 }
 
 /// `MessageDialogButton::spec` (a `Danger` override on "Discard") carries
-/// through `MessageDialogController::new` into the `DialogButton` it
+/// through `MessageDialog::new` into the `DialogButton` it
 /// builds, and paints in `theme.error_fg` — the "Danger" intent colour —
 /// through the same bracket-chrome path a standalone `Button` uses.
 #[test]
@@ -8050,18 +7898,18 @@ fn multi_tree_tab_then_down_selects_a_row_in_the_newly_active_section() {
     );
 }
 
-// ─── SidebarRevealDemo: SidebarSystem::reveal ──────────────────────────────
+// ─── SidebarRevealDemo: Sidebar::reveal ────────────────────────────────────
 //
 // `DebugSidebar` above uses `ScrollMode::WholePanel`, where the rendered
 // viewport is driven by a single panel-level scroll offset, not each
-// section's own `TreeController::scroll_offset` — under that mode, even
+// section's own scroll offset — under that mode, even
 // *interactive* arrow-key nav never moves the screen, so it can't prove
 // anything about `reveal`. `SidebarRevealDemo` (`examples/common/
-// sidebar_reveal_demo.rs`) stays on `SidebarSystem`'s default
+// sidebar_reveal_demo.rs`) stays on `Sidebar`'s default
 // `PerSection` scroll mode instead, so `reveal`'s call to
-// `TreeController::scroll_to_visible` has a real, on-screen effect these
+// `TreeNavCore::scroll_to_visible` has a real, on-screen effect these
 // tests can read back off the rendered grid — not by inspecting
-// `scroll_offset` (see the `compose::sidebar_system::tests` module note
+// `scroll_offset` (see the `compose::sidebar::tests` module note
 // by the same name for the unit-level state-transition coverage).
 
 /// `reveal` scrolls a programmatically-selected, currently off-screen row
@@ -8091,7 +7939,7 @@ fn sidebar_reveal_scrolls_offscreen_row_into_view() {
 }
 
 /// `reveal` selects the target row, not just scrolls to it. Proven
-/// behaviorally: `TreeController::move_selection_by` treats "no selection yet"
+/// behaviorally: `TreeNavCore::move_selection_by` treats "no selection yet"
 /// specially — pressing Up with nothing selected jumps to the last row, not up
 /// by one. If `reveal` had only scrolled, Up afterward would land back there.
 /// It instead lands on the previous row, which is only possible if `reveal`
@@ -8152,7 +8000,7 @@ fn sidebar_reveal_expands_a_collapsed_section_then_scrolls() {
 
 /// Default chrome mode is `HeaderAndSearch`: the header text and the
 /// (empty-query) search placeholder are both visible, painted by one
-/// `draw_settings_chrome` call — exactly the "header + search" combination
+/// settings chrome paint — exactly the "header + search" combination
 /// this rung needs without hand-rolling per backend.
 #[test]
 fn sidebar_panel_body_starts_with_header_and_search_chrome() {
@@ -8209,7 +8057,7 @@ fn sidebar_panel_body_cycle_removes_chrome_and_shifts_body_up() {
 /// `c` twice lands on `Header`-only chrome: the title row stays, but the
 /// search row (and its placeholder) must not — proving the composer
 /// treats the two variants independently rather than always painting
-/// both rows [`crate::Backend::draw_settings_chrome`] can produce.
+/// both rows the settings chrome can produce.
 #[test]
 fn sidebar_panel_body_header_only_mode_has_no_search_row() {
     let mut driver = TuiDriver::new(SidebarPanelBodyDemo::new(), 60, 12);
@@ -8323,8 +8171,8 @@ fn data_table_flipping_sort_direction_reorders_visible_rows() {
 //
 // `tui_bottom_panel`'s real ShellApp is `BottomPanelDemo`, driven through
 // `driver_with_shell` so the full `ShellApp -> ShellAdapter -> dispatch_event`
-// path (including `BottomPanelController::handle_click_event`) is exercised —
-// not a hand-built `BottomPanelController` in isolation, which is already
+// path (including `BottomPanel::click`) is exercised — not a hand-built
+// `BottomPanel` in isolation, which is already
 // covered by `compose::bottom_panel`'s own unit tests.
 
 /// Locate a glyph within the (first) rendered row that contains `row_anchor`.
@@ -8474,7 +8322,7 @@ fn bottom_panel_closing_both_tabs_hides_the_panel() {
 // `BottomPanelDemo::config()` also registers one `BottomBand` (`band:status`)
 // via `ShellConfig::with_bottom_bands` — separate from the tabbed panel
 // above it. These tests exercise the real `ShellApp -> ShellAdapter ->
-// AppShell::layout` path so paint (the demo's `render_bottom_band` hook)
+// ShellView::shell_layout` path so paint (the demo's `render_bottom_band` hook)
 // and the runtime toggle (the demo's `s` keybinding, which drives
 // `ctx.shell_mut().set_bottom_band_visible`) agree with each other.
 
@@ -8582,6 +8430,55 @@ fn frame_demo_tab_key_cycles_active_tab_through_all_three() {
     );
 }
 
+/// Clicking a list row must resolve through `FrameDemo`'s own
+/// recomputed rects, not a cached hit-map.
+#[test]
+fn frame_demo_clicking_a_list_row_selects_it() {
+    let mut driver = TuiDriver::new(FrameDemo::new(), 120, 30);
+    let before = driver.screen();
+
+    let (x, y) = driver
+        .find("Services")
+        .unwrap_or_else(|| panic!("'Services' row not painted:\n{before}"));
+    driver.click(x, y);
+
+    let after = driver.screen();
+    assert_ne!(before, after, "clicking a row should change the screen");
+    assert!(
+        after.contains("hit:List(2)"),
+        "clicking 'Services' (row 2) should select it via the recomputed \
+         list rect:\n{after}"
+    );
+}
+
+/// Clicking the tab bar must resolve through the same recomputed
+/// `tab_rect`, switching the active tab.
+#[test]
+fn frame_demo_clicking_the_tab_bar_switches_tabs() {
+    let mut driver = TuiDriver::new(FrameDemo::new(), 120, 30);
+    let before = driver.screen();
+
+    let (x, y) = driver
+        .find("YAML")
+        .unwrap_or_else(|| panic!("tab bar not painted:\n{before}"));
+    driver.click(x, y);
+
+    let after = driver.screen();
+    assert_ne!(
+        before, after,
+        "clicking the tab bar should change the screen"
+    );
+    assert!(
+        after.contains("tab:1"),
+        "clicking the YAML tab should make it active via the recomputed \
+         tab rect:\n{after}"
+    );
+    assert!(
+        after.contains("hit:Tab(1)"),
+        "clicking the YAML tab should report hit:Tab(1):\n{after}"
+    );
+}
+
 // ─── HScrollEditor: horizontal scroll via key ──────────────────────────────
 
 #[test]
@@ -8622,7 +8519,7 @@ fn hscroll_dollar_key_scrolls_visible_window_to_line_end() {
     );
 }
 
-// ─── MenuBarApp: open / navigate / select via MenuSystem ───────────────────
+// ─── MenuBarApp: open / navigate / select via AppMenu ───────────────────
 
 #[test]
 fn menu_bar_alt_f_opens_file_dropdown() {
@@ -8770,12 +8667,61 @@ fn wide_tab_bar_demo_q_exits() {
     assert!(driver.exited(), "'q' should exit the wide tab bar demo");
 }
 
+/// The bar is pushed as a `Surface::Widget` and handed to the routing
+/// engine through `AppLogic::frame_tree`, so clicking the ASCII tab's own
+/// label must route a `TabBarEvent::TabActivated` back out as
+/// `UiEvent::TabBar` and move the readout onto that tab — no coordinate
+/// is hardcoded, the label is located with `find()`.
+#[test]
+fn wide_tab_bar_demo_clicking_a_tab_activates_it_through_the_routing_engine() {
+    let mut driver = TuiDriver::new(WideTabBarDemo::new(), 100, 10);
+    assert!(
+        driver.screen_contains("active: tab 0"),
+        "tab 0 starts active:\n{}",
+        driver.screen()
+    );
+
+    let (x, y) = driver.find("2: main.rs").expect("ASCII tab label visible");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("active: tab 1"),
+        "clicking the ASCII tab must activate it:\n{}",
+        driver.screen()
+    );
+}
+
+/// The same activation reached by keyboard: `TabBar::focus` is one focus
+/// stop for the whole bar, so a click first gives it keyboard focus, then
+/// `Right` moves `TabBarState::focused_index` onto tab 1 and `Enter`
+/// activates it — `TabBar`'s `Interactive::handle`, driven through the
+/// real `event -> handle -> render` path.
+#[test]
+fn wide_tab_bar_demo_right_then_enter_activates_the_next_tab() {
+    let mut driver = TuiDriver::new(WideTabBarDemo::new(), 100, 10);
+    let (x, y) = driver.find("1: 日本語.rs").expect("CJK tab label visible");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("active: tab 0"),
+        "clicking tab 0 keeps it active:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(quadraui::NamedKey::Right);
+    driver.press_named(quadraui::NamedKey::Enter);
+    assert!(
+        driver.screen_contains("active: tab 1"),
+        "Right + Enter must activate tab 1:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── TabIconsDemo: per-tab icon glyphs through the sidecar ─────────────────
 //
 // The icon sidecar's whole contract is geometric: a decorated tab must
 // reserve exactly the columns it paints, on both the paint path
-// (`draw_tab_bar_icons`) and its no-paint twin (`tab_bar_layout_icons`).
-// These drive the shipping `tui_tab_icons` example through both.
+// (`draw_dyn`) and its no-paint twin (`layout_primitive`). These drive
+// the shipping `tui_tab_icons` example through both.
 
 /// The demo's own tab bar id — `tab_center` needs it to resolve a
 /// specific tab's painted geometry (labels alone can't disambiguate).
@@ -8850,11 +8796,11 @@ fn tab_icons_demo_toggling_the_sidecar_shifts_labels_by_the_reservation() {
 
 #[test]
 fn tab_icons_demo_clicking_a_tab_close_glyph_closes_that_tab() {
-    // Round-trips paint → `tab_bar_layout_icons` → handle → re-render.
+    // Round-trips paint → `layout_primitive` → handle → re-render.
     // `tab_close_center` resolves tab 2's close-glyph geometry through the
     // icon-decorated layout, same as activation clicks do — three icon
     // reservations upstream have pushed this column past where an
-    // icon-blind `tab_bar_layout` would put it.
+    // icon-blind layout would put it.
     let mut driver = TuiDriver::new(TabIconsDemo::new(), 100, 10);
     assert!(
         driver.find_bounds("README.md").is_some(),
@@ -8879,6 +8825,26 @@ fn tab_icons_demo_clicking_a_tab_close_glyph_closes_that_tab() {
 }
 
 #[test]
+fn tab_icons_demo_hovering_an_inactive_tab_tints_it_until_the_pointer_leaves() {
+    let mut driver = TuiDriver::new(TabIconsDemo::new(), 100, 10);
+    let readme = driver
+        .find_bounds("README.md")
+        .expect("tab 2's label should be painted");
+    let bg = |d: &TuiDriver<TabIconsDemo>| {
+        d.style_at(readme.x as u16, readme.y as u16)
+            .expect("README.md cell")
+            .bg
+    };
+    let resting = bg(&driver);
+
+    driver.mouse_move(readme.x, readme.y);
+    assert_ne!(bg(&driver), resting, "a hovered tab paints its hover tint");
+
+    driver.mouse_move(0.0, 9.0);
+    assert_eq!(bg(&driver), resting, "moving off restores the resting fill");
+}
+
+#[test]
 fn tab_icons_demo_closing_the_active_tab_activates_the_next_one() {
     let mut driver = TuiDriver::new(TabIconsDemo::new(), 100, 10);
     // Tab 0 ("main.rs") starts active.
@@ -8894,6 +8860,9 @@ fn tab_icons_demo_closing_the_active_tab_activates_the_next_one() {
         .tab_close_center(&tab_icons_bar_id(), 0)
         .expect("tab 0 should have painted close-glyph geometry");
     driver.click(x, y);
+    // The pointer would otherwise rest on the tab that slid under it and
+    // paint it hovered; move it off the bar to read the resting colour.
+    driver.mouse_move(0.0, 9.0);
 
     assert!(
         driver.find_bounds("main.rs").is_none(),
@@ -8952,6 +8921,8 @@ fn tab_icons_demo_closing_a_middle_active_tab_activates_its_right_neighbour() {
         .tab_close_center(&bar_id, 1)
         .expect("tab 1 should have painted close-glyph geometry");
     driver.click(x, y);
+    // See the move-off in the test above.
+    driver.mouse_move(0.0, 9.0);
 
     assert!(
         driver.find_bounds("Cargo.toml").is_none(),
@@ -9060,8 +9031,7 @@ fn tab_icons_demo_q_exits() {
     assert!(driver.exited(), "'q' should exit the tab icons demo");
 }
 
-// ─── TabChromeDemo: active-tab bracket framing through
-//     Backend::draw_tab_bar_with_chrome ──────────────────────────────────
+// ─── TabChromeDemo: active-tab bracket framing through TabBar::chrome ───
 //
 // A consumer never has to bake `[`/`]` into `TabItem::label` to get bracket
 // framing around the close glyph; instead use the declarative chrome path.
@@ -9087,7 +9057,7 @@ fn tab_chrome_demo_active_tab_is_enclosed_in_brackets() {
 
 #[test]
 fn tab_chrome_demo_click_on_close_glyph_closes_not_activates() {
-    // Round-trips paint -> `tab_bar_layout_with_chrome` -> handle ->
+    // Round-trips paint -> `layout_primitive` -> handle ->
     // re-render, exactly like a real consumer's click routing. If the
     // close click were mis-resolved as a tab-body click, the hint bar
     // would say "activated main.rs" instead of "closed main.rs" — and
@@ -9183,7 +9153,7 @@ fn tab_chrome_demo_right_arrow_moves_focus_and_shows_it_in_reverse_video() {
 
 /// Clicking a tab suppresses the focus ring even though the click itself
 /// also moves keyboard focus onto the clicked tab — the acceptance list's
-/// "suppressed after a click", and [`quadraui::compose::FocusRing::set`]'s
+/// "suppressed after a click", and [`quadraui::FocusTree::set_focus`]'s
 /// documented convention. Compares against a driver that activates the
 /// same tab purely by clicking (no prior keyboard move at all): if the
 /// click truly suppresses the ring, the two end states must be visually
@@ -9236,8 +9206,8 @@ fn tab_chrome_demo_click_suppresses_focus_visible() {
     );
 }
 
-// ─── ActivityStyleDemo: VS-Code-style row fill through
-//     Backend::draw_activity_bar_with_style ───────────────────────────────
+// ─── ActivityStyleDemo: VS-Code-style row fill through the ActivityBar
+//     widget contract ──────────────────────────────────────────────────────
 //
 // `ActivityBarStyle::active_bg` pairs with `ActivityBar` as a sidecar to
 // avoid breaking exhaustive literals. These drive the shipping example
@@ -9249,7 +9219,7 @@ fn tab_chrome_demo_click_suppresses_focus_visible() {
 fn activity_style_demo_paints_no_accent_glyph() {
     // `active_accent` is `None` throughout this demo — the row fill is the
     // only active-item indicator. `'▎'` is the glyph
-    // `tui::activity_bar::draw_activity_bar_with_style` paints for a
+    // the ActivityBar cell painter paints for a
     // *set* `active_accent`, so its total absence here is the observable
     // proxy for "zero accent-line pixels" that a text-only driver can
     // assert (the actual fill colour is a cell-background test, covered
@@ -9409,10 +9379,9 @@ fn pressing_r_toggles_the_minimap_sizing_label() {
 // ─── ImageApp: Image primitive + MenuBar leading icon slot ────────────────
 //
 // TUI can't rasterise `examples/assets/quadra_logo.png`, so
-// `Backend::draw_image` paints the descriptor's `fallback_text` ("[Q]")
-// instead — this is the one driver test proving that fallback path (and
-// its `ImagePaintResult::Unsupported` contract) actually reaches the
-// screen, not just the unit tests in `tui::image::tests`. It also proves
+// the `Image` widget paints the descriptor's `fallback_text` ("[Q]")
+// instead — this is the one driver test proving that fallback path
+// actually reaches the screen, not just the widget's own cell tests. It also proves
 // the leading-icon-slot composition end to end: the menu items are
 // visible past the reserved icon width, and a click on the first item
 // still lands on it.
@@ -9480,7 +9449,7 @@ fn image_demo_q_exits() {
 // ─── CanvasApp: the `Canvas` primitive's custom gauge ─────────────────────
 //
 // `Canvas` degrades on TUI: `DrawOp::Rect`/`DrawOp::TextRun` ops reach the
-// screen end to end through `Backend::draw_canvas` and `Backend::canvas_layout`.
+// screen end to end through `draw_primitive` and `layout_primitive`.
 
 #[test]
 fn canvas_demo_paints_the_initial_gauge_label() {
@@ -9548,7 +9517,7 @@ fn canvas_demo_value_never_exceeds_100_or_drops_below_0() {
 }
 
 /// Clicking inside the gauge jumps straight to that position's value —
-/// the same `rect`/`Backend::canvas_layout` both `render` and this
+/// the same `rect`/`layout_primitive` both `render` and this
 /// handler build the canvas from, so paint and click-routing can never
 /// disagree (`examples/common/canvas_app.rs`'s own doc comment). The
 /// gauge spans `x` in `[1, 99)` at `y = 2` on a 100-wide viewport
@@ -9597,7 +9566,7 @@ fn canvas_demo_q_exits() {
 // DashedLine/StrokeRect/StyledTextRun) on a chart-style demo ───────────────
 //
 // Every new op degrades to the sub-cell braille grid on TUI; this just
-// proves the whole `Backend::draw_canvas` round trip reaches the screen
+// proves the whole `draw_primitive` round trip reaches the screen
 // end to end for the new descriptor shape, same as `CanvasApp` above does
 // for the original op set.
 
@@ -9647,11 +9616,138 @@ fn canvas_shapes_demo_escape_exits() {
     assert!(driver.exited(), "Escape should exit the canvas shapes demo");
 }
 
+// ─── CanvasRegionsDemo: `Canvas::regions`/`Canvas::focusable` ─────────────
+//
+// `examples/common/canvas_regions_demo.rs`'s module doc names the three
+// things these assertions prove end to end through
+// `layout_primitive`/`CanvasLayout::region_hit_test`: click-per-
+// region toggling, Tab-to-focus via a hand-rolled `AppLogic::tab_stops`,
+// and a key press reaching the focused canvas. On a 100x10 viewport
+// (`line_height() == 1.0` on TUI) the canvas rect is
+// `Rect::new(1.0, 2.0, 98.0, 3.0)`; region A spans absolute x in
+// `[1, 49)` and region B spans `[51, 99)`, both at `y` in `[2, 5)` — see
+// `CanvasRegionsDemo::canvas` for the exact math. Clicks below land well
+// inside each region, away from the shared boundary.
+
+fn canvas_regions_driver() -> TuiDriver<CanvasRegionsDemo> {
+    TuiDriver::new(CanvasRegionsDemo::new(), 100, 10)
+}
+
+#[test]
+fn canvas_regions_demo_starts_with_both_regions_off() {
+    let driver = canvas_regions_driver();
+    assert!(
+        driver.screen_contains("A:OFF") && driver.screen_contains("B:OFF"),
+        "both regions start untoggled:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("canvas: unfocused"),
+        "nothing has been Tab'd to yet:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn canvas_regions_demo_clicking_a_region_toggles_only_that_region() {
+    let mut driver = canvas_regions_driver();
+    driver.click(10.0, 3.0);
+    assert!(
+        driver.screen_contains("A:ON") && driver.screen_contains("B:OFF"),
+        "clicking inside region A must toggle only A:\n{}",
+        driver.screen()
+    );
+
+    driver.click(60.0, 3.0);
+    assert!(
+        driver.screen_contains("A:ON") && driver.screen_contains("B:ON"),
+        "clicking inside region B must toggle only B, leaving A alone:\n{}",
+        driver.screen()
+    );
+
+    // Clicking A again toggles it back off, independent of B.
+    driver.click(10.0, 3.0);
+    assert!(
+        driver.screen_contains("A:OFF") && driver.screen_contains("B:ON"),
+        "clicking A a second time toggles it back off:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn canvas_regions_demo_clicking_outside_both_regions_changes_nothing() {
+    let mut driver = canvas_regions_driver();
+    driver.click(50.0, 3.0); // the gap between A and B — `CanvasHit::Inside`.
+    driver.click(50.0, 8.0); // below the canvas entirely — `CanvasHit::Outside`.
+    assert!(
+        driver.screen_contains("A:OFF") && driver.screen_contains("B:OFF"),
+        "neither a gap click nor an outside click should toggle anything:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn canvas_regions_demo_tab_focuses_the_canvas() {
+    let mut driver = canvas_regions_driver();
+    driver.press_named(NamedKey::Tab);
+    assert!(
+        driver.screen_contains("canvas: focused"),
+        "Tab must deliver `UiEvent::FocusChanged(Some(canvas_id))`:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn canvas_regions_demo_key_without_focus_does_not_reach_the_canvas() {
+    // Before any Tab, `self.focused` is `None`, so Enter/Right must be
+    // ordinary unclaimed key presses — nothing in the canvas changes.
+    let mut driver = canvas_regions_driver();
+    driver.press_named(NamedKey::Right);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("A:OFF") && driver.screen_contains("B:OFF"),
+        "a key press must not reach the canvas until it is focused:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn canvas_regions_demo_arrow_and_enter_toggle_the_selected_region_once_focused() {
+    let mut driver = canvas_regions_driver();
+    driver.press_named(NamedKey::Tab); // focus the canvas.
+    assert!(
+        driver.screen_contains(">A:OFF"),
+        "region A is selected by default, marked with a leading '>':\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Right); // move the selection to B.
+    assert!(
+        driver.screen_contains(">B:OFF") && driver.screen_contains(" A:OFF"),
+        "Right must move the keyboard selection from A to B:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Enter); // toggle the now-selected region.
+    assert!(
+        driver.screen_contains(">B:ON") && driver.screen_contains(" A:OFF"),
+        "Enter must toggle B (the selected region), not A:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn canvas_regions_demo_q_exits() {
+    let mut driver = canvas_regions_driver();
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should exit the canvas regions demo");
+}
+
 // ─── FloatApp: placement, edge clamping, z-order, focus ───────────────────
 //
 // `examples/common/float_app.rs`'s module doc names exactly what each
 // assertion below proves end to end through `Backend::draw_float` +
-// `ModalStack::push_focusable`/`top_focusable` — not just that the
+// `ModalStack::push_with_focusable`/`top_focusable` — not just that the
 // `Float` primitive's own `layout()` resolves correctly in isolation
 // (covered by `primitives::float::tests`), but that a real app wired
 // through the TUI runner gets the same behaviour.
@@ -9839,22 +9935,141 @@ fn float_demo_clicking_the_hint_dismisses_it() {
 }
 
 #[test]
+fn float_demo_transparent_overlay_shows_the_command_rows_it_covers() {
+    let mut driver = TuiDriver::new(FloatApp::new(), 40, 9);
+    assert!(
+        driver.screen_contains("Duplicate"),
+        "the base list must start out visible:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('t');
+    assert!(
+        driver.screen_contains("overlay: transparent"),
+        "'t' should open the overlay banner in transparent mode:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Duplicate"),
+        "a transparent float paints no background fill, so the command \
+         row under the banner's interior must still be readable:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('t');
+    assert!(
+        driver.screen_contains("overlay: opaque"),
+        "a second 't' should switch the same banner to opaque:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains("Duplicate"),
+        "an opaque float fills its bounds, so the command row under the \
+         banner must be hidden — this is the half that proves the \
+         transparent assertion above is not vacuous:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('t');
+    assert!(
+        !driver.screen_contains("overlay:"),
+        "a third 't' should close the banner:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Duplicate"),
+        "closing the banner should restore the base list:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn float_demo_transparent_overlay_keeps_its_border_and_never_steals_focus() {
+    let mut driver = TuiDriver::new(FloatApp::new(), 40, 9);
+    driver.type_char('t');
+    let (label_x, label_y) = driver
+        .find("overlay: transparent")
+        .expect("the banner's label line must be painted");
+    // Transparent skips the fill, not the border: the box glyphs around
+    // the label are still there, one row above and one column left of
+    // the content the host painted into `content_bounds`.
+    assert!(
+        driver.screen_contains("┌") && driver.screen_contains("┘"),
+        "a transparent bordered float must still paint its border \
+         glyphs:\n{}",
+        driver.screen()
+    );
+    assert!(
+        label_y > 0.0 && label_x > 0.0,
+        "the label should sit inside the border inset, not at the \
+         float's own origin (label at {label_x},{label_y}):\n{}",
+        driver.screen()
+    );
+
+    // The banner is non-focusable — arrows still drive the base list.
+    driver.press_named(NamedKey::Down);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("last: Save"),
+        "the overlay banner must not steal the keyboard from the base \
+         list:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn float_demo_clicking_the_transparent_overlay_cycles_it_to_opaque() {
+    let mut driver = TuiDriver::new(FloatApp::new(), 40, 9);
+    driver.type_char('t');
+    let (x, y) = driver
+        .find("overlay: transparent")
+        .expect("the banner's label line must be painted");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("overlay: opaque"),
+        "clicking the banner should cycle it to opaque:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn float_demo_escape_closes_the_overlay_before_exiting() {
+    let mut driver = TuiDriver::new(FloatApp::new(), 40, 9);
+    driver.type_char('t');
+    driver.press_named(NamedKey::Escape);
+    assert!(
+        !driver.screen_contains("overlay:"),
+        "Escape should close the overlay banner:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.exited(),
+        "the overlay was open — Escape should have closed it, not exited"
+    );
+    driver.press_named(NamedKey::Escape);
+    assert!(
+        driver.exited(),
+        "with nothing open, Escape should exit the float demo"
+    );
+}
+
+#[test]
 fn float_demo_q_exits() {
     let mut driver = TuiDriver::new(FloatApp::new(), 40, 9);
     driver.type_char('q');
     assert!(driver.exited(), "'q' should exit the float demo");
 }
 
-// ─── WorkspaceDemo: `WorkspaceController` inside an AppShell panel ──────────
+// ─── WorkspaceDemo: a `Workspace` strip inside a ShellView panel ───────────
 //
 // An ordered set of opaque document ids with one active, rendered through
 // `TabBar` into the sidebar panel's content rect, with the active document's
 // body painted by the app into the main content area. These drive the shipping
 // example end-to-end through `driver_with_shell`, so the whole event →
-// ShellAdapter → WorkspaceController → render path is real.
+// ShellAdapter → frame-tree routing → `Workspace` → apply path is real.
 //
 // Tab targets come from `tab_center` / `tab_close_center` against the
-// controller's bar id — never hardcoded columns — because every tab paints
+// workspace's bar id — never hardcoded columns — because every tab paints
 // the same close glyph and `find()` cannot disambiguate them.
 
 fn workspace_bar_id() -> quadraui::WidgetId {
@@ -9866,7 +10081,7 @@ fn workspace_driver() -> TuiDriver<impl quadraui::AppLogic> {
 }
 
 /// Deliver `key` with Ctrl (and optionally Shift) held. `TuiDriver` has
-/// `ctrl_char` but no named-key equivalent, and `WorkspaceController`'s
+/// `ctrl_char` but no named-key equivalent, and the workspace's cycle
 /// bindings are all on named keys (Tab / PageUp / PageDown).
 fn press_ctrl_named<A: quadraui::AppLogic>(driver: &mut TuiDriver<A>, key: NamedKey, shift: bool) {
     driver.dispatch(UiEvent::KeyPressed {
@@ -10047,7 +10262,7 @@ fn workspace_demo_overflowing_strip_keeps_the_active_tab_visible() {
     // until the strip cannot show them all. The newly-opened document is
     // the active one, so it must be on screen on the *same* frame — the
     // scroll offset is resolved before the strip paints, not one frame
-    // late (see `WorkspaceController::render`).
+    // late (see `Workspace`'s `Primitive::layout`).
     let mut driver = workspace_driver();
     for _ in 0..workspace_demo::BACKLOG.len() {
         driver.type_char('o');
@@ -10099,7 +10314,7 @@ fn workspace_demo_q_exits() {
 //
 // `p` opens the next backlog document as the workspace's single preview;
 // `m` promotes the active document explicitly. These drive the same
-// `WorkspaceController` through the shipping example, end to end.
+// `Workspace` through the shipping example, end to end.
 
 #[test]
 fn workspace_demo_p_opens_a_preview_tab_that_paints_italic() {
@@ -10196,7 +10411,7 @@ fn workspace_demo_clicking_the_preview_tab_promotes_it() {
     assert!(
         driver.screen_contains("promoted doc:delta"),
         "selecting the preview tab promotes it — the deliberate VS Code \
-         divergence documented on WorkspaceController:\n{}",
+         divergence documented on `compose::workspace`:\n{}",
         driver.screen()
     );
     let label_after = driver
@@ -10260,6 +10475,41 @@ fn workspace_demo_middle_click_closes_a_tab_without_activating_it() {
         !driver.screen_contains("beta×"),
         "the closed document's tab is gone from the strip (the hint bar's \
          \"closed doc:beta\" text still legitimately contains \"beta\"):\n{}",
+        driver.screen()
+    );
+}
+
+/// The demo's strip paints through the widget contract, so the bar lands
+/// in the frame's painted-layout record — the generic geometry a binding
+/// layer reads, not a per-backend tab-bar cache. Asserts the record
+/// agrees with what the driver clicks: the bar is what sits under tab 1's
+/// center, and the sub-part there is tab 1's body (its close button one
+/// glyph over, not the body).
+#[test]
+fn workspace_demo_strip_lands_in_the_painted_layout_record() {
+    let driver = workspace_driver();
+    let bar = workspace_bar_id();
+
+    let (x, y) = driver
+        .tab_center(&bar, 1)
+        .expect("tab 1 should have painted geometry");
+    assert_eq!(
+        quadraui::primitive::painted_hit(x, y)
+            .map(|(id, sub)| (id, sub.and_then(TabBarSubPart::from_sub_target))),
+        Some((bar, Some(TabBarSubPart::Tab(1)))),
+        "the record resolves the demo's own strip, and tab 1's body under \
+         its center:\n{}",
+        driver.screen()
+    );
+
+    let (cx, cy) = driver
+        .tab_close_center(&bar, 1)
+        .expect("tab 1 should paint a close glyph");
+    assert_eq!(
+        quadraui::primitive::painted_hit(cx, cy)
+            .map(|(id, sub)| (id, sub.and_then(TabBarSubPart::from_sub_target))),
+        Some((bar, Some(TabBarSubPart::TabClose(1)))),
+        "and the close glyph resolves to the close sub-part:\n{}",
         driver.screen()
     );
 }
@@ -10346,26 +10596,18 @@ fn focus_demo_tab_moves_the_rendered_ring_through_the_screen_layout_order() {
         driver.screen()
     );
 
-    // Stop 3: the status bar — last in reading order (largest y).
-    driver.press_named(NamedKey::Tab);
-    let status = ring_corner(&driver);
-    assert!(
-        status.1 > left.1,
-        "ring moved down to the status bar: {left:?} -> {status:?}\n{}",
-        driver.screen()
-    );
-    assert!(
-        driver.screen_contains(&format!("focus: {STATUS_ID}")),
-        "{}",
-        driver.screen()
-    );
-
-    // Wrap-around: back to stop 1, at the exact same cell it started on.
+    // Wrap-around: the status bar takes no keyboard focus, so Tab goes
+    // straight back to stop 1, at the exact same cell it started on.
     driver.press_named(NamedKey::Tab);
     assert_eq!(
         ring_corner(&driver),
         left,
         "Tab wraps from the last stop back to the first:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains(&format!("focus: {STATUS_ID}")),
+        "the status bar is never a tab stop:\n{}",
         driver.screen()
     );
 }
@@ -10374,23 +10616,10 @@ fn focus_demo_tab_moves_the_rendered_ring_through_the_screen_layout_order() {
 fn focus_demo_shift_tab_walks_the_ring_backwards() {
     let mut driver = focus_driver();
 
-    // From "nothing focused", Shift+Tab lands on the *last* stop.
-    shift_tab(&mut driver);
-    let status = ring_corner(&driver);
-    assert!(
-        driver.screen_contains(&format!("focus: {STATUS_ID}")),
-        "{}",
-        driver.screen()
-    );
-
+    // From "nothing focused", Shift+Tab lands on the *last* stop — the
+    // right list, since the status bar takes no keyboard focus.
     shift_tab(&mut driver);
     let right = ring_corner(&driver);
-    assert!(
-        right.1 < status.1,
-        "Shift+Tab retreated from the status bar up to the right list: \
-         {status:?} -> {right:?}\n{}",
-        driver.screen()
-    );
     assert!(
         driver.screen_contains(&format!("focus: {RIGHT_ID}")),
         "{}",
@@ -10434,6 +10663,363 @@ fn focus_demo_ring_overlays_without_erasing_the_focused_widget() {
     assert!(
         driver.screen_contains(&format!("focus: {RIGHT_ID}")),
         "{}",
+        driver.screen()
+    );
+}
+
+// ─── Three Surface::Widgets, one declaring FocusSpec::Children ────────────
+
+/// A minimal `AppLogic` + two local `Interactive` widgets, built only to
+/// drive `ScreenLayout::tab_stops()`/the runner's shared Tab-cycle through
+/// three `Surface::Widget` entries built from widgets defined outside the
+/// crate, complementing `FocusDemo` above, whose stops are all built-in
+/// widgets.
+mod three_widget_focus_demo {
+    use quadraui::interactive::SubTarget;
+    use quadraui::{
+        A11yInfo, A11yPrimitive, AppLogic, Backend, Color, EventCx, FocusSpec, FocusStop, Handled,
+        Interactive, Key, LayoutCtx, Never, PaintSurface, Primitive, Reaction, Rect, ScreenLayout,
+        Surface, UiEvent, WidgetId,
+    };
+    use std::cell::RefCell;
+
+    /// The three `Surface::Widget` entries both [`AppLogic::render`] and
+    /// [`AppLogic::frame_tree`] need — a fresh [`ScreenLayout`] each call,
+    /// since [`ScreenLayout::into_frame_tree`] consumes it.
+    fn build_frame() -> ScreenLayout {
+        let mut frame = ScreenLayout::new();
+        frame.push(Surface::Widget {
+            rect: Rect::new(0.0, 0.0, 15.0, 1.0),
+            widget: Box::new(LabelWidget {
+                id: WidgetId::new("widget-a"),
+                label: "widget-a",
+            }),
+        });
+        frame.push(Surface::Widget {
+            rect: Rect::new(0.0, 1.0, 15.0, 1.0),
+            widget: Box::new(ChildrenWidget {
+                id: WidgetId::new("widget-children"),
+                label: "widget-children",
+            }),
+        });
+        frame.push(Surface::Widget {
+            rect: Rect::new(0.0, 2.0, 15.0, 1.0),
+            widget: Box::new(LabelWidget {
+                id: WidgetId::new("widget-b"),
+                label: "widget-b",
+            }),
+        });
+        frame
+    }
+
+    /// A single-stop `Surface::Widget`: paints its own label and declares
+    /// `FocusSpec::Stop`.
+    #[derive(Debug, Clone)]
+    pub struct LabelWidget {
+        pub id: WidgetId,
+        pub label: &'static str,
+    }
+
+    impl A11yPrimitive for LabelWidget {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for LabelWidget {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(&self, layout: &Rect, surface: &mut dyn PaintSurface, _env: &quadraui::PaintEnv) {
+            surface.surface_draw_text_run(*layout, self.label, Color::rgb(255, 255, 255));
+        }
+    }
+
+    impl Interactive for LabelWidget {
+        type State = ();
+        type Action = Never;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            _state: &mut (),
+            _event: &quadraui::interactive::RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<Never> {
+            Handled::Ignored
+        }
+    }
+
+    /// A composite `Surface::Widget` declaring two children via
+    /// `FocusSpec::Children`. [`ScreenLayout::tab_stops`] must still report
+    /// it as exactly one stop (see `frame.rs`'s own
+    /// `widget_tab_stops_collapses_focus_spec_children_to_one_stop`), and
+    /// here that has to hold up through the real runner pipeline, not just
+    /// a direct `ScreenLayout` call.
+    #[derive(Debug, Clone)]
+    pub struct ChildrenWidget {
+        pub id: WidgetId,
+        pub label: &'static str,
+    }
+
+    impl A11yPrimitive for ChildrenWidget {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for ChildrenWidget {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(&self, layout: &Rect, surface: &mut dyn PaintSurface, _env: &quadraui::PaintEnv) {
+            surface.surface_draw_text_run(*layout, self.label, Color::rgb(255, 255, 255));
+        }
+    }
+
+    impl Interactive for ChildrenWidget {
+        type State = ();
+        type Action = Never;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Children(vec![
+                FocusStop { sub: SubTarget(0) },
+                FocusStop { sub: SubTarget(1) },
+            ])
+        }
+
+        fn handle(
+            &self,
+            _state: &mut (),
+            _event: &quadraui::interactive::RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<Never> {
+            Handled::Ignored
+        }
+    }
+
+    /// Three `Surface::Widget`s stacked in one column, the middle one
+    /// declaring `FocusSpec::Children`. The tab order is derived from
+    /// `ScreenLayout::tab_stops()` and cached at paint time, the same
+    /// `AppLogic::extra_tab_stops` convention `examples/common/focus_demo.rs`
+    /// documents.
+    pub struct ThreeWidgetFocusDemo {
+        cached_tab_stops: RefCell<Vec<(WidgetId, Rect)>>,
+    }
+
+    impl ThreeWidgetFocusDemo {
+        pub fn new() -> Self {
+            Self {
+                cached_tab_stops: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AppLogic for ThreeWidgetFocusDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let frame = build_frame();
+            *self.cached_tab_stops.borrow_mut() = frame.tab_stops();
+            frame.draw(backend);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.cached_tab_stops.borrow().clone()
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed {
+                    key: Key::Char('q'),
+                    ..
+                } => Reaction::Exit,
+                _ => Reaction::Continue,
+            }
+        }
+    }
+
+    /// A single `Surface::Widget`, with both
+    /// [`AppLogic::extra_tab_stops`] (so Tab reaches it) and
+    /// [`AppLogic::frame_tree`] (so a `MouseDown` hit-tests it through the
+    /// shared widget-contract routing engine's click-to-focus step) —
+    /// `tab_cycled_focus_reaches_the_widget_on_the_next_key` in
+    /// `runtime.rs` is the one-stop case this combination is already
+    /// known sound for; [`ThreeWidgetFocusDemo`] above only needs the
+    /// former.
+    #[derive(Default)]
+    pub struct SingleWidgetFocusDemo;
+
+    impl SingleWidgetFocusDemo {
+        pub fn new() -> Self {
+            Self
+        }
+
+        fn widget_rect() -> Rect {
+            Rect::new(0.0, 0.0, 15.0, 1.0)
+        }
+
+        fn widget_id() -> WidgetId {
+            WidgetId::new("widget-a")
+        }
+    }
+
+    impl AppLogic for SingleWidgetFocusDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let mut frame = ScreenLayout::new();
+            frame.push(Surface::Widget {
+                rect: Self::widget_rect(),
+                widget: Box::new(LabelWidget {
+                    id: Self::widget_id(),
+                    label: "widget-a",
+                }),
+            });
+            frame.draw(backend);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            vec![(Self::widget_id(), Self::widget_rect())]
+        }
+
+        fn frame_tree(&self, _area: ()) -> quadraui::FrameTree {
+            let mut frame = ScreenLayout::new();
+            frame.push(Surface::Widget {
+                rect: Self::widget_rect(),
+                widget: Box::new(LabelWidget {
+                    id: Self::widget_id(),
+                    label: "widget-a",
+                }),
+            });
+            frame.into_frame_tree()
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed {
+                    key: Key::Char('q'),
+                    ..
+                } => Reaction::Exit,
+                _ => Reaction::Continue,
+            }
+        }
+    }
+}
+
+use three_widget_focus_demo::{SingleWidgetFocusDemo, ThreeWidgetFocusDemo};
+
+fn three_widget_focus_driver() -> TuiDriver<ThreeWidgetFocusDemo> {
+    TuiDriver::new(ThreeWidgetFocusDemo::new(), 20, 4)
+}
+
+fn single_widget_focus_driver() -> TuiDriver<SingleWidgetFocusDemo> {
+    TuiDriver::new(SingleWidgetFocusDemo::new(), 20, 4)
+}
+
+/// Tab order across three `Surface::Widget`s, the middle one declaring
+/// `FocusSpec::Children` — the runner-owned `FocusTree` must step onto it
+/// as exactly one stop (not one per declared child) and leave it again on
+/// the very next Tab, driven through the real `event -> handle -> render`
+/// pipeline rather than calling `FocusTree` directly.
+#[test]
+fn three_surface_widgets_tab_order_steps_past_the_children_widget_as_one_stop() {
+    let mut driver = three_widget_focus_driver();
+    assert_eq!(driver.backend().focus_tree().focused_id(), None);
+
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-a")),
+        "Tab must reach the first widget:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-children")),
+        "Tab must reach the Children widget as a single stop:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-b")),
+        "Tab must leave the Children widget on the very next press:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-a")),
+        "Tab must wrap back to the first widget:\n{}",
+        driver.screen()
+    );
+}
+
+/// `is_focus_visible` on the runner-owned `FocusTree`, driven through the
+/// real `event -> handle -> render` pipeline rather than calling
+/// `FocusTree` directly: a keyboard `Tab` lands on a widget with the ring
+/// visible, and a subsequent `MouseDown` landing on that same widget's
+/// rect (`route_widget_pointer_down`'s generic click-to-focus) clears it,
+/// matching the VS Code convention [`FocusTree::set_focus`] documents.
+#[test]
+fn tab_shows_the_focus_ring_and_a_click_on_the_focused_widget_hides_it() {
+    let mut driver = single_widget_focus_driver();
+    assert!(
+        !driver.backend().focus_tree().is_focus_visible(),
+        "nothing focused yet, so the ring isn't visible:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-a")),
+        "Tab must reach the first widget:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.backend().focus_tree().is_focus_visible(),
+        "a keyboard Tab marks the ring focus-visible:\n{}",
+        driver.screen()
+    );
+
+    // widget-a's rect is `Rect::new(0.0, 0.0, 15.0, 1.0)`; click inside it.
+    driver.click(1.0, 0.0);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-a")),
+        "the click landed on the already-focused widget, so focus stays put:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.backend().focus_tree().is_focus_visible(),
+        "a mouse click hides the ring even though focus didn't move:\n{}",
         driver.screen()
     );
 }
@@ -10663,7 +11249,7 @@ fn context_menu_style_demo_submenu_opens_on_hover_and_activates_leaf() {
 
 /// Near the viewport's right edge the child popup has no room to pull
 /// right, so it flips to the parent's left edge instead — the same
-/// `ContextMenuLayout::submenu_anchor` rule `MenuSystem`'s menu-bar
+/// `ContextMenuLayout::submenu_anchor` rule `AppMenu`'s menu-bar
 /// submenus use.
 #[test]
 fn context_menu_style_demo_submenu_flips_left_near_right_edge() {
@@ -10811,15 +11397,12 @@ fn status_bar_priority_demo_pressing_q_exits() {
     assert!(driver.exited(), "'q' should make the app exit");
 }
 
-// ─── flex-layout rewire: packing must stay identical with and without `layout` ─
+// ─── 1D packing ────────────────────────────────────────────────────────────
 //
-// `AppShell`, `Form` and `Toolbar` each route their 1D position arithmetic
-// through `crate::flex::pack_1d` when the `layout` feature is enabled, and
-// through the original hand-rolled arithmetic when it is not. The three
-// tests below assert the *packing* each primitive is responsible for —
-// item order, adjacency, cumulative row offsets, band carve — in terms the
-// screen reveals, so running this file with `--features tui` and with
-// `--features tui,layout` must produce the same verdict.
+// `ShellView`, `Form` and `Toolbar` each pack their items along one axis.
+// The three tests below assert the *packing* each primitive is responsible
+// for — item order, adjacency, cumulative row offsets, band carve — in
+// terms the screen reveals.
 //
 // They are deliberately written against painted text and relative offsets
 // (`find_bounds` deltas, the column a divider lands on) rather than a
@@ -10999,7 +11582,8 @@ fn form_fields_stack_and_group_items_pack() {
 /// Right-clicking low in a short terminal makes the context menu clamp
 /// against the top of its surface. The menu's box border is painted one
 /// cell *outside* the item region, so the surface the layout is anchored
-/// in has to reserve room for it (`Backend::context_menu_viewport`) —
+/// in has to reserve room for it (the widget contract's border-inset
+/// viewport) —
 /// otherwise the first entry lands on row 0 and the top border has
 /// nowhere to go.
 #[test]
@@ -11302,4 +11886,1305 @@ fn form_spacing_row_align_end_pushes_the_button_row_to_the_padded_right_edge() {
         "Cancel should still sit to the left of OK:\n{}",
         driver.screen()
     );
+}
+
+// ─── GridApp: 2x3 dashboard via resolve_grid_tracks ─────────────────────────
+
+#[test]
+fn grid_initial_screen_paints_all_six_tiles_and_hint() {
+    let driver = TuiDriver::new(GridApp::new(), 100, 24);
+    let screen = driver.screen();
+    for label in [
+        "CPU 42%",
+        "Memory 61%",
+        "Disk 78%",
+        "Network 12%",
+        "Requests 230/s",
+        "Errors 3",
+    ] {
+        assert!(driver.screen_contains(label), "tile:\n{screen}");
+    }
+    assert!(driver.screen_contains("Enter=activate"), "hint:\n{screen}");
+}
+
+#[test]
+fn grid_tiles_tile_into_two_rows_of_three_columns_with_no_hardcoded_coordinates() {
+    // Every assertion below is relative to another tile's own painted
+    // position — never a literal row/column number — so this proves the
+    // `resolve_grid_tracks` arrangement itself, not a coincidence of one
+    // particular viewport size.
+    let driver = TuiDriver::new(GridApp::new(), 100, 24);
+    let screen = driver.screen();
+    let bounds = |needle: &str| {
+        driver
+            .find_bounds(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not painted:\n{screen}"))
+    };
+
+    let cpu = bounds("CPU 42%");
+    let memory = bounds("Memory 61%");
+    let disk = bounds("Disk 78%");
+    let network = bounds("Network 12%");
+    let requests = bounds("Requests 230/s");
+    let errors = bounds("Errors 3");
+
+    // Row 0 (CPU/Memory/Disk) shares one y, left-to-right in that order;
+    // row 1 (Network/Requests/Errors) shares a different, lower y, in
+    // the same left-to-right order.
+    assert_eq!(cpu.y, memory.y, "row 0 should share one y:\n{screen}");
+    assert_eq!(memory.y, disk.y, "row 0 should share one y:\n{screen}");
+    assert_eq!(network.y, requests.y, "row 1 should share one y:\n{screen}");
+    assert_eq!(requests.y, errors.y, "row 1 should share one y:\n{screen}");
+    assert!(
+        cpu.y < network.y,
+        "row 0 should paint above row 1:\n{screen}"
+    );
+    assert!(
+        cpu.x < memory.x && memory.x < disk.x,
+        "row 0 should run left-to-right CPU, Memory, Disk:\n{screen}"
+    );
+    assert!(
+        network.x < requests.x && requests.x < errors.x,
+        "row 1 should run left-to-right Network, Requests, Errors:\n{screen}"
+    );
+
+    // Each column's left edge lines up across both rows — the whole
+    // point of `resolve_grid_tracks` resolving columns independently of
+    // rows.
+    assert_eq!(cpu.x, network.x, "column 0 should line up:\n{screen}");
+    assert_eq!(memory.x, requests.x, "column 1 should line up:\n{screen}");
+    assert_eq!(disk.x, errors.x, "column 2 should line up:\n{screen}");
+
+    // All three columns are an equal-weight `GridTrack::Weight(1.0)`, so
+    // the pitch between adjacent column left edges should match within a
+    // cell (TUI snaps fractional column widths to whole cells, so a
+    // 100-wide viewport split three ways can be off by one) — catches a
+    // track-math regression that a plain left-to-right ordering
+    // assertion would not.
+    let pitch_a = memory.x - cpu.x;
+    let pitch_b = disk.x - memory.x;
+    assert!(
+        (pitch_a - pitch_b).abs() <= 1.0,
+        "equal-weight columns should have near-equal pitch (got {pitch_a} vs {pitch_b}):\n{screen}"
+    );
+}
+
+#[test]
+fn grid_pressing_left_at_col0_and_up_at_row0_do_not_wrap() {
+    // The focused tile starts at index 0 (row 0, col 0): `Left`/`Up`
+    // there must clamp in place, not wrap to the opposite edge.
+    let mut driver = TuiDriver::new(GridApp::new(), 100, 24);
+    driver.press_named(NamedKey::Left);
+    driver.press_named(NamedKey::Up);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("Activated CPU 42%"),
+        "Left/Up at the top-left tile should clamp, not wrap, leaving CPU focused:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn grid_pressing_right_at_last_column_does_not_wrap_to_next_row() {
+    // Index 2 (row 0, col 2, the last column) must clamp `Right` in
+    // place rather than wrapping into row 1's first column.
+    let mut driver = TuiDriver::new(GridApp::new(), 100, 24);
+    driver.press_named(NamedKey::Right);
+    driver.press_named(NamedKey::Right);
+    driver.press_named(NamedKey::Right);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("Activated Disk 78%"),
+        "Right should clamp at the last column, not wrap to the next row:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn grid_pressing_right_then_enter_activates_the_second_tile() {
+    let mut driver = TuiDriver::new(GridApp::new(), 100, 24);
+    driver.press_named(NamedKey::Right);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("Activated Memory 61%"),
+        "Right then Enter should activate the Memory tile:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn grid_pressing_down_then_enter_activates_the_fourth_tile() {
+    let mut driver = TuiDriver::new(GridApp::new(), 100, 24);
+    driver.press_named(NamedKey::Down);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("Activated Network 12%"),
+        "Down then Enter should activate the Network tile (row 1, same column):\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn grid_clicking_a_tile_focuses_and_activates_it() {
+    let mut driver = TuiDriver::new(GridApp::new(), 100, 24);
+    let before = driver.screen();
+    let (x, y) = driver
+        .find("Errors 3")
+        .unwrap_or_else(|| panic!("Errors tile not painted:\n{before}"));
+    driver.click(x, y);
+    let after = driver.screen();
+    assert_ne!(before, after, "clicking a tile should change the screen");
+    assert!(
+        after.contains("Activated Errors 3"),
+        "clicking the Errors tile should activate it:\n{after}"
+    );
+}
+
+#[test]
+fn grid_pressing_q_exits() {
+    let mut driver = TuiDriver::new(GridApp::new(), 100, 24);
+    assert!(!driver.exited());
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should make the app exit");
+}
+
+// ── tui_cell_grid: CellGrid ─────────────────────────────────
+
+/// Shift held on its own — `CellGrid::handle` reads it to extend the
+/// selection rather than move the cursor.
+fn shift_only() -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    }
+}
+
+fn ctrl_only() -> Modifiers {
+    Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    }
+}
+
+fn press_with(driver: &mut TuiDriver<CellGridDemo>, key: NamedKey, modifiers: Modifiers) {
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Named(key),
+        modifiers,
+        repeat: false,
+    });
+}
+
+#[test]
+fn cell_grid_initial_screen_shows_the_frozen_header_row_and_region_column() {
+    let driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Region"),
+        "frozen corner cell should name the frozen column:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Q1 2024"),
+        "frozen header row should paint its metric names:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("North 1"),
+        "first body row's frozen region cell should be visible:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Sel A1 (1 cell)"),
+        "status bar should report the initial single-cell cursor in A1 notation:\n{screen}"
+    );
+}
+
+/// The demo's sheet opts into both of `CellGrid`'s visual aids, so its
+/// body paints `│` column separators at the visible column boundaries
+/// and tints alternating body rows — neither of which may cost a cell
+/// its own text.
+#[test]
+fn cell_grid_demo_paints_column_separators_and_zebra_striped_body_rows() {
+    let driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    let screen = driver.screen();
+
+    // "North 1" is the first body row (absolute row 1, striped);
+    // "South 2" is the next one down (absolute row 2, plain).
+    let (_, striped_y) = driver
+        .find("North 1")
+        .unwrap_or_else(|| panic!("first body row is visible:\n{screen}"));
+    let (_, plain_y) = driver
+        .find("South 2")
+        .unwrap_or_else(|| panic!("second body row is visible:\n{screen}"));
+    // A scrolled body column, located by its own frozen header label
+    // rather than a hardcoded x.
+    let (col_x, _) = driver
+        .find("Q1 2024")
+        .unwrap_or_else(|| panic!("the first scrolled column's header is visible:\n{screen}"));
+
+    let dividers = |y: f32| {
+        driver
+            .styled_row(y as u16)
+            .into_iter()
+            .filter(|(ch, _)| *ch == '│')
+            .count()
+    };
+    assert!(
+        dividers(striped_y) >= 3,
+        "a body row should carry the frozen-pane divider plus a separator per visible column, \
+         got {}:\n{screen}",
+        dividers(striped_y)
+    );
+    assert!(
+        dividers(plain_y) >= 3,
+        "every body row carries the separators, not just the striped ones:\n{screen}"
+    );
+
+    let bg_at = |x: f32, y: f32| {
+        driver
+            .style_at(x as u16, y as u16)
+            .expect("probed cell is on screen")
+            .bg
+    };
+    assert_ne!(
+        bg_at(col_x, striped_y),
+        bg_at(col_x, plain_y),
+        "an odd body row should carry a zebra tint the even row below it does not:\n{screen}"
+    );
+
+    // The separators narrow the text, never swallow it: the body row's
+    // own value still reads in full.
+    assert!(
+        driver.screen_contains("$321"),
+        "body row 1's first scrolled cell should still paint its whole value:\n{screen}"
+    );
+}
+
+#[test]
+fn cell_grid_arrows_move_the_cursor_and_shift_arrows_extend_the_range() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    press_with(&mut driver, NamedKey::Down, Modifiers::default());
+    press_with(&mut driver, NamedKey::Right, Modifiers::default());
+    let moved = driver.screen();
+    assert!(
+        moved.contains("Sel B2 (1 cell, sum 321)"),
+        "Down then Right should leave a single-cell cursor at B2:\n{moved}"
+    );
+
+    press_with(&mut driver, NamedKey::Down, shift_only());
+    press_with(&mut driver, NamedKey::Right, shift_only());
+    let extended = driver.screen();
+    assert!(
+        extended.contains("Sel B2:C3 (4 cells, sum 1926)"),
+        "Shift+Down then Shift+Right should extend B2 into the 2x2 range B2:C3, and the \
+         status bar should sum its 4 numeric cells (321 + 342 + 621 + 642):\n{extended}"
+    );
+}
+
+#[test]
+fn cell_grid_tab_and_enter_walk_the_row_and_column_without_extending() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    press_with(&mut driver, NamedKey::Tab, Modifiers::default());
+    press_with(&mut driver, NamedKey::Enter, Modifiers::default());
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Sel B2 (1 cell, sum 321)"),
+        "Tab then Enter should walk one column right and one row down, to B2:\n{screen}"
+    );
+}
+
+#[test]
+fn cell_grid_clicking_a_column_letter_selects_that_whole_column() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    let before = driver.screen();
+    let (x, y) = driver
+        .find("Q2 2024")
+        .unwrap_or_else(|| panic!("second metric column's header cell not painted:\n{before}"));
+    // The column-letter strip is the row above the frozen header row the
+    // cell text lands on, so step up one line height from the cell.
+    let line_height = driver.backend().line_height();
+    driver.click(x, y - line_height);
+    let after = driver.screen();
+    assert!(
+        after.contains("Sel C1:C100000 (100000 cells)"),
+        "clicking column C's letter should select all 100,000 of its rows — too many to \
+         sum every frame, so no sum is appended:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_dragging_across_body_cells_selects_a_rectangle() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    let screen = driver.screen();
+    let (x0, y0) = driver
+        .find("North 1")
+        .unwrap_or_else(|| panic!("row 2's region cell not painted:\n{screen}"));
+    let (_, y1) = driver
+        .find("East 3")
+        .unwrap_or_else(|| panic!("row 4's region cell not painted:\n{screen}"));
+    let (x1, _) = driver
+        .find("Q3 2024")
+        .unwrap_or_else(|| panic!("third metric column's header cell not painted:\n{screen}"));
+    driver.drag(x0, y0, x1, y1);
+    let after = driver.screen();
+    assert!(
+        after.contains("Sel A2:D4 (12 cells, sum 5778)"),
+        "dragging from A2 across to D4 should select that 3x4 rectangle; the frozen region \
+         column (A) is text, so the sum covers only the 9 numeric B..D cells:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_ctrl_a_selects_the_whole_sheet() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('a'),
+        modifiers: ctrl_only(),
+        repeat: false,
+    });
+    let after = driver.screen();
+    assert!(
+        after.contains("Sel A1:GR100000 (20000000 cells)"),
+        "Ctrl+A should select every cell in the 100,000x200 sheet:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_frozen_panes_stay_put_while_the_body_scrolls_to_follow_the_cursor() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    let before = driver.screen();
+    assert!(
+        before.contains("North 1"),
+        "first body row should be visible before scrolling:\n{before}"
+    );
+
+    press_with(&mut driver, NamedKey::End, ctrl_only());
+
+    let after = driver.screen();
+    assert_ne!(
+        before, after,
+        "Ctrl+End should scroll the body to the sheet's last cell"
+    );
+    assert!(
+        after.contains("Sel GR100000 (1 cell, sum 30003879)"),
+        "Ctrl+End should put the cursor on the bottom-right cell GR100000, far past any \
+         single page, and the status bar's row/column numbers should match it exactly:\n{after}"
+    );
+    assert!(
+        !after.contains("North 1"),
+        "the first body row should have scrolled out of view:\n{after}"
+    );
+    // The frozen row and column are pinned, so the sheet's own corner
+    // cell is still painted — and the line it sits on is still the
+    // frozen metric-name header, not a scrolled-in body row of figures.
+    let header_line = after
+        .lines()
+        .find(|line| line.contains("Region"))
+        .unwrap_or_else(|| panic!("frozen corner cell scrolled away:\n{after}"));
+    assert!(
+        header_line.contains('Q') && !header_line.contains('$'),
+        "the pinned line must still be the frozen header row, not body figures:\n{after}"
+    );
+    assert!(
+        after.contains("Pacifi"),
+        "the frozen region column must still paint row labels after scrolling:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_pressing_q_exits() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    assert!(!driver.exited());
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should make the app exit");
+}
+
+/// Cell A1's own portion of its row's screen line — everything before
+/// the frozen-column divider (`│`). A1 is the frozen corner cell, so the
+/// rest of that line is the frozen header row's *other* cells (e.g.
+/// `"Q3 2024"`), which would otherwise false-positive a bare digit
+/// search like `contains('3')`.
+fn cell_a1_line(driver: &TuiDriver<CellGridDemo>, y: f32) -> String {
+    driver
+        .screen()
+        .lines()
+        .nth(y as usize)
+        .and_then(|line| line.split('│').next())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn cell_grid_typing_a_formula_and_pressing_enter_commits_the_engines_evaluated_value() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    // "Region" also starts out mirrored in the formula bar (it's A1's
+    // own raw text), so anchor on "Q1 2024" instead — unique to the
+    // frozen header row A1 sits on — to get that row's screen `y`.
+    let (_, y) = driver
+        .find("Q1 2024")
+        .expect("the frozen header row starts out showing its metric names");
+
+    for ch in "=1+2".chars() {
+        driver.type_char(ch);
+    }
+    let editing = driver.screen();
+    assert!(
+        editing.contains("=1+2"),
+        "the inline editor should paint the in-progress formula text:\n{editing}"
+    );
+
+    press_with(&mut driver, NamedKey::Enter, Modifiers::default());
+    let after = driver.screen();
+    assert!(
+        !after.contains("=1+2"),
+        "the raw formula text must not still be painted once committed:\n{after}"
+    );
+    let a1_line = cell_a1_line(&driver, y);
+    assert!(
+        !a1_line.contains("Region") && a1_line.contains('3'),
+        "the app's own evaluator should replace A1's placeholder \"Region\" with its evaluated result \"3\":\n{a1_line:?}\nfull screen:\n{after}"
+    );
+    assert!(
+        after.contains("Sel A2 (1 cell)"),
+        "Enter should commit and move the cursor down to A2, as in Excel:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_escape_cancels_the_edit_and_leaves_the_original_cell_text() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    let before = driver.screen();
+    driver.type_char('x');
+    assert!(
+        driver.screen_contains("x"),
+        "typing should open the inline editor:\n{}",
+        driver.screen()
+    );
+
+    press_with(&mut driver, NamedKey::Escape, Modifiers::default());
+    let after = driver.screen();
+    assert_eq!(
+        before, after,
+        "Escape should cancel the edit and restore the cell's original text"
+    );
+    assert!(
+        !driver.exited(),
+        "Escape should cancel the in-progress edit, not quit the app"
+    );
+}
+
+#[test]
+fn cell_grid_f2_seeds_the_editor_with_the_cells_existing_text_not_empty() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    // The cursor starts on A1 ("Region"), the frozen corner cell. F2
+    // seeds the editor with that existing text and places the cursor at
+    // its end — appending '!' should read "Region!", not just "!" (a
+    // plain keypress's "typing replaces" behaviour).
+    press_with(&mut driver, NamedKey::F(2), Modifiers::default());
+    driver.type_char('!');
+    assert!(
+        driver.screen_contains("Region!"),
+        "F2 should seed the editor with the cell's existing text and place the cursor at its end, not start it empty:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn cell_grid_tab_commits_and_moves_right_while_editing() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    driver.type_char('5');
+    press_with(&mut driver, NamedKey::Tab, Modifiers::default());
+    let after = driver.screen();
+    assert!(
+        after.contains("Sel B1 (1 cell)"),
+        "Tab should commit the edit and move the cursor one column right:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_editing_through_the_formula_bar_updates_the_cell() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    // The formula bar starts out mirroring A1's own raw text — it's the
+    // *first* "Region" painted on screen (it sits above the grid), so
+    // this is the formula bar's own position, not the cell's.
+    let (x, y) = driver
+        .find("Region")
+        .expect("the formula bar mirrors the cursor cell's raw text at startup");
+    driver.click(x, y);
+
+    // Clicking the formula bar opens the edit the same way F2 does —
+    // seeded with the cell's existing text, cursor at its end — so
+    // select-all-then-type replaces it, the same as any text field.
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('a'),
+        modifiers: ctrl_only(),
+        repeat: false,
+    });
+    for ch in "hello".chars() {
+        driver.type_char(ch);
+    }
+    let editing = driver.screen();
+    assert!(
+        editing.contains("[hello"),
+        "typing after Ctrl+A in the formula bar should replace A1's old text in its own \
+         bracketed text field:\n{editing}"
+    );
+
+    press_with(&mut driver, NamedKey::Enter, Modifiers::default());
+    let after = driver.screen();
+    let (_, header_y) = driver
+        .find("Q1 2024")
+        .expect("the frozen header row is still painted after the edit commits");
+    let a1_line = cell_a1_line(&driver, header_y);
+    assert!(
+        a1_line.contains("hello") && !a1_line.contains("Region"),
+        "committing from the formula bar should write through to A1 the same way \
+         committing from the grid's own inline editor does:\n{a1_line:?}\nfull screen:\n{after}"
+    );
+}
+
+#[test]
+fn cell_grid_page_down_scrolls_far_into_the_sheet_with_contiguous_row_numbers() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    for _ in 0..20 {
+        press_with(&mut driver, NamedKey::PageDown, Modifiers::default());
+    }
+    let after = driver.screen();
+
+    // Each painted row's own number, read straight off the frozen
+    // gutter (the digits immediately before the frozen region-name
+    // cell's divider, e.g. the "47" in "47East 3 │"). The exact
+    // regression class a windowing bug produces is a gap or a repeat
+    // in this sequence, not a wrong absolute offset — so assert
+    // contiguity rather than hardcoding the page size's arithmetic.
+    let row_numbers: Vec<usize> = after
+        .lines()
+        .filter_map(|line| line.split('│').next())
+        .filter_map(|gutter| {
+            let digits: String = gutter
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<usize>().ok()
+        })
+        .collect();
+
+    let mut iter = row_numbers.iter().copied();
+    assert_eq!(
+        iter.next(),
+        Some(1),
+        "the frozen header row's own number should still read 1 after scrolling the body:\n{after}\nrow numbers seen: {row_numbers:?}"
+    );
+    let body: Vec<usize> = iter.collect();
+    assert!(
+        body.len() >= 2,
+        "expected several body rows after paging deep into the sheet:\n{after}"
+    );
+    assert!(
+        body[0] > 1,
+        "20 Page Downs should have scrolled well past row 1:\n{after}\nrow numbers seen: {row_numbers:?}"
+    );
+    for pair in body.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "the gutter's row numbers should be contiguous after a deep scroll, with no \
+             gap or repeat — the exact symptom a windowed-cells-vs-scroll-offset bug \
+             produces:\n{after}\nrow numbers seen: {row_numbers:?}"
+        );
+    }
+}
+
+#[test]
+fn cell_grid_tabs_switch_between_independent_sheets() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+
+    // Edit A1 on the first ("Sales") sheet.
+    driver.type_char('x');
+    press_with(&mut driver, NamedKey::Enter, Modifiers::default());
+    let sales_edited = driver.screen();
+    assert!(
+        !sales_edited.contains("Region"),
+        "A1 on the Sales sheet should show the committed edit, not its placeholder:\n{sales_edited}"
+    );
+
+    // Switch to the second ("Inventory") tab — its own A1 is untouched.
+    let (ix, iy) = driver
+        .find(" Inventory ")
+        .expect("the Inventory tab should be painted in the tab bar");
+    driver.click(ix, iy);
+    let inventory = driver.screen();
+    assert!(
+        inventory.contains("Region"),
+        "switching tabs should show the Inventory sheet's own untouched A1, not the \
+         Sales sheet's edit:\n{inventory}"
+    );
+
+    // Switch back — the Sales sheet's edit is still there, independent
+    // per-sheet state, not clobbered by visiting another tab.
+    let (sx, sy) = driver
+        .find(" Sales ")
+        .expect("the Sales tab should still be painted in the tab bar");
+    driver.click(sx, sy);
+    let sales_again = driver.screen();
+    assert!(
+        !sales_again.contains("Region"),
+        "switching back to Sales should restore its own edit, not reset to the placeholder:\n{sales_again}"
+    );
+}
+
+/// The style of the cell where `row`'s label starts, in
+/// `tui_commands_demo`'s list — the paint-level signal for "this row is
+/// the selected one", found by text so no coordinate is hardcoded.
+#[cfg(feature = "control")]
+fn commands_demo_row_style(
+    driver: &TuiDriver<tui_commands_demo_ex::CommandsDemo>,
+    row: &str,
+) -> quadraui::tui::testing::CellStyle {
+    let (x, y) = driver
+        .find(row)
+        .unwrap_or_else(|| panic!("row {row:?} should be painted:\n{}", driver.screen()));
+    driver
+        .style_at(x as u16, y as u16)
+        .unwrap_or_else(|| panic!("row {row:?}'s first cell should be on screen"))
+}
+
+/// `tui_commands_demo`'s "Level 2" commands act on the same model the
+/// keyboard does: `count` reports the real row count, `select` moves the
+/// painted selection highlight (the same visible effect `Down` has), and
+/// an out-of-range index is a clean error, not a silent clamp. These are
+/// the exact `command_specs`/`run_command` calls `quadraui-mcp`'s
+/// `tools/list`/`tools/call` and `control::cli::run` both route to.
+#[cfg(feature = "control")]
+#[test]
+fn tui_commands_demo_level_2_commands_move_the_painted_selection() {
+    use quadraui::AppLogic;
+    use tui_commands_demo_ex::CommandsDemo;
+
+    let mut driver = TuiDriver::new(CommandsDemo::new(), 60, 14);
+
+    let names: Vec<String> = driver
+        .app()
+        .command_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["select".to_string(), "count".to_string()],
+        "the demo should advertise both Level 2 commands, in registration order"
+    );
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("alpha") && screen.contains("delta"),
+        "every row should be painted:\n{screen}"
+    );
+
+    // Row 0 starts selected, so its cells paint differently from a
+    // resting row's — that difference is what the assertions below
+    // track as the selection moves.
+    let selected_at_start = commands_demo_row_style(&driver, "alpha");
+    let resting_at_start = commands_demo_row_style(&driver, "delta");
+    assert_ne!(
+        selected_at_start,
+        resting_at_start,
+        "the selected row should paint distinctly from a resting row:\n{}",
+        driver.screen()
+    );
+
+    // `count` only reads the model, and answers the real row count.
+    assert_eq!(
+        driver
+            .app_mut()
+            .run_command("count", serde_json::json!({}))
+            .expect("count should succeed"),
+        serde_json::json!({"count": 4}),
+    );
+
+    // `select` mutates it, and the next frame shows the move.
+    assert_eq!(
+        driver
+            .app_mut()
+            .run_command("select", serde_json::json!({"index": 3}))
+            .expect("select should succeed"),
+        serde_json::json!({"selected": 3}),
+    );
+    driver.render();
+    assert_eq!(
+        commands_demo_row_style(&driver, "delta"),
+        selected_at_start,
+        "after select(3) the last row should carry the selection paint:\n{}",
+        driver.screen()
+    );
+    assert_eq!(
+        commands_demo_row_style(&driver, "alpha"),
+        resting_at_start,
+        "after select(3) the first row should go back to resting paint:\n{}",
+        driver.screen()
+    );
+
+    // An out-of-range index is refused, and leaves the painted
+    // selection where it was.
+    let err = driver
+        .app_mut()
+        .run_command("select", serde_json::json!({"index": 99}))
+        .expect_err("select(99) should fail on a four-row list");
+    assert!(
+        err.to_string().contains("99"),
+        "the error should name the offending index, got {err}"
+    );
+    driver.render();
+    assert_eq!(
+        commands_demo_row_style(&driver, "delta"),
+        selected_at_start,
+        "a refused select must not move the selection:\n{}",
+        driver.screen()
+    );
+}
+
+/// The interactive path and the `--json` CLI path reach the same model:
+/// `Up`/`Down` move the painted selection, and
+/// `control::cli::run_result` answers the same JSON a command run
+/// against the live app does — the claim `tui_commands_demo`'s module
+/// doc makes about running "two ways with zero code difference".
+#[cfg(feature = "control")]
+#[test]
+fn tui_commands_demo_keyboard_and_json_cli_reach_the_same_commands() {
+    use quadraui::AppLogic;
+    use tui_commands_demo_ex::CommandsDemo;
+
+    let mut driver = TuiDriver::new(CommandsDemo::new(), 60, 14);
+    let selected_paint = commands_demo_row_style(&driver, "alpha");
+
+    driver.press_named(NamedKey::Down);
+    driver.render();
+    assert_eq!(
+        commands_demo_row_style(&driver, "beta"),
+        selected_paint,
+        "Down should move the painted selection to the second row:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::Up);
+    driver.render();
+    assert_eq!(
+        commands_demo_row_style(&driver, "alpha"),
+        selected_paint,
+        "Up should move it back to the first row:\n{}",
+        driver.screen()
+    );
+
+    // 'q' exits, the same way the module doc advertises.
+    driver.press(Key::Char('q'));
+    assert!(driver.exited(), "'q' should exit the demo");
+
+    // The `--json` helper runs the same commands against a fresh
+    // instance, with no driver, no backend and no event loop.
+    let mut cli_app = CommandsDemo::new();
+    assert_eq!(
+        quadraui::control::cli::run_result(&mut cli_app, &["count".to_string()]),
+        Ok(serde_json::json!({"count": 4})),
+    );
+    assert_eq!(
+        quadraui::control::cli::run_result(
+            &mut cli_app,
+            &["select".to_string(), r#"{"index": 2}"#.to_string()],
+        ),
+        Ok(serde_json::json!({"selected": 2})),
+    );
+    assert_eq!(
+        cli_app
+            .run_command("select", serde_json::json!({"index": 2}))
+            .expect("select should succeed against the CLI-driven instance"),
+        serde_json::json!({"selected": 2}),
+        "the CLI helper and a direct run_command are the same call"
+    );
+}
+
+/// Black-box acceptance test for `tui_mcp_demo`: a real `quadraui-mcp`
+/// client, connected over a Unix-domain socket, drives the headless
+/// example through `initialize` → `tools/list` → a Level 2 app command
+/// (`filter`) → a Level 1 UI action (`act`, clicking a list row) →
+/// `snapshot`, then asserts the *rendered* detail pane changed — not
+/// just the model — the same three-thread shape
+/// `quadraui-mcp/tests/mcp_tui_roundtrip.rs` uses for its own app, with
+/// `TuiDriver::service_control` standing in for a live `TuiRunner`'s own
+/// per-iteration call.
+#[cfg(all(unix, feature = "control"))]
+#[test]
+fn tui_mcp_demo_filter_then_act_moves_the_painted_detail_pane() {
+    use quadraui::control::channel;
+    use quadraui::{A11yNodeId, WidgetId};
+    use quadraui_mcp::Transport;
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use tui_mcp_demo_ex::McpDemo;
+
+    /// One JSON-RPC round trip: writes `request` as a line, reads one
+    /// line back, parses it as JSON.
+    fn call(stream: &mut UnixStream, reader: &mut BufReader<UnixStream>, request: &Value) -> Value {
+        let mut line = serde_json::to_string(request).expect("request serializes");
+        line.push('\n');
+        stream.write_all(line.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+
+        let mut response_line = String::new();
+        reader.read_line(&mut response_line).expect("read response");
+        assert!(
+            !response_line.is_empty(),
+            "server closed the connection before answering {request}"
+        );
+        serde_json::from_str(&response_line)
+            .unwrap_or_else(|e| panic!("response {response_line:?} is not valid JSON: {e}"))
+    }
+
+    /// Finds the node with id `target` anywhere under `node` (a
+    /// snapshot's `"root"` value, or one of its `"children"`).
+    fn find_node(node: &Value, target: u64) -> Option<Value> {
+        if node.get("id").and_then(Value::as_u64) == Some(target) {
+            return Some(node.clone());
+        }
+        node.get("children")?
+            .as_array()?
+            .iter()
+            .find_map(|child| find_node(child, target))
+    }
+
+    // `TuiDriver::new` calls `McpDemo::setup` exactly like a live
+    // `TuiRunner` does, so this exercises the example's own
+    // frame-capture wiring rather than the test turning it on itself:
+    // if the example ever stopped enabling capture, `snapshot`/`act`
+    // below would fail with the same error a real agent would see.
+    let mut driver = TuiDriver::new(McpDemo::new(), 80, 20);
+    {
+        let (backend, _app) = driver.parts_mut();
+        assert!(
+            backend.last_frame().is_some(),
+            "McpDemo::setup should have enabled frame capture already"
+        );
+    }
+    driver.render();
+
+    let before_screen = driver.screen();
+    assert!(
+        before_screen.contains("crisp, sweet fruit"),
+        "apple should start selected, with its detail painted:\n{before_screen}"
+    );
+
+    let waker = driver.backend().waker();
+    let (handle, port) = channel(waker);
+
+    // Short, deliberately: a Unix socket path is capped at `SUN_LEN`
+    // (~104 bytes including the null terminator on macOS/BSD), and
+    // `std::env::temp_dir()` alone can already use half of that budget —
+    // unlike a plain tempfile, there is no library-level fallback if the
+    // joined path doesn't fit.
+    let socket_path = std::env::temp_dir().join(format!("qd-mcp-demo-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket_path);
+
+    let server_socket_path = socket_path.clone();
+    let server =
+        thread::spawn(move || quadraui_mcp::serve(handle, Transport::Unix(server_socket_path)));
+
+    // `TuiDriver` isn't `Send`, so it stays on this thread, which plays
+    // the runner's role (servicing the control port in a loop) while a
+    // background thread plays the MCP client.
+    let client_done = Arc::new(AtomicBool::new(false));
+    let worker_done = client_done.clone();
+    let socket_path_for_client = socket_path.clone();
+    let client = thread::spawn(move || {
+        // Dial the server's socket, retrying past both halves of its
+        // startup: the file not existing yet, and `bind()` creating the
+        // path a syscall before `listen()` puts it in a state that
+        // accepts connections — a connect in that gap fails with
+        // `ConnectionRefused` even though the path is already present.
+        // Retrying the connect itself (not just polling for the path)
+        // covers both.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match UnixStream::connect(&socket_path_for_client) {
+                Ok(stream) => break stream,
+                Err(e) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "never connected to the MCP socket: {e}"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let mut reader = BufReader::new(stream.try_clone().expect("clone the connected stream"));
+
+        let init = call(
+            &mut stream,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"},
+            }),
+        );
+        assert_eq!(init["result"]["serverInfo"]["name"], json!("quadraui-mcp"));
+
+        let listed = call(
+            &mut stream,
+            &mut reader,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        );
+        let tool_names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec![
+                "snapshot",
+                "act",
+                "key",
+                "type",
+                "screenshot",
+                "filter",
+                "clear_filter"
+            ],
+            "the five built-ins plus both Level 2 app commands, in that order"
+        );
+
+        // Level 2: narrow the list down with the app-defined `filter`
+        // command. "a" matches apple, banana and date, in catalogue
+        // order — `filter` resets the selection to the first match
+        // (apple), so a later `act` on a *different* row is what
+        // actually moves the painted selection.
+        let filtered = call(
+            &mut stream,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "filter", "arguments": {"query": "a"}},
+            }),
+        );
+        assert_eq!(
+            filtered["result"]["isError"],
+            json!(false),
+            "filter call failed: {filtered:?}"
+        );
+        let filtered_text: Value =
+            serde_json::from_str(filtered["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("filter's result is JSON");
+        assert_eq!(filtered_text, json!({"matches": 3}));
+
+        // Level 1: select the third filtered row ("date") through the
+        // same UI-level `act` tool any app gets for free.
+        let row_2_id = A11yNodeId::for_widget(&WidgetId::new("items"))
+            .child("item.2")
+            .as_u64();
+        let acted = call(
+            &mut stream,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "act", "arguments": {"node": row_2_id, "action": "click"}},
+            }),
+        );
+        assert_eq!(
+            acted["result"]["isError"],
+            json!(false),
+            "act call failed: {acted:?}"
+        );
+
+        // The control channel dispatches synchronously, but the
+        // accessibility tree snapshot comes from the most recently
+        // *painted* frame — poll `snapshot` until the runner thread's
+        // next repaint picks the selection change up.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let after = call(
+                &mut stream,
+                &mut reader,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "snapshot", "arguments": {}},
+                }),
+            );
+            let tree: Value =
+                serde_json::from_str(after["result"]["content"][0]["text"].as_str().unwrap())
+                    .expect("snapshot content is a JSON tree");
+            let row = find_node(&tree["root"], row_2_id).expect("row 2 present after filtering");
+            if row["selected"] == json!(true) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "selection never became visible");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        worker_done.store(true, Ordering::SeqCst);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !client_done.load(Ordering::SeqCst) {
+        driver.service_control(&port);
+        assert!(Instant::now() < deadline, "MCP client never finished");
+        thread::sleep(Duration::from_millis(1));
+    }
+    client.join().expect("client thread panicked");
+
+    // Assert on the *rendered* screen, per the acceptance bar: the
+    // detail pane painted "date"'s description, not apple's.
+    driver.render();
+    let after_screen = driver.screen();
+    assert!(
+        after_screen.contains("dries well for snacking"),
+        "act should have moved the painted detail pane to date's description:\n{after_screen}"
+    );
+    assert!(
+        !after_screen.contains("crisp, sweet fruit"),
+        "the stale apple detail text must not still be painted:\n{after_screen}"
+    );
+
+    let _ = std::fs::remove_file(&socket_path);
+    // `server` is an infinite accept loop with no shutdown signal — its
+    // thread leaks for the rest of the test process, which exits with
+    // this test binary; nothing to join.
+    drop(server);
+}
+
+// ── `TabBar`'s chrome / icon / glyph descriptor fields ───────────────
+//
+// `draw_primitive(rect, &bar)` paints a chrome, icon or glyph-override
+// tab strip from the descriptor's own `chrome`/`icons`/`glyphs` fields —
+// the only route a tab strip paints by. These tests pin each field's
+// visible effect on the painted row and on the per-tab hit ranges the
+// seam resolves.
+mod tab_bar_descriptor_fields {
+    use quadraui::tui::testing::{CellStyle, TuiDriver};
+    use quadraui::{
+        AppLogic, Backend, Color, DrawsPrimitives, Reaction, Rect, TabBar, TabBarGlyphs,
+        TabBarLayout, TabChrome, TabFrame, TabIcon, TabItem, UiEvent, WidgetId,
+    };
+    use std::cell::RefCell;
+
+    /// Wide enough for three tabs, their close glyphs, bracket framing
+    /// and an icon column, so no case clips.
+    const BAR: Rect = Rect::new(0.0, 0.0, 44.0, 1.0);
+
+    const LABELS: [&str; 3] = ["main.rs", "lib.rs", "mod.rs"];
+
+    /// The tab list every case shares: tab 1 active, all closable, so
+    /// the close glyph, the active-tab treatment and the bracket frame
+    /// all have something to land on.
+    fn tabs() -> Vec<TabItem> {
+        LABELS
+            .iter()
+            .enumerate()
+            .map(|(i, label)| TabItem {
+                label: (*label).to_string(),
+                is_active: i == 1,
+                is_closable: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// One chrome/icon/glyph configuration, carried on the descriptor
+    /// by [`Self::descriptor`].
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        /// No frame, no focus ring, no icons, default glyphs.
+        DefaultChrome,
+        /// Bracket framing around the active tab plus a focus-visible
+        /// tab index.
+        FocusedFrame,
+        /// A per-tab icon on every tab.
+        Icons,
+        /// `TabBarGlyphs::new().with_close_glyph("X")`.
+        CloseGlyph,
+    }
+
+    impl Case {
+        fn chrome(self) -> TabChrome {
+            match self {
+                Case::FocusedFrame => {
+                    TabChrome::new(TabFrame::Brackets).with_focused_index(Some(1))
+                }
+                _ => TabChrome::default(),
+            }
+        }
+
+        fn icons(self) -> Vec<Option<TabIcon>> {
+            match self {
+                Case::Icons => vec![
+                    Some(TabIcon {
+                        glyph: "R".to_string(),
+                        color: Color::rgb(222, 165, 132),
+                    }),
+                    None,
+                    Some(TabIcon {
+                        glyph: "M".to_string(),
+                        color: Color::rgb(120, 170, 240),
+                    }),
+                ],
+                _ => Vec::new(),
+            }
+        }
+
+        fn glyphs(self) -> TabBarGlyphs {
+            match self {
+                Case::CloseGlyph => TabBarGlyphs::new().with_close_glyph("X"),
+                _ => TabBarGlyphs::new(),
+            }
+        }
+
+        /// The descriptor the seam paints: chrome, icons and glyphs all
+        /// carried as fields.
+        fn descriptor(self) -> TabBar {
+            TabBar {
+                id: WidgetId::new("tabs:parity"),
+                tabs: tabs(),
+                chrome: self.chrome(),
+                icons: self.icons(),
+                glyphs: self.glyphs(),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// `[(start, end)]` per tab index, in the bar's own coordinate
+    /// space, with a zero-width sentinel for a tab the layout clipped —
+    /// the same convention `Backend`'s own hit reporting uses.
+    fn tab_ranges(layout: &TabBarLayout, tab_count: usize) -> Vec<(f32, f32)> {
+        let mut ranges = vec![(0.0, 0.0); tab_count];
+        for vt in &layout.visible_tabs {
+            ranges[vt.tab_idx] = (vt.bounds.x, vt.bounds.x + vt.bounds.width);
+        }
+        ranges
+    }
+
+    /// Paints one strip through the widget seam and records the per-tab
+    /// hit ranges it resolved.
+    struct SeamApp {
+        case: Case,
+        ranges: RefCell<Vec<(f32, f32)>>,
+    }
+
+    impl AppLogic for SeamApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let layout = backend.draw_primitive(BAR, &self.case.descriptor()).layout;
+            *self.ranges.borrow_mut() = tab_ranges(&layout, LABELS.len());
+        }
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            Reaction::Continue
+        }
+    }
+
+    /// The painted bar row, its text, and the hit ranges the seam
+    /// resolved for `case`.
+    fn paint(case: Case) -> (Vec<(char, CellStyle)>, String, Vec<(f32, f32)>) {
+        let mut driver = TuiDriver::new(
+            SeamApp {
+                case,
+                ranges: RefCell::new(Vec::new()),
+            },
+            BAR.width as u16,
+            2,
+        );
+        driver.render();
+        let row = driver.styled_row(0);
+        let text: String = row.iter().map(|(ch, _)| *ch).collect();
+        let ranges = driver.app().ranges.borrow().clone();
+        (row, text, ranges)
+    }
+
+    /// The baseline every case shares: the seam painted the labels and
+    /// resolved a non-empty hit range for every tab, so a per-field
+    /// assertion below can't pass vacuously over an unpainted strip.
+    fn assert_strip_painted(case: Case) {
+        let (row, text, ranges) = paint(case);
+        assert!(
+            !row.is_empty(),
+            "{case:?}: the seam should have painted the bar row"
+        );
+        for label in LABELS {
+            assert!(
+                text.contains(label),
+                "{case:?}: tab label {label:?} should reach the painted row: {text:?}"
+            );
+        }
+        assert!(
+            ranges.iter().all(|(lo, hi)| hi > lo),
+            "{case:?}: every tab should have a non-empty hit range: {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn default_chrome_paints_every_label_through_the_seam() {
+        assert_strip_painted(Case::DefaultChrome);
+        let (_, text, _) = paint(Case::DefaultChrome);
+        assert!(
+            !text.contains('['),
+            "default chrome draws no bracket frame: {text:?}"
+        );
+    }
+
+    #[test]
+    fn focused_frame_chrome_brackets_the_active_tab_through_the_seam() {
+        assert_strip_painted(Case::FocusedFrame);
+        let (_, text, _) = paint(Case::FocusedFrame);
+        assert!(
+            text.contains('[') && text.contains(']'),
+            "bracket framing should reach the painted row: {text:?}"
+        );
+    }
+
+    #[test]
+    fn icon_descriptor_field_paints_and_widens_its_own_tab_through_the_seam() {
+        assert_strip_painted(Case::Icons);
+        let (_, with_icons, icon_ranges) = paint(Case::Icons);
+        let (_, without, plain_ranges) = paint(Case::DefaultChrome);
+        assert!(
+            with_icons.contains('R') && with_icons.contains('M'),
+            "the descriptor's icon glyphs should reach the painted row: {with_icons:?}"
+        );
+        assert!(
+            !without.contains('R'),
+            "an iconless bar must not paint an icon glyph: {without:?}"
+        );
+        // The icon column has to be reserved by `Primitive::layout`, not
+        // just painted over the label: tab 0 carries an icon and so is
+        // wider than the same tab without one.
+        let width = |r: (f32, f32)| r.1 - r.0;
+        assert!(
+            width(icon_ranges[0]) > width(plain_ranges[0]),
+            "an icon should widen its own tab: {icon_ranges:?} vs {plain_ranges:?}"
+        );
+    }
+
+    #[test]
+    fn close_glyph_descriptor_field_overrides_the_default_through_the_seam() {
+        assert_strip_painted(Case::CloseGlyph);
+        let (_, overridden, _) = paint(Case::CloseGlyph);
+        let (_, default_glyphs, _) = paint(Case::DefaultChrome);
+        assert!(
+            overridden.contains('X'),
+            "the overridden close glyph should reach the painted row: {overridden:?}"
+        );
+        assert!(
+            !default_glyphs.contains('X'),
+            "the default close glyph is not the override: {default_glyphs:?}"
+        );
+    }
 }

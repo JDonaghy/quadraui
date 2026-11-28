@@ -9,7 +9,7 @@
 //!
 //! Renders into a headless `cairo::ImageSurface` (`Format::ARgb32`) — no
 //! `gtk::init`, no `Application`, no window, no `GdkDisplay`. This is the
-//! exact display-free path `gtk/pipeline_view.rs` and `gtk/tab_bar.rs`
+//! exact display-free path `gtk/pipeline_view.rs` and `gtk/status_bar.rs`
 //! already prove works for per-primitive paint tests; `GtkDriver` lifts
 //! it to the whole-`AppLogic` level.
 //!
@@ -48,6 +48,7 @@ use pangocairo::cairo::{Context, Format, ImageSurface};
 
 use crate::backend::Backend;
 use crate::dispatch::route_pointer;
+use crate::primitives::tab_bar::{tab_part_center, TabBarSubPart};
 use crate::runner::{AppLogic, Reaction};
 use crate::shell::{ShellApp, ShellConfig};
 use crate::testing::driver_core::DriverCore;
@@ -72,11 +73,11 @@ use super::run::{dispatch_event, render_frame};
 /// Use this constructor in tests that need to verify the full
 /// `ShellApp → ShellAdapter → dispatch_event` integration path on the GTK
 /// backend — e.g. confirming that shell chrome (activity bar, sidebar
-/// panel) renders and that panel switches reach the real [`AppShell`]
+/// panel) renders and that panel switches reach the real [`ShellView`]
 /// instance [`crate::shell_adapter::ShellAdapter`] paints, not a shadow
 /// copy.
 ///
-/// [`AppShell`]: crate::compose::app_shell::AppShell
+/// [`ShellView`]: crate::compose::app_shell::ShellView
 ///
 /// # Example
 ///
@@ -85,7 +86,7 @@ use super::run::{dispatch_event, render_frame};
 /// # use quadraui::{ShellApp, ShellConfig, Backend, ShellContext, Reaction, UiEvent};
 /// # struct MyApp;
 /// # impl ShellApp for MyApp {
-/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::AppShellLayout) {}
+/// #     fn render_content(&self, _: &mut dyn Backend, _: &quadraui::compose::app_shell::ShellLayout) {}
 /// #     fn handle(&mut self, _: UiEvent, _: &mut dyn Backend, _: &ShellContext) -> Reaction { Reaction::Continue }
 /// # }
 /// let config = ShellConfig::new("Demo", vec![]);
@@ -242,6 +243,30 @@ impl<A: AppLogic> GtkDriver<A> {
             let cr = Context::new(surface).expect("Context::new on headless ImageSurface");
             render_frame(backend, app, &cr, width, height);
         })
+    }
+
+    /// Service a [`crate::control::ControlPort`] against this driver — the
+    /// headless equivalent of what the live `gtk::run::setup_event_drain`
+    /// idle-tick closure does once per GLib main-context iteration for a
+    /// channel attached via `gtk::run::GtkRunner::attach_control`. Every
+    /// control-synthesized [`UiEvent`] goes through
+    /// [`super::run::control_dispatch`] — the same [`Self::dispatch`]
+    /// funnel — so a `ControlHandle::key`/`type_text`/`act` call behaves
+    /// identically in a test driven through this method and a live
+    /// `GtkRunner`. Repaints on [`Reaction::Redraw`], same as
+    /// [`Self::dispatch`]; the caller observes a [`Reaction::Exit`] (only
+    /// reachable via `ControlRequest::Act`'s routed events, like any other
+    /// dispatched event) through the returned [`Reaction`] rather than
+    /// this method latching `exited` itself.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn service_control(&mut self, port: &crate::control::ControlPort) -> Reaction {
+        let (backend, app) = self.core.parts_mut();
+        let reaction = port.service(app, backend, super::run::control_dispatch);
+        if reaction == Reaction::Redraw {
+            self.render();
+        }
+        reaction
     }
 
     /// Toggle whether [`Self::dispatch`] (and every click helper built on
@@ -408,11 +433,21 @@ impl<A: AppLogic> GtkDriver<A> {
         self.core.backend()
     }
 
+    /// Disjoint mutable access to both the backend and the `AppLogic` this
+    /// driver wraps — for a test that needs to call a `&mut dyn Backend`
+    /// method (e.g. [`crate::frame::set_frame_capture`]) and poke
+    /// app-owned state in the same scope. Mirrors
+    /// [`crate::tui::testing::TuiDriver::parts_mut`]'s identical shape for
+    /// the headless TUI driver.
+    pub fn parts_mut(&mut self) -> (&mut GtkBackend, &mut A) {
+        self.core.parts_mut()
+    }
+
     /// Read an RGB triple from the rendered surface at pixel `(x, y)`.
     ///
     /// Cairo's `ARgb32` stores each pixel as four bytes in native
     /// (little-endian) byte order: `[B, G, R, A]` — the same decode
-    /// `gtk/tab_bar.rs`'s and `gtk/pipeline_view.rs`'s paint tests use.
+    /// `gtk/status_bar.rs`'s and `gtk/pipeline_view.rs`'s paint tests use.
     /// Flushes pending Cairo operations first so the readback reflects
     /// the last [`Self::render`].
     pub fn pixel(&mut self, x: i32, y: i32) -> (u8, u8, u8) {
@@ -454,10 +489,10 @@ impl<A: AppLogic> GtkDriver<A> {
     /// styled tree row, a syntax-highlighted editor line) means one entry
     /// *per span* rather than one per logical row. Match on a substring
     /// within a span, the way [`Self::screen_contains`] does, rather than
-    /// on a phrase that straddles a style change. The exceptions are
-    /// `draw_terminal` (a per-cell grid — deliberately not recorded) and
-    /// the primitives that paint no text at all (`draw_split`,
-    /// `draw_split_tree`, `draw_scrollbar`, `draw_drop_overlay`).
+    /// on a phrase that straddles a style change. A terminal's cell grid
+    /// reports one run per cell. The exceptions are the primitives that
+    /// paint no text at all (`Split`, `SplitTree`, `Scrollbar`, and
+    /// the `DropOverlay` widget).
     pub fn painted_texts(&self) -> Vec<&str> {
         self.core
             .backend()
@@ -503,15 +538,13 @@ impl<A: AppLogic> GtkDriver<A> {
     ///
     /// `find` can't do this job: every tab paints the same chrome (and a
     /// closed/active tab's label may repeat elsewhere on screen), so there
-    /// is no needle that disambiguates "tab 3" from "tab 0". This instead
-    /// resolves against the [`crate::TabBarLayout`] `GtkBackend::draw_tab_bar`
-    /// cached the last time `bar` painted — `None` if `bar` didn't paint
-    /// this frame, or if `tab_idx` is scrolled out of view behind the
-    /// bar's `scroll_offset`.
+    /// is no needle that disambiguates "tab 3" from "tab 0". This resolves
+    /// through [`tab_part_center`]: the frame's painted-layout record,
+    /// which every bar painted through the widget contract registers
+    /// itself in. `None` if `bar` didn't paint this frame, or if
+    /// `tab_idx` is scrolled out of view behind the bar's `scroll_offset`.
     pub fn tab_center(&self, bar: &WidgetId, tab_idx: usize) -> Option<(f32, f32)> {
-        let (rect, layout) = self.core.backend().cached_tab_bar_layout(bar)?;
-        let (cx, cy) = layout.tab_center(tab_idx)?;
-        Some((rect.x + cx, rect.y + cy))
+        tab_part_center(bar, TabBarSubPart::Tab(tab_idx))
     }
 
     /// Pixel coordinates of tab `tab_idx`'s close-button center in the tab
@@ -522,9 +555,7 @@ impl<A: AppLogic> GtkDriver<A> {
     /// drew no close button this frame (`is_closable: false` on the tab,
     /// or `show_tab_close: false` on the bar).
     pub fn tab_close_center(&self, bar: &WidgetId, tab_idx: usize) -> Option<(f32, f32)> {
-        let (rect, layout) = self.core.backend().cached_tab_bar_layout(bar)?;
-        let (cx, cy) = layout.tab_close_center(tab_idx)?;
-        Some((rect.x + cx, rect.y + cy))
+        tab_part_center(bar, TabBarSubPart::TabClose(tab_idx))
     }
 }
 
@@ -629,7 +660,7 @@ impl<A: AppLogic> ConformanceDriver for GtkDriver<A> {
                 })
                 .collect(),
             // Zones registered this frame via `Backend::register_zone` —
-            // currently the shell-chrome zones `AppShell::render` records
+            // currently the shell-chrome zones `ShellView::render` records
             // (activity-bar items, sidebar header/content, status bar,
             // ...). Primitives that don't yet call `register_zone`
             // contribute no zone.
@@ -667,7 +698,8 @@ mod tests {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &StatusBar {
                     id: WidgetId::new("status"),
@@ -680,7 +712,7 @@ mod tests {
                     }],
                     right_segments: vec![],
                 },
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
@@ -691,7 +723,7 @@ mod tests {
 
     /// GD-1 acceptance test: build an `AppLogic`, render a frame
     /// offscreen (no display, no `gtk::init`), and read back a known
-    /// pixel. `draw_status_bar` fills the bar with the first segment's
+    /// pixel. The status bar fills itself with the first segment's
     /// `bg` when there's no gap to the right segments, so every pixel in
     /// the bar's rect that the segment's *label glyphs* don't cover
     /// should be [`KNOWN_BG`].
@@ -731,8 +763,8 @@ mod tests {
     }
 
     /// `find`/`find_bounds` locate the segment's label via the
-    /// `(text, bounds)` map [`GtkBackend::draw_status_bar`] records —
-    /// the coordinate-free alternative to hardcoding a pixel sample.
+    /// `(text, bounds)` glyph-run map the driver records — the
+    /// coordinate-free alternative to hardcoding a pixel sample.
     #[test]
     fn find_locates_status_bar_segment_by_text() {
         let mut driver = GtkDriver::new(StatusBarApp, W, H);
@@ -741,10 +773,11 @@ mod tests {
             .find_bounds("known-pixel")
             .expect("find_bounds should locate the painted segment");
         assert_eq!(
-            (bounds.x, bounds.y),
-            (crate::primitives::status_bar::PIXEL_EDGE_INSET, 0.0),
-            "the only segment should start `PIXEL_EDGE_INSET` in from the bar's \
-             own left edge (issue #1155), not flush at its origin"
+            bounds.x,
+            crate::primitives::status_bar::PIXEL_EDGE_INSET
+                + crate::primitives::status_bar::PIXEL_SEGMENT_PADDING,
+            "the only segment's label should start `PIXEL_EDGE_INSET` plus the \
+             segment's own padding in from the bar's left edge, not flush at its origin"
         );
 
         let (x, y) = driver
@@ -827,20 +860,25 @@ mod tests {
         type AreaId = ();
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_status_bar_interactive(
+            crate::DrawsPrimitives::draw_dyn(
+                backend,
                 Rect::new(0.0, 0.0, W as f32, H as f32),
                 &self.bar(),
-                &crate::InteractionState::new(),
+                &(),
             );
         }
 
         fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
-            // Hit-test via the non-painting `status_bar_layout` query
+            // Hit-test via the non-painting `layout_primitive` query
             // (mirrors CLAUDE.md's "cached layout hit-test pattern" —
             // recompute the layout from state, don't repaint to hit-test).
             if let UiEvent::MouseDown { position, .. } = event {
-                let layout =
-                    backend.status_bar_layout(Rect::new(0.0, 0.0, W as f32, H as f32), &self.bar());
+                let layout = crate::DrawsPrimitives::layout_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, W as f32, H as f32),
+                    &self.bar(),
+                )
+                .layout;
                 if layout.hit_test(position.x, position.y)
                     == crate::primitives::status_bar::StatusBarHit::Segment(WidgetId::new("toggle"))
                 {
@@ -887,6 +925,11 @@ mod tests {
             driver.app().on,
             "click should have flipped the toggle state"
         );
+
+        // The pointer is still pressed on the segment; clear the ambient
+        // press and repaint so the probe reads the resting ON colour.
+        crate::interaction::reset_ambient_interaction();
+        driver.render();
 
         // Pixel assertion: same bounds (segment didn't move — the bar
         // layout is unchanged), different dominant colour.
@@ -958,8 +1001,7 @@ mod tests {
 
     /// Two `StatusBar`s stacked vertically at different `rect.y` offsets —
     /// the shape `examples/common/panel_app.rs`'s per-line content
-    /// rendering uses, and the one that exposed the `draw_status_bar` bug
-    /// this regression test guards.
+    /// rendering uses: each row must record at its own absolute `y`.
     struct StackedRowsApp;
 
     impl AppLogic for StackedRowsApp {
@@ -967,7 +1009,8 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             for (i, label) in ["row zero", "row one"].into_iter().enumerate() {
-                backend.draw_status_bar_interactive(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, i as f32 * STACKED_ROW_H, 200.0, STACKED_ROW_H),
                     &StatusBar {
                         id: WidgetId::new(format!("row-{i}")),
@@ -980,7 +1023,7 @@ mod tests {
                         }],
                         right_segments: vec![],
                     },
-                    &crate::InteractionState::new(),
+                    &(),
                 );
             }
         }
@@ -1004,10 +1047,14 @@ mod tests {
             .find_bounds("row one")
             .expect("row one should be painted");
 
-        assert_eq!(row0.y, 0.0, "row 0 should record at its own rect's y");
+        assert!(
+            row0.y >= 0.0 && row0.y < STACKED_ROW_H,
+            "row 0 should record inside its own rect: {row0:?}"
+        );
         assert_eq!(
-            row1.y, STACKED_ROW_H,
-            "row 1 should record at its own rect's y, not row 0's"
+            row1.y - row0.y,
+            STACKED_ROW_H,
+            "row 1 should record one row below row 0, not at row 0's y"
         );
     }
 
@@ -1059,7 +1106,7 @@ mod tests {
 
     /// Three closable tabs on a wide bar. `handle()` hit-tests raw
     /// `MouseDown` clicks against the *live*, non-painting
-    /// [`crate::Backend::tab_bar_layout`] query (mirrors the "cached
+    /// [`crate::DrawsPrimitives::layout_primitive`] query (mirrors the "cached
     /// layout hit-test pattern" [`ToggleStatusBarApp`] above uses) — close
     /// regions win over tab bodies, matching `TabBarLayout::hit_regions`'
     /// close-before-body ordering. Exercises `GtkDriver::tab_center`/
@@ -1112,6 +1159,7 @@ mod tests {
                 active_accent: None,
                 show_tab_close: true,
                 compact: false,
+                ..Default::default()
             }
         }
     }
@@ -1125,36 +1173,48 @@ mod tests {
             }
         }
 
-        #[allow(deprecated)] // `Backend::draw_tab_bar` returns `TabBarHits` — issue #823
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
-            backend.draw_tab_bar(Self::RECT, &self.bar(), None);
+            crate::DrawsPrimitives::draw_dyn(backend, Self::RECT, &self.bar(), &());
         }
 
-        #[allow(deprecated)] // `Backend::tab_bar_layout` returns `TabBarHits` — issue #823
         fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
             let UiEvent::MouseDown { position, .. } = event else {
                 return Reaction::Continue;
             };
-            let hits = backend.tab_bar_layout(Self::RECT, &self.bar());
-            let x = position.x as f64;
-            // Close regions before tab bodies — mirrors
-            // `TabBarLayout::hit_regions`' ordering (close-before-body).
-            for (i, close) in hits.close_bounds.iter().enumerate() {
-                if let Some((sx, ex)) = close {
-                    if x >= *sx && x < *ex {
-                        self.closed_idx = Some(i);
-                        return Reaction::Redraw;
-                    }
+            let resolved =
+                crate::DrawsPrimitives::layout_primitive(backend, Self::RECT, &self.bar()).layout;
+            // `hit_test` walks close regions before tab bodies, so a
+            // click on a close glyph never reads as its tab's body.
+            match resolved.hit_test(position.x - Self::RECT.x, position.y - Self::RECT.y) {
+                crate::primitives::tab_bar::TabBarHit::TabClose(i) => {
+                    self.closed_idx = Some(i);
+                    Reaction::Redraw
                 }
-            }
-            for (i, (sx, ex)) in hits.slot_positions.iter().enumerate() {
-                if x >= *sx && x < *ex {
+                crate::primitives::tab_bar::TabBarHit::Tab(i) => {
                     self.active = i;
-                    return Reaction::Redraw;
+                    Reaction::Redraw
                 }
+                _ => Reaction::Continue,
             }
-            Reaction::Continue
         }
+    }
+
+    /// The `(bar rect, resolved layout)` the widget contract recorded
+    /// for `id` on the frame just painted — the record
+    /// [`crate::primitive::with_painted_widgets`] exposes, narrowed back
+    /// to `TabBar`'s own layout type.
+    fn painted_tab_bar_layout(
+        id: &WidgetId,
+    ) -> Option<(Rect, crate::primitives::tab_bar::TabBarPrimitiveLayout)> {
+        crate::primitive::with_painted_widgets(|p| {
+            let (rect, layout) = p.painted_layout(id)?;
+            Some((
+                rect,
+                layout
+                    .downcast_ref::<crate::primitives::tab_bar::TabBarPrimitiveLayout>()?
+                    .clone(),
+            ))
+        })
     }
 
     /// Acceptance criterion: with a 3-tab bar rendered,
@@ -1178,60 +1238,45 @@ mod tests {
         );
     }
 
-    /// The no-paint [`Backend::tab_bar_layout`] twin an app hit-tests
-    /// clicks against must report the geometry the bar was *painted*
-    /// with — not an independent estimate. In headless testing there is
-    /// no Pango handle outside the frame scope, so both the paint path
-    /// and the layout twin must measure the same fonts identically;
-    /// this test pins them as exact equality so the two paths can't
-    /// drift apart on any font.
+    /// The no-paint [`crate::DrawsPrimitives::layout_primitive`] twin an
+    /// app hit-tests clicks against must report the geometry the bar was
+    /// *painted* with — not an independent estimate. In headless testing
+    /// there is no Pango handle outside the frame scope, so both the
+    /// paint path and the layout twin must measure the same fonts
+    /// identically; this test pins them as exact equality so the two
+    /// paths can't drift apart on any font.
     #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_twin_matches_painted_geometry_headless() {
+    fn layout_twin_matches_painted_geometry_headless() {
         let app = InteractiveTabBarApp::new(0);
         let mut driver = GtkDriver::new(app, TAB_BAR_W, TAB_BAR_H);
         let bar = driver.app().bar();
 
-        let (rect, painted) = driver
-            .core
-            .backend()
-            .cached_tab_bar_layout(&bar.id)
-            .map(|(r, l)| (r, l.clone()))
-            .expect("the first frame painted the tab bar");
-        let hits = crate::Backend::tab_bar_layout(driver.core.backend_mut(), rect, &bar);
+        let (rect, painted) =
+            painted_tab_bar_layout(&bar.id).expect("the first frame painted the tab bar");
+        assert!(
+            !painted.layout.visible_tabs.is_empty(),
+            "sanity: the painted strip must show at least one tab"
+        );
+        let twin =
+            crate::DrawsPrimitives::layout_primitive(driver.core.backend_mut(), rect, &bar).layout;
 
-        for vt in &painted.visible_tabs {
-            let painted_slot = (
-                (rect.x + vt.bounds.x) as f64,
-                (rect.x + vt.bounds.x + vt.bounds.width) as f64,
-            );
-            assert_eq!(
-                hits.slot_positions[vt.tab_idx], painted_slot,
-                "tab {} body: click-time region must equal the painted one",
-                vt.tab_idx
-            );
-            let painted_close = vt
-                .close_bounds
-                .map(|cb| ((rect.x + cb.x) as f64, (rect.x + cb.x + cb.width) as f64));
-            assert_eq!(
-                hits.close_bounds[vt.tab_idx], painted_close,
-                "tab {} close button: click-time region must equal the painted one",
-                vt.tab_idx
-            );
-        }
+        assert_eq!(
+            twin, painted.layout,
+            "the no-paint layout twin must report exactly the `TabBarLayout` \
+             the bar was last painted with"
+        );
     }
 
     /// Narrow-strip counterpart to
-    /// [`tab_bar_layout_twin_matches_painted_geometry_headless`]: a tab
-    /// whose full label doesn't fit the remaining strip width gets
-    /// ellipsis-fitted at *paint* time (`gtk::tab_bar`'s rasteriser) —
-    /// the no-paint [`Backend::tab_bar_layout`] twin must report that
+    /// [`layout_twin_matches_painted_geometry_headless`]: a tab whose
+    /// full label doesn't fit the remaining strip width gets
+    /// ellipsis-fitted at *paint* time — the no-paint
+    /// [`crate::DrawsPrimitives::layout_primitive`] twin must report that
     /// same fitted tab as visible, with the same slot and close-button
     /// bounds, not fall back to the pre-fit geometry that would have
     /// dropped it off the strip entirely.
     #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_twin_matches_painted_geometry_headless_narrow_strip() {
+    fn layout_twin_matches_painted_geometry_headless_narrow_strip() {
         let long_label = "a_very_long_filename_for_this_single_tab_that_never_fits.rs";
         let make_bar = || TabBar {
             id: WidgetId::new("tabs"),
@@ -1256,6 +1301,7 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         };
 
         struct NarrowBoundaryTabBarApp {
@@ -1267,10 +1313,11 @@ mod tests {
             type AreaId = ();
 
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
-                backend.draw_tab_bar(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, self.width as f32, TAB_BAR_H as f32),
                     &self.bar,
-                    None,
+                    &(),
                 );
             }
 
@@ -1292,17 +1339,15 @@ mod tests {
             TAB_BAR_H,
         );
         let bar_id = WidgetId::new("tabs");
-        let (_, probe_layout) = probe
-            .core
-            .backend()
-            .cached_tab_bar_layout(&bar_id)
-            .expect("the first frame painted the tab bar");
+        let (_, probe_layout) =
+            painted_tab_bar_layout(&bar_id).expect("the first frame painted the tab bar");
         assert_eq!(
-            probe_layout.visible_tabs.len(),
+            probe_layout.layout.visible_tabs.len(),
             2,
             "both tabs must fit at a generous width"
         );
-        let tab0_w = probe_layout.visible_tabs[0].bounds.width;
+        let tab0_w = probe_layout.layout.visible_tabs[0].bounds.width;
+        drop(probe);
 
         // A strip that fits tab 0 plus only a little over 80px of tab
         // 1 — nowhere near the long label's full width, so tab 1 must
@@ -1315,66 +1360,21 @@ mod tests {
         let mut driver = GtkDriver::new(app, narrow_w, TAB_BAR_H);
         let bar = make_bar();
 
-        let (rect, painted) = driver
-            .core
-            .backend()
-            .cached_tab_bar_layout(&bar_id)
-            .map(|(r, l)| (r, l.clone()))
-            .expect("the first frame painted the tab bar");
+        let (rect, painted) =
+            painted_tab_bar_layout(&bar_id).expect("the first frame painted the tab bar");
         assert_eq!(
-            painted.visible_tabs.len(),
+            painted.layout.visible_tabs.len(),
             2,
             "tab 1 must still appear, ellipsis-fitted, instead of being dropped"
         );
 
-        let hits = crate::Backend::tab_bar_layout(driver.core.backend_mut(), rect, &bar);
-
-        for vt in &painted.visible_tabs {
-            let painted_slot = (
-                (rect.x + vt.bounds.x) as f64,
-                (rect.x + vt.bounds.x + vt.bounds.width) as f64,
-            );
-            assert_eq!(
-                hits.slot_positions[vt.tab_idx], painted_slot,
-                "tab {} body: the no-paint twin must report the same slot the \
-                 narrow strip actually painted, not fall back to pre-fit geometry",
-                vt.tab_idx
-            );
-            let painted_close = vt
-                .close_bounds
-                .map(|cb| ((rect.x + cb.x) as f64, (rect.x + cb.x + cb.width) as f64));
-            assert_eq!(
-                hits.close_bounds[vt.tab_idx], painted_close,
-                "tab {} close button: the no-paint twin must report the close box \
-                 the narrow strip actually painted, not `None`",
-                vt.tab_idx
-            );
-        }
-    }
-
-    /// [`Backend::resolve_tab_bar_layout`] must report the exact
-    /// geometry the bar was painted with, headless and all.
-    /// Both the paint cache and this accessor deal in [`TabBarLayout`]
-    /// directly.
-    #[test]
-    fn resolve_tab_bar_layout_matches_painted_geometry_headless() {
-        let app = InteractiveTabBarApp::new(0);
-        let mut driver = GtkDriver::new(app, TAB_BAR_W, TAB_BAR_H);
-        let bar = driver.app().bar();
-
-        let (rect, painted) = driver
-            .core
-            .backend()
-            .cached_tab_bar_layout(&bar.id)
-            .map(|(r, l)| (r, l.clone()))
-            .expect("the first frame painted the tab bar");
-        let resolved =
-            crate::Backend::resolve_tab_bar_layout(driver.core.backend_mut(), rect, &bar);
+        let twin =
+            crate::DrawsPrimitives::layout_primitive(driver.core.backend_mut(), rect, &bar).layout;
 
         assert_eq!(
-            resolved, painted,
-            "`resolve_tab_bar_layout` must report exactly the `TabBarLayout` \
-             the bar was last painted with"
+            twin, painted.layout,
+            "the no-paint twin must report the same fitted strip the narrow \
+             bar actually painted, not fall back to pre-fit geometry"
         );
     }
 
@@ -1446,7 +1446,8 @@ mod tests {
             type AreaId = ();
 
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
-                backend.draw_tab_bar(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, 0.0, TAB_BAR_W as f32, TAB_BAR_H as f32),
                     &TabBar {
                         id: WidgetId::new("tabs"),
@@ -1462,8 +1463,9 @@ mod tests {
                         active_accent: None,
                         show_tab_close: true,
                         compact: false,
+                        ..Default::default()
                     },
-                    None,
+                    &(),
                 );
             }
 
@@ -1495,7 +1497,8 @@ mod tests {
             type AreaId = ();
 
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
-                backend.draw_tab_bar(
+                crate::DrawsPrimitives::draw_dyn(
+                    backend,
                     // Tab 0's 80-char label alone vastly exceeds this
                     // width, so the full set can never fit — guarantees
                     // the "everything fits" layout branch (which would
@@ -1538,8 +1541,9 @@ mod tests {
                         active_accent: None,
                         show_tab_close: true,
                         compact: false,
+                        ..Default::default()
                     },
-                    None,
+                    &(),
                 );
             }
 

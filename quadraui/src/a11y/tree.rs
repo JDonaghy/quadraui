@@ -5,8 +5,8 @@
 //! # Shape
 //!
 //! [`A11yTreeBuilder`] consumes a [`crate::frame::OwnedFrame`] (the
-//! serde-capable per-surface snapshot) and a [`FocusManager`], and
-//! produces either
+//! serde-capable per-surface snapshot) and a [`FocusSource`] — today
+//! always a [`crate::focus::FocusTree`] — and produces either
 //!
 //! - a whole [`A11yTree`] — every node, in document order, root first —
 //!   which is what tests and the snapshot seam assert against, or
@@ -111,12 +111,76 @@
 //! (computed before windowing, from the primitive's true row count) stays
 //! correct regardless: row 50,000 of a windowed 100k-row table still
 //! reports "row 50,000 of 100,000", not "of 200".
+//!
+//! # Stable JSON form
+//!
+//! [`A11yTree`] implements `serde::Serialize` as the `snapshot` MCP
+//! tool's wire shape: a top-level `focus` field naming the node currently
+//! holding accessibility focus, and a `root` field holding the whole
+//! tree, nested by `children` rather than flattened into a list. Every
+//! node carries `id`, `role`, `focused` and `actions` always; `widget_id`,
+//! `label`, `description`, `value`, `selected`, `expanded`, `checked`,
+//! `disabled`, `bounds` and `total_rows` are omitted — not emitted as
+//! `null` — whenever the node carries no such state. `widget_id` is
+//! present only when the node's owning widget is in the tree's
+//! crate-internal owner side-table (the same table [`super::route_action`]
+//! consults). `actions` is [`A11yTreeNode::supported_actions`]: exactly
+//! what [`super::route_action`] would accept for that node, serialized as
+//! lowercase snake_case strings.
+//!
+//! ```json
+//! {
+//!   "focus": 7823450981,
+//!   "root": {
+//!     "id": 42,
+//!     "role": "window",
+//!     "label": "quadraui",
+//!     "focused": false,
+//!     "actions": [],
+//!     "children": [
+//!       {
+//!         "id": 918273645,
+//!         "widget_id": "files",
+//!         "role": "list",
+//!         "label": "Files",
+//!         "focused": false,
+//!         "actions": ["focus"],
+//!         "children": [
+//!           {
+//!             "id": 7823450981,
+//!             "role": "list_item",
+//!             "label": "a.rs",
+//!             "focused": true,
+//!             "selected": true,
+//!             "actions": ["focus", "click"],
+//!             "children": []
+//!           }
+//!         ]
+//!       }
+//!     ]
+//!   }
+//! }
+//! ```
+//!
+//! Every `id` equals the real [`A11yNodeId::for_widget`]/[`A11yNodeId::child`]
+//! chain this builder produced for that node (serialized as the id's raw
+//! `u64`), so a caller that already has one — from a previous snapshot, or
+//! from walking this one — can hand it straight to [`super::route_action`]
+//! as the `target` for an `act` call; see [`A11yNodeId`]'s own doc for why
+//! the same widget always produces the same id. A virtualised container
+//! (see "Virtualisation" above) reports `total_rows` only once a
+//! primitive's row-loading window populates [`A11yInfo::total_rows`] with
+//! its true count; until a primitive does, it stays absent, which is also
+//! correct for a container that was never windowed at all.
 
 use std::collections::HashMap;
 
-use crate::a11y::{A11yChecked, A11yInfo, A11yLive, A11yRole};
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
+
+use crate::a11y::{A11yAction, A11yChecked, A11yInfo, A11yLive, A11yRole};
 use crate::event::Rect;
-use crate::focus::FocusManager;
+use crate::focus::FocusTree;
 use crate::frame::{OwnedContent, OwnedFrame, OwnedNode};
 use crate::primitives::board::{BoardColumn, BoardModel};
 use crate::primitives::completions::Completions;
@@ -128,6 +192,7 @@ use crate::primitives::palette::Palette;
 use crate::primitives::pipeline_view::{PipelineStage, PipelineView, StageStatus};
 use crate::primitives::toolbar::{Toolbar, ToolbarButton, ToolbarItemRole};
 use crate::primitives::tree::{TreeRow, TreeView};
+use crate::primitives::tree_table::TreeTable;
 use crate::types::{StyledText, WidgetId};
 
 /// How many rows around the scroll offset get a real [`A11yChild`] node.
@@ -205,11 +270,36 @@ impl A11yNodeId {
         self.0
     }
 
+    /// Rebuilds a node id from a prior [`Self::as_u64`] — the only form
+    /// an out-of-process caller ever sees (e.g. the `id` field of a
+    /// `quadraui::control::ControlRequest::Snapshot` reply, which
+    /// `quadraui-mcp`'s `act` tool round-trips back into an `act`
+    /// request's `node`). An in-process caller that already holds the
+    /// `WidgetId`/key that produced the id prefers
+    /// [`Self::for_key`]/[`Self::for_widget`]/[`Self::child`] instead,
+    /// which stay stable across frames by construction rather than by
+    /// copying a number around.
+    pub fn from_raw(id: u64) -> Self {
+        Self(id)
+    }
+
     /// The matching accesskit node id.
     #[cfg(feature = "a11y")]
     #[cfg_attr(docsrs, doc(cfg(feature = "a11y")))]
     pub fn to_accesskit(self) -> accesskit::NodeId {
         accesskit::NodeId(self.0)
+    }
+}
+
+/// Serializes as the id's raw [`A11yNodeId::as_u64`] — the same number a
+/// `snapshot` JSON caller hands back to [`super::route_action`] as an
+/// `act` call's `target`. See [`super::tree`]'s "Stable JSON form" section.
+impl Serialize for A11yNodeId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u64(self.0)
     }
 }
 
@@ -313,9 +403,7 @@ impl A11yTreeNode {
     /// derived purely from its role and state, so assistive technology
     /// only ever offers an action [`crate::a11y::route_action`] can
     /// actually turn into a `UiEvent`. A disabled node supports none.
-    pub fn supported_actions(&self) -> Vec<crate::a11y::A11yAction> {
-        use crate::a11y::A11yAction;
-
+    pub fn supported_actions(&self) -> Vec<A11yAction> {
         if self.info.disabled == Some(true) {
             return Vec::new();
         }
@@ -379,6 +467,9 @@ impl A11yTreeNode {
         let mut node = accesskit::Node::new(self.role().into());
         if let Some(label) = self.label() {
             node.set_label(label.to_string());
+        }
+        if let Some(description) = &self.info.description {
+            node.set_description(description.clone());
         }
         if let Some(rect) = self.bounds {
             node.set_bounds(accesskit::Rect::new(
@@ -556,6 +647,88 @@ impl A11yTree {
     }
 }
 
+/// [`A11yTree`]'s JSON form: a top-level `focus` id plus the whole tree,
+/// nested under `root`. See the module doc's "Stable JSON form" section
+/// for the full field list and an example.
+impl Serialize for A11yTree {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let root = self
+            .node(self.root)
+            .expect("A11yTree::root always names a node build_tree inserted");
+        let mut state = serializer.serialize_struct("A11yTree", 2)?;
+        state.serialize_field("focus", &self.focus)?;
+        state.serialize_field("root", &A11yNodeJson::new(self, root))?;
+        state.end()
+    }
+}
+
+/// One node of [`A11yTree`]'s JSON form. Built fresh per [`A11yTree`]
+/// serialization rather than stored on [`A11yTreeNode`] itself — the
+/// `widget_id` and `focused` fields depend on the whole tree (the owner
+/// side-table, and which node currently holds focus), not just the one
+/// node.
+#[derive(Serialize)]
+struct A11yNodeJson<'a> {
+    id: A11yNodeId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    widget_id: Option<&'a str>,
+    role: A11yRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
+    focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expanded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked: Option<A11yChecked>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds: Option<Rect>,
+    actions: Vec<A11yAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_rows: Option<u32>,
+    children: Vec<A11yNodeJson<'a>>,
+}
+
+impl<'a> A11yNodeJson<'a> {
+    fn new(tree: &'a A11yTree, node: &'a A11yTreeNode) -> Self {
+        let widget_id = tree
+            .owner(node.id)
+            .map(|(widget, _key, _kind)| widget.as_str());
+        Self {
+            id: node.id,
+            widget_id,
+            role: node.role(),
+            label: node.label(),
+            description: node.info.description.as_deref(),
+            value: node.info.value.as_deref(),
+            focused: tree.focus == node.id,
+            selected: node.info.selected,
+            expanded: node.info.expanded,
+            checked: node.info.checked,
+            disabled: node.info.disabled,
+            bounds: node.bounds,
+            actions: node.supported_actions(),
+            total_rows: node.info.total_rows,
+            children: node
+                .children
+                .iter()
+                .filter_map(|id| tree.node(*id))
+                .map(|child| A11yNodeJson::new(tree, child))
+                .collect(),
+        }
+    }
+}
+
 /// An incremental tree update: the nodes that changed since the last
 /// one, plus the focus (always) and the root (first update only).
 #[derive(Debug, Clone, PartialEq)]
@@ -592,6 +765,25 @@ impl A11yUpdate {
             tree_id: accesskit::TreeId::ROOT,
             focus: self.focus.to_accesskit(),
         }
+    }
+}
+
+/// Where [`A11yTreeBuilder`]/[`frame_to_tree`] read "what's currently
+/// focused" from.
+///
+/// Implemented by [`FocusTree`]. A11y tree building only ever needs
+/// "which whole widget is focused": a composite widget's focused *child*
+/// is resolved separately, through
+/// [`crate::a11y::A11yPrimitive::a11y_focus_key`], so this trait
+/// deliberately throws away `FocusTree`'s `SubTarget` half.
+pub trait FocusSource {
+    /// The widget that currently holds focus, if any.
+    fn focused_widget(&self) -> Option<&WidgetId>;
+}
+
+impl FocusSource for FocusTree {
+    fn focused_widget(&self) -> Option<&WidgetId> {
+        self.focused().map(|(id, _)| id)
     }
 }
 
@@ -661,7 +853,7 @@ impl A11yTreeBuilder {
 
     /// The full tree for this frame. Does not touch the diff state, so
     /// it can be called freely from tests and debug tooling.
-    pub fn tree(&self, frame: &OwnedFrame, focus: &FocusManager) -> A11yTree {
+    pub fn tree(&self, frame: &OwnedFrame, focus: &dyn FocusSource) -> A11yTree {
         build_tree(
             frame,
             focus,
@@ -673,7 +865,7 @@ impl A11yTreeBuilder {
 
     /// The next update for this frame: the whole tree the first time,
     /// only the changed nodes afterwards.
-    pub fn update(&mut self, frame: &OwnedFrame, focus: &FocusManager) -> A11yUpdate {
+    pub fn update(&mut self, frame: &OwnedFrame, focus: &dyn FocusSource) -> A11yUpdate {
         let tree = self.tree(frame, focus);
         let full = !self.sent_tree;
         let nodes: Vec<A11yTreeNode> = if full {
@@ -712,7 +904,7 @@ impl A11yTreeBuilder {
     pub fn tree_update(
         &mut self,
         frame: &OwnedFrame,
-        focus: &FocusManager,
+        focus: &dyn FocusSource,
     ) -> accesskit::TreeUpdate {
         self.update(frame, focus).to_tree_update()
     }
@@ -720,7 +912,7 @@ impl A11yTreeBuilder {
 
 /// The full accessibility tree for one frame, with the default root
 /// label — the stateless convenience form of [`A11yTreeBuilder::tree`].
-pub fn frame_to_tree(frame: &OwnedFrame, focus: &FocusManager) -> A11yTree {
+pub fn frame_to_tree(frame: &OwnedFrame, focus: &dyn FocusSource) -> A11yTree {
     build_tree(frame, focus, DEFAULT_ROOT_LABEL, None, &HashMap::new())
 }
 
@@ -735,10 +927,29 @@ pub fn frame_to_tree(frame: &OwnedFrame, focus: &FocusManager) -> A11yTree {
 /// topmost dialog surface in the frame.
 pub fn frame_to_tree_with_modal(
     frame: &OwnedFrame,
-    focus: &FocusManager,
+    focus: &dyn FocusSource,
     modal_top: Option<&WidgetId>,
 ) -> A11yTree {
     build_tree(frame, focus, DEFAULT_ROOT_LABEL, modal_top, &HashMap::new())
+}
+
+/// The accessibility tree for whatever `backend` most recently painted
+/// through the canonical [`crate::frame::ScreenLayout`] paint path
+/// (D-006), when live-frame capture is enabled on it — `None` when
+/// capture is disabled, nothing has painted since it was enabled, or
+/// `backend` doesn't implement capture at all. Opt in first, via
+/// [`crate::frame::set_frame_capture`]. See
+/// [`crate::Backend::last_frame`]'s doc for the contract and the
+/// `crate::frame` module doc's "Live-frame capture for accessibility"
+/// section.
+///
+/// Combines [`crate::Backend::last_frame`] with
+/// [`crate::Backend::focus_tree`] — the same two inputs
+/// [`A11yTreeBuilder::tree`]/[`frame_to_tree`] already take explicitly,
+/// just read straight off the live backend instead of a test scenario.
+pub fn backend_a11y_tree(backend: &dyn crate::Backend) -> Option<A11yTree> {
+    let frame = backend.last_frame()?;
+    Some(frame_to_tree(frame, backend.focus_tree()))
 }
 
 /// The identity a modal stack entry is matched against. Overlay
@@ -769,7 +980,7 @@ fn modal_surface(frame: &OwnedFrame, modal_top: Option<&WidgetId>) -> Option<usi
 
 fn build_tree(
     frame: &OwnedFrame,
-    focus: &FocusManager,
+    focus: &dyn FocusSource,
     root_label: &str,
     modal_top: Option<&WidgetId>,
     children_overrides: &HashMap<WidgetId, Vec<A11yChild>>,
@@ -826,10 +1037,16 @@ fn build_tree(
         let child_ids: Vec<A11yNodeId> =
             children.iter().map(|child| id.child(&child.key)).collect();
 
-        if focus.focused() == owned.widget_id.as_ref() && owned.widget_id.is_some() {
+        if focus.focused_widget() == owned.widget_id.as_ref() && owned.widget_id.is_some() {
             focus_id = match &described.focus_key {
-                Some(key) if child_ids.contains(&id.child(key)) => id.child(key),
-                _ => id,
+                // Searches the *whole* subtree, not just `children`
+                // itself, since a focus key can name a grandchild —
+                // `CellGrid::a11y_focus_key` names a `cell.{row}.{col}`
+                // nested under its own `row.{row}` node, not a direct
+                // child of the grid the way `DataTable`/`ListView`'s own
+                // focus keys are.
+                Some(key) => find_descendant(id, children, key).unwrap_or(id),
+                None => id,
             };
         }
 
@@ -867,15 +1084,15 @@ fn build_tree(
                 },
             );
             if kind != A11yOwnerKind::Unsupported {
+                // Walks the *whole* subtree below each top-level child,
+                // not just the immediate children themselves — a flat
+                // primitive (`List`/`Tree`/`Form`) has none, so this is
+                // a no-op recursion for them, but `CellGrid`'s own
+                // `cell.{row}.{col}` keys are nested one level deeper,
+                // under a `row.{row}` node, and still need their own
+                // owner-table entry for `route_action` to find.
                 for child in &described.children {
-                    owners.insert(
-                        id.child(&child.key),
-                        A11yOwner {
-                            widget: *widget,
-                            key: child.key.clone(),
-                            kind,
-                        },
-                    );
+                    register_owner_subtree(&mut owners, id, *widget, kind, child);
                 }
             }
         }
@@ -889,6 +1106,53 @@ fn build_tree(
         focus: focus_id,
         nodes,
         owners,
+    }
+}
+
+/// Depth-first search for the descendant of `parent`'s `children`
+/// (searched at every depth, not just the top level) whose own
+/// [`A11yChild::key`] equals `key`, returning its real chained node id —
+/// the same parent-then-child [`A11yNodeId::child`] chain [`push_child`]
+/// builds, so the id this returns matches a real node in the tree
+/// [`push_child`] populates.
+fn find_descendant(parent: A11yNodeId, children: &[A11yChild], key: &str) -> Option<A11yNodeId> {
+    for child in children {
+        let id = parent.child(&child.key);
+        if child.key == key {
+            return Some(id);
+        }
+        if let Some(found) = find_descendant(id, &child.children, key) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Inserts an owner-table entry for `child` and, recursively, for every
+/// one of its own descendants — not just `child` itself — so a
+/// `route_action` target can be an arbitrarily nested grandchild (e.g.
+/// `CellGrid`'s `cell.{row}.{col}` nested one level under its own
+/// `row.{row}` node) and not just an immediate child of the owning
+/// widget, the shape every flat primitive (`List`/`Tree`/`Form`) that
+/// has no grandchildren already satisfies trivially.
+fn register_owner_subtree(
+    owners: &mut HashMap<A11yNodeId, A11yOwner>,
+    parent: A11yNodeId,
+    widget: WidgetId,
+    kind: A11yOwnerKind,
+    child: &A11yChild,
+) {
+    let id = parent.child(&child.key);
+    owners.insert(
+        id,
+        A11yOwner {
+            widget,
+            key: child.key.clone(),
+            kind,
+        },
+    );
+    for grandchild in &child.children {
+        register_owner_subtree(owners, id, widget, kind, grandchild);
     }
 }
 
@@ -928,6 +1192,7 @@ pub(crate) enum A11yOwnerKind {
     List,
     Tree,
     Form,
+    CellGrid,
     Unsupported,
 }
 
@@ -935,9 +1200,10 @@ pub(crate) enum A11yOwnerKind {
 /// side-table population in [`build_tree`].
 fn content_route_kind(content: &OwnedContent) -> A11yOwnerKind {
     match content {
-        OwnedContent::List(_) => A11yOwnerKind::List,
+        OwnedContent::ListWidget(_) => A11yOwnerKind::List,
         OwnedContent::Tree(_) => A11yOwnerKind::Tree,
         OwnedContent::Form(_) => A11yOwnerKind::Form,
+        OwnedContent::CellGrid(_) => A11yOwnerKind::CellGrid,
         _ => A11yOwnerKind::Unsupported,
     }
 }
@@ -999,21 +1265,11 @@ impl Described {
             focus_key: None,
         }
     }
-
-    /// A surface whose content is not captured in the frame: it still gets
-    /// a real role and name, just no children.
-    fn labelled(role: A11yRole, label: &str) -> Self {
-        Self {
-            info: A11yInfo::new().with_role(role).with_label(label),
-            children: Vec::new(),
-            focus_key: None,
-        }
-    }
 }
 
 fn describe(content: &OwnedContent) -> Described {
     match content {
-        OwnedContent::List(list) => Described::from_primitive(list),
+        OwnedContent::ListWidget(list) => Described::from_primitive(list),
         OwnedContent::Toolbar(bar) => Described::from_primitive(bar),
         OwnedContent::TabBar(bar) => Described::from_primitive(bar),
         OwnedContent::ActivityBar(bar) => Described::from_primitive(bar),
@@ -1032,11 +1288,10 @@ fn describe(content: &OwnedContent) -> Described {
         OwnedContent::Scrollbar(sb) => Described::from_primitive(sb),
         OwnedContent::Split(split) => Described::from_primitive(split),
         OwnedContent::SplitTree(tree) => Described::from_primitive(tree),
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`.
-        OwnedContent::Panel(panel) => Described::from_primitive(panel),
         OwnedContent::SidebarPanel(panel) => Described::from_primitive(panel),
         OwnedContent::Editor(editor) => Described::from_primitive(editor),
         OwnedContent::TextInput(ti) => Described::from_primitive(ti),
+        OwnedContent::TextField(tf) => Described::from_primitive(tf),
         OwnedContent::TextDisplay(td) => Described::from_primitive(td),
         OwnedContent::Terminal(term) => Described::from_primitive(term),
         OwnedContent::DiffView(view) => Described::from_primitive(view),
@@ -1052,10 +1307,7 @@ fn describe(content: &OwnedContent) -> Described {
         OwnedContent::Board(model) => Described::from_primitive(model),
         OwnedContent::MessageList(list) => Described::from_primitive(list),
         OwnedContent::PipelineView(view) => Described::from_primitive(view),
-        // Unit variants: the source surface carries no serializable
-        // content, so only the role and name survive the frame capture.
-        OwnedContent::FindReplace => Described::labelled(A11yRole::Form, "Find and replace"),
-        OwnedContent::DropOverlay => Described::labelled(A11yRole::Presentation, "Drop overlay"),
+        OwnedContent::CellGrid(grid) => Described::from_primitive(grid),
         other => Described::fallback(other),
     }
 }
@@ -1067,6 +1319,7 @@ fn merge(base: A11yInfo, over: &A11yInfo) -> A11yInfo {
     let mut merged = base;
     merged.a11y_role = over.a11y_role.or(merged.a11y_role);
     merged.a11y_label = over.a11y_label.clone().or(merged.a11y_label);
+    merged.description = over.description.clone().or(merged.description);
     merged.selected = over.selected.or(merged.selected);
     merged.expanded = over.expanded.or(merged.expanded);
     merged.checked = over.checked.or(merged.checked);
@@ -1080,6 +1333,7 @@ fn merge(base: A11yInfo, over: &A11yInfo) -> A11yInfo {
     merged.live = over.live.or(merged.live);
     merged.hidden = over.hidden.or(merged.hidden);
     merged.modal = over.modal.or(merged.modal);
+    merged.total_rows = over.total_rows.or(merged.total_rows);
     merged
 }
 
@@ -1095,12 +1349,10 @@ fn content_kind(content: &OwnedContent) -> &'static str {
         OwnedContent::TextDisplay(_) => "Text",
         OwnedContent::MultiSectionView(_) => "Multi-section view",
         OwnedContent::Tree(_) => "Tree",
-        OwnedContent::List(_) => "List",
+        OwnedContent::ListWidget(_) => "List",
         OwnedContent::Form(_) => "Form",
         OwnedContent::MenuBar(_) => "Menu bar",
         OwnedContent::Split(_) => "Split",
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`.
-        OwnedContent::Panel(_) => "Panel",
         OwnedContent::Scrollbar(_) => "Scrollbar",
         OwnedContent::Palette(_) => "Palette",
         OwnedContent::Tooltip(_) => "Tooltip",
@@ -1111,6 +1363,7 @@ fn content_kind(content: &OwnedContent) -> &'static str {
         OwnedContent::RichTextPopup(_) => "Rich text popup",
         OwnedContent::Toast(_) => "Notifications",
         OwnedContent::DataTable(_) => "Table",
+        OwnedContent::CellGrid(_) => "Cell grid",
         OwnedContent::Chart(_) => "Chart",
         OwnedContent::Canvas(_) => "Canvas",
         OwnedContent::Board(_) => "Board",
@@ -1125,9 +1378,11 @@ fn content_kind(content: &OwnedContent) -> &'static str {
         OwnedContent::Spinner(_) => "Spinner",
         OwnedContent::SplitTree(_) => "Split tree",
         OwnedContent::TextInput(_) => "Text input",
+        OwnedContent::TextField(_) => "Text field",
         OwnedContent::Toolbar(_) => "Toolbar",
-        OwnedContent::DropOverlay => "Drop overlay",
-        OwnedContent::FindReplace => "Find and replace",
+        OwnedContent::Switch(_) => "Switch",
+        OwnedContent::RadioGroup(_) => "Radio group",
+        OwnedContent::Button(_) => "Button",
         OwnedContent::Opaque => "Content",
     }
 }
@@ -1173,6 +1428,9 @@ fn state_tokens(node: &A11yTreeNode, focused: bool) -> Vec<String> {
     }
     if info.read_only == Some(true) {
         tokens.push("readonly".to_string());
+    }
+    if let Some(description) = &info.description {
+        tokens.push(format!("desc=\"{}\"", escape_snapshot_text(description)));
     }
     if let Some(value) = &info.value {
         tokens.push(format!("value=\"{}\"", escape_snapshot_text(value)));
@@ -1326,12 +1584,66 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
         ToolbarButton::Separator => format!("separator.{idx}"),
         ToolbarButton::Label { .. } => format!("label.{idx}"),
         ToolbarButton::Spacer => format!("spacer.{idx}"),
+        ToolbarButton::Group { id, .. } => format!("group.{}", id.as_str()),
+        ToolbarButton::Field { id, .. } => format!("field.{}", id.as_str()),
+        ToolbarButton::MenuButton { id, .. } => format!("menubutton.{}", id.as_str()),
+    }
+}
+
+/// a11y info + role for one [`ToolbarButton::Group`] child, shared by
+/// [`toolbar_child`]'s `Group` arm — `exclusive` picks
+/// [`A11yRole::RadioButton`] (a segmented control's own child role) over
+/// the plain [`A11yRole::Button`] a non-exclusive group's independent
+/// actions keep.
+fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
+    match item {
+        ToolbarButton::Action {
+            label,
+            enabled,
+            is_active,
+            tooltip,
+            ..
+        } => {
+            let role = if exclusive {
+                A11yRole::RadioButton
+            } else {
+                A11yRole::Button
+            };
+            let mut info = A11yInfo::new().with_role(role).with_disabled(!*enabled);
+            if let Some(label) = non_empty(label.clone()) {
+                info = info.with_label(label);
+            }
+            info = if exclusive {
+                info.with_selected(*is_active)
+            } else if *is_active {
+                info.with_checked(A11yChecked::True)
+            } else {
+                info
+            };
+            if let Some(tooltip) = non_empty(tooltip.clone()) {
+                info = info.with_value(tooltip);
+            }
+            info
+        }
+        ToolbarButton::Label { text, .. } => {
+            let mut info = A11yInfo::new().with_role(A11yRole::Group);
+            if let Some(label) = non_empty(text.clone()) {
+                info = info.with_label(label);
+            }
+            info
+        }
+        // A well-behaved `Group` never nests one of these.
+        ToolbarButton::Separator
+        | ToolbarButton::Spacer
+        | ToolbarButton::Group { .. }
+        | ToolbarButton::Field { .. }
+        | ToolbarButton::MenuButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
     }
 }
 
 fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A11yChild {
     let key = toolbar_child_key(idx, button);
-    let info = match button {
+    match button {
         ToolbarButton::Action {
             label,
             enabled,
@@ -1361,11 +1673,13 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             if let Some(tooltip) = non_empty(tooltip.clone()) {
                 info = info.with_value(tooltip);
             }
-            info
+            A11yChild::new(key, info)
         }
         // A separator is pure visual grouping: an assistive technology
         // should step straight over it.
-        ToolbarButton::Separator => A11yInfo::new().with_role(A11yRole::Presentation),
+        ToolbarButton::Separator => {
+            A11yChild::new(key, A11yInfo::new().with_role(A11yRole::Presentation))
+        }
         // Static text in a toolbar has no interactive role; it reads as
         // a labelled group so its text is still announced.
         ToolbarButton::Label { text, .. } => {
@@ -1373,13 +1687,64 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             if let Some(label) = non_empty(text.clone()) {
                 info = info.with_label(label);
             }
-            info
+            A11yChild::new(key, info)
         }
         // A spacer is an invisible layout gap: no node an assistive
         // technology should ever land on.
-        ToolbarButton::Spacer => A11yInfo::new().with_role(A11yRole::Presentation),
-    };
-    A11yChild::new(key, info)
+        ToolbarButton::Spacer => {
+            A11yChild::new(key, A11yInfo::new().with_role(A11yRole::Presentation))
+        }
+        // `exclusive` picks `radiogroup` (a segmented control) over the
+        // plain `group` a cluster of independent actions (back/forward)
+        // reads as; each child nests underneath carrying its own role —
+        // see `toolbar_group_child_info`.
+        ToolbarButton::Group {
+            items,
+            exclusive,
+            label,
+            ..
+        } => {
+            let group_role = if *exclusive {
+                A11yRole::RadioGroup
+            } else {
+                A11yRole::Group
+            };
+            let mut info = A11yInfo::new().with_role(group_role);
+            if let Some(label) = label.clone().and_then(non_empty) {
+                info = info.with_label(label);
+            }
+            let children = items
+                .iter()
+                .enumerate()
+                .map(|(cidx, item)| {
+                    let ckey = format!("{key}.{}", toolbar_child_key(cidx, item));
+                    A11yChild::new(ckey, toolbar_group_child_info(item, *exclusive))
+                })
+                .collect();
+            A11yChild::new(key, info).with_children(children)
+        }
+        // An embedded search/filter field — reads the same as a
+        // standalone `TextInput`.
+        ToolbarButton::Field { field, .. } => {
+            let mut info = A11yInfo::new().with_role(A11yRole::TextInput);
+            if let Some(label) = non_empty(field.placeholder.clone()) {
+                info = info.with_label(label);
+            }
+            if !field.value.is_empty() {
+                info = info.with_value(field.value.clone());
+            }
+            A11yChild::new(key, info)
+        }
+        // A pull-down button — reads as a plain button; the submenu it
+        // opens isn't part of this static tree.
+        ToolbarButton::MenuButton { label, .. } => {
+            let mut info = A11yInfo::new().with_role(A11yRole::Button);
+            if let Some(label) = non_empty(label.clone()) {
+                info = info.with_label(label);
+            }
+            A11yChild::new(key, info)
+        }
+    }
 }
 
 impl A11yPrimitive for DataTable {
@@ -1404,6 +1769,47 @@ impl A11yPrimitive for DataTable {
 
     fn a11y_focus_key(&self) -> Option<String> {
         self.selected_idx.map(|idx| format!("row.{idx}"))
+    }
+}
+
+/// A tree table reads as its wrapped table (the header row, the footer),
+/// with each body row carrying its tree level, place among its siblings
+/// and expand state, and its cells as children.
+impl A11yPrimitive for TreeTable {
+    fn a11y_info(&self) -> A11yInfo {
+        self.table.a11y_info()
+    }
+
+    fn a11y_children(&self) -> Vec<A11yChild> {
+        let table = &self.table;
+        let total = table.rows.len();
+        let positions = tree_path_positions(self.tree.iter().map(|n| n.path.as_slice()));
+        let mut children: Vec<A11yChild> = vec![data_table_header(table)];
+        children.extend(a11y_window(table.scroll_offset, total).map(|idx| {
+            let selected = table.is_row_selected(idx);
+            let info = match (self.tree.get(idx), positions.get(idx)) {
+                (Some(node), Some(&pos)) => {
+                    tree_row_info(A11yRole::Row, node.indent, node.is_expanded, pos, selected)
+                }
+                _ => in_set(
+                    A11yInfo::new()
+                        .with_role(A11yRole::Row)
+                        .with_selected(selected),
+                    idx,
+                    total,
+                ),
+            };
+            A11yChild::new(format!("row.{idx}"), info)
+                .with_children(row_cells(&table.rows[idx].cells))
+        }));
+        if let Some(footer) = &table.footer {
+            children.push(data_table_footer(footer));
+        }
+        children
+    }
+
+    fn a11y_focus_key(&self) -> Option<String> {
+        self.table.a11y_focus_key()
     }
 }
 
@@ -1462,7 +1868,7 @@ fn data_table_row(table: &DataTable, idx: usize, total: usize) -> A11yChild {
     let info = in_set(
         A11yInfo::new()
             .with_role(A11yRole::Row)
-            .with_selected(table.selected_idx == Some(idx)),
+            .with_selected(table.is_row_selected(idx)),
         idx,
         total,
     );
@@ -1494,14 +1900,19 @@ fn parent_path(path: &[u16]) -> &[u16] {
 /// enough for this to matter in practice can revisit this with an
 /// incrementally maintained index instead of a full rescan per frame.
 fn tree_row_positions(rows: &[TreeRow]) -> Vec<(u32, u32)> {
+    tree_path_positions(rows.iter().map(|row| row.path.as_slice()))
+}
+
+/// [`tree_row_positions`] over any flattened row list's paths, in order.
+fn tree_path_positions<'a>(paths: impl Iterator<Item = &'a [u16]> + Clone) -> Vec<(u32, u32)> {
     let mut sizes: HashMap<&[u16], u32> = HashMap::new();
-    for row in rows {
-        *sizes.entry(parent_path(&row.path)).or_insert(0) += 1;
+    for path in paths.clone() {
+        *sizes.entry(parent_path(path)).or_insert(0) += 1;
     }
     let mut seen: HashMap<&[u16], u32> = HashMap::new();
-    rows.iter()
-        .map(|row| {
-            let parent = parent_path(&row.path);
+    paths
+        .map(|path| {
+            let parent = parent_path(path);
             let size = sizes[parent];
             let pos = {
                 let entry = seen.entry(parent).or_insert(0);
@@ -1541,17 +1952,37 @@ impl A11yPrimitive for TreeView {
     }
 }
 
-fn tree_row_child(tree: &TreeView, idx: usize, pos: u32, size: u32) -> A11yChild {
-    let row = &tree.rows[idx];
-    let mut info = A11yInfo::new()
-        .with_role(A11yRole::TreeItem)
-        .with_level(row.indent as u32 + 1)
+/// A tree row's own semantics, shared by a [`TreeView`] row and a
+/// [`TreeTable`] row: its level, its place among its siblings, whether it
+/// is selected and, for a branch, whether it is expanded.
+fn tree_row_info(
+    role: A11yRole,
+    indent: u16,
+    is_expanded: Option<bool>,
+    (pos, size): (u32, u32),
+    selected: bool,
+) -> A11yInfo {
+    let info = A11yInfo::new()
+        .with_role(role)
+        .with_level(indent as u32 + 1)
         .with_position_in_set(pos)
         .with_set_size(size)
-        .with_selected(tree.selected_path.as_deref() == Some(row.path.as_slice()));
-    if let Some(expanded) = row.is_expanded {
-        info = info.with_expanded(expanded);
+        .with_selected(selected);
+    match is_expanded {
+        Some(expanded) => info.with_expanded(expanded),
+        None => info,
     }
+}
+
+fn tree_row_child(tree: &TreeView, idx: usize, pos: u32, size: u32) -> A11yChild {
+    let row = &tree.rows[idx];
+    let mut info = tree_row_info(
+        A11yRole::TreeItem,
+        row.indent,
+        row.is_expanded,
+        (pos, size),
+        tree.selected_path.as_deref() == Some(row.path.as_slice()),
+    );
     if let Some(label) = non_empty(plain_text(&row.text)) {
         info = info.with_label(label);
     }
@@ -1894,25 +2325,53 @@ mod tests {
     use crate::frame::{ScreenLayout, Surface};
     use crate::layout::{Anchor, Side};
     use crate::primitives::board::{BoardCard, BoardColumn, BoardModel};
-    use crate::primitives::canvas::Canvas;
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     use crate::primitives::chart::{Chart, ChartKind, Series};
-    use crate::primitives::completions::{
-        CompletionItem, CompletionKind, CompletionsLayout, CompletionsPlacement,
-    };
+    use crate::primitives::completions::{CompletionItem, CompletionKind};
     use crate::primitives::data_table::{Column, ColumnAlign, ColumnWidth, DataRow};
     use crate::primitives::float::{Float, FloatMeasure};
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     use crate::primitives::form::Form;
     use crate::primitives::list::ListItem;
     use crate::primitives::message_list::MessageRow;
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     use crate::primitives::multi_section_view::{
         Axis, EmptyBody, ScrollMode, Section, SectionBody, SectionHeader, SectionSize,
     };
     use crate::primitives::palette::{PaletteItem, PaletteMode};
     use crate::primitives::pipeline_view::{PipelineStage, StageStatus};
     use crate::primitives::scrollbar::Scrollbar;
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     use crate::primitives::terminal::{Terminal, TerminalCell};
     use crate::primitives::toolbar::ToolbarButton;
-    use crate::types::{Color, Decoration, SelectionMode, TreeStyle, WidgetId};
+    use crate::types::{Color, Decoration, WidgetId};
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    use crate::types::{SelectionMode, TreeStyle};
 
     fn list(id: &str, title: Option<&str>, items: &[&str], selected: usize) -> ListView {
         ListView {
@@ -1929,11 +2388,14 @@ mod tests {
                 .collect(),
             selected_idx: selected,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
@@ -1972,21 +2434,22 @@ mod tests {
     }
 
     fn list_surface() -> Surface {
-        Surface::List {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            list: list("files", Some("Files"), &["a.rs", "b.rs", "c.rs"], 1),
+            widget: Box::new(list("files", Some("Files"), &["a.rs", "b.rs", "c.rs"], 1)),
         }
     }
 
-    /// A surface whose capture carries no top-level `WidgetId` (the id
-    /// lives on the primitive, not the `Surface` variant itself).
-    fn canvas_surface() -> Surface {
-        Surface::Canvas {
+    /// A surface whose widget carries no `WidgetId` of its own: a drop
+    /// overlay is pure drag feedback.
+    fn id_less_surface() -> Surface {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            canvas: Canvas {
-                id: WidgetId::new("sketch"),
-                ops: Vec::new(),
-            },
+            widget: Box::new(crate::primitives::drop_zone::DropOverlay {
+                highlight: Some(Rect::new(1.0, 1.0, 2.0, 2.0)),
+                insertion_bar: None,
+                ghost_position: None,
+            }),
         }
     }
 
@@ -1994,9 +2457,9 @@ mod tests {
     /// `BoardModel` mapping (column/card roles and their independent
     /// position-in-set/set-size pairs).
     fn board_surface() -> Surface {
-        Surface::Board {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            model: BoardModel {
+            widget: Box::new(BoardModel {
                 id: WidgetId::new("sprint"),
                 columns: vec![
                     BoardColumn {
@@ -2042,7 +2505,7 @@ mod tests {
                 ],
                 selected_card_id: Some(WidgetId::new("card-2")),
                 col_scroll_offset: 0,
-            },
+            }),
         }
     }
 
@@ -2057,32 +2520,40 @@ mod tests {
             Rect::new(0.0, 0.0, 80.0, 24.0),
             FloatMeasure::new(10.0, 4.0),
         );
-        Surface::Float { float, layout }
+        Surface::Widget {
+            rect: layout.bounds,
+            widget: Box::new(float),
+        }
     }
 
     /// A mapped surface whose capture carries no `WidgetId`, and whose
     /// mapping emits a presentational child for the thumb.
     fn scrollbar_surface() -> Surface {
         let rect = Rect::new(29.0, 0.0, 1.0, 10.0);
-        Surface::Scrollbar {
+        Surface::Widget {
             rect,
-            sb: Scrollbar::vertical(WidgetId::new("files.vscroll"), rect, 0.0, 30.0, 10.0, 1.0),
+            widget: Box::new(Scrollbar::vertical(
+                WidgetId::new("files.vscroll"),
+                rect,
+                0.0,
+                30.0,
+                10.0,
+                1.0,
+            )),
         }
     }
 
     fn toolbar_surface() -> Surface {
-        Surface::Toolbar {
+        Surface::Widget {
             rect: Rect::new(0.0, 10.0, 30.0, 2.0),
-            bar: toolbar("tools"),
-            hovered: None,
-            pressed: None,
+            widget: Box::new(toolbar("tools")),
         }
     }
 
     #[test]
     fn root_is_a_window_covering_every_surface() {
         let frame = frame_with(vec![list_surface(), toolbar_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         let root = tree.node(tree.root()).expect("root node");
         assert_eq!(root.role(), A11yRole::Window);
         assert_eq!(root.label(), Some("quadraui"));
@@ -2093,7 +2564,7 @@ mod tests {
     #[test]
     fn list_maps_to_a_list_with_item_children() {
         let frame = frame_with(vec![list_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2107,7 +2578,7 @@ mod tests {
     #[test]
     fn toolbar_maps_buttons_with_disabled_state() {
         let frame = frame_with(vec![toolbar_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2160,6 +2631,95 @@ mod tests {
         assert_eq!(tab_children[1].info.selected, Some(false));
     }
 
+    /// An `exclusive` [`ToolbarButton::Group`] (a segmented view-mode
+    /// switcher) reads as a `radiogroup` carrying `radio` children, each
+    /// nested underneath it with its own `selected` state — matching the
+    /// child's `is_active`, not `checked`.
+    #[test]
+    fn exclusive_group_reads_as_a_radiogroup_with_radio_children() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("view"),
+            exclusive: true,
+            label: Some("View mode".to_string()),
+            items: vec![
+                ToolbarButton::Action {
+                    spec: None,
+                    id: WidgetId::new("icons"),
+                    label: "Icons".to_string(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: true,
+                    tooltip: String::new(),
+                },
+                ToolbarButton::Action {
+                    spec: None,
+                    id: WidgetId::new("list"),
+                    label: "List".to_string(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: false,
+                    tooltip: String::new(),
+                },
+            ],
+        }]);
+
+        let children = bar.a11y_children();
+        let group = &children[0];
+        assert_eq!(group.info.a11y_role, Some(A11yRole::RadioGroup));
+        assert_eq!(group.info.a11y_label.as_deref(), Some("View mode"));
+        assert_eq!(group.children.len(), 2);
+        assert_eq!(
+            group.children[0].info.a11y_role,
+            Some(A11yRole::RadioButton)
+        );
+        assert_eq!(group.children[0].info.a11y_label.as_deref(), Some("Icons"));
+        assert_eq!(group.children[0].info.selected, Some(true));
+        assert_eq!(group.children[1].info.selected, Some(false));
+    }
+
+    /// A non-`exclusive` [`ToolbarButton::Group`] (back/forward sharing
+    /// one pill) reads as a plain `group`, not a `radiogroup` — grouping
+    /// is purely visual chrome here, so its children keep the ordinary
+    /// `Button` role a standalone `Action` would get.
+    #[test]
+    fn non_exclusive_group_reads_as_a_plain_group_with_button_children() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("nav"),
+            exclusive: false,
+            label: None,
+            items: vec![
+                ToolbarButton::Action {
+                    spec: None,
+                    id: WidgetId::new("back"),
+                    label: "Back".to_string(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: false,
+                    tooltip: String::new(),
+                },
+                ToolbarButton::Action {
+                    spec: None,
+                    id: WidgetId::new("forward"),
+                    label: "Forward".to_string(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: false,
+                    is_active: false,
+                    tooltip: String::new(),
+                },
+            ],
+        }]);
+
+        let children = bar.a11y_children();
+        let group = &children[0];
+        assert_eq!(group.info.a11y_role, Some(A11yRole::Group));
+        assert_eq!(group.children[0].info.a11y_role, Some(A11yRole::Button));
+        assert_eq!(group.children[1].info.disabled, Some(true));
+    }
+
     /// A [`ToolbarButton::Spacer`] is an invisible layout gap: it never
     /// gets a node an assistive technology could land on.
     #[test]
@@ -2172,7 +2732,7 @@ mod tests {
     #[test]
     fn unmapped_primitive_is_a_labelled_group() {
         let frame = frame_with(vec![float_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         let node = tree
             .children_of(tree.root())
             .first()
@@ -2185,7 +2745,7 @@ mod tests {
     #[test]
     fn scrollbar_reports_its_axis_and_a_presentational_thumb() {
         let frame = frame_with(vec![scrollbar_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2199,18 +2759,16 @@ mod tests {
         let first = frame_with(vec![list_surface(), toolbar_surface()]);
         // Same widgets, reordered and moved.
         let second = frame_with(vec![
-            Surface::Toolbar {
+            Surface::Widget {
                 rect: Rect::new(0.0, 0.0, 30.0, 2.0),
-                bar: toolbar("tools"),
-                hovered: None,
-                pressed: None,
+                widget: Box::new(toolbar("tools")),
             },
-            Surface::List {
+            Surface::Widget {
                 rect: Rect::new(0.0, 2.0, 30.0, 10.0),
-                list: list("files", Some("Files"), &["a.rs", "b.rs", "c.rs"], 1),
+                widget: Box::new(list("files", Some("Files"), &["a.rs", "b.rs", "c.rs"], 1)),
             },
         ]);
-        let fm = FocusManager::new();
+        let fm = FocusTree::new();
         let a = frame_to_tree(&first, &fm);
         let b = frame_to_tree(&second, &fm);
         let list_id = A11yNodeId::for_widget(&WidgetId::new("files"));
@@ -2224,9 +2782,9 @@ mod tests {
     }
 
     #[test]
-    fn focus_follows_the_focus_manager_into_the_active_row() {
+    fn focus_follows_the_focus_tree_into_the_active_row() {
         let frame = frame_with(vec![list_surface(), toolbar_surface()]);
-        let mut fm = FocusManager::new();
+        let mut fm = FocusTree::new();
         let unfocused = frame_to_tree(&frame, &fm);
         assert_eq!(
             unfocused.focus(),
@@ -2234,7 +2792,7 @@ mod tests {
             "nothing focused parks focus on the root"
         );
 
-        fm.set_focus(Some(WidgetId::new("files")));
+        fm.set_focus(Some((WidgetId::new("files"), None)));
         let tree = frame_to_tree(&frame, &fm);
         assert_eq!(
             tree.focused().and_then(|n| n.label()),
@@ -2248,14 +2806,12 @@ mod tests {
     fn focus_lands_on_the_focused_toolbar_button() {
         let mut bar = toolbar("tools");
         bar.focused_index = Some(2);
-        let frame = frame_with(vec![Surface::Toolbar {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 2.0),
-            bar,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(bar),
         }]);
-        let mut fm = FocusManager::new();
-        fm.set_focus(Some(WidgetId::new("tools")));
+        let mut fm = FocusTree::new();
+        fm.set_focus(Some((WidgetId::new("tools"), None)));
         let tree = frame_to_tree(&frame, &fm);
         assert_eq!(tree.focused().and_then(|n| n.label()), Some("Stop"));
     }
@@ -2264,7 +2820,7 @@ mod tests {
     fn consumer_a11y_override_wins_field_by_field() {
         let mut frame = frame_with(vec![list_surface()]);
         frame.nodes_mut()[0].a11y = Some(A11yInfo::new().with_label("Open editors"));
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         let node = tree
             .children_of(tree.root())
             .first()
@@ -2274,11 +2830,53 @@ mod tests {
         assert_eq!(node.role(), A11yRole::List, "derived role survives");
     }
 
+    /// A consumer override carrying `label`, `description` and `live`
+    /// together — the `a11y {label, description, live}` shape a binding
+    /// decodes off the wire and attaches via [`crate::frame::OwnedNode::a11y`]
+    /// — all three show up in the snapshot: the label on the node's own
+    /// line, `desc=` and `live=` as state tokens.
+    #[test]
+    fn a11y_override_label_description_and_live_all_reach_the_snapshot() {
+        let mut frame = frame_with(vec![list_surface()]);
+        frame.nodes_mut()[0].a11y = Some(
+            A11yInfo::new()
+                .with_label("Open editors")
+                .with_description("Files currently open in the editor")
+                .with_live(A11yLive::Polite),
+        );
+        let tree = frame_to_tree(&frame, &FocusTree::new());
+        let node = tree
+            .children_of(tree.root())
+            .first()
+            .copied()
+            .expect("surface node");
+        assert_eq!(node.label(), Some("Open editors"));
+        assert_eq!(
+            node.info.description.as_deref(),
+            Some("Files currently open in the editor")
+        );
+        assert_eq!(node.info.live, Some(A11yLive::Polite));
+
+        let snapshot = tree.to_snapshot();
+        assert!(
+            snapshot.contains("list \"Open editors\""),
+            "label on the node's own line: {snapshot}"
+        );
+        assert!(
+            snapshot.contains("desc=\"Files currently open in the editor\""),
+            "description as a state token: {snapshot}"
+        );
+        assert!(
+            snapshot.contains("live=polite"),
+            "live-region politeness as a state token: {snapshot}"
+        );
+    }
+
     #[test]
     fn first_update_is_full_then_only_changed_nodes_are_emitted() {
         let mut builder = A11yTreeBuilder::new();
         let frame = frame_with(vec![list_surface(), toolbar_surface()]);
-        let fm = FocusManager::new();
+        let fm = FocusTree::new();
 
         let first = builder.update(&frame, &fm);
         assert!(first.full);
@@ -2299,12 +2897,12 @@ mod tests {
     #[test]
     fn changed_selection_emits_only_the_affected_rows() {
         let mut builder = A11yTreeBuilder::new();
-        let fm = FocusManager::new();
+        let fm = FocusTree::new();
         builder.update(&frame_with(vec![list_surface()]), &fm);
 
-        let moved = frame_with(vec![Surface::List {
+        let moved = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            list: list("files", Some("Files"), &["a.rs", "b.rs", "c.rs"], 2),
+            widget: Box::new(list("files", Some("Files"), &["a.rs", "b.rs", "c.rs"], 2)),
         }]);
         let update = builder.update(&moved, &fm);
         let labels: Vec<_> = update.nodes.iter().filter_map(|n| n.label()).collect();
@@ -2318,12 +2916,12 @@ mod tests {
     #[test]
     fn removing_a_row_re_emits_the_parent_without_it() {
         let mut builder = A11yTreeBuilder::new();
-        let fm = FocusManager::new();
+        let fm = FocusTree::new();
         builder.update(&frame_with(vec![list_surface()]), &fm);
 
-        let shorter = frame_with(vec![Surface::List {
+        let shorter = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            list: list("files", Some("Files"), &["a.rs", "b.rs"], 1),
+            widget: Box::new(list("files", Some("Files"), &["a.rs", "b.rs"], 1)),
         }]);
         let update = builder.update(&shorter, &fm);
         let list_id = A11yNodeId::for_widget(&WidgetId::new("files"));
@@ -2344,7 +2942,7 @@ mod tests {
     fn reset_forces_a_full_tree_again() {
         let mut builder = A11yTreeBuilder::new();
         let frame = frame_with(vec![list_surface()]);
-        let fm = FocusManager::new();
+        let fm = FocusTree::new();
         builder.update(&frame, &fm);
         builder.reset();
         let again = builder.update(&frame, &fm);
@@ -2355,7 +2953,7 @@ mod tests {
     #[test]
     fn root_label_is_overridable() {
         let builder = A11yTreeBuilder::new().with_root_label("kubeui");
-        let tree = builder.tree(&frame_with(vec![list_surface()]), &FocusManager::new());
+        let tree = builder.tree(&frame_with(vec![list_surface()]), &FocusTree::new());
         assert_eq!(
             tree.node(tree.root()).and_then(|n| n.label()),
             Some("kubeui")
@@ -2364,8 +2962,8 @@ mod tests {
 
     #[test]
     fn surfaces_without_a_widget_id_still_appear() {
-        let frame = frame_with(vec![canvas_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let frame = frame_with(vec![id_less_surface()]);
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(tree.nodes().len(), 2, "root plus the id-less surface");
         assert_eq!(
             tree.children_of(tree.root())[0].id,
@@ -2378,8 +2976,8 @@ mod tests {
     fn tree_update_carries_tree_info_focus_and_nodes() {
         let mut builder = A11yTreeBuilder::new();
         let frame = frame_with(vec![list_surface()]);
-        let mut fm = FocusManager::new();
-        fm.set_focus(Some(WidgetId::new("files")));
+        let mut fm = FocusTree::new();
+        fm.set_focus(Some((WidgetId::new("files"), None)));
 
         let update = builder.tree_update(&frame, &fm);
         let tree_info = update.tree.expect("first update declares the tree");
@@ -2420,6 +3018,25 @@ mod tests {
         assert_eq!(unchanged.focus, update.focus);
     }
 
+    #[cfg(feature = "a11y")]
+    #[test]
+    fn to_accesskit_sets_description() {
+        let node = A11yTreeNode {
+            id: A11yNodeId::for_key("widget"),
+            info: A11yInfo::new()
+                .with_role(A11yRole::Button)
+                .with_label("Save")
+                .with_description("Saves the current document"),
+            bounds: None,
+            children: Vec::new(),
+        };
+        let accesskit_node = node.to_accesskit();
+        assert_eq!(
+            accesskit_node.description(),
+            Some("Saves the current document")
+        );
+    }
+
     #[test]
     fn pipeline_view_maps_stages_with_status_value_and_position() {
         let view = PipelineView {
@@ -2458,11 +3075,11 @@ mod tests {
             ],
             focused_stage: None,
         };
-        let frame = frame_with(vec![Surface::PipelineView {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 60.0, 4.0),
-            view,
+            widget: Box::new(view),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2479,7 +3096,7 @@ mod tests {
     #[test]
     fn board_model_maps_columns_and_cards_with_independent_positions() {
         let frame = frame_with(vec![board_surface()]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2493,9 +3110,87 @@ mod tests {
         );
     }
 
+    /// A tree table's body rows carry their tree level, sibling position
+    /// and expand state alongside the wrapped table's row semantics and
+    /// cells.
+    #[test]
+    fn tree_table_rows_carry_tree_level_and_expand_state() {
+        use crate::primitives::tree_table::{TreeTable, TreeTableNode};
+
+        let row = |label: &str| DataRow {
+            cells: vec![StyledText::plain(label), StyledText::plain("1")],
+            decoration: Decoration::default(),
+        };
+        let table = DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
+            id: WidgetId::new("files"),
+            columns: vec![
+                Column {
+                    title: "Name".to_string(),
+                    width: ColumnWidth::default(),
+                    align: ColumnAlign::default(),
+                },
+                Column {
+                    title: "Size".to_string(),
+                    width: ColumnWidth::default(),
+                    align: ColumnAlign::default(),
+                },
+            ],
+            rows: vec![row("src"), row("main.rs"), row("docs")],
+            selected_idx: Some(1),
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: None,
+            has_focus: false,
+            show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: Vec::new(),
+            footer: None,
+            bordered: false,
+            striped: false,
+            glyphs: None,
+        };
+        let tt = TreeTable::new(
+            table.clone(),
+            vec![
+                TreeTableNode::new(vec![0], 0).with_expanded(true),
+                TreeTableNode::new(vec![0, 0], 1),
+                TreeTableNode::new(vec![1], 0).with_expanded(false),
+            ],
+        );
+        let children = tt.a11y_children();
+        // The header row, then the three body rows.
+        assert_eq!(children.len(), 4);
+        let src = &children[1].info;
+        assert_eq!(src.a11y_role, Some(A11yRole::Row));
+        assert_eq!(src.level, Some(1));
+        assert_eq!(src.expanded, Some(true));
+        assert_eq!((src.position_in_set, src.set_size), (Some(1), Some(2)));
+        let main = &children[2].info;
+        assert_eq!(main.level, Some(2));
+        assert_eq!(main.expanded, None);
+        assert_eq!(main.selected, Some(true));
+        assert_eq!((main.position_in_set, main.set_size), (Some(1), Some(1)));
+        assert_eq!(children[3].info.expanded, Some(false));
+        assert_eq!(children[2].children.len(), 2, "cells stay row children");
+        assert_eq!(tt.a11y_info(), table.a11y_info());
+        assert_eq!(tt.a11y_focus_key(), Some("row.1".to_string()));
+    }
+
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     #[test]
     fn data_table_maps_rows_cells_and_a_footer_with_no_position() {
         let table = DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("people"),
             columns: vec![
                 Column {
@@ -2521,6 +3216,8 @@ mod tests {
             ],
             selected_idx: Some(1),
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -2532,13 +3229,14 @@ mod tests {
                 decoration: Decoration::default(),
             }),
             bordered: false,
+            striped: false,
+            glyphs: None,
         };
-        let frame = frame_with(vec![Surface::DataTable {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            table,
-            hovered: None,
+            widget: Box::new(table),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2558,10 +3256,18 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     #[test]
     fn data_table_virtualisation_reports_true_set_size_under_a_100k_row_window() {
         let total = 100_000usize;
         let table = DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("big"),
             columns: vec![Column {
                 title: "Value".to_string(),
@@ -2576,6 +3282,8 @@ mod tests {
                 .collect(),
             selected_idx: None,
             scroll_offset: 50_000,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -2584,13 +3292,14 @@ mod tests {
             column_overrides: Vec::new(),
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         };
-        let frame = frame_with(vec![Surface::DataTable {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            table,
-            hovered: None,
+            widget: Box::new(table),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
 
         let table_id = A11yNodeId::for_widget(&WidgetId::new("big"));
         let rows = tree.children_of(table_id);
@@ -2608,6 +3317,12 @@ mod tests {
         assert_eq!(last.info.set_size, Some(100_000));
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     #[test]
     fn tree_view_maps_rows_flat_with_level_token_and_grouped_sibling_position() {
         let tree_view = TreeView {
@@ -2657,14 +3372,16 @@ mod tests {
             selection_mode: SelectionMode::Single,
             selected_path: Some(vec![0, 1]),
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             style: TreeStyle::default(),
             has_focus: false,
         };
-        let frame = frame_with(vec![Surface::Tree {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            tree: tree_view,
+            widget: Box::new(tree_view),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2687,11 +3404,11 @@ mod tests {
             ],
             scroll_top: 0,
         };
-        let frame = frame_with(vec![Surface::MessageList {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 40.0, 6.0),
-            list,
+            widget: Box::new(list),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2702,6 +3419,12 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     #[test]
     fn multi_section_view_maps_sections_as_groups_with_expanded_and_active_state() {
         let view = MultiSectionView {
@@ -2753,11 +3476,11 @@ mod tests {
             has_focus: false,
             panel_scroll: 0.0,
         };
-        let frame = frame_with(vec![Surface::MultiSectionView {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 40.0, 20.0),
-            view,
+            widget: Box::new(view),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -2768,6 +3491,12 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     #[test]
     fn multi_section_view_body_delegates_container_role_label_and_children_for_every_variant() {
         let view = MultiSectionView {
@@ -2797,6 +3526,8 @@ mod tests {
                         selection_mode: SelectionMode::Single,
                         selected_path: None,
                         scroll_offset: 0,
+                        items_window: None,
+                        scroll_px: None,
                         style: TreeStyle::default(),
                         has_focus: false,
                     }),
@@ -2930,6 +3661,8 @@ mod tests {
                         y_ticks: None,
                         x_ticks: None,
                         show_grid: false,
+                        hovered_point: None,
+                        crosshair_x: None,
                     }),
                     aux: None,
                     size: SectionSize::Weight(1.0),
@@ -2946,11 +3679,11 @@ mod tests {
             has_focus: false,
             panel_scroll: 0.0,
         };
-        let frame = frame_with(vec![Surface::MultiSectionView {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 40.0, 30.0),
-            view,
+            widget: Box::new(view),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -3004,17 +3737,12 @@ mod tests {
             scroll_offset: 0,
             has_focus: false,
         };
-        let frame = frame_with(vec![Surface::Completions {
-            completions,
-            layout: CompletionsLayout {
-                bounds: Rect::new(0.0, 0.0, 30.0, 6.0),
-                placement: CompletionsPlacement::Below,
-                visible_items: Vec::new(),
-                hit_regions: Vec::new(),
-                resolved_scroll_offset: 0,
-            },
+        let bounds = Rect::new(0.0, 0.0, 30.0, 6.0);
+        let frame = frame_with(vec![Surface::Widget {
+            rect: bounds,
+            widget: Box::new(completions),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
@@ -3060,12 +3788,13 @@ mod tests {
             create_label: None,
             preview: None,
             mode: PaletteMode::default(),
+            show_mode_badge: true,
         };
-        let frame = frame_with(vec![Surface::Palette {
+        let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
-            palette,
+            widget: Box::new(palette),
         }]);
-        let tree = frame_to_tree(&frame, &FocusManager::new());
+        let tree = frame_to_tree(&frame, &FocusTree::new());
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \

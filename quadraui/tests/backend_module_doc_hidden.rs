@@ -52,11 +52,6 @@ const BACKENDS: &[BackendModule] = &[
         stable_flat_names: &[
             "ACTIVITY_ROW_PX",
             "GtkBackend",
-            "editor_col_at_x",
-            "draw_editor",
-            "draw_data_table",
-            "draw_minimap",
-            "draw_tree",
             "run",
             "app_id_is_valid",
             "display_available",
@@ -81,22 +76,16 @@ const BACKENDS: &[BackendModule] = &[
         ],
         stable_flat_names: &[
             "TuiBackend",
+            "BufferCellSurface",
             "char_cell_width",
             "display_width",
             "draw_form",
             "truncate_to_width",
-            "tui_toolbar_layout",
             "run",
             "run_with",
             "RunConfig",
             "StepOutcome",
             "TuiRunner",
-            "draw_data_table",
-            "draw_editor",
-            "draw_minimap",
-            "draw_multi_section_view",
-            "tui_msv_layout",
-            "draw_tree",
             "tui_tree_layout",
         ],
     },
@@ -236,16 +225,16 @@ fn backend_modules_hide_unstable_painter_internals() {
     }
 
     // A scanner bug that matched nothing would make this test permanently
-    // green — these four files have a few hundred `pub use`-brought-in
-    // names and a few dozen `pub mod`s between them.
+    // green — these four files have a few dozen `pub use`-brought-in
+    // names and `pub mod`s between them.
     assert!(
         pub_mod_checked > 20,
         "expected many `pub mod` declarations across the four backend \
          modules, found {pub_mod_checked} — has the scanner stopped matching?"
     );
     assert!(
-        pub_use_checked > 100,
-        "expected a few hundred flat re-exported names across the four \
+        pub_use_checked > 30,
+        "expected a few dozen flat re-exported names across the four \
          backend modules, found {pub_use_checked} — has the scanner \
          stopped matching?"
     );
@@ -264,7 +253,7 @@ fn scanner_distinguishes_hidden_from_tracked() {
     let stacked: Vec<&str> = vec![
         "#[doc(hidden)]",
         "#[allow(deprecated)]",
-        "pub use tab_bar::draw_tab_bar_icons;",
+        "pub use status_bar::win_status_bar_layout;",
     ];
     assert!(preceded_by_doc_hidden(&stacked, 2));
 
@@ -280,7 +269,7 @@ fn scanner_distinguishes_hidden_from_tracked() {
         vec!["run", "run_with", "RunConfig", "StepOutcome"]
     );
     assert_eq!(
-        names_from_pub_use("pub use multi_section_view::{draw_multi_section_view, metrics_for as multi_section_view_metrics};"),
-        vec!["draw_multi_section_view", "multi_section_view_metrics"]
+        names_from_pub_use("pub use widget::{draw_widget, metrics_for as widget_metrics};"),
+        vec!["draw_widget", "widget_metrics"]
     );
 }

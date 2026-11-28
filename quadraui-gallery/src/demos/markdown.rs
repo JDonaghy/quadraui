@@ -10,10 +10,11 @@
 //! picks between them based on whether the host wants a popup overlay
 //! or an inline scrollable list.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
     render_markdown_to_styled, render_markdown_to_styled_wrapped, Backend, BackendCaps, Decoration,
     FontRole, Key, ListItem, ListView, NamedKey, PopupPlacement, Reaction, Rect, RichTextPopup,
-    RichTextPopupMeasure, StyledText, Theme, UiEvent, WidgetId,
+    StyledText, Theme, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
@@ -126,21 +127,21 @@ impl MarkdownDemo {
             padding: 1.0,
             fg: None,
             bg: None,
+            // `f` toggles this; the descriptor carries the role, so one
+            // call exercises both the chrome-font and editor-font
+            // measure/paint paths.
+            font_role: self.popup.font_role,
         };
 
         let anchor_x = area.x + area.width * 0.05;
         let anchor_y = area.y + row_h;
-        let measure =
-            RichTextPopupMeasure::new(content_w, row_h).with_scale_rows(backend.scales_text_rows());
+        // Rows at the popup's own font-role line height, the measure the
+        // widget contract paints them with.
+        let measure = popup.measure_for(backend, content_w);
         let layout = popup.layout(anchor_x, anchor_y, area, measure, |_, start, end| {
             (end - start) as f32 * col_w
         });
-        match self.popup.font_role {
-            FontRole::Chrome => backend.draw_rich_text_popup(&popup, &layout),
-            FontRole::Editor => {
-                backend.draw_rich_text_popup_with_font_role(&popup, &layout, FontRole::Editor)
-            }
-        }
+        backend.draw_dyn(layout.bounds, &popup, &());
     }
 
     fn content_cols(area: Rect, backend: &dyn Backend) -> usize {
@@ -185,13 +186,16 @@ impl MarkdownDemo {
             items,
             selected_idx: self.wrap.selected_idx.min(n.saturating_sub(1)),
             scroll_offset: self.wrap.scroll_offset,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: true,
+            striped: false,
         };
-        backend.draw_list(area, &list);
+        let _ = backend.draw_dyn(area, &list, &());
     }
 }
 
@@ -259,7 +263,9 @@ impl Demo for MarkdownDemo {
                     }
                     Key::Char('f') => {
                         self.popup.font_role = match self.popup.font_role {
-                            FontRole::Chrome => FontRole::Editor,
+                            FontRole::Chrome | FontRole::ChromeBold | FontRole::Icon => {
+                                FontRole::Editor
+                            }
                             FontRole::Editor => FontRole::Chrome,
                         };
                         Reaction::Redraw
@@ -285,7 +291,9 @@ impl Demo for MarkdownDemo {
                 "scroll_top": self.popup.scroll_top,
                 "font_role": match self.popup.font_role {
                     FontRole::Chrome => "Chrome",
+                    FontRole::ChromeBold => "ChromeBold",
                     FontRole::Editor => "Editor",
+                    FontRole::Icon => "Icon",
                 },
             }),
         }

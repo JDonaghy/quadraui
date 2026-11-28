@@ -495,7 +495,7 @@ pub fn font_metrics(font: &CTFont) -> FontMetrics {
 /// fallback run's), so letting height vary with the resolved run's
 /// metrics would desynchronise the two: callers that centre text
 /// vertically using this height (e.g.
-/// `sidebar_panel::native_surface_paint::paint_toolbar_header`) would
+/// `primitives::sidebar_panel`'s header painter) would
 /// then centre against a height [`draw_text_impl`] never positions
 /// against, pushing the glyph low in its slot where a clip rect can cut
 /// off its lower part. Pinning height to `font`'s own metrics, exactly
@@ -542,12 +542,68 @@ pub unsafe fn draw_text(
     draw_text_impl(ctx, font, text, x, y, 1.0, color)
 }
 
+/// `font` at `run`'s scale, or `font` itself for an unscaled run or a
+/// byte range no run covers.
+fn run_font(font: &CTFont, run: Option<&crate::TextRunStyle>) -> CTFont {
+    match run {
+        Some(run) if run.is_scaled() => {
+            font.clone_with_font_size(font.pt_size() * f64::from(run.scale))
+        }
+        _ => font.clone(),
+    }
+}
+
+/// Paint `text` as one line with its top-left at `(x, y)`: each run in
+/// `font` at its scale and in its own colour, on the tallest segment's
+/// baseline; bytes no run covers count at `font`'s size, unpainted. Core
+/// Text ignores `bold`/`italic`.
+///
+/// # Safety
+///
+/// Same contract as [`draw_text`].
+pub(crate) unsafe fn draw_text_line(
+    ctx: CGContextRef,
+    font: &CTFont,
+    x: f64,
+    y: f64,
+    text: &str,
+    runs: &[crate::TextRunStyle],
+) {
+    let mut segments = Vec::new();
+    crate::paint_surface::styled_segments(text, runs, text.len(), &mut |range, run| {
+        segments.push((range, run, run_font(font, run)));
+    });
+    let ascent = segments.iter().map(|s| s.2.ascent()).fold(0.0, f64::max);
+    let mut pen = x;
+    for (range, run, run_font) in segments {
+        let seg = &text[range];
+        if let Some(run) = run {
+            let (top, fg) = (y + ascent - run_font.ascent(), run.fg);
+            draw_text(ctx, &run_font, seg, pen, top, super::cg::color_to_cg(fg));
+        }
+        pen += measure_text(&run_font, seg).0;
+    }
+}
+
+/// Advance of `text[..byte_idx]` in `font` with each run at its scale, in
+/// points.
+pub(crate) fn text_x_at_index(
+    font: &CTFont,
+    text: &str,
+    runs: &[crate::TextRunStyle],
+    byte_idx: usize,
+) -> f32 {
+    crate::paint_surface::styled_prefix_x(text, runs, byte_idx, &mut |seg, run| {
+        measure_text(&run_font(font, run), seg).0 as f32
+    })
+}
+
 /// Like [`draw_text`], but additionally scales the glyph run horizontally
 /// by `scale_x` around its own origin `(x, y)`.
 ///
-/// Used by `crate::macos::terminal::draw_terminal_cells` (`#[doc(hidden)]`,
-/// so not linked here) to stretch or shrink a double-width glyph (CJK /
-/// emoji) so it fills its two-column
+/// Used by the terminal's shared cell painter (through `MacBackend`'s
+/// `surface_draw_text_run_styled`) to stretch or shrink a double-width
+/// glyph (CJK / emoji) so it fills its two-column
 /// cell box exactly — the scale factor comes from
 /// [`crate::terminal_style::wide_glyph_x_scale`], the same decision GTK's
 /// `cr.scale(scale_x, 1.0)` applies via Cairo's CTM. Core
@@ -1063,8 +1119,8 @@ mod tests {
 
         let base = font(); // Menlo — doesn't cover PUA itself
         let with_fallback = font_with_fallback(&base, &[nerd_family.as_str()]);
-        // Mirrors `activity_bar::draw_activity_bar_with_style`'s
-        // `font.clone_with_font_size(style.resolved_icon_size_px())`.
+        // The activity-bar icon size every pixel painter resolves through
+        // `ActivityBarStyle::resolved_icon_size_px`.
         let icon_size_px = crate::ActivityBarStyle::default().resolved_icon_size_px() as f64;
         let icon_sized = with_fallback.clone_with_font_size(icon_size_px);
 

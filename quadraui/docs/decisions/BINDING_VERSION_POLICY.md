@@ -47,11 +47,6 @@ story at a glance, and a future extraction (per that policy's two options)
 inherits a version that already means something instead of starting from
 `0.1.0`.
 
-`quadraui-node/package.json` carries `"private": true` today — `quadraui`
-is not yet published to npm (#2239) — but the minor-tracking rule applies to
-it unconditionally rather than only once it loses that flag, so there is no
-backlog of catch-up bumps waiting for publish day.
-
 Enforced by `scripts/release_decide.py check-binding-versions`, wired into
 `ci.yml`'s `changelog-version-check` job (the `develop` -> `main` promotion
 gate) alongside that job's existing `version`/`notes` steps: a crate minor

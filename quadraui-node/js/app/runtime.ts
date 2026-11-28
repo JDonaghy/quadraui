@@ -14,8 +14,11 @@
 // event's own widget id up in that registry (rebuilt by the render this
 // event's own `step()` just triggered) and calls whichever callback matches
 // the event's shape -- see `CONTAINER_EVENT_MAP` for the event-shape ->
-// callback-name table, and `Button`'s own doc (`./nodes.ts`) for why its
-// `onClick` needs its own two-path dispatch instead of a table entry.
+// callback-name table, `FORM_FIELD_EVENT_MAP` for the `Form`-field/
+// standalone-leaf equivalent (looked up by the *payload's* own id rather
+// than the event's outer one -- see its own doc for why), and `Button`'s
+// own doc (`./nodes.ts`) for why its `onClick` needs its own two-path
+// dispatch instead of a table entry.
 // `App.render` swaps in only the component-state keys seen during that
 // same pass, so a component that stops being rendered (a closed tab, a
 // removed list row) drops its state slot instead of leaving it behind for
@@ -26,16 +29,13 @@
 // render callback is registered (see `../index.ts`'s own `run`/`pump`
 // doc), so the mutation a callback makes is already visible by the time
 // that same `step()` returns.
-//
-// Runtime exports go through `exports.X = ...` rather than `export`, the
-// same reason `../index.ts`'s own header comment gives.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { WidgetState, RunHandle } from "../index";
+import type { QuiAppActions, RenderCtx, WidgetState, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
-const { QuiApp, run } = require("../index.ts");
-const hr = require("./hotReload.ts");
+import { QuiApp, run, getCurrentCtx } from "../index";
+import * as hr from "./hotReload";
 
 type AnyCallback = (...args: unknown[]) => void;
 type Registry = Record<string, Record<string, AnyCallback>>;
@@ -51,6 +51,25 @@ type ComponentStates = Map<unknown, Record<string, unknown>>;
 function autoId(path: ReadonlyArray<string | number>): string {
   return "auto:" + path.join(".");
 }
+
+/**
+ * Mirrors `quadraui_binding_core::WIRE_VERSION` -- every tree
+ * this layer renders carries it as a `"wire_version"` sibling key (see
+ * `_renderOnce`), so the host's own version gate
+ * (`quadraui_binding_core::wire::check_wire_version`) applies to a
+ * typed-layer tree exactly the way it already does to a hand-built wire
+ * object passed to `QuiApp.setRender` directly. This constant has no
+ * runtime link to the Rust one (the Node package can't read a Rust crate
+ * constant at import time), so it needs a matching bump by hand if that
+ * constant ever changes.
+ *
+ * A `let`, not a `const`: the CommonJS build reads it back through
+ * `exports.WIRE_VERSION` at stamping time below, so a test can force a
+ * mismatch by reassigning `WIRE_VERSION` on the `@quadraui/node/app/runtime`
+ * module -- the same trick `quadraui-py`'s own test suite plays on its
+ * module-level `WIRE_VERSION`.
+ */
+export let WIRE_VERSION = 1;
 
 function isNode(value: unknown): value is Node {
   return (
@@ -128,7 +147,15 @@ function walk(
     if (Object.keys(value.callbacks).length > 0) {
       registry[nodeId] = value.callbacks;
     }
-    return value.build(nodeId, childrenWire);
+    if (value.extraCallbacks !== undefined) {
+      for (const [extraId, callbacks] of Object.entries(value.extraCallbacks(nodeId))) {
+        if (Object.keys(callbacks).length > 0) {
+          registry[extraId] = callbacks;
+        }
+      }
+    }
+    const wire = value.build(nodeId, childrenWire);
+    return value.layout === undefined ? wire : { ...wire, ...value.layout };
   }
   if (typeof value === "object") {
     return value;
@@ -171,7 +198,7 @@ function rawKeyName(key: unknown): string | null {
  * layer ever sees them. Returns `null` for anything else, including a
  * bare-string event.
  */
-function keyName(event: unknown): string | null {
+export function keyName(event: unknown): string | null {
   if (typeof event !== "object" || event === null) {
     return null;
   }
@@ -190,7 +217,56 @@ function keyName(event: unknown): string | null {
   }
   return null;
 }
-exports.keyName = keyName;
+
+/**
+ * The `KeyPressed` payload out of a key event in either shape {@link keyName}
+ * accepts, and whether it arrived bare (`true`) or focus-scoped inside a
+ * focused widget's own event (`false`). `null` for anything else.
+ */
+function keyPressed(event: unknown): [Record<string, unknown>, boolean] | null {
+  if (typeof event !== "object" || event === null) {
+    return null;
+  }
+  const obj = event as Record<string, unknown>;
+  if ("KeyPressed" in obj) {
+    return [obj.KeyPressed as Record<string, unknown>, true];
+  }
+  for (const inner of Object.values(obj)) {
+    if (Array.isArray(inner) && inner.length === 2) {
+      const activation = inner[1] as unknown;
+      if (activation && typeof activation === "object" && "KeyPressed" in (activation as object)) {
+        return [(activation as Record<string, Record<string, unknown>>).KeyPressed, false];
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Ctrl-C in any key shape that reaches the app (a focused text field
+ * consumes it, so it never arrives); `q` or Escape only as a bare `KeyPressed`, which
+ * no focused widget claimed (a focused widget's keys arrive wrapped in its
+ * own event, and a focused text field turns `q` into an edit).
+ */
+function isQuitKey(event: unknown): boolean {
+  const found = keyPressed(event);
+  if (found === null) {
+    return false;
+  }
+  const [payload, bare] = found;
+  const name = rawKeyName(payload.key);
+  const modifiers = (payload.modifiers ?? {}) as Record<string, unknown>;
+  if (modifiers.ctrl && (name === "c" || name === "C")) {
+    return true;
+  }
+  if (!bare || modifiers.ctrl || modifiers.alt || modifiers.cmd) {
+    return false;
+  }
+  return name === "q" || name === "Escape";
+}
+
+/** The `User` payload {@link App.quit} posts when it is called outside a dispatch, so the next step's handler call sees it and ends the run. */
+const QUIT_WAKE = "quadraui.app:quit";
 
 const ACTIVATE_KEY_NAMES = new Set(["Enter", " "]);
 
@@ -208,16 +284,29 @@ const CONTAINER_EVENT_MAP: Record<
   Record<string, [string, (payload: Record<string, unknown>) => unknown[]]>
 > = {
   Tree: {
-    RowClicked: ["on_row_click", (p) => [p.path]],
+    RowClicked: ["on_click", (p) => [p.path, p.button]],
     RowToggleExpand: ["on_toggle_expand", (p) => [p.path]],
     RowDoubleClicked: ["on_activate", (p) => [p.path]],
     SelectionChanged: ["on_select", (p) => [p.path]],
+    SelectionSet: ["on_selection", (p) => [p.paths]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.path, p.position]],
   },
   DataTable: {
     RowDoubleClicked: ["on_activate", (p) => [p.idx]],
     RowActivated: ["on_activate", (p) => [p.idx]],
     RowSelected: ["on_select", (p) => [p.idx]],
     HeaderClicked: ["on_header_click", (p) => [p.col]],
+    SelectionSet: ["on_selection", (p) => [p.indices]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
+    RowClicked: ["on_click", (p) => [p.idx, p.button]],
+  },
+  List: {
+    SelectionChanged: ["on_select", (p) => [p.idx]],
+    ItemDoubleClicked: ["on_activate", (p) => [p.idx]],
+    ItemActivated: ["on_activate", (p) => [p.idx]],
+    SelectionSet: ["on_selection", (p) => [p.indices]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
+    ItemClicked: ["on_click", (p) => [p.idx, p.button]],
   },
   TabBar: {
     TabClosed: ["on_close", (p) => [p.index]],
@@ -228,6 +317,50 @@ const CONTAINER_EVENT_MAP: Record<
   },
 };
 
+/**
+ * Maps a `FormEvent` field-change variant (the `{"Form": [widgetId,
+ * {<variant>: <payload>}]}` activation's own key) to `[callbackName,
+ * extractArgs]` -- the shape every typed field builder's own
+ * `onChange`/`onSubmit` keyword documents, and the one every standalone
+ * leaf that reuses this event shape (`Checkbox`, `Slider`, `Select`,
+ * `Password`, `TextArea` -- see `quadraui_binding_core::extra_paint`'s own
+ * doc) shares with it.
+ *
+ * Unlike {@link CONTAINER_EVENT_MAP}, which is keyed by the event's own
+ * wrapper id (one widget per event), `_dispatchFormField` looks this up
+ * by the *payload's* own `id` -- a `Form`-embedded field's own id, never
+ * the wrapping `Form`'s (the engine's `UiEvent::Form`'s outer id is the
+ * `Form`'s; `FormEvent`'s own `id` is the field's). A standalone leaf's
+ * payload id and its event's outer id are the same value, so this lookup
+ * is correct for both shapes without needing to know which one it's
+ * looking at. `ButtonClicked` is not here -- `_dispatchButtonClicked`
+ * claims it first, with its own click-vs-activation split.
+ */
+const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unknown>) => unknown[]]> = {
+  ToggleChanged: ["on_change", (p) => [p.value]],
+  TextInputChanged: ["on_change", (p) => [p.value]],
+  TextInputCommitted: ["on_submit", (p) => [p.value]],
+  SliderChanged: ["on_change", (p) => [p.value]],
+  DropdownChanged: ["on_change", (p) => [p.selected_idx]],
+};
+
+/**
+ * One button `App.confirm`/`App.alert` offers -- the same shape
+ * `showOverlay`'s own `"message_dialog"` `buttons` field takes. Kept local rather
+ * than imported from `../wire`: that generated module has no standalone
+ * name for this shape, only `DialogButton`'s `tint`/`spec`
+ * extras this layer's own two helpers don't expose.
+ */
+export interface DialogButton {
+  id: string;
+  label: string;
+  is_default?: boolean;
+  is_cancel?: boolean;
+}
+
+/** `App.confirm`/`App.alert`'s own `severity` option -- an optional tint on the dialog chrome; has no effect on which button resolves the returned promise. */
+export type DialogSeverity = "info" | "question" | "warning" | "error";
+
 export interface AppOptions {
   /**
    * Builds this frame's tree. `Renderable` permits `null`/`undefined` for
@@ -237,16 +370,48 @@ export interface AppOptions {
    * object, the same gate `quadraui-py`'s own `render` callback has
    * always had. Return `{}` (or a `Node`/`Component` tree) for an empty
    * frame instead.
+   *
+   * `ctx` is this frame's {@link RenderCtx} -- real text measurement
+   * (`measureText`/`lineHeight`/`charWidth`), cell-grid-vs-pixel surface
+   * facts (`cellGrid`/`scale`), and read-only theme/style token lookup by
+   * name (`themeToken`/`styleToken`), answered from the live backend
+   * painting this exact frame. A `view` declared with no parameters (every
+   * one written before this existed) keeps working unchanged -- JS simply
+   * ignores an argument a function never declared.
    */
-  view(): Renderable;
+  view(ctx: RenderCtx): Renderable;
   /**
    * Called for every event this layer's own dispatch doesn't claim (a
    * global key, an unrecognized shape, ...) -- the escape hatch a
    * keyboard-driven app (arrow keys moving a cursor with no single widget
    * "owning" them) still needs; see {@link keyName} for pulling a key name
-   * out of whatever shape it arrived in.
+   * out of whatever shape it arrived in. It sees a default quit key
+   * ({@link quitKeys}) before the app quits, and returning `true` keeps
+   * the app running.
    */
-  onEvent?(event: unknown): void;
+  onEvent?(event: unknown): boolean | void;
+  /**
+   * `q` or Escape quit unless the focused widget takes the key, and Ctrl-C
+   * quits unless a focused text field takes it. `false` turns all three
+   * off. Defaults to `true`.
+   */
+  quitKeys?: boolean;
+  /**
+   * Turns an unrecognised optional wire key on `view()`'s returned tree
+   * (a misspelt prop, a typo'd slot) into a raised `InvalidDescriptorError`
+   * out of the render that found it, instead of the default one-time
+   * {@link onUnknownKey} report -- see the wrapped `QuiApp.setStrict`'s own
+   * doc. Omit (or pass `false`) to keep the warn-and-continue default.
+   */
+  strict?: boolean;
+  /**
+   * Called as `onUnknownKey({key, path})` at most once per distinct `key`
+   * for this app's whole lifetime, whenever `view()`'s returned tree
+   * carries an unrecognised optional key and {@link strict} hasn't turned
+   * that into a raised error instead -- see the wrapped
+   * `QuiApp.setOnUnknownKey`'s own doc.
+   */
+  onUnknownKey?(info: { key: string; path: string }): void;
 }
 
 export interface HotReloadOptions {
@@ -270,10 +435,17 @@ export interface HotReloadOptions {
  * trees, with events dispatched to the `on*` callbacks those trees
  * carried on their last render rather than a hand-written `handle`.
  */
-class App {
+export class App {
   qui: InstanceType<typeof QuiApp>;
-  /** A `QuiAppActions` handle -- see `../index.ts`'s own facade doc for why this package doesn't type-export that native class. */
-  actions: unknown;
+  /**
+   * A `QuiAppActions` handle, shared with every render/event/tick callback
+   * -- the sanctioned way to open a dialog/toast/context menu/... from
+   * inside one instead of calling the matching `qui` method directly (that
+   * would raise `ReentrantCallError` mid-dispatch); see `../index.ts`'s own
+   * facade doc for the full restricted-method list. `confirm`/`alert` queue
+   * through this rather than `qui` for exactly that reason.
+   */
+  actions: QuiAppActions;
   /**
    * The id -> {eventName: callback} registry the most recent render built
    * -- leading-underscore, not actually private: an own test (or a REPL
@@ -283,12 +455,27 @@ class App {
   _registry: Registry = {};
   _componentStates: ComponentStates = new Map();
   _focusedId: string | null = null;
+  /**
+   * The resolver for a pending `confirm`/`alert` promise, waiting on
+   * `UiEvent::MessageDialogResolved` -- `null` when none is outstanding. A
+   * dialog opened some other way (a raw
+   * `actions.showOverlay("message_dialog", ...)`/
+   * `qui.showOverlay("message_dialog", ...)` call `confirm`/`alert` never
+   * wrapped a promise around) resolves nothing here; its event falls
+   * through `_dispatch` to `onEvent` like any other unclaimed one.
+   */
+  private _pendingDialogResolve: ((id: string) => void) | null = null;
   /** The exception a failed reload recorded, or `null` after a successful one. */
   reloadError: unknown = null;
   /** How many reloads have succeeded and rendered. */
   reloadCount = 0;
-  private _view: () => Renderable;
-  private _onEvent: ((event: unknown) => void) | undefined;
+  private _view: (ctx: RenderCtx) => Renderable;
+  private _onEvent: ((event: unknown) => boolean | void) | undefined;
+  private _quitKeys: boolean;
+  private _quitRequested = false;
+  private _dispatching = false;
+  private _live = false;
+  private _quitWaker: { post(value: unknown): void };
   private _watcher: Watcher | null = null;
   private _poller: Poller | null = null;
   private _onReload: ((app: App) => void) | undefined;
@@ -296,13 +483,33 @@ class App {
   private _rollback: (() => void) | null = null;
   private _migrateNextRender = false;
 
-  constructor(width: number, height: number, options: AppOptions) {
+  /**
+   * `width`/`height` are the cell grid a headless run (a test, `step()`,
+   * `screen()`) renders into, 80x24 when omitted (`new App({view})`);
+   * `runTui()`/`runNative()` size to the real terminal or window instead.
+   */
+  constructor(options: AppOptions);
+  constructor(width: number, height: number, options: AppOptions);
+  constructor(widthOrOptions: number | AppOptions, height?: number, maybeOptions?: AppOptions) {
+    const [width, rows, options] =
+      typeof widthOrOptions === "number"
+        ? [widthOrOptions, height as number, maybeOptions as AppOptions]
+        : [80, 24, widthOrOptions];
     this._view = options.view;
     this._onEvent = options.onEvent;
-    this.qui = new QuiApp(width, height);
+    this._quitKeys = options.quitKeys ?? true;
+    this.qui = new QuiApp(width, rows);
     this.qui.setRender(() => this._render());
     this.qui.setHandler((event: unknown) => this._handle(event));
+    if (options.strict !== undefined) {
+      this.qui.setStrict(options.strict);
+    }
+    if (options.onUnknownKey !== undefined) {
+      const onUnknownKey = options.onUnknownKey;
+      this.qui.setOnUnknownKey((info: unknown) => onUnknownKey(info as { key: string; path: string }));
+    }
     this.actions = this.qui.actions();
+    this._quitWaker = this.qui.waker();
     // Forces one real native paint immediately, mirroring `quadraui-py`'s
     // own `App.__init__`: its `QuiApp` constructor takes `render` directly
     // and renders eagerly, so a callback is already dispatchable -- and a
@@ -323,8 +530,76 @@ class App {
    * escape-hatch handler after the fact, instead of assigning the private
    * field directly.
    */
-  setOnEvent(onEvent: ((event: unknown) => void) | undefined): void {
+  setOnEvent(onEvent: ((event: unknown) => boolean | void) | undefined): void {
     this._onEvent = onEvent;
+  }
+
+  /**
+   * Ends the run: the current `step()` (or the next one, when this is
+   * called outside a dispatch) returns `false`, and a `runTui()`/
+   * `runNative()` session restores the terminal or closes the window and
+   * stops its loop. Safe from any callback, including one running inside
+   * `step()`, where calling the wrapped `qui.stopLive()` would throw.
+   */
+  quit(): void {
+    this._quitRequested = true;
+    if (!this._dispatching) {
+      this._quitWaker.post(QUIT_WAKE);
+    }
+  }
+
+  // --- dialogs --------------------------------------------------------------
+
+  /**
+   * Opens an in-canvas confirm/alert/prompt dialog and resolves with
+   * whichever button's `id` the user picked -- a click, or Enter/Escape
+   * activating the button marked `is_default`/`is_cancel` respectively.
+   * Queues through `actions` rather than calling `qui.showOverlay`
+   * directly, so this is safe to call from inside a node callback (a
+   * `Button`'s `onClick`, say) as well as from top-level script code --
+   * see {@link actions}'s own doc for why.
+   *
+   * Calling `confirm`/`alert` again while an earlier call's dialog is
+   * still open replaces it silently, the same "replaces any dialog
+   * already open" behaviour `showOverlay("message_dialog", ...)` itself
+   * documents: the earlier call's promise is then abandoned, never
+   * resolved or rejected. Only one `confirm`/`alert` call should be
+   * outstanding at a time.
+   */
+  confirm(
+    title: string,
+    body: string,
+    buttons: ReadonlyArray<DialogButton>,
+    severity?: DialogSeverity,
+  ): Promise<string> {
+    return new Promise<string>((resolve) => {
+      this._pendingDialogResolve = resolve;
+      const descriptor: Record<string, unknown> = { title, body, buttons };
+      if (severity !== undefined) {
+        descriptor.severity = severity;
+      }
+      this.actions.showOverlay("message_dialog", descriptor, null);
+    });
+  }
+
+  /**
+   * `confirm` with a single button (`"ok"` unless `options.id`
+   * overrides it), both `is_default` and `is_cancel` -- Enter, Escape,
+   * and a click on it all resolve the same returned promise. `options.label`
+   * overrides its text (`"OK"` by default).
+   */
+  alert(
+    title: string,
+    body: string,
+    options: { id?: string; label?: string; severity?: DialogSeverity } = {},
+  ): Promise<string> {
+    const id = options.id ?? "ok";
+    return this.confirm(
+      title,
+      body,
+      [{ id, label: options.label ?? "OK", is_default: true, is_cancel: true }],
+      options.severity,
+    );
   }
 
   // --- hot reload -----------------------------------------------------------
@@ -459,18 +734,48 @@ class App {
     this._migrateNextRender = false;
     let wire;
     try {
-      wire = walk(this._view(), [], registry, this._componentStates, newStates, migrate);
+      // `getCurrentCtx()` only answers non-`null` while this `setRender`
+      // callback's own native call is on the stack -- which it is here,
+      // since `_renderOnce` is reached synchronously from
+      // `qui.setRender(() => this._render())`, so the cast below is safe
+      // -- see `RenderCtx`'s own doc (`../index.ts`) for the staleness
+      // contract past that point.
+      const ctx = getCurrentCtx() as RenderCtx;
+      wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
     } catch (error) {
       this._migrateNextRender = migrate;
       throw error;
     }
     this._registry = registry;
     this._componentStates = newStates;
+    if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
+      wire = { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
+    }
     return wire;
   }
 
-  /** Dispatches one event to a node callback, falling back to `onEvent`. Exposed for driving a focus-scoped event straight through in a test, same as `_render`. */
-  _handle(event: unknown): void {
+  /**
+   * Dispatches one event to a node callback, falling back to `onEvent`, and
+   * answers the wrapped `QuiApp`'s handler contract: `false` ends the run
+   * (after {@link quit} or a default quit key), `undefined` keeps it going.
+   * Exposed for driving a focus-scoped event straight through in a test,
+   * same as `_render`.
+   */
+  _handle(event: unknown): false | undefined {
+    this._dispatching = true;
+    try {
+      this._handleEvent(event);
+    } finally {
+      this._dispatching = false;
+    }
+    return this._quitRequested ? false : undefined;
+  }
+
+  private _handleEvent(event: unknown): void {
+    if (typeof event === "object" && event !== null && (event as Record<string, unknown>).User === QUIT_WAKE) {
+      this._quitRequested = true;
+      return;
+    }
     if (
       typeof event === "object" &&
       event !== null &&
@@ -486,29 +791,30 @@ class App {
     if (this._dispatch(event)) {
       return;
     }
-    if (this._onEvent !== undefined) {
-      this._onEvent(event);
+    const claimed = this._onEvent !== undefined ? this._onEvent(event) : undefined;
+    if (claimed !== true && this._quitKeys && isQuitKey(event)) {
+      this._quitRequested = true;
     }
   }
 
   /**
    * The `{"Form": [id, {"ButtonClicked": ...}]}` half of `_dispatch`: the
-   * semantic activation a `button` leaf emits for *both* a pointer click on
-   * its body and an Enter/Space while it holds keyboard focus.
+   * semantic activation a button *embedded in a `form` leaf* emits, for both
+   * a pointer click on its body and an Enter/Space while the form holds
+   * keyboard focus. A standalone `button` leaf takes the generic
+   * `ButtonActivated` route in `_dispatch` instead.
    *
-   * Only the keyboard-originated one runs `on_click` here. The
-   * pointer-originated one carries the same `hit` dict as the raw `MouseDown`
-   * that follows it, and that raw event is what `_dispatch` fires `on_click`
-   * from -- keying the callback off the press keeps one `on_click` per press,
-   * where claiming every semantic activation would fire twice for a fast
+   * Only an activation with no `hit` dict of its own runs `on_click`: one
+   * that carries a hit is the semantic twin of a raw press the caller also
+   * sees, so keying the callback off the press alone keeps one `on_click`
+   * per press where claiming every activation would fire twice for a fast
    * double-click (whose second press arrives as `DoubleClick`, carrying its
    * own activation). Either way the semantic event is claimed rather than
    * left to fall through to `onEvent`, so a button's own activation never
    * reaches the global escape hatch.
    *
    * An id this layer registered no `on_click` for is not one of its `Button`
-   * nodes (an embedded `form` field's button, say), so its event falls
-   * through untouched.
+   * nodes, so its event falls through untouched.
    */
   private _dispatchButtonClicked(obj: Record<string, unknown>): boolean {
     const inner = obj.Form;
@@ -526,6 +832,56 @@ class App {
     if (!("hit" in obj)) {
       callback();
     }
+    return true;
+  }
+
+  /**
+   * The non-`ButtonClicked` half of a `{"Form": [id, activation]}` event:
+   * a field (or standalone-leaf) value change, routed to whichever
+   * `onChange`/`onSubmit` that field's own id was registered under -- see
+   * {@link FORM_FIELD_EVENT_MAP}'s own doc for why the lookup key is the
+   * *payload's* `id`, not this event's outer one. Tried only after
+   * `_dispatchButtonClicked` has already ruled out `ButtonClicked`.
+   */
+  private _dispatchFormField(obj: Record<string, unknown>): boolean {
+    const inner = obj.Form;
+    if (!Array.isArray(inner) || inner.length !== 2) {
+      return false;
+    }
+    const [, activation] = inner as [string, unknown];
+    if (typeof activation !== "object" || activation === null) {
+      return false;
+    }
+    const activationObj = activation as Record<string, unknown>;
+    for (const [variantName, [callbackName, extractArgs]] of Object.entries(FORM_FIELD_EVENT_MAP)) {
+      const payload = activationObj[variantName] as Record<string, unknown> | undefined;
+      if (payload === undefined) {
+        continue;
+      }
+      const fieldId = payload.id as string | undefined;
+      const callback = fieldId !== undefined ? this._registry[fieldId]?.[callbackName] : undefined;
+      if (callback === undefined) {
+        return false;
+      }
+      callback(...extractArgs(payload));
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Resolves a pending `confirm`/`alert` promise with the clicked button's
+   * id. `false` (so the event falls through to `onEvent` like any other
+   * unclaimed one, per {@link _pendingDialogResolve}'s own doc) when no
+   * `confirm`/`alert` call is waiting on this dialog.
+   */
+  private _dispatchMessageDialogResolved(obj: Record<string, unknown>): boolean {
+    const resolve = this._pendingDialogResolve;
+    if (resolve === null) {
+      return false;
+    }
+    this._pendingDialogResolve = null;
+    resolve(obj.MessageDialogResolved as string);
     return true;
   }
 
@@ -554,21 +910,28 @@ class App {
       return false;
     }
 
-    if ("MouseDown" in obj) {
-      const payload = obj.MouseDown as { widget: string | null };
-      const hit = obj.hit as Record<string, unknown> | undefined;
-      if (payload.widget && hit !== undefined && hit.kind === "button_body") {
-        const callback = this._registry[payload.widget]?.on_click;
-        if (callback !== undefined) {
-          callback();
-          return true;
-        }
+    // The semantic activation a standalone `button` leaf's own press
+    // resolves to -- it replaces the raw `MouseDown`/`KeyPressed` outright,
+    // so this is the only signal `onClick` has for a real pointer click.
+    if ("ButtonActivated" in obj) {
+      const payload = obj.ButtonActivated as { widget: string };
+      const callback = this._registry[payload.widget]?.on_click;
+      if (callback !== undefined) {
+        callback();
+        return true;
       }
       return false;
     }
 
     if ("Form" in obj) {
-      return this._dispatchButtonClicked(obj);
+      if (this._dispatchButtonClicked(obj)) {
+        return true;
+      }
+      return this._dispatchFormField(obj);
+    }
+
+    if ("MessageDialogResolved" in obj) {
+      return this._dispatchMessageDialogResolved(obj);
     }
 
     for (const [container, variants] of Object.entries(CONTAINER_EVENT_MAP)) {
@@ -599,7 +962,11 @@ class App {
   // --- thin passthroughs to the wrapped QuiApp -----------------------------
 
   step(): boolean {
-    return this.qui.step();
+    const running = this.qui.step();
+    if (!running) {
+      this._live = false;
+    }
+    return running;
   }
 
   run(maxSteps?: number): boolean {
@@ -628,10 +995,12 @@ class App {
 
   startTui(mouse?: boolean): void {
     this.qui.startTui(mouse);
+    this._live = true;
   }
 
   startNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): void {
     this.qui.startNative(title, appId, iconName, singleInstance);
+    this._live = true;
   }
 
   /**
@@ -654,7 +1023,16 @@ class App {
     return run(this);
   }
 
+  /**
+   * Tears a `startTui`/`startNative` session down now and reports whether
+   * one was running. Inside a callback this is {@link quit}: the session
+   * ends as soon as the dispatch running that callback returns.
+   */
   stopLive(): boolean {
+    if (this._dispatching) {
+      this.quit();
+      return this._live;
+    }
     return this.qui.stopLive();
   }
 
@@ -666,4 +1044,3 @@ class App {
     this.qui.disarmWakeNotify();
   }
 }
-exports.App = App;

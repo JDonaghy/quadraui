@@ -92,10 +92,15 @@ class WidgetNotFound(AssertionError):
 
 # Layout nodes that hold other nodes rather than painting a primitive; every
 # other non-meta key on a node names the primitive kind it paints.
-_CONTAINER_ROLES = frozenset({"row", "column", "split", "tabs", "panel", "sidebar_panel", "split_tree"})
+_CONTAINER_ROLES = frozenset({"row", "column", "split", "tabs", "sidebar_panel", "split_tree"})
 
-# Keys a layout node may carry alongside its one role key.
-_META_KEYS = frozenset({"id", "padding", "margin", "gap"})
+# Keys a layout node may carry alongside its one role key: its spacing, the
+# `size`/`min`/`max` its parent `Column`/`Row` reads, and `wire_version`. `wire_version`
+# is the top-level-only sibling key `quadraui.app.runtime.App` now stamps
+# onto every tree it renders (see that module's own doc) -- harmless to
+# treat as meta on every node, since no primitive/container role is ever
+# itself named "wire_version".
+_META_KEYS = frozenset({"id", "padding", "margin", "gap", "size", "min", "max", "wire_version"})
 
 # Descriptor fields whose string values are text a user can read. `glyph` and
 # `fallback` (an icon and its ASCII stand-in) are deliberately absent: they are
@@ -269,7 +274,10 @@ def _by_index(row: Row) -> Dict[str, Any]:
 # (role, verb) -> the `UiEvent` variant the engine delivers for it.
 _ROW_EVENTS: Dict[str, Dict[str, Tuple[str, Callable[[Row], Dict[str, Any]]]]] = {
     "tree": {
-        "click": ("RowClicked", lambda row: {"path": row.path, "modifiers": _modifiers(False, False, False, False)}),
+        "click": (
+            "RowClicked",
+            lambda row: {"path": row.path, "button": "Left", "modifiers": _modifiers(False, False, False, False)},
+        ),
         "select": ("SelectionChanged", _by_path),
         "double_click": ("RowDoubleClicked", _by_path),
         "activate": ("RowDoubleClicked", _by_path),
@@ -899,7 +907,7 @@ def _append_children(harness: Harness, widget: Widget, role: str, payload: Any, 
     elif role == "split":
         _append(harness, widget, payload.get("first"), visible=visible)
         _append(harness, widget, payload.get("second"), visible=visible)
-    elif role in ("panel", "sidebar_panel"):
+    elif role == "sidebar_panel":
         toolbar = payload.get("toolbar")
         if toolbar is not None:
             _append(harness, widget, {"toolbar": toolbar}, visible=visible)

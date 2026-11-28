@@ -20,9 +20,10 @@
 //! undoes the same offset the rasteriser applies.
 
 use quadraui::primitives::scrollbar::fit_thumb;
+use quadraui::DrawsPrimitives;
 use quadraui::{
     AppLogic, Backend, Color, Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableHit,
-    DataTableLayout, InteractionState, Key, NamedKey, Reaction, Rect, SortDirection, StatusBar,
+    DataTableLayout, DataTablePaintState, Key, NamedKey, Reaction, Rect, SortDirection, StatusBar,
     StatusBarSegment, StyledText, UiEvent, WidgetId,
 };
 
@@ -218,11 +219,15 @@ impl DataTableApp {
             });
         }
         DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("pods"),
             columns: self.columns.clone(),
             rows,
             selected_idx: self.selected,
             scroll_offset: self.scroll_offset,
+            items_window: None,
+            scroll_px: None,
             sort: self.sort_col.map(|c| {
                 (
                     c,
@@ -244,6 +249,8 @@ impl DataTableApp {
                 None
             },
             bordered: self.bordered,
+            striped: false,
+            glyphs: None,
         }
     }
 
@@ -319,7 +326,7 @@ impl DataTableApp {
         let table_rect = Rect::new(0.0, 0.0, vp.width, vp.height - bar_h);
         let mut table = self.build_table();
         table.min_total_width = Some(80.0 * cw);
-        backend.data_table_layout(table_rect, &table)
+        backend.layout_primitive(table_rect, &table).layout
     }
 
     fn scrollbar_geometry(&self, backend: &dyn Backend) -> Option<(f32, f32, f32, f32, f32)> {
@@ -376,14 +383,11 @@ impl AppLogic for DataTableApp {
         let table_rect = Rect::new(0.0, 0.0, vp.width, vp.height - bar_h);
         let mut table = self.build_table();
         table.min_total_width = Some(80.0 * cw);
-        let _layout = backend.draw_data_table(table_rect, &table, self.hovered_idx);
+        let state = DataTablePaintState::default().with_hovered_idx(self.hovered_idx);
+        let _ = backend.draw_dyn(table_rect, &table, &state);
 
         let bar_rect = Rect::new(0.0, vp.height - bar_h, vp.width, bar_h);
-        let _ = backend.draw_status_bar_interactive(
-            bar_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(bar_rect, &self.status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -538,7 +542,9 @@ impl AppLogic for DataTableApp {
                         Reaction::Redraw
                     }
                     // Pinned footer isn't selectable — same as empty space.
-                    DataTableHit::Footer | DataTableHit::Empty => Reaction::Continue,
+                    DataTableHit::Footer | DataTableHit::Scrollbar | DataTableHit::Empty => {
+                        Reaction::Continue
+                    }
                 }
             }
             UiEvent::MouseMoved { position, .. } => {

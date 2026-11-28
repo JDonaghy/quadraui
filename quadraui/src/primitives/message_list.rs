@@ -22,12 +22,15 @@
 //! * `spans.is_empty()` → render exactly as before (unchanged output on
 //!   every backend).
 //! * `spans` non-empty → render each span in its own fg / bold / italic;
-//!   apply `scale` (GTK `AttrFloat::new_scale`, TUI ignores it).
+//!   apply `scale` (pixel backends size the glyphs, TUI ignores it).
 
 use crate::event::Rect;
 use crate::primitives::row_stack;
 use crate::types::{Color, StyledSpan, StyledText, WidgetId};
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "tui")]
+pub(crate) mod paint_cells;
 
 /// A single row in a [`MessageList`].
 ///
@@ -40,6 +43,7 @@ use serde::{Deserialize, Serialize};
 /// the rasteriser applies per-span fg/bold/italic and the per-row `scale`
 /// multiplier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MessageRow {
     pub text: String,
     pub fg: Color,
@@ -51,8 +55,9 @@ pub struct MessageRow {
     #[serde(default)]
     pub spans: Vec<StyledSpan>,
     /// Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3).
-    /// GTK applies this via `pango::AttrFloat::new_scale`; TUI ignores it
-    /// (terminal cells have no variable character size).
+    /// Pixel backends paint a styled row's glyphs at this multiple of the
+    /// chrome font's size; TUI ignores it (terminal cells have no
+    /// variable character size).
     #[serde(default = "MessageRow::default_scale")]
     pub scale: f32,
 }
@@ -115,6 +120,7 @@ impl MessageRow {
 /// assert_eq!(hit, MessageListHit::Row(1));
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MessageList {
     pub id: WidgetId,
     pub rows: Vec<MessageRow>,
@@ -126,9 +132,9 @@ pub struct MessageList {
 }
 
 /// Backend-supplied row-height measurement for [`MessageList::hit_test`].
-/// Both rasterisers (`tui::draw_message_list`, `gtk::draw_message_list`)
-/// paint every row at a uniform `line_height` — see their module docs —
-/// so this mirrors the one number each already threads through.
+/// Both painters (the cell grid's and the pixel one) paint every row at
+/// a uniform `line_height`, so this mirrors the one number each already
+/// threads through.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MessageListMeasure {
     pub line_height: f32,
@@ -197,6 +203,10 @@ pub struct MessageListLayout {
     /// overscroll case itself instead of inheriting it, so it keeps
     /// agreeing with what is actually painted.
     pub resolved_scroll_offset: usize,
+    /// The rect the rows were laid out in.
+    pub bounds: Rect,
+    /// The uniform row height the rows were laid out at.
+    pub line_height: f32,
 }
 
 impl MessageList {
@@ -231,6 +241,8 @@ impl MessageList {
                 })
                 .collect(),
             resolved_scroll_offset: stacked.resolved_scroll_offset,
+            bounds: rect,
+            line_height: measure.line_height,
         }
     }
 
@@ -273,72 +285,201 @@ impl MessageList {
     }
 }
 
+// ── Widget contract ─────────────────────────────────────────────────
+
+/// Rows one wheel notch scrolls a [`MessageList`] by.
+const MESSAGE_LIST_WHEEL_ROWS_PER_NOTCH: f32 = 3.0;
+
+/// What a [`MessageList`] reports. `scroll_top` is the app's: it writes
+/// it back onto the descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum MessageListEvent {
+    /// A wheel notch scrolled the list to `scroll_top`, clamped so the
+    /// last row stays on screen. `at_bottom` says whether that is the
+    /// furthest the list scrolls — a host that follows the tail keeps
+    /// following while it is set and stops once the user scrolls up.
+    Scrolled { scroll_top: usize, at_bottom: bool },
+}
+
+impl crate::interactive::WidgetAction for MessageListEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::MessageList(id, self)
+    }
+}
+
+impl MessageListLayout {
+    /// How many whole rows fit in [`Self::bounds`].
+    fn viewport_rows(&self) -> usize {
+        if self.line_height > 0.0 {
+            (self.bounds.height / self.line_height).floor() as usize
+        } else {
+            0
+        }
+    }
+}
+
+impl crate::primitive::Primitive for MessageList {
+    type Layout = MessageListLayout;
+    type Event = MessageListEvent;
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::MessageList(self.clone())
+    }
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// [`MessageList::layout`] at one cell per row on a cell grid, and at
+    /// the backend's line height on pixels.
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> MessageListLayout {
+        let line_height = match ctx.units() {
+            crate::primitive::Units::Cells => 1.0,
+            _ => ctx.editor_line_height(),
+        };
+        self.layout(rect, MessageListMeasure::new(line_height))
+    }
+
+    /// The transcript as selectable text: the whole rows painted into
+    /// `layout.bounds`, so row `i` of the region lines up with `lines[i]`.
+    /// Each row is already one display row (the caller wraps).
+    fn text_region(&self, layout: &MessageListLayout) -> Option<crate::dispatch::TextRegion> {
+        let whole_rows = if layout.line_height > 0.0 {
+            (layout.bounds.height / layout.line_height).floor() as usize
+        } else {
+            0
+        };
+        let lines = self
+            .rows
+            .iter()
+            .skip(layout.resolved_scroll_offset)
+            .take(whole_rows)
+            .map(|row| row.text.clone())
+            .collect();
+        Some(crate::dispatch::TextRegion {
+            id: self.id,
+            bounds: layout.bounds,
+            lines,
+        })
+    }
+
+    fn paint(
+        &self,
+        layout: &MessageListLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        native_surface_paint::paint(self, surface, layout.bounds, layout.line_height);
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        let _ = (layout, surface);
+        let _ = env;
+    }
+
+    /// The cell painter, on the theme background.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &MessageListLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        paint_cells::paint(cells, layout.bounds, self, env.theme().background);
+    }
+}
+
+impl crate::interactive::Interactive for MessageList {
+    type State = ();
+    type Action = MessageListEvent;
+
+    /// Not a keyboard stop: its text is selected and copied with the
+    /// pointer through the host's text-region selection, and it scrolls
+    /// with the wheel.
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::None
+    }
+
+    /// A wheel notch scrolls three rows and reports
+    /// [`MessageListEvent::Scrolled`]; everything else bubbles, so a
+    /// press-and-drag reaches the host's text selection.
+    fn handle(
+        &self,
+        _state: &mut (),
+        event: &crate::interactive::RoutedEvent,
+        layout: &MessageListLayout,
+        _cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<MessageListEvent> {
+        use crate::Handled;
+
+        let crate::interactive::RoutedEvent::Wheel { dy, .. } = event else {
+            return Handled::Ignored;
+        };
+        let delta =
+            crate::primitives::scrollbar::wheel_row_delta(*dy, MESSAGE_LIST_WHEEL_ROWS_PER_NOTCH);
+        if delta == 0 {
+            return Handled::Ignored;
+        }
+        let max = self.rows.len().saturating_sub(layout.viewport_rows());
+        let scroll_top =
+            crate::primitives::scrollbar::scroll_by_clamped(self.scroll_top.min(max), delta, max);
+        if scroll_top == self.scroll_top {
+            return Handled::Consumed;
+        }
+        Handled::Event(MessageListEvent::Scrolled {
+            scroll_top,
+            at_bottom: scroll_top == max,
+        })
+    }
+}
+
 // ── PaintSurface paint ──────────────────────────────────────────────
 //
-// `paint` below is shared by the **macOS and Windows** rasterisers only —
-// `gtk::message_list::draw_message_list` is **not** migrated and stays a
-// full, bespoke Cairo + Pango implementation. This mirrors the exception
-// `crate::primitives::rich_text_popup::native_surface_paint` already
-// documents and for the same underlying reason:
+// `paint` below is every pixel backend's `Primitive::paint` for a
+// `MessageList`. Each row paints its `spans` one run at a time with a
+// manual x-advance, falling back to flat `row.text` + `row.fg` when a row
+// has no spans. Per-span bold goes through
+// [`PaintSurface::surface_draw_text_run_styled`]; a surface that takes
+// that verb's default drops the style rather than failing.
 //
-// [`gtk::message_list::draw_message_list`](crate::gtk::message_list::draw_message_list)
-// renders each row's `spans` as **one** Pango call carrying a byte-ranged
-// `AttrList` (per-span fg/bold/italic/underline, plus a whole-row
-// `AttrFloat::new_scale` for markdown heading rows) — real shaped-line
-// glyph positions, immune to the "measure each span, advance x by its
-// width" drift that issue #214 fixed in `rich_text_popup`. `PaintSurface`
-// has no "shape one line with N attribute ranges" verb, only single-
-// style runs (`surface_draw_text_run(_styled)`), so migrating GTK onto
-// `paint` below would mean reintroducing that previously-fixed bug class.
-// This explicit limitation is documented to avoid silent tranche regressions.
-//
-// macOS and Windows never had that problem — both already painted
-// per-span with manual x-advance (the same shape `paint` below takes) —
-// so consolidating *their* two copies carries no such risk, and closes a
-// real, pre-existing gap between them:
-//
-// - **Spans ignored entirely.** macOS `message_list::draw_message_list`
-//   never read `row.spans` at all — every row painted flat `row.text` +
-//   `row.fg`, even when the caller supplied rich per-span styling.
-//   `paint` reads spans on both backends uniformly now.
-// - **Per-span bold.** Carried via [`PaintSurface::surface_draw_text_run_styled`]
-//   on both backends now. Windows's `D2dSurface` honours it for real
-//   (`DWrite::draw_text_styled`); macOS's `CgSurface` takes that verb's *default*,
-//   which drops style entirely — inert on macOS (no visual regression,
-//   no new bold either), the same posture `crate::primitives::status_bar`
-//   and `crate::primitives::rich_text_popup` already document.
-//
-// Not carried over on either backend, matching pre-existing limitations:
+// Not carried:
 //
 // - **Per-span italic / underline.** Passed through to
-//   `surface_draw_text_run_styled`, but dropped by both backends' current
-//   adapters (`D2dSurface` explicitly ignores them; `CgSurface` takes the
-//   style-dropping default) — no Direct2D italic text format or underline
-//   attribute is wired up today.
-// - **`MessageRow::scale`** (markdown heading rows). `PaintSurface` has
-//   no font-*size* verb (`surface_draw_text_run_styled`'s `scale_x` is a
-//   horizontal *stretch* of the same-size glyph, for the wide-CJK-glyph
-//   fix — see that verb's own doc — not a point-size change), so there is
-//   no way to honour it through this trait, matching
-//   `crate::primitives::rich_text_popup::native_surface_paint`'s
-//   identical gap for its own per-line font scale. Every row paints at
-//   its regular glyph size on both backends.
+//   `surface_draw_text_run_styled`; a surface adapter that does not wire
+//   an italic format or underline attribute drops them.
+// - **Underline on a scaled row.** A styled row whose `scale` is not
+//   `1.0` (a markdown heading) paints as one shaped line through
+//   [`PaintSurface::surface_draw_text_line`], with every span's run at
+//   `row.scale` times the chrome font's size, so the glyphs grow rather
+//   than stretch. [`crate::paint_surface::TextRunStyle`] has no
+//   underline, so an underlined span on such a row paints without it.
+//   The row keeps the list's uniform `line_height`; the enlarged line is
+//   centred on it, as a heading row always has been.
 //
-// **Zero-size guard**, closed uniformly like every other
-// `native_surface_paint::paint` in this crate: `paint` takes no `w` —
-// each backend's thin wrapper keeps its own pre-paint check instead
-// (see `macos::message_list::draw_message_list`'s `if w <= 0.0` guard);
-// `paint` itself only needs `line_height > 0.0`.
-#[cfg(any(feature = "win", all(feature = "macos", target_os = "macos")))]
+// **Zero-size guard**: `paint` takes no width and needs only
+// `line_height > 0.0`; `draw_primitive` clips the paint to the widget's
+// rect.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::MessageList;
-    use crate::event::Rect;
-    use crate::paint_surface::PaintSurface;
+    use crate::event::{Point, Rect};
+    use crate::paint_surface::{PaintSurface, TextRunStyle};
 
-    /// Paint a [`MessageList`] into `rect` on `surface` — see this
-    /// module's doc for the full per-backend divergence survey this
-    /// closes/preserves. `rect.width` is unused (see the doc's "Zero-size
+    /// Paint a [`MessageList`] into `rect` on `surface` — see the comment
+    /// above this module for what it carries. `rect.width` is unused (see the doc's "Zero-size
     /// guard" note); only `rect.x`, `rect.y`, and `rect.height` (via
     /// `rect.y + rect.height` as the bottom clip) matter.
     ///
@@ -361,7 +502,28 @@ pub(crate) mod native_surface_paint {
                 break;
             }
 
-            if !row.spans.is_empty() {
+            if !row.spans.is_empty() && (row.scale - 1.0).abs() > f32::EPSILON {
+                // ── Scaled styled path (heading rows) ───────────────────
+                let mut text = String::new();
+                let mut runs = Vec::with_capacity(row.spans.len());
+                for span in &row.spans {
+                    let start = text.len();
+                    text.push_str(&span.text);
+                    let mut run = TextRunStyle::new(start..text.len(), span.fg.unwrap_or(row.fg))
+                        .with_scale(row.scale);
+                    run.bold = span.bold;
+                    run.italic = span.italic;
+                    runs.push(run);
+                }
+                let (_, sh) = surface.surface_measure_text(&text);
+                let sy = ry + (line_height - sh * row.scale) / 2.0;
+                surface.surface_draw_text_line(
+                    Point::new(rect.x + row.indent, sy),
+                    &text,
+                    &runs,
+                    crate::FontRole::Chrome,
+                );
+            } else if !row.spans.is_empty() {
                 // ── Styled path ─────────────────────────────────────────
                 let mut cursor_x = rect.x + row.indent;
                 for span in &row.spans {
@@ -407,6 +569,7 @@ pub(crate) mod native_surface_paint {
         struct RecordingSurface {
             text_runs: Vec<(Rect, String, Color)>,
             styled_runs: Vec<(Rect, String, Color, bool, bool, bool)>,
+            text_lines: Vec<(String, Vec<TextRunStyle>)>,
         }
 
         impl PaintSurface for RecordingSurface {
@@ -463,11 +626,56 @@ pub(crate) mod native_surface_paint {
                 _stroke_width: f32,
             ) {
             }
+            fn surface_draw_text_line(
+                &mut self,
+                _origin: crate::Point,
+                text: &str,
+                runs: &[TextRunStyle],
+                _role: crate::FontRole,
+            ) {
+                self.text_lines.push((text.to_string(), runs.to_vec()));
+            }
             fn surface_push_clip(&mut self, _rect: Rect) {}
             fn surface_pop_clip(&mut self) {}
             fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
                 ImagePaintResult::Unsupported
             }
+        }
+
+        #[test]
+        fn scaled_styled_row_paints_one_shaped_line_at_its_scale() {
+            let mut list = sample_list();
+            list.rows = vec![MessageRow {
+                text: "Title here".into(),
+                fg: Color::rgb(220, 220, 220),
+                indent: 0.0,
+                spans: vec![
+                    StyledSpan {
+                        text: "Title".into(),
+                        fg: Some(Color::rgb(255, 0, 0)),
+                        bg: None,
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                    },
+                    StyledSpan::plain(" here"),
+                ],
+                scale: 2.0,
+            }];
+            let mut surface = RecordingSurface::default();
+            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 100.0), 40.0);
+            assert!(surface.styled_runs.is_empty());
+            assert!(surface.text_runs.is_empty());
+            assert_eq!(surface.text_lines.len(), 1);
+            let (text, runs) = &surface.text_lines[0];
+            assert_eq!(text, "Title here");
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0].range, 0..5);
+            assert_eq!(runs[1].range, 5..10);
+            assert!(runs[0].bold);
+            assert_eq!(runs[0].fg, Color::rgb(255, 0, 0));
+            assert_eq!(runs[1].fg, Color::rgb(220, 220, 220));
+            assert!(runs.iter().all(|r| (r.scale - 2.0).abs() < f32::EPSILON));
         }
 
         fn sample_list() -> MessageList {
@@ -569,6 +777,24 @@ pub(crate) mod native_surface_paint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_region_lists_the_whole_rows_painted_from_the_scroll_offset() {
+        let list = MessageList {
+            id: WidgetId::new("ml"),
+            rows: (0..6)
+                .map(|i| MessageRow::new(format!("row {i}"), Color::rgb(9, 9, 9), 0.0))
+                .collect(),
+            scroll_top: 2,
+        };
+        let ctx = crate::primitive::LayoutCtx::new(10.0, 8.0, false);
+        let layout =
+            crate::primitive::Primitive::layout(&list, &ctx, Rect::new(0.0, 0.0, 80.0, 25.0));
+        let region = crate::primitive::Primitive::text_region(&list, &layout).expect("a region");
+        assert_eq!(region.id, WidgetId::new("ml"));
+        assert_eq!(region.bounds, layout.bounds);
+        assert_eq!(region.lines, vec!["row 2".to_string(), "row 3".to_string()]);
+    }
 
     #[test]
     fn new_has_empty_spans_and_unit_scale() {

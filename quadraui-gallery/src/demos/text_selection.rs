@@ -6,14 +6,30 @@
 //! app-side mouse-drag bookkeeping. Two variants swap the content being
 //! selected.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, InteractionState, Reaction, Rect, StatusBar, StatusBarSegment,
-    TextRegion, UiEvent, WidgetId,
+    Backend, BackendCaps, Color, Reaction, Rect, StatusBar, StatusBarSegment, Style, TextRegion,
+    UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("text_selection.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 const PANGRAM_LINES: &[&str] = &[
@@ -49,12 +65,12 @@ impl TextSelectionDemo {
     }
 
     fn content_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0))
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -101,11 +117,7 @@ impl Demo for TextSelectionDemo {
                 }],
                 right_segments: vec![],
             };
-            let _ = backend.draw_status_bar_interactive(
-                Rect::new(content.x, row_y, content.width, lh),
-                &bar,
-                &InteractionState::new(),
-            );
+            let _ = backend.draw_dyn(Rect::new(content.x, row_y, content.width, lh), &bar, &());
             rendered_rows = i + 1;
         }
         backend.register_text_region(TextRegion {
@@ -130,11 +142,7 @@ impl Demo for TextSelectionDemo {
             }],
             right_segments: vec![],
         };
-        let _ = backend.draw_status_bar_interactive(
-            Self::status_rect(area, backend),
-            &status_bar,
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(Self::status_rect(area, backend), &status_bar, &());
     }
 
     fn handle(

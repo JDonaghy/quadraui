@@ -39,10 +39,6 @@ use quadraui::{
 mod appshell_demo;
 use appshell_demo::AppShellDemo;
 
-#[path = "../examples/common/panel_app.rs"]
-mod panel_app;
-use panel_app::PanelApp;
-
 // These tests port the same script (same `AppLogic`, same scripted
 // `UiEvent`s / driver calls, same assertions on painted text and
 // status-bar state) from `tests/tui_example_driver.rs`,
@@ -144,13 +140,14 @@ const SHELL_H: u32 = 480;
 /// `driver_with_shell` composes `AppShellDemo` through the exact same
 /// `build_shell_adapter` factory `win::shell_runner::run_with_shell` calls
 /// in production — and the first frame it paints reaches real Direct2D
-/// calls (`WinBackend::draw_activity_bar` / `draw_status_bar`) with no
+/// calls (the activity bar and status bar painted through the widget
+/// contract) with no
 /// `todo!()` panic, proving the whole `ShellApp → ShellAdapter →
 /// WinBackend` chain actually runs.
 ///
 /// The activity-bar bounds `AppShellDemo::render_content` publishes into
-/// `ActivityProbe` come from the real `AppShellLayout` the shell computed —
-/// non-empty here means `AppShell::compute_layout` genuinely ran and handed
+/// `ActivityProbe` come from the real `ShellLayout` the shell computed —
+/// non-empty here means `ShellView::compute_layout` genuinely ran and handed
 /// real geometry through, not a zeroed default.
 #[test]
 fn appshell_demo_renders_shell_chrome_via_driver_with_shell() {
@@ -159,7 +156,7 @@ fn appshell_demo_renders_shell_chrome_via_driver_with_shell() {
     let config = AppShellDemo::config();
 
     // Constructing the driver runs `setup` + paints the first frame
-    // (`WinDriver::new`) — if any rasteriser `AppShell::render` or
+    // (`WinDriver::new`) — if any rasteriser `ShellView::render` or
     // `AppShellDemo::render_content` calls were still a `todo!()` stub,
     // this would panic right here instead of reaching the assertions
     // below.
@@ -233,78 +230,7 @@ fn appshell_demo_unintercepted_key_still_reaches_the_app() {
     assert!(driver.exited());
 }
 
-// ─── PanelApp: drag text selection + Ctrl-C copy ───────────────────────────
-//
-// Win-GUI twin of `tests/tui_example_driver.rs`'s
-// `panel_drag_selects_text_and_ctrl_c_copies_it` — same `PanelApp`
-// `AppLogic`, same script (drag across two painted content lines, assert
-// selection feedback, Ctrl-C, assert the copy landed). `WinDriver::new`
-// (unlike `driver_with_shell`) enables painted-text-run recording
-// unconditionally, so `find`/`screen_contains` resolve real
-// `StatusBar` text the same way `GtkDriver`'s do.
-//
-// Panel content pixel size for `PanelApp`'s five sample lines plus title
-// bar and status bar — comfortably larger than the painted content so
-// every line's `find` target has a real `TextRun` to hit.
-const PANEL_W: u32 = 800;
-const PANEL_H: u32 = 300;
-
-#[test]
-fn panel_drag_selects_text_and_ctrl_c_copies_it() {
-    let mut driver = WinDriver::new(PanelApp::new(), PANEL_W, PANEL_H);
-
-    // Two distinct painted content lines (substrings unique to lines 0 and 3
-    // of `PanelApp`'s `CONTENT_LINES` — see `examples/common/panel_app.rs`).
-    let (x0, y0) = driver
-        .find("brown")
-        .unwrap_or_else(|| panic!("content line 0 not painted"));
-    let (x1, y1) = driver
-        .find("wizards")
-        .unwrap_or_else(|| panic!("content line 3 not painted"));
-
-    // Drag down across the content lines → `route_mouse_down` begins a
-    // TextSelection drag on MouseDown and `route_mouse_move` emits
-    // TextSelectionChanged, which `dispatch_event` turns into an active
-    // selection.
-    driver.mouse_down(x0, y0);
-    driver.mouse_move(x1, y1);
-    assert!(
-        driver.screen_contains("Selecting"),
-        "dragging over the content region should show selection feedback"
-    );
-    driver.mouse_up(x1, y1);
-
-    // Ctrl-C with an active selection → `dispatch_event` copies it and
-    // delivers TextCopied, which PanelApp echoes via its status bar.
-    driver.ctrl_char('c');
-    assert!(
-        driver.screen_contains("Copied:"),
-        "Ctrl-C after a selection should copy it"
-    );
-    assert!(
-        driver.screen_contains("quick"),
-        "the copied preview should contain selected text"
-    );
-}
-
-#[test]
-fn panel_ctrl_a_selects_the_sole_content_region_and_ctrl_c_copies_it() {
-    let mut driver = WinDriver::new(PanelApp::new(), PANEL_W, PANEL_H);
-
-    // Without a prior click, Ctrl-A must resolve the sole registered
-    driver.ctrl_char('a');
-    driver.ctrl_char('c');
-    assert!(
-        driver.screen_contains("Copied:"),
-        "Ctrl-A then Ctrl-C should copy the full selection"
-    );
-    assert!(
-        driver.screen_contains("quick") || driver.screen_contains("brown"),
-        "select-all should copy from the beginning of the content"
-    );
-}
-
-// ─── MenuBarApp: open / navigate / select via MenuSystem ──────────────────
+// ─── MenuBarApp: open / navigate / select via AppMenu ──────────────────
 //
 // Win-GUI twin of `tests/tui_example_driver.rs`'s
 // `menu_bar_alt_f_opens_file_dropdown` /
@@ -393,7 +319,7 @@ fn menu_bar_clicking_view_item_opens_its_dropdown() {
     let (x, y) = driver
         .find("View")
         .unwrap_or_else(|| panic!("View menu label not painted: {:?}", driver.painted_texts()));
-    // `mouse_down`, not `click`: `MenuSystem` opens the dropdown on
+    // `mouse_down`, not `click`: `AppMenu` opens the dropdown on
     // press; `WinDriver::click`'s extra release (unlike GTK/TUI's bare
     // press-down `click`) then lands back on the same label and closes
     // it again, so asserting on the full down+up round trip would see
@@ -408,20 +334,20 @@ fn menu_bar_clicking_view_item_opens_its_dropdown() {
     );
 }
 
-// ─── ShellMenuDemo: menu bar inside AppShell's title-bar band ──────────────
+// ─── ShellMenuDemo: menu bar inside ShellView's title-bar band ──────────────
 //
-// `ShellMenuDemo::config()` puts the `MenuSystem` inside `AppShell`'s
+// `ShellMenuDemo::config()` puts the `AppMenu` inside `ShellView`'s
 // title-bar band (`ShellConfig::with_title_bar`) — on a live Win32 window
 // that band is exactly `WinBackend::nc_hit_test`'s `TITLE_BAR_DRAG_ZONE`.
 // A click at the File menu's position in that band must reach the app as
 // an ordinary `MouseDown`, not get swallowed as a title-bar drag.
 // `driver_with_shell`/`WinDriver` dispatch straight to `UiEvent`s and
 // never send a real `WM_NCHITTEST`, so this test can't reproduce an
-// OS-level swallow itself — it proves the composed `AppShell` +
-// `MenuSystem` *logic* opens the dropdown on a title-band click (the half
+// OS-level swallow itself — it proves the composed `ShellView` +
+// `AppMenu` *logic* opens the dropdown on a title-band click (the half
 // `win::run`'s `live_window_nchittest_tests` module doesn't cover, since
 // that module's probe app registers the band and widgets by hand rather
-// than composing them through `AppShell`/`MenuSystem`).
+// than composing them through `ShellView`/`AppMenu`).
 // `real_wm_nchittest_reaches_the_file_menu_through_a_composed_shell` in
 // that same module is the live-window half that *does* send a real
 // `WM_NCHITTEST` at this exact composition.
@@ -429,8 +355,8 @@ const SHELL_MENU_W: u32 = 800;
 const SHELL_MENU_H: u32 = 480;
 
 /// Clicking "File" in the shell's title-bar band must open its dropdown —
-/// `AppShell::handle` doesn't intercept title-bar clicks, so this reaches
-/// `MenuSystem` as an ordinary `MouseDown`.
+/// `ShellView::handle_event` doesn't intercept title-bar clicks, so this reaches
+/// `AppMenu` as an ordinary `MouseDown`.
 #[test]
 fn shell_menu_file_click_in_title_bar_band_opens_dropdown() {
     let config = ShellMenuDemo::config();
@@ -485,7 +411,7 @@ fn shell_menu_file_click_in_title_bar_band_opens_dropdown() {
         driver.painted_texts()
     );
 
-    // `MenuSystem::handle_mouse_down` activates on press (same comment
+    // `AppMenu::handle_ui_event` activates on press (same comment
     // above), so a single further `mouse_down` on the item is enough.
     let (item_x, item_y) = driver
         .find("New File")
@@ -506,7 +432,7 @@ fn shell_menu_file_click_in_title_bar_band_opens_dropdown() {
 /// Sanity check for the shell's chrome hit-testing: with no dropdown open,
 /// a click inside the activity bar strip must still behave as a normal
 /// chrome click (toggle/switch panels). The activity bar paints before the
-/// sidebar header (`AppShell::render`), so `find("E")` resolves to the
+/// sidebar header (`ShellView::render`), so `find("E")` resolves to the
 /// Explorer row's own icon glyph, not the sidebar header's "EXPLORER"
 /// title painted afterwards.
 #[test]
@@ -535,7 +461,7 @@ fn shell_menu_activity_bar_click_still_switches_panel_when_no_modal_open() {
         driver.screen_contains("Sidebar hidden"),
         "clicking the active panel's activity-bar row with no modal open \
          should still be handled by shell chrome \
-         (AppShellEvent::SidebarHidden): {:?}",
+         (ShellEvent::SidebarHidden): {:?}",
         driver.painted_texts()
     );
 }
@@ -547,7 +473,7 @@ fn shell_menu_activity_bar_click_still_switches_panel_when_no_modal_open() {
 // `split_bracket_keys_resize_the_divider_with_no_mouse_step`. `Split`
 // paints no glyph to `find` the way TUI's `│` divider does (see
 // `tests/gtk_example_driver.rs`'s `SplitApp` section doc), so the divider's
-// real pixel position is derived from `Backend::split_layout` — the same
+// real pixel position is derived from `layout_primitive` — the same
 // pure-geometry call `SplitApp::handle`'s own `MouseDown`/`MouseMoved` arms
 // use to hit-test — rather than a painted-text lookup or a hardcoded
 // coordinate.
@@ -565,7 +491,7 @@ fn split_area_rect(driver: &WinDriver<SplitApp>) -> Rect {
 }
 
 /// Resolve the divider's real painted bounds for a given `ratio` via the
-/// same `Backend::split_layout` the app itself calls — not a copy of the
+/// same `layout_primitive` the app itself calls — not a copy of the
 /// primitive's geometry math.
 fn split_layout_at(
     driver: &WinDriver<SplitApp>,
@@ -580,7 +506,7 @@ fn split_layout_at(
         first_min: 0.0,
         second_min: 0.0,
     };
-    driver.backend().split_layout(rect, &split)
+    quadraui::DrawsPrimitives::layout_primitive(driver.backend(), rect, &split)
 }
 
 #[test]
@@ -753,7 +679,7 @@ fn toast_clicking_the_toast_body_logs_the_click() {
     );
 }
 
-// ─── SidebarSearchApp: SidebarSystem search panel ─────────────────────────
+// ─── SidebarSearchApp: Sidebar search panel ───────────────────────────────
 //
 // No TUI/GTK/macOS driver test exists yet for this shape (grepped —
 // `SidebarSearchApp` doesn't appear in any other `tests/*_example_driver.rs`),
@@ -940,7 +866,7 @@ fn search_panel_clicking_a_file_header_collapses_its_matches() {
 // Win-GUI twin of `tests/tui_example_driver.rs`'s
 // `multi_tree_tab_then_down_selects_a_row_in_the_newly_active_section`,
 // plus a click-routed header-activation test straight from
-// `DebugSidebar::handle`'s `SidebarEvent::HeaderActivated` arm.
+// `DebugSidebar::handle`'s `SidebarAction::HeaderActivated` arm.
 
 const MULTI_TREE_W: u32 = 800;
 const MULTI_TREE_H: u32 = 500;
@@ -1933,7 +1859,7 @@ fn scroll_view_drag_scenario(width: u32, height: u32) {
 // ─── CanvasShapesApp: the Canvas v2 op set — real Win-GUI rendering ───────
 //
 // `tests/tui_example_driver.rs`'s `canvas_shapes_demo_*` tests already prove
-// the whole `Backend::draw_canvas` round trip reaches the screen for the new
+// the whole `draw_primitive` round trip reaches the screen for the new
 // op set generically (every op degrades to TUI's braille grid), and
 // `tests/gtk_example_driver.rs`/`tests/macos_example_driver.rs` prove it on
 // their own real rasterisers. These check *real* pixel colour and glyph
@@ -2309,7 +2235,7 @@ fn canvas_shapes_demo_escape_exits() {
 // Neither shipped Canvas example uses a translucent `Color` (every op uses
 // `Color::rgb`, always `a: 255`), so asserting against them alone would
 // never exercise alpha blending. This probe draws two overlapping
-// opaque/translucent `DrawOp::Rect`s through one `Backend::draw_canvas` call
+// opaque/translucent `DrawOp::Rect`s through one `draw_primitive` call
 // and checks the overlap is a genuine blend of the two.
 
 const ALPHA_PROBE_BASE: Color = Color::rgb(20, 20, 200);
@@ -2324,6 +2250,8 @@ impl quadraui::AppLogic for CanvasAlphaProbe {
         let rect = Rect::new(0.0, 0.0, 60.0, 60.0);
         let canvas = quadraui::Canvas {
             id: WidgetId::new("probe:canvas-alpha"),
+            regions: vec![],
+            focusable: false,
             ops: vec![
                 quadraui::DrawOp::Rect {
                     rect: Rect::new(0.0, 0.0, 60.0, 60.0),
@@ -2335,7 +2263,7 @@ impl quadraui::AppLogic for CanvasAlphaProbe {
                 },
             ],
         };
-        let _ = backend.draw_canvas(rect, &canvas);
+        let _ = quadraui::DrawsPrimitives::draw_primitive(backend, rect, &canvas);
     }
 
     fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {

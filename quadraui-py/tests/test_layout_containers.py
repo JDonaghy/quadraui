@@ -1,5 +1,5 @@
 """Black-box coverage for the container/layout primitives bound to Python:
-`Panel`, `SidebarPanel`, `SplitTree` and `Scroll`, each a `LayoutNode`
+`Panel`, `SidebarPanel`, `SplitTree`, `Scroll` and `Grid`, each a `LayoutNode`
 variant exactly like the pre-existing `row`/`column`/`split`/`tabs` --
 constructed from a plain Python dict behind a `set_render` callback and
 recursively holding any other `LayoutNode` as content/children.
@@ -9,7 +9,7 @@ moving: a wheel notch over its own body/scrollbar (or a page key on a
 focused child) must both dispatch `ScrollOffsetChanged` through the
 handler *and* show up in the next render -- the two are driven by separate
 code paths (`InteractionEngine::handle`'s own wheel/key translation writes
-the new offset into `WidgetState`; `resolve_layout_node_state`'s own
+the new offset into `WidgetState`; `resolve_layout_node`'s own
 `LayoutNode::Scroll` arm has to read it back before the next
 `paint_layout`), so a test asserting only the dispatched event, or only
 the resulting screen, would each miss half of the round trip.
@@ -26,12 +26,17 @@ binding work:
   `"padding"`/`"margin"`/`"gap"` use (quantised against whichever axis the
   split's own `"orientation"` actually bounds -- width for `"horizontal"`,
   height for `"vertical"`), rather than a backend-native one.
+- a `"grid"` node's `"columns"`/`"rows"` track lists and row-major
+  `"cells"`, including a `{"Fixed": px}` track read as the same portable
+  surface-native-pixel measurement spacing keys use, and its two
+  rejections (more cells than the tracks have room for, and a `"gap"`
+  key, which grid tracks have no gutter for).
 - a `"row"`/`"column"` node's optional `"padding"`/`"gap"`/`"margin"`
   spacing keys, siblings of the `"row"`/`"column"` key in the same node
   dict, are honoured by the shared layout pass.
-- a `"split"`/`"tabs"`/`"panel"` node's own `"padding"`/`"margin"`
-  spacing keys, honoured the same way; a `"split"` node's `"gap"` also
-  works (the space between its two panes), while `"tabs"`/`"panel"` reject
+- a `"split"`/`"tabs"` node's own `"padding"`/`"margin"` spacing keys,
+  honoured the same way; a `"split"` node's `"gap"` also works (the space
+  between its two panes), while `"tabs"`/`"sidebar_panel"` reject
   `"gap"` as a decode error -- there's no second sibling to space it
   from.
 
@@ -56,90 +61,23 @@ def _text(node_id, text):
     }
 
 
-def test_panel_renders_nested_content():
+def test_a_panel_node_kind_is_rejected():
+    # `"panel"` is not a node kind -- chrome around content is a
+    # `"sidebar_panel"` -- so a descriptor naming it is a decode error,
+    # not a silent no-op.
     app = QuiApp(40, 20)
 
     def render():
         return {
             "panel": {
                 "id": "panel:outer",
-                "title": {"spans": [{"text": "Explorer", "fg": None, "bg": None}]},
                 "content": _text("text:body", "PANEL BODY"),
             }
         }
 
     app.set_render(render)
-    assert app.screen_contains("Explorer")
-    assert app.screen_contains("PANEL BODY")
-
-
-def test_clicking_a_panel_action_button_sets_the_click_s_widget_to_its_id():
-    # The lone action button is right-aligned in the title bar -- TUI's own
-    # 3-cell action width (`TUI_ACTION_BUTTON_WIDTH` in `quadraui::tui::panel`)
-    # puts it at x in [37.0, 40.0), row 0 (the title bar). `quadraui-binding-core`'s
-    # `InteractionEngine` records the panel's own chrome layout as a hit, so
-    # the raw `MouseDown` carries the action's own id as `widget`.
-    app = QuiApp(40, 20)
-
-    def render():
-        return {
-            "panel": {
-                "id": "panel:outer",
-                "title": {"spans": [{"text": "Explorer", "fg": None, "bg": None}]},
-                "actions": [
-                    {"id": "close", "icon": "x", "tooltip": "Close", "is_active": False}
-                ],
-                "content": _text("text:body", "PANEL BODY"),
-            }
-        }
-
-    app.set_render(render)
-    # Force the first paint so the panel's chrome layout is on the hit map
-    # before the click below -- `push_event`/`run` only ever re-render on a
-    # handler-returned `Reaction::Redraw`, never on their own.
-    app.screen()
-
-    received = []
-    app.set_handler(lambda event: received.append(event))
-    app.push_event(
-        {"MouseDown": {"button": "Left", "position": {"x": 38.0, "y": 0.0}, "modifiers": {}}}
-    )
-    app.run(1)
-
-    mouse_downs = [event["MouseDown"] for event in received if "MouseDown" in event]
-    assert mouse_downs, received
-    assert mouse_downs[0]["widget"] == "close", received
-
-
-def test_clicking_a_panel_title_bar_sets_the_click_s_widget_to_the_panel_id():
-    # Clicking the title bar away from any action button (the panel's
-    # collapse affordance -- `PanelHit::TitleBar` is the only collapse hit
-    # the primitive exposes) must set the raw `MouseDown`'s `widget` to the
-    # panel's own id, same shape as the action-button click above.
-    app = QuiApp(40, 20)
-
-    def render():
-        return {
-            "panel": {
-                "id": "panel:outer",
-                "title": {"spans": [{"text": "Explorer", "fg": None, "bg": None}]},
-                "content": _text("text:body", "PANEL BODY"),
-            }
-        }
-
-    app.set_render(render)
-    app.screen()
-
-    received = []
-    app.set_handler(lambda event: received.append(event))
-    app.push_event(
-        {"MouseDown": {"button": "Left", "position": {"x": 1.0, "y": 0.0}, "modifiers": {}}}
-    )
-    app.run(1)
-
-    mouse_downs = [event["MouseDown"] for event in received if "MouseDown" in event]
-    assert mouse_downs, received
-    assert mouse_downs[0]["widget"] == "panel:outer", received
+    with pytest.raises(InvalidDescriptorError):
+        app.screen()
 
 
 def test_clicking_a_sidebar_panel_toolbar_button_emits_toolbar_button_clicked():
@@ -274,7 +212,9 @@ def test_dragging_a_split_tree_divider_changes_the_ratio():
     app.run(2)
 
     dragged = [event["SplitDividerDragged"] for event in received if "SplitDividerDragged" in event]
-    expected_ratio = (divider_column + 10.0) / 40.0
+    # The exact inverse of the layout: the pointer's offset over the 39
+    # cells the one-cell divider leaves to share.
+    expected_ratio = (divider_column + 10.0) / 39.0
     assert len(dragged) == 1, received
     assert dragged[0]["tree"] == "tree:1"
     assert dragged[0]["split_index"] == 0
@@ -397,41 +337,112 @@ def test_row_with_no_spacing_keys_still_decodes_the_legacy_array_shape():
     assert app.screen().splitlines()[0][0] == "L"
 
 
-def test_panel_padding_and_margin_inset_the_whole_panel_on_tui():
-    # A "panel" node's "padding"/"margin" keys are siblings of the "panel"
-    # key, honoured by the same shared layout pass a "row"/"column" node's
-    # own spacing keys use -- the whole panel (chrome and content both) is
-    # inset before `Backend::draw_panel` paints it. `padding: 12` insets a
-    # panel with no title bar by `ceil(12 / 8) == 2` columns and
-    # `ceil(12 / 16) == 1` row from the corner of a 10x5 screen.
-    app = QuiApp(10, 5)
+def test_grid_lays_four_cells_out_row_major_across_two_columns_and_two_rows():
+    # A `"grid"` node's `"cells"` fill its `columns` x `rows` tracks
+    # row-major: left to right within a row, then top to bottom. Two
+    # equal-`Weight` columns split a 20-cell screen in half, two
+    # equal-`Weight` rows split 4 lines in half, so the four leaves land
+    # one per quadrant.
+    app = QuiApp(20, 4)
 
     def render():
         return {
-            "panel": {
-                "id": "panel:1",
-                "content": _text("text:body", "X"),
-            },
-            "padding": 12,
+            "grid": {
+                "columns": [{"Weight": 1.0}, {"Weight": 1.0}],
+                "rows": [{"Weight": 1.0}, {"Weight": 1.0}],
+                "cells": [
+                    _text("text:nw", "NW"),
+                    _text("text:ne", "NE"),
+                    _text("text:sw", "SW"),
+                    _text("text:se", "SE"),
+                ],
+            }
         }
 
     app.set_render(render)
     lines = app.screen().splitlines()
-    assert lines[0].strip() == "", "no padding row stays blank"
-    assert lines[1][:2] == "  ", "padding columns stay blank"
-    assert lines[1].strip() == "X"
+    top = "".join(lines[:2])
+    bottom = "".join(lines[2:])
+    assert "NW" in top and "NE" in top, lines
+    assert "SW" in bottom and "SE" in bottom, lines
+    # The second column starts right of the first: the row-major cell
+    # order maps to left/right, not to paint order.
+    assert lines[0].index("NW") < lines[0].index("NE"), lines[0]
 
 
-def test_panel_rejects_a_gap_key_it_does_not_support():
-    # "gap" has no meaning on a "panel" node -- there's no second sibling
+def test_grid_fixed_track_is_a_portable_pixel_measurement_on_tui():
+    # A `{"Fixed": px}` track is in the same surface-native-pixel unit
+    # `"padding"`/`"margin"` use, so on a cell-grid backend it converts
+    # into whole cells via `ceil(px / nominal_cell_px)`: a 16px first
+    # column is `ceil(16 / 8) == 2` cells wide, leaving the `Weight`
+    # column everything right of it.
+    app = QuiApp(20, 1)
+
+    def render():
+        return {
+            "grid": {
+                "columns": [{"Fixed": 16.0}, {"Weight": 1.0}],
+                "rows": [{"Weight": 1.0}],
+                "cells": [_text("text:a", "A"), _text("text:b", "B")],
+            }
+        }
+
+    app.set_render(render)
+    line = app.screen().splitlines()[0]
+    assert line.index("A") == 0, line
+    assert line.index("B") == 2, line
+
+
+def test_grid_rejects_more_cells_than_its_tracks_have_room_for():
+    # The overflow cell has nowhere to paint, so it is a decode error
+    # rather than a silently dropped tile.
+    app = QuiApp(10, 4)
+
+    def render():
+        return {
+            "grid": {
+                "columns": [{"Weight": 1.0}],
+                "rows": [{"Weight": 1.0}],
+                "cells": [_text("text:a", "A"), _text("text:b", "B")],
+            }
+        }
+
+    app.set_render(render)
+    with pytest.raises(InvalidDescriptorError):
+        app.screen()
+
+
+def test_grid_rejects_a_gap_key_it_does_not_support():
+    # Grid tracks carry no gutter of their own, so `"gap"` is a decode
+    # error naming the key rather than a silent no-op -- same treatment a
+    # `"sidebar_panel"`/`"tabs"`/`"scroll"` node gives it.
+    app = QuiApp(10, 4)
+
+    def render():
+        return {
+            "grid": {
+                "columns": [{"Weight": 1.0}],
+                "rows": [{"Weight": 1.0}],
+                "cells": [_text("text:a", "A")],
+            },
+            "gap": 8,
+        }
+
+    app.set_render(render)
+    with pytest.raises(InvalidDescriptorError):
+        app.screen()
+
+
+def test_sidebar_panel_rejects_a_gap_key_it_does_not_support():
+    # "gap" has no meaning on a "sidebar_panel" node -- there's no second sibling
     # to space it from -- so it's a decode error, same as "padding"/
     # "margin" were before this node kind supported them.
     app = QuiApp(10, 5)
 
     def render():
         return {
-            "panel": {
-                "id": "panel:1",
+            "sidebar_panel": {
+                "id": "sidebar:1",
                 "content": _text("text:body", "X"),
             },
             "gap": 8,
@@ -567,13 +578,13 @@ def test_split_padding_margin_and_gap_are_honoured_on_tui():
     )
 
 
-def test_duplicate_leaf_id_inside_panel_content_is_rejected():
+def test_duplicate_leaf_id_inside_sidebar_panel_content_is_rejected():
     app = QuiApp(40, 20)
 
     def render():
         return {
-            "panel": {
-                "id": "panel:outer",
+            "sidebar_panel": {
+                "id": "sidebar:outer",
                 "content": {
                     "row": [
                         _text("dup:1", "ONE"),
@@ -769,15 +780,17 @@ def test_scroll_wheel_notch_on_the_scrollbar_dispatches_and_persists_the_new_off
     # The hit map itself must have moved with the paint, not just the
     # pixels: clicking row 0 -- Item00's old screen position -- now hits
     # "btn:3", the child the scroll brought to the top, proving the click
-    # router (not only the repainted text) is offset-aware end to end.
+    # router (not only the repainted text) is offset-aware end to end. The
+    # button leaf resolves the press to its own `ButtonActivated`, so that
+    # activation's `widget` is what names the struck child.
     received.clear()
     app.push_event(
         {"MouseDown": {"button": "Left", "position": {"x": 1.0, "y": 0.0}, "modifiers": {}}}
     )
     app.run(1)
-    mouse_downs = [event["MouseDown"] for event in received if "MouseDown" in event]
-    assert mouse_downs, received
-    assert mouse_downs[0]["widget"] == "btn:3", received
+    activations = [event["ButtonActivated"] for event in received if "ButtonActivated" in event]
+    assert activations, received
+    assert activations[0]["widget"] == "btn:3", received
 
 
 def test_scroll_page_down_on_a_focused_child_scrolls_the_whole_container():
@@ -794,7 +807,7 @@ def test_scroll_page_down_on_a_focused_child_scrolls_the_whole_container():
     # Row 5, not row 1 -- far enough from the row-0 click below (more than
     # `DoubleClickDetector`'s 1.5-cell radius) that the two don't fold
     # into a single `DoubleClick`, which would make that second click's
-    # own `MouseDown` assertion vacuous.
+    # own `ButtonActivated` assertion vacuous.
     app.push_event(
         {"MouseDown": {"button": "Left", "position": {"x": 1.0, "y": 5.0}, "modifiers": {}}}
     )
@@ -817,15 +830,15 @@ def test_scroll_page_down_on_a_focused_child_scrolls_the_whole_container():
         {"MouseDown": {"button": "Left", "position": {"x": 1.0, "y": 0.0}, "modifiers": {}}}
     )
     app.run(1)
-    mouse_downs = [event["MouseDown"] for event in received if "MouseDown" in event]
-    assert mouse_downs, received
-    assert mouse_downs[0]["widget"] == "btn:10", received
+    activations = [event["ButtonActivated"] for event in received if "ButtonActivated" in event]
+    assert activations, received
+    assert activations[0]["widget"] == "btn:10", received
 
 
 def test_scroll_with_a_controlled_offset_pins_it_from_the_very_first_paint():
     # A controlled `Scroll` (`offset` set on every render) must paint
     # pinned on the FIRST frame, before this id has ever appeared in the
-    # hit map -- `resolve_layout_node_state`'s `Scroll` arm has no prior
+    # hit map -- `resolve_layout_node`'s `Scroll` arm has no prior
     # frame's `ScrollView` to measure a real `max_offset` from yet, and a
     # `0.0` fallback there would clamp the controlled 15.0 straight back
     # down to the top, exactly the frame this mode exists to pin.

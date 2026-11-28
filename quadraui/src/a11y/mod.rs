@@ -3,7 +3,7 @@
 //! This module provides the data-field half of the accessibility plan:
 //! a typed [`A11yRole`] plus a typed state bag, carried on [`A11yInfo`].
 //! [`tree`] turns a captured [`crate::frame::OwnedFrame`] plus a
-//! [`crate::FocusManager`] into a backend-independent accessibility tree
+//! [`crate::focus::FocusTree`] into a backend-independent accessibility tree
 //! (and, behind the `a11y` cargo feature, an `accesskit::TreeUpdate`).
 //! Per-platform AT backend wiring (UI Automation / NSAccessibility /
 //! AT-SPI) consumes that update and is separate.
@@ -61,9 +61,10 @@
 //! `A11yInfo`'s two oldest fields, `a11y_role` and `a11y_label`, keep the
 //! `a11y_` prefix to match `docs/UI_CRATE_DESIGN.md` decision #6 (see
 //! above). The state/structure fields alongside the typed role
-//! (`selected`, `expanded`, `checked`, `disabled`, `read_only`,
-//! `value`, `value_range`, `level`, `position_in_set`, `set_size`,
-//! `live`, `hidden`, `modal`) deliberately drop it: they live only on this sidecar struct,
+//! (`description`, `selected`, `expanded`, `checked`, `disabled`,
+//! `read_only`, `value`, `value_range`, `level`, `position_in_set`,
+//! `set_size`, `live`, `hidden`, `modal`, `total_rows`) deliberately drop
+//! it: they live only on this sidecar struct,
 //! so the field name alone (`info.selected`, not `info.a11y_selected`)
 //! is already unambiguous, and decision #6's own rationale was to
 //! disambiguate `a11y_role`/`a11y_label` from a primitive's own
@@ -77,11 +78,11 @@ mod chrome;
 mod content;
 pub mod tree;
 
-pub use action::{route_action, A11yAction, A11yActionValue};
+pub use action::{route_action, route_widget_action, A11yAction, A11yActionValue};
 pub use content::markdown_a11y_children;
 pub use tree::{
-    frame_to_tree, frame_to_tree_with_modal, A11yChild, A11yNodeId, A11yPrimitive, A11yTree,
-    A11yTreeBuilder, A11yTreeNode, A11yUpdate,
+    backend_a11y_tree, frame_to_tree, frame_to_tree_with_modal, A11yChild, A11yNodeId,
+    A11yPrimitive, A11yTree, A11yTreeBuilder, A11yTreeNode, A11yUpdate, FocusSource,
 };
 
 /// A typed accessibility role, replacing a free-form role string.
@@ -270,6 +271,13 @@ pub struct A11yInfo {
     /// AT-less behaviour.
     #[serde(default)]
     pub a11y_label: Option<String>,
+    /// Supplementary accessible description, read after the name —
+    /// ARIA's `aria-description`. Distinct from [`Self::a11y_label`]:
+    /// the label is the element's name ("Save"), the description is
+    /// extra detail an AT announces alongside it ("Saves the current
+    /// document"). `None` means no description was supplied.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Whether this element is the selected item within its container
     /// (e.g. a selected tab or list item). `None` means "not
     /// applicable" rather than "not selected".
@@ -336,6 +344,16 @@ pub struct A11yInfo {
     /// asserted" rather than "non-modal".
     #[serde(default)]
     pub modal: Option<bool>,
+    /// True row count of a virtualised container whose [`tree::A11yChild`]
+    /// nodes are windowed (see `tree`'s module doc, "Virtualisation"
+    /// section) — the full count a primitive's own row-loading window
+    /// (e.g. `items_window`) reports, not the number of children actually
+    /// materialised. `None` means either the container isn't windowed at
+    /// all, or no primitive has populated this yet; see `tree`'s "Stable
+    /// JSON form" section for why a `snapshot` consumer needs this to
+    /// tell "every row is here" apart from "this is a window".
+    #[serde(default)]
+    pub total_rows: Option<u32>,
 }
 
 impl A11yInfo {
@@ -355,6 +373,12 @@ impl A11yInfo {
     /// Sets the accessible label.
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.a11y_label = Some(label.into());
+        self
+    }
+
+    /// Sets the supplementary accessible description.
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 
@@ -434,6 +458,13 @@ impl A11yInfo {
     /// Sets whether this element is a modal dialog.
     pub fn with_modal(mut self, modal: bool) -> Self {
         self.modal = Some(modal);
+        self
+    }
+
+    /// Sets a virtualised container's true row count, independent of how
+    /// many of its children are actually materialised.
+    pub fn with_total_rows(mut self, total_rows: u32) -> Self {
+        self.total_rows = Some(total_rows);
         self
     }
 }
@@ -573,6 +604,7 @@ mod tests {
         let info = A11yInfo::default();
         assert_eq!(info.a11y_role, None);
         assert_eq!(info.a11y_label, None);
+        assert_eq!(info.description, None);
         assert_eq!(info.selected, None);
         assert_eq!(info.expanded, None);
         assert_eq!(info.checked, None);
@@ -586,6 +618,7 @@ mod tests {
         assert_eq!(info.live, None);
         assert_eq!(info.hidden, None);
         assert_eq!(info.modal, None);
+        assert_eq!(info.total_rows, None);
     }
 
     #[test]
@@ -593,6 +626,7 @@ mod tests {
         let info = A11yInfo::new()
             .with_role(A11yRole::Button)
             .with_label("Save")
+            .with_description("Saves the current document")
             .with_selected(true)
             .with_expanded(false)
             .with_checked(A11yChecked::Mixed)
@@ -605,10 +639,15 @@ mod tests {
             .with_set_size(10)
             .with_live(A11yLive::Polite)
             .with_hidden(true)
-            .with_modal(true);
+            .with_modal(true)
+            .with_total_rows(100_000);
 
         assert_eq!(info.a11y_role, Some(A11yRole::Button));
         assert_eq!(info.a11y_label.as_deref(), Some("Save"));
+        assert_eq!(
+            info.description.as_deref(),
+            Some("Saves the current document")
+        );
         assert_eq!(info.selected, Some(true));
         assert_eq!(info.expanded, Some(false));
         assert_eq!(info.checked, Some(A11yChecked::Mixed));
@@ -625,6 +664,7 @@ mod tests {
         assert_eq!(info.live, Some(A11yLive::Polite));
         assert_eq!(info.hidden, Some(true));
         assert_eq!(info.modal, Some(true));
+        assert_eq!(info.total_rows, Some(100_000));
     }
 
     /// `#[serde(default)]` allows JSON missing these fields (or `{}`) to

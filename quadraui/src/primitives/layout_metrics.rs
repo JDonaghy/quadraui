@@ -1,11 +1,7 @@
 //! Shared pixel-layout math for rasterisers.
 //!
 //! `gtk::tree::gtk_tree_layout` and `macos::tree::mac_tree_layout` were
-//! byte-identical apart from the function name and one comment; the
-//! same was true of the two backends' `MultiSectionView` body-measure
-//! match arms, and they had already **drifted** — GTK measured real
-//! `MessageList` section height, macOS returned `0.0`; see
-//! [`msv_body_measure`]'s doc for the fix.
+//! byte-identical apart from the function name and one comment.
 //!
 //! This module is the shared home for that math: **pure functions,
 //! no native drawing handles** (no `cairo::Context`, no
@@ -25,25 +21,15 @@
 
 use crate::event::Rect as QRect;
 use crate::primitives::board::{BoardLayout, BoardMeasure, BoardModel};
-use crate::primitives::chart::{Chart, ChartLayout, ChartMeasure};
 use crate::primitives::data_table::{ColumnMeasure, DataTable, DataTableLayout};
 use crate::primitives::form::{
     FieldKind, FormField, FormFieldMeasure, FormItemMeasure, ValidationState,
 };
-use crate::primitives::list::{ListItemMeasure, ListView, ListViewLayout};
-use crate::primitives::minimap::{Minimap, MinimapLayout, MinimapScale, MinimapSizing};
-use crate::primitives::multi_section_view::{
-    MsvLayoutMetrics, MultiSectionView, MultiSectionViewLayout, SectionAux, SectionBody,
-    SectionMeasure,
-};
-// `Panel` is `#[deprecated]` (use `SidebarPanel` + `Toolbar` instead);
-// `pixel_panel_layout` is this type's own shared layout plumbing.
-#[allow(deprecated)]
-use crate::primitives::panel::{Panel, PanelLayout, PanelMeasure};
 use crate::primitives::pipeline_view::{PipelineView, PipelineViewLayout, PipelineViewMeasure};
 use crate::primitives::progress::{ProgressBar, ProgressBarLayout, ProgressBarMeasure};
 use crate::primitives::split::{Split, SplitLayout, SplitMeasure};
 use crate::primitives::split_tree::{SplitTree, SplitTreeLayout, SplitTreeMeasure};
+use crate::primitives::tab_bar::{tab_icon_at, TabIcon};
 use crate::primitives::tab_bar::{
     SegmentMeasure, TabBar, TabBarLayout, TabChrome, TabFrame, TabMeasure,
 };
@@ -60,6 +46,31 @@ use crate::WidgetId;
 pub trait TextMeasure {
     /// Width, in pixels/DIPs, of `text` rendered in the current UI font.
     fn width_of(&self, text: &str) -> f32;
+}
+
+/// Measures through a [`crate::primitive::LayoutCtx`]'s own text
+/// measurer — the [`TextMeasure`] a
+/// [`crate::primitive::Primitive::layout`] hands to the shared layout
+/// math in this module so one pixel layout serves every backend at that
+/// backend's real font widths.
+///
+/// With a measurer attached (every
+/// [`crate::DrawsPrimitives::draw_primitive`]/`draw_dyn` call) this is
+/// the calling backend's [`crate::Backend::measure_text`] for `role`;
+/// without one every glyph is `char_width` wide, which is what
+/// [`crate::primitive::LayoutCtx::text_width`] falls back to.
+pub(crate) struct LayoutCtxMeasure<'a, 'c> {
+    /// The ctx whose [`crate::primitive::LayoutCtx::text_width`] answers
+    /// every [`TextMeasure::width_of`] call.
+    pub ctx: &'a crate::primitive::LayoutCtx<'c>,
+    /// Which font the measured text is painted in.
+    pub role: crate::FontRole,
+}
+
+impl TextMeasure for LayoutCtxMeasure<'_, '_> {
+    fn width_of(&self, text: &str) -> f32 {
+        self.ctx.text_width(text, self.role)
+    }
 }
 
 /// Pixel/DIP-unit layout constants: logical pixels for `gtk`/`macos`,
@@ -92,9 +103,6 @@ pub mod pixel {
     pub const PROGRESS_CANCEL_WIDTH: f32 = 28.0;
     /// [`crate::ProgressBar`] width of the sliding indeterminate pulse.
     pub const PROGRESS_PULSE_WIDTH: f32 = 40.0;
-
-    /// [`crate::Panel`] width reserved per title-bar action button.
-    pub const PANEL_ACTION_BUTTON: f32 = 24.0;
 
     /// [`crate::primitives::pipeline_view::PipelineView`] arrow connector
     /// width between stage boxes.
@@ -141,14 +149,10 @@ pub mod pixel {
     /// The shared [`crate::primitives::tree::native_surface_paint::paint`]
     /// / [`crate::primitives::list::native_surface_paint::paint`] functions
     /// read [`crate::style::Style::scrollbar_width`] instead of this
-    /// constant (which equals its default, `10.0`). Each backend's own
-    /// `Backend::list_vscrollbar` hit-testing implementation passes that
-    /// same live `self.current_style.scrollbar_width`, so paint and
-    /// hit-test can't drift apart at a non-default style. `Backend::
-    /// tree_vscrollbar` still passes this constant literally — a
-    /// per-backend follow-up threads a live `Style` through it too, which
-    /// is a no-op today since the constant equals the style field's
-    /// default.
+    /// constant (which equals its default, `10.0`). The row widgets'
+    /// `Primitive::layout` reads that same live style for the vertical
+    /// scrollbar it reports, so paint and hit-test can't drift apart at a
+    /// non-default style.
     pub const TREE_VSCROLLBAR_WIDTH: f32 = 10.0;
 
     /// [`crate::Form`] horizontal padding (both sides combined) reserved
@@ -159,6 +163,21 @@ pub mod pixel {
     /// terminal affordance on a pixel canvas.
     pub const FORM_BUTTON_ITEM_PADDING: f32 = 16.0;
 
+    /// Natural width (in pixels) of a [`crate::Form`]
+    /// [`crate::primitives::form::FieldKind::Slider`] field's painted
+    /// track — the fill/groove strip a pointer maps a fraction across,
+    /// excluding the [`FORM_SLIDER_VALUE_GAP`] and the value text laid
+    /// out after it. `form_field_measure` reports exactly this as the
+    /// field's single item width, `native_surface_paint::paint` fills
+    /// exactly that item's rect, and the form's click routing
+    /// maps a pointer x across exactly the same rect — so the value
+    /// under the cursor is the value a click produces.
+    pub const FORM_SLIDER_TRACK_WIDTH: f32 = 80.0;
+
+    /// Gap (in pixels) between a `FieldKind::Slider` field's painted
+    /// track and the value text that follows it.
+    pub const FORM_SLIDER_VALUE_GAP: f32 = 8.0;
+
     /// [`crate::primitives::minimap::Minimap`] buffer lines painted per
     /// minimap row. Every pixel backend shows one buffer line per row (no
     /// cross-line colour reduction — see [`crate::MinimapGrid`]'s doc for
@@ -166,9 +185,7 @@ pub mod pixel {
     pub const MINIMAP_LINES_PER_ROW: usize = 1;
 
     /// [`crate::TabBar`] non-compact per-tab horizontal padding (left +
-    /// right) inside the tab background fill. `gtk::tab_bar::TAB_PAD`,
-    /// `macos::tab_bar::TAB_PAD`, and `win::tab_bar::TAB_PAD_DIP` were all
-    /// `14.0` independently.
+    /// right) inside the tab background fill.
     pub const TAB_PAD: f32 = 14.0;
     /// [`crate::TabBar`] gap between a tab's label and its close glyph.
     pub const TAB_INNER_GAP: f32 = 10.0;
@@ -180,54 +197,42 @@ pub mod pixel {
     /// 15-glyph sample string every pixel backend measures once per frame
     /// to estimate an average glyph advance for
     /// [`super::pixel_tab_bar_layout`]'s `available_cols` — proportional
-    /// fonts have no single "char width", so this is the same estimate
-    /// convention `gtk`/`macos` already used independently.
+    /// fonts have no single "char width", so an estimate is the best
+    /// answer available.
     pub const TAB_CELL_WIDTH_SAMPLE: &str = "ABCDabcd0123.:_";
 
     /// [`crate::TabBar`] per-tab horizontal padding (left + right) when
-    /// [`crate::TabBar::compact`] is set — [`TAB_PAD`]'s narrower sibling.
-    /// `gtk::tab_bar::TAB_PAD_COMPACT`, `macos::tab_bar::TAB_PAD_COMPACT`,
-    /// and `win::tab_bar::TAB_PAD_COMPACT` are all `2.0` independently.
+    /// [`crate::TabBar::compact`] is set — [`TAB_PAD`]'s narrower
+    /// sibling.
     pub const TAB_PAD_COMPACT: f32 = 2.0;
     /// [`TAB_INNER_GAP`]'s narrower sibling when [`crate::TabBar::compact`]
-    /// is set. Every pixel backend inlines this as a literal `4.0`
-    /// alongside its own `TAB_PAD_COMPACT`.
+    /// is set.
     pub const TAB_INNER_GAP_COMPACT: f32 = 4.0;
     /// [`TAB_OUTER_GAP`]'s narrower sibling when [`crate::TabBar::compact`]
     /// is set — compact mode removes the gap between adjacent tabs
-    /// entirely. Every pixel backend inlines this as a literal `0.0`.
+    /// entirely.
     pub const TAB_OUTER_GAP_COMPACT: f32 = 0.0;
 
     /// [`crate::TabBar`] vertical inset (top and bottom) of the active
     /// tab's rounded chip from the bar's own row height.
-    /// `gtk::tab_bar::TAB_CHIP_INSET_Y`, `macos::tab_bar::TAB_CHIP_INSET_Y`,
-    /// and `win::tab_bar::TAB_CHIP_INSET_Y` are all `4.0` independently.
     pub const TAB_CHIP_INSET_Y: f32 = 4.0;
     /// [`crate::TabBar`] corner radius of the active tab's chip fill.
-    /// `gtk::tab_bar::TAB_CHIP_RADIUS`, `macos::tab_bar::TAB_CHIP_RADIUS`,
-    /// and `win::tab_bar::TAB_CHIP_RADIUS` are all `4.0` independently.
     pub const TAB_CHIP_RADIUS: f32 = 4.0;
     /// [`crate::TabBar`] thickness of the active-tab top accent line
     /// painted on the chip's own inset top edge when
     /// [`crate::TabBar::active_accent`] is `Some`.
-    /// `gtk::tab_bar::TAB_ACTIVE_BORDER_TOP_PX` and
-    /// `win::tab_bar::TAB_ACTIVE_ACCENT_DIP` are both `1.0` independently.
     pub const TAB_ACCENT_THICKNESS: f32 = 1.0;
 
     /// Alpha [`super::tab_close_hover_bg`] blends `foreground` into a
     /// tab's own resting background at, to derive the hover backdrop
     /// painted behind a tab's close glyph while the pointer is over it.
-    /// Matches `gtk::tab_bar`'s own close-glyph hover wash — the reference
-    /// value for this backdrop; `macos::tab_bar` currently paints none at
-    /// all and `win::tab_bar` lightens its base colour toward white
-    /// instead (see `primitives::tab_bar`'s module doc table).
+    /// Read by `primitives::tab_bar`'s shared pixel painter, so every
+    /// pixel backend gets the same wash.
     pub const TAB_CLOSE_HOVER_ALPHA: f64 = 0.15;
     /// Padding (px) around the close glyph's own measured width that the
     /// hover backdrop rectangle/rounded-rect extends by on every side.
-    /// Matches `gtk::tab_bar`'s own close-hover backdrop inset.
     pub const TAB_CLOSE_HOVER_PAD: f32 = 2.0;
-    /// Corner radius of the close-glyph hover backdrop. Matches
-    /// `gtk::tab_bar`'s own close-hover backdrop radius.
+    /// Corner radius of the close-glyph hover backdrop.
     pub const TAB_CLOSE_HOVER_RADIUS: f32 = 3.0;
 }
 
@@ -237,12 +242,9 @@ pub mod pixel {
 /// [`pixel::TAB_CLOSE_HOVER_ALPHA`].
 ///
 /// One derivation for every pixel backend's close-glyph hover backdrop,
-/// rather than each independently picking its own tint math: `gtk::tab_bar`
-/// already computes exactly this blend; `win::tab_bar` instead lightens
-/// its base colour toward white, and `macos::tab_bar` paints no backdrop
-/// at all. Adopting this helper is a per-backend follow-up outside this
-/// primitive's own scope — see `primitives::tab_bar`'s module doc table
-/// for the current three-way split this unifies.
+/// rather than each independently picking its own tint math:
+/// `primitives::tab_bar`'s shared pixel painter is the only caller, so
+/// GTK, macOS and Windows all paint the identical blend.
 pub fn tab_close_hover_bg(
     base: crate::types::Color,
     foreground: crate::types::Color,
@@ -261,7 +263,7 @@ pub fn tab_close_hover_bg(
 /// (`line_height * 0.65` for the glyph) since no [`TextMeasure`] is
 /// available here — every backend already made this same tradeoff
 /// independently. Callers with a real measurer should prefer
-/// [`tree_layout_measured`], which measures
+/// [`pixel_tree_layout_measured`], which measures
 /// [`crate::types::TreeStyle::chevron_expanded`] /
 /// [`crate::types::TreeStyle::chevron_collapsed`] exactly instead of
 /// estimating.
@@ -277,30 +279,53 @@ pub fn tab_close_hover_bg(
 /// this fn computes lines up with where the chevron glyph is actually
 /// painted. Pass [`crate::style::Style::default`]'s value when no live
 /// `Style` is reachable.
-pub fn tree_layout(
+pub fn pixel_tree_layout(
     tree: &TreeView,
     area: QRect,
     line_height: f64,
     row_padding_x: f32,
 ) -> TreeViewLayout {
-    tree_layout_inner(tree, area, line_height, None, row_padding_x)
+    tree_layout_inner(tree, area, line_height, None, row_padding_x, None)
 }
 
-/// Like [`tree_layout`], but measures the chevron glyph actually
+/// Like [`pixel_tree_layout`], but measures the chevron glyph actually
 /// configured on `tree.style` (`chevron_expanded` / `chevron_collapsed`)
 /// through `measure` instead of estimating its pixel width as
 /// `line_height * 0.65`. This is the pixel-backend equivalent of
 /// `tui::tree::tui_tree_layout`'s exact character-count measurement —
 /// TUI cells are fixed-width so an exact count is free there; pixel
 /// backends need a real [`TextMeasure`] to get the same precision.
-pub fn tree_layout_measured(
+pub fn pixel_tree_layout_measured(
     tree: &TreeView,
     area: QRect,
     line_height: f64,
     measure: &dyn TextMeasure,
     row_padding_x: f32,
 ) -> TreeViewLayout {
-    tree_layout_inner(tree, area, line_height, Some(measure), row_padding_x)
+    tree_layout_inner(tree, area, line_height, Some(measure), row_padding_x, None)
+}
+
+/// [`pixel_tree_layout_measured`] resolved against a pixel-precise
+/// scroll position: `scroll_px: Some(px)` wins over
+/// [`TreeView::scroll_offset`] and places the first visible row
+/// partially clipped, through [`TreeView::layout_with_scroll_px`];
+/// `None` lays out exactly as [`pixel_tree_layout_measured`] does.
+pub fn pixel_tree_layout_with_scroll_px(
+    tree: &TreeView,
+    area: QRect,
+    line_height: f64,
+    measure: &dyn TextMeasure,
+    row_padding_x: f32,
+    scroll_px: Option<f32>,
+) -> TreeViewLayout {
+    tree_layout_inner(
+        tree,
+        area,
+        line_height,
+        Some(measure),
+        row_padding_x,
+        scroll_px,
+    )
 }
 
 fn tree_layout_inner(
@@ -309,12 +334,14 @@ fn tree_layout_inner(
     line_height: f64,
     measure: Option<&dyn TextMeasure>,
     row_padding_x: f32,
+    scroll_px: Option<f32>,
 ) -> TreeViewLayout {
     let header_height = (line_height * 1.2).round();
     let item_height = tree_row_pitch(tree, line_height);
-    let indent_px = (line_height * 0.9).round();
+    use crate::primitives::tree::tree_cell;
+    let indent_px = tree_cell::tree_indent_px(line_height as f32);
     let show_chevrons = tree.style.show_chevrons;
-    tree.layout(area.width, area.height, |i| {
+    tree.layout_with_scroll_px(area.width, area.height, scroll_px, |i| {
         let row = &tree.rows[i];
         let is_header = matches!(row.decoration, Decoration::Header);
         let row_h = if is_header {
@@ -322,24 +349,29 @@ fn tree_layout_inner(
         } else {
             item_height as f32
         };
-        // Chevron end x in tree-local pixels:
-        //   row_padding_x left margin + indent levels + glyph width + 4px gap.
-        // `row_padding_x` must match the leading cursor offset
-        // `native_surface_paint::paint` actually paints the chevron at, or
-        // the hit region computed here drifts from the painted glyph.
+        // `crate::primitives::tree::chevron_end_x` is the same formula
+        // `native_surface_paint::tree_cell::paint_tree_cell` advances its
+        // own paint cursor by after drawing the chevron glyph — calling
+        // it here instead of re-deriving the arithmetic keeps this hit
+        // region from ever drifting off the painted glyph.
         let chevron_end_x = if row.is_expanded.is_some() && show_chevrons {
             let glyph_w = match (measure, row.is_expanded) {
-                #[cfg(any(
-                    feature = "gtk",
-                    feature = "win",
-                    all(feature = "macos", target_os = "macos")
-                ))]
-                (Some(m), Some(expanded)) => m.width_of(
-                    &crate::primitives::tree::tree_chevron_glyph(&tree.style, expanded),
-                ) as f64,
-                _ => line_height * 0.65,
+                (Some(measure), Some(expanded)) => tree_cell::chevron_width(
+                    &tree.style,
+                    expanded,
+                    tree_cell::TreeCellUnits::Pixels {
+                        line_height: line_height as f32,
+                        measure,
+                    },
+                ),
+                _ => (line_height * 0.65) as f32,
             };
-            Some((row_padding_x as f64 + row.indent as f64 * indent_px + glyph_w + 4.0) as f32)
+            Some(crate::primitives::tree::chevron_end_x(
+                row_padding_x,
+                row.indent,
+                indent_px,
+                glyph_w,
+            ))
         } else {
             None
         };
@@ -350,14 +382,14 @@ fn tree_layout_inner(
     })
 }
 
-/// The non-header row pitch [`tree_layout`] uses for the bulk of a
+/// The non-header row pitch [`pixel_tree_layout`] uses for the bulk of a
 /// tree's rows: [`crate::types::TreeStyle::row_height`] when the host
 /// set one, else `(line_height * 1.4).round()`.
 ///
 /// [`TreeView::vscrollbar`] takes a single, uniform `row_height` — it
 /// has no way to reproduce `tree_layout`'s header-vs-leaf/branch split
 /// (headers pitch at `line_height * 1.2`) — so this is the pitch every
-/// pixel backend's `tree_vscrollbar` should pass it. Passing the leaf/branch
+/// caller of `TreeView::vscrollbar` should pass it. Passing the leaf/branch
 /// pitch instead of raw `line_height` matches what `tree_layout` paints for
 /// non-header rows (the overwhelming majority of rows in any real tree),
 /// and respects `TreeStyle::row_height` when set.
@@ -365,7 +397,7 @@ fn tree_layout_inner(
 /// `TreeStyle::row_height` is in screen pixels.  On a cell grid (TUI,
 /// where `line_height` is architecturally `1.0`), a raw px value would
 /// become an absurd cell count, so the px field is suppressed — the
-/// same guard `AppShell::compute_layout` applies to its own px fields.
+/// same guard `ShellView::compute_layout` applies to its own px fields.
 pub fn tree_row_pitch(tree: &TreeView, line_height: f64) -> f64 {
     let is_cell_grid = line_height <= 1.0;
     tree.style
@@ -374,145 +406,6 @@ pub fn tree_row_pitch(tree: &TreeView, line_height: f64) -> f64 {
         .map(|h| h as f64)
         .unwrap_or(line_height * 1.4)
         .round()
-}
-
-// ── List ─────────────────────────────────────────────────────────────
-
-/// Compute the pixel-unit layout for a [`ListView`], including the
-/// horizontal-scrollbar row reservation. Every pixel backend
-/// (`gtk_list_layout`, `mac_list_layout`, and any future Direct2D
-/// equivalent) calls this one function so [`crate::Backend::list_layout`]
-/// and the layout a backend actually paints can never disagree about
-/// whether a row is reserved for the h-scrollbar.
-///
-/// `char_width` is used only for the h-scrollbar-overflow threshold
-/// check (`ListView::max_content_width` is in character columns); pass
-/// [`crate::Backend::char_width`]'s cached value when no live text
-/// measurer is available — the same approximation
-/// `GtkBackend::list_hscrollbar` / `MacBackend::list_hscrollbar` already
-/// use for this exact check.
-///
-/// `border_inset` is the pixel border a backend reserves around a
-/// `bordered` list: `1.0` for GTK's `bordered` lists, `0.0` for
-/// backends — like macOS today — that don't yet paint a list border
-/// (see `macos::list`'s module doc "Scope omissions").
-///
-/// Coordinate frame: **LOCAL** — relative to `(0, 0)`, matching every
-/// other layout_metrics fn.
-pub fn list_layout(
-    list: &ListView,
-    w: f64,
-    h: f64,
-    line_height: f64,
-    char_width: f64,
-    border_inset: f64,
-) -> ListViewLayout {
-    let visible_px = (w - border_inset * 2.0).max(0.0);
-    let needs_hscrollbar = list
-        .max_content_width
-        .is_some_and(|n| n as f64 * char_width > visible_px);
-    let hscrollbar_h = if needs_hscrollbar { line_height } else { 0.0 };
-    let title_h = if list.title.is_some() {
-        line_height as f32
-    } else {
-        0.0
-    };
-    let layout_w = (w - border_inset * 2.0) as f32;
-    let layout_h = (h - border_inset * 2.0 - hscrollbar_h).max(0.0) as f32;
-    list.layout(layout_w, layout_h, title_h, |_| {
-        ListItemMeasure::new(line_height as f32)
-    })
-}
-
-// ── MultiSectionView ────────────────────────────────────────────────
-
-/// Compute the [`MsvLayoutMetrics`] any pixel backend derives from a
-/// `line_height`. Backends call this AND the primitive's `layout()`
-/// with the same metrics so paint and click resolve to the same
-/// bounds.
-pub fn msv_metrics(line_height: f64, allow_resize: bool) -> MsvLayoutMetrics {
-    MsvLayoutMetrics {
-        header_size: (line_height * 1.4) as f32,
-        divider_size: if allow_resize { 1.0 } else { 0.0 },
-        // 8px gives a visible scrollbar against typical dark sidebar
-        // backgrounds.
-        scrollbar_size: 8.0,
-        // Pixel backends paint at sub-pixel precision; no quantization.
-        cell_quantum: 0.0,
-    }
-}
-
-/// Compute the layout for a `MultiSectionView` using [`msv_metrics`].
-/// Hosts call this to drive hit-testing without re-computing or
-/// re-measuring — paint AND click share this single layout per frame.
-pub fn msv_layout(
-    view: &MultiSectionView,
-    bounds: QRect,
-    line_height: f64,
-) -> MultiSectionViewLayout {
-    let metrics = msv_metrics(line_height, view.allow_resize);
-    view.layout(bounds, metrics, |i| {
-        msv_body_measure(&view.sections[i].body, &view.sections[i].aux, line_height)
-    })
-}
-
-/// Measure one section's body content size at `line_height`.
-///
-/// `SectionBody::MessageList` measures real content height (one
-/// header line per message plus its wrapped body lines) rather than
-/// returning `0.0`.
-pub fn msv_body_measure(
-    body: &SectionBody,
-    aux: &Option<SectionAux>,
-    line_height: f64,
-) -> SectionMeasure {
-    let item_h = (line_height * 1.4).round() as f32;
-    let aux_size = if aux.is_some() { item_h } else { 0.0 };
-    let content_size = match body {
-        SectionBody::Tree(t) => {
-            let header_h = (line_height * 1.2).round() as f32;
-            let mut total = 0.0_f32;
-            for row in &t.rows {
-                let is_header = matches!(row.decoration, Decoration::Header);
-                total += if is_header { header_h } else { item_h };
-            }
-            total
-        }
-        SectionBody::List(l) => {
-            let title_h = if l.title.is_some() {
-                line_height as f32
-            } else {
-                0.0
-            };
-            title_h + l.items.len() as f32 * item_h
-        }
-        SectionBody::Form(f) => f.fields.len() as f32 * item_h,
-        SectionBody::Chart(c) => {
-            if matches!(c.kind, crate::primitives::chart::ChartKind::Sparkline) {
-                line_height as f32
-            } else {
-                item_h * 8.0
-            }
-        }
-        SectionBody::MessageList(m) => {
-            // 1 header row + body lines per message.
-            m.rows
-                .iter()
-                .map(|r| {
-                    let lines = r.text.lines().count().max(1) as f32;
-                    line_height as f32 + lines * line_height as f32
-                })
-                .sum()
-        }
-        SectionBody::Terminal(_) => 0.0,
-        SectionBody::Text(lines) => lines.len() as f32 * line_height as f32,
-        SectionBody::Empty(_) => item_h * 4.0, // icon + text + hint + action
-        SectionBody::Custom(_) => 0.0,
-    };
-    SectionMeasure {
-        content_size,
-        aux_size,
-    }
 }
 
 // ── Form ─────────────────────────────────────────────────────────────
@@ -545,21 +438,6 @@ fn label_text(field: &FormField) -> String {
     field.label.spans.iter().map(|s| s.text.as_str()).collect()
 }
 
-/// The text a [`crate::primitives::number_input::NumberInput`] field
-/// currently shows — the in-progress draft, or `value` formatted to
-/// `precision` decimal places. A private copy of
-/// [`crate::primitives::number_input::native_surface_paint::display_text`]'s
-/// one-liner rather than a call to it: that function is gated to
-/// `gtk`/`win`/`macos`, while this module (and a `tui`-only build) must
-/// measure the same text regardless of which pixel backend, if any, is
-/// enabled.
-fn number_input_display_text(number: &crate::primitives::number_input::NumberInput) -> String {
-    match &number.draft {
-        Some(draft) => draft.clone(),
-        None => format!("{:.*}", number.precision as usize, number.value),
-    }
-}
-
 /// `field.validation`'s message, when present and non-empty — the text a
 /// GUI painter reserves a second line beneath the field for, rather
 /// than painting it on top of the label at the same vertical centre
@@ -585,16 +463,29 @@ fn validation_message(field: &FormField) -> Option<&str> {
 /// When the field carries a non-empty [`ValidationState`] message, the
 /// returned height is `row_h` **plus** one more approximate text line
 /// (`row_h / 1.4`, inverting [`form_row_height`]) reserved for that
-/// message — so the field no longer squeezes the message into the same
-/// single row the label occupies. Every other field still measures
-/// exactly one `row_h`, as
-/// `form_field_measure_height_is_one_row_for_every_field_kind` asserts.
+/// message, keeping it on its own strip below the label's row instead
+/// of sharing the label's single row. Every other field measures
+/// exactly one `row_h`, except `FieldKind::Button` and `TextInput`/
+/// `PasswordInput` (each floors its row at
+/// `Style::control_height + 4.0`) and `FieldKind::RadioGroup` (one
+/// `row_h` per option) — see `form_field_measure_height_is_one_row_
+/// for_every_field_kind`'s doc for the exact set this exercises.
+///
+/// [`FormFieldMeasure::label_w`] is always set to `field`'s own
+/// measured label width, regardless of `FieldKind` — `Form::layout`
+/// reads it across every field to compute the shared `Left`-label
+/// column width, the same column [`crate::primitives::form::paint`]'s
+/// `left_label_column_width` already aligns every non-item `FieldKind`'s
+/// control to, so `ToggleGroup`/`ButtonRow`/`SegmentedControl`/
+/// `Toolbar` can align their items to it too instead of each reserving
+/// only its own (possibly much narrower) label's width.
 pub fn form_field_measure(
     field: &FormField,
     row_h: f32,
     measure: &dyn TextMeasure,
 ) -> FormFieldMeasure {
     let mut m = form_field_measure_inner(field, row_h, measure);
+    m.label_w = measure.width_of(&label_text(field));
     if validation_message(field).is_some() {
         m.height += row_h / 1.4;
     }
@@ -667,15 +558,31 @@ fn form_field_measure_inner(
         // one, purely so the control's on-screen rect is available via
         // `VisibleFormField::item_bounds` — `native_surface_paint::paint`'s
         // `FieldKind::NumberInput` arm reads it instead of re-deriving
-        // `control_start`, and `FormController`'s click routing reads the
+        // `control_start`, and the form's click routing reads the
         // same rect, so paint and click always agree.
         FieldKind::NumberInput(number) => {
             let start_x = items_start_x(&label_text(field), measure, false);
-            let text = number_input_display_text(number);
+            let text = number.display_text();
             let width = measure.width_of(&text) + pixel::FORM_BUTTON_ITEM_PADDING * 2.0;
             let items = vec![FormItemMeasure {
                 id: field.id,
                 width,
+            }];
+            FormFieldMeasure::with_items(row_h, start_x, 0.0, items)
+        }
+        // A single item carrying the field's own id whose width is the
+        // *track* alone ([`pixel::FORM_SLIDER_TRACK_WIDTH`]), not the
+        // whole control column: the value text is laid out after the
+        // track, so a pointer x mapped across the column would never
+        // reach `max`. `native_surface_paint::paint`'s
+        // `FieldKind::Slider` arm fills this exact rect and
+        // the form's click routing reads it, so paint and click
+        // always agree on where the track is.
+        FieldKind::Slider { .. } => {
+            let start_x = items_start_x(&label_text(field), measure, false);
+            let items = vec![FormItemMeasure {
+                id: field.id,
+                width: pixel::FORM_SLIDER_TRACK_WIDTH,
             }];
             FormFieldMeasure::with_items(row_h, start_x, 0.0, items)
         }
@@ -698,6 +605,35 @@ fn form_field_measure_inner(
                 start_x,
                 items,
             )
+        }
+        // A real button needs real button chrome: `row_h` at the
+        // default 14px line height is 22 (`form_row_height`), which
+        // paints an 18px box (`row_h - 4.0`) — short of
+        // `Style::control_height`'s 26px standard every other
+        // single-line control sizes against (see `ButtonMetrics::resolve`).
+        // Only this field's own row grows; every other `FieldKind`
+        // still measures exactly `row_h` via the `_` arm below.
+        FieldKind::Button => {
+            let button_box_h = crate::style::Style::default().control_height;
+            FormFieldMeasure::new(row_h.max(button_box_h + 4.0))
+        }
+        // A single-line text box needs the same floor: `native_surface_
+        // paint::paint_text_input_box` strokes its box at `row_h - 4.0`
+        // (2px top/bottom padding, mirroring the `FieldKind::Button` box
+        // math above), so the row itself has to reach
+        // `Style::control_height + 4.0` for the stroked box to reach
+        // `control_height` (see `crate::primitives::text_input::TextInputMetrics::resolve`).
+        // Only `TextInput`/`PasswordInput` rows grow; `TextArea`'s row
+        // (which shares the same painter for its single-line preview)
+        // is intentionally excluded — its `visible_rows` hint already
+        // documents that no pixel backend paints a real multi-row body
+        // yet.
+        FieldKind::TextInput { .. } | FieldKind::PasswordInput { .. } => {
+            let input_box_h = crate::primitives::text_input::TextInputMetrics::resolve(
+                &crate::style::Style::default(),
+            )
+            .height;
+            FormFieldMeasure::new(row_h.max(input_box_h + 4.0))
         }
         _ => FormFieldMeasure::new(row_h),
     }
@@ -879,10 +815,10 @@ pub fn pixel_pipeline_view_layout(
 /// the last bit of drift, the three near-identical wrapper calls.
 pub fn pixel_board_layout(model: &BoardModel, x: f32, y: f32, w: f32, h: f32) -> BoardLayout {
     use crate::primitives::board::{
-        board_layout, BOARD_CARD_GAP_PX, BOARD_CARD_H_PX, BOARD_COL_GAP_PX, BOARD_COL_MIN_PX,
-        BOARD_HEADER_H_PX,
+        measured_board_layout, BOARD_CARD_GAP_PX, BOARD_CARD_H_PX, BOARD_COL_GAP_PX,
+        BOARD_COL_MIN_PX, BOARD_HEADER_H_PX,
     };
-    board_layout(
+    measured_board_layout(
         model,
         x,
         y,
@@ -895,60 +831,6 @@ pub fn pixel_board_layout(model: &BoardModel, x: f32, y: f32, w: f32, h: f32) ->
             BOARD_CARD_H_PX,
             BOARD_CARD_GAP_PX,
         ),
-    )
-}
-
-// ── Panel ────────────────────────────────────────────────────────────
-
-/// Compute a [`Panel`]'s layout. `content_padding` is always `0.0`
-/// today — no backend passes a non-zero value.
-#[allow(deprecated)] // `Panel` is `#[deprecated]`; this fn is its own plumbing.
-pub fn pixel_panel_layout(
-    panel: &Panel,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    line_height: f32,
-) -> PanelLayout {
-    let bounds = QRect::new(x, y, w, h);
-    let measure = PanelMeasure {
-        title_bar_height: if panel.title.is_some() {
-            line_height
-        } else {
-            0.0
-        },
-        action_button_width: pixel::PANEL_ACTION_BUTTON,
-        content_padding: 0.0,
-    };
-    panel.layout(bounds, measure)
-}
-
-// ── Chart ────────────────────────────────────────────────────────────
-
-/// Compute a [`Chart`]'s layout — the twin of every backend's
-/// `*_chart_layout`. Pure passthrough to
-/// [`Chart::layout`]; kept here (rather than inlined at each call site)
-/// so a future backend gets it for free, matching every other fn in
-/// this module.
-pub fn pixel_chart_layout(
-    chart: &Chart,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    line_height: f32,
-    char_width: f32,
-) -> ChartLayout {
-    chart.layout(
-        x,
-        y,
-        ChartMeasure {
-            width: w,
-            height: h,
-            char_width,
-            line_height,
-        },
     )
 }
 
@@ -978,26 +860,72 @@ pub fn pixel_data_table_layout(
     )
 }
 
-// ── Minimap ──────────────────────────────────────────────────────────
-
-/// Compute a [`Minimap`]'s layout at an explicit [`MinimapScale`].
-/// Every pixel backend shows one buffer line per painted row
-/// ([`pixel::MINIMAP_LINES_PER_ROW`]) — no cross-line colour reduction
-/// (see [`crate::MinimapGrid`]'s doc for why TUI's braille packing
-/// differs).
-pub fn pixel_minimap_layout_scaled(
-    minimap: &Minimap,
-    bounds: QRect,
-    scale: MinimapScale,
-) -> MinimapLayout {
-    minimap.layout_with_sizing(
-        bounds,
-        pixel::MINIMAP_LINES_PER_ROW,
-        MinimapSizing::FixedPitch(scale.row_pitch_px() as f32),
+/// [`pixel_data_table_layout`] with the header titles a `Content` column
+/// sizes to measured by `header_measure` — the font the header paints
+/// them in — while `measure` keeps the plain body font for the average
+/// glyph a `FixedCells` column is sized from.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub(crate) fn pixel_data_table_layout_with_header(
+    table: &DataTable,
+    w: f32,
+    h: f32,
+    line_height: f32,
+    measure: &dyn TextMeasure,
+    header_measure: &dyn TextMeasure,
+) -> DataTableLayout {
+    let header_height = (line_height * 1.2).round();
+    // `DataTable::layout` hands the measurer either one of the table's
+    // own columns (a header title) or a sample column of its own (the
+    // average-glyph probe); only the first is painted in the header font.
+    let own_columns = table.columns.as_ptr_range();
+    table.layout(
+        w,
+        h,
+        line_height,
+        header_height,
+        pixel::DATA_TABLE_SCROLLBAR_WIDTH,
+        |col| {
+            // A header title rounds up to a whole unit, so the painter's
+            // own measurement of the same text never lands a hair over
+            // the column it sized.
+            if own_columns.contains(&std::ptr::from_ref(col)) {
+                ColumnMeasure::new(header_measure.width_of(&col.title).ceil())
+            } else {
+                ColumnMeasure::new(measure.width_of(&col.title))
+            }
+        },
     )
 }
 
 // ── TabBar ───────────────────────────────────────────────────────────
+
+/// Per-tab extra width (px) an icon sidecar reserves, indexed like
+/// `bar.tabs` and shaped for [`pixel_tab_bar_layout`]'s own
+/// `tab_icon_extras` argument: the glyph's width through `measure` plus
+/// [`pixel::TAB_ICON_GAP`], or `0.0` for a tab with no icon.
+///
+/// This is the single-font form, for a caller whose only measurer is one
+/// [`TextMeasure`] — [`crate::primitive::Primitive::layout`]'s pixel
+/// branch. A rasteriser that swaps to a Nerd-Font family to measure icon
+/// glyphs (GTK, macOS) computes the same array through its own font
+/// instead; both agree on the `+ TAB_ICON_GAP` convention.
+pub(crate) fn pixel_tab_icon_extras(
+    measure: &dyn TextMeasure,
+    tab_count: usize,
+    icons: &[Option<TabIcon>],
+) -> Vec<f32> {
+    (0..tab_count)
+        .map(|i| match tab_icon_at(icons, i) {
+            Some(icon) => measure.width_of(&icon.glyph) + pixel::TAB_ICON_GAP,
+            None => 0.0,
+        })
+        .collect()
+}
 
 /// Compute a [`TabBar`]'s pixel-unit layout. Backends still do their own
 /// **text measurement** — Pango / Core Text / DirectWrite each need to
@@ -1146,35 +1074,148 @@ pub fn pixel_tab_bar_layout(
     (layout, corrected_scroll_offset, available_cols)
 }
 
+/// [`pixel_tab_bar_layout`], plus ellipsis-fitting the one *boundary*
+/// tab — the tab right after the last one that fit in full — into
+/// whatever space is actually left, rather than dropping it from the
+/// strip outright. A narrow strip that cuts a tab off mid-label reads as
+/// broken, not merely scrolled, so every pixel backend that calls
+/// [`pixel_tab_bar_layout`] directly wants this refinement for its own
+/// boundary case; this is the one shared composition for it, generic
+/// over [`TextMeasure`] alone (no per-backend font-swap hook — a preview
+/// tab's italic styling, where a backend supports it, stays a paint-time
+/// concern).
+///
+/// Returns `(layout, corrected_scroll_offset, available_cols, fitted)`.
+/// `fitted` is `Some((idx, label))` iff tab `idx` is the boundary tab and
+/// got an ellipsis-shortened `label` instead of being dropped — `layout`
+/// is then the recomputed geometry with `idx` visible at that shrunk
+/// width. `None` means `layout` is `pixel_tab_bar_layout`'s own,
+/// unmodified result: every tab fit at full width, there was no boundary
+/// tab left to shrink, or shrinking it didn't actually help (see the
+/// scroll/geometry-stability guard below).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pixel_tab_bar_layout_fitting_boundary(
+    bar: &TabBar,
+    width: f32,
+    height: f32,
+    tab_pad: f32,
+    tab_inner_gap: f32,
+    tab_outer_gap: f32,
+    tab_name_widths: &[f32],
+    tab_icon_extras: &[f32],
+    chrome: &TabChrome,
+    measure: &dyn TextMeasure,
+) -> (TabBarLayout, usize, usize, Option<(usize, String)>) {
+    let (layout, corrected_scroll_offset, available_cols) = pixel_tab_bar_layout(
+        bar,
+        width,
+        height,
+        tab_pad,
+        tab_inner_gap,
+        tab_outer_gap,
+        tab_name_widths,
+        tab_icon_extras,
+        chrome,
+        measure,
+    );
+
+    // The tab right after the last one that fit — `None` (via
+    // `resolved_scroll_offset`) iff every tab from the scroll offset
+    // onward already fit.
+    let next_idx = layout
+        .visible_tabs
+        .last()
+        .map_or(layout.resolved_scroll_offset, |vt| vt.tab_idx + 1);
+    if next_idx >= bar.tabs.len() {
+        return (layout, corrected_scroll_offset, available_cols, None);
+    }
+
+    let reserved_px: f32 = layout
+        .visible_segments
+        .iter()
+        .map(|vs| vs.bounds.width)
+        .sum();
+    let last_tab_end = layout
+        .visible_tabs
+        .last()
+        .map_or(0.0, |vt| vt.bounds.x + vt.bounds.width);
+    let remaining = (width - reserved_px - last_tab_end).max(0.0);
+    if remaining <= 0.0 {
+        return (layout, corrected_scroll_offset, available_cols, None);
+    }
+
+    let boundary_tab = &bar.tabs[next_idx];
+    let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
+    let is_bracket_tab = brackets && boundary_tab.is_active;
+    let close_extra = if bar.show_tab_close && boundary_tab.is_closable {
+        tab_inner_gap + measure.width_of("×")
+    } else {
+        0.0
+    };
+    let bracket_extra = if is_bracket_tab {
+        measure.width_of("[") + measure.width_of("]")
+    } else {
+        0.0
+    };
+    // Mirrors `pixel_tab_bar_layout`'s own `TabMeasure::total` grouping:
+    // `tab_pad + bracket_extra + icon_extra` ahead of the label,
+    // `close_extra + tab_pad + tab_outer_gap` after it.
+    let leading_extra = tab_pad + bracket_extra + tab_icon_extras[next_idx];
+    let trailing_extra = close_extra + tab_pad + tab_outer_gap;
+
+    let fitted = crate::primitives::tab_bar::fit_tab_label(
+        &boundary_tab.label,
+        remaining,
+        leading_extra,
+        trailing_extra,
+        |s| measure.width_of(s),
+    );
+    if fitted.is_empty() {
+        return (layout, corrected_scroll_offset, available_cols, None);
+    }
+    let fitted_w = measure.width_of(&fitted);
+
+    let mut widths2 = tab_name_widths.to_vec();
+    widths2[next_idx] = fitted_w;
+    let (layout2, corrected2, cols2) = pixel_tab_bar_layout(
+        bar,
+        width,
+        height,
+        tab_pad,
+        tab_inner_gap,
+        tab_outer_gap,
+        &widths2,
+        tab_icon_extras,
+        chrome,
+        measure,
+    );
+
+    // Adopt the recomputed layout only when it strictly gained the
+    // boundary tab and moved nothing else: shrinking the boundary label
+    // lowers `total_tab_width`, which `TabBar::layout` sums over *every*
+    // tab (not just the visible window), so on a strip only slightly over
+    // budget this can flip `resolved_scroll_offset` back to 0 and jump
+    // the whole strip to tab 0 instead of only growing it by the one
+    // boundary tab. Guard against that by requiring the scroll offset and
+    // every previously-visible tab's bounds to come out byte-identical.
+    let same_scroll = layout2.resolved_scroll_offset == layout.resolved_scroll_offset;
+    let rest_unchanged = layout
+        .visible_tabs
+        .iter()
+        .all(|vt| layout2.visible_tabs.contains(vt));
+    let gained_boundary_tab = layout2.visible_tabs.iter().any(|vt| vt.tab_idx == next_idx);
+
+    if same_scroll && rest_unchanged && gained_boundary_tab {
+        (layout2, corrected2, cols2, Some((next_idx, fitted)))
+    } else {
+        (layout, corrected_scroll_offset, available_cols, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitives::message_list::{MessageList, MessageRow};
-    use crate::primitives::multi_section_view::SectionBody;
-    use crate::types::Color;
-
-    #[test]
-    fn msv_body_measure_message_list_is_not_zero() {
-        // MessageList bodies must measure real content height, not 0.0.
-        let rows = vec![MessageRow::new(
-            "line one\nline two",
-            Color::rgb(255, 255, 255),
-            0.0,
-        )];
-        let body = SectionBody::MessageList(MessageList {
-            id: WidgetId::new("test-msg-list"),
-            rows,
-            scroll_top: 0,
-        });
-        let measure = msv_body_measure(&body, &None, 20.0);
-        assert!(
-            measure.content_size > 0.0,
-            "MessageList section must measure non-zero height, got {}",
-            measure.content_size
-        );
-        // 1 header line + 2 body lines, at line_height 20.
-        assert_eq!(measure.content_size, 20.0 + 2.0 * 20.0);
-    }
+    use crate::primitives::list::{ListView, ListViewLayout};
 
     /// Fixed-width stand-in for a real font: `6.0` px per char. Lets
     /// `form_field_measure` (only exercised for real by macOS's
@@ -1294,6 +1335,7 @@ mod tests {
             buttons: vec![ToolbarButton::Separator],
             bg: None,
             focused_index: None,
+            ..Default::default()
         };
 
         // Empty label → Toolbar's special case: 6px inset, no +label_w+12.
@@ -1310,12 +1352,81 @@ mod tests {
 
     #[test]
     fn form_field_measure_default_kind_has_no_items() {
-        let field = field_with("name", "Name", FieldKind::Button);
+        let field = field_with("name", "Name", FieldKind::Label);
         let m = form_field_measure(&field, 20.0, &FakeMeasure);
         assert_eq!(m.height, 20.0);
         assert!(m.item_measures.is_empty());
         assert_eq!(m.items_start_x, 0.0);
         assert_eq!(m.item_gap, 0.0);
+    }
+
+    /// `FieldKind::Button`'s row floors at `Style::default().control_height
+    /// + 4.0` (`30.0`) instead of `row_h`, so the painted box
+    /// (`row_h - 4.0`, see `form.rs`'s `FieldKind::Button` paint arm)
+    /// reaches the full `26px` `control_height` even at a `row_h` a
+    /// small line-height computes (macOS's default 14px line height
+    /// gives `row_h = 22`, which this floor overrides). A `row_h`
+    /// already at or above the floor (a host with a larger line
+    /// height) is left untouched.
+    #[test]
+    fn form_field_measure_button_row_floors_at_control_height_plus_four() {
+        let field = field_with("save", "Save", FieldKind::Button);
+
+        let small = form_field_measure(&field, 22.0, &FakeMeasure);
+        assert_eq!(small.height, 30.0);
+
+        let large = form_field_measure(&field, 40.0, &FakeMeasure);
+        assert_eq!(large.height, 40.0);
+    }
+
+    /// `FieldKind::TextInput`'s row floors at the same
+    /// `Style::default().control_height + 4.0` (`30.0`) as
+    /// `FieldKind::Button`, so the painted box
+    /// (`row_h - 4.0`, see `form.rs`'s shared `paint_text_input_box`)
+    /// reaches the full `26px` `control_height` even at a `row_h` a
+    /// small line-height computes. A `row_h` already at or above the
+    /// floor is left untouched.
+    #[test]
+    fn form_field_measure_text_input_row_floors_at_control_height_plus_four() {
+        let field = field_with(
+            "name",
+            "Name",
+            FieldKind::TextInput {
+                value: "hello".into(),
+                placeholder: String::new(),
+                cursor: Some(2),
+                selection_anchor: None,
+            },
+        );
+
+        let small = form_field_measure(&field, 22.0, &FakeMeasure);
+        assert_eq!(small.height, 30.0);
+
+        let large = form_field_measure(&field, 40.0, &FakeMeasure);
+        assert_eq!(large.height, 40.0);
+    }
+
+    /// `FieldKind::PasswordInput` shares `FieldKind::TextInput`'s floor —
+    /// same shared `paint_text_input_box` painter, same single-line
+    /// control.
+    #[test]
+    fn form_field_measure_password_input_row_floors_at_control_height_plus_four() {
+        let field = field_with(
+            "secret",
+            "Password",
+            FieldKind::PasswordInput {
+                value: "hunter2".into(),
+                placeholder: String::new(),
+                cursor: Some(3),
+                mask_char: '•',
+            },
+        );
+
+        let small = form_field_measure(&field, 22.0, &FakeMeasure);
+        assert_eq!(small.height, 30.0);
+
+        let large = form_field_measure(&field, 40.0, &FakeMeasure);
+        assert_eq!(large.height, 40.0);
     }
 
     /// A field with a non-empty validation message measures one extra
@@ -1328,7 +1439,7 @@ mod tests {
         use crate::primitives::form::ValidationState;
 
         const ROW_H: f32 = 20.0;
-        let mut field = field_with("name", "Name", FieldKind::Button);
+        let mut field = field_with("name", "Name", FieldKind::Label);
         let base = form_field_measure(&field, ROW_H, &FakeMeasure);
         assert_eq!(base.height, ROW_H);
 
@@ -1354,6 +1465,11 @@ mod tests {
     /// rely on: `FormFieldMeasure::height` is always exactly one `row_h`,
     /// for *every* `FieldKind`, regardless of any field-specific content
     /// (multiple toggles, a long `TextArea` value, a large `visible_rows`).
+    ///
+    /// `FieldKind::Button`, `FieldKind::TextInput`,
+    /// `FieldKind::PasswordInput` and `FieldKind::RadioGroup` are
+    /// deliberate exceptions (own dedicated tests below /
+    /// `form_field_measure_inner`'s own arms) and are not in `kinds`.
     #[test]
     fn form_field_measure_height_is_one_row_for_every_field_kind() {
         use crate::primitives::form::{ButtonRowItem, ToggleGroupItem};
@@ -1365,16 +1481,6 @@ mod tests {
         let kinds = vec![
             ("label", FieldKind::Label),
             ("toggle", FieldKind::Toggle { value: true }),
-            (
-                "text-input",
-                FieldKind::TextInput {
-                    value: "hello".into(),
-                    placeholder: String::new(),
-                    cursor: Some(2),
-                    selection_anchor: None,
-                },
-            ),
-            ("button", FieldKind::Button),
             (
                 "read-only",
                 FieldKind::ReadOnly {
@@ -1412,15 +1518,6 @@ mod tests {
                     placeholder: String::new(),
                     cursor: Some(3),
                     visible_rows: 6,
-                },
-            ),
-            (
-                "password",
-                FieldKind::PasswordInput {
-                    value: "hunter2".into(),
-                    placeholder: String::new(),
-                    cursor: Some(3),
-                    mask_char: '•',
                 },
             ),
             (
@@ -1466,6 +1563,7 @@ mod tests {
                     buttons: vec![],
                     bg: None,
                     focused_index: None,
+                    ..Default::default()
                 }),
             ),
             (
@@ -1497,6 +1595,25 @@ mod tests {
 
     // ── List ─────────────────────────────────────────────────────────
 
+    /// The pixel-unit [`ListView`] layout at no sub-row scroll.
+    fn pixel_list_layout(
+        list: &ListView,
+        w: f64,
+        h: f64,
+        line_height: f64,
+        char_width: f64,
+        border_inset: f64,
+    ) -> ListViewLayout {
+        list.resolve_layout(
+            crate::primitive::Units::Pixels,
+            (w as f32, h as f32),
+            line_height as f32,
+            char_width as f32,
+            border_inset as f32,
+            None,
+        )
+    }
+
     fn list_with_max_content_width(n_items: usize, max_content_width: Option<usize>) -> ListView {
         use crate::primitives::list::ListItem;
         use crate::types::StyledText;
@@ -1514,22 +1631,23 @@ mod tests {
                 .collect(),
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
     /// When `max_content_width` (in chars) exceeds the visible width
     /// (chars × `char_width`, in pixels), the bottom `line_height` row is
     /// reserved for the h-scrollbar and is not available to items — one
-    /// fewer row fits than when no overflow is signalled. Every pixel
-    /// backend shares this exact function, so proving it here proves it for
-    /// all of them at once.
+    /// fewer row fits than when no overflow is signalled.
     #[test]
-    fn list_layout_reserves_hscrollbar_row_when_content_overflows() {
+    fn pixel_list_layout_reserves_hscrollbar_row_when_content_overflows() {
         const LINE_HEIGHT: f64 = 10.0;
         const CHAR_WIDTH: f64 = 8.0;
         const W: f64 = 200.0; // 25 chars visible at CHAR_WIDTH.
@@ -1538,8 +1656,8 @@ mod tests {
         let overflowing = list_with_max_content_width(12, Some(1000));
         let fitting = list_with_max_content_width(12, None);
 
-        let with_reservation = list_layout(&overflowing, W, H, LINE_HEIGHT, CHAR_WIDTH, 0.0);
-        let without_reservation = list_layout(&fitting, W, H, LINE_HEIGHT, CHAR_WIDTH, 0.0);
+        let with_reservation = pixel_list_layout(&overflowing, W, H, LINE_HEIGHT, CHAR_WIDTH, 0.0);
+        let without_reservation = pixel_list_layout(&fitting, W, H, LINE_HEIGHT, CHAR_WIDTH, 0.0);
 
         assert_eq!(
             without_reservation.visible_items.len(),
@@ -1562,7 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn list_layout_border_inset_reduces_visible_width_for_overflow_check() {
+    fn pixel_list_layout_border_inset_reduces_visible_width_for_overflow_check() {
         // A `max_content_width` that only overflows once the border
         // inset narrows the visible width must still trigger the
         // reservation — mirrors GTK's `bordered` lists.
@@ -1577,8 +1695,8 @@ mod tests {
         // side... so pick a value that straddles exactly that gap.
         let list = list_with_max_content_width(12, Some(25)); // 25*8=200 > 198
 
-        let with_border = list_layout(&list, W, H, LINE_HEIGHT, CHAR_WIDTH, BORDER_INSET);
-        let without_border = list_layout(&list, W, H, LINE_HEIGHT, CHAR_WIDTH, 0.0);
+        let with_border = pixel_list_layout(&list, W, H, LINE_HEIGHT, CHAR_WIDTH, BORDER_INSET);
+        let without_border = pixel_list_layout(&list, W, H, LINE_HEIGHT, CHAR_WIDTH, 0.0);
 
         assert_eq!(
             without_border.visible_items.len(),
@@ -1600,6 +1718,8 @@ mod tests {
             selection_mode: crate::types::SelectionMode::Single,
             selected_path: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             style: crate::types::TreeStyle::default(),
             has_focus: false,
         }
@@ -1647,8 +1767,8 @@ mod tests {
         // measured here, not the configured string's.
         let tree = tree_with_expanded_row();
         let area = QRect::new(0.0, 0.0, 100.0, 80.0);
-        let estimated = tree_layout(&tree, area, 16.0, 8.0);
-        let measured = tree_layout_measured(&tree, area, 16.0, &FakeMeasure, 8.0);
+        let estimated = pixel_tree_layout(&tree, area, 16.0, 8.0);
+        let measured = pixel_tree_layout_measured(&tree, area, 16.0, &FakeMeasure, 8.0);
 
         // The Chevron hit-region's width *is* the row's chevron_end_x
         // (see `TreeView::layout`'s hit-region split).
@@ -1672,8 +1792,8 @@ mod tests {
         // disagree about where the chevron is.
         let tree = tree_with_expanded_row();
         let area = QRect::new(0.0, 0.0, 100.0, 80.0);
-        let narrow = tree_layout(&tree, area, 16.0, 2.0);
-        let wide = tree_layout(&tree, area, 16.0, 12.0);
+        let narrow = pixel_tree_layout(&tree, area, 16.0, 2.0);
+        let wide = pixel_tree_layout(&tree, area, 16.0, 12.0);
 
         let narrow_x = narrow.hit_regions[0].0.width;
         let wide_x = wide.hit_regions[0].0.width;
@@ -1725,6 +1845,7 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         }
     }
 
@@ -1829,6 +1950,65 @@ mod tests {
         assert_eq!(layout.hit_test(cx, cy), TabBarHit::TabClose(0));
     }
 
+    /// A label too wide for the strip is ellipsis-fitted into whatever
+    /// space is left for its boundary tab, rather than dropped outright
+    /// — the refinement [`pixel_tab_bar_layout`] alone doesn't make.
+    #[test]
+    #[cfg(all(feature = "macos", target_os = "macos"))]
+    fn pixel_tab_bar_layout_fitting_boundary_ellipsis_fits_the_boundary_tab() {
+        let bar = tab_bar_with(vec![closable_tab(
+            "a_very_long_filename_for_this_single_tab.rs",
+            true,
+        )]);
+        let name_widths = [bar.tabs[0].label.chars().count() as f32 * 6.0];
+        let icon_extras = [0.0_f32];
+
+        let (plain, _, _) = pixel_tab_bar_layout(
+            &bar,
+            110.0,
+            22.0,
+            pixel::TAB_PAD,
+            pixel::TAB_INNER_GAP,
+            pixel::TAB_OUTER_GAP,
+            &name_widths,
+            &icon_extras,
+            &TabChrome::default(),
+            &FakeTabMeasure,
+        );
+        assert!(
+            plain.visible_tabs.is_empty(),
+            "fixture premise: the plain layout must drop the oversized tab outright"
+        );
+
+        let (fitted_layout, _, _, fitted) = pixel_tab_bar_layout_fitting_boundary(
+            &bar,
+            110.0,
+            22.0,
+            pixel::TAB_PAD,
+            pixel::TAB_INNER_GAP,
+            pixel::TAB_OUTER_GAP,
+            &name_widths,
+            &icon_extras,
+            &TabChrome::default(),
+            &FakeTabMeasure,
+        );
+        assert_eq!(
+            fitted_layout.visible_tabs.len(),
+            1,
+            "the boundary-fitting layout must show the tab, ellipsis-fitted"
+        );
+        let (idx, label) = fitted.expect("boundary tab must have been ellipsis-fitted");
+        assert_eq!(idx, 0);
+        assert!(
+            label.ends_with('…'),
+            "fitted label {label:?} must end in an ellipsis"
+        );
+        assert!(
+            label.chars().count() < bar.tabs[0].label.chars().count(),
+            "fitted label {label:?} must be shorter than the original"
+        );
+    }
+
     #[test]
     fn pixel_tab_bar_layout_corrected_scroll_offset_keeps_active_tab_visible() {
         let tabs: Vec<_> = (0..10)
@@ -1901,7 +2081,7 @@ mod tests {
     // icons ────────────────────────────────────────────────────────────
     //
     // Each fixture reproduces, with `FakeTabMeasure`'s fixed 6px-per-char
-    // metric, the same per-tab width math `gtk::tab_bar` computes with a
+    // metric, the same per-tab width math the shared pixel layout computes with a
     // real Pango measurer — the union behaviour this module now shares
     // with every pixel backend's tab strip.
 
@@ -1941,7 +2121,7 @@ mod tests {
     fn fixture_overflow_scrolls_to_keep_the_active_tab_visible() {
         // 10 two-char-label tabs; a narrow bar forces a scroll correction
         // to keep the active (last) tab on-screen — the same overflow
-        // path `gtk::tab_bar`'s own scroll-offset reconciliation hits.
+        // path the shared scroll-offset reconciliation hits.
         let tabs: Vec<_> = (0..10)
             .map(|i| closable_tab(&format!("t{i}"), i == 9))
             .collect();

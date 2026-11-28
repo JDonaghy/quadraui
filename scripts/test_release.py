@@ -14,6 +14,7 @@ and runs `release.py` against it as a subprocess — exercising the real
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release  # noqa: E402
 
 RELEASE_PY = str(Path(release.__file__))
+RELEASE_DECIDE_PY = str(Path(release.__file__).parent / "release_decide.py")
 
 CHANGELOG_TEMPLATE = """\
 # Changelog
@@ -75,6 +77,19 @@ def run_release(
     )
 
 
+def run_release_decide(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    """Run the real `release_decide.py` gate as a subprocess -- the same
+    `check-binding-versions` check `ci.yml`'s `changelog-version-check` job
+    runs on a `develop` -> `main` promotion PR."""
+    return subprocess.run(
+        [sys.executable, RELEASE_DECIDE_PY, *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        env=_hermetic_git_env(),
+    )
+
+
 class ReleaseFixtureRepo:
     """A git repo with a minimal cargo workspace, mirroring quadraui's shape.
 
@@ -90,12 +105,30 @@ class ReleaseFixtureRepo:
         *,
         with_py: bool = False,
         py_version: str = "0.1.0",
+        with_node: bool = False,
+        node_version: str = "0.1.0",
+        with_binding_core: bool = False,
+        binding_core_version: str = "0.1.0",
+        with_mcp: bool = False,
+        mcp_pins_version: bool = False,
+        with_py_changelog: bool = False,
+        with_node_changelog: bool = False,
+        with_node_package_lock: bool = False,
     ):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.with_py = with_py
+        self.with_node = with_node
+        self.with_binding_core = with_binding_core
+        self.with_mcp = with_mcp
         (self.root / "quadraui" / "src").mkdir(parents=True)
-        members = '"quadraui"' + (', "quadraui-py"' if with_py else "")
+        members = '"quadraui"'
+        if with_py:
+            members += ', "quadraui-py"'
+        if with_binding_core:
+            members += ', "quadraui-binding-core"'
+        if with_mcp:
+            members += ', "quadraui-mcp"'
         (self.root / "Cargo.toml").write_text(
             f'[workspace]\nmembers = [{members}]\nresolver = "2"\n'
         )
@@ -121,6 +154,80 @@ class ReleaseFixtureRepo:
                 'name = "quadraui"\n'
                 f'version = "{py_version}"\n'
             )
+            if with_py_changelog:
+                (self.root / "quadraui-py" / "CHANGELOG.md").write_text(
+                    "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a py thing\n"
+                )
+        if with_node:
+            (self.root / "quadraui-node").mkdir(parents=True)
+            (self.root / "quadraui-node" / "package.json").write_text(
+                json.dumps({"name": "@quadraui/node", "version": node_version}) + "\n"
+            )
+            if with_node_changelog:
+                (self.root / "quadraui-node" / "CHANGELOG.md").write_text(
+                    "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a node thing\n"
+                )
+            if with_node_package_lock:
+                (self.root / "quadraui-node" / "package-lock.json").write_text(
+                    json.dumps(
+                        {
+                            "name": "@quadraui/node",
+                            "version": node_version,
+                            "lockfileVersion": 3,
+                            "requires": True,
+                            "packages": {
+                                "": {
+                                    "name": "@quadraui/node",
+                                    "version": node_version,
+                                    "license": "MIT OR Apache-2.0",
+                                },
+                                "node_modules/some-dep": {
+                                    "name": "some-dep",
+                                    "version": "9.9.9",
+                                },
+                            },
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+        if with_binding_core:
+            (self.root / "quadraui-binding-core" / "src").mkdir(parents=True)
+            (self.root / "quadraui-binding-core" / "Cargo.toml").write_text(
+                "[package]\n"
+                'name = "quadraui-binding-core"\n'
+                f'version = "{binding_core_version}"\n'
+                'edition = "2021"\n'
+            )
+            (self.root / "quadraui-binding-core" / "src" / "lib.rs").write_text(
+                "pub fn b() {}\n"
+            )
+        if with_mcp:
+            (self.root / "quadraui-mcp" / "src").mkdir(parents=True)
+            # `mcp_pins_version=True` models a workspace member whose path
+            # dependency on `quadraui` carries a `version` requirement
+            # that doesn't move with a `prepare` bump, so `cargo update -p
+            # quadraui --offline` fails to select a version once the
+            # crate's own version outgrows it. `mcp_pins_version=False`
+            # mirrors the fixed shape: no `version` key on an unpublished
+            # path dependency.
+            quadraui_dep = (
+                'quadraui = { path = "../quadraui", version = "0.1.0" }'
+                if mcp_pins_version
+                else 'quadraui = { path = "../quadraui" }'
+            )
+            (self.root / "quadraui-mcp" / "Cargo.toml").write_text(
+                "[package]\n"
+                'name = "quadraui-mcp"\n'
+                'version = "0.1.0"\n'
+                'edition = "2021"\n'
+                + ("publish = false\n" if not mcp_pins_version else "")
+                + "\n[dependencies]\n"
+                f"{quadraui_dep}\n"
+            )
+            (self.root / "quadraui-mcp" / "src" / "lib.rs").write_text(
+                "pub fn m() {}\n"
+            )
         (self.root / "quadraui" / "src" / "lib.rs").write_text(
             "//! ## Status\n"
             "//!\n"
@@ -139,6 +246,34 @@ class ReleaseFixtureRepo:
             "```toml\n"
             'quadraui = { version = "0.1", features = ["tui", "gtk"] }\n'
             "```\n"
+        )
+        (self.root / "quadraui" / "docs").mkdir()
+        (self.root / "quadraui" / "docs" / "INSTALL.md").write_text(
+            "# Install\n"
+            "\n"
+            "```toml\n"
+            'quadraui = { version = "0.1", features = ["tui"] }\n'
+            "```\n"
+            "\n"
+            "```toml\n"
+            'quadraui = { version = "0.1", features = ["tui", "gtk"] }\n'
+            "```\n"
+        )
+        (self.root / "quadraui" / "docs" / "GUIDE.md").write_text(
+            "# Guide\n"
+            "\n"
+            "```toml\n"
+            'quadraui = { version = "0.1", features = ["tui"] }\n'
+            "```\n"
+        )
+        (self.root / "templates" / "app").mkdir(parents=True)
+        (self.root / "templates" / "app" / "Cargo.toml.liquid").write_text(
+            "[package]\n"
+            'name = "{{project-name}}"\n'
+            'version = "0.1.0"\n'
+            "\n"
+            "[dependencies]\n"
+            'quadraui = { version = "0.1" }\n'
         )
         (self.root / "CHANGELOG.md").write_text(
             CHANGELOG_TEMPLATE.format(unreleased_body=unreleased_body)
@@ -175,6 +310,9 @@ class ReleaseFixtureRepo:
     def readme_text(self) -> str:
         return (self.root / "README.md").read_text(encoding="utf-8")
 
+    def text(self, rel_path: str) -> str:
+        return (self.root / rel_path).read_text(encoding="utf-8")
+
     def lib_rs_text(self) -> str:
         return (self.root / "quadraui" / "src" / "lib.rs").read_text(encoding="utf-8")
 
@@ -183,6 +321,28 @@ class ReleaseFixtureRepo:
 
     def py_cargo_toml_text(self) -> str:
         return (self.root / "quadraui-py" / "Cargo.toml").read_text(encoding="utf-8")
+
+    def node_package_json_text(self) -> str:
+        return (self.root / "quadraui-node" / "package.json").read_text(encoding="utf-8")
+
+    def binding_core_cargo_toml_text(self) -> str:
+        return (self.root / "quadraui-binding-core" / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+
+    def mcp_cargo_toml_text(self) -> str:
+        return (self.root / "quadraui-mcp" / "Cargo.toml").read_text(encoding="utf-8")
+
+    def py_changelog_text(self) -> str:
+        return (self.root / "quadraui-py" / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    def node_changelog_text(self) -> str:
+        return (self.root / "quadraui-node" / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    def node_package_lock_text(self) -> str:
+        return (self.root / "quadraui-node" / "package-lock.json").read_text(
+            encoding="utf-8"
+        )
 
     def current_branch(self) -> str:
         return run_git(["branch", "--show-current"], self.root).stdout.strip()
@@ -506,6 +666,41 @@ class PrepareCommandTests(unittest.TestCase):
             self.assertIn("git push -u origin release-0.2.0", result.stdout)
             self.assertIn("gh pr create --base develop", result.stdout)
 
+    def test_prepare_rewrites_every_dependency_snippet_and_commits_it(self):
+        with ReleaseFixtureRepo() as repo:
+            result = run_release(
+                ["prepare", "0.2.0", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            install = repo.text("quadraui/docs/INSTALL.md")
+            self.assertEqual(install.count('quadraui = { version = "0.2"'), 2)
+            self.assertNotIn('version = "0.1"', install)
+            guide = repo.text("quadraui/docs/GUIDE.md")
+            self.assertIn('quadraui = { version = "0.2", features = ["tui"] }', guide)
+            self.assertNotIn('version = "0.1"', guide)
+            template = repo.text("templates/app/Cargo.toml.liquid")
+            self.assertIn('quadraui = { version = "0.2" }', template)
+            self.assertIn('version = "0.1.0"', template)
+
+            committed = run_git(
+                ["show", "--name-only", "--format=", "HEAD"], repo.root
+            ).stdout.split()
+            for rel_path in release.DEPENDENCY_SNIPPET_PATHS:
+                self.assertIn(rel_path, committed)
+            self.assertEqual(run_git(["status", "--porcelain"], repo.root).stdout, "")
+
+    def test_prepare_refuses_a_doc_without_a_dependency_snippet(self):
+        with ReleaseFixtureRepo() as repo:
+            (repo.root / "quadraui" / "docs" / "GUIDE.md").write_text("# Guide\n")
+            run_git(["commit", "-qam", "drop the snippet"], repo.root)
+            result = run_release(
+                ["prepare", "0.2.0", "--repo-dir", str(repo.root)], repo.root
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui/docs/GUIDE.md", result.stderr)
+
     def test_prepare_refuses_dirty_tree(self):
         with ReleaseFixtureRepo() as repo:
             (repo.root / "quadraui" / "src" / "lib.rs").write_text("// dirty\n")
@@ -671,6 +866,47 @@ class PrepareCommandTests(unittest.TestCase):
             self.assertIn("0.3.0", result.stderr)
 
 
+class RepoTreeTests(unittest.TestCase):
+    """Invariants on this checkout itself, not a fixture."""
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    def test_template_pin_matches_the_crate_major_minor(self):
+        crate_version = release.read_package_version(
+            (self.REPO_ROOT / "quadraui" / "Cargo.toml").read_text(encoding="utf-8")
+        )
+        template = (self.REPO_ROOT / "templates" / "app" / "Cargo.toml.liquid").read_text(
+            encoding="utf-8"
+        )
+        pins = release.DEPENDENCY_SNIPPET_RE.findall(template)
+        self.assertEqual(len(pins), 1, "the template should pin quadraui exactly once")
+        expected = f'quadraui = {{ version = "{release.published_dependency_version(crate_version)}"'
+        self.assertIn(
+            expected,
+            template,
+            "templates/app/Cargo.toml.liquid's quadraui pin must equal the crate's "
+            f"major.minor ({crate_version}); `release.py prepare` keeps them in step",
+        )
+
+    def test_binding_license_copies_match_the_root_originals(self):
+        # npm and maturin package these bindings on Windows too, where a
+        # checkout without symlink support turns a symlink into a text file
+        # holding its target path, so the bindings ship plain copies.
+        for binding in ("quadraui-py", "quadraui-node"):
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                copy = self.REPO_ROOT / binding / name
+                self.assertFalse(copy.is_symlink(), f"{binding}/{name}")
+                self.assertEqual(
+                    copy.read_bytes(),
+                    (self.REPO_ROOT / name).read_bytes(),
+                    f"{binding}/{name} has drifted from the root {name}",
+                )
+
+    def test_every_dependency_snippet_path_exists(self):
+        for rel_path in release.DEPENDENCY_SNIPPET_PATHS:
+            self.assertTrue((self.REPO_ROOT / rel_path).is_file(), rel_path)
+
+
 class PrepareWithPyTests(unittest.TestCase):
     def test_with_py_bumps_both_crate_and_wheel(self):
         with ReleaseFixtureRepo(with_py=True) as repo:
@@ -731,6 +967,23 @@ class PrepareWithPyTests(unittest.TestCase):
             self.assertIn('version = "0.1.0"', repo.py_cargo_toml_text())
             self.assertNotIn("py-v", result.stdout)
 
+    def test_with_py_retitles_wheel_changelog(self):
+        with ReleaseFixtureRepo(with_py=True, with_py_changelog=True) as repo:
+            result = run_release(
+                [
+                    "prepare", "0.2.0",
+                    "--repo-dir", str(repo.root),
+                    "--date", "2026-10-11",
+                    "--with-py",
+                ],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            changelog = repo.py_changelog_text()
+            self.assertIn("## [0.2.0] - 2026-10-11", changelog)
+            self.assertIn("## [Unreleased]", changelog)
+            self.assertIn("- a py thing", changelog)
+
     def test_with_py_refuses_when_wheel_missing(self):
         with ReleaseFixtureRepo(with_py=False) as repo:
             result = run_release(
@@ -740,6 +993,175 @@ class PrepareWithPyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("quadraui-py/pyproject.toml", result.stderr)
             self.assertEqual(repo.current_branch(), "develop")
+
+
+class PrepareBindingVersionTrackingTests(unittest.TestCase):
+    """`prepare` keeping `quadraui-binding-core`/`quadraui-node` in step with
+    the crate's minor, unconditionally -- the gap #2486 found: `--with-py`
+    bumped the crate and `quadraui-py` but left these two behind, so
+    `release_decide.py check-binding-versions` failed on the v0.11.0
+    promotion (fixed by hand afterwards)."""
+
+    def test_prepare_bumps_binding_core_and_node_on_minor_release(self):
+        with ReleaseFixtureRepo(with_node=True, with_binding_core=True) as repo:
+            result = run_release(
+                ["prepare", "0.2.0", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('version = "0.2.0"', repo.cargo_toml_text())
+            self.assertIn('"version": "0.2.0"', repo.node_package_json_text())
+            self.assertIn('version = "0.2.0"', repo.binding_core_cargo_toml_text())
+
+            # The lock carries binding-core's new version too (it's a
+            # workspace member); quadraui-node's `package.json` isn't a
+            # Cargo manifest, so it never touches the lock.
+            lock = repo.lock_text()
+            self.assertIn('name = "quadraui-binding-core"', lock)
+            self.assertGreaterEqual(lock.count('version = "0.2.0"'), 2)
+
+            self.assertIn("Also bumped", result.stdout)
+            self.assertIn("quadraui-binding-core/Cargo.toml", result.stdout)
+            self.assertIn("quadraui-node/package.json", result.stdout)
+
+            commit_subject = run_git(
+                ["log", "-1", "--format=%s"], repo.root
+            ).stdout.strip()
+            # Only the crate's own release-commit shape is asserted here --
+            # the binding bumps ride along in the same commit regardless of
+            # subject wording.
+            self.assertIn("Release v0.2.0", commit_subject)
+
+    def test_prepare_leaves_already_tracking_binding_untouched(self):
+        with ReleaseFixtureRepo(
+            with_node=True,
+            node_version="0.1.7",
+            with_binding_core=True,
+            binding_core_version="0.1.3",
+        ) as repo:
+            result = run_release(
+                ["prepare", "0.1.9", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Same minor (0.1) before and after -- patch independence means
+            # neither binding's own patch number is disturbed.
+            self.assertIn('"version": "0.1.7"', repo.node_package_json_text())
+            self.assertIn('version = "0.1.3"', repo.binding_core_cargo_toml_text())
+            self.assertNotIn("Also bumped", result.stdout)
+
+    def test_prepare_bumps_node_changelog_and_package_lock_on_minor_release(self):
+        with ReleaseFixtureRepo(
+            with_node=True,
+            with_node_changelog=True,
+            with_node_package_lock=True,
+        ) as repo:
+            result = run_release(
+                ["prepare", "0.2.0", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"version": "0.2.0"', repo.node_package_json_text())
+
+            changelog = repo.node_changelog_text()
+            self.assertIn("## [0.2.0] - 2026-10-11", changelog)
+            self.assertIn("## [Unreleased]", changelog)
+            self.assertIn("- a node thing", changelog)
+
+            lock = json.loads(repo.node_package_lock_text())
+            self.assertEqual(lock["version"], "0.2.0")
+            self.assertEqual(lock["packages"][""]["version"], "0.2.0")
+            # An unrelated dependency's own version line is untouched.
+            self.assertEqual(
+                lock["packages"]["node_modules/some-dep"]["version"], "9.9.9"
+            )
+
+    def test_prepare_leaves_node_changelog_and_package_lock_untouched_on_patch_release(
+        self,
+    ):
+        with ReleaseFixtureRepo(
+            with_node=True,
+            node_version="0.1.7",
+            with_node_changelog=True,
+            with_node_package_lock=True,
+        ) as repo:
+            result = run_release(
+                ["prepare", "0.1.9", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Same minor before and after -- neither file moves.
+            self.assertIn("## [Unreleased]", repo.node_changelog_text())
+            self.assertNotIn("## [0.1.9]", repo.node_changelog_text())
+            lock = json.loads(repo.node_package_lock_text())
+            self.assertEqual(lock["version"], "0.1.7")
+
+    def test_prepare_skips_missing_binding_manifests(self):
+        with ReleaseFixtureRepo() as repo:
+            result = run_release(
+                ["prepare", "0.2.0", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Also bumped", result.stdout)
+
+    def test_with_py_minor_release_leaves_check_binding_versions_passing(self):
+        """The acceptance scenario: `prepare X.Y.0 --with-py` on a minor
+        release must leave every binding manifest's minor tracking the
+        crate's, so the real `check-binding-versions` gate passes."""
+        with ReleaseFixtureRepo(
+            with_py=True,
+            py_version="0.1.0",
+            with_node=True,
+            node_version="0.1.0",
+            with_binding_core=True,
+            binding_core_version="0.1.0",
+        ) as repo:
+            result = run_release(
+                [
+                    "prepare", "0.2.0",
+                    "--repo-dir", str(repo.root),
+                    "--date", "2026-10-11",
+                    "--with-py",
+                ],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            decide_result = run_release_decide(
+                ["check-binding-versions", "--repo-dir", str(repo.root)], repo.root
+            )
+            self.assertEqual(
+                decide_result.returncode, 0, decide_result.stderr
+            )
+
+
+class PrepareWorkspaceResolutionTests(unittest.TestCase):
+    """A workspace member's path dependency on `quadraui` with a pinned
+    `version` requirement (quadraui-mcp's original shape, #2800) breaks
+    `prepare`'s `cargo update -p quadraui --offline` lock refresh on any
+    bump that outgrows that pin; dropping the `version` key (and marking
+    the member `publish = false`, since it's never released) fixes it."""
+
+    def test_unpinned_mcp_member_resolves_on_minor_bump(self):
+        with ReleaseFixtureRepo(with_mcp=True, mcp_pins_version=False) as repo:
+            result = run_release(
+                ["prepare", "0.12.0", "--repo-dir", str(repo.root), "--date", "2026-11-20"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('version = "0.12.0"', repo.cargo_toml_text())
+            lock = repo.lock_text()
+            self.assertIn('name = "quadraui-mcp"', lock)
+
+    def test_pinned_mcp_member_fails_lock_refresh_on_minor_bump(self):
+        with ReleaseFixtureRepo(with_mcp=True, mcp_pins_version=True) as repo:
+            result = run_release(
+                ["prepare", "0.12.0", "--repo-dir", str(repo.root), "--date", "2026-11-20"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("cargo update", result.stderr)
 
 
 class PromoteCommandTests(unittest.TestCase):
@@ -785,6 +1207,31 @@ class PromoteCommandTests(unittest.TestCase):
             result = run_release(["promote", "--repo-dir", str(repo.root)], repo.root)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("py-v", result.stdout)
+
+    def test_promote_prints_node_tag_when_package_untagged(self):
+        with ReleaseFixtureRepo(with_node=True, node_version="0.2.0") as repo:
+            result = run_release(["promote", "--repo-dir", str(repo.root)], repo.root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Crate promotion commands still printed.
+            self.assertIn("gh pr create --base main --head develop", result.stdout)
+            # Plus the npm package tag step, since no node-v0.2.0 tag exists yet.
+            self.assertIn("git tag node-v0.2.0 origin/main", result.stdout)
+            self.assertIn("git push origin node-v0.2.0", result.stdout)
+
+    def test_promote_omits_node_tag_when_package_already_tagged(self):
+        with ReleaseFixtureRepo(with_node=True, node_version="0.2.0") as repo:
+            run_git(["tag", "node-v0.2.0"], repo.root)
+            result = run_release(["promote", "--repo-dir", str(repo.root)], repo.root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("gh pr create --base main --head develop", result.stdout)
+            # npm package already released at this version — no tag step.
+            self.assertNotIn("node-v0.2.0", result.stdout)
+
+    def test_promote_no_node_tag_without_package(self):
+        with ReleaseFixtureRepo(with_node=False) as repo:
+            result = run_release(["promote", "--repo-dir", str(repo.root)], repo.root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("node-v", result.stdout)
 
 
 if __name__ == "__main__":

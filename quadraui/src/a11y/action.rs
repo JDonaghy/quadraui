@@ -15,9 +15,12 @@
 //! is logged through [`crate::diagnostics::emit`] and produces no events.
 //! This module never panics on untrusted assistive-technology input.
 
+use serde::Serialize;
+
 use super::tree::{decode_tree_path, A11yOwnerKind};
 use crate::a11y::{A11yChecked, A11yNodeId, A11yRole, A11yTree};
 use crate::event::{Point, ScrollDelta, UiEvent};
+use crate::primitives::cell_grid::CellGridEvent;
 use crate::primitives::form::FormEvent;
 use crate::primitives::list::ListViewEvent;
 use crate::primitives::tree::TreeEvent;
@@ -29,8 +32,12 @@ use crate::types::WidgetId;
 /// Mirrors the subset of `accesskit::Action` [`route_action`] knows how to
 /// translate into a `UiEvent`. `#[non_exhaustive]` so a future variant
 /// (e.g. `ScrollLeft`/`ScrollRight`) does not break a consumer's `match`.
+/// Serializes as a lowercase snake_case string (e.g. `"scroll_into_view"`)
+/// — [`super::tree::A11yTreeNode::supported_actions`]'s JSON form, part of
+/// [`super::tree`]'s "Stable JSON form" section.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum A11yAction {
     /// A single click or tap — activates a button, list item, tree row,
     /// toggle or checkbox.
@@ -81,10 +88,10 @@ pub enum A11yActionValue {
 /// *widget* only — it cannot yet name a child (a specific list item or
 /// form field) the way a real keyboard/mouse gesture would, and a
 /// backend still has to apply the change itself via
-/// `focus_manager_mut().set_focus(...)`, since `FocusChanged` is
-/// documented as a notification the runner emits *after* the fact, not a
-/// request. `ScrollIntoView` is a deliberate, logged no-op — it must not
-/// alias `Focus` (no mouse/keyboard gesture moves focus just to scroll
+/// [`crate::Backend::set_focus`], since `FocusChanged` is documented as
+/// a notification the runner emits *after* the fact, not a request.
+/// `ScrollIntoView` is a deliberate, logged no-op — it must not alias
+/// `Focus` (no mouse/keyboard gesture moves focus just to scroll
 /// something into view) and this module has no target-offset `UiEvent`
 /// to route it to yet.
 ///
@@ -144,8 +151,9 @@ pub fn route_action(
 
     match kind {
         A11yOwnerKind::List => route_list_action(widget, key, action),
-        A11yOwnerKind::Tree => route_tree_action(widget, key, action),
+        A11yOwnerKind::Tree => route_tree_action(tree, target, widget, key, action),
         A11yOwnerKind::Form => route_form_action(tree, target, widget, key, action, value),
+        A11yOwnerKind::CellGrid => route_cell_grid_action(widget, key, action),
         A11yOwnerKind::Unsupported => {
             crate::diagnostics::emit(format!(
                 "a11y: widget {widget:?} does not support routed actions"
@@ -153,6 +161,106 @@ pub fn route_action(
             Vec::new()
         }
     }
+}
+
+/// The [`crate::frame_tree::FrameTree`] counterpart of [`route_action`]:
+/// feeds an assistive-technology action straight through
+/// [`crate::primitive::DynWidget::handle`] for a
+/// [`crate::frame::Surface::Widget`] id, the same `RoutedEvent::Action`
+/// path a real input event would take
+/// (`crate::runtime::dispatch_widget_routed_event`), instead of
+/// hand-translating the action into a `UiEvent` the way every
+/// `route_*_action` helper above does for its own content kind.
+///
+/// [`route_action`] can't do this itself: it only ever sees an
+/// [`A11yTree`] snapshot (ids, roles, bounds — captured once per frame
+/// from [`crate::frame::OwnedContent`]), never the live widget value
+/// [`crate::interactive::Interactive::handle`] needs to call. This
+/// function takes the live `tree`/`states` pair instead — the same two
+/// types `crate::runtime::preprocess_event`'s widget-routing step already
+/// threads through for a real mouse/keyboard event — so a backend's
+/// `accesskit::ActionHandler` glue calls this (not [`route_action`])
+/// whenever the target node's owner is a `Surface::Widget` id present in
+/// the current frame's [`crate::frame_tree::FrameTree`].
+///
+/// `ctx` supplies the same `line_height`/`char_width`/`nerd_fonts_enabled`
+/// triple a direct input event's [`crate::primitive::LayoutCtx`] would
+/// carry — a caller already has one (it built the frame this action
+/// targets), so this takes it rather than guessing a backend's metrics.
+///
+/// Returns the widget's produced [`UiEvent`](s): any
+/// [`crate::interactive::EventHost::emit`] calls made during `handle`,
+/// followed by its own [`crate::compose::Handled::Event`] payload, if
+/// any — exactly what `dispatch_widget_routed_event` would hand to
+/// `app.handle` for the matching direct-input gesture. Empty (logged)
+/// when `target` has no node in `tree`.
+///
+/// Public, so a host (or a widget's own tests) reaches an outside
+/// widget's `handle` through the same assistive-technology path a
+/// backend's `accesskit::ActionHandler` glue calls.
+pub fn route_widget_action(
+    tree: &crate::frame_tree::FrameTree,
+    states: &mut crate::widget_state::WidgetStateStore,
+    ctx: &crate::primitive::LayoutCtx,
+    target: WidgetId,
+    action: A11yAction,
+) -> Vec<UiEvent> {
+    let Some(node) = tree.find(&target) else {
+        crate::diagnostics::emit(format!(
+            "a11y: widget action {action:?} has no live FrameTree node for widget {target:?}"
+        ));
+        return Vec::new();
+    };
+
+    let layout = node.widget.layout(ctx, node.rect);
+    let state = states.state_for(target, node.widget.as_ref());
+
+    /// A no-op [`crate::interactive::EventHost`]: an assistive-technology
+    /// action has no cursor to move, no focus-ring geometry to repaint
+    /// immediately, and no pointer to capture, so every request but
+    /// `emit` is simply dropped — only the semantic events `handle`
+    /// produces (via `emit` or its own return value) matter to the
+    /// caller.
+    struct NoopHost {
+        emitted: Vec<UiEvent>,
+        units: crate::primitive::Units,
+    }
+
+    impl crate::interactive::EventHost for NoopHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<crate::interactive::SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, _sub: Option<crate::interactive::SubTarget>) {}
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, _cursor: crate::backend::PointerShape) {}
+        fn request_redraw(&mut self) {}
+        fn emit(&mut self, event: UiEvent) {
+            self.emitted.push(event);
+        }
+        fn units(&self) -> crate::primitive::Units {
+            self.units
+        }
+    }
+
+    let units = ctx.units();
+    let mut host = NoopHost {
+        emitted: Vec::new(),
+        units,
+    };
+    let mut cx = crate::interactive::EventCx::new(target, &mut host);
+    let outcome = node.widget.handle(
+        state,
+        &crate::interactive::RoutedEvent::Action(action),
+        &*layout,
+        &mut cx,
+    );
+
+    let mut events = host.emitted;
+    if let crate::compose::Handled::Event(ui_event) = outcome {
+        events.push(ui_event);
+    }
+    events
 }
 
 /// A synthetic scroll-wheel event routed at `widget` rather than at
@@ -228,22 +336,70 @@ fn route_list_action(widget: WidgetId, key: &str, action: A11yAction) -> Vec<UiE
 /// "select" (`TreeEvent` has no separate `RowActivated` variant the way
 /// `ListViewEvent`/`DataTableEvent` do), so it is the one a screen
 /// reader's default action routes to as well.
-fn route_tree_action(widget: WidgetId, key: &str, action: A11yAction) -> Vec<UiEvent> {
+fn route_tree_action(
+    tree: &A11yTree,
+    target: A11yNodeId,
+    widget: WidgetId,
+    key: &str,
+    action: A11yAction,
+) -> Vec<UiEvent> {
     let Some(path) = key.strip_prefix("row.").and_then(decode_tree_path) else {
         emit_unroutable_key("tree", widget, key, action);
         return Vec::new();
     };
     match action {
         A11yAction::Click => vec![UiEvent::Tree(widget, TreeEvent::RowDoubleClicked { path })],
-        // The toggle event itself carries no direction — the primitive
-        // flips whatever state the row is currently in, same as a mouse
-        // click on its disclosure triangle.
+        // The toggle event carries no direction, so it is emitted only
+        // when it moves the row the requested way: `Expand` on a
+        // collapsed branch, `Collapse` on an expanded one. A leaf, or a
+        // branch already in the requested state, produces nothing —
+        // the same answer `TreeView`'s own `Interactive` gives.
         A11yAction::Expand | A11yAction::Collapse => {
-            vec![UiEvent::Tree(widget, TreeEvent::RowToggleExpand { path })]
+            let want_expanded = action == A11yAction::Expand;
+            let expanded = tree.node(target).and_then(|node| node.info.expanded);
+            if expanded == Some(!want_expanded) {
+                vec![UiEvent::Tree(widget, TreeEvent::RowToggleExpand { path })]
+            } else {
+                Vec::new()
+            }
         }
         _ => {
             crate::diagnostics::emit(format!(
                 "a11y: tree widget {widget:?} does not support action {action:?}"
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// `Click` is `CellGrid`'s "move the cursor there" action — the same
+/// [`CellGridEvent::CursorMoved`] a mouse click on the cell would produce
+/// through a host's own `CellGridPrimitiveLayout::hit_test`, so a screen
+/// reader's default action and a sighted mouse user land on the
+/// identical `UiEvent`. Only the per-cell `cell.{row}.{col}` keys
+/// [`crate::primitives::cell_grid::cell_grid_row`] emits route here —
+/// the header-row keys (`header`, `colheader.{col}`, `rowheader.{row}`)
+/// have no mouse-click counterpart on `CellGrid` yet, so they fall
+/// through to [`emit_unroutable_key`] like any other malformed key.
+fn route_cell_grid_action(widget: WidgetId, key: &str, action: A11yAction) -> Vec<UiEvent> {
+    let parsed = key.strip_prefix("cell.").and_then(|rest| {
+        let (row, col) = rest.split_once('.')?;
+        Some((row.parse::<usize>().ok()?, col.parse::<usize>().ok()?))
+    });
+    let Some((row, col)) = parsed else {
+        emit_unroutable_key("cell grid", widget, key, action);
+        return Vec::new();
+    };
+    match action {
+        A11yAction::Click => {
+            vec![UiEvent::CellGrid(
+                widget,
+                CellGridEvent::CursorMoved { row, col },
+            )]
+        }
+        _ => {
+            crate::diagnostics::emit(format!(
+                "a11y: cell grid widget {widget:?} does not support action {action:?}"
             ));
             Vec::new()
         }
@@ -364,15 +520,28 @@ mod tests {
     use crate::primitives::list::{ListItem, ListView};
     use crate::primitives::progress::ProgressBar;
     use crate::primitives::split::{Split, SplitDirection};
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     use crate::primitives::tree::{TreeRow, TreeView};
     use crate::testing::a11y::A11yScenario;
-    use crate::types::{Decoration, SelectionMode, StyledText, TreeStyle};
+    use crate::types::{Decoration, StyledText};
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    use crate::types::{SelectionMode, TreeStyle};
     use crate::Rect;
 
     fn list_surface(id: &str, items: &[&str], selected: usize) -> Surface {
-        Surface::List {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 20.0, 10.0),
-            list: ListView {
+            widget: Box::new(ListView {
                 id: WidgetId::new(id),
                 title: Some(StyledText::plain("Files")),
                 items: items
@@ -386,30 +555,47 @@ mod tests {
                     .collect(),
                 selected_idx: selected,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 has_focus: false,
                 bordered: false,
                 h_scroll: 0,
                 max_content_width: None,
                 show_v_scrollbar: false,
-            },
+                striped: false,
+            }),
         }
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     fn tree_surface(id: &str, rows: Vec<TreeRow>) -> Surface {
-        Surface::Tree {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 20.0, 10.0),
-            tree: TreeView {
+            widget: Box::new(TreeView {
                 id: WidgetId::new(id),
                 rows,
                 selection_mode: SelectionMode::Single,
                 selected_path: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 style: TreeStyle::default(),
                 has_focus: false,
-            },
+            }),
         }
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     fn row(label: &str, path: &[u16]) -> TreeRow {
         TreeRow {
             path: path.to_vec(),
@@ -424,9 +610,9 @@ mod tests {
     }
 
     fn form_surface(id: &str, fields: Vec<FormField>) -> Surface {
-        Surface::Form {
+        Surface::Widget {
             rect: Rect::new(0.0, 0.0, 20.0, 10.0),
-            form: Form {
+            widget: Box::new(Form {
                 id: WidgetId::new(id),
                 fields,
                 focused_field: None,
@@ -438,7 +624,7 @@ mod tests {
                 control_width: Default::default(),
                 min_control_width: None,
                 spacing: Default::default(),
-            },
+            }),
         }
     }
 
@@ -491,10 +677,22 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     #[test]
     fn click_and_expand_on_tree_row_round_trip_the_path() {
         let snapshot = A11yScenario::new()
-            .with_surface(tree_surface("outline", vec![row("root", &[0])]))
+            .with_surface(tree_surface(
+                "outline",
+                vec![TreeRow {
+                    is_expanded: Some(false),
+                    ..row("root", &[0])
+                }],
+            ))
             .snapshot();
         let node = snapshot.find("root").expect("row").id;
 
@@ -514,6 +712,12 @@ mod tests {
                 WidgetId::new("outline"),
                 TreeEvent::RowToggleExpand { path: vec![0] }
             )]
+        );
+
+        let collapsed = route_action(snapshot.tree(), node, A11yAction::Collapse, None);
+        assert!(
+            collapsed.is_empty(),
+            "Collapse on an already collapsed row emits nothing, as TreeView's Interactive does"
         );
     }
 
@@ -744,16 +948,16 @@ mod tests {
         // only — there is nothing to increment, and `route_action` drops
         // the request, so it must not be advertised.
         let progress = A11yScenario::new()
-            .with_surface(Surface::Progress {
+            .with_surface(Surface::Widget {
                 rect: Rect::new(0.0, 0.0, 20.0, 1.0),
-                bar: ProgressBar {
+                widget: Box::new(ProgressBar {
                     id: WidgetId::new("download"),
                     label: "Downloading".to_string(),
                     value: Some(0.5),
                     frame_idx: 0,
                     cancellable: false,
                     accent: None,
-                },
+                }),
             })
             .snapshot();
         let progress_node = progress.find("Downloading").expect("bar").id;
@@ -773,15 +977,15 @@ mod tests {
     #[test]
     fn increment_is_not_advertised_on_a_splitter_ratio() {
         let snapshot = A11yScenario::new()
-            .with_surface(Surface::Split {
+            .with_surface(Surface::Widget {
                 rect: Rect::new(0.0, 0.0, 20.0, 10.0),
-                split: Split {
+                widget: Box::new(Split {
                     id: WidgetId::new("main-split"),
                     direction: SplitDirection::Horizontal,
                     ratio: 0.5,
                     first_min: 1.0,
                     second_min: 1.0,
-                },
+                }),
             })
             .snapshot();
         let node = snapshot.find("Split").expect("split node").id;
@@ -826,5 +1030,183 @@ mod tests {
 
         let events = route_action(snapshot.tree(), node, A11yAction::Click, None);
         assert!(events.is_empty());
+    }
+
+    // ─── `route_widget_action` ──────────────────────────────────────────
+
+    use crate::frame_tree::FrameTree;
+    use crate::interactive::{EventCx, FocusSpec, Interactive, RoutedEvent, WidgetAction};
+    use crate::primitive::{LayoutCtx, Primitive};
+    use crate::widget_state::WidgetStateStore;
+    use crate::{Handled, UiEvent};
+
+    /// A toy widget whose `Action::Click` arm matches
+    /// [`A11yAction::Click`] one-for-one, so a test can show both paths
+    /// land on the identical outcome.
+    #[derive(Debug)]
+    struct Toggle {
+        id: WidgetId,
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct ToggleState {
+        on: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Toggled;
+
+    impl WidgetAction for Toggled {
+        fn into_ui_event(self, id: WidgetId) -> UiEvent {
+            UiEvent::FocusChanged(Some(id))
+        }
+    }
+
+    impl crate::a11y::A11yPrimitive for Toggle {
+        fn a11y_info(&self) -> crate::a11y::A11yInfo {
+            crate::a11y::A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Toggle {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl Interactive for Toggle {
+        type State = ToggleState;
+        type Action = Toggled;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            state: &mut ToggleState,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<Toggled> {
+            match event {
+                RoutedEvent::Action(A11yAction::Click) => {
+                    state.on = !state.on;
+                    Handled::Event(Toggled)
+                }
+                _ => Handled::Ignored,
+            }
+        }
+    }
+
+    fn widget_ctx() -> LayoutCtx<'static> {
+        LayoutCtx::new(1.0, 1.0, false)
+    }
+
+    #[test]
+    fn route_widget_action_calls_through_to_interactive_handle() {
+        let id = WidgetId::new("toggle");
+        let mut tree = FrameTree::new();
+        tree.push(id, Rect::new(0.0, 0.0, 4.0, 1.0), Box::new(Toggle { id }));
+        let mut states = WidgetStateStore::new();
+
+        let events = route_widget_action(&tree, &mut states, &widget_ctx(), id, A11yAction::Click);
+        assert_eq!(events, vec![UiEvent::FocusChanged(Some(id))]);
+
+        // The widget's own state persisted the mutation `handle` made —
+        // not just the returned `UiEvent`.
+        let state = states
+            .state_for(id, &Toggle { id })
+            .downcast_ref::<ToggleState>()
+            .unwrap();
+        assert!(state.on);
+    }
+
+    #[test]
+    fn route_widget_action_is_empty_and_logged_for_a_missing_node() {
+        let tree = FrameTree::new();
+        let mut states = WidgetStateStore::new();
+
+        let events = route_widget_action(
+            &tree,
+            &mut states,
+            &widget_ctx(),
+            WidgetId::new("missing"),
+            A11yAction::Click,
+        );
+        assert!(events.is_empty());
+    }
+
+    /// The acceptance scenario from the widget-contract routing engine's
+    /// issue: an `A11yAction::Click` through `route_widget_action`
+    /// produces the identical `UiEvent` a direct `RoutedEvent::Action`
+    /// delivery would — proven here by calling `Interactive::handle`
+    /// directly for the "direct input" side instead of going through the
+    /// full `preprocess_event` pipeline (covered end-to-end, with a real
+    /// `TuiBackend`, in `crate::runtime`'s own `widget_routing_tests`).
+    #[test]
+    fn route_widget_action_matches_direct_interactive_handle() {
+        let id = WidgetId::new("toggle:direct");
+        let mut tree = FrameTree::new();
+        tree.push(id, Rect::new(0.0, 0.0, 4.0, 1.0), Box::new(Toggle { id }));
+        let mut states = WidgetStateStore::new();
+
+        let via_a11y =
+            route_widget_action(&tree, &mut states, &widget_ctx(), id, A11yAction::Click);
+
+        struct MockHost;
+        impl crate::interactive::EventHost for MockHost {
+            fn is_focused(
+                &self,
+                _id: &WidgetId,
+                _sub: Option<crate::interactive::SubTarget>,
+            ) -> bool {
+                false
+            }
+            fn request_focus(
+                &mut self,
+                _id: &WidgetId,
+                _sub: Option<crate::interactive::SubTarget>,
+            ) {
+            }
+            fn capture_pointer(&mut self, _id: &WidgetId) {}
+            fn release_pointer(&mut self) {}
+            fn set_cursor(&mut self, _cursor: crate::backend::PointerShape) {}
+            fn request_redraw(&mut self) {}
+            fn emit(&mut self, _event: UiEvent) {}
+            fn units(&self) -> crate::primitive::Units {
+                crate::primitive::Units::Cells
+            }
+        }
+
+        let mut direct_state = ToggleState::default();
+        let mut host = MockHost;
+        let mut cx = EventCx::new(id, &mut host);
+        let direct_outcome = Toggle { id }.handle(
+            &mut direct_state,
+            &RoutedEvent::Action(A11yAction::Click),
+            &Rect::default(),
+            &mut cx,
+        );
+
+        assert_eq!(
+            via_a11y,
+            vec![direct_outcome.into_event().unwrap().into_ui_event(id)]
+        );
     }
 }

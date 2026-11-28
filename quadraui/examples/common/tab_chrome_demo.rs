@@ -4,10 +4,13 @@
 //! label.
 //!
 //! The point of the demo is the **sidecar + declarative click routing**:
-//! the bracket framing is requested via [`Backend::draw_tab_bar_with_chrome`]
-//! (never baked into [`TabItem::label`] as a string), and a click still
-//! resolves through [`Backend::tab_bar_layout_with_chrome`]'s `close_bounds` /
-//! `slot_positions`, never a hand-rolled character scan for `×`.
+//! the bracket framing is requested through the descriptor's own
+//! [`TabBar::chrome`] field (never baked into [`TabItem::label`] as a
+//! string) and painted by [`quadraui::DrawsPrimitives::draw_dyn`], and a
+//! click resolves through the same primitive layout that paint used —
+//! [`quadraui::DrawsPrimitives::layout_primitive`] plus
+//! [`quadraui::TabBarLayout::hit_test`] — never a hand-rolled character
+//! scan for `×`.
 //!
 //! Only the active tab is closable (`is_closable` tracks `is_active`), so
 //! its `×` — and, since chrome frames it, its `]` — are the only
@@ -19,17 +22,21 @@
 //!
 //! The demo also composes [`TabChrome::focused_index`] with its own
 //! keyboard-vs-pointer focus-visible state, the way that field's doc asks
-//! every caller to: `Left`/`Right` move keyboard focus one tab via
-//! [`TabBar::handle_focus_key`] and the ring stays visible (reverse-video
+//! every caller to: `Left`/`Right` move keyboard focus one tab through
+//! the bar's own [`quadraui::Interactive`] impl (driven by
+//! [`quadraui::drive_ui_event`]) and the ring stays visible (reverse-video
 //! paints on `chrome()`'s composed index); `Enter`/`Space` activate the
 //! focused tab; a click focuses+activates a tab without showing the ring
 //! — [`Self::chrome`] passes `None` instead of `self.focused` whenever
-//! [`Self::focus_visible`] is `false`, same suppression convention
-//! [`quadraui::compose::FocusRing::set`] documents for its own click path.
+//! [`Self::focus_visible`] is `false`, the same click-suppresses-the-ring
+//! convention [`quadraui::focus::FocusTree::set_focus`] documents.
 
+use quadraui::compose::Handled;
+use quadraui::primitives::tab_bar::TabBarState;
 use quadraui::{
-    AppLogic, Backend, Color, InteractionState, Key, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, TabBar, TabBarEvent, TabChrome, TabFrame, TabItem, UiEvent, WidgetId,
+    drive_ui_event, AppLogic, Backend, Color, DrawsPrimitives, Key, NamedKey, Reaction, Rect,
+    StatusBar, StatusBarSegment, TabBar, TabBarEvent, TabBarHit, TabChrome, TabFrame, TabItem,
+    UiEvent, WidgetId,
 };
 
 /// Tab labels, index-stable across activation (only `is_active` /
@@ -41,7 +48,7 @@ pub struct TabChromeDemo {
     last_action: String,
     /// Keyboard-focused tab, independent of [`Self::active`] until
     /// `Enter`/`Space` activates it. `None` until the first `Left`/`Right`
-    /// — [`TabBar::handle_focus_key`]'s own "nothing focused yet" state.
+    /// — [`TabBarState::focused_index`]'s own "nothing focused yet" state.
     focused: Option<usize>,
     /// Whether [`Self::focused`] should paint — true after a keyboard
     /// move, false after a click. See the module doc.
@@ -78,6 +85,8 @@ impl TabChromeDemo {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            chrome: self.chrome(),
+            ..Default::default()
         }
     }
 
@@ -127,25 +136,19 @@ impl AppLogic for TabChromeDemo {
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let viewport = backend.viewport();
         let lh = backend.line_height();
-        backend.draw_tab_bar_with_chrome(
-            Rect::new(0.0, 0.0, viewport.width, lh),
-            &self.bar(),
-            None,
-            &self.chrome(),
-        );
-        backend.draw_status_bar_interactive(
+        backend.draw_dyn(Rect::new(0.0, 0.0, viewport.width, lh), &self.bar(), &());
+        backend.draw_dyn(
             Rect::new(0.0, viewport.height - lh, viewport.width, lh),
             &self.hint_bar(),
-            &InteractionState::new(),
+            &(),
         );
     }
 
-    #[allow(deprecated)] // `Backend::tab_bar_layout_with_chrome` returns `TabBarHits`.
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
         match event {
             // Close buttons take precedence over tab-body activation —
-            // mirrors `compose::tab_group::TabGroupController`'s own
-            // click-routing order.
+            // mirrors `compose::tab_group::TabGroup`'s own click-routing
+            // order.
             UiEvent::MouseDown { position, .. } => {
                 let viewport = backend.viewport();
                 let lh = backend.line_height();
@@ -153,33 +156,26 @@ impl AppLogic for TabChromeDemo {
                 if y > lh {
                     return Reaction::Continue;
                 }
-                let hits = backend.tab_bar_layout_with_chrome(
-                    Rect::new(0.0, 0.0, viewport.width, lh),
-                    &self.bar(),
-                    &self.chrome(),
-                );
-                for (i, close) in hits.close_bounds.iter().enumerate() {
-                    if let Some((start, end)) = close {
-                        if end > start && (*start..*end).contains(&(x as f64)) {
-                            // A click always suppresses the focus ring, even
-                            // when it lands on the close glyph rather than
-                            // the tab body — see the module doc.
-                            self.focus_visible = false;
-                            self.last_action = format!("closed {}", LABELS[i]);
-                            return Reaction::Redraw;
-                        }
+                let strip =
+                    backend.layout_primitive(Rect::new(0.0, 0.0, viewport.width, lh), &self.bar());
+                match strip.layout.hit_test(x, y) {
+                    TabBarHit::TabClose(i) => {
+                        // A click always suppresses the focus ring, even
+                        // when it lands on the close glyph rather than
+                        // the tab body — see the module doc.
+                        self.focus_visible = false;
+                        self.last_action = format!("closed {}", LABELS[i]);
+                        Reaction::Redraw
                     }
-                }
-                for (i, (start, end)) in hits.slot_positions.iter().enumerate() {
-                    if end > start && (*start..*end).contains(&(x as f64)) {
+                    TabBarHit::Tab(i) => {
                         self.active = i;
                         self.focused = Some(i);
                         self.focus_visible = false;
                         self.last_action = format!("activated {}", LABELS[i]);
-                        return Reaction::Redraw;
+                        Reaction::Redraw
                     }
+                    _ => Reaction::Continue,
                 }
-                Reaction::Continue
             }
             UiEvent::KeyPressed {
                 key: Key::Char('q'),
@@ -194,27 +190,26 @@ impl AppLogic for TabChromeDemo {
                 Reaction::Redraw
             }
             // `Left`/`Right` move keyboard focus; `Enter`/`Space` activate
-            // it — [`TabBar::handle_focus_key`] decides which, the same
-            // helper `quadraui-binding-core`'s `focus_scoped_key_event`
-            // calls for a py/node app's `"tabs"` node.
+            // it — the bar's own `Interactive::handle` decides which,
+            // against a state seeded with this demo's focused tab.
             UiEvent::KeyPressed {
-                key: Key::Named(named),
+                key: Key::Named(NamedKey::Left | NamedKey::Right | NamedKey::Enter),
                 ..
-            } if matches!(named, NamedKey::Left | NamedKey::Right | NamedKey::Enter) => {
-                let key_str = match named {
-                    NamedKey::Left => "Left",
-                    NamedKey::Right => "Right",
-                    NamedKey::Enter => "Enter",
-                    _ => unreachable!(),
-                };
-                match TabBar::handle_focus_key(self.focused, LABELS.len(), key_str) {
-                    Some(TabBarEvent::FocusMoved { index }) => {
+            } => {
+                let viewport = backend.viewport();
+                let strip = Rect::new(0.0, 0.0, viewport.width, backend.line_height());
+                let mut state = TabBarState::default();
+                state.focused_index = self.focused;
+                let handled = drive_ui_event(&self.bar(), &mut state, &event, &*backend, strip)
+                    .map(|driven| driven.handled);
+                match handled {
+                    Some(Handled::Event(TabBarEvent::FocusMoved { index })) => {
                         self.focused = Some(index);
                         self.focus_visible = true;
                         self.last_action = format!("focus {}", LABELS[index]);
                         Reaction::Redraw
                     }
-                    Some(TabBarEvent::TabActivated { index }) => {
+                    Some(Handled::Event(TabBarEvent::TabActivated { index })) => {
                         self.active = index;
                         self.focus_visible = true;
                         self.last_action = format!("activated {}", LABELS[index]);

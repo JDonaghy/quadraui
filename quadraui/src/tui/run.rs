@@ -18,6 +18,11 @@
 //! - Event drain via [`crate::Backend::wait_events`], dispatched through
 //!   [`dispatch_event`].
 //! - [`Reaction`] dispatch (Continue / Redraw / Exit).
+//! - Best-effort Kitty-graphics-protocol detection (env heuristic or live
+//!   probe, plus a measured cell pixel size), exposed via
+//!   [`crate::tui::backend::TuiBackend::kitty_graphics`] — see
+//!   `crate::tui::caps`'s module doc ("Kitty graphics protocol" section)
+//!   for the full detection story. No rendering depends on this yet.
 //!
 //! The app implements [`crate::AppLogic`] and calls
 //! [`run`] with its instance. See `examples/tui_app.rs` for an
@@ -35,6 +40,7 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::io::Write as _;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -46,16 +52,18 @@ use ratatui::crossterm::terminal::{
 use ratatui::Terminal;
 
 use crate::backend::Backend;
+#[cfg(feature = "control")]
+use crate::control::{self, ControlHandle, ControlPort};
 use crate::runner::{AppLogic, Reaction};
 use crate::runtime::{ResizeDebouncer, RESIZE_SETTLE};
 // Re-exported (not just imported) so `tui::testing` — and any other
-// in-crate caller that historically reached `EventOutcome` through this
-// module — keeps working unchanged after the type moved to
+// in-crate caller that reaches `EventOutcome` through this module —
+// resolves it here even though the type itself lives in
 // `crate::runtime`.
 pub(crate) use crate::runtime::EventOutcome;
 use crate::tui::backend::TuiBackend;
 use crate::tui::color::DepthLimitedBackend;
-use crate::UiEvent;
+use crate::{RunError, UiEvent};
 
 /// The concrete backend the live runner paints through: a real
 /// `CrosstermBackend` over stdout, wrapped in [`DepthLimitedBackend`] so
@@ -129,11 +137,10 @@ impl RunConfig {
 /// [`RunConfig`] (mouse capture enabled). See [`run_with`] for a version
 /// that takes an explicit config, e.g. to opt into `no-mouse` mode.
 ///
-/// Returns `Ok(())` on graceful exit (the app returned
-/// [`Reaction::Exit`] from its `handle` method), or an
-/// [`io::Error`] from terminal setup / tear-down. Panics inside the
-/// app propagate after the runner restores the terminal so the user
-/// doesn't end up with a broken terminal state.
+/// Returns `Ok(())` on graceful exit (the app returned [`Reaction::Exit`]
+/// from its `handle` method), or [`RunError::Io`] from terminal setup /
+/// tear-down. Panics inside the app propagate after the runner restores
+/// the terminal so the user doesn't end up with a broken terminal state.
 ///
 /// # Single-frame contract
 ///
@@ -142,7 +149,7 @@ impl RunConfig {
 /// Apps with multiple independently-drawn surfaces (vimcode's
 /// per-DrawingArea GTK model) are out of scope today; the
 /// single-frame model covers most TUI apps cleanly.
-pub fn run<A: AppLogic>(app: A) -> io::Result<()> {
+pub fn run<A: AppLogic>(app: A) -> Result<(), RunError> {
     run_with(app, RunConfig::default())
 }
 
@@ -151,7 +158,7 @@ pub fn run<A: AppLogic>(app: A) -> io::Result<()> {
 /// `examples/tui_no_mouse.rs` for a runnable demo and
 /// `tests/tui_pty_smoke.rs`'s `no_mouse` module for the black-box proof
 /// that mouse capture is actually withheld over a real pty.
-pub fn run_with<A: AppLogic>(app: A, config: RunConfig) -> io::Result<()> {
+pub fn run_with<A: AppLogic>(app: A, config: RunConfig) -> Result<(), RunError> {
     let mut runner = TuiRunner::new_with(app, config)?;
 
     // Run the app inside `catch_unwind` so a panic in app code doesn't
@@ -163,7 +170,7 @@ pub fn run_with<A: AppLogic>(app: A, config: RunConfig) -> io::Result<()> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         match runner.pump(POLL_TIMEOUT_CEILING)? {
             StepOutcome::Continue => {}
-            StepOutcome::Exited => return Ok(()),
+            StepOutcome::Exited => return io::Result::Ok(()),
         }
     }));
 
@@ -174,7 +181,7 @@ pub fn run_with<A: AppLogic>(app: A, config: RunConfig) -> io::Result<()> {
     runner.finish();
 
     match result {
-        Ok(io_result) => io_result,
+        Ok(io_result) => io_result.map_err(RunError::from),
         Err(payload) => std::panic::resume_unwind(payload),
     }
 }
@@ -254,6 +261,37 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
         let _ = enable_sgr_pixel_mouse(&mut stdout);
     }
 
+    // ── Kitty graphics protocol detection ───────────────────────────────
+    // `QUADRAUI_TUI_GRAPHICS` forces the answer in either direction,
+    // bypassing both the env heuristic and the live probe entirely — see
+    // `caps`'s module doc, "Kitty graphics protocol" section.
+    let kitty_graphics_supported = match super::caps::kitty_graphics_override() {
+        Some(forced) => forced,
+        None => {
+            // A terminal this crate can already name with high confidence
+            // (kitty itself, Ghostty) skips the live round trip entirely —
+            // see `caps::detect_kitty_graphics_from`'s doc for the exact
+            // signals. Everything else gets the live protocol probe,
+            // unless it's sitting behind a multiplexer already known not
+            // to forward escape sequences it doesn't understand — the
+            // identical gap `sgr_pixel_mouse_blocked_by_multiplexer`
+            // exists for, reused here rather than duplicated.
+            super::caps::detect_kitty_graphics()
+                || (!super::caps::sgr_pixel_mouse_blocked_by_multiplexer()
+                    && super::caps::probe_kitty_graphics())
+        }
+    };
+    let kitty_graphics_cell_px = if kitty_graphics_supported {
+        query_kitty_graphics_cell_px()
+    } else {
+        None
+    };
+    // No usable pixel size means there is no correct way to place a
+    // graphic, so the capability collapses to unsupported regardless of
+    // the probe/heuristic/override answer above — see
+    // `TuiBackend::kitty_graphics`'s doc.
+    let kitty_graphics_supported = kitty_graphics_supported && kitty_graphics_cell_px.is_some();
+
     let mut backend = TuiBackend::new();
     // Overwrite `TuiBackend::new()`'s environment-only guess with the live
     // answer: whether the enhancement flags were actually pushed just now.
@@ -275,6 +313,10 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
     // no-op in that (overwhelmingly common) case.
     backend.set_sgr_pixel_mouse(sgr_pixel_mouse);
     backend.set_cell_pixel_size(cell_pixel_size);
+    // Record the Kitty-graphics negotiation outcome — see
+    // `TuiBackend::kitty_graphics`'s doc.
+    backend.set_kitty_graphics_supported(kitty_graphics_supported);
+    backend.set_kitty_graphics_cell_px(kitty_graphics_cell_px);
     let crossterm_backend = CrosstermBackend::new(stdout);
     // Quantise every frame's SGR to what this terminal actually supports
     // — `backend.color_depth()` was detected from
@@ -301,7 +343,8 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
 
 /// Restore the terminal to its pre-[`setup_terminal`] state: pop the
 /// kitty keyboard enhancement flags, disable SGR-Pixels mouse mode,
-/// disable raw mode, disable mouse capture / bracketed paste, leave the
+/// delete every Kitty-graphics image this session transmitted, disable
+/// raw mode, disable mouse capture / bracketed paste, leave the
 /// alternate screen, and show the cursor — the exact reverse of
 /// [`setup_terminal`]'s negotiation. Every step is best-effort (`let _ =`):
 /// a terminal that refused one of these on the way in isn't going to
@@ -312,6 +355,7 @@ fn teardown_terminal(
     kbd_enhanced: bool,
     sgr_pixel_mouse: bool,
     mouse: bool,
+    kitty_graphics: bool,
 ) {
     use ratatui::crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
 
@@ -325,6 +369,14 @@ fn teardown_terminal(
         // a panic), so a session that turned pixel mode on always turns
         // it back off.
         let _ = disable_sgr_pixel_mouse(terminal.backend_mut());
+    }
+    if kitty_graphics {
+        // `a=d,d=A`: free every image id this session ever transmitted,
+        // not just the ones still placed — a terminal that doesn't
+        // understand the APC sequence at all simply ignores it.
+        let backend = terminal.backend_mut();
+        let _ = backend.write_all(super::kitty_graphics::delete_all().as_bytes());
+        let _ = backend.flush();
     }
     let _ = disable_raw_mode();
     if mouse {
@@ -415,6 +467,11 @@ pub struct TuiRunner<A: AppLogic> {
     sgr_pixel_mouse: bool,
     mouse: bool,
     finished: bool,
+    // See `Self::attach_control`. `None` until a caller opts in — most
+    // apps never do, so this stays a plain `Option` rather than an
+    // always-constructed channel nobody drains.
+    #[cfg(feature = "control")]
+    control: Option<ControlPort>,
 }
 
 impl<A: AppLogic> TuiRunner<A> {
@@ -464,7 +521,27 @@ impl<A: AppLogic> TuiRunner<A> {
             sgr_pixel_mouse,
             mouse,
             finished: false,
+            #[cfg(feature = "control")]
+            control: None,
         })
+    }
+
+    /// Attach a backend-neutral control channel (see [`crate::control`]'s
+    /// module doc) to this runner, returning the cloneable
+    /// [`ControlHandle`] a thread that does not own this event loop uses
+    /// to drive it — snapshot the current [`crate::A11yTree`], route an
+    /// assistive-technology-style action against it, or synthesize key
+    /// input through the same pipeline real keyboard input goes through
+    /// (see [`control_dispatch`]'s doc), all serviced once per
+    /// [`Self::step`]/[`Self::pump`] iteration alongside native events.
+    /// Replaces any previously attached channel — only the most recently
+    /// attached one is serviced.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn attach_control(&mut self) -> ControlHandle {
+        let (handle, port) = control::channel(self.backend.waker());
+        self.control = Some(port);
+        handle
     }
 
     /// Shared access to the app — e.g. for a host inspecting state between
@@ -531,6 +608,13 @@ impl<A: AppLogic> TuiRunner<A> {
                 guard.clear()?;
             }
             render_frame(&mut guard, &mut self.backend, &self.app)?;
+            // After `terminal.draw` returns inside `render_frame`
+            // above: flush this frame's queued Kitty-graphics escape
+            // bytes to the real terminal — see
+            // `flush_kitty_graphics_writes`'s doc for why this is a
+            // sibling call rather than a step inside `render_frame`
+            // itself.
+            flush_kitty_graphics_writes(&mut self.backend, guard.backend_mut())?;
             drop(guard);
             self.needs_redraw = false;
         }
@@ -599,6 +683,22 @@ impl<A: AppLogic> TuiRunner<A> {
             Reaction::Exit => return Ok(self.finish()),
         }
 
+        // Service whatever a background thread queued via `attach_control`'s
+        // `ControlHandle` since the last iteration — snapshot/act/key/type
+        // requests dispatch through `control_dispatch`, the same backend
+        // translation + pre-processing pipeline real input goes through
+        // (see that function's doc), so their `Reaction` is applied the
+        // same way the tick's is just above.
+        #[cfg(feature = "control")]
+        if let Some(port) = &self.control {
+            match port.service(&mut self.app, &mut self.backend, control_dispatch) {
+                Reaction::Continue => {}
+                Reaction::Redraw => self.needs_redraw = true,
+                Reaction::RedrawAfter(d) => self.backend.request_frame_in(d),
+                Reaction::Exit => return Ok(self.finish()),
+            }
+        }
+
         Ok(StepOutcome::Continue)
     }
 
@@ -630,6 +730,15 @@ impl<A: AppLogic> TuiRunner<A> {
                             .set_cell_pixel_size(crate::TerminalCellSize::new(1.0, 1.0));
                     }
                 }
+            }
+            // Same invalidation for the Kitty-graphics cell pixel size —
+            // only worth re-measuring when the capability is actually in
+            // use, since `query_kitty_graphics_cell_px` falls all the way
+            // through to a live `CSI 16 t` round trip when `TIOCGWINSZ`
+            // comes back empty.
+            if self.backend.kitty_graphics().is_some() {
+                self.backend
+                    .set_kitty_graphics_cell_px(query_kitty_graphics_cell_px());
             }
             self.resize_debouncer.note(viewport);
             self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
@@ -666,6 +775,7 @@ impl<A: AppLogic> TuiRunner<A> {
                 self.kbd_enhanced,
                 self.sgr_pixel_mouse,
                 self.mouse,
+                self.backend.kitty_graphics().is_some(),
             );
             self.finished = true;
         }
@@ -677,6 +787,20 @@ impl<A: AppLogic> Drop for TuiRunner<A> {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// Every cell under a popup painted this frame, with its position.
+fn painted_popup_cells(buf: &ratatui::buffer::Buffer) -> Vec<((u16, u16), ratatui::buffer::Cell)> {
+    let mut cells = Vec::new();
+    for popup in crate::popup::painted_popups() {
+        let r = popup.rect;
+        let rect =
+            ratatui::layout::Rect::new(r.x as u16, r.y as u16, r.width as u16, r.height as u16);
+        for p in rect.intersection(buf.area).positions() {
+            cells.push(((p.x, p.y), buf[(p.x, p.y)].clone()));
+        }
+    }
+    cells
 }
 
 /// Render one frame.
@@ -723,10 +847,10 @@ where
                 1.0,
             ));
             backend.enter_frame_scope(frame, |b| {
-                // TUI is single-area; always pass the app's default
-                // `AreaId`. Multi-area runners (GTK) pass the AreaId for
-                // whichever surface is repainting.
+                // TUI is single-area; always pass the default `AreaId`,
+                // then paint open popups above the frame.
                 app.render(b, A::AreaId::default());
+                crate::popup::paint_open_popups(b);
             });
             // Clear any `underline_color` ConPTY would misparse as
             // blink/faint before any further
@@ -735,62 +859,70 @@ where
             // why this single per-frame sweep, not a parameter threaded
             // through each rasteriser, is the chosen choke point.
             backend.strip_unsupported_underline_colors(frame.buffer_mut());
-            // After app.render: overlay selection highlight on the rendered
-            // buffer, BEFORE the focus ring below. Done outside
-            // enter_frame_scope so the closure lifetime doesn't conflict
-            // with the frame borrow. Ordered ahead of the ring (not after,
-            // as the ring's own `AppLogic::render`-adjacent paint might
-            // suggest) because the focused widget's tab-stop rect and an
-            // active text selection's bounds are the same rect for a
-            // focused `TextDisplay` (its tab stop is its whole painted
-            // area); caching the selection's text after the ring had
-            // already overwritten those cells with border glyphs made
-            // Ctrl-C copy the ring's glyphs instead of the selected text.
-            // The ring still paints last, so what's on screen is unchanged
-            // either way — only `cached_selection_text`'s correctness
-            // depends on this order.
+            // Open popups stay above the selection highlight and focus
+            // ring painted below: their cells are put back afterwards.
+            let popup_cells = painted_popup_cells(frame.buffer_mut());
+            // Selection highlight before the focus ring: a focused
+            // `TextDisplay`'s tab-stop rect and its selection's bounds are
+            // the same rect, and caching the selection's text after the
+            // ring had overwritten those cells with border glyphs would
+            // make Ctrl-C copy the ring's glyphs. Both run after
+            // `enter_frame_scope`, so the frame borrow does not conflict.
             backend.apply_selection_highlight(frame.buffer_mut());
-            // Paint the focus-ring convention so it overlays on top of the
-            // widget's own content and the selection highlight above —
-            // via `draw_focus_ring_on_buffer` rather than the
-            // `enter_frame_scope`-bound `Backend::draw_focus_ring`, since
-            // this runs after that scope has already ended.
-            //
-            // Resolved here, from this frame's own just-updated tab
-            // stops, rather than before `app.render` ran above:
-            // `AppLogic::tab_stops` is `&self`-only, but for an engine
-            // backing a `"form"` extra it isn't purely a cheap read of
-            // already-built layout — `InteractionEngine::tab_stops`
-            // excludes a `"form"` extra's own stop only once
-            // `InteractionEngine::sync_forms` (called from `app.render`
-            // above) has recorded that engine focus actually landed on
-            // it. Resolving the rect before `app.render` ran used
-            // whichever frame *last* updated that record — the frame
-            // engine focus actually moved onto the form, one frame too
-            // early — so this ring painted the form's own multi-row
-            // rect as a single-box border, overwriting its first and
-            // last visible field rows with border glyphs instead of
-            // leaving the paint only `FormController`'s own per-field
-            // focus visuals already handle.
+            // The ring overlays the widget's content and the highlight.
+            // Its rect is resolved from this frame's own tab stops, after
+            // `app.render`: an engine backing a `"form"` extra excludes
+            // the form's own stop only once `InteractionEngine::sync_forms`
+            // (run from `app.render`) has recorded that focus landed on
+            // it, so a rect resolved before `render` would ring the form's
+            // whole multi-row rect, one frame early, over its field rows.
             let focus_ring_rect =
                 crate::runtime::focused_stop_rect(backend, app, A::AreaId::default());
             if let Some(rect) = focus_ring_rect {
                 backend.draw_focus_ring_on_buffer(frame.buffer_mut(), rect);
             }
-            // Apply the editor cursor position cached by `draw_editor`.
-            // `Backend::draw_editor` only has the buffer,
-            // not the `Frame`, so it stashes the position on `TuiBackend`
-            // for us to apply here — the one place per frame with access
-            // to the real `Frame::set_cursor_position`. `run_with_shell`
-            // and `TuiDriver` both go through this same `render_frame`, so
-            // they pick up the behavior for free.
-            if let Some(pos) = backend.take_last_cursor_position() {
-                frame.set_cursor_position(pos);
+            let buf = frame.buffer_mut();
+            for (at, cell) in popup_cells {
+                buf[at] = cell;
             }
+            // Apply the caret whatever last called `CellSurface::set_cursor`
+            // this frame placed (an editor's bar or underline caret). A
+            // widget paints only the buffer, not the `Frame`, so the
+            // position is stashed on `TuiBackend` for this one place per
+            // frame with access to the real `Frame::set_cursor_position`.
+            // `run_with_shell` and `TuiDriver` both go through this same
+            // `render_frame`, so they pick up the behavior for free.
+            backend.apply_last_cell_surface_cursor(frame);
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
     backend.end_frame();
     Ok(())
+}
+
+/// Write every Kitty-graphics transmit/placement/delete escape sequence
+/// `backend` queued while painting the most recent frame (see
+/// [`crate::tui::backend::TuiBackend::take_pending_kitty_graphics_writes`])
+/// to `writer`, then flush.
+///
+/// A sibling of [`paint_frame`], not a step inside it: `paint_frame`
+/// stays generic over plain `ratatui::backend::Backend` alone, since
+/// `TestBackend` — what the headless `TuiDriver` paints through — has
+/// no raw `io::Write` of its own to write a bare APC escape sequence
+/// into, only a retained cell buffer. The live runner (and any other
+/// real-terminal caller) calls this right after `render_frame`/
+/// `paint_frame` returns, against `terminal.backend_mut()`, which does
+/// implement `io::Write`. A no-op (nothing queued) on a build without
+/// the `tui-images` feature.
+pub(crate) fn flush_kitty_graphics_writes(
+    backend: &mut TuiBackend,
+    writer: &mut impl io::Write,
+) -> io::Result<()> {
+    let bytes = backend.take_pending_kitty_graphics_writes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    writer.write_all(&bytes)?;
+    writer.flush()
 }
 
 /// Render one frame.
@@ -837,6 +969,34 @@ pub(crate) fn dispatch_event<A: AppLogic>(
     app: &mut A,
 ) -> EventOutcome {
     crate::runtime::preprocess_event(event, backend, app)
+}
+
+/// The dispatch callback [`crate::control::ControlPort::service`] runs for
+/// every [`UiEvent`] a [`ControlRequest`] synthesizes — the same two-stage
+/// pipeline [`crate::tui::testing::TuiDriver::dispatch`] runs for a
+/// scripted test event: backend translation
+/// ([`TuiBackend::translate_injected`] — drag state, accelerator
+/// matching, double-click folding) followed by [`dispatch_event`] per
+/// resulting event. This is what makes `ControlHandle::key`/`type_text`
+/// behave like real keyboard input — Tab focus cycling, declared
+/// accelerators, Ctrl-C/V/A — instead of a direct `AppLogic::handle` call
+/// that bypasses all of it. Shared by [`TuiRunner::run_one`]'s
+/// control-channel servicing and
+/// [`crate::tui::testing::TuiDriver::service_control`], so a control
+/// request behaves identically on a live and a headless runner.
+///
+/// [`ControlRequest`]: crate::control::ControlRequest
+#[cfg(feature = "control")]
+pub(crate) fn control_dispatch<A: AppLogic>(
+    event: UiEvent,
+    app: &mut A,
+    backend: &mut TuiBackend,
+) -> Reaction {
+    let mut reaction = Reaction::Continue;
+    for translated in backend.translate_injected(vec![event]) {
+        reaction = reaction.merge(dispatch_event(translated, backend, app));
+    }
+    reaction
 }
 
 /// Push kitty keyboard protocol flags (best-effort). Returns whether
@@ -902,6 +1062,21 @@ fn query_cell_pixel_size() -> Option<crate::TerminalCellSize> {
         ws.width as f32 / ws.columns as f32,
         ws.height as f32 / ws.rows as f32,
     ))
+}
+
+/// Resolve the per-cell pixel size Kitty-graphics placement needs, as a
+/// whole-pixel `(width, height)` pair. Prefers the already-available
+/// `TIOCGWINSZ`-backed [`query_cell_pixel_size`] (rounded to the nearest
+/// whole pixel), falling back to a live `CSI 16 t` query —
+/// `caps::query_cell_pixel_size_csi16t`'s doc — when that's unavailable
+/// (always the case on Windows) or reports a non-positive dimension.
+fn query_kitty_graphics_cell_px() -> Option<(u16, u16)> {
+    if let Some(size) = query_cell_pixel_size() {
+        if size.width > 0.0 && size.height > 0.0 {
+            return Some((size.width.round() as u16, size.height.round() as u16));
+        }
+    }
+    super::caps::query_cell_pixel_size_csi16t()
 }
 
 /// Enable SGR-Pixels mouse mode (`CSI ? 1016 h`). Crossterm has no typed
@@ -1229,24 +1404,20 @@ mod tests {
 
     // ── Editor cursor-position pipeline ────────────────────────────────────────
     //
-    // `Backend::draw_editor`'s `EditorPaintResult::cursor_position` is applied
-    // to the real ratatui `Frame` by `render_frame`, observable via `TestBackend`'s
-    // own cursor state.
+    // An editor's bar or underline caret is applied to the real ratatui
+    // `Frame` by `render_frame`, observable via `TestBackend`'s own cursor
+    // state.
 
     /// Minimal app that paints a single-line `Editor` with a `Bar`-shaped
     /// cursor at a configurable column. `Bar`/`Underline` cursors are the
-    /// shapes `tui::draw_editor` reports via `EditorPaintResult::cursor_position`
-    /// (a `Block` cursor is drawn as an inverted cell instead — see
-    /// `tui/editor.rs`'s cursor-paint match).
+    /// shapes the editor's cell painter places through
+    /// `CellSurface::set_cursor` (a `Block` cursor is drawn as an inverted
+    /// cell instead).
     struct EditorCursorApp {
         cursor_col: usize,
         /// When false, `render` paints no editor at all — used to verify the
         /// cursor position doesn't linger from a previous frame.
         show_editor: bool,
-        /// Last `Backend::draw_editor` return value, captured verbatim
-        /// (the terminal-cursor tests go through the higher-level `TuiDriver`
-        /// handoff).
-        last_result: std::cell::RefCell<Option<crate::backend::EditorPaintResult>>,
     }
 
     impl EditorCursorApp {
@@ -1254,7 +1425,6 @@ mod tests {
             Self {
                 cursor_col,
                 show_editor: true,
-                last_result: std::cell::RefCell::new(None),
             }
         }
 
@@ -1312,6 +1482,7 @@ mod tests {
                 tabstop: 4,
                 cursorline: false,
                 lightbulb_glyph: '\0',
+                paint_options: Default::default(),
             }
         }
     }
@@ -1322,8 +1493,7 @@ mod tests {
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             if self.show_editor {
                 let editor = self.build_editor();
-                let result = backend.draw_editor(editor.rect, &editor);
-                *self.last_result.borrow_mut() = Some(result);
+                crate::DrawsPrimitives::draw_primitive(backend, editor.rect, &editor);
             }
         }
 
@@ -1344,7 +1514,7 @@ mod tests {
         assert_eq!(
             driver.terminal_cursor_position(),
             Some((3, 0)),
-            "draw_editor's cursor_position must reach Frame::set_cursor_position"
+            "the editor's caret must reach Frame::set_cursor_position"
         );
     }
 
@@ -1362,30 +1532,216 @@ mod tests {
         assert_eq!(
             driver.terminal_cursor_position(),
             Some((7, 0)),
-            "a later frame's draw_editor call must overwrite the previous cursor position"
+            "a later frame's editor paint must overwrite the previous cursor position"
         );
     }
 
-    /// `TuiBackend::draw_editor` must widen the TUI-internal,
-    /// already cell-rounded `(u16, u16)` cursor position into the portable
-    /// `EditorPaintResult::cursor_position_native` `Point` with the same
-    /// `(x, y)` ordering.
+    /// Calls `Backend::cell_surface()` then `CellSurface::set_cursor`
+    /// directly — a seam verb `DrawsPrimitives::draw_primitive`'s default
+    /// body never drives itself, so this is the only exerciser of the raw-pointer round trip
+    /// `TuiBackend::cell_surface` sets up: the pointer surviving a
+    /// `&mut self` reborrow and the per-frame scratch-field rebuild.
+    struct CellSurfaceCursorApp {
+        pos: std::cell::Cell<(u16, u16)>,
+    }
+
+    impl CellSurfaceCursorApp {
+        fn new(x: u16, y: u16) -> Self {
+            Self {
+                pos: std::cell::Cell::new((x, y)),
+            }
+        }
+    }
+
+    impl AppLogic for CellSurfaceCursorApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let (x, y) = self.pos.get();
+            if let Some(surface) = backend.cell_surface() {
+                surface.set_cursor(x, y, crate::CursorShape::Bar);
+            }
+        }
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            Reaction::Continue
+        }
+    }
+
+    /// `CellSurface::set_cursor` must reach `Frame::set_cursor_position`
+    /// through `TuiBackend::last_cell_surface_cursor`, the same
+    /// buffer-only-paint-to-frame-level-side-effect handoff an editor's
+    /// caret uses.
     #[test]
-    fn draw_editor_result_maps_cell_cursor_to_native_point() {
-        let mut driver = TuiDriver::new(EditorCursorApp::new(3), 40, 10);
+    fn cell_surface_set_cursor_reaches_the_terminal_frame() {
+        let mut driver = TuiDriver::new(CellSurfaceCursorApp::new(5, 2), 40, 10);
+        assert_eq!(driver.terminal_cursor_position(), Some((5, 2)));
+    }
+
+    /// Re-rendering with a new position updates the applied terminal
+    /// cursor — confirms the handoff survives `TuiBackend::cell_surface`
+    /// rebuilding its scratch `TuiCellSurface` on every call, not just the
+    /// first.
+    #[test]
+    fn cell_surface_set_cursor_updates_across_frames() {
+        let mut driver = TuiDriver::new(CellSurfaceCursorApp::new(5, 2), 40, 10);
+        assert_eq!(driver.terminal_cursor_position(), Some((5, 2)));
+
+        driver.app_mut().pos.set((9, 4));
         driver.render();
 
-        let result = driver
-            .app()
-            .last_result
-            .borrow()
-            .clone()
-            .expect("render() must call draw_editor and capture its result");
+        assert_eq!(driver.terminal_cursor_position(), Some((9, 4)));
+    }
+}
 
+// ── Kitty-graphics escape-byte flush ────────────────────────────────────────
+//
+// Exercises the real `render_frame` + `flush_kitty_graphics_writes` pair
+// against a `CrosstermBackend` over a recording `io::Write` sink — the
+// production shape (minus the real tty), so the captured bytes are exactly
+// what a live terminal would receive, unlike `TuiDriver`'s `TestBackend`
+// (which `flush_kitty_graphics_writes` deliberately cannot write into — see
+// that function's doc).
+
+#[cfg(all(test, feature = "tui-images"))]
+mod kitty_graphics_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect as RtRect;
+    use ratatui::{Terminal, TerminalOptions, Viewport as RtViewport};
+
+    use super::*;
+    use crate::backend::ColorDepth;
+    use crate::primitives::image::{Image, ImageFit, ImageSource};
+    use crate::runner::{AppLogic, Reaction};
+    use crate::{Backend, Rect as QRect, UiEvent, WidgetId};
+
+    /// `io::Write` sink that also keeps a byte count a test can inspect —
+    /// `CrosstermBackend::writer()` is itself `#[unstable]` upstream, so this
+    /// avoids depending on that rather than working around it.
+    #[derive(Clone, Default)]
+    struct RecordingSink(Rc<RefCell<Vec<u8>>>);
+
+    impl RecordingSink {
+        fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+    }
+
+    impl io::Write for RecordingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 128, 0, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode tiny test PNG");
+        out
+    }
+
+    /// Paints a 4×4 `Image` only while `visible` is `true` — lets a test
+    /// move the image in and out of the layout across frames without
+    /// rebuilding the app.
+    struct ImageApp {
+        visible: bool,
+    }
+
+    impl AppLogic for ImageApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            if !self.visible {
+                return;
+            }
+            let image = Image {
+                id: WidgetId::new("photo"),
+                source: ImageSource::Bytes(tiny_png_bytes()),
+                intrinsic_size: Some((4, 4)),
+                fit: ImageFit::Fill,
+                fallback_text: "[PHOTO]".into(),
+            };
+            crate::DrawsPrimitives::draw_primitive(backend, QRect::new(0.0, 0.0, 4.0, 4.0), &image);
+        }
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            Reaction::Continue
+        }
+    }
+
+    /// `Terminal::with_options` + `Viewport::Fixed` never queries a real
+    /// terminal (see `TuiVtDriver::new`'s identical reasoning), so this is
+    /// safe to build under `cargo test` with no controlling tty.
+    fn fixed_terminal(sink: RecordingSink) -> Terminal<CrosstermBackend<RecordingSink>> {
+        Terminal::with_options(
+            CrosstermBackend::new(sink),
+            TerminalOptions {
+                viewport: RtViewport::Fixed(RtRect::new(0, 0, 20, 5)),
+            },
+        )
+        .expect("CrosstermBackend + Viewport::Fixed never queries a real terminal")
+    }
+
+    fn kitty_backend() -> TuiBackend {
+        let mut backend = TuiBackend::new();
+        backend.set_color_depth(ColorDepth::TrueColor);
+        backend.set_kitty_graphics_supported(true);
+        backend.set_kitty_graphics_cell_px(Some((8, 16)));
+        backend
+    }
+
+    /// The full acceptance shape: a new image transmits once, an identical
+    /// second frame re-transmits nothing, and the image leaving the layout
+    /// queues a delete — all observed as real bytes written to the
+    /// terminal's writer, not just `TuiBackend`'s internal bookkeeping.
+    ///
+    /// Measures bytes written by `flush_kitty_graphics_writes` alone (sink
+    /// length just before that call vs. just after), not `render_frame`'s
+    /// own ratatui cell-diff bytes landing in the same sink — the two share
+    /// a writer in the live runner too (see `TuiRunner::run_one`), so
+    /// isolating `flush_kitty_graphics_writes`'s own contribution is what
+    /// actually tests this issue's behaviour.
+    #[test]
+    fn transmits_once_then_deletes_once_the_image_leaves_the_layout() {
+        let sink = RecordingSink::default();
+        let mut terminal = fixed_terminal(sink.clone());
+        let mut backend = kitty_backend();
+        let mut app = ImageApp { visible: true };
+
+        render_frame(&mut terminal, &mut backend, &app).expect("paint frame 1");
+        let before_flush_1 = sink.len();
+        flush_kitty_graphics_writes(&mut backend, terminal.backend_mut()).expect("flush frame 1");
+        let kitty_bytes_1 = sink.len() - before_flush_1;
+        assert!(
+            kitty_bytes_1 > 0,
+            "a newly transmitted image must write transmit + placement bytes"
+        );
+
+        render_frame(&mut terminal, &mut backend, &app).expect("paint frame 2");
+        let before_flush_2 = sink.len();
+        flush_kitty_graphics_writes(&mut backend, terminal.backend_mut()).expect("flush frame 2");
         assert_eq!(
-            result.cursor_position_native,
-            Some(Point::new(3.0, 0.0)),
-            "cursor_position_native must carry the cell-rounded (x, y) pair widened to f32"
+            sink.len() - before_flush_2,
+            0,
+            "an identical second frame must not re-transmit an id already live"
+        );
+
+        app.visible = false;
+        render_frame(&mut terminal, &mut backend, &app).expect("paint frame 3");
+        let before_flush_3 = sink.len();
+        flush_kitty_graphics_writes(&mut backend, terminal.backend_mut()).expect("flush frame 3");
+        assert!(
+            sink.len() - before_flush_3 > 0,
+            "the image leaving the layout must queue and flush a delete sequence"
         );
     }
 }

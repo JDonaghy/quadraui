@@ -63,6 +63,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(feature = "control")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
@@ -102,6 +104,8 @@ use super::text::make_font;
 // rather than a second decoder.
 use super::tray::decode_ns_image;
 use crate::backend::Backend;
+#[cfg(feature = "control")]
+use crate::control::{self, ControlHandle};
 use crate::event::Viewport;
 use crate::primitives::image::ImageSource;
 use crate::runner::{AppLogic, Reaction};
@@ -115,7 +119,7 @@ use crate::runtime::{self, ReactionSink, ResizeDebouncer, RESIZE_SETTLE};
 // `crate::runtime`.
 pub(crate) use crate::runtime::EventOutcome;
 use crate::transition::Transition;
-use crate::{ButtonMask, Point, ScrollDelta, UiEvent};
+use crate::{ButtonMask, Point, RunError, ScrollDelta, UiEvent};
 
 /// Opaque stand-in for the C type `CGContext`. We only ever hold a
 /// `*mut OpaqueCGContext`, which we then cast to `core-graphics`'
@@ -171,7 +175,7 @@ pub(crate) unsafe fn fill_frame_background(
 /// callbacks. Built once per [`run`] call from the concrete `A:
 /// AppLogic`; from `define_class!`'s perspective they're just two
 /// `Box<dyn Fn>` smart pointers.
-type PaintFn = Box<dyn Fn(Viewport, CGContextRef) + 'static>;
+type PaintFn = Box<dyn Fn(Viewport, CGContextRef) -> bool + 'static>;
 /// `Rc`, not `Box` — the `handle` closure is shared between
 /// `QuadraView` (every responder-method dispatch) and `QuadraAppDelegate`
 /// (`applicationShouldTerminate:`), so both can run the same
@@ -221,9 +225,9 @@ type TickFn = Box<dyn Fn() -> Reaction + 'static>;
 ///   `TextSelection`/scrollbar/split-divider drag (armed by the
 ///   `MouseDown` branch above) emits its synthetic event alongside the
 ///   plain `MouseMoved`, mirroring `gtk::run`'s motion controller /
-///   `win::run::route_mouse_move`.
+///   `win::run::route_mouse_move`, then on to `preprocess_event`.
 /// - `MouseUp`: routes through [`crate::dispatch::dispatch_mouse_up`]
-///   so an in-progress drag ends cleanly.
+///   so a drag ends cleanly, then on to `preprocess_event`.
 ///
 /// Everything else — double-click folding, ActivityBar keyboard-focus
 /// redirect, Tab/Shift+Tab focus cycling, global accelerator
@@ -297,12 +301,10 @@ pub(crate) fn dispatch_event<A: AppLogic>(
     // (`TextSelectionChanged`/`ScrollOffsetChanged`/`SplitDividerDragged`)
     // alongside the plain `MouseMoved` — mirrors gtk::run's motion
     // controller / win::run::route_mouse_move. The plain `MouseMoved`
-    // goes straight to `app.handle` (nothing in the shared pipeline
-    // matches it); the extra event, if any, recurses into `dispatch_event`
-    // so its own pre-processing (`TextSelectionChanged`, via
-    // `preprocess_event`) applies uniformly — safe because
-    // `dispatch_mouse_drag` never emits a second `MouseMoved`, so this
-    // can't loop.
+    // goes to `preprocess_event` (pointer hover, widget Enter/Leave); the
+    // extra event, if any, recurses into `dispatch_event` so its own
+    // pre-processing applies uniformly — safe because
+    // `dispatch_mouse_drag` never emits a second `MouseMoved`.
     if let UiEvent::MouseMoved { .. } = &event {
         let events = {
             let stack_rc = backend.modal_stack_handle();
@@ -319,7 +321,7 @@ pub(crate) fn dispatch_event<A: AppLogic>(
         let mut outcome = EventOutcome::Continue;
         for ev in events {
             let step = if matches!(ev, UiEvent::MouseMoved { .. }) {
-                app.handle(ev, backend)
+                runtime::preprocess_event(ev, backend, app)
             } else {
                 dispatch_event(ev, backend, app, caret_visible, caret_pause)
             };
@@ -337,7 +339,8 @@ pub(crate) fn dispatch_event<A: AppLogic>(
     // in-progress drag ends cleanly — mirrors gtk::run's
     // `connect_released` / win::run::route_mouse_up. `dispatch_mouse_up`
     // always returns exactly one `MouseUp` (see its doc), rewritten with
-    // `widget` when the release lands inside an open modal.
+    // `widget` when the release lands inside an open modal, then goes to
+    // `preprocess_event` like every other backend's release.
     if let UiEvent::MouseUp { .. } = &event {
         let ev = {
             let stack_rc = backend.modal_stack_handle();
@@ -354,7 +357,7 @@ pub(crate) fn dispatch_event<A: AppLogic>(
             .next()
             .expect("dispatch_mouse_up always returns exactly one MouseUp")
         };
-        return app.handle(ev, backend);
+        return runtime::preprocess_event(ev, backend, app);
     }
 
     // Everything else — double-click folding, ActivityBar redirect,
@@ -365,11 +368,41 @@ pub(crate) fn dispatch_event<A: AppLogic>(
     runtime::preprocess_event(event, backend, app)
 }
 
+/// The dispatch callback [`control::ControlPort::service`] runs for every
+/// [`UiEvent`] a `ControlRequest` synthesizes — the same funnel
+/// [`crate::macos::testing::MacDriver::dispatch`] runs for a scripted test
+/// event, [`dispatch_event`] above. This is what makes
+/// `ControlHandle::key`/`type_text` behave like real keyboard input on
+/// macOS — Tab focus cycling, declared accelerators, Ctrl-C/Cmd-V/Ctrl-A —
+/// instead of a direct `AppLogic::handle` call that bypasses all of it.
+///
+/// Like [`crate::gtk::run::control_dispatch`] and unlike
+/// [`crate::tui::run::control_dispatch`], there is no extra backend-
+/// translation stage to run first: macOS's mouse-routing (`route_pointer`)
+/// and double-click folding already happen inside [`dispatch_event`]
+/// itself, not as a shared step every event re-enters — and no
+/// `ControlRequest` variant synthesizes a raw `MouseDown`/`MouseMoved`/
+/// `MouseUp` that would need it (`Key`/`Type` synthesize `KeyPressed`;
+/// `Act`'s routed events are already app-level, via
+/// `crate::a11y::route_action`). Fetches fresh caret-blink handles from
+/// `backend` on every call rather than threading them through, mirroring
+/// [`crate::macos::testing::MacDriver::dispatch`]'s identical pattern —
+/// cheap `Rc` clones, not a reallocation.
+#[cfg(feature = "control")]
+pub(crate) fn control_dispatch<A: AppLogic>(
+    event: UiEvent,
+    app: &mut A,
+    backend: &mut MacBackend,
+) -> Reaction {
+    let caret_visible = backend.caret_visible_handle();
+    let caret_pause = backend.caret_blink_pause_handle();
+    dispatch_event(event, backend, app, &caret_visible, &caret_pause)
+}
+
 /// Render one frame: `begin_frame` + [`MacBackend::enter_frame_scope`] +
-/// `end_frame` — the exact body `run`'s `paint` closure used to run
-/// inline, extracted so it never depends on a live `NSView`, only a
-/// [`Viewport`] + a borrowed `CGContextRef`. Shared by the live runner and
-/// [`super::testing::MacDriver`] — mirrors
+/// `end_frame` — the whole body of `run`'s `paint` closure, depending on
+/// no live `NSView`, only a [`Viewport`] + a borrowed `CGContextRef`.
+/// Shared by the live runner and [`super::testing::MacDriver`] — mirrors
 /// [`crate::gtk::run::render_frame`].
 ///
 /// # Panic safety
@@ -404,8 +437,7 @@ pub(crate) fn render_frame<A: AppLogic>(
     ctx: CGContextRef,
 ) {
     backend.begin_frame(viewport);
-    // Resolve the currently-focused widget's rect (if any)
-    // from this frame's tab stops before entering the frame scope.
+    // The focused widget's rect, resolved before the frame scope opens.
     let focus_ring_rect =
         runtime::focused_stop_rect(backend, app, <A as AppLogic>::AreaId::default());
     backend.enter_frame_scope(ctx, |b| {
@@ -458,6 +490,8 @@ pub(crate) fn render_frame<A: AppLogic>(
         // `MacBackend::current_cg` — which the highlight paint needs — is
         // only non-null inside `enter_frame_scope`.
         b.apply_selection_highlight();
+        // Open popups paint above the frame, the ring and the highlight.
+        crate::popup::paint_open_popups_caught(&mut *b);
     });
     backend.end_frame();
 }
@@ -598,6 +632,8 @@ pub(crate) struct QuadraViewIvars {
     /// `NSTrackingAreaOptions::InVisibleRect` area, installed once,
     /// never needs replacing on resize.
     cursor_tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    /// A frame skipped under re-entrant borrow contention — see [`app_closures`].
+    paint_deferred: crate::desktop::DeferredPaint,
 }
 
 define_class!(
@@ -654,33 +690,31 @@ define_class!(
             let cg_ref: CGContextRef = cg_opaque.cast();
 
             // Background fill happens inside `render_frame` (shared by
-            // this live path and `super::testing::MacDriver`), not here —
-            // see that function's doc for why.
+            // this live path and `super::testing::MacDriver`), not here.
             //
-            // Now run the app's render via the stored closure.
-            // `paint` is responsible for `begin_frame` / frame-scope /
-            // `end_frame` orchestration so this method doesn't need
-            // to know anything about the concrete `A`.
+            // Now run the app's render via the stored closure. `paint`
+            // owns the `begin_frame` / frame-scope / `end_frame`
+            // orchestration, so this method knows nothing about `A`.
             //
-            // `drawRect:` is objc2's `define_class!`-generated
-            // dispatch trampoline invoking this method directly — a C ABI
-            // callback that cannot unwind. `catch_unwind` here is the
-            // outermost guard for everything `paint` does (the primary
-            // guard, around `app.render` specifically, lives inside
+            // `drawRect:` is objc2's `define_class!`-generated dispatch
+            // trampoline invoking this method directly — a C ABI callback
+            // that cannot unwind. `catch_unwind` here is the outermost
+            // guard for everything `paint` does (the primary guard,
+            // around `app.render` specifically, lives inside
             // `render_frame` itself — see its doc for why that inner
-            // placement is what keeps `MacBackend::enter_frame_scope`'s
+            // placement keeps `MacBackend::enter_frame_scope`'s
             // frame-scope bracket balanced); this one is defense-in-depth
-            // for anything else `paint` runs (queued-event draining,
-            // `tab_stops`, `begin_frame`/`end_frame`) so a panic there
-            // degrades to "this frame is blank" instead of aborting the
-            // host process.
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (self.ivars().paint)(viewport, cg_ref);
+            // for anything else `paint` runs (`tab_stops`, `begin_frame`/
+            // `end_frame`), so a panic there degrades to "this frame is
+            // blank" instead of aborting the host process.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (self.ivars().paint)(viewport, cg_ref)
             })) {
-                crate::desktop::report_caught_panic_once(
+                Ok(painted) => self.ivars().paint_deferred.record(painted),
+                Err(payload) => crate::desktop::report_caught_panic_once(
                     "macos::run::QuadraView::draw_rect (paint)",
                     payload.as_ref(),
-                );
+                ),
             }
         }
 
@@ -824,7 +858,9 @@ define_class!(
             // an owned `Retained<NSEvent>` that can outlive this call,
             // unlike the borrowed `event: &NSEvent` parameter.
             let retained: Retained<NSEvent> = event.retain();
-            self.ivars().backend.borrow_mut().stash_window_press(retained);
+            if let Ok(mut backend) = self.ivars().backend.try_borrow_mut() {
+                backend.stash_window_press(retained);
+            }
 
             let (x, y, flags) = self.locate(event);
             let button = event.buttonNumber() as i64;
@@ -1078,21 +1114,20 @@ define_class!(
             }
         }
 
-        // ── Idle-poll fallback tick ──────────────────────────────────
+        // ── Idle-poll fallback: drain, then tick ─────────────────────
         //
         // Target of [`run_with`]'s repeating `NSTimer`, armed at
-        // `crate::runtime::IDLE_POLL_CEILING` (250ms) — mirrors GTK's
-        // `glib::timeout_add_local(IDLE_POLL_CEILING, ...)` idle safety
-        // net (`gtk::run::run_with`'s `drain_and_tick` install site).
-        // Before this, macOS only ever called `AppLogic::tick` off a
-        // native event or an explicit `Backend::request_frame_in`
-        // deadline — a host that queued deferred work (a file dialog
-        // request, a dirty-frame flag) with no further input and no
-        // explicit re-arm had that work stranded forever. This timer is
-        // the coarse backstop: whatever the app didn't ask to be woken
-        // for gets picked up within a quarter second regardless.
+        // `crate::runtime::IDLE_POLL_CEILING` (250ms) — the macOS twin
+        // of GTK's `glib::timeout_add_local(IDLE_POLL_CEILING, ...)` →
+        // `drain_and_tick` idle safety net, draining the queue first for
+        // the same reason GTK's does. `AppLogic::tick` otherwise fires
+        // only off a native event or an explicit
+        // `Backend::request_frame_in` deadline, so a host that queues
+        // deferred work with no further input and no re-arm has it
+        // stranded; this picks it up within a quarter second.
         #[unsafe(method(idlePollTick:))]
         fn idle_poll_tick(&self, _timer: &NSTimer) {
+            self.dispatch_queued_events();
             self.dispatch_tick();
         }
 
@@ -1348,6 +1383,7 @@ impl QuadraView {
             momentum_timer: RefCell::new(None),
             appearance_change_seen: Cell::new(false),
             cursor_tracking_area: RefCell::new(None),
+            paint_deferred: Default::default(),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1634,11 +1670,10 @@ impl QuadraView {
     /// Fire `AppLogic::tick` and act on the returned [`Reaction`].
     /// The [`MacBackend::set_tick_callback`] target a
     /// [`MacBackend::request_frame_in`] timer invokes once its delay
-    /// elapses, *and* the target of `run_with`'s own
-    /// repeating `idlePollTick:` timer — see that timer's doc for why a
-    /// wake-only path alone wasn't enough. Mirrors [`Self::dispatch`]'s
-    /// "translate, then apply" shape for the tick path instead of an
-    /// event.
+    /// elapses, *and* the target of `run_with`'s own repeating
+    /// `idlePollTick:` timer — see that timer's comment for why a
+    /// wake-only path isn't enough on its own. Mirrors
+    /// [`Self::dispatch`]'s "translate, then apply" shape for a tick.
     ///
     /// Guarded the same way as [`Self::dispatch`] — this is also
     /// invoked directly from an objc2/AppKit callback (the `NSTimer`
@@ -1659,11 +1694,33 @@ impl QuadraView {
         self.apply_reaction(reaction);
     }
 
+    /// Drain events queued outside the responder chain through
+    /// [`Self::dispatch`] — what applies File > Quit's `Exit`.
+    /// `try_borrow_mut`, guarded like `objc_cursor_update`: a nested
+    /// popup run loop can re-fire this while `backend` is borrowed.
+    fn dispatch_queued_events(&self) {
+        let Ok(mut backend) = self.ivars().backend.try_borrow_mut() else {
+            return;
+        };
+        let queued = backend.poll_events();
+        drop(backend);
+        for ev in queued {
+            self.dispatch(ev);
+        }
+    }
+
     /// Apply a [`Reaction`] — delegates to the shared
     /// [`runtime::apply_outcome`] via this view's
     /// [`ReactionSink`] impl below.
     fn apply_reaction(&self, reaction: Reaction) {
         runtime::apply_outcome(reaction, self);
+        if self
+            .ivars()
+            .paint_deferred
+            .take_if_free(&self.ivars().backend)
+        {
+            self.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -1714,7 +1771,10 @@ impl ReactionSink for QuadraView {
     }
 
     fn request_frame_in(&self, delay: std::time::Duration) {
-        self.ivars().backend.borrow().request_frame_in(delay);
+        match self.ivars().backend.try_borrow() {
+            Ok(backend) => backend.request_frame_in(delay),
+            Err(_) => self.ivars().paint_deferred.defer(),
+        }
     }
 }
 
@@ -1749,6 +1809,21 @@ define_class!(
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window(&self, _sender: &NSApplication) -> bool {
             true
+        }
+
+        // ── Stale-session activation hint ────────────────────────────
+        //
+        // Schedules the one-shot delayed check below. Can't sample
+        // `NSApp.isActive()`/`keyWindow()` right here: this method fires
+        // partway through AppKit's own launch sequence (per Apple's doc,
+        // "at `-[NSApplication finishLaunching]`"), before the window this
+        // same `bootstrap` call opens has had a chance to become key —
+        // every launch, healthy or not, reads as "not yet active" at this
+        // exact point. See `schedule_session_hint_check`'s doc for the
+        // delay this schedules and `sessionHintCheck:` for what it reads.
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn application_did_finish_launching(&self, _notification: &NSNotification) {
+            self.schedule_session_hint_check();
         }
 
         // ── Cmd-Q / menu Quit, and the last-window-closed follow-up ──
@@ -1813,6 +1888,17 @@ define_class!(
         #[unsafe(method(application:openFiles:))]
         fn application_open_files(&self, _sender: &NSApplication, filenames: &NSArray<NSString>) {
             self.dispatch_open_requested(ns_filenames_to_open_requested(filenames));
+        }
+    }
+
+    impl QuadraAppDelegate {
+        /// Fires once, [`SESSION_HINT_DELAY`] after
+        /// `applicationDidFinishLaunching:` scheduled it — see
+        /// [`QuadraAppDelegate::schedule_session_hint_check`]'s doc for
+        /// why a plain delayed check, not a polling loop, is enough.
+        #[unsafe(method(sessionHintCheck:))]
+        fn session_hint_check(&self, _timer: &NSTimer) {
+            self.run_session_hint_check();
         }
     }
 );
@@ -1918,7 +2004,77 @@ impl QuadraAppDelegate {
             );
         }
     }
+
+    /// Arms the one-shot [`SESSION_HINT_DELAY`] timer that lands on
+    /// [`QuadraAppDelegate::session_hint_check`] — called from
+    /// `applicationDidFinishLaunching:` (see that method's doc for why
+    /// the check can't just run inline there). A fixed delay rather than
+    /// polling: this is a diagnostic for a condition that, once true, is
+    /// true for the rest of the process's life (AppKit does not revoke
+    /// activation moments after granting it), so one sample well after
+    /// launch has settled is enough — no case has been observed where
+    /// activation arrives late and this would need to retry.
+    ///
+    /// No-op when [`crate::macos_session_hint::session_hint_disabled`]
+    /// — set by a headless build/test lane so it stays quiet about a
+    /// condition that's expected there, not a regression.
+    fn schedule_session_hint_check(&self) {
+        if crate::macos_session_hint::session_hint_disabled() {
+            return;
+        }
+        // SAFETY: `self` is a valid, live `QuadraAppDelegate` (an
+        // `NSObject` subclass) for at least as long as this method
+        // call — the same no-op upcast `QuadraView`'s own timer-arming
+        // call sites use (e.g. `view_frame_did_change`'s `self_obj`).
+        let self_obj: &AnyObject = unsafe { &*(self as *const Self as *const AnyObject) };
+        // The returned `Retained<NSTimer>` is intentionally dropped:
+        // once scheduled on the run loop (the non-`with_invocation`
+        // `scheduled...` constructor registers it there directly), the
+        // run loop itself retains a non-repeating timer until it fires
+        // — nothing here needs to invalidate it early the way a
+        // superseded resize/momentum timer does.
+        let _timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                SESSION_HINT_DELAY.as_secs_f64(),
+                self_obj,
+                sel!(sessionHintCheck:),
+                None,
+                false,
+            )
+        };
+    }
+
+    /// Samples `NSApp.isActive()`/`keyWindow()`, consults
+    /// [`crate::macos_session_hint::activation_hint`], and `eprintln!`s
+    /// the result — the backing logic for `sessionHintCheck:`.
+    ///
+    /// `print_stderr` is denied crate-wide (see `lib.rs`'s module doc) so
+    /// a stray print from library code never corrupts a host's live TUI
+    /// screen — but here `eprintln!` reaches the terminal that launched
+    /// this binary, straight to the person sitting at it: the exact
+    /// "human running a tool directly" case that deny's doc carves out.
+    #[allow(clippy::print_stderr)]
+    fn run_session_hint_check(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let ns_app = NSApplication::sharedApplication(mtm);
+        let is_active = ns_app.isActive();
+        let has_key_window = ns_app.keyWindow().is_some();
+        let tmux = std::env::var("TMUX").ok();
+        if let Some(hint) =
+            crate::macos_session_hint::activation_hint(is_active, has_key_window, tmux.as_deref())
+        {
+            eprintln!("{hint}");
+        }
+    }
 }
+
+/// Delay between `applicationDidFinishLaunching:` and
+/// [`QuadraAppDelegate::run_session_hint_check`]'s sample — long enough
+/// that a normal launch's activation has settled (the stale-tmux failure
+/// this diagnoses is a hard failure, not a slow one: activation never
+/// arrives, it doesn't just arrive late), short enough that a person
+/// staring at a window that isn't responding sees the hint promptly.
+const SESSION_HINT_DELAY: Duration = Duration::from_millis(1500);
 
 /// Translate `application:openURLs:`'s `NSArray<NSURL>` into
 /// [`UiEvent::OpenRequested`]. `NSURL::isFileURL` splits
@@ -2161,25 +2317,22 @@ fn window_title(config: &RunConfig) -> String {
     config.title.clone()
 }
 
-/// The `NSWindow` style mask [`run_with`]'s window-creation call site
-/// applies — pulled out for the same off-main-thread testability reason as
-/// [`window_title`]: `NSWindowStyleMask` is a plain
-/// `NSUInteger` bitflags wrapper (see its `objc2_app_kit` definition), so
-/// comparing bit patterns needs no live `NSApplication`, unlike window
-/// *construction* itself.
+/// The `NSWindow` style mask [`run_with`]'s window-creation call site applies —
+/// pulled out for the same off-main-thread testability reason as
+/// [`window_title`]: `NSWindowStyleMask` is a plain `NSUInteger` bitflags
+/// wrapper (see its `objc2_app_kit` definition), so comparing bit patterns needs
+/// no live `NSApplication`, unlike window *construction* itself.
 ///
-/// `config.client_side_titlebar` unset (the default) reproduces the exact
-/// mask this call site hardcoded before #947 — a regression guard for
-/// every existing consumer. Set, it additionally carries
-/// `FullSizeContentView`: the content view then extends under the full
-/// titlebar region while the native traffic lights float on top of it, per
-/// #947's "keep the native controls, don't emulate GTK's undecorated
-/// model" design. [`run_with`]'s call site pairs this with
-/// `setTitlebarAppearsTransparent(true)` + `NSWindowTitleVisibility::Hidden`
-/// to complete the look — those two aren't part of the style mask itself,
-/// so they can't be covered by this pure function; they're exercised by
-/// the same operator-run smoke tier as the rest of live AppKit window
-/// creation (see [`window_title`]'s doc).
+/// `config.client_side_titlebar` unset (the default) yields the plain
+/// titled/closable/resizable/miniaturizable mask. Set, it additionally carries
+/// `FullSizeContentView`: the content view extends under the full titlebar
+/// region while the native traffic lights float on top of it, keeping the native
+/// controls rather than emulating GTK's undecorated model. [`run_with`]'s call
+/// site pairs this with `setTitlebarAppearsTransparent(true)` +
+/// `NSWindowTitleVisibility::Hidden` to complete the look — neither is part of
+/// the mask, so this pure function can't cover them; they're exercised by the
+/// same operator-run smoke tier as the rest of live AppKit window creation (see
+/// [`window_title`]'s doc).
 fn window_style_mask(config: &RunConfig) -> NSWindowStyleMask {
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -2192,10 +2345,9 @@ fn window_style_mask(config: &RunConfig) -> NSWindowStyleMask {
     }
 }
 
-/// Open an AppKit window, install a [`MacBackend`], and drive `app`
-/// against it, using the default [`RunConfig`] (a generic window title).
-/// See [`run_with`] to set a custom title — needed by any
-/// app that isn't quadraui itself. Returns when the user closes the
+/// Open an AppKit window, install a [`MacBackend`], and drive `app` against it
+/// with the default [`RunConfig`] — a generic window title, so any app but
+/// quadraui itself wants [`run_with`] instead. Returns when the user closes the
 /// window (red traffic-light) or `app.handle` returns [`Reaction::Exit`].
 ///
 /// **Must be called from the main thread** — enforced by the
@@ -2216,11 +2368,11 @@ fn window_style_mask(config: &RunConfig) -> NSWindowStyleMask {
 ///     }
 /// }
 ///
-/// fn main() -> std::process::ExitCode {
+/// fn main() -> Result<(), quadraui::RunError> {
 ///     quadraui::macos::run(Hello)
 /// }
 /// ```
-pub fn run<A: AppLogic + 'static>(app: A) -> std::process::ExitCode {
+pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), RunError> {
     run_with(app, RunConfig::default())
 }
 
@@ -2229,7 +2381,14 @@ pub fn run<A: AppLogic + 'static>(app: A) -> std::process::ExitCode {
 ///
 /// **Must be called from the main thread** — enforced by the
 /// [`MainThreadMarker::new`] check at entry.
-pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::process::ExitCode {
+///
+/// Returns `Result<(), RunError>` for call-site parity with `tui::run` /
+/// `gtk::run`, and always resolves `Ok(())`: `NSApplication::run()` reports no
+/// status at all (unlike GLib's `Application::run`, which feeds `gtk::run_with`
+/// the [`RunError::Code`] it returns), and there is no headless self-check like
+/// `QUADRAUI_GTK_SMOKE_MS` to fold in. The shape gives a future native-call
+/// failure in [`bootstrap`] somewhere to land, as [`RunError::Backend`].
+pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), RunError> {
     let mtm =
         MainThreadMarker::new().expect("quadraui::macos::run must be called from the main thread");
     let boot = bootstrap(app, config, mtm);
@@ -2238,7 +2397,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> std::proces
     // window closes or `[NSApp terminate:]` is invoked.
     boot.ns_app.run();
 
-    std::process::ExitCode::SUCCESS
+    Ok(())
 }
 
 /// Everything [`run_with`] builds before it hands control to AppKit's own
@@ -2269,6 +2428,73 @@ struct MacBootstrap {
     /// [`WindowCloseFlag`]'s doc for why this is a latch rather than a
     /// query on `_window` itself.
     window_closed: Rc<WindowCloseFlag>,
+    /// See [`ControlSlot`]. Filled by [`MacRunner::attach_control`];
+    /// serviced once per [`MacRunner::step`]/[`MacRunner::pump`] call via
+    /// `service_control` below — `run_with`'s blocking loop never attaches
+    /// anything to it, mirroring `gtk::run::ControlSlot`'s identical
+    /// "always constructed, usually empty" shape.
+    #[cfg_attr(not(feature = "control"), allow(dead_code))]
+    control_slot: ControlSlot,
+    /// Backend-neutral waker [`MacRunner::attach_control`] hands to
+    /// [`control::channel`], so a background thread's
+    /// [`ControlHandle::send`] wakes this app the same way any other
+    /// [`crate::Backend::waker`] call does.
+    #[cfg(feature = "control")]
+    waker: Arc<dyn Fn(crate::UserPayload) + Send + Sync>,
+    /// Type-erased closure servicing whatever [`control::ControlPort`] is
+    /// attached via [`MacRunner::attach_control`], applying the resulting
+    /// [`Reaction`] through the live `QuadraView` the same way a native
+    /// event's does — see [`MacRunner::run_one`]'s call site. A no-op when
+    /// the `control` feature is off or nothing has attached yet.
+    service_control: Rc<dyn Fn()>,
+}
+
+/// Shared slot a [`control::ControlPort`] gets dropped into once attached
+/// (see [`MacRunner::attach_control`]), and the one `service_control`
+/// checks on every [`MacRunner::run_one`] call to service it — see that
+/// field's doc for why servicing happens there rather than inside
+/// `QuadraView::dispatch_tick`. An `Rc<RefCell<_>>`-backed field rather
+/// than a plain one because [`bootstrap`] moves `app`/`backend` into
+/// several other closures before returning, so there is no struct left
+/// for a caller to reach into afterwards; this is the one piece of that
+/// state [`MacBootstrap`] keeps a handle to. Always constructible (not
+/// only when the `control` feature is on) so [`bootstrap`]'s return type
+/// doesn't need a second, `cfg`-gated shape — mirrors
+/// `gtk::run::ControlSlot` exactly.
+#[derive(Clone, Default)]
+struct ControlSlot {
+    #[cfg(feature = "control")]
+    port: Rc<RefCell<Option<control::ControlPort>>>,
+}
+
+/// Build the `paint`/`handle`/`tick` closures. A modal service called from
+/// `tick`/`handle` (`NSAlert`, open/save panels, `NSMenu` popups) runs a nested
+/// loop that repaints and re-dispatches while `backend`/`app` are still held,
+/// so each closure skips under contention: `paint` returns `false`
+/// (re-requested once the borrow ends), `handle`/`tick` `Continue`.
+fn app_closures<A: AppLogic + 'static>(
+    app: Rc<RefCell<A>>,
+    backend: Rc<RefCell<MacBackend>>,
+    caret_visible: Rc<Cell<bool>>,
+    caret_pause: Rc<Cell<std::time::Instant>>,
+) -> (PaintFn, HandleFn, TickFn) {
+    use crate::desktop::{try_with_both, try_with_both_ref};
+    let (b, a) = (backend.clone(), app.clone());
+    let paint: PaintFn = Box::new(move |viewport, cg| {
+        try_with_both_ref(&b, &a, |b, a| render_frame(b, a, viewport, cg)).is_some()
+    });
+    let (b, a) = (backend.clone(), app.clone());
+    let handle: HandleFn = Rc::new(move |ev| {
+        try_with_both(&b, &a, |b, a| {
+            dispatch_event(ev, b, a, &caret_visible, &caret_pause)
+        })
+        .unwrap_or(Reaction::Continue)
+    });
+    // See `TickFn`'s doc for what this closure bridges.
+    let tick: TickFn = Box::new(move || {
+        try_with_both(&backend, &app, |b, a| a.tick(b)).unwrap_or(Reaction::Continue)
+    });
+    (paint, handle, tick)
 }
 
 fn bootstrap<A: AppLogic + 'static>(
@@ -2300,72 +2526,18 @@ fn bootstrap<A: AppLogic + 'static>(
         app_mut.setup(&mut *backend_mut);
     }
 
-    // ── Build the type-erased paint + handle closures ────────────
-    let paint: PaintFn = {
-        let app = app.clone();
-        let backend = backend.clone();
-        Box::new(move |viewport: Viewport, cg_ref: CGContextRef| {
-            // Drain any events queued from non-responder sources
-            // (currently: native menu activations from
-            // `Backend::install_menu_bar`). Each fires through
-            // `AppLogic::handle` exactly like a mouse/keyboard event.
-            // Done before painting so state mutations land in this
-            // frame.
-            let pending: Vec<UiEvent> = backend.borrow_mut().poll_events();
-            for ev in pending {
-                let _ = app.borrow_mut().handle(ev, &mut *backend.borrow_mut());
-            }
-
-            let mut backend_mut = backend.borrow_mut();
-            let app_ref = app.borrow();
-            render_frame(&mut backend_mut, &*app_ref, viewport, cg_ref);
-        })
-    };
+    // ── Build the type-erased paint + handle + tick closures ─────
     // Caret-blink state is shared between the backend (read each
     // frame in paint_aux), the blink timer (toggled every ~530 ms),
     // and the key handler (which pauses the blink during typing).
     let caret_visible = backend.borrow().caret_visible_handle();
     let caret_pause = backend.borrow().caret_blink_pause_handle();
-
-    let handle: HandleFn = {
-        let app = app.clone();
-        let backend = backend.clone();
-        let caret_visible = caret_visible.clone();
-        let caret_pause = caret_pause.clone();
-        Rc::new(move |ev: UiEvent| -> Reaction {
-            let mut backend_mut = backend.borrow_mut();
-            let mut app_mut = app.borrow_mut();
-            match dispatch_event(
-                ev,
-                &mut backend_mut,
-                &mut *app_mut,
-                &caret_visible,
-                &caret_pause,
-            ) {
-                EventOutcome::Continue => Reaction::Continue,
-                EventOutcome::Redraw => Reaction::Redraw,
-                // Pass the deadline through unchanged —
-                // `dispatch`/`apply_reaction` routes it to
-                // `ReactionSink::request_frame_in` exactly like any other
-                // `Reaction::RedrawAfter`.
-                EventOutcome::RedrawAfter(d) => Reaction::RedrawAfter(d),
-                EventOutcome::Exit => Reaction::Exit,
-            }
-        })
-    };
-
-    // ── App tick hook ─────────────────────────────────────────────
-    // Bridges `QuadraView::dispatch_tick` to `AppLogic::tick` — see
-    // `TickFn`'s doc for what this closure does.
-    let tick: TickFn = {
-        let app = app.clone();
-        let backend = backend.clone();
-        Box::new(move || -> Reaction {
-            let mut backend_mut = backend.borrow_mut();
-            let mut app_mut = app.borrow_mut();
-            app_mut.tick(&mut *backend_mut)
-        })
-    };
+    let (paint, handle, tick) = app_closures(
+        app.clone(),
+        backend.clone(),
+        caret_visible.clone(),
+        caret_pause.clone(),
+    );
 
     // ── AppKit bootstrap ─────────────────────────────────────────
     let ns_app = NSApplication::sharedApplication(mtm);
@@ -2422,7 +2594,7 @@ fn bootstrap<A: AppLogic + 'static>(
     // come along with `NSWindowStyleMask::Titled`, which
     // `window_style_mask` still sets) but hide the native title text and
     // stop the titlebar drawing an opaque background, so an app-painted
-    // band in `AppShellLayout::title_bar_bounds` shows through instead of
+    // band in `ShellLayout::title_bar_bounds` shows through instead of
     // being double-drawn under it. Must run after `FullSizeContentView`
     // is already in `style` above — `setTitlebarAppearsTransparent` only
     // has an effect when that mask bit is set (see its doc).
@@ -2469,17 +2641,19 @@ fn bootstrap<A: AppLogic + 'static>(
     let dragged_types: Retained<NSArray<NSString>> = NSArray::from_slice(&[file_url_type]);
     view.registerForDraggedTypes(&dragged_types);
 
-    // Install the wake target `MacBackend::waker()` invokes
-    // (via `dispatch2::DispatchQueue::main().exec_async`) when a
-    // background thread delivers a `UiEvent::User` — schedule the same
-    // repaint request any other event's `Reaction::Redraw` would, so
-    // `poll_events` (drained from inside the `paint` closure above) gets
-    // a chance to observe the queued payload promptly instead of waiting
-    // for unrelated user input or a timer to trigger the next `drawRect:`.
+    // Install the wake target `MacBackend::waker()` invokes (via
+    // `dispatch2::DispatchQueue::main().exec_async`) when a background
+    // thread delivers a `UiEvent::User`, and that
+    // `MacBackend::redraw_kicker` hands to the native menu/tray action
+    // selectors. It drains the queue through `dispatch_queued_events`
+    // (see its doc), then requests the repaint any other event's
+    // `Reaction::Redraw` would.
     let view_for_wake = view.clone();
-    backend
-        .borrow()
-        .set_wake_callback(Rc::new(move || view_for_wake.request_redraw()), mtm);
+    let wake: Rc<dyn Fn()> = Rc::new(move || {
+        view_for_wake.dispatch_queued_events();
+        view_for_wake.request_redraw();
+    });
+    backend.borrow().set_wake_callback(wake, mtm);
 
     // Install the tick target `MacBackend::request_frame_in`'s
     // scheduled timer invokes once its delay elapses — mirrors the wake
@@ -2568,6 +2742,44 @@ fn bootstrap<A: AppLogic + 'static>(
         ns_app.activateIgnoringOtherApps(true);
     }
 
+    // `run`/`run_with` own the process end to end and return nothing a
+    // caller could later attach a control channel to — mirrors
+    // `tui::run`/`run_with`, which likewise never call
+    // `TuiRunner::attach_control`. `MacRunner::new_with` is the one path
+    // that threads a real slot through via `MacRunner::attach_control`.
+    let control_slot = ControlSlot::default();
+    #[cfg(feature = "control")]
+    let waker = backend.borrow().waker();
+
+    // Services whatever `control::ControlPort` a later
+    // `MacRunner::attach_control` call drops into `control_slot`, once
+    // per `MacRunner::run_one` iteration — see that call site and
+    // `ControlSlot`'s doc. `run_with`'s blocking loop builds this closure
+    // too (so `MacBootstrap`'s shape doesn't need a second, feature-gated
+    // version) but never calls it, since nothing can reach `control_slot`
+    // once `ns_app.run()` takes over.
+    #[cfg(feature = "control")]
+    let service_control: Rc<dyn Fn()> = {
+        let app = app.clone();
+        let backend = backend.clone();
+        let control_slot = control_slot.clone();
+        let view = view.clone();
+        Rc::new(move || {
+            let reaction = {
+                let port_guard = control_slot.port.borrow();
+                let Some(port) = port_guard.as_ref() else {
+                    return;
+                };
+                let mut backend_mut = backend.borrow_mut();
+                let mut app_mut = app.borrow_mut();
+                port.service(&mut *app_mut, &mut *backend_mut, control_dispatch)
+            };
+            view.apply_reaction(reaction);
+        })
+    };
+    #[cfg(not(feature = "control"))]
+    let service_control: Rc<dyn Fn()> = Rc::new(|| {});
+
     MacBootstrap {
         ns_app,
         _window: window,
@@ -2577,6 +2789,10 @@ fn bootstrap<A: AppLogic + 'static>(
         _blink_target,
         _blink_timer,
         window_closed,
+        control_slot,
+        #[cfg(feature = "control")]
+        waker,
+        service_control,
     }
 }
 
@@ -2691,6 +2907,27 @@ impl MacRunner {
         Self { _boot: boot }
     }
 
+    /// Attach a backend-neutral control channel (see [`crate::control`]'s
+    /// module doc) to this runner, returning the cloneable
+    /// [`ControlHandle`] a thread that does not own this event loop uses
+    /// to drive it — snapshot the current [`crate::A11yTree`], route an
+    /// assistive-technology-style action against it, or synthesize key
+    /// input through the same pipeline real keyboard input goes through
+    /// (see [`control_dispatch`]'s doc). Serviced once per
+    /// [`Self::step`]/[`Self::pump`] call, in [`Self::run_one`] — the
+    /// macOS counterpart of
+    /// [`crate::tui::run::TuiRunner::attach_control`]/
+    /// [`crate::gtk::run::GtkRunner::attach_control`]. Replaces any
+    /// previously attached channel — only the most recently attached one
+    /// is serviced.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    pub fn attach_control(&mut self) -> ControlHandle {
+        let (handle, port) = control::channel(self._boot.waker.clone());
+        *self._boot.control_slot.port.borrow_mut() = Some(port);
+        handle
+    }
+
     /// Whether the app's own window is still open — see the type-level
     /// doc's third and fourth paragraphs for why this reads a
     /// `windowWillClose:` latch scoped to the single window
@@ -2743,6 +2980,15 @@ impl MacRunner {
         if let Some(event) = event {
             self._boot.ns_app.sendEvent(&event);
         }
+
+        // Drain whatever a background thread queued via
+        // `Self::attach_control`'s `ControlHandle` since the last
+        // iteration — a no-op until something attaches. Runs before the
+        // `displayIfNeeded` sweep below so a `Reaction::Redraw` this
+        // produces (e.g. an `Act`-routed click) is painted in the same
+        // pass `step`/`pump` returns from, not deferred to the next call.
+        (self._boot.service_control)();
+
         self._boot.ns_app.updateWindows();
         self._boot._window.displayIfNeeded();
 
@@ -3828,5 +4074,89 @@ mod text_selection_dispatch_tests {
              there is no PRIMARY selection to paste, got {:?}",
             app.events
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counts every call the closures forward, so a test can prove a
+    /// contended call never reached the app.
+    #[derive(Default)]
+    struct CountingApp {
+        calls: Rc<Cell<usize>>,
+    }
+
+    impl AppLogic for CountingApp {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn Backend, _area: ()) {
+            self.calls.set(self.calls.get() + 1);
+        }
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            self.calls.set(self.calls.get() + 1);
+            Reaction::Redraw
+        }
+
+        fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
+            self.calls.set(self.calls.get() + 1);
+            Reaction::Redraw
+        }
+    }
+
+    type Fixture = (
+        Rc<RefCell<CountingApp>>,
+        Rc<RefCell<MacBackend>>,
+        (PaintFn, HandleFn, TickFn),
+    );
+
+    fn closures() -> Fixture {
+        let app = Rc::new(RefCell::new(CountingApp::default()));
+        let backend = Rc::new(RefCell::new(MacBackend::new()));
+        let (visible, pause) = {
+            let b = backend.borrow();
+            (b.caret_visible_handle(), b.caret_blink_pause_handle())
+        };
+        let trio = app_closures(app.clone(), backend.clone(), visible, pause);
+        (app, backend, trio)
+    }
+
+    /// vimcode#2206: `tick` showed an `NSAlert`, whose nested run loop
+    /// repainted the window while `tick` still held `backend` mutably —
+    /// `paint`'s `borrow_mut` panicked. Every closure must skip instead.
+    #[test]
+    fn closures_skip_while_backend_is_held_by_an_outer_tick() {
+        let (app, backend, (paint, handle, tick)) = closures();
+        let calls = app.borrow().calls.clone();
+        let _outer = backend.borrow_mut();
+
+        // The contended path returns before touching the context.
+        assert!(!paint(Viewport::default(), std::ptr::null_mut()));
+        assert_eq!(tick(), Reaction::Continue);
+        assert_eq!(handle(UiEvent::WindowClose), Reaction::Continue);
+        assert_eq!(calls.get(), 0, "no contended call may reach the app");
+    }
+
+    /// Same, with only `app` held — `backend` is free, so this proves the
+    /// closures don't take `backend` and then panic on `app`.
+    #[test]
+    fn closures_skip_while_app_is_held_by_an_outer_tick() {
+        let (app, _backend, (paint, handle, tick)) = closures();
+        let calls = app.borrow().calls.clone();
+        let _outer = app.borrow_mut();
+
+        assert!(!paint(Viewport::default(), std::ptr::null_mut()));
+        assert_eq!(tick(), Reaction::Continue);
+        assert_eq!(handle(UiEvent::WindowClose), Reaction::Continue);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn uncontended_tick_reaches_the_app() {
+        let (app, _backend, (_paint, _handle, tick)) = closures();
+        assert_eq!(tick(), Reaction::Redraw);
+        assert_eq!(app.borrow().calls.get(), 1);
     }
 }

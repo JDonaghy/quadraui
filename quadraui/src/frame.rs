@@ -2,41 +2,29 @@
 //!
 //! Apps build a [`ScreenLayout`] by pushing [`Surface`] entries in
 //! back-to-front z-order, then call [`ScreenLayout::draw`] to render
-//! everything and get back a [`FrameHitMap`] for click dispatch.
+//! everything. [`ScreenLayout::draw`]'s [`FrameHitMap`] return value and
+//! [`ScreenLayout::hit_map`] are both `#[deprecated]` — route
+//! [`Surface::Widget`] clicks through [`ScreenLayout::into_frame_tree`]
+//! and [`crate::frame_tree::FrameTree`] instead.
 //!
-//! Apps that already paint each surface at its natural call site
-//! can instead push the same [`Surface`] entries into a `ScreenLayout`
-//! purely for hit-testing and call [`ScreenLayout::hit_map`], which
-//! registers every zone without invoking any `backend.draw_*()` call.
+//! Apps that already paint each surface at its natural call site can
+//! instead push the same [`Surface`] entries into a `ScreenLayout` purely
+//! for hit-testing and call the deprecated [`ScreenLayout::hit_map`],
+//! which registers every zone without painting anything.
 //!
 //! `ScreenLayout::tab_stops` derives Tab order from the same pushed
-//! surfaces, and `ScreenLayout::tree_frame` (see its own doc) is an
-//! in-progress, not-yet-consumed handle-based alternative to
-//! re-walking every pushed `Surface::Tree` each frame.
+//! surfaces.
 //!
-//! ## `Surface` vs. calling `Backend::draw_*` directly
+//! ## `Surface` vs. calling `draw_dyn` directly
 //!
 //! `ScreenLayout` + [`Surface`] is the **canonical path for a consumer
-//! assembling a top-level screen out of multiple primitives**: pushing
-//! `Surface` entries and calling [`ScreenLayout::draw`] routes both
-//! backends through the same call site, so they cannot each paint the
-//! identical primitive a different way. `Backend::draw_<name>` remains
-//! public, low-level API — `ScreenLayout::draw` calls it internally,
-//! and rasteriser tests / compose helpers call it directly by design.
-//! See `quadraui/docs/decisions/DECISIONS.md` D-006 for the full
-//! decision and `quadraui/docs/PRIMITIVE_RULES.md` "One primitive,
-//! one canonical paint path" for the authoring rule this implies for
-//! new primitives.
-//!
-//! ## `Surface` coverage
-//!
-//! Every primitive that has a `Backend::draw_*` method has a matching
-//! [`Surface`] variant (`Board`, `CommandCenter`, `DiffView`,
-//! `DropOverlay`, `Image`, `MessageList`, `Minimap`, `PipelineView`,
-//! `Progress`, `SidebarPanel`, `Spinner`, `SplitTree`, `TextInput`,
-//! `Toolbar` included). `Backend::draw_<name>` stays reachable directly
-//! for the reasons above; there is no primitive that is categorically
-//! unreachable through the declarative path.
+//! assembling a top-level screen out of multiple widgets**: pushing
+//! `Surface` entries and calling [`ScreenLayout::draw`] routes every
+//! backend through the same call site, so they cannot each paint the
+//! identical widget a different way. Every [`Surface::Widget`] paints
+//! with [`crate::backend::DrawsPrimitives::draw_dyn`], which stays public
+//! for a host that paints one widget at its own call site; there is no
+//! widget that is unreachable through the declarative path.
 //!
 //! ## `FrameHitMap` is serializable; [`OwnedFrame`] is the owned `Frame`
 //!
@@ -58,8 +46,8 @@
 //! data readable and round-trippable instead of only probeable via
 //! [`FrameHitMap::hit_test`].
 //!
-//! A `FrameZone` alone is a bare tag (e.g. `FrameZone::Tree { idx: 3
-//! }`) plus a frame-local surface index: it carries no primitive
+//! A `FrameZone` alone is a bare tag (e.g. `FrameZone::Widget { idx: 3,
+//! id: None }`) plus a frame-local surface index: it carries no primitive
 //! content, no accessibility role, no label, no value, and cannot by
 //! itself feed an AccessKit `TreeUpdate` node, be re-painted by a web
 //! backend, or replay a frame. [`OwnedFrame`] is the `serde`-capable
@@ -79,13 +67,37 @@
 //! That `serde` capability is the whole reason both types exist:
 //! [`Surface`] is owned-but-not-serde and takes any primitive quadraui
 //! can paint, while [`OwnedFrame`] is the serializable snapshot and is
-//! therefore limited to primitives that are themselves `serde`-capable.
-//! [`DropOverlay`] and [`FindReplacePanel`] are not, which is why
-//! [`OwnedContent`] has the contentless
-//! [`OwnedContent::DropOverlay`]/[`OwnedContent::FindReplace`]
-//! fallbacks (and [`OwnedContent::Opaque`] as the generic one). Reach
+//! therefore limited to primitives that are themselves `serde`-capable;
+//! [`OwnedContent::Opaque`] is its contentless fallback. Reach
 //! for `Surface`/`ScreenLayout` to describe and paint a frame; reach
 //! for `OwnedFrame` when that description has to be serialized.
+//!
+//! ## Live-frame capture for accessibility
+//!
+//! [`crate::testing::a11y::A11yScenario`] builds an [`OwnedFrame`]
+//! straight from a test's own [`ScreenLayout`], with no backend
+//! involved. A live runner has no such scenario to ask — it only ever
+//! calls [`ScreenLayout::draw`] (or [`OwnedFrame::draw`]) against a real
+//! [`Backend`]. Both of those methods, right after painting, ask the
+//! backend for its [`FrameCapture`] slot via [`Backend::frame_capture`]
+//! and, when [`FrameCapture::is_enabled`] says so, record the just-drawn
+//! [`OwnedFrame`] in it — so [`Backend::last_frame`] can answer with
+//! whatever the app actually had on screen. Capture is opt-in via
+//! [`FrameCapture::set_enabled`] (or [`set_frame_capture`]) and costs
+//! nothing when left off (the default): the check is one virtual call
+//! and a `bool`, not a clone of every surface.
+//!
+//! A backend joins in by owning one [`FrameCapture`] field and returning
+//! `Some(&mut …)` from [`Backend::frame_capture`] plus its
+//! [`FrameCapture::last_frame`] from [`Backend::last_frame`]; both trait
+//! methods default to `None`, so a backend that hasn't opted in reports
+//! no frames rather than wrong ones.
+//!
+//! This only works through the canonical [`ScreenLayout`] path (D-006,
+//! `docs/decisions/DECISIONS.md`) — an app that calls `backend.draw_*`
+//! methods directly, bypassing `ScreenLayout`/`OwnedFrame`, never
+//! populates `last_frame`, so it stays invisible to an accessibility
+//! tree or an MCP agent built on top of one.
 
 //! ## Presence gating + the paint/hit-test order invariant
 //!
@@ -164,25 +176,24 @@
 //! assert!(check_frame_order(&[Rung::Palette, Rung::Editor]).is_err());
 //! ```
 
-use std::collections::{HashMap, HashSet};
-
-use crate::descriptor_store::{DescriptorStore, Handle};
+use crate::backend::DrawsPrimitives;
 use crate::event::Rect;
+use crate::primitive::DynWidget;
 use crate::primitives::activity_bar::ActivityBar;
 use crate::primitives::board::BoardModel;
+use crate::primitives::button::Button;
 use crate::primitives::canvas::Canvas;
+use crate::primitives::cell_grid::CellGrid;
 use crate::primitives::chart::Chart;
 use crate::primitives::command_center::CommandCenter;
 use crate::primitives::command_line::CommandLine;
-use crate::primitives::completions::{Completions, CompletionsLayout};
-use crate::primitives::context_menu::{ContextMenu, ContextMenuLayout};
+use crate::primitives::completions::Completions;
+use crate::primitives::context_menu::ContextMenu;
 use crate::primitives::data_table::DataTable;
-use crate::primitives::dialog::{Dialog, DialogLayout};
+use crate::primitives::dialog::Dialog;
 use crate::primitives::diff_view::DiffView;
-use crate::primitives::drop_zone::DropOverlay;
 use crate::primitives::editor::Editor;
-use crate::primitives::find_replace::FindReplacePanel;
-use crate::primitives::float::{Float, FloatLayout};
+use crate::primitives::float::Float;
 use crate::primitives::form::Form;
 use crate::primitives::image::Image;
 use crate::primitives::list::ListView;
@@ -191,26 +202,25 @@ use crate::primitives::message_list::MessageList;
 use crate::primitives::minimap::Minimap;
 use crate::primitives::multi_section_view::MultiSectionView;
 use crate::primitives::palette::Palette;
-// `Panel` is `#[deprecated]` (use `SidebarPanel` + `Toolbar` instead);
-// `Surface::Panel`/`OwnedContent::Panel` are this type's own plumbing.
-#[allow(deprecated)]
-use crate::primitives::panel::Panel;
 use crate::primitives::pipeline_view::PipelineView;
 use crate::primitives::progress::ProgressBar;
-use crate::primitives::rich_text_popup::{RichTextPopup, RichTextPopupLayout};
+use crate::primitives::radio_group::RadioGroup;
+use crate::primitives::rich_text_popup::RichTextPopup;
 use crate::primitives::scrollbar::Scrollbar;
 use crate::primitives::sidebar_panel::SidebarPanel;
 use crate::primitives::spinner::Spinner;
 use crate::primitives::split::Split;
 use crate::primitives::split_tree::SplitTree;
 use crate::primitives::status_bar::StatusBar;
+use crate::primitives::switch::Switch;
 use crate::primitives::tab_bar::TabBar;
 use crate::primitives::terminal::Terminal;
 use crate::primitives::text_display::TextDisplay;
+use crate::primitives::text_field::TextField;
 use crate::primitives::text_input::TextInput;
 use crate::primitives::toast::ToastOverlay;
 use crate::primitives::toolbar::Toolbar;
-use crate::primitives::tooltip::{Tooltip, TooltipLayout};
+use crate::primitives::tooltip::Tooltip;
 use crate::primitives::tree::TreeView;
 use crate::types::WidgetId;
 use crate::Backend;
@@ -220,213 +230,29 @@ use crate::Backend;
 /// sequentially and the resulting [`FrameHitMap`] checks the
 /// highest-z surface first.
 ///
-/// `#[non_exhaustive]`: a new primitive adds a new variant here, and
-/// per CLAUDE.md's *Downstream consumers* rule 2, a variant addition
-/// should be additive rather than a potential downstream `E0004`.
-/// Verified safe to add today: neither `coord-tui` nor `vimcode`
-/// exhaustively matches `Surface` without a wildcard arm (grep in the
-/// PR body).
+/// Exactly two variants: every widget is a [`Surface::Widget`], painted
+/// through its `Primitive` impl, and [`Surface::Opaque`] holds a slot that
+/// paints nothing. A new widget implements `Primitive`; it never adds a
+/// variant here.
 #[allow(clippy::large_enum_variant)]
 #[non_exhaustive]
 pub enum Surface {
-    Editor {
+    /// Any type-erased [`DynWidget`] — paints through
+    /// [`crate::backend::DrawsPrimitives::draw_dyn`] rather than a
+    /// bespoke `Backend::draw_*` method, on every backend including a
+    /// zero-feature build. [`crate::primitives::cell_grid::CellGrid`]
+    /// paints this way (it has no bespoke `Backend::draw_cell_grid`
+    /// method at all), and any future widget built against
+    /// [`crate::interactive::Interactive`] gets this variant for free via
+    /// [`DynWidget`]'s blanket impl, with no new `Surface` variant of its
+    /// own.
+    Widget {
         rect: Rect,
-        editor: Editor,
+        widget: Box<dyn DynWidget>,
     },
-    TabBar {
-        rect: Rect,
-        bar: TabBar,
-        hovered_close: Option<usize>,
-    },
-    StatusBar {
-        rect: Rect,
-        bar: StatusBar,
-        hovered: Option<WidgetId>,
-        pressed: Option<WidgetId>,
-    },
-    ActivityBar {
-        rect: Rect,
-        bar: ActivityBar,
-        hovered: Option<usize>,
-    },
-    CommandLine {
-        rect: Rect,
-        cmd: CommandLine,
-    },
-    Terminal {
-        rect: Rect,
-        term: Terminal,
-    },
-    TextDisplay {
-        rect: Rect,
-        td: TextDisplay,
-    },
-    MultiSectionView {
-        rect: Rect,
-        view: MultiSectionView,
-    },
-    Tree {
-        rect: Rect,
-        tree: TreeView,
-    },
-    List {
-        rect: Rect,
-        list: ListView,
-    },
-    Form {
-        rect: Rect,
-        form: Form,
-    },
-    MenuBar {
-        rect: Rect,
-        bar: MenuBar,
-    },
-    Split {
-        rect: Rect,
-        split: Split,
-    },
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this variant is its own plumbing.
-    Panel {
-        rect: Rect,
-        panel: Panel,
-    },
-    Scrollbar {
-        rect: Rect,
-        sb: Scrollbar,
-    },
-    Palette {
-        rect: Rect,
-        palette: Palette,
-    },
-    Tooltip {
-        tooltip: Tooltip,
-        layout: TooltipLayout,
-    },
-    ContextMenu {
-        menu: ContextMenu,
-        layout: ContextMenuLayout,
-    },
-    Dialog {
-        dialog: Dialog,
-        layout: DialogLayout,
-    },
-    /// Like `Tooltip`/`ContextMenu`/`Dialog` above, carries its own
-    /// resolved `layout` rather than a plain `rect` — `Float`
-    /// is an overlay-with-caller-anchor primitive, so there's no bare
-    /// `rect` the host would otherwise have on hand.
-    Float {
-        float: Float,
-        layout: FloatLayout,
-    },
-    Completions {
-        completions: Completions,
-        layout: CompletionsLayout,
-    },
-    FindReplace {
-        rect: Rect,
-        panel: FindReplacePanel,
-    },
-    RichTextPopup {
-        popup: RichTextPopup,
-        layout: RichTextPopupLayout,
-    },
-    Toast {
-        rect: Rect,
-        stack: ToastOverlay,
-    },
-    DataTable {
-        rect: Rect,
-        table: DataTable,
-        hovered: Option<usize>,
-    },
-    Chart {
-        rect: Rect,
-        chart: Chart,
-        hovered_point: Option<(usize, usize)>,
-        crosshair_x: Option<f64>,
-    },
-    /// App-defined escape-hatch drawing: a declarative list of
-    /// [`crate::primitives::canvas::DrawOp`]s painted in order. See
-    /// [`Canvas`]'s module doc for the coordinate frame and the
-    /// per-backend degrade table.
-    Canvas {
-        rect: Rect,
-        canvas: Canvas,
-    },
-    Board {
-        rect: Rect,
-        model: BoardModel,
-    },
-    CommandCenter {
-        rect: Rect,
-        cc: CommandCenter,
-    },
-    DiffView {
-        rect: Rect,
-        view: DiffView,
-    },
-    /// Tab-drag highlight overlay. Unlike every other
-    /// transient-overlay variant above (`Tooltip`, `ContextMenu`,
-    /// `Dialog`, `Completions`, `RichTextPopup`), there is no `rect`
-    /// or `*Layout.bounds` to carry — [`DropOverlay::bounds`] derives
-    /// the zone rect from `overlay` itself.
-    DropOverlay {
-        overlay: DropOverlay,
-    },
-    Image {
-        rect: Rect,
-        image: Image,
-    },
-    MessageList {
-        rect: Rect,
-        list: MessageList,
-    },
-    Minimap {
-        rect: Rect,
-        minimap: Minimap,
-    },
-    PipelineView {
-        rect: Rect,
-        view: PipelineView,
-    },
-    Progress {
-        rect: Rect,
-        bar: ProgressBar,
-    },
-    /// Mirrors [`Surface::StatusBar`]'s `hovered`/`pressed` shape: a
-    /// `Surface` carries the two optional ids rather than a whole
-    /// [`crate::interaction::InteractionState`], and
-    /// [`ScreenLayout::draw`] builds the `WidgetId`-keyed store from
-    /// them at the call boundary.
-    SidebarPanel {
-        rect: Rect,
-        panel: SidebarPanel,
-        hovered: Option<WidgetId>,
-        pressed: Option<WidgetId>,
-    },
-    Spinner {
-        rect: Rect,
-        spinner: Spinner,
-    },
-    /// Structural chrome, like [`Surface::Split`] — a divider set with
-    /// no independent focusable identity, so excluded from
-    /// [`ScreenLayout::tab_stops`].
-    SplitTree {
-        rect: Rect,
-        tree: SplitTree,
-    },
-    TextInput {
-        rect: Rect,
-        ti: TextInput,
-    },
-    /// See [`Surface::SidebarPanel`]'s doc for why `hovered`/`pressed`
-    /// are a pair of optional ids rather than an `InteractionState`.
-    Toolbar {
-        rect: Rect,
-        bar: Toolbar,
-        hovered: Option<WidgetId>,
-        pressed: Option<WidgetId>,
-    },
+    /// A rect with a z-order slot and a hit zone but no paint: what a captured
+    /// frame replays for content that captured as `OwnedContent::Opaque`.
+    Opaque { rect: Rect },
 }
 
 /// Identifies which surface zone a point landed in.
@@ -447,56 +273,22 @@ pub enum Surface {
 /// `idx` it is handed actually corresponds to anything on the
 /// receiving end.
 ///
-/// `#[non_exhaustive]` for the same reason as [`Surface`]: a new
-/// `Surface` variant implies a new `FrameZone` twin, and that pairing
-/// should stay additive downstream. Verified safe today: neither
-/// `coord-tui` nor `vimcode` exhaustively matches `FrameZone` without
-/// a wildcard arm (vimcode's one match, `click.rs:331-355`, ends in
-/// `_ => {}`; grep in the PR body).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
+#[deprecated(
+    since = "0.12.0",
+    note = "use `crate::frame_tree::FrameTree` (via `ScreenLayout::into_frame_tree`/`AppLogic::frame_tree`) for click/hit-test routing instead"
+)]
 pub enum FrameZone {
-    Editor { idx: usize },
-    TabBar { idx: usize },
-    StatusBar { idx: usize },
-    ActivityBar { idx: usize },
-    CommandLine { idx: usize },
-    Terminal { idx: usize },
-    TextDisplay { idx: usize },
-    MultiSectionView { idx: usize },
-    Tree { idx: usize },
-    List { idx: usize },
-    Form { idx: usize },
-    MenuBar { idx: usize },
-    Split { idx: usize },
-    Panel { idx: usize },
-    Scrollbar { idx: usize },
-    Palette { idx: usize },
-    Tooltip { idx: usize },
-    ContextMenu { idx: usize },
-    Dialog { idx: usize },
-    Float { idx: usize },
-    Completions { idx: usize },
-    FindReplace { idx: usize },
-    RichTextPopup { idx: usize },
-    Toast { idx: usize },
-    DataTable { idx: usize },
-    Chart { idx: usize },
-    Canvas { idx: usize },
-    Board { idx: usize },
-    CommandCenter { idx: usize },
-    DiffView { idx: usize },
-    DropOverlay { idx: usize },
-    Image { idx: usize },
-    MessageList { idx: usize },
-    Minimap { idx: usize },
-    PipelineView { idx: usize },
-    Progress { idx: usize },
-    SidebarPanel { idx: usize },
-    Spinner { idx: usize },
-    SplitTree { idx: usize },
-    TextInput { idx: usize },
-    Toolbar { idx: usize },
+    /// The zone for a [`Surface::Widget`] — carries the widget's own id
+    /// (from [`DynWidget::id`]), since there is no per-variant field name
+    /// (`grid.id`, `bar.id`, ...) for a caller to read it off `Surface`
+    /// itself the way every other variant's id-bearing field still
+    /// allows.
+    Widget {
+        idx: usize,
+        id: Option<WidgetId>,
+    },
     Empty,
 }
 
@@ -515,10 +307,16 @@ pub enum FrameZone {
 /// for a receiver on the other end of a wire, and for what is still
 /// missing.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[deprecated(
+    since = "0.12.0",
+    note = "use `crate::frame_tree::FrameTree` (via `ScreenLayout::into_frame_tree`/`AppLogic::frame_tree`) for click/hit-test routing instead"
+)]
+#[allow(deprecated)]
 pub struct FrameHitMap {
     zones: Vec<(Rect, FrameZone)>,
 }
 
+#[allow(deprecated)]
 impl FrameHitMap {
     fn new() -> Self {
         Self::default()
@@ -582,16 +380,12 @@ impl FrameHitMap {
 /// z-order, then call [`Self::draw`] to render and get a hit map.
 pub struct ScreenLayout {
     surfaces: Vec<Surface>,
-    tree_store: DescriptorStore<TreeView>,
-    tree_handles: HashMap<WidgetId, Handle<TreeView>>,
 }
 
 impl ScreenLayout {
     pub fn new() -> Self {
         Self {
             surfaces: Vec::new(),
-            tree_store: DescriptorStore::new(),
-            tree_handles: HashMap::new(),
         }
     }
 
@@ -613,87 +407,6 @@ impl ScreenLayout {
         &mut self.surfaces
     }
 
-    /// Geometry for every pushed [`Surface::Tree`] as `(Handle, Rect)`
-    /// pairs instead of cloning each tree's rows into the returned
-    /// `Vec`.
-    ///
-    /// Each tree is kept in an internal [`DescriptorStore`] keyed by its
-    /// [`WidgetId`]. A tree whose id was already seen — e.g. the same
-    /// logical tree replaced in place via [`Self::surfaces_mut`] on a
-    /// *retained* `ScreenLayout` — reuses its existing [`Handle`] and
-    /// store slot rather than being removed and re-inserted. An id that
-    /// stops being pushed (the surface was replaced with a different
-    /// id, or dropped) has its handle and store slot evicted by this
-    /// same call, so a retained layout's store stays bounded by the
-    /// number of tree ids pushed *this* frame, not by how many have
-    /// ever been pushed.
-    ///
-    /// This only pays off for a `ScreenLayout` an app keeps across
-    /// frames and mutates via [`Self::surfaces_mut`]; a fresh
-    /// `ScreenLayout::new()` built every frame (every in-repo example
-    /// and the `templates/app` scaffold do this today) still inserts —
-    /// and clones — every tree from an empty store each call. And even
-    /// on a retained layout, this still compares the *whole* tree
-    /// (`PartialEq` over every row) to decide whether to skip the
-    /// clone, so a changed tree costs a full compare-then-clone rather
-    /// than the zero-diff in-place [`DescriptorStore::update`] the
-    /// store is designed around — a caller that wants that property
-    /// has to mutate through the returned [`Handle`] itself instead of
-    /// calling this on a freshly diffed `Surface::Tree`.
-    ///
-    /// Pushing two [`Surface::Tree`] entries with the same
-    /// [`WidgetId`] is not rejected, but only the last one survives in
-    /// the store: both resolve to the same [`Handle`], so the earlier
-    /// tree's content is overwritten by the later one before either is
-    /// returned.
-    ///
-    /// This leaves [`Self::draw`], [`Self::hit_map`] and
-    /// [`Self::tab_stops`] untouched; they still paint and hit-test
-    /// directly off [`Self::surfaces`]. No in-crate caller consumes
-    /// this yet — `draw`/`hit_map`/`tab_stops`/[`OwnedFrame`] still
-    /// read [`Self::surfaces`] directly — so treat this as an early,
-    /// additive building block rather than a finished migration.
-    pub fn tree_frame(&mut self) -> Vec<(Handle<TreeView>, Rect)> {
-        let mut frame = Vec::new();
-        let mut seen = HashSet::new();
-        for surface in &self.surfaces {
-            if let Surface::Tree { rect, tree } = surface {
-                seen.insert(tree.id);
-                let handle = match self.tree_handles.get(&tree.id) {
-                    Some(&handle) => {
-                        if self.tree_store.get(handle) != Some(tree) {
-                            self.tree_store.update(handle, |slot| *slot = tree.clone());
-                        }
-                        handle
-                    }
-                    None => {
-                        let handle = self.tree_store.insert(tree.clone());
-                        self.tree_handles.insert(tree.id, handle);
-                        handle
-                    }
-                };
-                frame.push((handle, *rect));
-            }
-        }
-
-        // Evict any id that was tracked before but wasn't pushed this
-        // call, so a replaced or removed `Surface::Tree` doesn't keep
-        // its old slot (and clone) alive forever.
-        let stale: Vec<WidgetId> = self
-            .tree_handles
-            .keys()
-            .filter(|id| !seen.contains(*id))
-            .copied()
-            .collect();
-        for id in stale {
-            if let Some(handle) = self.tree_handles.remove(&id) {
-                self.tree_store.remove(handle);
-            }
-        }
-
-        frame
-    }
-
     /// Render all surfaces via `backend` in z-order and return a
     /// [`FrameHitMap`] for unified click dispatch. Each surface's
     /// bounding rect is registered as a hit zone; apps then use
@@ -703,180 +416,31 @@ impl ScreenLayout {
     /// (e.g. at their natural call sites across an existing paint
     /// pass) purely to recover a hit map, use [`Self::hit_map`]
     /// instead — it skips every `backend.draw_*()` call.
+    ///
+    /// After painting, records an [`OwnedFrame`] of `self` in `backend`'s
+    /// [`FrameCapture`] slot when that slot exists and is enabled — see
+    /// the module doc's "Live-frame capture for accessibility" section.
+    ///
+    /// The returned [`FrameHitMap`] is deprecated; route [`Surface::Widget`]
+    /// clicks through [`Self::into_frame_tree`] instead and ignore this
+    /// return value for every other surface.
+    #[allow(deprecated)]
     pub fn draw(&self, backend: &mut dyn Backend) -> FrameHitMap {
         let mut hit_map = FrameHitMap::new();
 
         for (idx, surface) in self.surfaces.iter().enumerate() {
             match surface {
-                Surface::Editor { rect, editor } => {
-                    backend.draw_editor(*rect, editor);
+                Surface::Widget { rect, widget } => {
+                    draw_widget(backend, *rect, widget.as_ref());
                 }
-                Surface::TabBar {
-                    rect,
-                    bar,
-                    hovered_close,
-                } => {
-                    backend.draw_tab_bar(*rect, bar, *hovered_close);
-                }
-                Surface::StatusBar {
-                    rect,
-                    bar,
-                    hovered,
-                    pressed,
-                } => {
-                    // `Surface::StatusBar` carries the two optional
-                    // ids; the trait wants the `WidgetId`-keyed
-                    // hover/pressed store, so build one from them here
-                    // at the call boundary.
-                    let interaction =
-                        crate::interaction::InteractionState::from_parts(*hovered, *pressed);
-                    backend.draw_status_bar_interactive(*rect, bar, &interaction);
-                }
-                Surface::ActivityBar { rect, bar, hovered } => {
-                    backend.draw_activity_bar(*rect, bar, *hovered);
-                }
-                Surface::CommandLine { rect, cmd } => {
-                    backend.draw_command_line(*rect, cmd);
-                }
-                Surface::Terminal { rect, term } => {
-                    backend.draw_terminal(*rect, term);
-                }
-                Surface::TextDisplay { rect, td } => {
-                    backend.draw_text_display(*rect, td);
-                }
-                Surface::MultiSectionView { rect, view } => {
-                    backend.draw_multi_section_view(*rect, view);
-                }
-                Surface::Tree { rect, tree } => {
-                    backend.draw_tree(*rect, tree);
-                }
-                Surface::List { rect, list } => {
-                    backend.draw_list(*rect, list);
-                }
-                Surface::Form { rect, form } => {
-                    backend.draw_form(*rect, form);
-                }
-                Surface::MenuBar { rect, bar } => {
-                    backend.draw_menu_bar(*rect, bar);
-                }
-                Surface::Split { rect, split } => {
-                    backend.draw_split(*rect, split);
-                }
-                Surface::Panel { rect, panel } => {
-                    backend.draw_panel(*rect, panel);
-                }
-                Surface::Scrollbar { rect, sb } => {
-                    backend.draw_scrollbar(*rect, sb);
-                }
-                Surface::Palette { rect, palette } => {
-                    backend.draw_palette(*rect, palette);
-                }
-                Surface::Tooltip { tooltip, layout } => {
-                    backend.draw_tooltip(tooltip, layout);
-                }
-                Surface::ContextMenu { menu, layout } => {
-                    backend.draw_context_menu(menu, layout);
-                }
-                Surface::Dialog { dialog, layout } => {
-                    backend.draw_dialog(dialog, layout);
-                }
-                Surface::Float { float, layout } => {
-                    backend.draw_float(float, layout);
-                }
-                Surface::Completions {
-                    completions,
-                    layout,
-                } => {
-                    backend.draw_completions(completions, layout);
-                }
-                Surface::FindReplace { rect, panel } => {
-                    backend.draw_find_replace(*rect, panel);
-                }
-                Surface::RichTextPopup { popup, layout } => {
-                    backend.draw_rich_text_popup(popup, layout);
-                }
-                Surface::Toast { rect, stack } => {
-                    backend.draw_toast_overlay(*rect, stack);
-                }
-                Surface::DataTable {
-                    rect,
-                    table,
-                    hovered,
-                } => {
-                    backend.draw_data_table(*rect, table, *hovered);
-                }
-                Surface::Chart {
-                    rect,
-                    chart,
-                    hovered_point,
-                    crosshair_x,
-                } => {
-                    backend.draw_chart(*rect, chart, *hovered_point, *crosshair_x);
-                }
-                Surface::Canvas { rect, canvas } => {
-                    backend.draw_canvas(*rect, canvas);
-                }
-                Surface::Board { rect, model } => {
-                    backend.draw_board(*rect, model);
-                }
-                Surface::CommandCenter { rect, cc } => {
-                    backend.draw_command_center(*rect, cc);
-                }
-                Surface::DiffView { rect, view } => {
-                    backend.draw_diff_view(*rect, view);
-                }
-                Surface::DropOverlay { overlay } => {
-                    backend.draw_drop_overlay(overlay);
-                }
-                Surface::Image { rect, image } => {
-                    backend.draw_image(*rect, image);
-                }
-                Surface::MessageList { rect, list } => {
-                    backend.draw_message_list(*rect, list);
-                }
-                Surface::Minimap { rect, minimap } => {
-                    backend.draw_minimap(*rect, minimap);
-                }
-                Surface::PipelineView { rect, view } => {
-                    backend.draw_pipeline_view(*rect, view);
-                }
-                Surface::Progress { rect, bar } => {
-                    backend.draw_progress(*rect, bar);
-                }
-                Surface::SidebarPanel {
-                    rect,
-                    panel,
-                    hovered,
-                    pressed,
-                } => {
-                    let interaction =
-                        crate::interaction::InteractionState::from_parts(*hovered, *pressed);
-                    backend.draw_sidebar_panel_interactive(*rect, panel, &interaction);
-                }
-                Surface::Spinner { rect, spinner } => {
-                    backend.draw_spinner(*rect, spinner);
-                }
-                Surface::SplitTree { rect, tree } => {
-                    backend.draw_split_tree(*rect, tree);
-                }
-                Surface::TextInput { rect, ti } => {
-                    backend.draw_text_input(*rect, ti);
-                }
-                Surface::Toolbar {
-                    rect,
-                    bar,
-                    hovered,
-                    pressed,
-                } => {
-                    let interaction =
-                        crate::interaction::InteractionState::from_parts(*hovered, *pressed);
-                    backend.draw_toolbar_interactive(*rect, bar, &interaction);
-                }
+                Surface::Opaque { .. } => {}
             }
 
             let (rect, zone) = Self::zone_for(idx, surface);
             hit_map.push(rect, zone);
         }
+
+        record_captured_frame(backend, || OwnedFrame::from_layout(self));
 
         hit_map
     }
@@ -887,6 +451,11 @@ impl ScreenLayout {
     /// only need the hit-test result — pushing surfaces here re-invokes
     /// no rendering, so it's safe to build this after (or interleaved
     /// with) the app's real paint sequencing.
+    #[deprecated(
+        since = "0.12.0",
+        note = "use `Self::into_frame_tree` for `Surface::Widget` click/hit-test routing instead"
+    )]
+    #[allow(deprecated)]
     pub fn hit_map(&self) -> FrameHitMap {
         let mut hit_map = FrameHitMap::new();
 
@@ -900,87 +469,29 @@ impl ScreenLayout {
 
     /// Tab order for this frame, as `(WidgetId, Rect)` pairs in reading
     /// order (top-to-bottom, then left-to-right by rect origin) — the
-    /// shared source of truth [`crate::focus::FocusManager::sync_tab_order`]
+    /// shared source of truth [`crate::focus::FocusTree::sync_tab_order`]
     /// cycles through. An app that builds its screen via
     /// `ScreenLayout` hands this straight to
-    /// [`crate::runner::AppLogic::tab_stops`]; see that method's doc for
+    /// [`crate::runner::AppLogic::extra_tab_stops`]; see that method's doc for
     /// the opt-in contract.
     ///
-    /// Only surfaces that carry both a plain `rect` and an owning
-    /// [`WidgetId`] participate. Excluded, deliberately:
-    /// - Transient overlays (`Tooltip`, `ContextMenu`, `Dialog`,
-    ///   `Float`, `Completions`, `RichTextPopup`, `FindReplace`,
-    ///   `Toast`, `DropOverlay`) — these already own their own internal
-    ///   focus/dismiss handling while open, and being modal, nothing
-    ///   behind them should be Tab-reachable anyway. `Float` in
-    ///   particular already has its own, finer-grained focus story —
-    ///   [`crate::ModalStack::top_focusable`] — rather than
-    ///   participating in `Tab`/`Shift+Tab` cycling.
-    /// - Structural chrome (`Split`, `Scrollbar`, `SplitTree`) —
-    ///   containers/controls with no independent focusable identity of
-    ///   their own.
-    /// - `Image`, `Spinner` and `Canvas` — purely decorative, never
-    ///   focusable, regardless of the "carries a `rect` plus an owning
-    ///   `WidgetId`" rule: a consumer that adopts them would otherwise
-    ///   get dead stops in its Tab order. `Canvas`'s own hit-test
-    ///   ([`crate::primitives::canvas::CanvasHit`]) only ever answers
-    ///   "inside"/"outside" of its bounds — it has no activation
-    ///   affordance to reach by keyboard.
-    /// - `Progress` **unless** `ProgressBar::cancellable` is set — a
-    ///   bare progress readout has nothing to activate, but a
-    ///   cancellable one has a real affordance ([`ProgressBarHit::Cancel`])
-    ///   worth reaching by keyboard. `Minimap` stays included even
-    ///   though it is also mostly visual, because it is click-to-scroll
-    ///   and so has a real interaction to land on.
+    /// Each [`Surface::Widget`] contributes what its
+    /// [`DynWidget::focus`] declares; see [`Self::widget_tab_stops`].
     pub fn tab_stops(&self) -> Vec<(WidgetId, Rect)> {
-        let mut stops: Vec<(WidgetId, Rect)> = self
-            .surfaces
-            .iter()
-            .filter_map(|s| match s {
-                Surface::Editor { rect, editor } => Some((editor.id, *rect)),
-                Surface::TabBar { rect, bar, .. } => Some((bar.id, *rect)),
-                Surface::StatusBar { rect, bar, .. } => Some((bar.id, *rect)),
-                Surface::ActivityBar { rect, bar, .. } => Some((bar.id, *rect)),
-                Surface::CommandLine { rect, cmd } => Some((cmd.id, *rect)),
-                Surface::Terminal { rect, term } => Some((term.id, *rect)),
-                Surface::TextDisplay { rect, td } => Some((td.id, *rect)),
-                Surface::MultiSectionView { rect, view } => Some((view.id, *rect)),
-                Surface::Tree { rect, tree } => Some((tree.id, *rect)),
-                Surface::List { rect, list } => Some((list.id, *rect)),
-                Surface::Form { rect, form } => Some((form.id, *rect)),
-                Surface::MenuBar { rect, bar } => Some((bar.id, *rect)),
-                #[allow(deprecated)] // `Panel` is `#[deprecated]`.
-                Surface::Panel { rect, panel } => Some((panel.id, *rect)),
-                Surface::Palette { rect, palette } => Some((palette.id, *rect)),
-                Surface::DataTable { rect, table, .. } => Some((table.id, *rect)),
-                Surface::Chart { rect, chart, .. } => Some((chart.id, *rect)),
-                Surface::Board { rect, model } => Some((model.id, *rect)),
-                Surface::CommandCenter { rect, cc } => Some((cc.id, *rect)),
-                Surface::DiffView { rect, view } => Some((view.id, *rect)),
-                Surface::MessageList { rect, list } => Some((list.id, *rect)),
-                Surface::Minimap { rect, minimap } => Some((minimap.id, *rect)),
-                Surface::PipelineView { rect, view } => Some((view.id, *rect)),
-                Surface::Progress { rect, bar } if bar.cancellable => Some((bar.id, *rect)),
-                Surface::SidebarPanel { rect, panel, .. } => Some((panel.id, *rect)),
-                Surface::TextInput { rect, ti } => Some((ti.id, *rect)),
-                Surface::Toolbar { rect, bar, .. } => Some((bar.id, *rect)),
-                Surface::Image { .. }
-                | Surface::Spinner { .. }
-                | Surface::Canvas { .. }
-                | Surface::Progress { .. }
-                | Surface::Split { .. }
-                | Surface::Scrollbar { .. }
-                | Surface::Tooltip { .. }
-                | Surface::ContextMenu { .. }
-                | Surface::Dialog { .. }
-                | Surface::Float { .. }
-                | Surface::Completions { .. }
-                | Surface::FindReplace { .. }
-                | Surface::RichTextPopup { .. }
-                | Surface::DropOverlay { .. }
-                | Surface::SplitTree { .. }
-                | Surface::Toast { .. } => None,
-            })
+        Self::tab_stops_of(self.surfaces.iter().filter_map(|s| match s {
+            Surface::Widget { rect, widget } => Some((*rect, widget.as_ref())),
+            Surface::Opaque { .. } => None,
+        }))
+    }
+
+    /// [`Self::tab_stops`] over widgets placed at their rects, for a
+    /// caller that keeps its widgets outside a `ScreenLayout`.
+    pub(crate) fn tab_stops_of<'a>(
+        widgets: impl IntoIterator<Item = (Rect, &'a dyn DynWidget)>,
+    ) -> Vec<(WidgetId, Rect)> {
+        let mut stops: Vec<(WidgetId, Rect)> = widgets
+            .into_iter()
+            .flat_map(|(rect, widget)| Self::widget_tab_stops(rect, widget))
             .collect();
         stops.sort_by(|(_, a), (_, b)| {
             a.y.partial_cmp(&b.y)
@@ -990,55 +501,73 @@ impl ScreenLayout {
         stops
     }
 
+    /// One [`Surface::Widget`]'s contribution to [`Self::tab_stops`]:
+    /// `FocusSpec::None` contributes none, and both
+    /// `FocusSpec::Stop` and `FocusSpec::Children` contribute exactly one
+    /// (the whole widget's `rect`, addressed by the widget's own id).
+    /// `(WidgetId, Rect)`'s shape has no field for a per-child sub-target,
+    /// so `FocusSpec::Children` cannot yet contribute one stop per declared
+    /// child without emitting indistinguishable duplicate entries that trap
+    /// this flat stepper on the first child forever; collapsing to a single
+    /// stop keeps Tab/Shift+Tab able to leave the widget. A real per-child
+    /// stop set is [`crate::focus::FocusTree`]'s job instead.
+    fn widget_tab_stops(rect: Rect, widget: &dyn DynWidget) -> Vec<(WidgetId, Rect)> {
+        let Some(&id) = widget.id() else {
+            return Vec::new();
+        };
+        match widget.focus() {
+            crate::interactive::FocusSpec::None => Vec::new(),
+            crate::interactive::FocusSpec::Stop | crate::interactive::FocusSpec::Children(_) => {
+                vec![(id, rect)]
+            }
+        }
+    }
+
     /// Compute the hit-test rect/zone for a single surface at index `idx`.
     /// Shared by [`Self::draw`] and [`Self::hit_map`] so the two stay in
     /// lock-step by construction.
+    #[allow(deprecated)]
     fn zone_for(idx: usize, surface: &Surface) -> (Rect, FrameZone) {
         match surface {
-            Surface::Editor { rect, .. } => (*rect, FrameZone::Editor { idx }),
-            Surface::TabBar { rect, .. } => (*rect, FrameZone::TabBar { idx }),
-            Surface::StatusBar { rect, .. } => (*rect, FrameZone::StatusBar { idx }),
-            Surface::ActivityBar { rect, .. } => (*rect, FrameZone::ActivityBar { idx }),
-            Surface::CommandLine { rect, .. } => (*rect, FrameZone::CommandLine { idx }),
-            Surface::Terminal { rect, .. } => (*rect, FrameZone::Terminal { idx }),
-            Surface::TextDisplay { rect, .. } => (*rect, FrameZone::TextDisplay { idx }),
-            Surface::MultiSectionView { rect, .. } => (*rect, FrameZone::MultiSectionView { idx }),
-            Surface::Tree { rect, .. } => (*rect, FrameZone::Tree { idx }),
-            Surface::List { rect, .. } => (*rect, FrameZone::List { idx }),
-            Surface::Form { rect, .. } => (*rect, FrameZone::Form { idx }),
-            Surface::MenuBar { rect, .. } => (*rect, FrameZone::MenuBar { idx }),
-            Surface::Split { rect, .. } => (*rect, FrameZone::Split { idx }),
-            Surface::Panel { rect, .. } => (*rect, FrameZone::Panel { idx }),
-            Surface::Scrollbar { rect, .. } => (*rect, FrameZone::Scrollbar { idx }),
-            Surface::Palette { rect, .. } => (*rect, FrameZone::Palette { idx }),
-            Surface::Tooltip { layout, .. } => (layout.bounds, FrameZone::Tooltip { idx }),
-            Surface::ContextMenu { layout, .. } => (layout.bounds, FrameZone::ContextMenu { idx }),
-            Surface::Dialog { layout, .. } => (layout.bounds, FrameZone::Dialog { idx }),
-            Surface::Float { layout, .. } => (layout.bounds, FrameZone::Float { idx }),
-            Surface::Completions { layout, .. } => (layout.bounds, FrameZone::Completions { idx }),
-            Surface::FindReplace { rect, .. } => (*rect, FrameZone::FindReplace { idx }),
-            Surface::RichTextPopup { layout, .. } => {
-                (layout.bounds, FrameZone::RichTextPopup { idx })
-            }
-            Surface::Toast { rect, .. } => (*rect, FrameZone::Toast { idx }),
-            Surface::DataTable { rect, .. } => (*rect, FrameZone::DataTable { idx }),
-            Surface::Chart { rect, .. } => (*rect, FrameZone::Chart { idx }),
-            Surface::Canvas { rect, .. } => (*rect, FrameZone::Canvas { idx }),
-            Surface::Board { rect, .. } => (*rect, FrameZone::Board { idx }),
-            Surface::CommandCenter { rect, .. } => (*rect, FrameZone::CommandCenter { idx }),
-            Surface::DiffView { rect, .. } => (*rect, FrameZone::DiffView { idx }),
-            Surface::DropOverlay { overlay } => (overlay.bounds(), FrameZone::DropOverlay { idx }),
-            Surface::Image { rect, .. } => (*rect, FrameZone::Image { idx }),
-            Surface::MessageList { rect, .. } => (*rect, FrameZone::MessageList { idx }),
-            Surface::Minimap { rect, .. } => (*rect, FrameZone::Minimap { idx }),
-            Surface::PipelineView { rect, .. } => (*rect, FrameZone::PipelineView { idx }),
-            Surface::Progress { rect, .. } => (*rect, FrameZone::Progress { idx }),
-            Surface::SidebarPanel { rect, .. } => (*rect, FrameZone::SidebarPanel { idx }),
-            Surface::Spinner { rect, .. } => (*rect, FrameZone::Spinner { idx }),
-            Surface::SplitTree { rect, .. } => (*rect, FrameZone::SplitTree { idx }),
-            Surface::TextInput { rect, .. } => (*rect, FrameZone::TextInput { idx }),
-            Surface::Toolbar { rect, .. } => (*rect, FrameZone::Toolbar { idx }),
+            Surface::Widget { rect, widget } => (
+                *rect,
+                FrameZone::Widget {
+                    idx,
+                    id: widget.id().copied(),
+                },
+            ),
+            Surface::Opaque { rect } => (*rect, FrameZone::Empty),
         }
+    }
+
+    /// Drain this layout's [`Surface::Widget`] entries into a
+    /// [`crate::frame_tree::FrameTree`] for
+    /// [`crate::runner::AppLogic::frame_tree`], discarding every other
+    /// surface — the widget-contract routing engine only ever addresses
+    /// the [`crate::interactive::Interactive`] contract, not
+    /// `ScreenLayout`'s hand-written primitives.
+    ///
+    /// Consumes `self`, unlike [`Self::tab_stops`]/[`Self::hit_map`]:
+    /// routing an event to a widget means calling
+    /// [`crate::primitive::DynWidget::handle`] on the widget *value*
+    /// itself (`Surface::Widget`'s `widget: Box<dyn DynWidget>` field),
+    /// not just its id and rect, so there is no owned/borrowed split to
+    /// preserve — see [`crate::frame_tree`]'s module doc for why a
+    /// [`crate::frame_tree::FrameTree`] is built fresh per routed event
+    /// rather than cached across a frame the way [`FrameHitMap`] is.
+    ///
+    /// A widget missing [`crate::primitive::DynWidget::id`] (no id was
+    /// ever set on it) is skipped — there is no [`WidgetId`] to route by.
+    pub fn into_frame_tree(self) -> crate::frame_tree::FrameTree {
+        let mut tree = crate::frame_tree::FrameTree::new();
+        for surface in self.surfaces {
+            if let Surface::Widget { rect, widget } = surface {
+                if let Some(&id) = widget.id() {
+                    tree.push(id, rect, widget);
+                }
+            }
+        }
+        tree
     }
 }
 
@@ -1049,40 +578,56 @@ impl Default for ScreenLayout {
 }
 
 /// A single primitive's content, owned rather than borrowed — the
-/// payload half of an [`OwnedNode`]. One variant per [`Surface`]
-/// variant that carries a `serde`-serializable primitive.
+/// payload half of an [`OwnedNode`]. One variant per
+/// `serde`-serializable widget, produced by that widget's
+/// `Primitive::capture`.
 ///
-/// `#[non_exhaustive]` for the same reason as [`Surface`] and
-/// [`FrameZone`]: a new primitive adds a new variant here additively.
+/// `#[non_exhaustive]`: a new serializable widget adds its variant here
+/// additively.
 ///
-/// [`Self::DropOverlay`] and [`Self::FindReplace`] are the fallbacks for
-/// the two [`Surface`] variants whose primitive does not (yet) implement
-/// `serde::{Serialize, Deserialize}` ([`DropOverlay`], [`FindReplacePanel`]
-/// respectively) — the node still gets a rect and its own distinct
-/// [`FrameZone`] tag via [`OwnedFrame::hit_map`], but carries no content
-/// to redraw or inspect. [`Self::Opaque`] is the generic fallback for any
-/// future primitive that likewise can't be captured yet.
+/// [`Self::Opaque`] is the fallback for any primitive that can't be
+/// captured: the node still gets a rect and a [`FrameZone`] via
+/// [`OwnedFrame::hit_map`], but carries nothing to redraw or inspect.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum OwnedContent {
     Editor(Editor),
+    /// Captured from a [`TabBar`] reached through [`Surface::Widget`] via
+    /// [`DynWidget::capture`] — maps to [`FrameZone::Widget`], the same
+    /// [`FrameZone`] the live `ScreenLayout::zone_for`'s own
+    /// `Surface::Widget` arm reports, so hit-testing a captured frame
+    /// agrees with hit-testing the live one. `Surface::Widget` is the
+    /// only way a `TabBar` reaches a frame, so this is the only variant
+    /// a captured tab bar ever takes.
     TabBar(TabBar),
     StatusBar(StatusBar),
     ActivityBar(ActivityBar),
     CommandLine(CommandLine),
+    /// Captured from a [`Terminal`] reached through [`Surface::Widget`] via
+    /// [`DynWidget::capture`] — maps to [`FrameZone::Widget`], the only
+    /// way a `Terminal` reaches a frame.
     Terminal(Terminal),
     TextDisplay(TextDisplay),
     MultiSectionView(MultiSectionView),
     Tree(TreeView),
-    List(ListView),
+    /// Captured from a [`ListView`] reached through
+    /// [`Surface::Widget`] via [`DynWidget::capture`] — maps to
+    /// [`FrameZone::Widget`], the same [`FrameZone`] the live
+    /// `ScreenLayout::zone_for`'s own `Surface::Widget` arm reports, so
+    /// hit-testing a captured frame agrees with hit-testing the live
+    /// one.
+    ListWidget(ListView),
     Form(Form),
+    /// Captured from a [`MenuBar`] reached through [`Surface::Widget`] via
+    /// [`DynWidget::capture`] — maps to [`FrameZone::Widget`].
     MenuBar(MenuBar),
     Split(Split),
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this variant is its own plumbing.
-    Panel(Panel),
     Scrollbar(Scrollbar),
     Palette(Palette),
     Tooltip(Tooltip),
+    /// Captured from a [`ContextMenu`] reached through [`Surface::Widget`]
+    /// via [`DynWidget::capture`] — maps to [`FrameZone::Widget`]. Like
+    /// every transient overlay, it is not replayed.
     ContextMenu(ContextMenu),
     Dialog(Dialog),
     Float(Float),
@@ -1090,9 +635,14 @@ pub enum OwnedContent {
     RichTextPopup(RichTextPopup),
     Toast(ToastOverlay),
     DataTable(DataTable),
+    CellGrid(CellGrid),
     Chart(Chart),
     Canvas(Canvas),
     Board(BoardModel),
+    /// Captured from a [`CommandCenter`] reached through
+    /// [`Surface::Widget`] via [`DynWidget::capture`] — maps to
+    /// [`FrameZone::Widget`], the only way a `CommandCenter` reaches a
+    /// frame.
     CommandCenter(CommandCenter),
     DiffView(DiffView),
     Image(Image),
@@ -1100,15 +650,28 @@ pub enum OwnedContent {
     Minimap(Minimap),
     PipelineView(PipelineView),
     Progress(ProgressBar),
+    /// Captured from a [`SidebarPanel`] reached through [`Surface::Widget`]
+    /// via [`DynWidget::capture`] — maps to [`FrameZone::Widget`].
     SidebarPanel(SidebarPanel),
     Spinner(Spinner),
     SplitTree(SplitTree),
     TextInput(TextInput),
+    TextField(TextField),
+    /// Captured from a [`Toolbar`] reached through [`Surface::Widget`] via
+    /// [`DynWidget::capture`] — maps to [`FrameZone::Widget`].
     Toolbar(Toolbar),
-    /// No content captured — the source [`Surface`] was [`Surface::DropOverlay`].
-    DropOverlay,
-    /// No content captured — the source [`Surface`] was [`Surface::FindReplace`].
-    FindReplace,
+    /// Captured from a [`Switch`] reached through [`Surface::Widget`] via
+    /// [`DynWidget::capture`] — maps to [`FrameZone::Widget`], the only
+    /// way a standalone `Switch` ever reaches a frame.
+    Switch(Switch),
+    /// Captured from a [`RadioGroup`] reached through [`Surface::Widget`]
+    /// via [`DynWidget::capture`] — maps to [`FrameZone::Widget`], the
+    /// only way a standalone `RadioGroup` ever reaches a frame.
+    RadioGroup(RadioGroup),
+    /// Captured from a [`Button`] reached through [`Surface::Widget`] via
+    /// [`DynWidget::capture`] — maps to [`FrameZone::Widget`], the only
+    /// way a standalone `Button` ever reaches a frame.
+    Button(Button),
     /// No content captured — a generic fallback for any future
     /// non-serializable primitive. See this enum's doc for which
     /// [`Surface`] variants use the more specific fallbacks instead.
@@ -1123,105 +686,196 @@ impl OwnedContent {
     /// indices) is not captured by [`OwnedFrame::from_layout`], so
     /// every such parameter is passed as `None`/absent here.
     ///
-    /// The six overlay variants that need a non-serializable `*Layout`
-    /// companion to redraw (`Tooltip`, `ContextMenu`, `Dialog`, `Float`,
-    /// `Completions`, `RichTextPopup`), plus [`Self::DropOverlay`],
-    /// [`Self::FindReplace`] and [`Self::Opaque`], are no-ops: their
+    /// [`Self::ContextMenu`] — the one overlay variant that still needs
+    /// a non-serializable `*Layout` companion to redraw — plus
+    /// [`Self::Opaque`] are no-ops: their
     /// hit-test zone still round-trips, but repainting them needs either
     /// a layout or primitive content this owned snapshot does not keep.
     fn draw(&self, rect: Rect, backend: &mut dyn Backend) {
         match self {
             OwnedContent::Editor(editor) => {
-                backend.draw_editor(rect, editor);
+                backend.draw_primitive(rect, editor);
             }
             OwnedContent::TabBar(bar) => {
-                backend.draw_tab_bar(rect, bar, None);
+                backend.draw_primitive(rect, bar);
             }
             OwnedContent::StatusBar(bar) => {
-                let interaction = crate::interaction::InteractionState::from_parts(None, None);
-                backend.draw_status_bar_interactive(rect, bar, &interaction);
+                backend.draw_primitive(rect, bar);
             }
             OwnedContent::ActivityBar(bar) => {
-                backend.draw_activity_bar(rect, bar, None);
+                backend.draw_primitive(rect, bar);
             }
-            OwnedContent::CommandLine(cmd) => backend.draw_command_line(rect, cmd),
-            OwnedContent::Terminal(term) => backend.draw_terminal(rect, term),
-            OwnedContent::TextDisplay(td) => backend.draw_text_display(rect, td),
-            OwnedContent::MultiSectionView(view) => backend.draw_multi_section_view(rect, view),
-            OwnedContent::Tree(tree) => backend.draw_tree(rect, tree),
-            OwnedContent::List(list) => backend.draw_list(rect, list),
-            OwnedContent::Form(form) => backend.draw_form(rect, form),
+            OwnedContent::CommandLine(cmd) => {
+                backend.draw_primitive(rect, cmd);
+            }
+            OwnedContent::Terminal(term) => {
+                backend.draw_primitive(rect, term);
+            }
+            OwnedContent::TextDisplay(td) => {
+                backend.draw_primitive(rect, td);
+            }
+            OwnedContent::MultiSectionView(view) => {
+                #[cfg(any(
+                    feature = "gtk",
+                    feature = "tui",
+                    feature = "win",
+                    all(feature = "macos", target_os = "macos")
+                ))]
+                {
+                    backend.draw_primitive(rect, view);
+                }
+                #[cfg(not(any(
+                    feature = "gtk",
+                    feature = "tui",
+                    feature = "win",
+                    all(feature = "macos", target_os = "macos")
+                )))]
+                {
+                    let _ = (rect, view);
+                }
+            }
+            OwnedContent::Tree(tree) => {
+                #[cfg(any(
+                    feature = "gtk",
+                    feature = "tui",
+                    feature = "win",
+                    all(feature = "macos", target_os = "macos")
+                ))]
+                {
+                    backend.draw_primitive(rect, tree);
+                }
+                #[cfg(not(any(
+                    feature = "gtk",
+                    feature = "tui",
+                    feature = "win",
+                    all(feature = "macos", target_os = "macos")
+                )))]
+                {
+                    let _ = (rect, tree);
+                }
+            }
+            OwnedContent::ListWidget(list) => {
+                backend.draw_primitive(rect, list);
+            }
+            OwnedContent::Form(form) => {
+                backend.draw_primitive(rect, form);
+            }
             OwnedContent::MenuBar(bar) => {
-                backend.draw_menu_bar(rect, bar);
+                let _ = bar.present(backend, rect);
             }
             OwnedContent::Split(split) => {
-                backend.draw_split(rect, split);
+                backend.draw_primitive(rect, split);
             }
-            OwnedContent::Panel(panel) => {
-                backend.draw_panel(rect, panel);
+            OwnedContent::Scrollbar(sb) => {
+                backend.draw_primitive(rect, sb);
             }
-            OwnedContent::Scrollbar(sb) => backend.draw_scrollbar(rect, sb),
-            OwnedContent::Palette(palette) => backend.draw_palette(rect, palette),
+            OwnedContent::Palette(palette) => {
+                backend.draw_primitive(rect, palette);
+            }
             OwnedContent::Toast(stack) => {
-                backend.draw_toast_overlay(rect, stack);
+                backend.draw_primitive(rect, stack);
             }
             OwnedContent::DataTable(table) => {
-                backend.draw_data_table(rect, table, None);
+                #[cfg(any(
+                    feature = "gtk",
+                    feature = "tui",
+                    feature = "win",
+                    all(feature = "macos", target_os = "macos")
+                ))]
+                {
+                    backend.draw_primitive(rect, table);
+                }
+                #[cfg(not(any(
+                    feature = "gtk",
+                    feature = "tui",
+                    feature = "win",
+                    all(feature = "macos", target_os = "macos")
+                )))]
+                {
+                    let _ = (rect, table);
+                }
+            }
+            OwnedContent::CellGrid(grid) => {
+                backend.draw_primitive(rect, grid);
             }
             OwnedContent::Chart(chart) => {
-                backend.draw_chart(rect, chart, None, None);
+                backend.draw_primitive(rect, chart);
             }
             OwnedContent::Canvas(canvas) => {
-                backend.draw_canvas(rect, canvas);
+                backend.draw_primitive(rect, canvas);
             }
             OwnedContent::Board(model) => {
-                backend.draw_board(rect, model);
+                backend.draw_primitive(rect, model);
             }
             OwnedContent::CommandCenter(cc) => {
-                backend.draw_command_center(rect, cc);
+                // `impl Primitive for CommandCenter` is unconditional, like
+                // `TabBar`'s above, so this arm needs no backend-feature
+                // guard.
+                backend.draw_primitive(rect, cc);
             }
             OwnedContent::DiffView(view) => {
-                backend.draw_diff_view(rect, view);
+                backend.draw_primitive(rect, view);
             }
             OwnedContent::Image(image) => {
-                backend.draw_image(rect, image);
+                backend.draw_primitive(rect, image);
             }
-            OwnedContent::MessageList(list) => backend.draw_message_list(rect, list),
+            OwnedContent::MessageList(list) => {
+                backend.draw_primitive(rect, list);
+            }
             OwnedContent::Minimap(minimap) => {
-                backend.draw_minimap(rect, minimap);
+                backend.draw_primitive(rect, minimap);
             }
             OwnedContent::PipelineView(view) => {
-                backend.draw_pipeline_view(rect, view);
+                backend.draw_primitive(rect, view);
             }
             OwnedContent::Progress(bar) => {
-                backend.draw_progress(rect, bar);
+                backend.draw_primitive(rect, bar);
             }
             OwnedContent::SidebarPanel(panel) => {
-                let interaction = crate::interaction::InteractionState::from_parts(None, None);
-                backend.draw_sidebar_panel_interactive(rect, panel, &interaction);
+                // `impl Primitive for SidebarPanel` is unconditional, like
+                // `TabBar`'s above.
+                backend.draw_primitive(rect, panel);
             }
             OwnedContent::Spinner(spinner) => {
-                backend.draw_spinner(rect, spinner);
+                backend.draw_primitive(rect, spinner);
             }
             OwnedContent::SplitTree(tree) => {
-                backend.draw_split_tree(rect, tree);
+                backend.draw_primitive(rect, tree);
             }
             OwnedContent::TextInput(ti) => {
-                backend.draw_text_input(rect, ti);
+                backend.draw_primitive(rect, ti);
+            }
+            OwnedContent::TextField(tf) => {
+                backend.draw_primitive(rect, tf);
             }
             OwnedContent::Toolbar(bar) => {
-                let interaction = crate::interaction::InteractionState::from_parts(None, None);
-                backend.draw_toolbar_interactive(rect, bar, &interaction);
+                backend.draw_primitive(rect, bar);
             }
-            OwnedContent::Tooltip(_)
-            | OwnedContent::ContextMenu(_)
-            | OwnedContent::Dialog(_)
-            | OwnedContent::Float(_)
-            | OwnedContent::Completions(_)
-            | OwnedContent::RichTextPopup(_)
-            | OwnedContent::DropOverlay
-            | OwnedContent::FindReplace
-            | OwnedContent::Opaque => {}
+            OwnedContent::Switch(switch) => {
+                backend.draw_primitive(rect, switch);
+            }
+            OwnedContent::RadioGroup(group) => {
+                backend.draw_primitive(rect, group);
+            }
+            OwnedContent::Button(button) => {
+                backend.draw_primitive(rect, button);
+            }
+            OwnedContent::Tooltip(tooltip) => {
+                backend.draw_primitive(rect, tooltip);
+            }
+            OwnedContent::Dialog(dialog) => {
+                backend.draw_primitive(rect, dialog);
+            }
+            OwnedContent::Float(float) => {
+                backend.draw_primitive(rect, float);
+            }
+            OwnedContent::Completions(completions) => {
+                backend.draw_primitive(rect, completions);
+            }
+            OwnedContent::RichTextPopup(popup) => {
+                backend.draw_primitive(rect, popup);
+            }
+            OwnedContent::ContextMenu(_) | OwnedContent::Opaque => {}
         }
     }
 
@@ -1229,49 +883,178 @@ impl OwnedContent {
     /// `idx`, mirroring [`ScreenLayout::zone_for`]'s tag-per-variant
     /// mapping so a `ScreenLayout` and the [`OwnedFrame`] captured from
     /// it produce identical zones.
+    #[allow(deprecated)]
     fn zone(&self, idx: usize) -> FrameZone {
         match self {
-            OwnedContent::Editor(_) => FrameZone::Editor { idx },
-            OwnedContent::TabBar(_) => FrameZone::TabBar { idx },
-            OwnedContent::StatusBar(_) => FrameZone::StatusBar { idx },
-            OwnedContent::ActivityBar(_) => FrameZone::ActivityBar { idx },
-            OwnedContent::CommandLine(_) => FrameZone::CommandLine { idx },
-            OwnedContent::Terminal(_) => FrameZone::Terminal { idx },
-            OwnedContent::TextDisplay(_) => FrameZone::TextDisplay { idx },
-            OwnedContent::MultiSectionView(_) => FrameZone::MultiSectionView { idx },
-            OwnedContent::Tree(_) => FrameZone::Tree { idx },
-            OwnedContent::List(_) => FrameZone::List { idx },
-            OwnedContent::Form(_) => FrameZone::Form { idx },
-            OwnedContent::MenuBar(_) => FrameZone::MenuBar { idx },
-            OwnedContent::Split(_) => FrameZone::Split { idx },
-            OwnedContent::Panel(_) => FrameZone::Panel { idx },
-            OwnedContent::Scrollbar(_) => FrameZone::Scrollbar { idx },
-            OwnedContent::Palette(_) => FrameZone::Palette { idx },
-            OwnedContent::Tooltip(_) => FrameZone::Tooltip { idx },
-            OwnedContent::ContextMenu(_) => FrameZone::ContextMenu { idx },
-            OwnedContent::Dialog(_) => FrameZone::Dialog { idx },
-            OwnedContent::Float(_) => FrameZone::Float { idx },
-            OwnedContent::Completions(_) => FrameZone::Completions { idx },
-            OwnedContent::RichTextPopup(_) => FrameZone::RichTextPopup { idx },
-            OwnedContent::Toast(_) => FrameZone::Toast { idx },
-            OwnedContent::DataTable(_) => FrameZone::DataTable { idx },
-            OwnedContent::Chart(_) => FrameZone::Chart { idx },
-            OwnedContent::Canvas(_) => FrameZone::Canvas { idx },
-            OwnedContent::Board(_) => FrameZone::Board { idx },
-            OwnedContent::CommandCenter(_) => FrameZone::CommandCenter { idx },
-            OwnedContent::DiffView(_) => FrameZone::DiffView { idx },
-            OwnedContent::Image(_) => FrameZone::Image { idx },
-            OwnedContent::MessageList(_) => FrameZone::MessageList { idx },
-            OwnedContent::Minimap(_) => FrameZone::Minimap { idx },
-            OwnedContent::PipelineView(_) => FrameZone::PipelineView { idx },
-            OwnedContent::Progress(_) => FrameZone::Progress { idx },
-            OwnedContent::SidebarPanel(_) => FrameZone::SidebarPanel { idx },
-            OwnedContent::Spinner(_) => FrameZone::Spinner { idx },
-            OwnedContent::SplitTree(_) => FrameZone::SplitTree { idx },
-            OwnedContent::TextInput(_) => FrameZone::TextInput { idx },
-            OwnedContent::Toolbar(_) => FrameZone::Toolbar { idx },
-            OwnedContent::DropOverlay => FrameZone::DropOverlay { idx },
-            OwnedContent::FindReplace => FrameZone::FindReplace { idx },
+            OwnedContent::Editor(editor) => FrameZone::Widget {
+                idx,
+                id: Some(editor.id),
+            },
+            OwnedContent::TabBar(bar) => FrameZone::Widget {
+                idx,
+                id: Some(bar.id),
+            },
+            OwnedContent::StatusBar(bar) => FrameZone::Widget {
+                idx,
+                id: Some(bar.id),
+            },
+            OwnedContent::ActivityBar(bar) => FrameZone::Widget {
+                idx,
+                id: Some(bar.id),
+            },
+            OwnedContent::CommandLine(cmd) => FrameZone::Widget {
+                idx,
+                id: Some(cmd.id),
+            },
+            OwnedContent::Terminal(term) => FrameZone::Widget {
+                idx,
+                id: Some(term.id),
+            },
+            OwnedContent::TextDisplay(td) => FrameZone::Widget {
+                idx,
+                id: Some(td.id),
+            },
+            OwnedContent::MultiSectionView(view) => FrameZone::Widget {
+                idx,
+                id: Some(view.id),
+            },
+            OwnedContent::Tree(tree) => FrameZone::Widget {
+                idx,
+                id: Some(tree.id),
+            },
+            OwnedContent::ListWidget(list) => FrameZone::Widget {
+                idx,
+                id: Some(list.id),
+            },
+            OwnedContent::Form(form) => FrameZone::Widget {
+                idx,
+                id: Some(form.id),
+            },
+            OwnedContent::MenuBar(bar) => FrameZone::Widget {
+                idx,
+                id: Some(bar.id),
+            },
+            OwnedContent::Split(split) => FrameZone::Widget {
+                idx,
+                id: Some(split.id),
+            },
+            OwnedContent::Scrollbar(sb) => FrameZone::Widget {
+                idx,
+                id: Some(sb.id),
+            },
+            OwnedContent::Palette(palette) => FrameZone::Widget {
+                idx,
+                id: Some(palette.id),
+            },
+            OwnedContent::Tooltip(tooltip) => FrameZone::Widget {
+                idx,
+                id: Some(tooltip.id),
+            },
+            OwnedContent::ContextMenu(menu) => FrameZone::Widget {
+                idx,
+                id: Some(menu.id),
+            },
+            OwnedContent::Dialog(dialog) => FrameZone::Widget {
+                idx,
+                id: Some(dialog.id),
+            },
+            OwnedContent::Float(float) => FrameZone::Widget {
+                idx,
+                id: Some(float.id),
+            },
+            OwnedContent::Completions(completions) => FrameZone::Widget {
+                idx,
+                id: Some(completions.id),
+            },
+            OwnedContent::RichTextPopup(popup) => FrameZone::Widget {
+                idx,
+                id: Some(popup.id),
+            },
+            OwnedContent::Toast(stack) => FrameZone::Widget {
+                idx,
+                id: Some(stack.id),
+            },
+            OwnedContent::DataTable(table) => FrameZone::Widget {
+                idx,
+                id: Some(table.id),
+            },
+            OwnedContent::CellGrid(grid) => FrameZone::Widget {
+                idx,
+                id: Some(grid.id),
+            },
+            OwnedContent::Chart(chart) => FrameZone::Widget {
+                idx,
+                id: Some(chart.id),
+            },
+            OwnedContent::Canvas(canvas) => FrameZone::Widget {
+                idx,
+                id: Some(canvas.id),
+            },
+            OwnedContent::Board(model) => FrameZone::Widget {
+                idx,
+                id: Some(model.id),
+            },
+            OwnedContent::CommandCenter(cc) => FrameZone::Widget {
+                idx,
+                id: Some(cc.id),
+            },
+            OwnedContent::DiffView(view) => FrameZone::Widget {
+                idx,
+                id: Some(view.id),
+            },
+            OwnedContent::Image(image) => FrameZone::Widget {
+                idx,
+                id: Some(image.id),
+            },
+            OwnedContent::MessageList(list) => FrameZone::Widget {
+                idx,
+                id: Some(list.id),
+            },
+            OwnedContent::Minimap(minimap) => FrameZone::Widget {
+                idx,
+                id: Some(minimap.id),
+            },
+            OwnedContent::PipelineView(view) => FrameZone::Widget {
+                idx,
+                id: Some(view.id),
+            },
+            OwnedContent::Progress(bar) => FrameZone::Widget {
+                idx,
+                id: Some(bar.id),
+            },
+            OwnedContent::SidebarPanel(panel) => FrameZone::Widget {
+                idx,
+                id: Some(panel.id),
+            },
+            OwnedContent::Spinner(spinner) => FrameZone::Widget {
+                idx,
+                id: Some(spinner.id),
+            },
+            OwnedContent::SplitTree(_) => FrameZone::Widget { idx, id: None },
+            OwnedContent::TextInput(ti) => FrameZone::Widget {
+                idx,
+                id: Some(ti.id),
+            },
+            OwnedContent::TextField(tf) => FrameZone::Widget {
+                idx,
+                id: Some(tf.id),
+            },
+            OwnedContent::Toolbar(bar) => FrameZone::Widget {
+                idx,
+                id: Some(bar.id),
+            },
+            OwnedContent::Switch(switch) => FrameZone::Widget {
+                idx,
+                id: Some(switch.id),
+            },
+            OwnedContent::RadioGroup(group) => FrameZone::Widget {
+                idx,
+                id: Some(group.id),
+            },
+            OwnedContent::Button(button) => FrameZone::Widget {
+                idx,
+                id: Some(button.id),
+            },
             OwnedContent::Opaque => FrameZone::Empty,
         }
     }
@@ -1288,8 +1071,7 @@ pub struct OwnedNode {
     /// Bounding rect this node paints/hit-tests at — the same rect
     /// [`ScreenLayout::zone_for`] would have used for the source
     /// [`Surface`] (plain `rect` for most variants, `layout.bounds` for
-    /// the overlay variants that carry one, [`DropOverlay::bounds`] for
-    /// [`Surface::DropOverlay`]).
+    /// the overlay variants that carry one).
     pub rect: Rect,
     /// This node's owning widget, when the source [`Surface`] variant
     /// carries one — mirrors [`ScreenLayout::tab_stops`]'s inclusion
@@ -1304,6 +1086,82 @@ pub struct OwnedNode {
     pub a11y: Option<crate::a11y::A11yInfo>,
     /// The captured primitive content.
     pub content: OwnedContent,
+}
+
+/// A backend's opt-in slot for the frame it most recently painted — the
+/// state behind [`Backend::frame_capture`] and [`Backend::last_frame`].
+/// See the module doc's "Live-frame capture for accessibility" section.
+///
+/// A backend owns one of these as a field (`FrameCapture::default()` is
+/// disabled and empty) and hands it out from [`Backend::frame_capture`];
+/// [`ScreenLayout::draw`] and [`OwnedFrame::draw`] do the recording. The
+/// disabled state keeps no frame at all, so capture that is never turned
+/// on costs no memory and no clone.
+#[derive(Debug, Clone, Default)]
+pub struct FrameCapture {
+    enabled: bool,
+    last: Option<OwnedFrame>,
+}
+
+impl FrameCapture {
+    /// Turn capture on or off. Turning it off also drops the retained
+    /// frame: a consumer that opts out must not keep reading a stale
+    /// screen through [`Self::last_frame`].
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.last = None;
+        }
+    }
+
+    /// Whether [`Self::record`] should be fed. The paint path checks this
+    /// *before* building an [`OwnedFrame`], so the disabled case costs a
+    /// `bool`, never a clone of every surface drawn.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Retain `frame` as [`Self::last_frame`]'s answer, replacing any
+    /// earlier one. A no-op while disabled, so a caller that skipped the
+    /// [`Self::is_enabled`] check still cannot smuggle a frame in.
+    pub fn record(&mut self, frame: OwnedFrame) {
+        if self.enabled {
+            self.last = Some(frame);
+        }
+    }
+
+    /// The most recently recorded frame, or `None` when capture is
+    /// disabled or nothing has painted since it was enabled.
+    pub fn last_frame(&self) -> Option<&OwnedFrame> {
+        self.last.as_ref()
+    }
+}
+
+/// Turn live-frame capture on or off on `backend`, returning whether it
+/// supports capture at all (i.e. whether [`Backend::frame_capture`] gave
+/// a slot). The one-line form of
+/// `backend.frame_capture().map(|c| c.set_enabled(enabled))`, for a
+/// runner that just wants its backend to become agent-visible.
+pub fn set_frame_capture(backend: &mut dyn Backend, enabled: bool) -> bool {
+    match backend.frame_capture() {
+        Some(capture) => {
+            capture.set_enabled(enabled);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Record the frame `build` produces into `backend`'s [`FrameCapture`],
+/// but only when the backend has a slot and capture is enabled — `build`
+/// is never called otherwise, which is what keeps a disabled capture from
+/// cloning anything.
+pub(crate) fn record_captured_frame(backend: &mut dyn Backend, build: impl FnOnce() -> OwnedFrame) {
+    if let Some(capture) = backend.frame_capture() {
+        if capture.is_enabled() {
+            capture.record(build());
+        }
+    }
 }
 
 /// An owned, lifetime-free frame tree: the serializable counterpart of
@@ -1334,11 +1192,20 @@ impl OwnedFrame {
             .enumerate()
             .map(|(idx, surface)| {
                 let (rect, widget_id, content) = capture_surface(surface);
+                // A widget whose content cannot be captured still describes
+                // itself to the accessibility tree through its own
+                // `A11yPrimitive` impl.
+                let a11y = match (surface, &content) {
+                    (Surface::Widget { widget, .. }, OwnedContent::Opaque) => {
+                        Some(widget.a11y_info())
+                    }
+                    _ => None,
+                };
                 OwnedNode {
                     idx,
                     rect,
                     widget_id,
-                    a11y: None,
+                    a11y,
                     content,
                 }
             })
@@ -1366,18 +1233,29 @@ impl OwnedFrame {
     /// [`FrameHitMap`] — the owned-data counterpart of
     /// [`ScreenLayout::draw`]. See [`OwnedContent::draw`] for which
     /// variants are no-ops here (they still register a hit zone).
+    ///
+    /// Same opt-in capture as [`ScreenLayout::draw`]: a clone of `self`
+    /// is recorded in `backend`'s [`FrameCapture`] when that slot exists
+    /// and is enabled.
+    #[allow(deprecated)]
     pub fn draw(&self, backend: &mut dyn Backend) -> FrameHitMap {
         let mut hit_map = FrameHitMap::new();
         for node in &self.nodes {
             node.content.draw(node.rect, backend);
             hit_map.push(node.rect, node.content.zone(node.idx));
         }
+        record_captured_frame(backend, || self.clone());
         hit_map
     }
 
     /// Derive the [`FrameHitMap`] this frame would produce, without
     /// invoking any `backend.draw_*()` call — the owned-data counterpart
     /// of [`ScreenLayout::hit_map`].
+    #[deprecated(
+        since = "0.12.0",
+        note = "no in-tree replacement reads an `OwnedFrame`'s hit zones; build a `crate::frame_tree::FrameTree` from the source `ScreenLayout` instead"
+    )]
+    #[allow(deprecated)]
     pub fn hit_map(&self) -> FrameHitMap {
         let mut hit_map = FrameHitMap::new();
         for node in &self.nodes {
@@ -1390,134 +1268,11 @@ impl OwnedFrame {
 /// Clone one [`Surface`]'s primitive into the `(rect, widget_id,
 /// content)` parts an [`OwnedNode`] holds. The widget-id rule mirrors
 /// [`ScreenLayout::tab_stops`]'s inclusion list exactly; the rect rule
-/// mirrors [`ScreenLayout::zone_for`]'s exactly. [`Surface::DropOverlay`]
-/// falls back to [`OwnedContent::DropOverlay`] and [`Surface::FindReplace`]
-/// falls back to [`OwnedContent::FindReplace`], because [`DropOverlay`]
-/// and [`FindReplacePanel`] do not implement `serde::{Serialize,
-/// Deserialize}` — both still keep their own distinct [`FrameZone`] tag.
+/// mirrors [`ScreenLayout::zone_for`]'s exactly.
 fn capture_surface(surface: &Surface) -> (Rect, Option<WidgetId>, OwnedContent) {
     match surface {
-        Surface::Editor { rect, editor } => {
-            (*rect, Some(editor.id), OwnedContent::Editor(editor.clone()))
-        }
-        Surface::TabBar { rect, bar, .. } => {
-            (*rect, Some(bar.id), OwnedContent::TabBar(bar.clone()))
-        }
-        Surface::StatusBar { rect, bar, .. } => {
-            (*rect, Some(bar.id), OwnedContent::StatusBar(bar.clone()))
-        }
-        Surface::ActivityBar { rect, bar, .. } => {
-            (*rect, Some(bar.id), OwnedContent::ActivityBar(bar.clone()))
-        }
-        Surface::CommandLine { rect, cmd } => {
-            (*rect, Some(cmd.id), OwnedContent::CommandLine(cmd.clone()))
-        }
-        Surface::Terminal { rect, term } => {
-            (*rect, Some(term.id), OwnedContent::Terminal(term.clone()))
-        }
-        Surface::TextDisplay { rect, td } => {
-            (*rect, Some(td.id), OwnedContent::TextDisplay(td.clone()))
-        }
-        Surface::MultiSectionView { rect, view } => (
-            *rect,
-            Some(view.id),
-            OwnedContent::MultiSectionView(view.clone()),
-        ),
-        Surface::Tree { rect, tree } => (*rect, Some(tree.id), OwnedContent::Tree(tree.clone())),
-        Surface::List { rect, list } => (*rect, Some(list.id), OwnedContent::List(list.clone())),
-        Surface::Form { rect, form } => (*rect, Some(form.id), OwnedContent::Form(form.clone())),
-        Surface::MenuBar { rect, bar } => (*rect, Some(bar.id), OwnedContent::MenuBar(bar.clone())),
-        Surface::Split { rect, split } => (*rect, None, OwnedContent::Split(split.clone())),
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`.
-        Surface::Panel { rect, panel } => {
-            (*rect, Some(panel.id), OwnedContent::Panel(panel.clone()))
-        }
-        Surface::Scrollbar { rect, sb } => (*rect, None, OwnedContent::Scrollbar(sb.clone())),
-        Surface::Palette { rect, palette } => (
-            *rect,
-            Some(palette.id),
-            OwnedContent::Palette(palette.clone()),
-        ),
-        Surface::Tooltip { tooltip, layout } => {
-            (layout.bounds, None, OwnedContent::Tooltip(tooltip.clone()))
-        }
-        Surface::ContextMenu { menu, layout } => {
-            (layout.bounds, None, OwnedContent::ContextMenu(menu.clone()))
-        }
-        Surface::Dialog { dialog, layout } => {
-            (layout.bounds, None, OwnedContent::Dialog(dialog.clone()))
-        }
-        Surface::Float { float, layout } => {
-            (layout.bounds, None, OwnedContent::Float(float.clone()))
-        }
-        Surface::Completions {
-            completions,
-            layout,
-        } => (
-            layout.bounds,
-            None,
-            OwnedContent::Completions(completions.clone()),
-        ),
-        Surface::FindReplace { rect, .. } => (*rect, None, OwnedContent::FindReplace),
-        Surface::RichTextPopup { popup, layout } => (
-            layout.bounds,
-            None,
-            OwnedContent::RichTextPopup(popup.clone()),
-        ),
-        Surface::Toast { rect, stack } => (*rect, None, OwnedContent::Toast(stack.clone())),
-        Surface::DataTable { rect, table, .. } => (
-            *rect,
-            Some(table.id),
-            OwnedContent::DataTable(table.clone()),
-        ),
-        Surface::Chart { rect, chart, .. } => {
-            (*rect, Some(chart.id), OwnedContent::Chart(chart.clone()))
-        }
-        Surface::Canvas { rect, canvas } => (*rect, None, OwnedContent::Canvas(canvas.clone())),
-        Surface::Board { rect, model } => {
-            (*rect, Some(model.id), OwnedContent::Board(model.clone()))
-        }
-        Surface::CommandCenter { rect, cc } => {
-            (*rect, Some(cc.id), OwnedContent::CommandCenter(cc.clone()))
-        }
-        Surface::DiffView { rect, view } => {
-            (*rect, Some(view.id), OwnedContent::DiffView(view.clone()))
-        }
-        Surface::DropOverlay { overlay } => (overlay.bounds(), None, OwnedContent::DropOverlay),
-        Surface::Image { rect, image } => (*rect, None, OwnedContent::Image(image.clone())),
-        Surface::MessageList { rect, list } => (
-            *rect,
-            Some(list.id),
-            OwnedContent::MessageList(list.clone()),
-        ),
-        Surface::Minimap { rect, minimap } => (
-            *rect,
-            Some(minimap.id),
-            OwnedContent::Minimap(minimap.clone()),
-        ),
-        Surface::PipelineView { rect, view } => (
-            *rect,
-            Some(view.id),
-            OwnedContent::PipelineView(view.clone()),
-        ),
-        Surface::Progress { rect, bar } => (
-            *rect,
-            if bar.cancellable { Some(bar.id) } else { None },
-            OwnedContent::Progress(bar.clone()),
-        ),
-        Surface::SidebarPanel { rect, panel, .. } => (
-            *rect,
-            Some(panel.id),
-            OwnedContent::SidebarPanel(panel.clone()),
-        ),
-        Surface::Spinner { rect, spinner } => (*rect, None, OwnedContent::Spinner(spinner.clone())),
-        Surface::SplitTree { rect, tree } => (*rect, None, OwnedContent::SplitTree(tree.clone())),
-        Surface::TextInput { rect, ti } => {
-            (*rect, Some(ti.id), OwnedContent::TextInput(ti.clone()))
-        }
-        Surface::Toolbar { rect, bar, .. } => {
-            (*rect, Some(bar.id), OwnedContent::Toolbar(bar.clone()))
-        }
+        Surface::Widget { rect, widget } => (*rect, widget.id().copied(), widget.capture()),
+        Surface::Opaque { rect } => (*rect, None, OwnedContent::Opaque),
     }
 }
 
@@ -1636,11 +1391,38 @@ pub fn check_frame_order<R: FrameRung>(visited: &[R]) -> Result<(), FrameOrderVi
     Ok(())
 }
 
+/// Paint one widget the way a [`Surface::Widget`] paints: through
+/// [`crate::backend::DrawsPrimitives::draw_dyn`], telling it whether it
+/// holds the host's keyboard focus
+/// ([`crate::primitive::PaintState::focus_ring_visible`], read from
+/// [`Backend::focus_tree`]), so a widget whose look follows focus (a form's
+/// focused-row highlight) shows it without the app echoing focus onto its
+/// descriptor. A widget the platform presents itself (a native menu bar)
+/// is not painted in the window. Returns whether it painted.
+pub fn draw_widget(backend: &mut dyn Backend, rect: Rect, widget: &dyn DynWidget) -> bool {
+    if widget.native_presentation(backend, rect) {
+        return false;
+    }
+    let focused = widget
+        .id()
+        .is_some_and(|id| backend.focus_tree().focused_id() == Some(id));
+    backend.draw_dyn(rect, widget, &HostFocus(focused));
+    true
+}
+
+/// [`draw_widget`]'s paint state: whether the widget holds keyboard focus.
+struct HostFocus(bool);
+
+impl crate::primitive::PaintState for HostFocus {
+    fn focus_ring_visible(&self) -> bool {
+        self.0
+    }
+}
+
 #[cfg(test)]
+#[allow(deprecated)] // exercises `FrameHitMap`/`FrameZone` directly; see their own `#[deprecated]` notes.
 mod tests {
     use super::*;
-    use crate::primitives::tree::TreeRow;
-    use crate::types::{SelectionMode, StyledText, TreeStyle};
 
     #[test]
     fn hit_test_returns_highest_z_surface() {
@@ -1648,18 +1430,24 @@ mod tests {
         // Background surface covers entire area.
         map.push(
             Rect::new(0.0, 0.0, 100.0, 100.0),
-            FrameZone::Editor { idx: 0 },
+            FrameZone::Widget { idx: 0, id: None },
         );
         // Overlay covers top-left quadrant.
         map.push(
             Rect::new(0.0, 0.0, 50.0, 50.0),
-            FrameZone::Palette { idx: 1 },
+            FrameZone::Widget { idx: 1, id: None },
         );
 
         // Point in the overlay → highest-z wins.
-        assert_eq!(map.hit_test(25.0, 25.0), FrameZone::Palette { idx: 1 });
-        // Point outside the overlay but inside editor.
-        assert_eq!(map.hit_test(75.0, 75.0), FrameZone::Editor { idx: 0 });
+        assert_eq!(
+            map.hit_test(25.0, 25.0),
+            FrameZone::Widget { idx: 1, id: None }
+        );
+        // Point outside the overlay but inside the tree.
+        assert_eq!(
+            map.hit_test(75.0, 75.0),
+            FrameZone::Widget { idx: 0, id: None }
+        );
         // Point outside everything.
         assert_eq!(map.hit_test(150.0, 150.0), FrameZone::Empty);
     }
@@ -1676,179 +1464,35 @@ mod tests {
         let mut map = FrameHitMap::new();
         map.push(
             Rect::new(0.0, 0.0, 80.0, 24.0),
-            FrameZone::Editor { idx: 0 },
+            FrameZone::Widget { idx: 0, id: None },
         );
-        map.push(Rect::new(0.0, 0.0, 80.0, 1.0), FrameZone::TabBar { idx: 1 });
+        map.push(
+            Rect::new(0.0, 0.0, 80.0, 1.0),
+            FrameZone::Widget { idx: 1, id: None },
+        );
         map.push(
             Rect::new(0.0, 23.0, 80.0, 1.0),
-            FrameZone::StatusBar { idx: 2 },
+            FrameZone::Widget { idx: 2, id: None },
         );
 
-        assert_eq!(map.hit_test(40.0, 0.5), FrameZone::TabBar { idx: 1 });
-        assert_eq!(map.hit_test(40.0, 12.0), FrameZone::Editor { idx: 0 });
-        assert_eq!(map.hit_test(40.0, 23.5), FrameZone::StatusBar { idx: 2 });
+        assert_eq!(
+            map.hit_test(40.0, 0.5),
+            FrameZone::Widget { idx: 1, id: None }
+        );
+        assert_eq!(
+            map.hit_test(40.0, 12.0),
+            FrameZone::Widget { idx: 0, id: None }
+        );
+        assert_eq!(
+            map.hit_test(40.0, 23.5),
+            FrameZone::Widget { idx: 2, id: None }
+        );
     }
 
     #[test]
     fn screen_layout_default_is_empty() {
         let layout = ScreenLayout::default();
         assert_eq!(layout.surfaces.len(), 0);
-    }
-
-    fn sample_tree(id: &str, scroll_offset: usize) -> TreeView {
-        TreeView {
-            id: WidgetId::new(id),
-            rows: vec![TreeRow {
-                path: vec![0],
-                indent: 0,
-                icon: None,
-                text: StyledText::plain("src/"),
-                badge: None,
-                is_expanded: Some(true),
-                decoration: Default::default(),
-                edit: None,
-            }],
-            selection_mode: SelectionMode::Single,
-            selected_path: Some(vec![0]),
-            scroll_offset,
-            style: TreeStyle::default(),
-            has_focus: false,
-        }
-    }
-
-    #[test]
-    fn tree_frame_carries_handles_with_matching_rects() {
-        let mut layout = ScreenLayout::new();
-        layout.push(Surface::Tree {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            tree: sample_tree("tree:explorer", 0),
-        });
-
-        let frame = layout.tree_frame();
-
-        assert_eq!(frame.len(), 1);
-        let (handle, rect) = frame[0];
-        assert_eq!(rect, Rect::new(0.0, 0.0, 40.0, 10.0));
-        assert_eq!(
-            layout.tree_store.get(handle).map(|t| &t.id),
-            Some(&WidgetId::new("tree:explorer"))
-        );
-    }
-
-    #[test]
-    fn tree_frame_reuses_the_same_handle_across_frames_without_rebuilding() {
-        let mut layout = ScreenLayout::new();
-        layout.push(Surface::Tree {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            tree: sample_tree("tree:explorer", 0),
-        });
-
-        let first = layout.tree_frame();
-        let first_handle = first[0].0;
-        assert_eq!(layout.tree_store.len(), 1);
-
-        // Simulate a retained layout's next frame: the same logical tree,
-        // unchanged, is still at the same surface index.
-        let second = layout.tree_frame();
-        assert_eq!(second[0].0, first_handle);
-        assert_eq!(layout.tree_store.len(), 1);
-
-        // Replace the surface in place (same `WidgetId`, different scroll
-        // state) the way a retained `ScreenLayout` caller would via
-        // `surfaces_mut`, and confirm the identity-keyed slot is updated
-        // rather than inserted as a new entry.
-        layout.surfaces_mut()[0] = Surface::Tree {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            tree: sample_tree("tree:explorer", 5),
-        };
-        let third = layout.tree_frame();
-        assert_eq!(third[0].0, first_handle);
-        assert_eq!(layout.tree_store.len(), 1);
-        assert_eq!(
-            layout.tree_store.get(third[0].0).map(|t| t.scroll_offset),
-            Some(5)
-        );
-
-        // A genuinely new tree id grows the store by exactly one slot.
-        layout.push(Surface::Tree {
-            rect: Rect::new(0.0, 10.0, 40.0, 10.0),
-            tree: sample_tree("tree:outline", 0),
-        });
-        let fourth = layout.tree_frame();
-        assert_eq!(fourth.len(), 2);
-        assert_eq!(layout.tree_store.len(), 2);
-    }
-
-    #[test]
-    fn tree_frame_evicts_handles_for_ids_no_longer_pushed() {
-        let mut layout = ScreenLayout::new();
-        layout.push(Surface::Tree {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            tree: sample_tree("tree:explorer", 0),
-        });
-
-        let first = layout.tree_frame();
-        let stale_handle = first[0].0;
-        assert_eq!(layout.tree_store.len(), 1);
-
-        // Swap the surface in place for a *different* tree id — the
-        // pattern `surfaces_mut`'s doc calls out (a per-tab explorer, a
-        // closed panel reused for a new one). Without eviction this
-        // would leave the old id's slot occupied forever.
-        layout.surfaces_mut()[0] = Surface::Tree {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            tree: sample_tree("tree:outline", 0),
-        };
-        let second = layout.tree_frame();
-
-        assert_eq!(layout.tree_store.len(), 1);
-        assert!(layout.tree_store.get(stale_handle).is_none());
-        assert_eq!(
-            layout.tree_store.get(second[0].0).map(|t| &t.id),
-            Some(&WidgetId::new("tree:outline"))
-        );
-
-        // Dropping the surface entirely (no `Surface::Tree` pushed at
-        // all) evicts the last tracked id too, instead of leaving an
-        // orphaned slot with nothing in `surfaces` to ever revisit it.
-        let mut empty_layout = ScreenLayout::new();
-        empty_layout.push(Surface::Tree {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            tree: sample_tree("tree:explorer", 0),
-        });
-        empty_layout.tree_frame();
-        assert_eq!(empty_layout.tree_store.len(), 1);
-        empty_layout.surfaces_mut()[0] = Surface::Editor {
-            rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-            editor: Editor {
-                id: "ed".into(),
-                rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-                lines: Vec::new(),
-                cursor: None,
-                extra_cursors: Vec::new(),
-                selection: None,
-                extra_selections: Vec::new(),
-                yank_highlight: None,
-                scroll_top: 0,
-                scroll_left: 0,
-                total_lines: 0,
-                max_col: 0,
-                gutter_char_width: 0,
-                is_active: true,
-                show_active_bg: false,
-                has_git_diff: false,
-                has_breakpoints: false,
-                diagnostic_gutter: std::collections::HashMap::new(),
-                code_action_lines: std::collections::HashSet::new(),
-                bracket_match_positions: Vec::new(),
-                active_indent_col: None,
-                tabstop: 4,
-                cursorline: false,
-                lightbulb_glyph: '\0',
-            },
-        };
-        empty_layout.tree_frame();
-        assert_eq!(empty_layout.tree_store.len(), 0);
     }
 
     #[test]
@@ -1878,6 +1522,7 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '\0',
+            paint_options: Default::default(),
         };
         let palette = Palette {
             id: "pal".into(),
@@ -1893,16 +1538,17 @@ mod tests {
             create_label: None,
             preview: None,
             mode: crate::primitives::palette::PaletteMode::List,
+            show_mode_badge: true,
         };
 
         let mut layout = ScreenLayout::new();
-        layout.push(Surface::Editor {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            editor,
+            widget: Box::new(editor),
         });
-        layout.push(Surface::Palette {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 50.0, 50.0),
-            palette,
+            widget: Box::new(palette),
         });
 
         // No `&mut dyn Backend` in scope anywhere in this test — proves
@@ -1912,9 +1558,21 @@ mod tests {
 
         assert_eq!(hit_map.len(), 2);
         // Point in the overlay → highest-z (last-pushed) wins.
-        assert_eq!(hit_map.hit_test(25.0, 25.0), FrameZone::Palette { idx: 1 });
+        assert_eq!(
+            hit_map.hit_test(25.0, 25.0),
+            FrameZone::Widget {
+                idx: 1,
+                id: Some("pal".into())
+            }
+        );
         // Point outside the overlay but inside the editor.
-        assert_eq!(hit_map.hit_test(75.0, 75.0), FrameZone::Editor { idx: 0 });
+        assert_eq!(
+            hit_map.hit_test(75.0, 75.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some("ed".into())
+            }
+        );
         // Point outside everything.
         assert_eq!(hit_map.hit_test(150.0, 150.0), FrameZone::Empty);
     }
@@ -1932,7 +1590,10 @@ mod tests {
                 rows: Vec::new(),
                 scroll_top: 0,
             };
-            Surface::MessageList { rect, list }
+            Surface::Widget {
+                rect,
+                widget: Box::new(list),
+            }
             // `list`'s binding dies here; the `Surface` keeps the value.
         };
 
@@ -1944,7 +1605,10 @@ mod tests {
         assert_eq!(hit_map.zones()[0].0, rect);
         assert_eq!(
             hit_map.hit_test(3.0, 4.0),
-            FrameZone::MessageList { idx: 0 }
+            FrameZone::Widget {
+                idx: 0,
+                id: Some("ml".into())
+            }
         );
         assert_eq!(hit_map.hit_test(100.0, 100.0), FrameZone::Empty);
     }
@@ -1963,9 +1627,9 @@ mod tests {
                 scroll_top: 0,
             };
             let mut layout = ScreenLayout::new();
-            layout.push(Surface::MessageList {
+            layout.push(Surface::Widget {
                 rect: Rect::new(0.0, 0.0, 40.0, 10.0),
-                list,
+                widget: Box::new(list),
             });
             layout
         }
@@ -1974,10 +1638,15 @@ mod tests {
 
         let mut backend = RecordingBackend::new();
         let drawn = layout.draw(&mut backend);
-        assert!(backend.calls.contains(&"draw_message_list"));
 
         assert_eq!(drawn, layout.hit_map());
-        assert_eq!(drawn.hit_test(1.0, 1.0), FrameZone::MessageList { idx: 0 });
+        assert_eq!(
+            drawn.hit_test(1.0, 1.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some("ml".into())
+            }
+        );
     }
 
     /// `tab_stops` derives Tab order from geometry (reading order),
@@ -2010,6 +1679,7 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '\0',
+            paint_options: Default::default(),
         };
         let palette = Palette {
             id: "pal".into(),
@@ -2025,6 +1695,7 @@ mod tests {
             create_label: None,
             preview: None,
             mode: crate::primitives::palette::PaletteMode::List,
+            show_mode_badge: true,
         };
         let split = crate::primitives::split::Split {
             id: "split".into(),
@@ -2037,18 +1708,18 @@ mod tests {
         let mut layout = ScreenLayout::new();
         // Pushed in the "wrong" (bottom-to-top) order — `tab_stops` must
         // still resolve reading order (top-to-bottom) from the rects.
-        layout.push(Surface::Editor {
+        layout.push(Surface::Widget {
             rect: editor.rect,
-            editor,
+            widget: Box::new(editor),
         });
-        layout.push(Surface::Palette {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 50.0, 5.0),
-            palette,
+            widget: Box::new(palette),
         });
         // Structural chrome: must not appear in tab order at all.
-        layout.push(Surface::Split {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 30.0, 100.0, 1.0),
-            split,
+            widget: Box::new(split),
         });
 
         let stops = layout.tab_stops();
@@ -2095,7 +1766,7 @@ mod tests {
             focused_pane: Default::default(),
             has_focus: false,
         };
-        let overlay = DropOverlay {
+        let overlay = crate::primitives::drop_zone::DropOverlay {
             highlight: Some(Rect::new(1.0, 1.0, 2.0, 2.0)),
             insertion_bar: None,
             ghost_position: None,
@@ -2119,6 +1790,8 @@ mod tests {
             visible_row_start: 0,
             visible_row_count: 0,
             total_buffer_lines: 0,
+            scale: Default::default(),
+            sizing: None,
         };
         let pipeline = PipelineView {
             id: "pv".into(),
@@ -2160,120 +1833,187 @@ mod tests {
             buttons: Vec::new(),
             bg: None,
             focused_index: None,
+            ..Default::default()
         };
 
         let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
         let mut layout = ScreenLayout::new();
-        layout.push(Surface::Board { rect, model: board });
-        layout.push(Surface::CommandCenter { rect, cc });
-        layout.push(Surface::DiffView { rect, view: diff });
-        layout.push(Surface::DropOverlay {
-            overlay: overlay.clone(),
-        });
-        layout.push(Surface::Image { rect, image });
-        layout.push(Surface::MessageList {
+        layout.push(Surface::Widget {
             rect,
-            list: message_list,
+            widget: Box::new(board),
         });
-        layout.push(Surface::Minimap { rect, minimap });
-        layout.push(Surface::PipelineView {
+        layout.push(Surface::Widget {
             rect,
-            view: pipeline,
+            widget: Box::new(cc),
         });
-        layout.push(Surface::Progress {
+        layout.push(Surface::Widget {
             rect,
-            bar: progress,
+            widget: Box::new(diff),
         });
-        layout.push(Surface::SidebarPanel {
-            rect,
-            panel: sidebar,
-            hovered: None,
-            pressed: None,
+        layout.push(Surface::Widget {
+            rect: overlay.bounds(),
+            widget: Box::new(overlay.clone()),
         });
-        layout.push(Surface::Spinner { rect, spinner });
-        layout.push(Surface::SplitTree {
+        layout.push(Surface::Widget {
             rect,
-            tree: split_tree,
+            widget: Box::new(image),
         });
-        layout.push(Surface::TextInput {
+        layout.push(Surface::Widget {
             rect,
-            ti: text_input,
+            widget: Box::new(message_list),
         });
-        layout.push(Surface::Toolbar {
+        layout.push(Surface::Widget {
             rect,
-            bar: toolbar,
-            hovered: None,
-            pressed: None,
+            widget: Box::new(minimap),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(pipeline),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(progress),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(sidebar),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(spinner),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(split_tree),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(text_input),
+        });
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(toolbar),
         });
 
         let hit_map = layout.hit_map();
         assert_eq!(hit_map.len(), 14);
 
         let zones: Vec<&FrameZone> = hit_map.zones().iter().map(|(_, z)| z).collect();
-        assert_eq!(zones[0], &FrameZone::Board { idx: 0 });
-        assert_eq!(zones[1], &FrameZone::CommandCenter { idx: 1 });
-        assert_eq!(zones[2], &FrameZone::DiffView { idx: 2 });
-        assert_eq!(zones[3], &FrameZone::DropOverlay { idx: 3 });
-        assert_eq!(zones[4], &FrameZone::Image { idx: 4 });
-        assert_eq!(zones[5], &FrameZone::MessageList { idx: 5 });
-        assert_eq!(zones[6], &FrameZone::Minimap { idx: 6 });
-        assert_eq!(zones[7], &FrameZone::PipelineView { idx: 7 });
-        assert_eq!(zones[8], &FrameZone::Progress { idx: 8 });
-        assert_eq!(zones[9], &FrameZone::SidebarPanel { idx: 9 });
-        assert_eq!(zones[10], &FrameZone::Spinner { idx: 10 });
-        assert_eq!(zones[11], &FrameZone::SplitTree { idx: 11 });
-        assert_eq!(zones[12], &FrameZone::TextInput { idx: 12 });
-        assert_eq!(zones[13], &FrameZone::Toolbar { idx: 13 });
+        assert_eq!(
+            zones[0],
+            &FrameZone::Widget {
+                idx: 0,
+                id: Some(WidgetId::new("board")),
+            }
+        );
+        assert_eq!(
+            zones[1],
+            &FrameZone::Widget {
+                idx: 1,
+                id: Some("cc".into())
+            }
+        );
+        assert_eq!(
+            zones[2],
+            &FrameZone::Widget {
+                idx: 2,
+                id: Some(WidgetId::new("diff")),
+            }
+        );
+        assert_eq!(zones[3], &FrameZone::Widget { idx: 3, id: None });
+        assert_eq!(
+            zones[4],
+            &FrameZone::Widget {
+                idx: 4,
+                id: Some(WidgetId::new("img")),
+            }
+        );
+        assert_eq!(
+            zones[5],
+            &FrameZone::Widget {
+                idx: 5,
+                id: Some(WidgetId::new("ml")),
+            }
+        );
+        assert_eq!(
+            zones[6],
+            &FrameZone::Widget {
+                idx: 6,
+                id: Some(WidgetId::new("mm")),
+            }
+        );
+        assert_eq!(
+            zones[7],
+            &FrameZone::Widget {
+                idx: 7,
+                id: Some(WidgetId::new("pv")),
+            }
+        );
+        assert_eq!(
+            zones[8],
+            &FrameZone::Widget {
+                idx: 8,
+                id: Some(WidgetId::new("pb")),
+            }
+        );
+        assert_eq!(
+            zones[9],
+            &FrameZone::Widget {
+                idx: 9,
+                id: Some(WidgetId::new("sp")),
+            }
+        );
+        assert_eq!(
+            zones[10],
+            &FrameZone::Widget {
+                idx: 10,
+                id: Some(WidgetId::new("sn")),
+            }
+        );
+        assert_eq!(zones[11], &FrameZone::Widget { idx: 11, id: None });
+        assert_eq!(
+            zones[12],
+            &FrameZone::Widget {
+                idx: 12,
+                id: Some(WidgetId::new("ti")),
+            }
+        );
+        assert_eq!(
+            zones[13],
+            &FrameZone::Widget {
+                idx: 13,
+                id: Some(WidgetId::new("tb")),
+            }
+        );
 
-        // `DropOverlay`'s zone rect comes from `DropOverlay::bounds()`,
-        // not a `rect` field it doesn't have.
+        // A drop overlay is pushed at `DropOverlay::bounds()`.
         assert_eq!(hit_map.zones()[3].0, overlay.bounds());
 
-        // Tab order: `DropOverlay` (transient overlay) and `SplitTree`
+        // Tab order: the non-interactive drop overlay and `SplitTree`
         // (structural chrome, like `Split`) don't participate, and
         // neither do the purely-decorative `Image`/`Spinner` or this
         // non-cancellable `Progress` (no activatable affordance).
         let stops = layout.tab_stops();
         let stop_ids: Vec<&str> = stops.iter().map(|(id, _)| id.as_str()).collect();
-        for id in ["board", "cc", "diff", "ml", "mm", "pv", "sp", "ti", "tb"] {
+        for id in ["board", "cc", "diff", "pv", "ti"] {
             assert!(stop_ids.contains(&id), "{id} should be a tab stop");
         }
-        for id in ["img", "sn", "pb", "leaf"] {
+        // A `SidebarPanel`, a `Minimap` and a `MessageList` are
+        // pointer-only (`FocusSpec::None`), and a toolbar with no button
+        // has nothing to focus.
+        for id in ["img", "mm", "ml", "sn", "pb", "leaf", "sp", "tb"] {
             assert!(!stop_ids.contains(&id), "{id} should not be a tab stop");
         }
-        assert_eq!(stop_ids.len(), 9);
+        assert_eq!(stop_ids.len(), 5);
     }
 
-    /// A cancellable `Progress` bar *does* get a tab stop — the cancel
-    /// affordance (`ProgressBarHit::Cancel`) is a real interaction, unlike
-    /// a bare progress readout.
+    /// A `Float` pushed as `Surface::Widget` paints through
+    /// `DrawsPrimitives::draw_dyn`, gets a `FrameZone::Widget` hit region
+    /// at its resolved bounds, and stays out of Tab order — the same
+    /// transient-overlay treatment `Tooltip`/`ContextMenu`/`Dialog` get
+    /// (see this module's `tab_stops` doc).
     #[test]
-    fn cancellable_progress_is_a_tab_stop() {
-        let progress = ProgressBar {
-            id: "pb".into(),
-            label: String::new(),
-            value: None,
-            frame_idx: 0,
-            cancellable: true,
-            accent: None,
-        };
-        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
-        let mut layout = ScreenLayout::new();
-        layout.push(Surface::Progress {
-            rect,
-            bar: progress,
-        });
-        let stops = layout.tab_stops();
-        assert_eq!(stops.len(), 1);
-        assert_eq!(stops[0].0.as_str(), "pb");
-    }
-
-    /// `Surface::Float` dispatches to `Backend::draw_float` and is
-    /// excluded from Tab order — same transient-overlay treatment as
-    /// `Tooltip`/`ContextMenu`/`Dialog` (see this module's
-    /// `tab_stops` doc).
-    #[test]
-    fn surface_float_dispatches_to_draw_float_and_is_excluded_from_tab_stops() {
+    fn a_float_widget_surface_paints_and_is_excluded_from_tab_stops() {
         use crate::layout::{Anchor, Side};
         use crate::testing::RecordingBackend;
         use crate::{Float, FloatMeasure};
@@ -2303,6 +2043,7 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '\0',
+            paint_options: Default::default(),
         };
         let float = Float::new(
             WidgetId::new("f"),
@@ -2314,18 +2055,25 @@ mod tests {
         );
 
         let mut layout = ScreenLayout::new();
-        layout.push(Surface::Editor {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            editor,
+            widget: Box::new(editor),
         });
-        layout.push(Surface::Float {
-            float,
-            layout: float_layout,
+        layout.push(Surface::Widget {
+            rect: float_layout.bounds,
+            widget: Box::new(float),
         });
 
         let mut backend = RecordingBackend::new();
-        layout.draw(&mut backend);
-        assert!(backend.calls.contains(&"draw_float"));
+        let hit_map = layout.draw(&mut backend);
+        assert_eq!(hit_map.zones()[1].0, float_layout.bounds);
+        assert_eq!(
+            hit_map.zones()[1].1,
+            FrameZone::Widget {
+                idx: 1,
+                id: Some(WidgetId::new("f")),
+            }
+        );
 
         let stops = layout.tab_stops();
         assert_eq!(
@@ -2337,19 +2085,608 @@ mod tests {
         assert_eq!(stops[0].0.as_str(), "ed");
     }
 
+    /// A `TextField` pushed as `Surface::Widget` paints through
+    /// `DrawsPrimitives::draw_dyn`, produces a `FrameZone::Widget` hit
+    /// region at the field's own rect, and is a Tab stop — the same
+    /// `Surface`/`FrameZone`/`zone_for`/`tab_stops` wiring every other
+    /// focusable widget gets, so a `TextField` dropped into a
+    /// `ScreenLayout` (a Finder-style search box above a list, say) is
+    /// reachable the same way.
+    #[test]
+    fn a_text_field_widget_surface_paints_and_is_a_tab_stop() {
+        use crate::testing::RecordingBackend;
+        use crate::TextField;
+
+        let rect = Rect::new(0.0, 0.0, 10.0, 1.0);
+        let field = TextField::new(WidgetId::new("search")).with_value("hi");
+
+        let mut layout = ScreenLayout::new();
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(field),
+        });
+
+        let mut backend = RecordingBackend::new();
+        let hit_map = layout.draw(&mut backend);
+        assert_eq!(hit_map.zones()[0].0, rect);
+        assert_eq!(
+            hit_map.zones()[0].1,
+            FrameZone::Widget {
+                idx: 0,
+                id: Some(WidgetId::new("search")),
+            }
+        );
+
+        let stops = layout.tab_stops();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].0.as_str(), "search");
+    }
+
+    /// `CellGrid` has no bespoke `Backend::draw_cell_grid` method — it
+    /// paints exclusively through `DrawsPrimitives::draw_dyn` via
+    /// `Surface::Widget` (see that `Surface` variant's own doc) — so
+    /// unlike every `assert!(backend.calls.contains(...))` check above,
+    /// there is no named call to assert on here. What this still proves:
+    /// `zone_for` wires a `draw_dyn`-only `Surface` variant exactly like
+    /// every bespoke-method one, and `ScreenLayout::draw` never panics
+    /// calling it through a backend (`RecordingBackend`) with no
+    /// `PaintSurface`/cell-buffer of its own — the exact "resolve
+    /// layout, maybe paint" degrade `DrawsPrimitives::draw_dyn`'s own
+    /// doc promises.
+    ///
+    /// `tab_stops()` answers from the widget's own
+    /// `DynWidget::focus()`, not from field presence: `CellGrid`
+    /// declares `FocusSpec::Stop` while it has cells to put a cursor on,
+    /// and `FocusSpec::None` for an empty sheet. Unlike every hard-coded
+    /// `Surface` variant above (which contribute a tab stop
+    /// unconditionally), the same `Surface::Widget` arm reports one stop
+    /// for the populated sheet and none for the empty one, so both
+    /// layouts below share one code path and differ only in what the
+    /// widget itself declares.
+    #[test]
+    fn surface_widget_dispatches_through_draw_dyn_and_takes_its_tab_stop_from_focus() {
+        use crate::primitives::cell_grid::{Cell, CellGrid};
+        use crate::testing::RecordingBackend;
+
+        let rect = Rect::new(0.0, 0.0, 20.0, 5.0);
+        let grid = CellGrid {
+            id: WidgetId::new("grid:sheet"),
+            row_count: 4,
+            col_count: 4,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            row_scroll: 0,
+            col_scroll: 0,
+            default_row_height: 1.0,
+            default_col_width: 6.0,
+            row_heights: Default::default(),
+            col_widths: Default::default(),
+            show_row_headers: false,
+            show_col_headers: false,
+            row_labels: Default::default(),
+            col_labels: Default::default(),
+            cursor: (0, 0),
+            selection_anchor: None,
+            cells: vec![vec![Cell::plain("hi")]],
+            loaded_row_start: 0,
+            loaded_col_start: 0,
+            has_focus: true,
+            show_scrollbar: false,
+            editing: None,
+            column_separators: false,
+            striped: false,
+        };
+
+        let mut layout = ScreenLayout::new();
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(grid.clone()),
+        });
+
+        let mut backend = RecordingBackend::new();
+        let hit_map = layout.draw(&mut backend);
+        assert_eq!(hit_map.zones()[0].0, rect);
+        assert_eq!(
+            hit_map.zones()[0].1,
+            FrameZone::Widget {
+                idx: 0,
+                id: Some(grid.id)
+            }
+        );
+
+        assert_eq!(layout.tab_stops(), vec![(grid.id, rect)]);
+
+        let empty_grid = CellGrid {
+            row_count: 0,
+            col_count: 0,
+            cells: Vec::new(),
+            ..grid.clone()
+        };
+        let mut empty_layout = ScreenLayout::new();
+        empty_layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(empty_grid),
+        });
+        assert_eq!(empty_layout.tab_stops(), Vec::new());
+    }
+
+    /// `into_frame_tree` keeps every widget with an id and skips one
+    /// without — there is no id to route an event to.
+    #[test]
+    fn into_frame_tree_keeps_only_widgets_with_an_id() {
+        use crate::primitives::cell_grid::{Cell, CellGrid};
+        use crate::types::WidgetId as Id;
+
+        let widget_rect = Rect::new(0.0, 0.0, 20.0, 5.0);
+        let grid = CellGrid {
+            id: Id::new("grid:sheet"),
+            row_count: 1,
+            col_count: 1,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            row_scroll: 0,
+            col_scroll: 0,
+            default_row_height: 1.0,
+            default_col_width: 6.0,
+            row_heights: Default::default(),
+            col_widths: Default::default(),
+            show_row_headers: false,
+            show_col_headers: false,
+            row_labels: Default::default(),
+            col_labels: Default::default(),
+            cursor: (0, 0),
+            selection_anchor: None,
+            cells: vec![vec![Cell::plain("hi")]],
+            loaded_row_start: 0,
+            loaded_col_start: 0,
+            has_focus: false,
+            show_scrollbar: false,
+            editing: None,
+            column_separators: false,
+            striped: false,
+        };
+
+        let mut layout = ScreenLayout::new();
+        layout.push(Surface::Widget {
+            rect: Rect::new(0.0, 10.0, 20.0, 1.0),
+            widget: Box::new(SplitTree::Leaf("leaf".into())),
+        });
+        layout.push(Surface::Widget {
+            rect: widget_rect,
+            widget: Box::new(grid.clone()),
+        });
+
+        let tree = layout.into_frame_tree();
+        assert_eq!(tree.nodes().len(), 1);
+        let node = tree.find(&grid.id).expect("widget node survives");
+        assert_eq!(node.rect, widget_rect);
+    }
+
+    /// The TUI side of the same wiring: `ScreenLayout::draw` through a
+    /// real `TuiBackend` paints the grid's actual cell text, not just an
+    /// empty reserved rect — proving `Surface::Widget` → `draw_dyn` →
+    /// `DynWidget::paint` → `Primitive::paint_cells` →
+    /// `crate::tui::draw_cell_grid` end to end.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn surface_widget_paints_real_cell_text_through_tui_backend() {
+        use crate::primitives::cell_grid::{Cell, CellGrid};
+        use crate::runner::{AppLogic, Reaction};
+        use crate::tui::testing::TuiDriver;
+
+        let grid = CellGrid {
+            id: WidgetId::new("grid:sheet"),
+            row_count: 4,
+            col_count: 4,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            row_scroll: 0,
+            col_scroll: 0,
+            default_row_height: 1.0,
+            default_col_width: 6.0,
+            row_heights: Default::default(),
+            col_widths: Default::default(),
+            show_row_headers: false,
+            show_col_headers: false,
+            row_labels: Default::default(),
+            col_labels: Default::default(),
+            cursor: (0, 0),
+            selection_anchor: None,
+            cells: vec![vec![Cell::plain("ahoy")]],
+            loaded_row_start: 0,
+            loaded_col_start: 0,
+            has_focus: true,
+            show_scrollbar: false,
+            editing: None,
+            column_separators: false,
+            striped: false,
+        };
+
+        struct ShowGrid(CellGrid);
+        impl AppLogic for ShowGrid {
+            type AreaId = ();
+            fn render(&self, backend: &mut dyn Backend, _area: ()) {
+                let mut layout = ScreenLayout::new();
+                layout.push(Surface::Widget {
+                    rect: Rect::new(0.0, 0.0, 20.0, 5.0),
+                    widget: Box::new(self.0.clone()),
+                });
+                layout.draw(backend);
+            }
+            fn handle(&mut self, _event: crate::UiEvent, _backend: &mut dyn Backend) -> Reaction {
+                Reaction::Continue
+            }
+        }
+
+        let driver = TuiDriver::new(ShowGrid(grid), 20, 5);
+        assert!(
+            driver.screen_contains("ahoy"),
+            "the grid's own cell text must appear on screen: {}",
+            driver.screen()
+        );
+    }
+
+    /// A tiny second [`Interactive`] widget, distinct from
+    /// [`crate::primitives::cell_grid::CellGrid`] in every way that
+    /// matters for proving [`Surface::Widget`] is generic rather than
+    /// quietly special-cased for one type: its own [`Primitive::Layout`]
+    /// shape, its own [`Primitive::Event`], and a real [`FocusSpec::Stop`]
+    /// rather than [`crate::non_interactive!`]'s `FocusSpec::None`.
+    #[derive(Debug, Clone)]
+    struct Badge {
+        id: WidgetId,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct BadgeLayout {
+        area: Rect,
+    }
+
+    impl crate::a11y::A11yPrimitive for Badge {
+        fn a11y_info(&self) -> crate::a11y::A11yInfo {
+            crate::a11y::A11yInfo::default()
+        }
+    }
+
+    impl crate::primitive::Primitive for Badge {
+        type Layout = BadgeLayout;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+            BadgeLayout { area: rect }
+        }
+
+        fn paint(
+            &self,
+            _layout: &Self::Layout,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl crate::interactive::Interactive for Badge {
+        type State = ();
+        type Action = crate::interactive::Never;
+
+        fn focus(&self) -> crate::interactive::FocusSpec {
+            crate::interactive::FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            _state: &mut Self::State,
+            _event: &crate::interactive::RoutedEvent,
+            _layout: &Self::Layout,
+            _cx: &mut crate::interactive::EventCx,
+        ) -> crate::Handled<Self::Action> {
+            crate::Handled::Ignored
+        }
+    }
+
+    /// Two different [`Surface::Widget`]s — an empty [`CellGrid`] (whose
+    /// [`Interactive::focus`] answers `FocusSpec::None`, there being no
+    /// cell to put a cursor on) and the test-local [`Badge`] (a real
+    /// [`Interactive`] impl declaring
+    /// `FocusSpec::Stop`) — pushed into one [`ScreenLayout`] and drawn
+    /// through [`crate::testing::RecordingBackend`]. Proves the single
+    /// `Surface::Widget` arm in `draw`/`zone_for` handles both without
+    /// caring which concrete widget it erased (each gets its own zone,
+    /// with its own id, and — via a direct `draw_dyn` call outside
+    /// `ScreenLayout` — its own correctly downcast [`PrimitiveLayout`]),
+    /// while `tab_stops` tells them apart correctly by consulting each
+    /// one's own `DynWidget::focus()` rather than treating every
+    /// `Surface::Widget` alike.
+    #[test]
+    fn two_different_surface_widgets_get_distinct_zones_tab_stops_and_layouts() {
+        use crate::primitives::cell_grid::CellGrid;
+        use crate::testing::RecordingBackend;
+
+        let grid_rect = Rect::new(0.0, 0.0, 20.0, 5.0);
+        let grid = CellGrid {
+            id: WidgetId::new("grid:sheet"),
+            row_count: 0,
+            col_count: 0,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            row_scroll: 0,
+            col_scroll: 0,
+            default_row_height: 1.0,
+            default_col_width: 6.0,
+            row_heights: Default::default(),
+            col_widths: Default::default(),
+            show_row_headers: false,
+            show_col_headers: false,
+            row_labels: Default::default(),
+            col_labels: Default::default(),
+            cursor: (0, 0),
+            selection_anchor: None,
+            cells: Vec::new(),
+            loaded_row_start: 0,
+            loaded_col_start: 0,
+            has_focus: true,
+            show_scrollbar: false,
+            editing: None,
+            column_separators: false,
+            striped: false,
+        };
+        let badge_rect = Rect::new(0.0, 6.0, 4.0, 1.0);
+        let badge = Badge {
+            id: WidgetId::new("badge:1"),
+        };
+
+        let mut layout = ScreenLayout::new();
+        layout.push(Surface::Widget {
+            rect: grid_rect,
+            widget: Box::new(grid.clone()),
+        });
+        layout.push(Surface::Widget {
+            rect: badge_rect,
+            widget: Box::new(badge.clone()),
+        });
+
+        let mut backend = RecordingBackend::new();
+        let hit_map = layout.draw(&mut backend);
+
+        assert_eq!(hit_map.zones()[0].0, grid_rect);
+        assert_eq!(
+            hit_map.zones()[0].1,
+            FrameZone::Widget {
+                idx: 0,
+                id: Some(grid.id)
+            }
+        );
+        assert_eq!(hit_map.zones()[1].0, badge_rect);
+        assert_eq!(
+            hit_map.zones()[1].1,
+            FrameZone::Widget {
+                idx: 1,
+                id: Some(badge.id)
+            }
+        );
+
+        // Only `badge` is a tab stop: its `Interactive::focus()` answers
+        // `FocusSpec::Stop`, while the empty `grid` answers
+        // `FocusSpec::None`.
+        assert_eq!(layout.tab_stops(), vec![(badge.id, badge_rect)]);
+
+        let grid_layout = backend.draw_dyn(grid_rect, &grid, &());
+        let grid_layout = grid_layout
+            .downcast_ref::<crate::primitives::cell_grid::CellGridPrimitiveLayout>()
+            .expect("CellGrid's own layout downcasts back to CellGridPrimitiveLayout");
+        assert_eq!(grid_layout.area, grid_rect);
+
+        let badge_layout = backend.draw_dyn(badge_rect, &badge, &());
+        let badge_layout = badge_layout
+            .downcast_ref::<BadgeLayout>()
+            .expect("Badge's own layout downcasts back to BadgeLayout");
+        assert_eq!(badge_layout.area, badge_rect);
+    }
+
+    /// A [`ListView`] reached through [`Surface::Widget`] must hit-test
+    /// as [`FrameZone::Widget`] both live (`ScreenLayout::zone_for`) and
+    /// after an [`OwnedFrame::from_layout`] capture/replay round trip
+    /// (`OwnedContent::ListWidget`'s own `zone()`) — the same parity
+    /// [`OwnedContent::zone`]'s own doc promises.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn list_view_reached_through_surface_widget_round_trips_as_frame_zone_widget() {
+        let list_rect = Rect::new(0.0, 0.0, 20.0, 5.0);
+        let list = ListView {
+            id: WidgetId::new("list:widget"),
+            title: None,
+            items: Vec::new(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        };
+
+        let mut layout = ScreenLayout::new();
+        layout.push(Surface::Widget {
+            rect: list_rect,
+            widget: Box::new(list.clone()),
+        });
+
+        let live_hit_map = layout.hit_map();
+        assert_eq!(
+            live_hit_map.hit_test(1.0, 1.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some(list.id)
+            }
+        );
+
+        let captured = OwnedFrame::from_layout(&layout);
+        let json = serde_json::to_string(&captured).expect("OwnedFrame serializes");
+        let restored: OwnedFrame = serde_json::from_str(&json).expect("OwnedFrame deserializes");
+        let replayed_hit_map = restored.hit_map();
+        assert_eq!(
+            replayed_hit_map.hit_test(1.0, 1.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some(list.id)
+            },
+            "a captured Surface::Widget(ListView) must hit-test identically to the live layout"
+        );
+    }
+
+    /// A widget whose [`Interactive::focus`] answers [`FocusSpec::Children`]
+    /// with more than one declared child — standing in for the
+    /// `DataTable`/`TreeTable` ports [`FocusSpec::Children`] exists for.
+    #[derive(Debug, Clone)]
+    struct MultiCellWidget {
+        id: WidgetId,
+    }
+
+    impl crate::a11y::A11yPrimitive for MultiCellWidget {
+        fn a11y_info(&self) -> crate::a11y::A11yInfo {
+            crate::a11y::A11yInfo::default()
+        }
+    }
+
+    impl crate::primitive::Primitive for MultiCellWidget {
+        type Layout = BadgeLayout;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+            BadgeLayout { area: rect }
+        }
+
+        fn paint(
+            &self,
+            _layout: &Self::Layout,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl crate::interactive::Interactive for MultiCellWidget {
+        type State = ();
+        type Action = crate::interactive::Never;
+
+        fn focus(&self) -> crate::interactive::FocusSpec {
+            crate::interactive::FocusSpec::Children(vec![
+                crate::interactive::FocusStop {
+                    sub: crate::interactive::SubTarget(0),
+                },
+                crate::interactive::FocusStop {
+                    sub: crate::interactive::SubTarget(1),
+                },
+                crate::interactive::FocusStop {
+                    sub: crate::interactive::SubTarget(2),
+                },
+            ])
+        }
+
+        fn handle(
+            &self,
+            _state: &mut Self::State,
+            _event: &crate::interactive::RoutedEvent,
+            _layout: &Self::Layout,
+            _cx: &mut crate::interactive::EventCx,
+        ) -> crate::Handled<Self::Action> {
+            crate::Handled::Ignored
+        }
+    }
+
+    /// [`ScreenLayout::widget_tab_stops`]'s [`FocusSpec::Children`] arm must
+    /// contribute exactly one `(WidgetId, Rect)` entry regardless of how
+    /// many children the widget declares: `tab_stops()`'s tuple shape has
+    /// nowhere to carry a per-child [`crate::interactive::FocusStop::sub`],
+    /// so one entry per child would be a run of byte-identical duplicates.
+    /// [`crate::focus::FocusTree::focus_next`]'s flat-list stepper resolves
+    /// `tab_order.position()` to the *first* matching entry and compares
+    /// the *next* slot against the currently focused id — with
+    /// duplicates, that next slot is the same id, so `set_focus` sees no
+    /// change and Tab/Shift+Tab can never leave the widget. A single stop
+    /// keeps the widget reachable and leavable by keyboard until a richer
+    /// return shape exists.
+    #[test]
+    fn widget_tab_stops_collapses_focus_spec_children_to_one_stop() {
+        let widget = MultiCellWidget {
+            id: WidgetId::new("multicell:1"),
+        };
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+
+        let stops = ScreenLayout::widget_tab_stops(rect, &widget);
+        assert_eq!(
+            stops,
+            vec![(widget.id, rect)],
+            "FocusSpec::Children must collapse to exactly one tab stop, not one per child"
+        );
+
+        // Exercised end-to-end through a real `ScreenLayout` too: pushing
+        // the widget and reading `tab_stops()` must still show only one
+        // stop, and `FocusTree` must therefore be able to step off it.
+        let mut layout = ScreenLayout::new();
+        layout.push(Surface::Widget {
+            rect,
+            widget: Box::new(widget.clone()),
+        });
+        let other_id = WidgetId::new("other:1");
+        layout.push(Surface::Widget {
+            rect: Rect::new(0.0, 11.0, 10.0, 1.0),
+            widget: Box::new(Badge { id: other_id }),
+        });
+
+        let all_stops = layout.tab_stops();
+        assert_eq!(
+            all_stops.iter().filter(|(id, _)| *id == widget.id).count(),
+            1,
+            "a Children-focus widget must appear exactly once in tab_stops()"
+        );
+
+        let mut focus = crate::focus::FocusTree::new();
+        focus.sync_tab_order(&all_stops);
+        focus.set_focus(Some((widget.id, None)));
+        assert!(
+            focus.focus_next(),
+            "Tab must be able to leave a FocusSpec::Children widget"
+        );
+        assert_eq!(focus.focused(), Some(&(other_id, None)));
+    }
+
     /// `FrameHitMap` is serializable: round-trips through JSON
     /// (exercising the new `FrameZone` variants too) and reconstructs
     /// via `from_zones`/`zones`.
     #[test]
     fn frame_hit_map_serde_round_trip() {
         let mut map = FrameHitMap::new();
-        map.push(Rect::new(0.0, 0.0, 10.0, 10.0), FrameZone::Board { idx: 0 });
-        map.push(Rect::new(0.0, 0.0, 5.0, 5.0), FrameZone::Toolbar { idx: 1 });
+        map.push(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some(WidgetId::new("board")),
+            },
+        );
+        map.push(
+            Rect::new(0.0, 0.0, 5.0, 5.0),
+            FrameZone::Widget { idx: 1, id: None },
+        );
 
         let json = serde_json::to_string(&map).expect("FrameHitMap serializes");
         let restored: FrameHitMap = serde_json::from_str(&json).expect("FrameHitMap deserializes");
         assert_eq!(restored, map);
-        assert_eq!(restored.hit_test(1.0, 1.0), FrameZone::Toolbar { idx: 1 });
+        assert_eq!(
+            restored.hit_test(1.0, 1.0),
+            FrameZone::Widget { idx: 1, id: None }
+        );
 
         // `from_zones` is the inverse of `zones()` — a map rebuilt from
         // its own owned data behaves identically.
@@ -2387,6 +2724,7 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '\0',
+            paint_options: Default::default(),
         };
         let palette = Palette {
             id: "pal".into(),
@@ -2402,16 +2740,17 @@ mod tests {
             create_label: None,
             preview: None,
             mode: crate::primitives::palette::PaletteMode::List,
+            show_mode_badge: true,
         };
 
         let mut layout = ScreenLayout::new();
-        layout.push(Surface::Editor {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            editor,
+            widget: Box::new(editor),
         });
-        layout.push(Surface::Palette {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 50.0, 50.0),
-            palette,
+            widget: Box::new(palette),
         });
 
         let captured = OwnedFrame::from_layout(&layout);
@@ -2425,9 +2764,21 @@ mod tests {
         assert_eq!(hit_map.len(), 2);
         // Point in the overlay → highest-z (last-pushed) wins, same as
         // `ScreenLayout::hit_map` would have reported for the source.
-        assert_eq!(hit_map.hit_test(25.0, 25.0), FrameZone::Palette { idx: 1 });
+        assert_eq!(
+            hit_map.hit_test(25.0, 25.0),
+            FrameZone::Widget {
+                idx: 1,
+                id: Some("pal".into())
+            }
+        );
         // Point outside the overlay but inside the editor.
-        assert_eq!(hit_map.hit_test(75.0, 75.0), FrameZone::Editor { idx: 0 });
+        assert_eq!(
+            hit_map.hit_test(75.0, 75.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some("ed".into())
+            }
+        );
         // Point outside everything.
         assert_eq!(hit_map.hit_test(150.0, 150.0), FrameZone::Empty);
     }
@@ -2469,12 +2820,13 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '\0',
+            paint_options: Default::default(),
         };
 
         let mut layout = ScreenLayout::new();
-        layout.push(Surface::Editor {
+        layout.push(Surface::Widget {
             rect: Rect::new(0.0, 0.0, 20.0, 5.0),
-            editor,
+            widget: Box::new(editor),
         });
 
         let captured = OwnedFrame::from_layout(&layout);
@@ -2507,7 +2859,13 @@ mod tests {
             .expect("render ran at least once during TuiDriver::new");
 
         assert!(!hit_map.is_empty());
-        assert_eq!(hit_map.hit_test(1.0, 1.0), FrameZone::Editor { idx: 0 });
+        assert_eq!(
+            hit_map.hit_test(1.0, 1.0),
+            FrameZone::Widget {
+                idx: 0,
+                id: Some("ed".into())
+            }
+        );
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -23,13 +23,13 @@
 use {{crate_name}} as app;
 
 #[cfg(feature = "tui")]
-fn main() {
-    quadraui::tui::shell_runner::run_with_shell(app::App::new(), app::App::config());
+fn main() -> Result<(), quadraui::RunError> {
+    quadraui::tui::shell_runner::run_with_shell(app::App::new(), app::App::config())
 }
 
 #[cfg(all(feature = "gtk", not(feature = "tui")))]
-fn main() {
-    quadraui::gtk::shell_runner::run_with_shell(app::App::new(), app::App::config());
+fn main() -> Result<(), quadraui::RunError> {
+    quadraui::gtk::shell_runner::run_with_shell(app::App::new(), app::App::config())
 }
 
 #[cfg(all(
@@ -37,7 +37,7 @@ fn main() {
     target_os = "macos",
     not(any(feature = "tui", feature = "gtk"))
 ))]
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::macos::shell_runner::run_with_shell(app::App::new(), app::App::config())
 }
 
@@ -46,7 +46,7 @@ fn main() -> std::process::ExitCode {
     not(any(feature = "tui", feature = "gtk")),
     not(all(feature = "macos", target_os = "macos"))
 ))]
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::win::shell_runner::run_with_shell(app::App::new(), app::App::config())
 }
 

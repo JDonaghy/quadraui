@@ -30,9 +30,26 @@
 //! The trait carries an [`AppLogic::AreaId`] associated type. In
 //! practice all runners (GTK single-DA, TUI) use `type AreaId = ()`
 //! and pass `Default::default()`. The single-DA model uses zone routing
-//! via `AppShell::compute_layout` + `FrameHitMap` hit-testing, not
-//! multiple GTK DrawingAreas. The associated type is retained as a
-//! compatibility seam.
+//! via `ShellView::compute_layout`'s resolved rects, hit-tested directly
+//! by the app, not multiple GTK DrawingAreas. The associated type is
+//! retained as a compatibility seam.
+//!
+//! # A fourth, optional loop phase: the control channel
+//!
+//! Behind the `control` feature, a runner may also service a
+//! [`crate::control::ControlPort`] once per loop iteration — a thread
+//! that does not own the event loop submits a request there and it comes
+//! back through [`AppLogic::handle`] exactly like real input, so an app
+//! written against this trait alone already supports it for free. See
+//! `crate::control`'s module doc and `tui::run::TuiRunner::attach_control`
+//! for the TUI wiring.
+//!
+//! [`AppLogic::command_specs`]/[`AppLogic::run_command`] are the same
+//! control feature's "Level 2": named commands that act on the app's own
+//! model, independent of any widget. Both default to "nothing
+//! registered" so overriding them is opt-in; see
+//! `crate::control::CommandRegistry`'s doc for the usual way an app
+//! implements them.
 
 use std::time::Duration;
 
@@ -173,8 +190,8 @@ pub enum StepOutcome {
 pub trait AppLogic {
     /// Identifier for distinct render targets. All current runners
     /// use `type AreaId = ()` — zone routing is handled by
-    /// `AppShell::compute_layout` + `FrameHitMap`, not multiple DAs.
-    /// Retained as a compatibility seam.
+    /// `ShellView::compute_layout`'s resolved rects, hit-tested directly
+    /// by the app, not multiple DAs. Retained as a compatibility seam.
     type AreaId: Copy + Eq + std::fmt::Debug + Default;
 
     /// One-time setup hook. Called by the runner after backend
@@ -260,8 +277,9 @@ pub trait AppLogic {
         false
     }
 
-    /// Opt into the shared runner-owned [`crate::focus::FocusManager`]:
-    /// returns the current frame's Tab/Shift+Tab order as
+    /// Opt into the shared runner-owned [`crate::focus::FocusTree`]: tab
+    /// stops not already covered by [`Self::frame_tree`]'s own
+    /// [`crate::interactive::Interactive::focus`] declarations, as
     /// `(WidgetId, Rect)` pairs in cycle order — typically
     /// [`crate::frame::ScreenLayout::tab_stops`]'s output.
     ///
@@ -271,18 +289,94 @@ pub trait AppLogic {
     ///
     /// Once this returns a non-empty list, the runner claims
     /// Tab/Shift+Tab globally: the shared pipeline intercepts them,
-    /// cycles [`crate::Backend::focus_manager`], and delivers
+    /// cycles [`crate::focus::FocusTree`], and delivers
     /// [`crate::UiEvent::FocusChanged`] to [`Self::handle`] instead of
     /// the raw key press — see that event's doc for the exact contract,
     /// including why a widget that treats literal Tab as input (a code
     /// editor's indent command, say) should stay out of this list.
     ///
+    /// Named "extra" because an app whose [`Self::frame_tree`] already
+    /// declares real [`crate::interactive::Interactive::focus`] stops
+    /// doesn't need to repeat them here — this method exists for whatever
+    /// a `frame_tree` can't yet express instead, e.g. a main-tree `"form"`
+    /// extra holding engine focus outside any `Interactive` widget. A
+    /// `frame_tree` node's own focus stops are cycled by this same Tab
+    /// step (concatenated with whatever this method returns) only once
+    /// that node's id also appears here — they aren't picked up
+    /// automatically just by declaring
+    /// [`crate::interactive::Interactive::focus`].
+    ///
     /// Called on `&self` (no interior mutability required) both when a
-    /// Tab/Shift+Tab keystroke arrives and once per frame after
-    /// `render`, to resolve the focused widget's rect for
+    /// Tab/Shift+Tab keystroke arrives and once per frame after `render`,
+    /// to resolve the focused widget's rect for
     /// [`crate::Backend::draw_focus_ring`].
-    fn tab_stops(&self, _area: Self::AreaId) -> Vec<(WidgetId, Rect)> {
+    fn extra_tab_stops(&self, _area: Self::AreaId) -> Vec<(WidgetId, Rect)> {
         Vec::new()
+    }
+
+    /// Opt into the shared widget-contract routing engine (see
+    /// `crate::runtime::preprocess_event`'s widget-routing step and
+    /// [`crate::frame_tree`]'s module doc): the current frame's
+    /// [`crate::interactive::Interactive`] widgets, as a
+    /// [`crate::frame_tree::FrameTree`] — typically
+    /// [`crate::frame::ScreenLayout::into_frame_tree`]'s output.
+    ///
+    /// Defaults to an empty [`crate::frame_tree::FrameTree`], meaning
+    /// **zero behavior change**: the routing engine's hit-test/capture/
+    /// Enter-Leave/focus steps all gate on this being non-empty, the same
+    /// way the Tab/Shift+Tab cycling in step 4 of `preprocess_event` gates
+    /// on [`Self::tab_stops`] being non-empty.
+    ///
+    /// Called `&self`-only, like [`Self::tab_stops`], and on-demand —
+    /// once per routed event, not once per frame — since a
+    /// [`crate::frame_tree::FrameTree`] node owns a type-erased widget
+    /// *value* with no lifetime that could outlive one call; see
+    /// [`crate::frame_tree`]'s module doc for why that rules out caching
+    /// it across the frame the way [`Self::tab_stops`]'s own owned
+    /// `(WidgetId, Rect)` pairs typically are.
+    fn frame_tree(&self, _area: Self::AreaId) -> crate::frame_tree::FrameTree {
+        crate::frame_tree::FrameTree::new()
+    }
+
+    /// This app's "Level 2" named-command specs (see
+    /// [`crate::control`]'s "Levels" doc section) — what `quadraui-mcp`'s
+    /// `tools/list` appends after its four built-in Level 1 tools, and
+    /// what [`crate::control::cli`]'s `--json` helper lists.
+    ///
+    /// Defaults to empty: an app that never registers a
+    /// [`crate::control::CommandRegistry`] gets no Level 2 commands, zero
+    /// behavior change.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    fn command_specs(&self) -> Vec<crate::control::CommandSpec> {
+        Vec::new()
+    }
+
+    /// Runs one Level 2 named command against this app's own model — see
+    /// [`Self::command_specs`]. [`crate::control::ControlRequest::Command`]
+    /// calls this for a request arriving over an attached
+    /// [`crate::control::ControlPort`]; [`crate::control::cli::run`] calls
+    /// it directly, with no control channel, no event loop, and no
+    /// backend at all.
+    ///
+    /// The usual implementation stashes a
+    /// `crate::control::CommandRegistry<Self>` as a field and swaps it
+    /// out for the call so the registered closures can take `&mut Self`
+    /// without aliasing the field that holds them — see
+    /// [`crate::control::CommandRegistry::run`]'s doc for that exact
+    /// dance.
+    ///
+    /// Defaults to [`crate::control::CommandError::NotFound`] for every
+    /// name — the same "unknown command" answer the control channel
+    /// always gave before Level 2 existed.
+    #[cfg(feature = "control")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+    fn run_command(
+        &mut self,
+        name: &str,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::control::CommandError> {
+        Err(crate::control::CommandError::NotFound(name.to_string()))
     }
 }
 

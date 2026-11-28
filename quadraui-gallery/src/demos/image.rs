@@ -4,13 +4,13 @@
 //! (`Contain` letterboxes within the icon slot; `Cover` fills it,
 //! cropping) painted left of a small `File`/`Edit`/`View` menu bar —
 //! GTK decodes the real PNG via `gdk_pixbuf`; TUI paints the
-//! descriptor's `fallback_text` instead (both through one
-//! `Backend::draw_image` call).
+//! descriptor's `fallback_text` instead (both through the widget's own
+//! contract).
 
 use quadraui::{
-    Backend, BackendCaps, Color, Image, ImageFit, ImageHit, ImageSource, InteractionState, MenuBar,
-    MenuBarHit, MenuBarItem, MouseButton, Reaction, Rect, StatusBar, StatusBarSegment, UiEvent,
-    WidgetId,
+    resolve_bar_height, Backend, BackendCaps, Color, DrawsPrimitives, Image, ImageFit, ImageHit,
+    ImageSource, MenuBar, MenuBarHit, MenuBarItem, MouseButton, Reaction, Rect, StatusBar,
+    StatusBarSegment, Style, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
@@ -18,6 +18,21 @@ use crate::demo::{extract_region, Demo};
 const SOURCE: &str = include_str!("image.rs");
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/quadra_logo.png");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct ImageDemo {
@@ -57,9 +72,9 @@ impl ImageDemo {
     }
 
     fn bar_rects(area: Rect, backend: &dyn Backend) -> (Rect, Rect, Rect) {
-        let lh = backend.line_height();
-        let full = Rect::new(area.x, area.y, area.width, lh);
-        let icon_width = lh * 4.0;
+        let bar_h = resolve_bar_height(backend.chrome_line_height());
+        let full = Rect::new(area.x, area.y, area.width, bar_h);
+        let icon_width = bar_h * 4.0;
         let icon_rect = Rect::new(full.x, full.y, icon_width, full.height);
         let items_rect = Rect::new(
             full.x + icon_width,
@@ -89,7 +104,7 @@ impl ImageDemo {
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -115,15 +130,11 @@ impl Demo for ImageDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let (_full, icon_rect, items_rect) = Self::bar_rects(area, backend);
-        let _ = backend.draw_image(icon_rect, &self.logo(variant));
-        let _ = backend.draw_menu_bar(items_rect, &self.menu_bar);
+        let _ = backend.draw_primitive(icon_rect, &self.logo(variant));
+        let _ = self.menu_bar.present(backend, items_rect);
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(), &());
     }
 
     fn handle(
@@ -145,7 +156,7 @@ impl Demo for ImageDemo {
                     self.last_action = Some("clicked logo".into());
                     return Reaction::Redraw;
                 }
-                let layout = backend.menu_bar_layout(items_rect, &self.menu_bar);
+                let layout = self.menu_bar.presented_layout(backend, items_rect);
                 if let MenuBarHit::Item(idx) = layout.hit_test(position.x, position.y) {
                     self.last_action =
                         Some(format!("activated: {}", self.menu_bar.items[idx].label));

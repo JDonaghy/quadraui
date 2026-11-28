@@ -2,7 +2,7 @@
 //! #1102).
 //!
 //! Same gauge as `tui_canvas`, painted via Cairo through the same
-//! `Backend::draw_canvas` call — no per-backend app code at all.
+//! `draw_primitive` call — no per-backend app code at all.
 //!
 //! ```sh
 //! cargo run --example gtk_canvas --features gtk
@@ -11,6 +11,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::gtk::run(common::CanvasApp::new())
 }

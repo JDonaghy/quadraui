@@ -73,13 +73,17 @@
 //!   (middle-click paste, and Ctrl-V on TUI) — unified behavior brought
 //!   by routing all backends through this one function.
 
+use crate::backend::PointerShape;
 use crate::desktop::{is_paste_keypress, PasteModifier};
-use crate::focus::FocusManager;
+use crate::focus::FocusTree;
+use crate::frame_tree::{FrameTree, FrameTreeNode};
+use crate::interactive::{EventCx, EventHost, FocusSpec, KeyEvent, PointerKind, RoutedEvent};
+use crate::primitive::Units;
 use crate::runner::AppLogic;
 use crate::text_selection::ActiveTextSelection;
 use crate::{
-    AcceleratorId, ActivityBarEvent, Key, Modifiers, MouseButton, NamedKey, Point, UiEvent,
-    WidgetId,
+    AcceleratorId, ActivityBarEvent, Handled, Key, Modifiers, MouseButton, NamedKey, Point,
+    UiEvent, WidgetId,
 };
 
 // `EventOutcome::RedrawAfter` needs `Duration` unconditionally
@@ -212,15 +216,9 @@ pub(crate) trait PreprocessBackend {
     fn selection_text_for_copy(&self) -> String;
 
     /// `WidgetId` of the `ActivityBar` that declared
-    /// `is_keyboard_focused = true` during the most recent
-    /// `Backend::draw_activity_bar` call, if any.
+    /// `is_keyboard_focused = true` among the widgets painted in the most
+    /// recent frame, if any.
     fn focused_activity_bar_id(&self) -> Option<&WidgetId>;
-
-    /// Mutable access to this backend's [`FocusManager`] —
-    /// the counterpart to the read-only `Backend::focus_manager`. Only
-    /// [`preprocess_event`]'s Tab/Shift+Tab intercept calls this; see
-    /// `crate::focus`'s module doc for why that's the single writer.
-    fn focus_manager_mut(&mut self) -> &mut FocusManager;
 
     /// Look up a registered `Global`-scope accelerator for `key`+`modifiers`.
     fn match_keypress(&self, key: &Key, modifiers: Modifiers) -> Option<AcceleratorId>;
@@ -259,6 +257,39 @@ pub(crate) trait PreprocessBackend {
             && !modifiers.alt
             && !modifiers.cmd
     }
+
+    /// Mutable access to this backend's widget-contract routing state
+    /// (hover/capture bookkeeping + per-widget
+    /// [`crate::widget_state::WidgetStateStore`] — see
+    /// [`crate::widget_state::WidgetRoutingState`]), or `None` for a
+    /// backend that hasn't embedded one in its
+    /// [`crate::backend_core::BackendCore`] yet.
+    ///
+    /// Default: `None` — exactly zero behavior change for a backend that
+    /// doesn't override this. [`preprocess_event`]'s widget-routing step
+    /// (step 2 below) checks this *and* [`AppLogic::frame_tree`] before
+    /// doing anything, so a backend that returns `None` here never enters
+    /// that step at all, identically to how an app that never overrides
+    /// [`AppLogic::extra_tab_stops`] keeps step 4
+    /// (Tab/Shift+Tab cycling) inert. `TuiBackend` and `MacBackend` override
+    /// it today — see their own `PreprocessBackend` impls.
+    fn widget_routing_mut(&mut self) -> Option<&mut crate::widget_state::WidgetRoutingState> {
+        None
+    }
+
+    /// Mutable access to this backend's [`FocusTree`] — the counterpart to
+    /// the sealed [`crate::Backend::focus_tree`]'s read-only borrow, used
+    /// internally by the widget-contract routing engine
+    /// ([`route_widget_key`], [`WidgetEventHost`]) and by
+    /// [`preprocess_event`]'s own Tab/Shift+Tab step (step 4 in its own
+    /// doc) to keep the tree's stops synced with each dispatched event's
+    /// [`crate::frame_tree::FrameTree`] ([`FocusTree::sync`]) and, once a
+    /// widget resolves which of its own children a gesture or a focus
+    /// request names, to set that sub-target's focus precisely —
+    /// `(WidgetId, Some(SubTarget))`, which
+    /// [`crate::Backend::set_focus`]'s flat `WidgetId` signature cannot
+    /// express.
+    fn focus_tree_mut(&mut self) -> &mut FocusTree;
 }
 
 /// Dispatch one already-translated [`UiEvent`] through the app, applying
@@ -270,36 +301,71 @@ pub(crate) trait PreprocessBackend {
 /// Pre-processing handled here, in priority order (anything not matched
 /// falls through to `app.handle` unchanged):
 ///
-/// 1. [`UiEvent::MouseDown`] → [`PreprocessBackend::fold_double_click`]:
+/// 1. Every event feeds the ambient pointer state
+///    ([`crate::interaction::track_pointer`]) while a press still carries
+///    its button; a hover or press change merges [`Reaction::Redraw`]
+///    into whatever this function returns.
+///
+///    Then [`UiEvent::MouseDown`] → [`PreprocessBackend::fold_double_click`]:
 ///    fold into [`UiEvent::DoubleClick`] if it lands in the backend's
 ///    double-click window.
-/// 2. `KeyPressed` while an `ActivityBar` declared
+/// 2. Widget-contract routing, only when
+///    [`PreprocessBackend::widget_routing_mut`] returns `Some` *and*
+///    [`AppLogic::frame_tree`] returns a non-empty
+///    [`crate::frame_tree::FrameTree`] for the current frame — see
+///    [`route_widget_event`]'s own doc for the full
+///    hit-test/capture/Enter-Leave/focus/bubbling algorithm. Runs right
+///    after double-click folding (so a folded `DoubleClick` is what a
+///    widget sees, not the raw second `MouseDown`) and before every
+///    later step, so a widget's own keys (a toy counter's
+///    `Up`/`Down`/`Enter`) reach [`crate::interactive::Interactive::handle`]
+///    before the shared Tab-cycling/accelerator steps below get a
+///    chance to reinterpret them. A widget that doesn't want an event
+///    for itself answers [`Handled::Ignored`] and it bubbles down to
+///    step 3 unchanged, exactly as if this step didn't run at all —
+///    except that any `Reaction` this step *did* produce on the way
+///    (a hover repaint, an [`crate::interactive::EventHost::emit`]ted
+///    event's own `Reaction`) is still merged into whatever the step
+///    that finally answers the event returns.
+///
+///    Then a Tab / Shift+Tab (`NamedKey::BackTab`, or `NamedKey::Tab` with
+///    Shift held) the focused widget left unclaimed walks that widget's
+///    own [`crate::interactive::FocusSpec::Children`] stops: when focus is
+///    on one of its children and another child follows (or precedes) it
+///    in the order the widget declared, focus moves there, the ring turns
+///    focus-visible, and the widget receives
+///    [`crate::interactive::RoutedEvent::FocusIn`] for the new child —
+///    see [`step_widget_child_focus`]. At either end the key falls
+///    through unchanged, so Tab can leave the widget. Ctrl/Alt/Cmd held
+///    is left alone, as in step 4.
+/// 3. `KeyPressed` while an `ActivityBar` declared
 ///    `is_keyboard_focused = true`: redirect to
 ///    `UiEvent::ActivityBar(id, KeyPressed { .. })` instead of the app's
 ///    normal `handle` — `ShellAdapter`'s built-in activity-bar keyboard
 ///    cursor depends on this.
-/// 3. Tab / Shift+Tab focus cycling, only when
-///    [`AppLogic::tab_stops`] returns non-empty for the current frame
-///    *and* the currently-focused id (if any) is actually named by it:
-///    sync [`FocusManager`]'s tab order, cycle it
-///    ([`FocusManager::focus_next`]/[`FocusManager::focus_prev`] —
+/// 4. Tab / Shift+Tab focus cycling, only when [`all_tab_stops`] (today
+///    just [`AppLogic::extra_tab_stops`], run through a defensive
+///    by-id dedup) returns non-empty for the current frame *and* the
+///    currently-focused id (if any) is actually named by it: sync
+///    [`FocusTree`]'s tab order to this flat list and cycle it
+///    ([`FocusTree::focus_next`]/[`FocusTree::focus_prev`] —
 ///    `NamedKey::BackTab`, or `NamedKey::Tab` with Shift held, retreats;
-///    plain `NamedKey::Tab` advances), and deliver
+///    plain `NamedKey::Tab` advances), then deliver
 ///    `UiEvent::FocusChanged` instead of the raw key press. Ctrl/Alt/Cmd
 ///    held is left alone (reserved for app-level chords like
-///    `TabGroupController`'s Ctrl-Tab pane switching). While an app's
-///    `tab_stops` stays empty — the default — this step never fires and
-///    Tab/Shift+Tab pass through unchanged, exactly as before. When the
-///    currently-focused id is focused but deliberately absent from
-///    `tab_stops` (e.g. a main-tree `"form"` extra holding engine focus —
-///    see `InteractionEngine::tab_stops`'s own doc), this step also stays
-///    out of the way instead of reading the omission as "this id went
-///    away" and clearing focus: the raw key press falls through to
+///    `Workspace`'s Ctrl-Tab document cycling). While it stays
+///    empty — the default — this step never fires and Tab/Shift+Tab pass
+///    through unchanged, exactly as before. When the currently-focused id
+///    is focused but deliberately absent from the list (e.g. a
+///    main-tree `"form"` extra holding engine focus — see
+///    `InteractionEngine::tab_stops`'s own doc), this step also stays out
+///    of the way instead of reading the omission as "this id went away"
+///    and clearing focus: the raw key press falls through to
 ///    `app.handle` unchanged, so whatever excluded it can claim it with
 ///    its own more specific handling.
-/// 4. `KeyPressed` matching a registered `Global`-scope accelerator:
+/// 5. `KeyPressed` matching a registered `Global`-scope accelerator:
 ///    rewrite to `UiEvent::Accelerator`.
-/// 5. Ctrl-C ([`PreprocessBackend::is_copy_keypress`]) with an active
+/// 6. Ctrl-C ([`PreprocessBackend::is_copy_keypress`]) with an active
 ///    text selection: copy it to the clipboard, clear it, and deliver
 ///    `UiEvent::TextCopied` instead of forwarding the raw key press —
 ///    forwarding it could trigger quit/copy-all handlers, and
@@ -313,26 +379,26 @@ pub(crate) trait PreprocessBackend {
 ///    misconfigured tmux swallows the copy entirely. Apps should
 ///    word their copy confirmation accordingly; see
 ///    `quadraui/docs/CLIPBOARD.md`.
-/// 6. Ctrl-V / Ctrl-Shift-V ([`is_paste_keypress`], keyed off
+/// 7. Ctrl-V / Ctrl-Shift-V ([`is_paste_keypress`], keyed off
 ///    [`PreprocessBackend::paste_modifier`]): read the clipboard and
 ///    deliver `UiEvent::ClipboardPaste` instead of forwarding the raw key
 ///    press.
-/// 7. Middle-click (`MouseDown` with `MouseButton::Middle`): read the
+/// 8. Middle-click (`MouseDown` with `MouseButton::Middle`): read the
 ///    PRIMARY selection and deliver `UiEvent::ClipboardPaste` — the
 ///    X11/Wayland "paste what was last selected" convention, distinct
 ///    from the CLIPBOARD selection Ctrl-V reads. Every backend but GTK's
 ///    `Clipboard` impl answers `None` here (see
 ///    [`crate::backend::Clipboard::read_primary_selection`]'s default),
 ///    so this step is a safe no-op everywhere else.
-/// 8. Ctrl-A: select the entire content of the most-recently focused
+/// 9. Ctrl-A: select the entire content of the most-recently focused
 ///    `TextRegion`, if one is registered.
-/// 9. `MouseDown` or `DoubleClick`: clear the displayed selection
-///    highlight — a fresh drag (or a folded double-click landing on the
-///    same spot) may be starting/finishing and shouldn't show a stale
-///    highlight from the previous interaction. Never cancels an
-///    in-progress drag — `clear_selection_display` only clears the
-///    rendered overlay (see its doc).
-/// 10. `TextSelectionChanged`: update the backend's active selection and
+/// 10. `MouseDown` or `DoubleClick`: clear the displayed selection
+///     highlight — a fresh drag (or a folded double-click landing on the
+///     same spot) may be starting/finishing and shouldn't show a stale
+///     highlight from the previous interaction. Never cancels an
+///     in-progress drag — `clear_selection_display` only clears the
+///     rendered overlay (see its doc).
+/// 11. `TextSelectionChanged`: update the backend's active selection and
 ///     force a redraw.
 #[cfg(any(
     feature = "tui",
@@ -345,16 +411,47 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
-    // ── 1. Double-click folding ────────────────────────────────────────
+    // ── 1. Ambient pointer hover/press ─────────────────────────────────
+    // Resolved against the widgets painted in the frame on screen, so a
+    // hover or press change repaints whether or not anything claims the
+    // event below. Tracked before double-click folding, while a press
+    // still says which button it is.
+    let pointer_reaction = if crate::interaction::track_pointer(&event) {
+        Reaction::Redraw
+    } else {
+        Reaction::Continue
+    };
+
+    // ── 1b. Double-click folding ───────────────────────────────────────
     let event = backend.fold_double_click(event);
 
-    // ── 2. ActivityBar keyboard focus intercept ─────────────────────
+    // ── 2. Widget-contract routing ─────────────────────────────────────
+    // A `Bubble` payload is a `Reaction` step 2 produced without claiming
+    // the event, so every `return` below merges it in rather than
+    // answering with its own `Reaction` alone — it is `Reaction::Continue`
+    // (`merge`'s identity) in all but the few cases named on
+    // `WidgetRouteOutcome::Bubble`.
+    let widget_side_reaction = match route_widget_event(&event, backend, app) {
+        WidgetRouteOutcome::Claimed(outcome) => return pointer_reaction.merge(outcome),
+        WidgetRouteOutcome::Bubble(side_effect) => pointer_reaction.merge(side_effect),
+    };
+
+    // ── 2b. Tab / Shift+Tab through a widget's own child stops ──────────
+    if let UiEvent::KeyPressed { key, modifiers, .. } = &event {
+        if let Some(delta) = crate::focus::tab_step(key, modifiers) {
+            if let Some(outcome) = step_widget_child_focus(backend, app, delta) {
+                return widget_side_reaction.merge(outcome);
+            }
+        }
+    }
+
+    // ── 3. ActivityBar keyboard focus intercept ─────────────────────
     if let UiEvent::KeyPressed {
         ref key, modifiers, ..
     } = event
     {
         if let Some(bar_id) = backend.focused_activity_bar_id().cloned() {
-            let key_str = crate::primitives::activity_bar::key_to_activity_bar_string(key);
+            let key_str = crate::primitives::list::key_to_event_string(key);
             let bar_ev = UiEvent::ActivityBar(
                 bar_id,
                 ActivityBarEvent::KeyPressed {
@@ -362,11 +459,11 @@ where
                     modifiers,
                 },
             );
-            return app.handle(bar_ev, backend);
+            return widget_side_reaction.merge(app.handle(bar_ev, backend));
         }
     }
 
-    // ── 3. Tab / Shift+Tab focus cycling ────────────────────────────────
+    // ── 4. Tab / Shift+Tab focus cycling ────────────────────────────────
     if let UiEvent::KeyPressed {
         key: Key::Named(named @ (NamedKey::Tab | NamedKey::BackTab)),
         modifiers,
@@ -374,46 +471,46 @@ where
     } = &event
     {
         if !modifiers.ctrl && !modifiers.alt && !modifiers.cmd {
-            let stops = app.tab_stops(A::AreaId::default());
-            let currently_focused = backend.focus_manager().focused().cloned();
+            let stops = all_tab_stops(app, A::AreaId::default());
+            let currently_focused = backend.focus_tree().focused().map(|(id, _)| *id);
             // A focused id this frame's `stops` doesn't name is never "an
-            // id this cycle lost track of" — `AppLogic::tab_stops` only
-            // ever omits one deliberately, to hand the key to its own
-            // more specific handling instead (the main-tree `"form"`
-            // extra case: `InteractionEngine::tab_stops` excludes its own
-            // stop for as long as it holds engine focus, so the raw key
-            // below reaches `InteractionEngine::handle_form_tab`). Running
+            // id this cycle lost track of" — `AppLogic::extra_tab_stops`
+            // only ever omits one deliberately, to hand the key to its own
+            // more specific handling instead (the main-tree `"form"` extra
+            // case: `InteractionEngine::tab_stops` excludes its own stop
+            // for as long as it holds engine focus, so the raw key below
+            // reaches `InteractionEngine::handle_form_tab`). Running
             // `sync_tab_order` anyway would read that omission as "this id
-            // went away" and clear focus (`FocusManager::sync_tab_order`'s
-            // own doc), landing the next `focus_next()`/`focus_prev()` on
-            // the first/last stop instead of leaving the key alone for
-            // whoever excluded it on purpose.
+            // went away" and clear focus, landing the next
+            // `focus_next()`/`focus_prev()` on the first/last stop instead
+            // of leaving the key alone for whoever excluded it on purpose.
             let focus_excluded_from_stops = currently_focused
                 .as_ref()
                 .is_some_and(|id| !stops.iter().any(|(stop_id, _)| stop_id == id));
             if !stops.is_empty() && !focus_excluded_from_stops {
-                backend.focus_manager_mut().sync_tab_order(&stops);
+                backend.focus_tree_mut().sync_tab_order(&stops);
                 let retreat = matches!(named, NamedKey::BackTab) || modifiers.shift;
-                let fm = backend.focus_manager_mut();
+                let tree = backend.focus_tree_mut();
                 let changed = if retreat {
-                    fm.focus_prev()
+                    tree.focus_prev()
                 } else {
-                    fm.focus_next()
+                    tree.focus_next()
                 };
                 if changed {
-                    let focused = backend.focus_manager().focused().cloned();
-                    return app.handle(UiEvent::FocusChanged(focused), backend);
+                    let focused = backend.focus_tree().focused().map(|(id, _)| *id);
+                    return widget_side_reaction
+                        .merge(app.handle(UiEvent::FocusChanged(focused), backend));
                 }
                 // Claimed but no-op (e.g. a single-widget tab order) —
                 // swallow it rather than letting it fall through to
                 // `app.handle` as a raw KeyPressed once an app has
                 // opted in at all.
-                return EventOutcome::Continue;
+                return widget_side_reaction;
             }
         }
     }
 
-    // ── 4. Global accelerator dispatch ─────────────────────────────────
+    // ── 5. Global accelerator dispatch ─────────────────────────────────
     let event = if let UiEvent::KeyPressed { key, modifiers, .. } = &event {
         match backend.match_keypress(key, *modifiers) {
             Some(id) => UiEvent::Accelerator(id, *modifiers),
@@ -423,7 +520,7 @@ where
         event
     };
 
-    // ── 5. Ctrl-C interception (copy active text selection) ────────────
+    // ── 6. Ctrl-C interception (copy active text selection) ────────────
     if let UiEvent::KeyPressed {
         ref key,
         ref modifiers,
@@ -434,11 +531,11 @@ where
             let text = backend.selection_text_for_copy();
             backend.services().clipboard().write_text(&text);
             backend.clear_text_selection();
-            return app.handle(UiEvent::TextCopied(text), backend);
+            return widget_side_reaction.merge(app.handle(UiEvent::TextCopied(text), backend));
         }
     }
 
-    // ── 6. Ctrl-V / Ctrl-Shift-V interception (paste) ───────────────────
+    // ── 7. Ctrl-V / Ctrl-Shift-V interception (paste) ───────────────────
     if let UiEvent::KeyPressed {
         ref key,
         ref modifiers,
@@ -446,25 +543,25 @@ where
     } = event
     {
         if is_paste_keypress(key, modifiers, backend.paste_modifier()) {
-            return match backend.services().clipboard().read_text() {
+            return widget_side_reaction.merge(match backend.services().clipboard().read_text() {
                 Some(text) => app.handle(UiEvent::ClipboardPaste(text), backend),
                 None => EventOutcome::Continue,
-            };
+            });
         }
     }
 
-    // ── 7. Middle-click interception (PRIMARY-selection paste) ──────────
+    // ── 8. Middle-click interception (PRIMARY-selection paste) ──────────
     if let UiEvent::MouseDown {
         button: MouseButton::Middle,
         ..
     } = &event
     {
         if let Some(text) = backend.services().clipboard().read_primary_selection() {
-            return app.handle(UiEvent::ClipboardPaste(text), backend);
+            return widget_side_reaction.merge(app.handle(UiEvent::ClipboardPaste(text), backend));
         }
     }
 
-    // ── 8. Ctrl-A interception (select-all for text regions) ────────────
+    // ── 9. Ctrl-A interception (select-all for text regions) ────────────
     if let UiEvent::KeyPressed {
         key: Key::Char('a') | Key::Char('A'),
         modifiers,
@@ -477,11 +574,11 @@ where
             && !modifiers.cmd
             && backend.select_all_text_region()
         {
-            return EventOutcome::Redraw;
+            return widget_side_reaction.merge(EventOutcome::Redraw);
         }
     }
 
-    // ── 9. MouseDown / DoubleClick: clear the displayed selection ───────
+    // ── 10. MouseDown / DoubleClick: clear the displayed selection ───────
     if matches!(
         event,
         UiEvent::MouseDown { .. } | UiEvent::DoubleClick { .. }
@@ -489,7 +586,7 @@ where
         backend.clear_selection_display();
     }
 
-    // ── 10. TextSelectionChanged: update active selection while dragging ─
+    // ── 11. TextSelectionChanged: update active selection while dragging ─
     let mut force_redraw = false;
     if let UiEvent::TextSelectionChanged {
         ref region,
@@ -501,7 +598,7 @@ where
         force_redraw = true;
     }
 
-    // ── 11. DpiChanged: always repaint, regardless of the app's own
+    // ── 12. DpiChanged: always repaint, regardless of the app's own
     // Reaction. A DPI change means every pixel-based
     // measurement quadraui/the app has cached is now stale — an app that
     // has no opinion on this event (the unhandled-catch-all default,
@@ -515,7 +612,12 @@ where
     }
 
     // ── Normal app dispatch ──────────────────────────────────────────────
-    let outcome: EventOutcome = app.handle(event, backend);
+    // Step 2's widget-routing side effect (a hover Enter/Leave repaint, a
+    // captured drag's `Consumed`) never claimed the event, but still has
+    // to land in the final `Reaction` rather than be discarded — merged
+    // in here, ahead of `force_redraw`, exactly like any other `Reaction`
+    // produced within this one event's handling.
+    let outcome: EventOutcome = widget_side_reaction.merge(app.handle(event, backend));
     if force_redraw {
         match outcome {
             // The selection-highlight update this event caused needs to
@@ -531,16 +633,926 @@ where
     }
 }
 
-/// The screen [`Rect`] of whichever tab stop currently has focus, or
-/// `None` — the per-frame lookup every runner (`gtk::run`, `macos::run`,
-/// `win::run`, `tui::run`) performs just before painting the focus-ring
-/// convention: `backend.focus_manager().focused()` for the focused id,
-/// then a linear scan of `app.tab_stops(area)` for the matching rect.
+// ─── Widget-contract routing engine ─────────────────────────────────────────
+//
+// Hit-test/capture/Enter-Leave/focus/bubbling for `Interactive` widgets —
+// step 2 of `preprocess_event`'s pipeline above. See `route_widget_event`'s
+// own doc for the algorithm and `crate::frame_tree`/`crate::widget_state`'s
+// module docs for the two types it's built on.
+
+/// Step 2 of [`preprocess_event`]: route `event` to whichever
+/// [`crate::frame_tree::FrameTree`] widget it targets, if any.
 ///
-/// Returns `None` both when nothing is focused and when the focused id
-/// isn't among this frame's tab stops (e.g. it scrolled out of view) —
-/// callers treat both the same way: skip `Backend::draw_focus_ring` for
-/// this frame.
+/// Returns [`WidgetRouteOutcome::Claimed`] when the widget contract
+/// claimed `event` entirely — either consuming it (a redraw) or producing
+/// a semantic [`UiEvent`] already routed through `app.handle`. Returns
+/// [`WidgetRouteOutcome::Bubble`] to mean **bubble**: nothing claimed it,
+/// so `preprocess_event`'s later steps (and eventually `app.handle` with
+/// the original `event`) run exactly as if this step didn't exist — but
+/// its payload `Reaction` (`Continue` when there's nothing to report) is
+/// still merged into whatever `preprocess_event` ultimately returns, so a
+/// side effect like a hover repaint isn't lost just because the move
+/// itself bubbles. `Bubble(Reaction::Continue)` covers every case where
+/// the opt-in itself isn't live (`widget_routing_mut` returns `None`, or
+/// `AppLogic::frame_tree` is empty), so this function is always safe to
+/// call unconditionally — it reads as "try widget routing first" rather
+/// than a conditional the caller has to gate itself.
+///
+/// # Algorithm
+///
+/// - **Modal scope.** If [`crate::Backend::modal_stack_handle`]'s stack is
+///   non-empty, this step does nothing at all (`Bubble(Continue)`) —
+///   `Interactive` widgets are base-layer content only (there is no
+///   modal-interior `Surface::Widget` story yet), so any open modal
+///   blocks the whole engine rather than trying to arbitrate which side
+///   of the stack a hit belongs to. This is what makes a modal "block" a
+///   widget: the widget never sees the event, and — because this
+///   function bubbles — neither does anything else below it that would
+///   otherwise reach the base layer unprotected.
+/// - **Hit-test** (`MouseDown`): [`FrameTree::hit_test`] against the
+///   event's position; a hit whose [`crate::interactive::FocusSpec`]
+///   isn't `None` also moves keyboard focus to it first (click-to-focus),
+///   before the gesture itself is delivered.
+/// - **Focus routing** (`KeyPressed`): the currently-focused widget (via
+///   [`crate::Backend::focus_tree`]), if it's named in this frame's
+///   tree.
+/// - **Capture** (`MouseMoved`, [`EventHost::capture_pointer`]/
+///   `release_pointer`): while
+///   [`crate::widget_state::WidgetRoutingState::captured`] names a
+///   widget, every move routes to it directly ([`PointerKind::Move`]),
+///   bypassing hit-testing/hover entirely — see [`route_widget_move`].
+/// - **Release** (`MouseUp`): routes [`PointerKind::Up`] to whichever
+///   widget currently holds the capture, if any — see
+///   [`route_widget_pointer_up`]. This is what lets a widget's own
+///   `MouseUp` arm actually run [`EventHost::release_pointer`] in the real
+///   runtime, not just in a test that hands `handle` an `Up` by hand;
+///   without it a capture taken on `MouseDown` is never released, so
+///   every later `MouseMoved` keeps routing to the captured widget
+///   (`route_widget_move`) and every other widget on screen permanently
+///   loses hover (`route_widget_hover` is bypassed while captured).
+///   Bubbles (`Bubble(Continue)`) when nothing is captured — a release
+///   with no active capture has nothing to deliver.
+/// - **Enter/Leave** (`MouseMoved`, no active capture): compares this
+///   move's hit-test result against
+///   [`crate::widget_state::WidgetRoutingState::hovered`] and delivers
+///   [`PointerKind::Leave`]/[`PointerKind::Enter`] to whichever widgets
+///   changed — see [`route_widget_hover`] — plus [`PointerKind::Move`]
+///   to a still-hovered widget that sets
+///   [`crate::interactive::Interactive::RECEIVES_HOVER_MOVES`]. Never
+///   claims the move itself
+///   (`MouseMoved` always bubbles, as [`WidgetRouteOutcome::Bubble`]) —
+///   hover tracking is a side effect, not a consumption; the app's own
+///   `MouseMoved` handling (cursors, tooltips) still runs. The resulting
+///   `Reaction` (e.g. a hover highlight's redraw) is kept, though: it
+///   travels back as `Bubble`'s payload and [`preprocess_event`] merges
+///   it into whatever it ultimately returns for this event.
+/// - **Bubbling** is [`crate::primitive::DynWidget::handle`]'s own job via
+///   [`crate::compose::Handled::Ignored`] — see
+///   [`dispatch_widget_routed_event`].
+///
+/// Every other [`UiEvent`] variant falls straight through
+/// (`Bubble(Continue)`) — scroll/double-click widget routing is future
+/// work, not needed by anything that opts in today. `MouseUp` is handled
+/// above, not here, since it only ever needs the capture lookup, never a
+/// fresh hit-test.
+///
+/// Returns [`WidgetRouteOutcome`] rather than a bare `Option<EventOutcome>`
+/// because `MouseMoved`'s hover/capture handling never claims the event
+/// (so [`preprocess_event`]'s later steps and `app.handle` still run) but
+/// can still produce a `Reaction` — a hover highlight's redraw request, a
+/// captured drag's `Consumed` — that would otherwise be silently dropped;
+/// see [`WidgetRouteOutcome::Bubble`].
+fn route_widget_event<B, A>(event: &UiEvent, backend: &mut B, app: &mut A) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    if backend.widget_routing_mut().is_none() {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    }
+    if !backend.modal_stack_handle().borrow().is_empty() {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    }
+    let mut tree = app.frame_tree(A::AreaId::default());
+    if tree.is_empty() {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    }
+    // A widget this frame does not name loses its persistent state, so
+    // one that comes back later starts from `State::default()`.
+    crate::widget_state::with_widget_states(|states| {
+        states.retain(|id| tree.find(id).is_some());
+    });
+    // Keep the sub-target-aware `FocusTree` seam fresh for this event —
+    // `route_widget_key`/`WidgetEventHost` read it below. Cheap to
+    // rebuild every routed event, same tradeoff `app.frame_tree` above
+    // already makes (see this module's doc on why a `FrameTree` node
+    // can't be cached across the frame).
+    backend.focus_tree_mut().sync(&tree);
+
+    // Open popups sit above every node: they see the event first.
+    resolve_tree_popups(backend, &mut tree);
+    let popup_side_reaction = if tree.popups().is_empty() {
+        Reaction::Continue
+    } else {
+        match route_popup_event(event, backend, app, &tree) {
+            PopupRoute::Claimed(outcome) => return WidgetRouteOutcome::Claimed(outcome),
+            PopupRoute::Continue(side_effect) => side_effect,
+        }
+    };
+
+    let outcome = route_widget_node_event(event, backend, app, &tree);
+    match outcome {
+        WidgetRouteOutcome::Claimed(o) => WidgetRouteOutcome::Claimed(popup_side_reaction.merge(o)),
+        WidgetRouteOutcome::Bubble(r) => WidgetRouteOutcome::Bubble(popup_side_reaction.merge(r)),
+    }
+}
+
+/// The node half of [`route_widget_event`]: deliver `event` to the node
+/// it targets, once no popup has claimed it.
+fn route_widget_node_event<B, A>(
+    event: &UiEvent,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    match event {
+        UiEvent::MouseDown {
+            position,
+            button,
+            modifiers,
+            ..
+        } => route_widget_pointer_down(*position, *button, *modifiers, backend, app, tree),
+        UiEvent::MouseMoved { position, .. } => {
+            let side_effect = route_widget_move(*position, backend, app, tree);
+            WidgetRouteOutcome::Bubble(side_effect)
+        }
+        UiEvent::MouseUp {
+            position, button, ..
+        } => route_widget_pointer_up(*position, *button, backend, app, tree),
+        UiEvent::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+        } => route_widget_key(key.clone(), *modifiers, *repeat, backend, app, tree),
+        UiEvent::DoubleClick {
+            position, button, ..
+        } => route_widget_double_click(*position, *button, backend, app, tree),
+        UiEvent::Scroll {
+            position, delta, ..
+        } => route_widget_wheel(*position, *delta, backend, app, tree),
+        _ => WidgetRouteOutcome::Bubble(Reaction::Continue),
+    }
+}
+
+/// [`route_widget_event`]'s result: either it claimed `event` entirely, or
+/// it didn't but still wants a `Reaction` folded into whatever
+/// [`preprocess_event`] ultimately returns for this event.
+enum WidgetRouteOutcome {
+    /// The widget contract claimed the event — use this `Reaction`
+    /// directly, exactly as the old `Option<EventOutcome>::Some` did.
+    Claimed(EventOutcome),
+    /// Nothing claimed the event ("bubble" — `preprocess_event`'s later
+    /// steps and eventually `app.handle` with the original event still
+    /// run), but widget routing itself produced this `Reaction` as a side
+    /// effect (e.g. a hover Enter/Leave repaint, a captured drag's
+    /// `Consumed`, or an [`EventHost::emit`]ted event's own `Reaction` from
+    /// a widget that answered [`Handled::Ignored`]) that must still be
+    /// merged ([`Reaction::merge`]) into the final result rather than
+    /// discarded — `Reaction::Continue` when there was no side effect to
+    /// report.
+    Bubble(Reaction),
+}
+
+impl WidgetRouteOutcome {
+    /// The `Reaction` this outcome carries, discarding the claimed/bubbled
+    /// distinction — for the callers that never claim the event in the
+    /// first place and only need the side effect to fold into their own
+    /// `Reaction` ([`route_widget_move`], [`route_widget_hover`]).
+    fn reaction(self) -> Reaction {
+        match self {
+            Self::Claimed(outcome) => outcome,
+            Self::Bubble(reaction) => reaction,
+        }
+    }
+}
+
+/// Fill `tree`'s popups from each node's
+/// [`crate::interactive::Interactive::popups`], against its stored state
+/// and its layout at its rect, plus every popup their content opens —
+/// the same answer [`crate::DrawsPrimitives::draw_dyn`] queues and
+/// [`crate::popup::paint_open_popups`] paints. Only nodes whose widget
+/// can open popups ([`crate::primitive::DynWidget::opens_popups`]) are
+/// laid out.
+fn resolve_tree_popups<B>(backend: &B, tree: &mut FrameTree)
+where
+    B: crate::Backend,
+{
+    let popups = crate::popup::resolve_open_popups(
+        backend,
+        tree.nodes()
+            .iter()
+            .map(|node| (node.id, node.rect, node.widget.as_ref())),
+    );
+    for popup in popups {
+        tree.push_popup(popup);
+    }
+}
+
+/// [`route_popup_event`]'s result.
+enum PopupRoute {
+    /// A popup claimed the event: it landed on one, or dismissed one by
+    /// Escape.
+    Claimed(EventOutcome),
+    /// No popup claimed it; route it to the nodes as usual, folding in
+    /// this side effect (the owners' answers to an outside-press
+    /// dismissal).
+    Continue(Reaction),
+}
+
+/// Route `event` against `tree`'s open popups, before any node sees it —
+/// [`crate::popup::route_popup_event`] decides who hears what, and each
+/// owner still in `tree` receives its routed event.
+fn route_popup_event<B, A>(
+    event: &UiEvent,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> PopupRoute
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let captured = backend.widget_routing_mut().and_then(|r| r.captured);
+    let routing = crate::popup::route_popup_event(
+        event,
+        &*backend,
+        tree.popups(),
+        captured.is_some(),
+        |owner, position| tree.find(owner).is_some_and(|n| n.rect.contains(position)),
+    );
+    let mut reaction = Reaction::Continue;
+    for (owner, routed) in routing.deliveries {
+        if let Some(node) = tree.find(&owner) {
+            reaction = reaction
+                .merge(dispatch_widget_routed_event(owner, node, &routed, backend, app).reaction());
+        }
+    }
+    if routing.claimed {
+        PopupRoute::Claimed(reaction)
+    } else {
+        PopupRoute::Continue(reaction)
+    }
+}
+
+/// `MouseDown` arm of [`route_widget_event`]: hit-test, click-to-focus,
+/// then deliver [`PointerKind::Down`]. `Bubble(Continue)` when the press
+/// landed on no widget at all.
+fn route_widget_pointer_down<B, A>(
+    position: Point,
+    button: MouseButton,
+    modifiers: Modifiers,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(node) = tree.hit_test(position) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let id = node.id;
+    if !matches!(node.widget.focus(), FocusSpec::None) {
+        backend.set_focus(Some(id));
+    }
+    let routed = RoutedEvent::Pointer {
+        kind: PointerKind::Down(button),
+        sub: None,
+        local: local_point(position, node.rect),
+        mods: modifiers,
+    };
+    dispatch_widget_routed_event(id, node, &routed, backend, app)
+}
+
+/// `DoubleClick` arm of [`route_widget_event`]: hit-test, then deliver
+/// [`PointerKind::DoubleClick`] with the event's own `button` — the same
+/// hit-test-and-deliver shape as [`route_widget_pointer_down`], with
+/// [`Modifiers::default`] since [`UiEvent::DoubleClick`] carries no
+/// modifiers. `Bubble(Continue)` when the click landed on no widget.
+fn route_widget_double_click<B, A>(
+    position: Point,
+    button: MouseButton,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(node) = tree.hit_test(position) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let id = node.id;
+    let routed = RoutedEvent::Pointer {
+        kind: PointerKind::DoubleClick(button),
+        sub: None,
+        local: local_point(position, node.rect),
+        mods: Modifiers::default(),
+    };
+    dispatch_widget_routed_event(id, node, &routed, backend, app)
+}
+
+/// `Scroll` arm of [`route_widget_event`]: hit-test and deliver
+/// [`RoutedEvent::Wheel`] to the widget under the cursor, the same
+/// hit-test-and-deliver shape as [`route_widget_pointer_down`].
+///
+/// A wheel gesture carries no button transition, so it never takes focus
+/// and never looks at the pointer capture — a wheel over a widget is
+/// about whatever is *under the cursor*, which is also what
+/// [`crate::UiEvent::Scroll`]'s own routing rule says. `Bubble(Continue)`
+/// when the gesture landed on no widget, so an app that scrolls its own
+/// non-contract surfaces still sees the plain event.
+fn route_widget_wheel<B, A>(
+    position: Point,
+    delta: crate::ScrollDelta,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(node) = tree.hit_test(position) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let id = node.id;
+    let local = local_point(position, node.rect);
+    let routed = RoutedEvent::Wheel {
+        dx: delta.x,
+        dy: delta.y,
+        local,
+        mods: Modifiers::default(),
+    };
+    dispatch_widget_routed_event(id, node, &routed, backend, app)
+}
+
+/// `MouseUp` arm of [`route_widget_event`]: deliver [`PointerKind::Up`] to
+/// whichever widget currently holds the pointer capture (see
+/// [`EventHost::capture_pointer`]), the same capture-bypasses-hit-test rule
+/// [`route_widget_move`] follows — a release has to reach the widget that
+/// is still dragging even if the pointer has since left its bounds.
+/// `Bubble(Continue)` when nothing is captured, including a capture whose
+/// widget id this frame's tree doesn't have — there is nothing to
+/// release either way.
+fn route_widget_pointer_up<B, A>(
+    position: Point,
+    button: MouseButton,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(captured_id) = backend.widget_routing_mut().and_then(|r| r.captured) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let Some(node) = tree.find(&captured_id) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let routed = RoutedEvent::Pointer {
+        kind: PointerKind::Up(button),
+        sub: None,
+        local: local_point(position, node.rect),
+        mods: Modifiers::default(),
+    };
+    dispatch_widget_routed_event(captured_id, node, &routed, backend, app)
+}
+
+/// `KeyPressed` arm of [`route_widget_event`]: route to whichever widget
+/// currently holds keyboard focus, if any, and if this frame's
+/// [`FrameTree`] still names it — `Bubble(Continue)` when either is
+/// missing.
+///
+/// Reads [`crate::Backend::focus_tree`], which already carries a
+/// composite widget's focused sub-target rather than only the whole
+/// widget's id — the seam a future hit-test can use to route a key to
+/// the right address instead of always `None`.
+fn route_widget_key<B, A>(
+    key: Key,
+    modifiers: Modifiers,
+    repeat: bool,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(&(focused, _)) = backend.focus_tree().focused() else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let Some(node) = tree.find(&focused) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    if tab_leaves_children(&key, modifiers, node, backend, app) {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    }
+    let routed = RoutedEvent::Key(KeyEvent {
+        key,
+        modifiers,
+        repeat,
+    });
+    dispatch_widget_routed_event(focused, node, &routed, backend, app)
+}
+
+/// [`preprocess_event`]'s step 2b: move keyboard focus `delta` stops
+/// through the focused widget's own
+/// [`crate::interactive::FocusSpec::Children`] stops
+/// ([`crate::focus::step_child_stop`]) and deliver
+/// [`RoutedEvent::FocusIn`] for the child it lands on. `None` — the key
+/// carries on to the later steps — when widget routing is off, a modal
+/// is open, focus names no child of a widget in this frame's tree, or
+/// that child is the widget's first/last stop in the `delta` direction.
+fn step_widget_child_focus<B, A>(backend: &mut B, app: &mut A, delta: isize) -> Option<EventOutcome>
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    backend.widget_routing_mut()?;
+    if !backend.modal_stack_handle().borrow().is_empty() {
+        return None;
+    }
+    let &(id, Some(sub)) = backend.focus_tree().focused()? else {
+        return None;
+    };
+    let tree = app.frame_tree(A::AreaId::default());
+    let node = tree.find(&id)?;
+    let next = crate::focus::step_child_stop(&node.widget.focus(), sub, delta)?;
+    let tree_focus = backend.focus_tree_mut();
+    tree_focus.set_focus(Some((id, Some(next))));
+    tree_focus.set_focus_visible(true);
+    let routed = RoutedEvent::FocusIn(Some(next));
+    Some(
+        match dispatch_widget_routed_event(id, node, &routed, backend, app) {
+            WidgetRouteOutcome::Claimed(outcome) => outcome,
+            WidgetRouteOutcome::Bubble(reaction) => reaction.merge(EventOutcome::Redraw),
+        },
+    )
+}
+
+/// A plain Tab (or Shift+Tab) on a focused widget with per-child focus
+/// stops whose focused child is its last (or first) stop, while the
+/// app's tab order names the widget among other stops: the key skips the
+/// widget so the Tab focus-cycling step moves focus on to the next stop,
+/// rather than the widget wrapping round its own children.
+fn tab_leaves_children<B, A>(
+    key: &Key,
+    modifiers: Modifiers,
+    node: &FrameTreeNode,
+    backend: &B,
+    app: &A,
+) -> bool
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let forward = match key {
+        Key::Named(NamedKey::Tab) => !modifiers.shift,
+        Key::Named(NamedKey::BackTab) => false,
+        _ => return false,
+    };
+    if modifiers.ctrl || modifiers.alt || modifiers.cmd {
+        return false;
+    }
+    let Some(&(_, sub)) = backend.focus_tree().focused() else {
+        return false;
+    };
+    if !node.widget.focus().child_at_edge(sub, forward) {
+        return false;
+    }
+    let stops = all_tab_stops(app, A::AreaId::default());
+    stops.len() > 1 && stops.iter().any(|(id, _)| *id == node.id)
+}
+
+/// `MouseMoved` arm of [`route_widget_event`]: while a widget holds an
+/// active pointer capture (see [`EventHost::capture_pointer`]), every
+/// move routes to it directly — [`PointerKind::Move`], bypassing
+/// hit-testing and hover tracking entirely, the standard "everything
+/// goes to the captured widget regardless of where the pointer is" rule
+/// a drag/resize/scrollbar-track gesture depends on. Otherwise falls
+/// through to [`route_widget_hover`] for plain Enter/Leave tracking.
+///
+/// Returns the `Reaction` [`dispatch_widget_routed_event`] produced
+/// (`Reaction::Continue` when nothing was dispatched, e.g. the captured
+/// id doesn't name a live node anymore) — the move is never *claimed*
+/// (see [`route_widget_event`]'s doc), but this side effect still needs
+/// to reach [`preprocess_event`]'s final result via
+/// [`WidgetRouteOutcome::Bubble`].
+fn route_widget_move<B, A>(
+    position: Point,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> Reaction
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    if let Some(captured_id) = backend.widget_routing_mut().and_then(|r| r.captured) {
+        if let Some(node) = tree.find(&captured_id) {
+            let routed = RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                sub: None,
+                local: local_point(position, node.rect),
+                mods: Modifiers::default(),
+            };
+            return dispatch_widget_routed_event(captured_id, node, &routed, backend, app)
+                .reaction();
+        }
+    }
+    route_widget_hover(position, backend, app, tree)
+}
+
+/// [`route_widget_move`]'s no-capture path: synthesize
+/// [`PointerKind::Leave`]/[`PointerKind::Enter`] for whichever widgets'
+/// hover state changed, then record the new hover target. A move that
+/// stays on the same widget reaches it as [`PointerKind::Move`] only if
+/// it opts in — see [`route_widget_hover_move`]. The
+/// [`Handled::Event`]/[`Handled::Consumed`] outcome from either synthetic
+/// delivery is never routed further as a gesture — hover is a side effect
+/// a real mouse move causes, not something the app itself handles — but
+/// it is folded ([`Reaction::merge`]) into the `Reaction` this function
+/// returns, so a hover highlight still repaints even though the move
+/// itself is never claimed.
+fn route_widget_hover<B, A>(
+    position: Point,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> Reaction
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let hit_id = match tree.hit(position) {
+        Some(crate::frame_tree::FrameHit::Node(node)) => Some(node.id),
+        _ => None,
+    };
+    let Some(routing) = backend.widget_routing_mut() else {
+        return Reaction::Continue;
+    };
+    let previous = routing.hovered;
+    if previous == hit_id {
+        return route_widget_hover_move(hit_id, position, backend, app, tree);
+    }
+
+    let mut reaction = Reaction::Continue;
+    if let Some(prev_id) = previous {
+        if let Some(prev_node) = tree.find(&prev_id) {
+            let routed = RoutedEvent::Pointer {
+                kind: PointerKind::Leave,
+                sub: None,
+                local: local_point(position, prev_node.rect),
+                mods: Modifiers::default(),
+            };
+            reaction = reaction.merge(
+                dispatch_widget_routed_event(prev_id, prev_node, &routed, backend, app).reaction(),
+            );
+        }
+    }
+    if let Some(new_id) = hit_id {
+        if let Some(new_node) = tree.find(&new_id) {
+            let routed = RoutedEvent::Pointer {
+                kind: PointerKind::Enter,
+                sub: None,
+                local: local_point(position, new_node.rect),
+                mods: Modifiers::default(),
+            };
+            reaction = reaction.merge(
+                dispatch_widget_routed_event(new_id, new_node, &routed, backend, app).reaction(),
+            );
+        }
+    }
+    if let Some(routing) = backend.widget_routing_mut() {
+        routing.hovered = hit_id;
+    }
+    reaction
+}
+
+/// [`route_widget_hover`]'s same-target path: a move that stays on the
+/// hovered widget reaches it as [`PointerKind::Move`] when the widget
+/// opts in ([`crate::interactive::Interactive::RECEIVES_HOVER_MOVES`]),
+/// and changes nothing otherwise.
+fn route_widget_hover_move<B, A>(
+    hovered: Option<WidgetId>,
+    position: Point,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> Reaction
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(id) = hovered else {
+        return Reaction::Continue;
+    };
+    let Some(node) = tree.find(&id).filter(|n| n.widget.receives_hover_moves()) else {
+        return Reaction::Continue;
+    };
+    let routed = RoutedEvent::Pointer {
+        kind: PointerKind::Move,
+        sub: None,
+        local: local_point(position, node.rect),
+        mods: Modifiers::default(),
+    };
+    dispatch_widget_routed_event(id, node, &routed, backend, app).reaction()
+}
+
+/// `local` coordinates for a point relative to `rect`'s origin — what
+/// [`RoutedEvent::Pointer`]'s `local` field carries, per that variant's
+/// own doc.
+fn local_point(position: Point, rect: crate::event::Rect) -> Point {
+    Point::new(position.x - rect.x, position.y - rect.y)
+}
+
+/// Deferred side effects an [`EventHost`] impl records during one
+/// [`crate::primitive::DynWidget::handle`] call, applied to `backend` only after that call
+/// returns — see [`dispatch_widget_routed_event`]'s doc for why: both
+/// `state` (borrowed from [`crate::widget_state::WidgetRoutingState`])
+/// and an [`EventHost`] that could call back into `backend` directly
+/// would need two live mutable borrows of the same backend at once,
+/// which Rust's borrow checker (correctly) rejects. Recording intents
+/// here instead and applying them afterward, sequentially, needs only one
+/// borrow at a time.
+#[derive(Default)]
+struct WidgetHostIntents {
+    focus_request: Option<crate::focus::FocusAddress>,
+    capture_request: Option<Option<WidgetId>>,
+    cursor_request: Option<PointerShape>,
+    redraw: bool,
+    emitted: Vec<UiEvent>,
+}
+
+/// [`EventHost`] impl backing one [`crate::primitive::DynWidget::handle`] call — see
+/// [`WidgetHostIntents`] for why this holds no backend reference, only a
+/// snapshot of what [`EventHost::is_focused`]/[`EventHost::units`] need to
+/// answer, the backend's paint surface for [`EventHost::text_surface`],
+/// and an outbox for everything else.
+///
+/// `currently_focused` is a [`crate::focus::FocusAddress`] — sourced from
+/// [`crate::Backend::focus_tree`], which carries a composite widget's
+/// own sub-target — so [`EventHost::is_focused`] can tell its
+/// individually-addressed children apart instead of answering every
+/// `sub` identically for one focused id.
+struct WidgetEventHost<'a> {
+    currently_focused: Option<crate::focus::FocusAddress>,
+    units: Units,
+    intents: &'a mut WidgetHostIntents,
+    text_surface: Option<&'a mut dyn crate::PaintSurface>,
+}
+
+impl EventHost for WidgetEventHost<'_> {
+    fn is_focused(&self, id: &WidgetId, sub: Option<crate::interactive::SubTarget>) -> bool {
+        self.currently_focused == Some((*id, sub))
+    }
+
+    fn request_focus(&mut self, id: &WidgetId, sub: Option<crate::interactive::SubTarget>) {
+        self.intents.focus_request = Some((*id, sub));
+    }
+
+    fn capture_pointer(&mut self, id: &WidgetId) {
+        self.intents.capture_request = Some(Some(*id));
+    }
+
+    fn release_pointer(&mut self) {
+        self.intents.capture_request = Some(None);
+    }
+
+    fn set_cursor(&mut self, cursor: PointerShape) {
+        self.intents.cursor_request = Some(cursor);
+    }
+
+    fn request_redraw(&mut self) {
+        self.intents.redraw = true;
+    }
+
+    fn emit(&mut self, event: UiEvent) {
+        self.intents.emitted.push(event);
+    }
+
+    fn units(&self) -> Units {
+        self.units
+    }
+
+    fn text_surface(&mut self) -> Option<&mut dyn crate::PaintSurface> {
+        let surface: &mut dyn crate::PaintSurface = self.text_surface.as_deref_mut()?;
+        Some(surface)
+    }
+}
+
+/// Call `node.widget`'s [`crate::primitive::DynWidget::handle`] against `routed`, applying
+/// every [`EventHost`] side effect ([`EventHost::request_focus`],
+/// [`EventHost::capture_pointer`]/`release_pointer`,
+/// [`EventHost::set_cursor`], [`EventHost::emit`]) to `backend`/`app`
+/// afterward, then translates the outcome:
+///
+/// - [`Handled::Event`] — the widget's action, already turned into a
+///   [`UiEvent`] by [`crate::interactive::WidgetAction::into_ui_event`] —
+///   is routed through `app.handle`, same as every other synthetic
+///   `UiEvent` [`preprocess_event`]'s other steps dispatch. This is the
+///   "bubbling" half of the contract: a widget that *does* produce a
+///   semantic event hands it up to the app exactly the way a DOM event
+///   bubbles from a target to its listeners.
+/// - [`Handled::Consumed`] — the widget changed its own state with
+///   nothing further to route; `Some(`[`EventOutcome::Redraw`]`)`.
+/// - [`Handled::Ignored`] — "not mine";
+///   [`WidgetRouteOutcome::Bubble`], so the event bubbles down to
+///   `preprocess_event`'s remaining steps (and eventually `app.handle` with
+///   the *original*, un-routed event) exactly as if this widget didn't
+///   exist. Bubbling is *not* the same as producing no `Reaction`, though:
+///   a widget can answer `Ignored` having already called
+///   [`EventHost::emit`], and the merged `Reaction` from those emitted
+///   events rides back as `Bubble`'s payload rather than being dropped —
+///   otherwise an `Exit` or a short `RedrawAfter` deadline one of them
+///   asked for would be silently swallowed by the very arm that means
+///   "carry on as if I weren't here".
+///
+/// `state`/`layout` are resolved fresh for this one call:
+/// [`crate::widget_state::WidgetStateStore::state_for`] for the former
+/// (created via [`crate::primitive::DynWidget::new_state`] on first use, then persisted —
+/// see that store's own doc), [`crate::primitive::DynWidget::layout`] against `node.rect`
+/// for the latter (cheap to recompute; `Interactive`'s whole contract is
+/// that `Self::Layout` is already the value [`crate::primitive::DynWidget::paint`] would
+/// have used this frame).
+fn dispatch_widget_routed_event<B, A>(
+    id: WidgetId,
+    node: &FrameTreeNode,
+    routed: &RoutedEvent,
+    backend: &mut B,
+    app: &mut A,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    // Built by the same helper
+    // [`crate::backend::DrawsPrimitives::draw_primitive`] uses, so the
+    // scalars — including `line_height`'s row-height floor — match the
+    // paint pass exactly.
+    let units = crate::backend::primitive_layout_ctx(backend).units();
+    // The same measurer, style and recorded paint state
+    // [`crate::backend::DrawsPrimitives::draw_dyn`] laid the widget out
+    // with, so this hit-test runs against the geometry that was painted —
+    // text measured as it was drawn, rows shifted by the scroll they
+    // were drawn at.
+    let layout = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+    let currently_focused = backend.focus_tree().focused().copied();
+
+    let mut intents = WidgetHostIntents::default();
+    let text_surface = backend.paint_surface();
+    let outcome = crate::widget_state::with_widget_states(|states| {
+        let state = states.state_for(id, node.widget.as_ref());
+        let mut host = WidgetEventHost {
+            currently_focused,
+            units,
+            intents: &mut intents,
+            text_surface,
+        };
+        let mut cx = EventCx::new(id, &mut host);
+        node.widget.handle(state, routed, &*layout, &mut cx)
+    });
+
+    if let Some((focus_id, sub)) = intents.focus_request {
+        // Set the tree directly with the widget's own `sub` — letting a
+        // composite widget request focus for one of its own children
+        // precisely, which `Backend::set_focus`'s flat `WidgetId`
+        // signature can't express.
+        backend.focus_tree_mut().set_focus(Some((focus_id, sub)));
+    }
+    if let Some(capture) = intents.capture_request {
+        if let Some(routing) = backend.widget_routing_mut() {
+            routing.captured = capture;
+        }
+    }
+    if let Some(cursor) = intents.cursor_request {
+        backend.set_cursor(cursor);
+    }
+    // Every `Reaction` produced while applying this one routed event — one
+    // per `EventHost::emit`ed extra `UiEvent`, plus whichever of
+    // `Handled::Event`'s own dispatch or `Handled::Consumed`'s `Redraw`
+    // baseline applies — is folded with `Reaction::merge`, never
+    // last-write-wins: an `Exit` from an earlier emitted event must not be
+    // overwritten by a later `Continue`, and `Handled::Consumed`'s `Redraw`
+    // must survive a `Continue` from an emitted event the same way
+    // `control/mod.rs`'s batch dispatch already folds multiple `Reaction`s
+    // from one gesture.
+    let mut extra_reaction = EventOutcome::Continue;
+    for extra in intents.emitted {
+        extra_reaction = extra_reaction.merge(app.handle(extra, backend));
+    }
+
+    // `Handled::Ignored` bubbles, but it carries `extra_reaction` with it
+    // instead of discarding it: "this widget didn't claim the event" and
+    // "nothing happened while it decided that" are different statements,
+    // and only the first one is what `Ignored` means. Whatever the emitted
+    // events produced is merged into `preprocess_event`'s final `Reaction`
+    // via `WidgetRouteOutcome::Bubble` — the same channel a hover
+    // Enter/Leave repaint already travels back on — so the original,
+    // un-routed event still reaches every later step and `app.handle`.
+    // The content the input just brought into view
+    // (`Interactive::data_requested`), asked against a layout of the state
+    // `handle` wrote and delivered after the widget's own event.
+    let requested = if matches!(outcome, Handled::Ignored) {
+        None
+    } else {
+        let after = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+        crate::widget_state::with_widget_states(|states| {
+            let state = states.state_for(id, node.widget.as_ref());
+            node.widget.data_requested(state, &*after)
+        })
+    };
+    let result = match outcome {
+        Handled::Event(ui_event) => {
+            WidgetRouteOutcome::Claimed(extra_reaction.merge(app.handle(ui_event, backend)))
+        }
+        Handled::Consumed => {
+            WidgetRouteOutcome::Claimed(extra_reaction.merge(EventOutcome::Redraw))
+        }
+        Handled::Ignored => WidgetRouteOutcome::Bubble(extra_reaction),
+    };
+    let result = match (result, requested) {
+        (WidgetRouteOutcome::Claimed(outcome), Some(requested)) => {
+            WidgetRouteOutcome::Claimed(outcome.merge(app.handle(requested, backend)))
+        }
+        (result, _) => result,
+    };
+
+    // `EventHost::request_redraw` is a request made *during* `handle`,
+    // independent of which of the three outcomes above it ended up
+    // returning — force at least a `Redraw` the same way `preprocess_event`'s
+    // own `force_redraw` does for `TextSelectionChanged`/`DpiChanged`,
+    // but only when this step actually claimed the event: a bubbled
+    // `Ignored` must still mean "carry on as if this step didn't run", and
+    // upgrading its payload would repaint on a widget's behalf for an
+    // event it explicitly declined.
+    match result {
+        WidgetRouteOutcome::Claimed(outcome) if intents.redraw => {
+            WidgetRouteOutcome::Claimed(match outcome {
+                EventOutcome::Continue | EventOutcome::RedrawAfter(_) => EventOutcome::Redraw,
+                other => other,
+            })
+        }
+        other => other,
+    }
+}
+
+/// [`AppLogic::extra_tab_stops`], defensively deduped by id — the one tab
+/// order every caller in this module cycles/scans.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+fn all_tab_stops<A: AppLogic>(app: &A, area: A::AreaId) -> Vec<(WidgetId, crate::event::Rect)> {
+    let mut stops = app.extra_tab_stops(area);
+    // A duplicate id would otherwise land twice in the cycled order,
+    // shortening the effective cycle by one and stranding a later stop
+    // unreachable — `FocusTree::step` resolves the *current* position by
+    // its first match. Keep the first occurrence and drop any later
+    // duplicate.
+    let mut seen = std::collections::HashSet::new();
+    stops.retain(|(id, _)| seen.insert(*id));
+    stops
+}
+
+/// The screen [`Rect`] the focus ring traces this frame, or `None` — the
+/// per-frame lookup every runner (`gtk::run`, `macos::run`, `win::run`,
+/// `tui::run`) performs just before painting the focus-ring convention.
+///
+/// The focused id (`backend.focus_tree().focused()`) must be a stop this
+/// frame: one of [`all_tab_stops`], or a node of [`AppLogic::frame_tree`]
+/// that takes focus. When the widget painted through the widget contract
+/// this frame, its recorded [`crate::interactive::FocusIndicator`] decides the
+/// rect — the control's own extent rather than its whole layout cell, or
+/// no ring at all for a widget that shows its own focus
+/// ([`crate::primitive::painted_focus_ring`]); otherwise the stop's rect.
+///
+/// Returns `None` when nothing is focused, when the focused id isn't a
+/// stop this frame (e.g. it scrolled out of view), and when the widget
+/// draws its own focus — callers skip `Backend::draw_focus_ring` for the
+/// frame in each case.
 #[cfg(any(
     feature = "tui",
     feature = "gtk",
@@ -556,12 +1568,18 @@ where
     B: crate::Backend,
     A: AppLogic,
 {
-    backend.focus_manager().focused().cloned().and_then(|id| {
-        app.tab_stops(area)
-            .into_iter()
-            .find(|(stop_id, _)| *stop_id == id)
-            .map(|(_, rect)| rect)
-    })
+    let id = backend.focus_tree().focused()?.0;
+    let stop = all_tab_stops(app, area)
+        .into_iter()
+        .find(|(stop_id, _)| *stop_id == id)
+        .map(|(_, rect)| rect)
+        .or_else(|| {
+            app.frame_tree(area)
+                .find(&id)
+                .filter(|node| !matches!(node.widget.focus(), FocusSpec::None))
+                .map(|node| node.rect)
+        })?;
+    crate::primitive::painted_focus_ring(&id).unwrap_or(Some(stop))
 }
 
 /// Trailing-edge debounce settle window for `WindowResized` dispatch.
@@ -1292,5 +2310,1856 @@ mod event_outcome_merge_tests {
             short.merge(long),
             EventOutcome::RedrawAfter(d) if d == Duration::from_millis(5)
         ));
+    }
+}
+
+/// End-to-end proof of the widget-contract routing engine (step 2 of
+/// [`preprocess_event`]) against a real [`crate::tui::TuiBackend`] — the
+/// "TUI-proven" half of this module's widget routing. Exercises the exact
+/// scenarios the engine exists for: click→focus, key→state-change→
+/// semantic event, hover→Enter/Leave, a modal blocking all of the above,
+/// and [`crate::a11y::route_widget_action`] producing the identical
+/// semantic event a direct keystroke would.
+#[cfg(all(test, feature = "tui"))]
+mod widget_routing_tests {
+    use super::*;
+    use crate::a11y::{A11yInfo, A11yPrimitive};
+    use crate::event::Rect;
+    use crate::interactive::{Interactive, WidgetAction};
+    use crate::primitive::{LayoutCtx, Primitive};
+    use crate::runner::Reaction;
+    use crate::tui::TuiBackend;
+    use crate::Backend;
+
+    const COUNTER_RECT: Rect = Rect::new(0.0, 0.0, 10.0, 3.0);
+
+    /// Mirrors `crate::interactive`'s own `Counter` test fixture, extended
+    /// with a `hovered` flag so [`PointerKind::Enter`]/[`PointerKind::Leave`]
+    /// are independently observable from `count`.
+    #[derive(Debug)]
+    struct Counter {
+        id: WidgetId,
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct CounterState {
+        count: i32,
+        hovered: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Activated;
+
+    impl WidgetAction for Activated {
+        fn into_ui_event(self, id: WidgetId) -> UiEvent {
+            UiEvent::DoubleClick {
+                widget: Some(id),
+                button: crate::MouseButton::Left,
+                position: Point::default(),
+            }
+        }
+    }
+
+    impl A11yPrimitive for Counter {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Counter {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl Interactive for Counter {
+        type State = CounterState;
+        type Action = Activated;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            state: &mut CounterState,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            cx: &mut EventCx,
+        ) -> Handled<Activated> {
+            use crate::event::NamedKey;
+            match event {
+                // Shift-click: emits an extra `UiEvent` the test app maps
+                // to `Reaction::Continue`, then answers `Consumed` — the
+                // `dispatch_widget_routed_event` merge-not-last-write-wins
+                // regression fixture (see
+                // `consumed_merges_with_an_emitted_events_reaction_not_last_write_wins`).
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Down(_),
+                    mods,
+                    ..
+                } if mods.shift => {
+                    cx.emit(UiEvent::MouseMoved {
+                        position: Point::default(),
+                        buttons: Default::default(),
+                    });
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Down(_),
+                    ..
+                } => {
+                    state.count += 1;
+                    cx.request_redraw();
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::DoubleClick(_),
+                    ..
+                } => Handled::Event(Activated),
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Enter,
+                    ..
+                } => {
+                    state.hovered = true;
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Leave,
+                    ..
+                } => {
+                    state.hovered = false;
+                    Handled::Consumed
+                }
+                RoutedEvent::Key(KeyEvent {
+                    key: Key::Named(NamedKey::Up),
+                    ..
+                }) => {
+                    state.count += 1;
+                    Handled::Consumed
+                }
+                RoutedEvent::Key(KeyEvent {
+                    key: Key::Named(NamedKey::Down),
+                    ..
+                }) => {
+                    state.count -= 1;
+                    Handled::Consumed
+                }
+                RoutedEvent::Key(KeyEvent {
+                    key: Key::Named(NamedKey::Enter),
+                    ..
+                }) => Handled::Event(Activated),
+                RoutedEvent::Action(crate::a11y::A11yAction::Click) => Handled::Event(Activated),
+                // The three arms below drive `EventHost::emit`'s reaction
+                // merging through the `Handled::Ignored` and
+                // `Handled::Event` arms: each emits one or two marker
+                // `UiEvent::TextCopied`s, which `CounterApp::handle`
+                // decodes into a specific `Reaction`, so the merge is
+                // observable from what widget routing hands back rather
+                // than only from a `Reaction::merge` unit test.
+                RoutedEvent::Key(KeyEvent {
+                    key: Key::Named(NamedKey::Escape),
+                    ..
+                }) => {
+                    cx.emit(UiEvent::TextCopied("exit-marker".into()));
+                    Handled::Ignored
+                }
+                RoutedEvent::Key(KeyEvent {
+                    key: Key::Char('e'),
+                    ..
+                }) => {
+                    cx.emit(UiEvent::TextCopied("exit-marker".into()));
+                    Handled::Event(Activated)
+                }
+                RoutedEvent::Key(KeyEvent {
+                    key: Key::Char('b'),
+                    ..
+                }) => {
+                    cx.emit(UiEvent::TextCopied("redraw-after:100".into()));
+                    cx.emit(UiEvent::TextCopied("redraw-after:5".into()));
+                    Handled::Ignored
+                }
+                _ => Handled::Ignored,
+            }
+        }
+    }
+
+    fn counter_tree(id: WidgetId) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(id, COUNTER_RECT, Box::new(Counter { id }));
+        tree
+    }
+
+    /// An [`AppLogic`] whose only widget is one [`Counter`], and which
+    /// records every [`UiEvent`] `handle` receives — the "did the semantic
+    /// event actually bubble to the app" half of each assertion below.
+    struct CounterApp {
+        id: WidgetId,
+        received: Vec<UiEvent>,
+    }
+
+    impl AppLogic for CounterApp {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::Backend, _area: ()) {}
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            // `MouseMoved` answers `Continue` on purpose — the widget
+            // routing engine's hover-redraw merge test below relies on
+            // this being the *only* source of `Reaction::Continue` in the
+            // batch, so a `Redraw` observed for that event can only have
+            // come from the hover Enter/Leave dispatch's own outcome.
+            //
+            // `TextCopied` carries the markers `Counter::handle`'s
+            // `cx.emit` arms produce, decoded here into the specific
+            // `Reaction` each test wants that emitted event to contribute
+            // to the merge.
+            let reaction = match &event {
+                UiEvent::MouseMoved { .. } => Reaction::Continue,
+                UiEvent::TextCopied(text) if text == "exit-marker" => Reaction::Exit,
+                UiEvent::TextCopied(text) => text
+                    .strip_prefix("redraw-after:")
+                    .and_then(|ms| ms.parse::<u64>().ok())
+                    .map_or(Reaction::Redraw, |ms| {
+                        Reaction::RedrawAfter(Duration::from_millis(ms))
+                    }),
+                _ => Reaction::Redraw,
+            };
+            self.received.push(event);
+            reaction
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            counter_tree(self.id)
+        }
+    }
+
+    fn harness() -> (TuiBackend, CounterApp) {
+        let id = WidgetId::new("counter");
+        (
+            TuiBackend::new(),
+            CounterApp {
+                id,
+                received: Vec::new(),
+            },
+        )
+    }
+
+    fn mouse_down_at(x: f32, y: f32) -> UiEvent {
+        UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x, y),
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn double_click_at(x: f32, y: f32) -> UiEvent {
+        UiEvent::DoubleClick {
+            widget: None,
+            button: crate::MouseButton::Left,
+            position: Point::new(x, y),
+        }
+    }
+
+    fn key(named: crate::event::NamedKey) -> UiEvent {
+        UiEvent::KeyPressed {
+            key: Key::Named(named),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        }
+    }
+
+    fn char_key(c: char) -> UiEvent {
+        UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        }
+    }
+
+    /// Click → focus: a `MouseDown` landing inside the counter's rect
+    /// moves keyboard focus to it, with no app code at all.
+    #[test]
+    fn click_moves_focus_to_the_hit_widget() {
+        let (mut backend, mut app) = harness();
+        assert_eq!(backend.focus_tree().focused(), None);
+
+        preprocess_event(mouse_down_at(1.0, 1.0), &mut backend, &mut app);
+
+        assert_eq!(backend.focus_tree().focused(), Some(&(app.id, None)));
+    }
+
+    /// `UiEvent::DoubleClick` reaches a hit widget as
+    /// [`PointerKind::DoubleClick`] — the gap the widget-contract adversarial
+    /// review flagged: before `route_widget_event` grew this arm, a
+    /// double-click never reached `Interactive::handle` at all, so
+    /// `PointerKind::DoubleClick(_)` was dead on every `Surface::Widget`.
+    #[test]
+    fn double_click_reaches_the_hit_widget_as_pointer_double_click() {
+        let (mut backend, mut app) = harness();
+
+        let outcome = preprocess_event(double_click_at(1.0, 1.0), &mut backend, &mut app);
+
+        assert_eq!(outcome, Reaction::Redraw);
+        assert_eq!(
+            app.received,
+            vec![UiEvent::DoubleClick {
+                widget: Some(app.id),
+                button: crate::MouseButton::Left,
+                position: Point::default(),
+            }]
+        );
+    }
+
+    /// A double-click landing outside every widget's bounds never reaches
+    /// `Counter::handle` — widget routing bubbles it (`WidgetRouteOutcome::Bubble`)
+    /// rather than claiming it, so the original, unclaimed `UiEvent` still
+    /// reaches `app.handle` through `preprocess_event`'s later steps, the
+    /// same as any other event no widget wanted.
+    #[test]
+    fn double_click_outside_any_widget_bubbles() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(double_click_at(100.0, 100.0), &mut backend, &mut app);
+
+        assert_eq!(app.received, vec![double_click_at(100.0, 100.0)]);
+    }
+
+    /// Key → state-change → semantic event: `Up` mutates the counter's
+    /// persisted state (observable across calls, proving
+    /// `WidgetStateStore` — not the rebuilt `Counter` descriptor — is what
+    /// survives), and a focused `Enter` bubbles `Activated`'s `UiEvent` to
+    /// `app.handle`.
+    #[test]
+    fn key_changes_state_and_enter_bubbles_a_semantic_event() {
+        let (mut backend, mut app) = harness();
+        backend.set_focus(Some(app.id));
+
+        let outcome = preprocess_event(key(crate::event::NamedKey::Up), &mut backend, &mut app);
+        assert_eq!(outcome, Reaction::Redraw);
+
+        let count = crate::widget_state::with_widget_states(|states| {
+            states
+                .state_for(app.id, &Counter { id: app.id })
+                .downcast_mut::<CounterState>()
+                .unwrap()
+                .count
+        });
+        assert_eq!(count, 1);
+
+        preprocess_event(key(crate::event::NamedKey::Enter), &mut backend, &mut app);
+        assert_eq!(
+            app.received,
+            vec![UiEvent::DoubleClick {
+                widget: Some(app.id),
+                button: crate::MouseButton::Left,
+                position: Point::default(),
+            }]
+        );
+    }
+
+    /// Hover → Enter/Leave: moving the pointer into, then out of, the
+    /// counter's rect flips `CounterState::hovered` both ways, and the
+    /// `MouseMoved` event itself still bubbles to `app.handle` afterward
+    /// (hover tracking is a side effect, not a consumption).
+    #[test]
+    fn hover_synthesizes_enter_then_leave() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(1.0, 1.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        let hovered = |_backend: &mut TuiBackend, app: &CounterApp| {
+            crate::widget_state::with_widget_states(|states| {
+                states
+                    .state_for(app.id, &Counter { id: app.id })
+                    .downcast_mut::<CounterState>()
+                    .unwrap()
+                    .hovered
+            })
+        };
+        assert!(hovered(&mut backend, &app));
+        assert!(app
+            .received
+            .iter()
+            .any(|e| matches!(e, UiEvent::MouseMoved { .. })));
+
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(100.0, 100.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert!(!hovered(&mut backend, &app));
+    }
+
+    /// The hover Enter's `Handled::Consumed` (→ `Redraw`) is folded into
+    /// `preprocess_event`'s final `Reaction` via `Reaction::merge`, even
+    /// though step 2 never claims `MouseMoved` itself (it always bubbles)
+    /// and `CounterApp::handle` answers `Reaction::Continue` for this
+    /// event — so the only way the result can be `Redraw` is the merge,
+    /// not last-write-wins.
+    #[test]
+    fn hover_redraw_merges_into_the_bubbled_mousemoved_outcome() {
+        let (mut backend, mut app) = harness();
+
+        let outcome = preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(1.0, 1.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+
+        assert_eq!(outcome, Reaction::Redraw);
+    }
+
+    /// A pointer move onto a widget painted this frame redraws even when
+    /// nothing routes or claims the move: the ambient hover changed. The
+    /// same move again changes nothing and stays `Continue`.
+    #[test]
+    fn a_move_onto_a_painted_widget_redraws_for_ambient_hover() {
+        let (mut backend, mut app) = harness();
+        crate::interaction::reset_ambient_interaction();
+        let painted = WidgetId::new("painted-only");
+        crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
+            id: painted,
+            rect: Rect::new(40.0, 0.0, 10.0, 3.0),
+            layout: Box::new(()),
+            sub_regions: Vec::new(),
+            hover_targets: None,
+            paint_state: Default::default(),
+            focus_ring: None,
+        });
+        let move_to = |x: f32| UiEvent::MouseMoved {
+            position: Point::new(x, 1.0),
+            buttons: Default::default(),
+        };
+
+        assert_eq!(
+            preprocess_event(move_to(45.0), &mut backend, &mut app),
+            Reaction::Redraw
+        );
+        assert_eq!(
+            crate::interaction::ambient_interaction().hovered(),
+            Some(&painted)
+        );
+        assert_eq!(
+            preprocess_event(move_to(46.0), &mut backend, &mut app),
+            Reaction::Continue
+        );
+        assert_eq!(
+            preprocess_event(move_to(80.0), &mut backend, &mut app),
+            Reaction::Redraw
+        );
+        assert_eq!(crate::interaction::ambient_interaction().hovered(), None);
+        crate::primitive::clear_painted_widgets();
+    }
+
+    /// `dispatch_widget_routed_event` folds `Handled::Consumed`'s `Redraw`
+    /// baseline with the `Reaction` an emitted `UiEvent` produced via
+    /// `Reaction::merge`, not last-write-wins: a shift-click emits one
+    /// extra event that `CounterApp::handle` answers with `Continue`, and
+    /// the widget itself answers `Consumed` — the merged result must stay
+    /// `Redraw`, never be overwritten down to `Continue`.
+    #[test]
+    fn consumed_merges_with_an_emitted_events_reaction_not_last_write_wins() {
+        let (mut backend, mut app) = harness();
+
+        let outcome = preprocess_event(
+            UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(1.0, 1.0),
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            },
+            &mut backend,
+            &mut app,
+        );
+
+        assert_eq!(outcome, Reaction::Redraw);
+    }
+
+    /// `Handled::Ignored` means "bubble", not "nothing happened": the
+    /// widget declines the `Escape` — so the raw key still reaches
+    /// `app.handle` after the marker event it emitted, exactly as if this
+    /// step hadn't run — while the `Reaction::Exit` that marker's handler
+    /// returned still reaches `preprocess_event`'s result instead of being
+    /// dropped by the declining arm. `CounterApp::handle` answers the
+    /// bubbled key with `Reaction::Redraw`, so only the merge can make the
+    /// final outcome `Exit`.
+    #[test]
+    fn ignored_bubbles_the_event_and_still_surfaces_an_emitted_exit() {
+        let (mut backend, mut app) = harness();
+        backend.set_focus(Some(app.id));
+
+        let outcome = preprocess_event(key(crate::event::NamedKey::Escape), &mut backend, &mut app);
+
+        assert_eq!(outcome, Reaction::Exit);
+        assert_eq!(
+            app.received,
+            vec![
+                UiEvent::TextCopied("exit-marker".into()),
+                key(crate::event::NamedKey::Escape),
+            ]
+        );
+    }
+
+    /// `Handled::Event` merges the emitted reaction into the widget's own
+    /// bubbled action rather than replacing it: the emitted marker asks to
+    /// exit while the `Activated` action (bubbled as `UiEvent::DoubleClick`)
+    /// would only have produced `Reaction::Redraw` — `Exit` must win.
+    #[test]
+    fn event_arm_merges_with_an_emitted_exit_instead_of_dropping_it() {
+        let (mut backend, mut app) = harness();
+        backend.set_focus(Some(app.id));
+
+        let outcome = preprocess_event(char_key('e'), &mut backend, &mut app);
+
+        assert_eq!(outcome, Reaction::Exit);
+        assert_eq!(
+            app.received,
+            vec![
+                UiEvent::TextCopied("exit-marker".into()),
+                UiEvent::DoubleClick {
+                    widget: Some(app.id),
+                    button: crate::MouseButton::Left,
+                    position: Point::default(),
+                },
+            ]
+        );
+    }
+
+    /// A batch of emitted events folds with [`Reaction::merge`], not "last
+    /// one wins": the widget emits a 100ms `RedrawAfter` request and then a
+    /// 5ms one before answering `Handled::Ignored`, and the *earlier*
+    /// deadline has to survive both the fold and the declining arm.
+    ///
+    /// Asserted on `route_widget_event`'s own `WidgetRouteOutcome` rather
+    /// than `preprocess_event`'s final `Reaction` because the two halves of
+    /// the contract are only separable here: the outcome must be `Bubble`
+    /// (so the key goes on to reach `app.handle`, whose `Redraw` for it
+    /// would otherwise mask any `RedrawAfter` in the end result) and its
+    /// payload must be the merged 5ms deadline.
+    #[test]
+    fn a_batch_of_emitted_events_bubbles_with_the_earliest_deadline() {
+        let (mut backend, mut app) = harness();
+        backend.set_focus(Some(app.id));
+
+        match route_widget_event(&char_key('b'), &mut backend, &mut app) {
+            WidgetRouteOutcome::Bubble(reaction) => {
+                assert_eq!(reaction, Reaction::RedrawAfter(Duration::from_millis(5)));
+            }
+            WidgetRouteOutcome::Claimed(outcome) => {
+                panic!("Handled::Ignored must bubble, not claim; got Claimed({outcome:?})")
+            }
+        }
+        assert_eq!(
+            app.received,
+            vec![
+                UiEvent::TextCopied("redraw-after:100".into()),
+                UiEvent::TextCopied("redraw-after:5".into()),
+            ]
+        );
+    }
+
+    /// A minimal widget that captures the pointer on `Down` and releases
+    /// it on `Up` — isolated from `Counter`'s unrelated arms so
+    /// [`route_widget_pointer_up`]'s own effect (capture release) is the
+    /// only thing under test.
+    #[derive(Debug)]
+    struct CaptureWidget {
+        id: WidgetId,
+    }
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    struct CaptureState {
+        /// How many `PointerKind::Move`s this widget saw while it held
+        /// the capture — zero once a `MouseUp` has released it, proving
+        /// a later move fell through to plain hover tracking instead.
+        moves_while_captured: u32,
+    }
+
+    impl A11yPrimitive for CaptureWidget {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for CaptureWidget {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl Interactive for CaptureWidget {
+        type State = CaptureState;
+        type Action = Activated;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            state: &mut CaptureState,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            cx: &mut EventCx,
+        ) -> Handled<Activated> {
+            match event {
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Down(_),
+                    ..
+                } => {
+                    cx.capture_pointer();
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Move,
+                    ..
+                } => {
+                    state.moves_while_captured += 1;
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Up(_),
+                    ..
+                } => {
+                    cx.release_pointer();
+                    Handled::Consumed
+                }
+                _ => Handled::Ignored,
+            }
+        }
+    }
+
+    fn capture_tree(id: WidgetId) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(id, COUNTER_RECT, Box::new(CaptureWidget { id }));
+        tree
+    }
+
+    struct CaptureApp {
+        id: WidgetId,
+    }
+
+    impl AppLogic for CaptureApp {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::Backend, _area: ()) {}
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            Reaction::Redraw
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            capture_tree(self.id)
+        }
+    }
+
+    /// The real-runtime regression this module's `MouseUp` arm fixes: a
+    /// left press captures the pointer, and only `MouseUp` routing (not
+    /// the `PointerKind::Up` a hand-built `Interactive::handle` call could
+    /// fabricate) can run the widget's own `EventHost::release_pointer`.
+    /// Without it, a later `MouseMoved` keeps routing to the captured
+    /// widget forever instead of falling through to plain hover tracking.
+    #[test]
+    fn mouse_up_releases_the_capture_so_a_later_move_is_not_routed_to_it() {
+        let id = WidgetId::new("capture-widget");
+        let mut backend = TuiBackend::new();
+        let mut app = CaptureApp { id };
+
+        preprocess_event(mouse_down_at(1.0, 1.0), &mut backend, &mut app);
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().captured,
+            Some(id),
+            "a left press must capture the pointer"
+        );
+
+        preprocess_event(
+            UiEvent::MouseUp {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(1.0, 1.0),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().captured,
+            None,
+            "MouseUp must route to the captured widget so its own release_pointer call takes effect"
+        );
+
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(1.0, 1.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        let moves = crate::widget_state::with_widget_states(|states| {
+            states
+                .state_for(id, &CaptureWidget { id })
+                .downcast_mut::<CaptureState>()
+                .unwrap()
+                .moves_while_captured
+        });
+        assert_eq!(
+            moves, 0,
+            "a move after release must never reach the widget as PointerKind::Move again"
+        );
+    }
+
+    /// Modal scope blocks it: with a modal pushed, a click that would
+    /// otherwise focus the counter does nothing — the widget never sees
+    /// the event.
+    #[test]
+    fn open_modal_blocks_widget_routing_entirely() {
+        let (mut backend, mut app) = harness();
+        backend.modal_stack_handle().borrow_mut().push(
+            WidgetId::new("some-modal"),
+            Rect::new(50.0, 50.0, 10.0, 10.0),
+        );
+
+        preprocess_event(mouse_down_at(1.0, 1.0), &mut backend, &mut app);
+
+        assert_eq!(backend.focus_tree().focused(), None);
+    }
+
+    /// `route_widget_action` produces the identical semantic event a
+    /// direct keystroke would: an `A11yAction::Click` through the a11y
+    /// path and a direct `Enter` keypress through `preprocess_event` both
+    /// end up calling the same `Counter::handle` arm, producing the same
+    /// `UiEvent`.
+    #[test]
+    fn a11y_route_widget_action_matches_direct_input() {
+        let id = WidgetId::new("counter:a11y");
+        let tree = counter_tree(id);
+        let mut states = crate::widget_state::WidgetStateStore::new();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+
+        let via_a11y = crate::a11y::route_widget_action(
+            &tree,
+            &mut states,
+            &ctx,
+            id,
+            crate::a11y::A11yAction::Click,
+        );
+
+        let (mut backend, mut app) = harness();
+        app.id = id;
+        backend.set_focus(Some(id));
+        preprocess_event(key(crate::event::NamedKey::Enter), &mut backend, &mut app);
+
+        assert_eq!(via_a11y, app.received);
+    }
+
+    /// An [`AppLogic`] with independently configurable
+    /// [`AppLogic::extra_tab_stops`]/[`AppLogic::frame_tree`] — the
+    /// step-4 Tab/Shift+Tab-cycling counterpart to [`CounterApp`], which
+    /// never overrides either.
+    struct TabCycleApp {
+        id: WidgetId,
+        received: Vec<UiEvent>,
+        extra_tab_stops: Vec<(WidgetId, Rect)>,
+        frame_tree: bool,
+    }
+
+    impl AppLogic for TabCycleApp {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::Backend, _area: ()) {}
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            self.received.push(event);
+            Reaction::Redraw
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.extra_tab_stops.clone()
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            if self.frame_tree {
+                counter_tree(self.id)
+            } else {
+                FrameTree::new()
+            }
+        }
+    }
+
+    /// `AppLogic::extra_tab_stops` drives step 4's Tab cycling.
+    #[test]
+    fn extra_tab_stops_drives_tab_cycling() {
+        let id = WidgetId::new("extra-only");
+        let mut backend = TuiBackend::new();
+        let mut app = TabCycleApp {
+            id,
+            received: Vec::new(),
+            extra_tab_stops: vec![(id, COUNTER_RECT)],
+            frame_tree: false,
+        };
+
+        let outcome = preprocess_event(key(crate::event::NamedKey::Tab), &mut backend, &mut app);
+
+        assert_eq!(outcome, Reaction::Redraw);
+        assert_eq!(backend.focus_tree().focused(), Some(&(id, None)));
+        assert_eq!(app.received, vec![UiEvent::FocusChanged(Some(id))]);
+    }
+
+    /// Two stops in [`AppLogic::extra_tab_stops`] cycle in order and wrap.
+    #[test]
+    fn extra_tab_stops_cycles_every_stop_in_order() {
+        let a = WidgetId::new("a");
+        let b = WidgetId::new("b");
+        let mut backend = TuiBackend::new();
+        let mut app = TabCycleApp {
+            id: a,
+            received: Vec::new(),
+            extra_tab_stops: vec![(a, COUNTER_RECT), (b, Rect::new(0.0, 3.0, 10.0, 3.0))],
+            frame_tree: false,
+        };
+
+        preprocess_event(key(crate::event::NamedKey::Tab), &mut backend, &mut app);
+        assert_eq!(backend.focus_tree().focused(), Some(&(a, None)));
+
+        preprocess_event(key(crate::event::NamedKey::Tab), &mut backend, &mut app);
+        assert_eq!(backend.focus_tree().focused(), Some(&(b, None)));
+    }
+
+    /// The regression this guards against: an app that overrides both
+    /// [`AppLogic::frame_tree`] (so widget-contract routing and
+    /// `FocusTree` apply) and [`AppLogic::extra_tab_stops`] (so step 4's
+    /// Tab cycling also applies) must have a Tab-cycled focus actually
+    /// reachable by the very next key.
+    #[test]
+    fn tab_cycled_focus_reaches_the_widget_on_the_next_key() {
+        let id = WidgetId::new("counter");
+        let mut backend = TuiBackend::new();
+        let mut app = TabCycleApp {
+            id,
+            received: Vec::new(),
+            extra_tab_stops: vec![(id, COUNTER_RECT)],
+            frame_tree: true,
+        };
+
+        preprocess_event(key(crate::event::NamedKey::Tab), &mut backend, &mut app);
+        assert_eq!(backend.focus_tree().focused(), Some(&(id, None)));
+
+        preprocess_event(key(crate::event::NamedKey::Up), &mut backend, &mut app);
+
+        let count = crate::widget_state::with_widget_states(|states| {
+            states
+                .state_for(id, &Counter { id })
+                .downcast_mut::<CounterState>()
+                .unwrap()
+                .count
+        });
+        assert_eq!(
+            count, 1,
+            "Up must reach the Tab-cycled widget through FocusTree"
+        );
+    }
+
+    /// A composite widget's children, declared via [`FocusSpec::Children`].
+    /// `handle` records which [`SubTarget`](crate::interactive::SubTarget)
+    /// it was asked about via [`EventCx::is_focused`] — the direct probe
+    /// for whether [`WidgetEventHost::is_focused`] actually discriminates
+    /// by sub-target instead of answering every child identically for one
+    /// focused id.
+    #[derive(Debug)]
+    struct TwoCellTable {
+        id: WidgetId,
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct TwoCellState {
+        zero_hits: i32,
+        one_hits: i32,
+    }
+
+    impl A11yPrimitive for TwoCellTable {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for TwoCellTable {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl Interactive for TwoCellTable {
+        type State = TwoCellState;
+        type Action = crate::interactive::Never;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Children(vec![
+                crate::interactive::FocusStop {
+                    sub: crate::interactive::SubTarget(0),
+                },
+                crate::interactive::FocusStop {
+                    sub: crate::interactive::SubTarget(1),
+                },
+            ])
+        }
+
+        fn handle(
+            &self,
+            state: &mut TwoCellState,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            cx: &mut EventCx,
+        ) -> Handled<crate::interactive::Never> {
+            if !matches!(event, RoutedEvent::Key(_)) {
+                return Handled::Ignored;
+            }
+            if cx.is_focused(Some(crate::interactive::SubTarget(0))) {
+                state.zero_hits += 1;
+            }
+            if cx.is_focused(Some(crate::interactive::SubTarget(1))) {
+                state.one_hits += 1;
+            }
+            Handled::Consumed
+        }
+    }
+
+    struct TwoCellApp {
+        id: WidgetId,
+    }
+
+    impl AppLogic for TwoCellApp {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::Backend, _area: ()) {}
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            Reaction::Redraw
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            let mut tree = FrameTree::new();
+            tree.push(
+                self.id,
+                COUNTER_RECT,
+                Box::new(TwoCellTable { id: self.id }),
+            );
+            tree
+        }
+    }
+
+    /// `WidgetEventHost::is_focused` (backing `EventCx::is_focused`) tells
+    /// a composite widget's own children apart by
+    /// [`SubTarget`](crate::interactive::SubTarget) instead of answering
+    /// every child identically for one focused id — the stated point of
+    /// `dispatch_widget_routed_event` reading `FocusTree`, which carries
+    /// the sub-target.
+    #[test]
+    fn composite_widget_children_are_told_apart_by_sub_target() {
+        let id = WidgetId::new("table");
+        let mut backend = TuiBackend::new();
+        let mut app = TwoCellApp { id };
+
+        backend
+            .focus_tree_mut()
+            .set_focus(Some((id, Some(crate::interactive::SubTarget(0)))));
+        preprocess_event(key(crate::event::NamedKey::Up), &mut backend, &mut app);
+
+        let hits = |_backend: &mut TuiBackend| {
+            crate::widget_state::with_widget_states(|states| {
+                let state = states
+                    .state_for(id, &TwoCellTable { id })
+                    .downcast_mut::<TwoCellState>()
+                    .unwrap();
+                (state.zero_hits, state.one_hits)
+            })
+        };
+        assert_eq!(
+            hits(&mut backend),
+            (1, 0),
+            "sub-target 0 is focused; 1 must not see itself as focused too"
+        );
+
+        backend
+            .focus_tree_mut()
+            .set_focus(Some((id, Some(crate::interactive::SubTarget(1)))));
+        preprocess_event(key(crate::event::NamedKey::Up), &mut backend, &mut app);
+
+        assert_eq!(
+            hits(&mut backend),
+            (1, 1),
+            "sub-target 1's own key must not also register for 0"
+        );
+    }
+
+    /// A widget that records every pointer hover kind it receives, opted
+    /// into [`Interactive::RECEIVES_HOVER_MOVES`] when `MOVES` is set.
+    #[derive(Debug)]
+    struct HoverLog<const MOVES: bool> {
+        id: WidgetId,
+    }
+
+    impl<const MOVES: bool> A11yPrimitive for HoverLog<MOVES> {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl<const MOVES: bool> Primitive for HoverLog<MOVES> {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl<const MOVES: bool> Interactive for HoverLog<MOVES> {
+        type State = Vec<(&'static str, Point)>;
+        type Action = Activated;
+
+        const RECEIVES_HOVER_MOVES: bool = MOVES;
+
+        fn handle(
+            &self,
+            state: &mut Self::State,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<Activated> {
+            let RoutedEvent::Pointer { kind, local, .. } = event else {
+                return Handled::Ignored;
+            };
+            let name = match kind {
+                PointerKind::Enter => "enter",
+                PointerKind::Move => "move",
+                PointerKind::Leave => "leave",
+                _ => return Handled::Ignored,
+            };
+            state.push((name, *local));
+            Handled::Consumed
+        }
+    }
+
+    struct HoverLogApp<const MOVES: bool> {
+        id: WidgetId,
+    }
+
+    impl<const MOVES: bool> AppLogic for HoverLogApp<MOVES> {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::Backend, _area: ()) {}
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            Reaction::Continue
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            let mut tree = FrameTree::new();
+            tree.push(
+                self.id,
+                COUNTER_RECT,
+                Box::new(HoverLog::<MOVES> { id: self.id }),
+            );
+            tree
+        }
+    }
+
+    /// Moves the pointer onto the widget, twice within it, then off it,
+    /// answering each move's `Reaction` and the kinds the widget saw.
+    fn hover_log_across<const MOVES: bool>(
+        name: &str,
+    ) -> (Vec<Reaction>, Vec<(&'static str, Point)>) {
+        let id = WidgetId::new(name);
+        let mut backend = TuiBackend::new();
+        let mut app = HoverLogApp::<MOVES> { id };
+        let reactions = [(1.0, 1.0), (2.0, 1.0), (4.0, 2.0), (100.0, 100.0)]
+            .into_iter()
+            .map(|(x, y)| {
+                preprocess_event(
+                    UiEvent::MouseMoved {
+                        position: Point::new(x, y),
+                        buttons: Default::default(),
+                    },
+                    &mut backend,
+                    &mut app,
+                )
+            })
+            .collect();
+        let kinds = crate::widget_state::with_widget_states(|states| {
+            states
+                .state_for(id, &HoverLog::<MOVES> { id })
+                .downcast_mut::<Vec<(&'static str, Point)>>()
+                .unwrap()
+                .clone()
+        });
+        (reactions, kinds)
+    }
+
+    /// A widget that opts into hover moves sees `Move`, at the pointer's
+    /// widget-local point, for each move that stays on it; the move that
+    /// brings the pointer on is still `Enter` and the one that takes it
+    /// off is still `Leave`. Each `Move` the widget consumes repaints.
+    #[test]
+    fn an_opted_in_widget_receives_every_move_while_hovered() {
+        let (reactions, kinds) = hover_log_across::<true>("hover-log:moves");
+        assert_eq!(
+            kinds,
+            vec![
+                ("enter", Point::new(1.0, 1.0)),
+                ("move", Point::new(2.0, 1.0)),
+                ("move", Point::new(4.0, 2.0)),
+                ("leave", Point::new(100.0, 100.0)),
+            ]
+        );
+        assert_eq!(reactions, vec![Reaction::Redraw; 4]);
+    }
+
+    /// A widget that does not opt in gets only `Enter` and `Leave`: a
+    /// move that stays on it reaches nothing and repaints nothing.
+    #[test]
+    fn a_widget_that_does_not_opt_in_receives_only_enter_and_leave() {
+        let (reactions, kinds) = hover_log_across::<false>("hover-log:plain");
+        assert_eq!(
+            kinds,
+            vec![
+                ("enter", Point::new(1.0, 1.0)),
+                ("leave", Point::new(100.0, 100.0)),
+            ]
+        );
+        assert_eq!(
+            reactions,
+            vec![
+                Reaction::Redraw,
+                Reaction::Continue,
+                Reaction::Continue,
+                Reaction::Redraw,
+            ]
+        );
+    }
+}
+
+/// Widget-owned popups through the real runtime: painted above the frame
+/// by the runner, hit-tested before every node, dismissed by an outside
+/// press or Escape — plus the per-widget state those popups lean on,
+/// which persists across frames, reaches paint, and resets when its
+/// widget leaves the frame.
+#[cfg(all(test, feature = "tui"))]
+mod popup_routing_tests {
+    use super::*;
+    use crate::a11y::{A11yInfo, A11yPrimitive};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::event::Rect;
+    use crate::interactive::{Interactive, SubTarget, WidgetAction};
+    use crate::popup::{DismissReason, Popup, PopupKey};
+    use crate::primitive::{LayoutCtx, Primitive, Size};
+    use crate::runner::Reaction;
+    use crate::tui::testing::TuiDriver;
+    use crate::DrawsPrimitives;
+    use std::cell::Cell;
+
+    const DROPDOWN_KEY: PopupKey = PopupKey(7);
+
+    thread_local! {
+        /// The `presses` the last painted [`Dropdown`] read from
+        /// [`crate::PaintEnv::widget_state`], or `None` when it had no state.
+        static PAINTED_PRESSES: Cell<Option<Option<u32>>> = const { Cell::new(None) };
+    }
+
+    fn fill_cells(cells: &mut dyn CellSurface, rect: Rect, ch: char) {
+        for y in rect.y as u16..(rect.y + rect.height) as u16 {
+            for x in rect.x as u16..(rect.x + rect.width) as u16 {
+                cells.put_char(x, y, ch, CellStyle::default());
+            }
+        }
+    }
+
+    /// Fills its rect with `ch` and names one sub-part per row. A press
+    /// on it emits `"<id>:pressed"`.
+    struct Fill {
+        id: WidgetId,
+        ch: char,
+    }
+
+    impl A11yPrimitive for Fill {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Fill {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+
+        fn paint_cells(&self, layout: &Rect, cells: &mut dyn CellSurface, _env: &crate::PaintEnv) {
+            fill_cells(cells, *layout, self.ch);
+        }
+    }
+
+    struct Pressed;
+
+    impl WidgetAction for Pressed {
+        fn into_ui_event(self, id: WidgetId) -> UiEvent {
+            UiEvent::TextCopied(format!("{id}:pressed"))
+        }
+    }
+
+    impl Interactive for Fill {
+        type State = ();
+        type Action = Pressed;
+
+        fn handle(
+            &self,
+            _state: &mut (),
+            event: &RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<Pressed> {
+            match event {
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Down(_),
+                    ..
+                } => Handled::Event(Pressed),
+                _ => Handled::Ignored,
+            }
+        }
+
+        fn sub_regions(&self, layout: &Rect) -> Vec<(Rect, SubTarget)> {
+            (0..layout.height as u64)
+                .map(|row| {
+                    (
+                        Rect::new(0.0, row as f32, layout.width, 1.0),
+                        SubTarget(row),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// A one-row field whose three-row list drops below it while the
+    /// app's `open` is set — controlled mode, the shape a `ComboBox`
+    /// takes.
+    struct Dropdown {
+        id: WidgetId,
+        open: bool,
+        list_ch: char,
+        z: i32,
+        submenu: bool,
+    }
+
+    #[derive(Default)]
+    struct DropdownState {
+        presses: u32,
+        popup_moves: u32,
+    }
+
+    enum DropdownAction {
+        Toggle,
+        Picked(Option<SubTarget>),
+        SubPicked(Option<SubTarget>),
+        Dismissed(DismissReason),
+    }
+
+    impl WidgetAction for DropdownAction {
+        fn into_ui_event(self, id: WidgetId) -> UiEvent {
+            UiEvent::TextCopied(match self {
+                DropdownAction::Toggle => format!("{id}:toggle"),
+                DropdownAction::Picked(sub) => format!("{id}:picked:{:?}", sub.map(|s| s.0)),
+                DropdownAction::SubPicked(sub) => {
+                    format!("{id}:subpicked:{:?}", sub.map(|s| s.0))
+                }
+                DropdownAction::Dismissed(reason) => format!("{id}:dismissed:{reason:?}"),
+            })
+        }
+    }
+
+    impl A11yPrimitive for Dropdown {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Dropdown {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+
+        fn paint_cells(&self, layout: &Rect, cells: &mut dyn CellSurface, env: &crate::PaintEnv) {
+            fill_cells(cells, *layout, 'D');
+            let presses = env.widget_state_as::<DropdownState>().map(|s| s.presses);
+            PAINTED_PRESSES.with(|p| p.set(Some(presses)));
+        }
+    }
+
+    impl Interactive for Dropdown {
+        type State = DropdownState;
+        type Action = DropdownAction;
+
+        const OPENS_POPUPS: bool = true;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            state: &mut DropdownState,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<DropdownAction> {
+            match event {
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Down(_) | PointerKind::DoubleClick(_),
+                    ..
+                } => {
+                    state.presses += 1;
+                    Handled::Event(DropdownAction::Toggle)
+                }
+                RoutedEvent::PopupEvent { popup, event } if *popup == DROPDOWN_KEY => {
+                    match event.as_ref() {
+                        RoutedEvent::Pointer {
+                            kind: PointerKind::Down(_),
+                            sub,
+                            ..
+                        } => Handled::Event(DropdownAction::Picked(*sub)),
+                        RoutedEvent::Pointer {
+                            kind: PointerKind::Move,
+                            ..
+                        } => {
+                            state.popup_moves += 1;
+                            Handled::Consumed
+                        }
+                        _ => Handled::Ignored,
+                    }
+                }
+                RoutedEvent::PopupEvent { popup, event } if *popup == SUBMENU_KEY => {
+                    match event.as_ref() {
+                        RoutedEvent::Pointer {
+                            kind: PointerKind::Down(_),
+                            sub,
+                            ..
+                        } => Handled::Event(DropdownAction::SubPicked(*sub)),
+                        _ => Handled::Consumed,
+                    }
+                }
+                RoutedEvent::PopupDismissed { reason, .. } => {
+                    Handled::Event(DropdownAction::Dismissed(*reason))
+                }
+                _ => Handled::Ignored,
+            }
+        }
+
+        fn popups(&self, _state: &DropdownState, layout: &Rect) -> Vec<Popup> {
+            if !self.open {
+                return Vec::new();
+            }
+            let fill = Fill {
+                id: WidgetId::new(format!("{}:list", self.id)),
+                ch: self.list_ch,
+            };
+            let anchor = Rect::new(0.0, 0.0, layout.width, 1.0);
+            let size = Size::new(layout.width, 3.0);
+            let popup = if self.submenu {
+                Popup::new(DROPDOWN_KEY, anchor, size, Menu { fill })
+            } else {
+                Popup::new(DROPDOWN_KEY, anchor, size, fill)
+            };
+            vec![popup.z(self.z)]
+        }
+    }
+
+    const SUBMENU_KEY: PopupKey = PopupKey(8);
+
+    /// A [`Fill`] list whose first row opens a six-wide `'S'` submenu
+    /// beside it, as a popup of its own.
+    struct Menu {
+        fill: Fill,
+    }
+
+    impl A11yPrimitive for Menu {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Menu {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.fill.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+
+        fn paint_cells(&self, layout: &Rect, cells: &mut dyn CellSurface, env: &crate::PaintEnv) {
+            self.fill.paint_cells(layout, cells, env);
+        }
+    }
+
+    impl Interactive for Menu {
+        type State = ();
+        type Action = crate::Never;
+
+        const OPENS_POPUPS: bool = true;
+
+        fn handle(
+            &self,
+            _state: &mut (),
+            _event: &RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut EventCx,
+        ) -> Handled<crate::Never> {
+            Handled::Ignored
+        }
+
+        fn sub_regions(&self, layout: &Rect) -> Vec<(Rect, SubTarget)> {
+            self.fill.sub_regions(layout)
+        }
+
+        fn popups(&self, _state: &(), layout: &Rect) -> Vec<Popup> {
+            let sub = Fill {
+                id: WidgetId::new(format!("{}:sub", self.fill.id)),
+                ch: 'S',
+            };
+            let anchor = Rect::new(0.0, 0.0, layout.width, 1.0);
+            vec![Popup::new(SUBMENU_KEY, anchor, Size::new(6.0, 3.0), sub)
+                .side(crate::popup::PopupSide::After)]
+        }
+    }
+
+    struct DropdownSpec {
+        id: WidgetId,
+        rect: Rect,
+        open: bool,
+        shown: bool,
+        list_ch: char,
+        z: i32,
+        submenu: bool,
+    }
+
+    /// Owns each dropdown's `open` flag and applies the events they emit;
+    /// paints and routes the same nodes: every dropdown, then a `Fill`
+    /// node over the area their lists drop into.
+    struct PopupApp {
+        dropdowns: Vec<DropdownSpec>,
+        received: Vec<UiEvent>,
+    }
+
+    impl PopupApp {
+        fn one(open: bool) -> Self {
+            Self {
+                dropdowns: vec![DropdownSpec {
+                    id: WidgetId::new("dd"),
+                    rect: Rect::new(0.0, 0.0, 10.0, 1.0),
+                    open,
+                    shown: true,
+                    list_ch: 'P',
+                    z: 0,
+                    submenu: false,
+                }],
+                received: Vec::new(),
+            }
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.received
+                .iter()
+                .filter_map(|e| match e {
+                    UiEvent::TextCopied(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn nodes(&self) -> Vec<(WidgetId, Rect, Box<dyn crate::primitive::DynWidget>)> {
+            let mut nodes: Vec<(WidgetId, Rect, Box<dyn crate::primitive::DynWidget>)> = self
+                .dropdowns
+                .iter()
+                .filter(|d| d.shown)
+                .map(|d| {
+                    let widget: Box<dyn crate::primitive::DynWidget> = Box::new(Dropdown {
+                        id: d.id,
+                        open: d.open,
+                        list_ch: d.list_ch,
+                        z: d.z,
+                        submenu: d.submenu,
+                    });
+                    (d.id, d.rect, widget)
+                })
+                .collect();
+            let base = WidgetId::new("base");
+            nodes.push((
+                base,
+                Rect::new(0.0, 1.0, 20.0, 5.0),
+                Box::new(Fill { id: base, ch: 'B' }),
+            ));
+            nodes
+        }
+    }
+
+    impl AppLogic for PopupApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn crate::Backend, _area: ()) {
+            for (_, rect, widget) in self.nodes() {
+                let _ = backend.draw_dyn(rect, widget.as_ref(), &());
+            }
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            if let UiEvent::TextCopied(text) = &event {
+                for d in &mut self.dropdowns {
+                    let prefix = format!("{}:", d.id);
+                    match text.strip_prefix(&prefix) {
+                        Some("toggle") => d.open = !d.open,
+                        Some(rest) if rest.starts_with("dismissed") => d.open = false,
+                        _ => {}
+                    }
+                }
+            }
+            self.received.push(event);
+            Reaction::Redraw
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            let mut tree = FrameTree::new();
+            for (id, rect, widget) in self.nodes() {
+                tree.push(id, rect, widget);
+            }
+            tree
+        }
+    }
+
+    fn row(driver: &TuiDriver<PopupApp>, y: usize) -> String {
+        driver
+            .screen()
+            .lines()
+            .nth(y)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn escape() -> UiEvent {
+        UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn an_open_popup_paints_above_a_node_painted_after_its_owner() {
+        let mut driver = TuiDriver::new(PopupApp::one(true), 30, 10);
+        driver.render();
+
+        assert!(
+            row(&driver, 1).starts_with("PPPPPPPPPPBBBBBBBBBB"),
+            "the list covers the base node it overlaps:\n{}",
+            driver.screen()
+        );
+        assert!(row(&driver, 4).starts_with("BBBBBBBBBBBBBBBBBBBB"));
+        let painted = crate::popup::painted_popups();
+        assert_eq!(painted.len(), 1);
+        assert_eq!(painted[0].owner, WidgetId::new("dd"));
+        assert_eq!(painted[0].rect, Rect::new(0.0, 1.0, 10.0, 3.0));
+    }
+
+    #[test]
+    fn a_closed_popup_paints_and_routes_nothing() {
+        let mut driver = TuiDriver::new(PopupApp::one(false), 30, 10);
+        driver.render();
+        assert!(row(&driver, 1).starts_with("BBBBBBBBBBBBBBBBBBBB"));
+
+        driver.click(2.0, 2.0);
+        assert_eq!(driver.app().texts(), vec!["base:pressed".to_string()]);
+    }
+
+    #[test]
+    fn a_press_on_a_popup_reaches_its_owner_and_not_the_node_below() {
+        let mut driver = TuiDriver::new(PopupApp::one(true), 30, 10);
+        driver.render();
+
+        driver.click(2.0, 2.0);
+
+        assert_eq!(
+            driver.app().texts(),
+            vec!["dd:picked:Some(1)".to_string()],
+            "row 2 is the list's second row, sub-target 1"
+        );
+    }
+
+    #[test]
+    fn an_outside_press_dismisses_the_popup_and_still_reaches_its_target() {
+        let mut driver = TuiDriver::new(PopupApp::one(true), 30, 10);
+        driver.render();
+
+        driver.click(15.0, 3.0);
+
+        assert_eq!(
+            driver.app().texts(),
+            vec![
+                "dd:dismissed:OutsideClick".to_string(),
+                "base:pressed".to_string()
+            ]
+        );
+        assert!(!driver.app().dropdowns[0].open);
+        assert!(row(&driver, 1).starts_with("BBBBBBBBBBBBBBBBBBBB"));
+    }
+
+    #[test]
+    fn a_press_on_the_owner_itself_does_not_dismiss() {
+        let mut driver = TuiDriver::new(PopupApp::one(true), 30, 10);
+        driver.render();
+
+        driver.click(2.0, 0.0);
+
+        assert_eq!(driver.app().texts(), vec!["dd:toggle".to_string()]);
+    }
+
+    #[test]
+    fn escape_dismisses_the_popup_and_is_claimed() {
+        let mut driver = TuiDriver::new(PopupApp::one(true), 30, 10);
+        driver.render();
+
+        driver.dispatch(escape());
+
+        assert_eq!(
+            driver.app().received.len(),
+            1,
+            "{:?}",
+            driver.app().received
+        );
+        assert_eq!(
+            driver.app().texts(),
+            vec!["dd:dismissed:Escape".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_move_over_a_popup_reaches_its_owner() {
+        let mut driver = TuiDriver::new(PopupApp::one(true), 30, 10);
+        driver.render();
+
+        driver.dispatch(UiEvent::MouseMoved {
+            position: Point::new(3.0, 2.0),
+            buttons: Default::default(),
+        });
+
+        let moves = crate::widget_state::with_widget_states(|s| {
+            s.get(&WidgetId::new("dd"))
+                .and_then(|s| s.downcast_ref::<DropdownState>())
+                .map(|s| s.popup_moves)
+        });
+        assert_eq!(moves, Some(1));
+    }
+
+    /// Two open lists overlap; the higher `z` paints on top and takes the
+    /// press, though its owner is the earlier node.
+    #[test]
+    fn the_higher_z_popup_paints_on_top_and_wins_the_hit() {
+        let mut app = PopupApp::one(true);
+        app.dropdowns[0].z = 1;
+        app.dropdowns.push(DropdownSpec {
+            id: WidgetId::new("dd2"),
+            rect: Rect::new(4.0, 0.0, 10.0, 1.0),
+            open: true,
+            shown: true,
+            list_ch: 'Q',
+            z: 0,
+            submenu: false,
+        });
+        let mut driver = TuiDriver::new(app, 30, 10);
+        driver.render();
+
+        assert!(
+            row(&driver, 2).starts_with("PPPPPPPPPPQQQQBBBBBB"),
+            "dd's z=1 list covers dd2's z=0 list where they overlap:\n{}",
+            driver.screen()
+        );
+
+        driver.click(6.0, 2.0);
+        assert_eq!(driver.app().texts(), vec!["dd:picked:Some(1)".to_string()]);
+    }
+
+    /// A popup opened by a popup's content paints above it, is
+    /// hit-tested like it, and its events reach the root owner.
+    #[test]
+    fn a_nested_popup_paints_and_routes_to_the_root_owner() {
+        let mut app = PopupApp::one(true);
+        app.dropdowns[0].submenu = true;
+        let mut driver = TuiDriver::new(app, 30, 10);
+        driver.render();
+
+        assert!(
+            row(&driver, 2).starts_with("PPPPPPPPPPSSSSSSBBBB"),
+            "the submenu sits beside the list, over the base node:\n{}",
+            driver.screen()
+        );
+        let painted = crate::popup::painted_popups();
+        assert_eq!(painted.len(), 2);
+        assert!(painted.iter().all(|p| p.owner == WidgetId::new("dd")));
+        assert_eq!(painted[1].key, SUBMENU_KEY);
+        assert_eq!(painted[1].rect, Rect::new(10.0, 1.0, 6.0, 3.0));
+
+        driver.click(12.0, 2.0);
+        assert_eq!(
+            driver.app().texts(),
+            vec!["dd:subpicked:Some(1)".to_string()],
+            "the press reaches the owner, dismisses nothing and never \
+             reaches the base node"
+        );
+    }
+
+    /// The dropdown's state outlives every per-event rebuild of the
+    /// widget, reaches its paint, and starts over once it leaves the
+    /// frame and comes back.
+    #[test]
+    fn widget_state_persists_across_frames_reaches_paint_and_resets_on_removal() {
+        let mut driver = TuiDriver::new(PopupApp::one(false), 30, 10);
+        driver.render();
+        assert_eq!(
+            PAINTED_PRESSES.with(Cell::get),
+            Some(None),
+            "no state before the first event"
+        );
+
+        driver.click(2.0, 0.0);
+        driver.render();
+        driver.click(2.0, 0.0);
+        driver.render();
+        assert_eq!(PAINTED_PRESSES.with(Cell::get), Some(Some(2)));
+
+        driver.app_mut().dropdowns[0].shown = false;
+        driver.dispatch(UiEvent::MouseMoved {
+            position: Point::new(25.0, 9.0),
+            buttons: Default::default(),
+        });
+        assert!(
+            !crate::widget_state::with_widget_states(|s| s.contains(&WidgetId::new("dd"))),
+            "a widget missing from the frame loses its state"
+        );
+
+        driver.app_mut().dropdowns[0].shown = true;
+        driver.render();
+        assert_eq!(PAINTED_PRESSES.with(Cell::get), Some(None));
+        driver.click(2.0, 0.0);
+        driver.render();
+        assert_eq!(PAINTED_PRESSES.with(Cell::get), Some(Some(1)));
     }
 }

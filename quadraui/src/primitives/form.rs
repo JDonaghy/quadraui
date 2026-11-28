@@ -13,14 +13,12 @@
 //! frames. (Scroll offset, if added later, follows the same
 //! primitive-owned-via-WidgetId pattern as `TreeView`.)
 //!
-//! This module is paint/layout/hit-test only — it has no `UiEvent`
-//! handling of its own (there is no `Form::handle`). Keyboard editing
-//! and Tab/Shift-Tab focus traversal are implemented one layer up, in
-//! [`crate::compose::form_controller::FormController`]:
-//! route every event through `FormController::handle`/`handle_cached`
-//! and both "just work" with no app-side key decoding. The *shape* of
-//! what gets emitted — described below — is still owned by this module,
-//! since `FormEvent` lives here.
+//! Keyboard editing, click routing and Tab/Shift-Tab focus traversal
+//! are the widget's [`crate::interactive::Interactive`] impl (in
+//! `contract`): a form on the runtime's routing engine, or one a
+//! raw-event host resolves through
+//! [`crate::ScrolledForm::handle_event`], edits with no app-side
+//! key decoding. The *shape* of what gets emitted is described below.
 //!
 //! # Backend contract
 //!
@@ -30,19 +28,19 @@
 //! - `Toggle` — checkbox / switch UI; click flips value, emit
 //!   `FormEvent::ToggleChanged`.
 //! - `TextInput` — render text + cursor + selection; a consumer going
-//!   through `FormController` gets keystroke routing for free (see this
-//!   module's doc above); emits `FormEvent::TextInputChanged` per
+//!   gets keystroke routing from the widget's own `Interactive` (see
+//!   this module's doc above); emits `FormEvent::TextInputChanged` per
 //!   keystroke and `TextInputCommitted` on Enter.
 //! - `Button` — render label, click emits `FormEvent::ButtonClicked`.
 //! - `Label` — non-interactive header / divider.
 //! - `DatePicker` — render the focused/selected date as a compact
 //!   single-line summary (the row stays one `row_h` tall like every
-//!   other field); a consumer going through `FormController` gets
+//!   other field); the widget's `Interactive` gives it
 //!   arrow/page-key day/month navigation and Enter-to-confirm for free,
 //!   emitting `FormEvent::DateChanged` on confirm.
 //! - `ComboBox` — render the live `text` buffer plus a chevron as a
 //!   compact single-line field (the row stays one `row_h` tall); a
-//!   consumer going through `FormController` gets type-to-filter and
+//!   the widget's `Interactive` gives it type-to-filter and
 //!   Enter-to-commit for free, emitting `FormEvent::ComboBoxTextChanged`
 //!   per keystroke and `ComboBoxCommitted` on confirm. The *app* is
 //!   responsible for painting the open dropdown overlay itself, mirroring
@@ -51,7 +49,7 @@
 //! - `NumberInput` — unlike `DatePicker`/`ComboBox` above, render the
 //!   embedded control's own real layout (bordered text area plus stepper
 //!   buttons) through its existing standalone rasteriser, not a compact
-//!   summary; a consumer going through `FormController` gets Up/Down
+//!   summary; the widget's `Interactive` gives it Up/Down
 //!   stepping, typed-digit drafting, and Enter-to-commit (clamped/rounded
 //!   to `[min, max]`/`precision`) for free, emitting
 //!   `FormEvent::NumberChanged`/`NumberDraftChanged`/`NumberCommitted`/
@@ -60,14 +58,14 @@
 //!   option rather than staying a single `row_h` (see
 //!   `crate::primitives::layout_metrics::form_field_measure`'s doc),
 //!   rendered through the embedded group's own existing standalone
-//!   rasteriser; a consumer going through `FormController` gets Up/Down/
+//!   rasteriser; the widget's `Interactive` gives it Up/Down/
 //!   Left/Right cursor movement (wrapping, skipping disabled options) for
 //!   free, emitting `FormEvent::RadioChanged`.
 //!
 //! Tab / Shift-Tab move `focused_field` forward/backward through
 //! interactive fields (skip `Label`, skip disabled fields); emit
 //! `FormEvent::FocusChanged { id }`. The *app* updates `focused_field`
-//! on the next frame — `FormController` computes `id`, it does not
+//! on the next frame — the widget computes `id`, it does not
 //! mutate `Form.focused_field` itself (the description stays app-owned,
 //! per this module's first paragraph). A `quadraui-py`/`quadraui-node`
 //! render callback can instead leave `focused_field` unset every frame
@@ -78,14 +76,47 @@
 //! item under a single field id. Tab/Shift-Tab still only move
 //! `focused_field` between *fields*, never into one of these items —
 //! item-level keyboard focus (Left/Right move it, Enter/Space activate
-//! it) is a `FormController`-owned index, not a property of this
-//! declarative `Form`/`FormField` shape; see
-//! [`crate::compose::form_controller::FormController`]'s "Item-level
-//! keyboard focus" doc section. [`focusable_items`] enumerates each of
-//! the three kinds' navigable items for that controller logic.
+//! it) is an index in the widget's [`FormState`], not a property of
+//! this declarative `Form`/`FormField` shape; see `contract`'s
+//! "Item-level keyboard focus" doc section. [`focusable_items`]
+//! enumerates each of the three kinds' navigable items for it.
 //!
 //! No measurement-dependent state — fields are uniform-height per
 //! backend.
+
+// The cell-grid layout resolver and rasteriser for this widget. They
+// live beside the descriptor, next to `Primitive::layout`/`paint_cells`,
+// which reach them — so a form painted through the widget contract and
+// one embedded in a `MultiSectionView` section are the same code.
+//
+// `pub` rather than `pub(crate)` so a consumer writing its own
+// cell-grid renderer can reach the same layout/painter pair the
+// contract uses. `#[doc(hidden)]` keeps them off the documented
+// surface, the same way every `crate::tui::draw_*` rasteriser
+// re-export is hidden.
+#[cfg(feature = "tui")]
+#[doc(hidden)]
+pub mod cell_layout;
+#[cfg(feature = "tui")]
+#[doc(hidden)]
+pub mod cell_paint;
+// The widget contract: `Primitive`, `Interactive`, and the one
+// implementation of this widget's keyboard, focus and click behaviour.
+//
+// `pub(crate)` on the module (with its API re-exported below) so the
+// composites that host a form (`crate::ScrolledForm`,
+// `crate::compose::FormDialog`) reach the same behaviour functions a
+// `Surface::Widget` form does, rather than carrying a second copy.
+pub(crate) mod contract;
+// [`ScrolledForm`]: a form with the vertical scrollbar its fields need
+// when they overflow, for a host that scrolls a form on its own.
+mod scrolled;
+pub use scrolled::{ScrolledForm, ScrolledFormLayout};
+
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_paint_tests;
+
+pub use contract::{DateCursor, FormPrimitiveLayout, FormState, ItemCursor, TextCursor};
 
 use crate::event::Rect;
 use crate::types::{Modifiers, StyledText, WidgetId};
@@ -138,6 +169,7 @@ use serde::{Deserialize, Serialize};
 /// );
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Form {
     pub id: WidgetId,
     pub fields: Vec<FormField>,
@@ -160,11 +192,8 @@ pub struct Form {
     /// assign back and an uncontrolled one can observe it without being
     /// required to.
     ///
-    /// A direct (non-binding) `FormController` consumer still owns this
-    /// field itself (see [`crate::compose::form_controller::FormController`]'s
-    /// own "Keyboard editing" doc) — the engine-owned mode above is a
-    /// `quadraui-py`/`quadraui-node` host behaviour, not a change to
-    /// `FormController`'s own contract.
+    /// A Rust host that sets this field keeps control of it: the widget's
+    /// [`FormState`] adopts focus moves only while it is unset.
     #[serde(default)]
     pub focused_field: Option<WidgetId>,
     /// How many rows have been scrolled past. App-owned for now; a
@@ -232,9 +261,11 @@ pub struct Form {
 /// non-item-based field kind (`Toggle`, `TextInput`, `PasswordInput`,
 /// `TextArea`, `ReadOnly`, `Slider`, `ColorPicker`, `Dropdown`,
 /// `ComboBox`, `DatePicker`, `Button`) starts its control at the same
-/// column, right after the shared label column, regardless of mode —
-/// only the column's *width* changes between modes.
+/// column, right after the shared label column, in every mode but
+/// [`ControlWidth::ContentEnd`], which places it against the row's right
+/// edge instead.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ControlWidth {
     /// Stretch the control to fill the row's remaining width after the
     /// label column — every field's control ends at the same right
@@ -249,11 +280,22 @@ pub enum ControlWidth {
     /// behaviour, just repositioned to start right after the label
     /// instead of hugging the row's right edge.
     Content,
+    /// Size the control to its natural content, like `Content`, and place
+    /// it flush against the row's right edge rather than right after the
+    /// label column. On a cell grid the control leaves two blank cells
+    /// before the edge (a bracketed text box or dropdown closes inside the
+    /// first of them); on a pixel backend it ends at the same right edge a
+    /// `Fill` control does. A row too narrow for both starts the control
+    /// right after the label column, as `Content` does. `Button` is
+    /// right-anchored in every mode; `Slider`, `NumberInput` and the
+    /// item-bearing kinds place their items through the form layout and
+    /// keep their `Content` position.
+    ContentEnd,
 }
 
 impl ControlWidth {
     /// Resolve this mode to a concrete width given the control's
-    /// natural `content_width` (used only by `Content`), the
+    /// natural `content_width` (used only by `Content`/`ContentEnd`), the
     /// `available_width` remaining after the label column (used only
     /// by `Fill`), and an optional `min_width` floor applied
     /// regardless of mode. Units are whatever the caller measures in
@@ -262,9 +304,21 @@ impl ControlWidth {
         let raw = match self {
             ControlWidth::Fill => available_width,
             ControlWidth::Fixed(w) => w,
-            ControlWidth::Content => content_width,
+            ControlWidth::Content | ControlWidth::ContentEnd => content_width,
         };
         raw.max(min_width.unwrap_or(0.0))
+    }
+
+    /// Where a control of resolved width `control_width` starts, given the
+    /// shared control column's `control_start` and the `control_end` it
+    /// may reach. `ContentEnd` ends the control at `control_end` without
+    /// starting it before `control_start`; every other mode starts at
+    /// `control_start`.
+    pub fn place(self, control_start: f32, control_end: f32, control_width: f32) -> f32 {
+        match self {
+            ControlWidth::ContentEnd => (control_end - control_width).max(control_start),
+            _ => control_start,
+        }
     }
 }
 
@@ -274,6 +328,7 @@ impl ControlWidth {
 /// Ant Design's `Form` `layout` prop (`horizontal` / `vertical` /
 /// `inline`), with `Hidden` added for label-less rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LabelPosition {
     /// Label beside the input, on the same row. Ant's "horizontal"
     /// layout; quadraui's only behaviour before this field existed.
@@ -295,6 +350,7 @@ pub enum LabelPosition {
 /// [`Form::label_width`]/[`FormField::label_width`] or the backend's
 /// own widest-label measurement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LabelAlign {
     #[default]
     Start,
@@ -316,6 +372,7 @@ pub enum LabelAlign {
 /// the shared positioning math in [`Form::layout`] changes, so no
 /// backend-specific code needs to change to pick this up.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FormSpacing {
     /// Uniform inset, applied on all four edges of the form's content
     /// area before any field is laid out. `0.0` (the default)
@@ -346,6 +403,7 @@ pub struct FormSpacing {
 /// [`FormSpacing::row_align`] as the form-wide default, or on
 /// [`FormField::row_align`] to override a single field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum RowAlign {
     /// Items pack left-to-right starting at `items_start_x`, leaving
     /// any slack at the row's right edge — today's only behavior.
@@ -365,6 +423,7 @@ pub enum RowAlign {
 
 /// Validation state rendered as a colored indicator + message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ValidationState {
     Error(String),
     Warning(String),
@@ -372,6 +431,7 @@ pub enum ValidationState {
 
 /// One row in a `Form`: a label + an input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FormField {
     pub id: WidgetId,
     /// Rendered to the left of the field. Omit (empty spans) for rows
@@ -411,9 +471,8 @@ pub struct FormField {
     /// Explicit position in the Tab/Shift-Tab focus cycle. Fields are
     /// visited in ascending `tab_index` order, ties and `None` broken
     /// by `fields` order (so the Vec order is still the default when no
-    /// field sets this). Consulted by
-    /// [`crate::compose::form_controller::FormController`]'s focus
-    /// traversal; the plain `Form` primitive does not use it itself.
+    /// field sets this). Consulted by the widget's own focus traversal
+    /// ([`focus_order`]).
     #[serde(default)]
     pub tab_index: Option<i32>,
     /// Overrides the form-wide [`Form::control_width`] for this field
@@ -437,6 +496,7 @@ pub struct FormField {
 
 /// The input variant carried by a `FormField`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum FieldKind {
     /// A bold/sectioned header row. Not interactive; used to group
     /// related fields. The field's `label` carries the header text;
@@ -451,14 +511,11 @@ pub enum FieldKind {
     ///
     /// `cursor` is a byte offset into `value`. When `Some(n)`, backends
     /// render a cursor at that position; when `None`, the field is
-    /// displayed read-only (no cursor). This primitive itself does no
-    /// input handling — it just paints whatever `cursor` says — but a
-    /// consumer going through
-    /// [`crate::compose::form_controller::FormController`] does not need
-    /// to compute `cursor` by hand: the controller tracks it internally
-    /// across keystrokes and overlays it when rendering.
-    /// A consumer driving `Form` directly (bypassing `FormController`)
-    /// is still responsible for updating `cursor` itself.
+    /// displayed read-only (no cursor). The painters show whatever
+    /// `cursor` says — but a host routing input through
+    /// the widget's `Interactive` does not need to compute `cursor` by
+    /// hand: the widget's [`FormState`] tracks it across keystrokes and
+    /// overlays it when painting.
     ///
     /// `selection_anchor` is a byte offset into `value`. When `Some(n)`
     /// and `n != cursor`, backends render the range between `anchor` and
@@ -505,7 +562,7 @@ pub enum FieldKind {
     /// Single-choice selection from a fixed list. `options` is the
     /// display list; `selected_idx` is the current choice. While the
     /// field is focused, backends show the full option list open below
-    /// the compact row (see e.g. `crate::tui::form::draw_form`); Up/Down
+    /// the compact row (see e.g. `form::cell_paint::draw_form`); Up/Down
     /// move the selection and commit it immediately, emitting
     /// `FormEvent::DropdownChanged` on every move — there's no separate
     /// open/confirm step.
@@ -580,10 +637,8 @@ pub enum FieldKind {
     /// the picker's locale) renders in the value column, not the full
     /// month grid.
     ///
-    /// A consumer going through
-    /// [`crate::compose::form_controller::FormController`] gets arrow-key
-    /// day/week navigation, Page Up/Down month navigation, and Enter-to-
-    /// confirm for free: the controller calls the embedded picker's own
+    /// The widget's `Interactive` gives it arrow-key day/week navigation,
+    /// Page Up/Down month navigation, and Enter-to-confirm: it calls the embedded picker's own
     /// [`crate::primitives::date_picker::DatePicker::navigate`] and emits
     /// `FormEvent::DateChanged` on confirmation. Clicking the field's row
     /// only moves focus to it (`FormEvent::FocusChanged`) — day-cell
@@ -598,18 +653,17 @@ pub enum FieldKind {
     /// buffer plus a chevron render in the value column; the open dropdown
     /// list is not part of this compact row.
     ///
-    /// A consumer going through
-    /// [`crate::compose::form_controller::FormController`] gets keystroke
-    /// routing (typing filters, arrows move the highlight, Enter commits,
-    /// Escape cancels) for free: the controller calls the embedded combo
+    /// The widget's `Interactive` gives it keystroke routing (typing
+    /// filters, arrows move the highlight, Enter commits, Escape
+    /// cancels): it calls the embedded combo
     /// box's own [`crate::primitives::combo_box::ComboBox::handle_key`] and
     /// translates the result into `FormEvent::ComboBoxTextChanged`,
     /// `ComboBoxHighlightChanged`, `ComboBoxCommitted`, or
     /// `ComboBoxCancelled`. Painting and hit-testing the open dropdown
     /// itself is, like [`FieldKind::ColorPicker`]'s popup, the *app*'s job
-    /// — `Form` doesn't render it — using the combo box's own
-    /// [`crate::primitives::combo_box::ComboBox::layout`] and
-    /// [`crate::primitives::combo_box::ComboBox::click`].
+    /// — `Form` doesn't render it. Painting the embedded box over its
+    /// field shows the dropdown as the box's own popup, and
+    /// [`crate::primitives::combo_box::ComboBox::pick`] commits a row.
     ///
     /// Use for anything picked from a long, fixed-but-searchable list:
     /// language-server choice, font family, git branch, command palette
@@ -626,10 +680,8 @@ pub enum FieldKind {
     /// mechanism [`FieldKind::ToggleGroup`]/[`FieldKind::ButtonRow`] use for
     /// their own items) avoids a second, form-only paint path.
     ///
-    /// A consumer going through
-    /// [`crate::compose::form_controller::FormController`] gets Up/Down
-    /// stepping, typed-digit drafting, and Enter-to-commit for free: the
-    /// controller calls the embedded input's own
+    /// The widget's `Interactive` gives it Up/Down stepping, typed-digit
+    /// drafting, and Enter-to-commit: it calls the embedded input's own
     /// [`crate::primitives::number_input::NumberInput::handle_key`] and
     /// [`crate::primitives::number_input::NumberInput::click`], translating
     /// the result into `FormEvent::NumberChanged`, `NumberDraftChanged`,
@@ -649,10 +701,8 @@ pub enum FieldKind {
     /// the same mechanism [`FieldKind::ToggleGroup`] uses for its own
     /// items), so a click resolves straight to the clicked option.
     ///
-    /// A consumer going through
-    /// [`crate::compose::form_controller::FormController`] gets Up/Down/
-    /// Left/Right cursor movement (wrapping, skipping disabled options)
-    /// for free: the controller calls the embedded group's own
+    /// The widget's `Interactive` gives it Up/Down/Left/Right cursor
+    /// movement (wrapping, skipping disabled options): it calls the embedded group's own
     /// [`crate::primitives::radio_group::RadioGroup::handle_key`]/
     /// [`crate::primitives::radio_group::RadioGroup::select`] and
     /// translates the result into `FormEvent::RadioChanged`.
@@ -665,6 +715,7 @@ pub enum FieldKind {
 
 /// One toggle in a [`FieldKind::ToggleGroup`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ToggleGroupItem {
     pub id: WidgetId,
     pub label: String,
@@ -673,6 +724,7 @@ pub struct ToggleGroupItem {
 
 /// One button in a [`FieldKind::ButtonRow`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ButtonRowItem {
     pub id: WidgetId,
     pub label: String,
@@ -718,10 +770,10 @@ impl ButtonRowItem {
 /// every one of its entries is always enabled). `None` for every other
 /// `FieldKind`, or for an item-bearing kind whose item list is empty.
 ///
-/// Shared by [`crate::compose::form_controller::FormController`]'s
-/// item-level keyboard focus (Left/Right move it, skipping disabled
-/// items with no wrap; Enter/Space activate it) — see that module's
-/// "Item-level keyboard focus" doc section — so the three kinds' items
+/// Shared by the widget's item-level keyboard focus (Left/Right move it,
+/// skipping disabled items with no wrap; Enter/Space activate it) — see
+/// `contract`'s "Item-level keyboard focus" doc section — so the three
+/// kinds' items
 /// are enumerated in one place instead of three near-duplicate matches.
 pub(crate) fn focusable_items(kind: &FieldKind) -> Option<Vec<(WidgetId, bool)>> {
     let items: Vec<(WidgetId, bool)> = match kind {
@@ -761,9 +813,9 @@ fn field_is_focusable(field: &FormField) -> bool {
 /// and [`field_is_focusable`] filters out `Label`/`ReadOnly`/disabled
 /// fields.
 ///
-/// Shared by [`crate::compose::form_controller::FormController`] (which
-/// wraps within the form) and
-/// [`crate::compose::form_dialog::FormDialogController`] (which needs to
+/// Shared by the widget's own Tab traversal (which wraps within the
+/// form) and
+/// [`crate::compose::form_dialog::FormDialog`] (which needs to
 /// detect stepping off either end *before* forwarding a Tab/Shift-Tab
 /// keypress into the form, so it can hand focus to its own button row
 /// instead), and by a `quadraui-py`/`quadraui-node` host's own
@@ -850,6 +902,23 @@ pub struct FormFieldMeasure {
     /// [`Self::new`]/[`Self::with_items`]) reproduces every existing
     /// item-bearing kind's horizontal packing unchanged.
     pub vertical: bool,
+    /// This field's own measured label width — `0.0` unless
+    /// [`layout_metrics::form_field_measure`] set it (every call sets
+    /// it, regardless of `FieldKind`; a hand-built `FormFieldMeasure`
+    /// via one of this type's own constructors defaults to `0.0`, same
+    /// as a field with an empty label).
+    ///
+    /// [`Form::layout`] takes the max of this value across every
+    /// [`LabelPosition::Left`]-resolved, non-`Label`, non-empty-label
+    /// field to get the shared label column width
+    /// [`crate::primitives::form::paint`]'s own `left_label_column_width`
+    /// already aligns every non-item `FieldKind`'s control to, then
+    /// widens an item-bearing field's own `items_start_x` to that same
+    /// column — see [`FormLayout::left_label_width`]'s doc for the
+    /// exact rule.
+    ///
+    /// [`layout_metrics::form_field_measure`]: crate::primitives::layout_metrics::form_field_measure
+    pub label_w: f32,
 }
 
 impl FormFieldMeasure {
@@ -861,6 +930,7 @@ impl FormFieldMeasure {
             items_start_y: 0.0,
             item_gap: 0.0,
             vertical: false,
+            label_w: 0.0,
         }
     }
 
@@ -877,6 +947,7 @@ impl FormFieldMeasure {
             items_start_y: 0.0,
             item_gap,
             vertical: false,
+            label_w: 0.0,
         }
     }
 
@@ -896,6 +967,7 @@ impl FormFieldMeasure {
             items_start_y: 0.0,
             item_gap: 0.0,
             vertical: true,
+            label_w: 0.0,
         }
     }
 
@@ -951,7 +1023,14 @@ pub enum FormHit {
 }
 
 /// Fully-resolved form layout.
+///
+/// `#[non_exhaustive]` so a future field add here, like
+/// [`Self::left_label_width`] itself, stays additive for a consumer
+/// building a [`crate::Backend`] impl instead of becoming a breaking
+/// change — same rationale as [`FormFieldMeasure`]'s own
+/// `#[non_exhaustive]`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FormLayout {
     pub viewport_width: f32,
     pub viewport_height: f32,
@@ -959,9 +1038,59 @@ pub struct FormLayout {
     pub hit_regions: Vec<(Rect, FormHit)>,
     /// Scroll offset actually used, clamped to `[0, fields.len())`.
     pub resolved_scroll_offset: usize,
+    /// The shared `LabelPosition::Left` label column width — the
+    /// widest measured label among every non-`Label`, `Left`-resolved,
+    /// non-empty-label field in the whole form (every field, not only
+    /// the ones that fit the viewport — the same scope
+    /// `left_label_column_width` uses at paint time).
+    ///
+    /// Every non-item `FieldKind` already aligns its control to this
+    /// column via `left_label_geometry` inside
+    /// [`crate::primitives::form::paint`]; `ToggleGroup` / `ButtonRow` /
+    /// `SegmentedControl` / `Toolbar` items align their
+    /// `VisibleFormField::item_bounds` to it the same way (see
+    /// [`Form::layout`]'s "Item alignment" section). A host that
+    /// paints a `Toolbar` field's embedded control itself, rather than
+    /// through the shared `paint`, reads this field instead of
+    /// re-measuring the field's own label to find the same start `x` —
+    /// see the form's widget-contract layout, which places each
+    /// `FieldKind::Toolbar` field's embedded toolbar this way.
+    pub left_label_width: f32,
 }
 
 impl FormLayout {
+    /// Absolute `(x, width)` for an embedded `FieldKind::Toolbar`'s
+    /// painted strip, given the row's own absolute left edge `row_x`
+    /// and width `row_w`.
+    ///
+    /// The form's widget contract (and every `MultiSectionView`
+    /// embedded form body) paints `FieldKind::Toolbar` itself,
+    /// outside [`crate::primitives::form::paint`], so it needs the
+    /// same start `x` [`Self::left_label_width`]'s doc describes
+    /// [`Form::layout`] already widening `VisibleFormField::item_bounds`
+    /// to — this is that formula, in one place, so a host reads it
+    /// instead of re-deriving `6.0 + label_w + 12.0` from only the
+    /// field's own (possibly much narrower) label.
+    ///
+    /// `label_w` is the field's own measured label width; `no_label`
+    /// mirrors [`Form::layout`]'s empty-label special case (skip the
+    /// `+ label_w + 12` entirely, start at the 6px row inset).
+    pub fn toolbar_field_rect(
+        &self,
+        row_x: f64,
+        row_w: f64,
+        label_w: f64,
+        no_label: bool,
+    ) -> (f64, f64) {
+        let x = if no_label {
+            row_x + 6.0
+        } else {
+            row_x + 6.0 + (self.left_label_width as f64).max(label_w) + 12.0
+        };
+        let w = row_x + row_w - x;
+        (x, w)
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> FormHit {
         for (rect, hit) in &self.hit_regions {
             if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height {
@@ -978,6 +1107,66 @@ impl Form {
     /// [`Form::label_position`] default.
     pub fn resolved_label_position(&self, field: &FormField) -> LabelPosition {
         field.label_position.unwrap_or(self.label_position)
+    }
+
+    /// Whether `field`'s label occupies a row of its own above the
+    /// control, rather than a left-hand column — a [`LabelPosition::Top`]
+    /// field with a non-empty label. A [`FieldKind::Label`] is its own
+    /// text, so it never gets a second row.
+    pub fn label_takes_its_own_row(&self, field: &FormField) -> bool {
+        !matches!(field.kind, FieldKind::Label)
+            && self.resolved_label_position(field) == LabelPosition::Top
+            && field.label.visible_width() > 0
+    }
+
+    /// Whether `field` is this form's current keyboard focus — which
+    /// decides, among other things, whether a [`FieldKind::Dropdown`]'s
+    /// option list is open and therefore occupies rows of its own.
+    pub fn field_has_focus(&self, field: &FormField) -> bool {
+        self.has_focus
+            && self
+                .focused_field
+                .as_ref()
+                .is_some_and(|id| id == &field.id)
+    }
+
+    /// How many rows `field` occupies — one for its control, plus its
+    /// own label row ([`Self::label_takes_its_own_row`]), plus whatever
+    /// its kind expands to: a [`FieldKind::TextArea`]'s `visible_rows`, a
+    /// focused [`FieldKind::Dropdown`]'s open option list, a
+    /// [`FieldKind::RadioGroup`]'s one-row-per-option stack.
+    ///
+    /// Rows, not units: multiply by the laying-out surface's row pitch.
+    /// Every host that needs a form's height before it has a backend
+    /// layout in hand — a dialog reserving its input slot, a sizer
+    /// measuring a form leaf — reads it from here, so none of them can
+    /// disagree with what the rasteriser then lays out.
+    pub fn field_rows(&self, field: &FormField) -> f32 {
+        let label_row = if self.label_takes_its_own_row(field) {
+            1.0
+        } else {
+            0.0
+        };
+        let control_rows = match &field.kind {
+            FieldKind::TextArea { visible_rows, .. } => *visible_rows as f32,
+            // A stepper paints its own up/down arrows above and below the
+            // value row.
+            FieldKind::NumberInput(_) => 3.0,
+            FieldKind::Dropdown { options, .. }
+                if self.field_has_focus(field) && !options.is_empty() =>
+            {
+                options.len() as f32 + 1.0
+            }
+            FieldKind::RadioGroup(group) => group.options.len().max(1) as f32,
+            _ => 1.0,
+        };
+        label_row + control_rows
+    }
+
+    /// Total rows every field in this form occupies — the sum of
+    /// [`Self::field_rows`]. Zero for an empty form.
+    pub fn total_field_rows(&self) -> f32 {
+        self.fields.iter().map(|f| self.field_rows(f)).sum()
     }
 
     /// The effective label alignment for `field`: its own
@@ -1058,6 +1247,37 @@ impl Form {
         let content_width = (viewport_width - pad * 2.0).max(0.0);
         let content_height = (viewport_height - pad * 2.0).max(0.0);
 
+        // # Item alignment
+        //
+        // The shared `Left`-label column width, over *every* field in
+        // the form (not just the ones that end up visible below) —
+        // the same scope `paint`'s `left_label_column_width` uses, so
+        // a field whose own label happens to be the widest one scrolled
+        // or clipped off doesn't leave every other row under-indented.
+        // `measure_field` is pure (no painting, no state), so calling it
+        // here ahead of the selection pass below, which calls it again
+        // per visible field, costs nothing but a second measurement.
+        //
+        // A field's own `resolved_label_width` override, when set, counts
+        // toward this max instead of its raw measured label — the same
+        // `unwrap_or_else` fallback `left_label_column_width` uses — so a
+        // form pinning its label column via `Form::label_width`/
+        // `FormField::label_width` gets the override honoured here too,
+        // not just by the non-item field kinds `left_label_geometry` lays
+        // out.
+        let left_label_width = (0..self.fields.len())
+            .filter(|&i| {
+                let f = &self.fields[i];
+                !matches!(f.kind, FieldKind::Label)
+                    && self.resolved_label_position(f) == LabelPosition::Left
+                    && f.label.spans.iter().any(|s| !s.text.is_empty())
+            })
+            .map(|i| {
+                self.resolved_label_width(&self.fields[i])
+                    .unwrap_or_else(|| measure_field(i).label_w)
+            })
+            .fold(0.0_f32, f32::max);
+
         // First pass: walk fields in order deciding which ones are
         // visible and how tall each renders, using the original
         // sequential "stop once the viewport is exhausted" rule. This
@@ -1089,12 +1309,46 @@ impl Form {
                 break;
             }
             y += m.height;
+            let field = &self.fields[i];
+            // An item-bearing field (`ToggleGroup` / `ButtonRow` /
+            // `SegmentedControl` / `Toolbar`) whose own label
+            // qualified for `left_label_width` above widens its own
+            // `items_start_x` to that shared column — mirroring
+            // `left_label_geometry`'s `col_width = left_label_width.max(
+            // label_w)` for every non-item `FieldKind` — instead of
+            // reserving only its own (possibly much narrower) label's
+            // width, which left its control starting well short of
+            // where a wider-labelled row's control starts. A field
+            // excluded from that filter (empty label, `Label` kind, or
+            // a non-`Left` position) keeps `m.items_start_x` exactly as
+            // measured, unchanged.
+            // `m.label_w > 0.0` gates this on a `measure_field` that
+            // actually populates it — only
+            // `layout_metrics::form_field_measure` does (every pixel
+            // backend). A caller that measures in a different unit
+            // system instead (`compose::sidebar`'s own backend-free
+            // TUI-cell fallback `form_field_measure`, hand-rolled and not
+            // setting this field) leaves it at `FormFieldMeasure::
+            // with_items`'s `0.0` default, so this never fires for
+            // them — their own `items_start_x` (already unit-correct
+            // for their own `char_w`-relative formula) is left exactly
+            // as measured.
+            let items_start_x = if !m.item_measures.is_empty()
+                && m.label_w > 0.0
+                && !matches!(field.kind, FieldKind::Label)
+                && self.resolved_label_position(field) == LabelPosition::Left
+                && field.label.spans.iter().any(|s| !s.text.is_empty())
+            {
+                6.0 + left_label_width.max(m.label_w) + 12.0
+            } else {
+                m.items_start_x
+            };
             rows.push(Row {
                 idx: i,
                 full_height: m.height,
                 clipped_height,
                 item_measures: m.item_measures,
-                items_start_x: m.items_start_x,
+                items_start_x,
                 items_start_y: m.items_start_y,
                 // `FormSpacing::item_gap`, when set, overrides every
                 // item-bearing field's own backend-supplied gap.
@@ -1200,6 +1454,7 @@ impl Form {
             visible_fields,
             hit_regions,
             resolved_scroll_offset,
+            left_label_width,
         }
     }
 }
@@ -1208,26 +1463,6 @@ impl Form {
 /// (unclipped) height, top-to-bottom, never shrinking — the vertical
 /// counterpart of `Toolbar`'s item packing. `viewport_width` is every
 /// row's fixed cross-axis size.
-///
-/// With the `layout` feature this runs through [`crate::flex`]'s shared
-/// flexbox engine, so `Form` composes with the same engine
-/// [`crate::primitives::Toolbar`] and [`crate::compose::AppShell`] use.
-/// Without it, the same arithmetic is done by hand. Both arms are
-/// covered by this module's exact-value tests to guarantee they agree
-/// bit-for-bit.
-#[cfg(feature = "layout")]
-fn row_y_positions(viewport_width: f32, heights: &[f32]) -> Vec<f32> {
-    crate::flex::pack_1d(
-        crate::flex::FlexDirection::Column,
-        0.0,
-        heights,
-        0.0,
-        viewport_width,
-    )
-}
-
-/// Same contract as the `layout`-feature arm above, computed by hand.
-#[cfg(not(feature = "layout"))]
 fn row_y_positions(_viewport_width: f32, heights: &[f32]) -> Vec<f32> {
     let mut y = 0.0_f32;
     let mut ys = Vec::with_capacity(heights.len());
@@ -1241,22 +1476,6 @@ fn row_y_positions(_viewport_width: f32, heights: &[f32]) -> Vec<f32> {
 /// Compute each `ToggleGroup`/`ButtonRow` item's left edge, left-to-right
 /// starting at `origin_x` with `gap` between consecutive items, never
 /// shrinking. `row_height` is every item's fixed cross-axis size.
-///
-/// With the `layout` feature this runs through [`crate::flex`]'s shared
-/// flexbox engine. Without it, the same arithmetic is done by hand.
-#[cfg(feature = "layout")]
-fn item_x_positions(origin_x: f32, row_height: f32, gap: f32, widths: &[f32]) -> Vec<f32> {
-    crate::flex::pack_1d(
-        crate::flex::FlexDirection::Row,
-        origin_x,
-        widths,
-        gap,
-        row_height,
-    )
-}
-
-/// Same contract as the `layout`-feature arm above, computed by hand.
-#[cfg(not(feature = "layout"))]
 fn item_x_positions(origin_x: f32, _row_height: f32, gap: f32, widths: &[f32]) -> Vec<f32> {
     let mut x = origin_x;
     let mut xs = Vec::with_capacity(widths.len());
@@ -1274,14 +1493,100 @@ fn item_x_positions(origin_x: f32, _row_height: f32, gap: f32, widths: &[f32]) -
 // `Slider`, `ColorPicker`, `Dropdown` and `TextArea`.
 //
 // `#[allow(dead_code)]`: `paint` and its private helpers are only called
-// when a real pixel backend is compiled in — `GtkBackend::draw_form`,
-// `MacBackend::draw_form`/`draw_form_body` and `WinBackend::draw_form`/
-// `draw_form_body` are the call sites, and the Win ones live behind a
-// further `target_os = "windows"` gate (see `win::form`'s module doc).
+// when a real pixel backend is compiled in — the widget contract's
+// `Primitive::paint` and each backend's `MultiSectionView` form body are
+// the call sites, and the Win one lives behind a further
+// `target_os = "windows"` gate.
 // `--features win` alone, on a non-Windows host compiles this module but
 // reaches none of those call sites, so nothing here is "dead" in the lint
 // sense; it's the same shape `paint_surface.rs`'s own `#[allow(dead_code)]`
 // documents, one level up the call chain.
+/// Pixels a bare (standalone, label-less) control starts in from its
+/// rect's left edge — the inset a label-less form row gives its control
+/// column.
+pub(crate) const BARE_CONTROL_INSET: f32 = 6.0;
+
+/// A standalone slider's track rect within its pixel `rect`: from the
+/// bare control column, as wide as a form slider's track (clamped to the
+/// room left before the value text's margin). The painter fills exactly
+/// this rect and a standalone slider maps a press across it.
+pub(crate) fn bare_pixel_slider_track(rect: Rect) -> Rect {
+    let x = rect.x + BARE_CONTROL_INSET;
+    let room = (rect.x + rect.width - 8.0 - x).max(0.0);
+    Rect::new(
+        x,
+        rect.y,
+        crate::primitives::layout_metrics::pixel::FORM_SLIDER_TRACK_WIDTH.min(room),
+        rect.height,
+    )
+}
+
+/// A standalone control's layout: the one rect it paints and hit-tests
+/// in, plus, for a slider, the track a press maps across (in the same
+/// units as `area`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BareFieldLayout {
+    /// The control's whole rect.
+    pub area: Rect,
+    /// A slider's track; `None` for every other control.
+    pub track: Option<Rect>,
+}
+
+/// Paint `kind` as a standalone control at `layout` on a pixel surface,
+/// through the same per-kind painter a label-less form row uses — what
+/// `Checkbox`, `Slider`, `Select`, `PasswordInput` and `TextArea` paint
+/// through.
+pub(crate) fn paint_bare_field_pixels(
+    surface: &mut dyn crate::paint_surface::PaintSurface,
+    layout: &BareFieldLayout,
+    kind: &FieldKind,
+    disabled: bool,
+    focused: bool,
+    theme: &crate::Theme,
+) {
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    native_surface_paint::paint_bare_field(
+        surface,
+        layout.area,
+        kind,
+        disabled,
+        focused,
+        layout.track,
+        theme,
+    );
+    #[cfg(not(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )))]
+    let _ = (surface, layout, kind, disabled, focused, theme);
+}
+
+/// [`paint_bare_field_pixels`] on a cell grid, through
+/// [`cell_paint::paint_bare_field`].
+#[cfg(feature = "tui")]
+pub(crate) fn paint_bare_field_cells(
+    cells: &mut dyn crate::CellSurface,
+    layout: &BareFieldLayout,
+    kind: &FieldKind,
+    disabled: bool,
+    focused: bool,
+    theme: &crate::Theme,
+) {
+    let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
+    let track = layout.track.map(|t| {
+        (
+            (t.x - layout.area.x).max(0.0).round() as usize,
+            t.width.max(0.0).round() as usize,
+        )
+    });
+    cell_paint::paint_bare_field(cells, area, kind, disabled, focused, track, theme);
+}
+
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -1302,6 +1607,7 @@ mod native_surface_paint {
     // Windows painted `hover_bg` at full row height).
     use crate::paint_geometry::selected_item_fill;
     use crate::primitives::button;
+    use crate::primitives::layout_metrics;
     use crate::primitives::number_input;
     use crate::primitives::radio_group;
     use crate::style::Style;
@@ -1453,14 +1759,13 @@ mod native_surface_paint {
     /// Paint a laid-out [`Form`] using `surface`'s [`PaintSurface`] verbs.
     ///
     /// `flayout` must be the *same* [`FormLayout`] the caller uses for
-    /// hit-testing (typically `Backend::form_layout`'s return value for this
+    /// hit-testing (typically the form's widget-contract layout for this
     /// `form`) — `paint` reads geometry only from `flayout`, never recomputes
     /// it, so paint and hit-test never disagree.
     ///
     /// `origin` places the form's local `(0, 0)` at `origin` in `surface`'s
     /// coordinate space — mirrors every other `*_layout` primitive's
-    /// "local layout + host-supplied origin" contract (see `mac_form_layout`'s
-    /// doc for the same convention stated from the hit-test side).
+    /// "local layout + host-supplied origin" contract.
     ///
     /// # `FieldKind::Toolbar` is not painted here
     ///
@@ -1473,16 +1778,19 @@ mod native_surface_paint {
     /// `Toolbar` themselves *after* `paint` returns (so the two never fight
     /// over `surface`'s exclusive borrow), using their existing per-backend
     /// toolbar rasteriser at the field's `VisibleFormField::bounds` /
-    /// `item_bounds`. See `GtkBackend::draw_form` for the reference pattern.
+    /// `item_bounds`. The widget contract's `Primitive::paint` paints it
+    /// through the toolbar's own contract.
     ///
     /// # `label_position` doesn't reach item-based field kinds
     ///
     /// `ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar` paint
     /// their items at `VisibleFormField::item_bounds`, whose start
-    /// column (`layout_metrics::items_start_x`) always reserves
-    /// `label_w + 12` regardless of the resolved `label_position` — so
-    /// those four kinds keep a label gutter even under `Hidden`, and
-    /// don't yet get a `Top` row split. Fixing that needs
+    /// column (`layout_metrics::items_start_x`) reserves `label_w + 12`
+    /// regardless of the resolved `label_position` — `Form::layout`'s
+    /// own widening to the shared `FormLayout::left_label_width` column
+    /// (see that field's doc) only fires when `label_position` resolves
+    /// to `Left`, so those four kinds keep a label gutter even under
+    /// `Hidden`, and don't yet get a `Top` row split. Fixing that needs
     /// `layout_metrics.rs` (`items_start_x`'s signature would need a
     /// `label_position` input), which is out of this painter's scope.
     pub(crate) fn paint(
@@ -1548,20 +1856,7 @@ mod native_surface_paint {
                     .is_some_and(|id| id == &field.id);
             let is_header = matches!(field.kind, FieldKind::Label);
 
-            let (default_fg, row_bg) = if is_focused {
-                // `theme.foreground` (the editor-body text
-                // colour) has no guaranteed contrast against
-                // `selected_bg` — on `vscode-light` both are near-black
-                // on mid-blue and the focused row goes unreadable.
-                // `header_fg` is `Theme`'s documented on-selection
-                // foreground (see its doc comment); `Tree` already pairs
-                // it with `selected_bg` the same way for its focused row.
-                (theme.header_fg, theme.selected_bg)
-            } else if is_header {
-                (theme.header_fg, theme.header_bg)
-            } else {
-                (theme.foreground, theme.tab_bar_bg)
-            };
+            let (default_fg, row_bg) = row_colors(theme, is_header, is_focused);
             surface.surface_fill_rect(row_rect, row_bg);
 
             let field_fg = if field.disabled {
@@ -1604,14 +1899,30 @@ mod native_surface_paint {
                         // `form_field_measure` reserves extra height
                         // only for a validation message, never for a
                         // `Top`-resolved label's own line (see its
-                        // doc). At a typical default row height that
-                        // leaves no room for both the label's line and
-                        // a usable field body, so below this threshold
-                        // fall back to `Left`'s layout (label beside
-                        // the field, sharing the row's full height)
-                        // instead of stacking the label into a
-                        // collapsed or negative-height content strip.
-                        if content_h < label_h {
+                        // doc). A `TextInput`/`PasswordInput` body needs
+                        // its content band to host a full
+                        // `TextInputMetrics::resolve` box (painted at
+                        // `content_h - 4.0`, matching
+                        // `paint_text_input_box`'s own math below), so
+                        // that kind uses that height as its minimum
+                        // instead of just the label's own line; every
+                        // other `FieldKind` keeps the label-line
+                        // minimum. Below the threshold, fall back to
+                        // `Left`'s layout (label beside the field,
+                        // sharing the row's full height) instead of
+                        // stacking the label into a content strip too
+                        // short for a usable field body.
+                        let min_content_h = match &field.kind {
+                            FieldKind::TextInput { .. } | FieldKind::PasswordInput { .. } => {
+                                crate::primitives::text_input::TextInputMetrics::resolve(
+                                    &crate::style::Style::default(),
+                                )
+                                .height
+                                    + 4.0
+                            }
+                            _ => label_h,
+                        };
+                        if content_h < min_content_h {
                             let (label_x, label_y, label_right) = left_label_geometry(
                                 form,
                                 field,
@@ -1731,197 +2042,94 @@ mod native_surface_paint {
                 let available = (input_right - control_start).max(0.0);
                 let min_control_width = form.resolved_min_control_width(field);
                 let resolved_control_width = form.resolved_control_width(field);
+                let cc = ControlCtx {
+                    row_rect,
+                    control_start,
+                    control_end: input_right,
+                    available,
+                    field_fg,
+                    disabled: field.disabled,
+                    control_width: resolved_control_width,
+                    min_control_width,
+                    theme,
+                };
 
                 match &field.kind {
                     FieldKind::Label => {}
-                    FieldKind::Toggle { value } => {
-                        // Drawn checkbox rather than a `[x]` / `[ ]` text
-                        // glyph — the TUI painter keeps the glyph.
-                        let fg = if *value && !field.disabled {
-                            theme.accent_fg
-                        } else {
-                            field_fg
-                        };
-                        let box_size = (row_h - 8.0).clamp(10.0, 16.0);
-                        let ix = control_start;
-                        if available > 0.0 {
-                            let iy = row_rect.y + (row_h - box_size) / 2.0;
-                            let box_rect = Rect::new(ix, iy, box_size, box_size);
-                            if *value {
-                                surface.surface_fill_rounded_rect(box_rect, 2.0, fg);
-                                let check_fg = theme.background;
-                                surface.surface_draw_line(
-                                    crate::Point::new(
-                                        box_rect.x + box_size * 0.22,
-                                        box_rect.y + box_size * 0.52,
-                                    ),
-                                    crate::Point::new(
-                                        box_rect.x + box_size * 0.42,
-                                        box_rect.y + box_size * 0.75,
-                                    ),
-                                    check_fg,
-                                    1.5,
-                                );
-                                surface.surface_draw_line(
-                                    crate::Point::new(
-                                        box_rect.x + box_size * 0.42,
-                                        box_rect.y + box_size * 0.75,
-                                    ),
-                                    crate::Point::new(
-                                        box_rect.x + box_size * 0.8,
-                                        box_rect.y + box_size * 0.25,
-                                    ),
-                                    check_fg,
-                                    1.5,
-                                );
-                            } else {
-                                surface.surface_stroke_rect(box_rect, fg, 1.0);
-                            }
-                        }
-                    }
+                    FieldKind::Toggle { value } => paint_toggle(surface, &cc, *value),
                     FieldKind::TextInput {
                         value,
                         placeholder,
                         cursor,
                         selection_anchor,
-                    } => {
-                        if available > 0.0 {
-                            let shown = if value.is_empty() { placeholder } else { value };
-                            let control_w = resolved_control_width.resolve(
-                                surface.surface_measure_text(shown).0 + TEXT_BOX_PADDING * 2.0,
-                                available,
-                                min_control_width,
-                            );
-                            paint_text_input_box(
-                                surface,
-                                row_rect,
-                                control_start,
-                                control_w,
-                                value,
-                                placeholder,
-                                *cursor,
-                                *selection_anchor,
-                                field_fg,
-                                theme.muted_fg,
-                                theme.selection_bg,
-                                theme.accent_fg,
-                                false,
-                                '\0',
-                            );
-                        }
-                    }
+                    } => paint_text_input(
+                        surface,
+                        &cc,
+                        value,
+                        placeholder,
+                        *cursor,
+                        *selection_anchor,
+                    ),
                     FieldKind::PasswordInput {
                         value,
                         placeholder,
                         cursor,
                         mask_char,
                     } => {
-                        if available > 0.0 {
-                            let shown = if value.is_empty() { placeholder } else { value };
-                            let control_w = resolved_control_width.resolve(
-                                surface.surface_measure_text(shown).0 + TEXT_BOX_PADDING * 2.0,
-                                available,
-                                min_control_width,
-                            );
-                            paint_text_input_box(
-                                surface,
-                                row_rect,
-                                control_start,
-                                control_w,
-                                value,
-                                placeholder,
-                                *cursor,
-                                None,
-                                field_fg,
-                                theme.muted_fg,
-                                theme.selection_bg,
-                                theme.accent_fg,
-                                true,
-                                *mask_char,
-                            );
-                        }
+                        paint_password_input(surface, &cc, value, placeholder, *cursor, *mask_char)
                     }
                     FieldKind::TextArea {
                         value,
                         placeholder,
                         cursor,
                         ..
-                    } => {
-                        let first_line = value.lines().next().unwrap_or("");
-                        let shown = if first_line.is_empty() {
-                            placeholder.as_str()
-                        } else {
-                            first_line
-                        };
-                        if available > 0.0 {
-                            let control_w = resolved_control_width.resolve(
-                                surface.surface_measure_text(shown).0 + TEXT_BOX_PADDING * 2.0,
-                                available,
-                                min_control_width,
-                            );
-                            paint_text_input_box(
-                                surface,
-                                row_rect,
-                                control_start,
-                                control_w,
-                                first_line,
-                                placeholder,
-                                *cursor,
-                                None,
-                                field_fg,
-                                theme.muted_fg,
-                                theme.selection_bg,
-                                theme.accent_fg,
-                                false,
-                                '\0',
-                            );
-                        }
-                    }
+                    } => paint_text_area(surface, &cc, value, placeholder, *cursor),
                     FieldKind::Button => {
+                        // A real button, painted through the shared
+                        // `button` chrome (fill/border/focus-ring at
+                        // `Style::button_radius`) instead of `<label>`
+                        // bracket glyphs — the TUI painter keeps the
+                        // brackets, which read as a terminal affordance
+                        // on a pixel canvas, not a GUI one.
                         let cap = label_text.clone();
-                        let total_w = label_w + 24.0;
+                        let button_style = Style::default();
+                        let metrics = button::ButtonMetrics::resolve(&button_style);
+                        let total_w =
+                            surface.surface_measure_text(&cap).0 + metrics.padding_x * 2.0;
                         // A standalone `Button`'s caption *is*
                         // `field.label` — unlike every other kind,
                         // there's no separate column-label/value split,
                         // so it doesn't participate in the shared
                         // control column: it keeps its own
-                        // content-sized `<label>` box, right-anchored
-                        // against the row's edge.
+                        // content-sized box, right-anchored against the
+                        // row's edge.
                         let ix = if no_label {
                             label_x
                         } else {
                             input_right - total_w
                         };
                         if no_label || ix > row_rect.x + 8.0 {
-                            let brk = if is_focused {
-                                theme.accent_fg
-                            } else {
-                                theme.muted_fg
-                            };
-                            let (_, h) = surface.surface_measure_text("<");
-                            let y = row_rect.y + (row_h - h) / 2.0;
-                            surface.surface_draw_text_run(Rect::new(ix, y, 12.0, h), "<", brk);
-                            let text_fg = if field.disabled {
-                                theme.muted_fg
-                            } else {
-                                field_fg
-                            };
-                            surface.surface_draw_text_run(
-                                Rect::new(ix + 12.0, y, label_w, h),
-                                &cap,
-                                text_fg,
-                            );
-                            surface.surface_draw_text_run(
-                                Rect::new(ix + 12.0 + label_w + 4.0, y, 12.0, h),
-                                ">",
-                                brk,
+                            let mut field_button = button::Button::new(field.id, cap);
+                            field_button.variant = button::ButtonVariant::Secondary;
+                            field_button.disabled = field.disabled;
+                            field_button.focused = is_focused;
+                            let rect =
+                                Rect::new(ix, row_rect.y + 2.0, total_w, (row_h - 4.0).max(1.0));
+                            button::native_surface_paint::paint(
+                                &field_button,
+                                surface,
+                                theme,
+                                rect,
+                                &button_style,
+                                false,
+                                false,
                             );
                         }
                     }
                     FieldKind::ReadOnly { value } => {
                         let text = plain_text(value);
                         let (w, h) = surface.surface_measure_text(&text);
-                        let ix = control_start;
+                        let ix = resolved_control_width.place(control_start, input_right, w);
                         if available > 0.0 {
                             let iy = row_rect.y + (row_h - h) / 2.0;
                             // Was unconditionally `theme.muted_fg`,
@@ -1936,45 +2144,20 @@ mod native_surface_paint {
                     FieldKind::Slider {
                         value, min, max, ..
                     } => {
-                        let range = (max - min).max(f32::EPSILON);
-                        let frac = ((value - min) / range).clamp(0.0, 1.0);
-                        let value_str = format!("{value:.2}");
-                        let (value_w, value_h) = surface.surface_measure_text(&value_str);
-                        // `natural_content_width` for `Content` is the
-                        // same `80 (track) + 8 (gap) + value_w` budget
-                        // the track reclaims after resolving — `Fill`/
-                        // `Fixed` grow or shrink the track instead of
-                        // the value text, mirroring the TUI painter.
-                        let control_w = resolved_control_width.resolve(
-                            80.0 + 8.0 + value_w,
-                            available,
-                            min_control_width,
-                        );
-                        let track_w = (control_w - 8.0 - value_w).max(16.0);
-                        let ix = control_start;
-                        if available > 0.0 {
-                            let track_y = row_rect.y + row_h / 2.0 - 2.0;
-                            surface.surface_fill_rect(
-                                Rect::new(ix, track_y, track_w, 4.0),
-                                theme.muted_fg,
-                            );
-                            surface.surface_fill_rect(
-                                Rect::new(ix, track_y, track_w * frac, 4.0),
-                                theme.accent_fg,
-                            );
-                            let vy = row_rect.y + (row_h - value_h) / 2.0;
-                            surface.surface_draw_text_run(
-                                Rect::new(ix + track_w + 8.0, vy, value_w, value_h),
-                                &value_str,
-                                field_fg,
-                            );
-                        }
+                        // `vf.item_bounds`' single entry is the track rect
+                        // the form's click routing maps across.
+                        let track = vf.item_bounds.first().map(|(_, r)| translate(r, origin));
+                        paint_slider(surface, &cc, track, *value, *min, *max)
                     }
                     FieldKind::ColorPicker { value } => {
                         let hex = format!("#{:02x}{:02x}{:02x}", value.r, value.g, value.b);
                         let (hw, hh) = surface.surface_measure_text(&hex);
                         let swatch = 12.0_f32;
-                        let ix = control_start;
+                        let ix = resolved_control_width.place(
+                            control_start,
+                            input_right,
+                            swatch + 6.0 + hw,
+                        );
                         if available > 0.0 {
                             let sy = row_rect.y + (row_h - swatch) / 2.0;
                             surface.surface_fill_rect(Rect::new(ix, sy, swatch, swatch), *value);
@@ -1989,28 +2172,7 @@ mod native_surface_paint {
                     FieldKind::Dropdown {
                         options,
                         selected_idx,
-                    } => {
-                        let chosen = options
-                            .get(*selected_idx)
-                            .map(plain_text)
-                            .unwrap_or_default();
-                        let (cw, ch) = surface.surface_measure_text(&chosen);
-                        let (chev_w, _) = surface.surface_measure_text("\u{25BE}");
-                        let ix = control_start;
-                        if available > 0.0 {
-                            let ty = row_rect.y + (row_h - ch) / 2.0;
-                            surface.surface_draw_text_run(
-                                Rect::new(ix, ty, cw, ch),
-                                &chosen,
-                                field_fg,
-                            );
-                            surface.surface_draw_text_run(
-                                Rect::new(ix + cw + 4.0, ty, chev_w, ch),
-                                "\u{25BE}",
-                                theme.muted_fg,
-                            );
-                        }
-                    }
+                    } => paint_dropdown(surface, &cc, options, *selected_idx),
                     FieldKind::ToggleGroup { toggles } => {
                         for (item_id, item_rect) in &vf.item_bounds {
                             if let Some(t) = toggles.iter().find(|t| &t.id == item_id) {
@@ -2118,9 +2280,9 @@ mod native_surface_paint {
                     }
                     FieldKind::DatePicker(picker) => {
                         // While this row is focused, `focused` is the live
-                        // scrub position `FormController` overlays per
-                        // keystroke (see `compose::form_controller`'s "Date
-                        // picker fields" doc section) — showing `selected`
+                        // scrub position the widget's `FormState` overlays
+                        // per keystroke (see `contract`'s "Date picker
+                        // fields" doc section) — showing `selected`
                         // instead would make every scrub past the first
                         // confirmation invisible. Once focus moves on,
                         // `selected` (falling back to `focused` pre-first-
@@ -2132,7 +2294,7 @@ mod native_surface_paint {
                         };
                         let text = date.format(picker.locale.format);
                         let (tw, th) = surface.surface_measure_text(&text);
-                        let ix = control_start;
+                        let ix = resolved_control_width.place(control_start, input_right, tw);
                         if available > 0.0 {
                             let ty = row_rect.y + (row_h - th) / 2.0;
                             surface.surface_draw_text_run(
@@ -2148,8 +2310,16 @@ mod native_surface_paint {
                         // painted by the app after this fn returns, per this
                         // field's doc.
                         let (tw, th) = surface.surface_measure_text(&combo.text);
-                        let (chev_w, _) = surface.surface_measure_text("\u{25BE}");
-                        let ix = control_start;
+                        // Codicon `chevron-down`, matching `FieldKind::Dropdown`'s
+                        // own substitution above — see this field kind's doc for
+                        // why the two share the same trailing-arrow affordance.
+                        let chevron = crate::codicon::CHEVRON_DOWN.to_string();
+                        let (chev_w, _) = surface.surface_measure_text(&chevron);
+                        let ix = resolved_control_width.place(
+                            control_start,
+                            input_right,
+                            tw + 4.0 + chev_w,
+                        );
                         if available > 0.0 {
                             let ty = row_rect.y + (row_h - th) / 2.0;
                             surface.surface_draw_text_run(
@@ -2159,7 +2329,7 @@ mod native_surface_paint {
                             );
                             surface.surface_draw_text_run(
                                 Rect::new(ix + tw + 4.0, ty, chev_w, th),
-                                "\u{25BE}",
+                                &chevron,
                                 theme.muted_fg,
                             );
                         }
@@ -2167,11 +2337,11 @@ mod native_surface_paint {
                     FieldKind::NumberInput(number) => {
                         // `vf.item_bounds`'s single entry (populated by the
                         // backend's `FieldKind::NumberInput` measure arm —
-                        // see e.g. `tui::form::tui_form_layout_with_label_width`'s
+                        // see e.g. `form::cell_layout::tui_form_layout_with_label_width`'s
                         // pixel-measurer twin in `layout_metrics.rs`) is the
                         // control's on-screen rect; reuse it rather than
                         // re-deriving `control_start` here, so paint and
-                        // click (`FormController`'s click routing reads the
+                        // click (the form's click routing reads the
                         // same `item_bounds`) always agree.
                         if let Some((_, item_rect)) = vf.item_bounds.first() {
                             let r = translate(item_rect, origin);
@@ -2198,7 +2368,7 @@ mod native_surface_paint {
                                 g.focused = is_focused;
                                 let full_rect = Rect::new(r.x, r.y, r.width, r.height * n);
                                 radio_group::native_surface_paint::paint(
-                                    &g, surface, theme, full_rect, r.height,
+                                    &g, surface, theme, full_rect, r.height, None, None,
                                 );
                             }
                         }
@@ -2259,6 +2429,425 @@ mod native_surface_paint {
     /// can land a rounding step below `measured`; without this slack
     /// that alone would drop the value's last character.
     const TEXT_FIT_EPSILON: f32 = 0.5;
+
+    /// A row's `(foreground, background)`: the selection wash when
+    /// focused, the header pair for a bare `Label` row, else the body
+    /// pair.
+    fn row_colors(theme: &Theme, is_header: bool, is_focused: bool) -> (Color, Color) {
+        if is_focused {
+            // `theme.foreground` (the editor-body text colour) has no
+            // guaranteed contrast against `selected_bg` — on
+            // `vscode-light` both are near-black on mid-blue and the
+            // focused row goes unreadable. `header_fg` is `Theme`'s
+            // documented on-selection foreground (see its doc comment);
+            // `Tree` already pairs it with `selected_bg` the same way for
+            // its focused row.
+            (theme.header_fg, theme.selected_bg)
+        } else if is_header {
+            (theme.header_fg, theme.header_bg)
+        } else {
+            (theme.foreground, theme.tab_bar_bg)
+        }
+    }
+
+    /// Paint `kind` as one bare control — no form chrome, no label —
+    /// across `rect`: the same row wash and the same per-kind painter a
+    /// label-less [`Form`] row of that kind uses, so a standalone control
+    /// and a form field of the same kind cannot drift apart. Covers the
+    /// kinds that stand alone as their own widget (`Toggle`, `Slider`,
+    /// `Dropdown`, `TextInput`, `PasswordInput`, `TextArea`); any other
+    /// kind paints only the row wash. `slider_track` is as
+    /// [`paint_slider`] takes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_bare_field(
+        surface: &mut dyn PaintSurface,
+        rect: Rect,
+        kind: &FieldKind,
+        disabled: bool,
+        focused: bool,
+        slider_track: Option<Rect>,
+        theme: &Theme,
+    ) {
+        let (default_fg, row_bg) = row_colors(theme, false, focused);
+        surface.surface_fill_rect(rect, row_bg);
+        let control_start = rect.x + super::BARE_CONTROL_INSET;
+        let control_end = rect.x + rect.width - 8.0;
+        let cc = ControlCtx {
+            row_rect: rect,
+            control_start,
+            control_end,
+            available: (control_end - control_start).max(0.0),
+            field_fg: if disabled { theme.muted_fg } else { default_fg },
+            disabled,
+            control_width: super::ControlWidth::Fill,
+            min_control_width: None,
+            theme,
+        };
+        match kind {
+            FieldKind::Toggle { value } => paint_toggle(surface, &cc, *value),
+            FieldKind::Slider {
+                value, min, max, ..
+            } => paint_slider(surface, &cc, slider_track, *value, *min, *max),
+            FieldKind::Dropdown {
+                options,
+                selected_idx,
+            } => paint_dropdown(surface, &cc, options, *selected_idx),
+            FieldKind::TextInput {
+                value,
+                placeholder,
+                cursor,
+                selection_anchor,
+            } => paint_text_input(surface, &cc, value, placeholder, *cursor, *selection_anchor),
+            FieldKind::PasswordInput {
+                value,
+                placeholder,
+                cursor,
+                mask_char,
+            } => paint_password_input(surface, &cc, value, placeholder, *cursor, *mask_char),
+            FieldKind::TextArea {
+                value,
+                placeholder,
+                cursor,
+                ..
+            } => paint_text_area(surface, &cc, value, placeholder, *cursor),
+            _ => {}
+        }
+    }
+
+    /// What every per-kind control painter below needs from the row it
+    /// paints in: the (label-excluded) content rect, where the shared
+    /// control column starts and how far right a control may reach, how
+    /// much width `ControlWidth::Fill` stretches to, and the row's
+    /// resolved foreground. A `Form` row and
+    /// a standalone control ([`paint_bare_field`]) build one and call the
+    /// same painter, so the two cannot drift apart.
+    #[derive(Clone, Copy)]
+    pub(crate) struct ControlCtx<'a> {
+        pub(crate) row_rect: Rect,
+        pub(crate) control_start: f32,
+        pub(crate) control_end: f32,
+        pub(crate) available: f32,
+        pub(crate) field_fg: Color,
+        pub(crate) disabled: bool,
+        pub(crate) control_width: super::ControlWidth,
+        pub(crate) min_control_width: Option<f32>,
+        pub(crate) theme: &'a Theme,
+    }
+
+    /// A drawn checkbox box (filled with a check mark when `value`).
+    pub(crate) fn paint_toggle(surface: &mut dyn PaintSurface, cc: &ControlCtx, value: bool) {
+        let ControlCtx {
+            row_rect,
+            control_start,
+            available,
+            field_fg,
+            theme,
+            ..
+        } = *cc;
+        let row_h = row_rect.height;
+        // Drawn checkbox rather than a `[x]` / `[ ]` text
+        // glyph — the TUI painter keeps the glyph.
+        let fg = if value && !cc.disabled {
+            theme.accent_fg
+        } else {
+            field_fg
+        };
+        let box_size = (row_h - 8.0).clamp(10.0, 16.0);
+        let ix = cc
+            .control_width
+            .place(control_start, cc.control_end, box_size);
+        if available > 0.0 {
+            let iy = row_rect.y + (row_h - box_size) / 2.0;
+            let box_rect = Rect::new(ix, iy, box_size, box_size);
+            if value {
+                surface.surface_fill_rounded_rect(box_rect, 2.0, fg);
+                let check_fg = theme.background;
+                surface.surface_draw_line(
+                    crate::Point::new(box_rect.x + box_size * 0.22, box_rect.y + box_size * 0.52),
+                    crate::Point::new(box_rect.x + box_size * 0.42, box_rect.y + box_size * 0.75),
+                    check_fg,
+                    1.5,
+                );
+                surface.surface_draw_line(
+                    crate::Point::new(box_rect.x + box_size * 0.42, box_rect.y + box_size * 0.75),
+                    crate::Point::new(box_rect.x + box_size * 0.8, box_rect.y + box_size * 0.25),
+                    check_fg,
+                    1.5,
+                );
+            } else {
+                surface.surface_stroke_rect(box_rect, fg, 1.0);
+            }
+        }
+    }
+
+    /// A boxed single-line text input.
+    pub(crate) fn paint_text_input(
+        surface: &mut dyn PaintSurface,
+        cc: &ControlCtx,
+        value: &str,
+        placeholder: &str,
+        cursor: Option<usize>,
+        selection_anchor: Option<usize>,
+    ) {
+        let ControlCtx {
+            row_rect,
+            control_start,
+            available,
+            field_fg,
+            control_width: resolved_control_width,
+            min_control_width,
+            theme,
+            ..
+        } = *cc;
+        if available > 0.0 {
+            let shown = if value.is_empty() { placeholder } else { value };
+            let control_w = resolved_control_width.resolve(
+                surface.surface_measure_text(shown).0 + TEXT_BOX_PADDING * 2.0,
+                available,
+                min_control_width,
+            );
+            paint_text_input_box(
+                surface,
+                row_rect,
+                resolved_control_width.place(control_start, cc.control_end, control_w),
+                control_w,
+                value,
+                placeholder,
+                cursor,
+                selection_anchor,
+                field_fg,
+                theme.muted_fg,
+                theme.selection_bg,
+                theme.accent_fg,
+                false,
+                '\0',
+            );
+        }
+    }
+
+    /// A boxed single-line input showing `mask_char` per character.
+    pub(crate) fn paint_password_input(
+        surface: &mut dyn PaintSurface,
+        cc: &ControlCtx,
+        value: &str,
+        placeholder: &str,
+        cursor: Option<usize>,
+        mask_char: char,
+    ) {
+        let ControlCtx {
+            row_rect,
+            control_start,
+            available,
+            field_fg,
+            control_width: resolved_control_width,
+            min_control_width,
+            theme,
+            ..
+        } = *cc;
+        if available > 0.0 {
+            let shown = if value.is_empty() { placeholder } else { value };
+            let control_w = resolved_control_width.resolve(
+                surface.surface_measure_text(shown).0 + TEXT_BOX_PADDING * 2.0,
+                available,
+                min_control_width,
+            );
+            paint_text_input_box(
+                surface,
+                row_rect,
+                resolved_control_width.place(control_start, cc.control_end, control_w),
+                control_w,
+                value,
+                placeholder,
+                cursor,
+                None,
+                field_fg,
+                theme.muted_fg,
+                theme.selection_bg,
+                theme.accent_fg,
+                true,
+                mask_char,
+            );
+        }
+    }
+
+    /// A text area's box, showing its first line.
+    pub(crate) fn paint_text_area(
+        surface: &mut dyn PaintSurface,
+        cc: &ControlCtx,
+        value: &str,
+        placeholder: &str,
+        cursor: Option<usize>,
+    ) {
+        let ControlCtx {
+            row_rect,
+            control_start,
+            available,
+            field_fg,
+            control_width: resolved_control_width,
+            min_control_width,
+            theme,
+            ..
+        } = *cc;
+        let first_line = value.lines().next().unwrap_or("");
+        let shown = if first_line.is_empty() {
+            placeholder
+        } else {
+            first_line
+        };
+        if available > 0.0 {
+            let control_w = resolved_control_width.resolve(
+                surface.surface_measure_text(shown).0 + TEXT_BOX_PADDING * 2.0,
+                available,
+                min_control_width,
+            );
+            paint_text_input_box(
+                surface,
+                row_rect,
+                resolved_control_width.place(control_start, cc.control_end, control_w),
+                control_w,
+                first_line,
+                placeholder,
+                cursor,
+                None,
+                field_fg,
+                theme.muted_fg,
+                theme.selection_bg,
+                theme.accent_fg,
+                false,
+                '\0',
+            );
+        }
+    }
+
+    /// A filled track plus the value text. `track` is the track rect
+    /// click routing maps across, when the caller resolved one; else it
+    /// starts at the control column, sized by the control width.
+    pub(crate) fn paint_slider(
+        surface: &mut dyn PaintSurface,
+        cc: &ControlCtx,
+        track: Option<Rect>,
+        value: f32,
+        min: f32,
+        max: f32,
+    ) {
+        let ControlCtx {
+            row_rect,
+            control_start,
+            available,
+            field_fg,
+            control_width: resolved_control_width,
+            min_control_width,
+            theme,
+            ..
+        } = *cc;
+        let row_h = row_rect.height;
+        let range = (max - min).max(f32::EPSILON);
+        let frac = ((value - min) / range).clamp(0.0, 1.0);
+        let value_str = format!("{value:.2}");
+        let (value_w, value_h) = surface.surface_measure_text(&value_str);
+        // `vf.item_bounds`'s single entry (populated by
+        // `layout_metrics::form_field_measure`'s
+        // `FieldKind::Slider` arm) *is* the track rect —
+        // fill it rather than re-deriving the track's x
+        // and width here, so paint and click
+        // (the form's click routing maps a
+        // pointer x across the same `item_bounds` entry)
+        // always agree on where the track is. The
+        // fallback keeps a measure closure that reports
+        // no items painting a track at the shared
+        // control column, sized by the field's resolved
+        // `ControlWidth` against the same
+        // `track + gap + value_w` budget.
+        let (ix, track_w) = match track {
+            Some(r) => (r.x, r.width),
+            None => {
+                let control_w = resolved_control_width.resolve(
+                    layout_metrics::pixel::FORM_SLIDER_TRACK_WIDTH
+                        + layout_metrics::pixel::FORM_SLIDER_VALUE_GAP
+                        + value_w,
+                    available,
+                    min_control_width,
+                );
+                let track_w =
+                    (control_w - layout_metrics::pixel::FORM_SLIDER_VALUE_GAP - value_w).max(16.0);
+                (control_start, track_w)
+            }
+        };
+        if available > 0.0 && track_w > 0.0 {
+            let track_y = row_rect.y + row_h / 2.0 - 2.0;
+            surface.surface_fill_rect(Rect::new(ix, track_y, track_w, 4.0), theme.muted_fg);
+            surface.surface_fill_rect(Rect::new(ix, track_y, track_w * frac, 4.0), theme.accent_fg);
+            let vy = row_rect.y + (row_h - value_h) / 2.0;
+            surface.surface_draw_text_run(
+                Rect::new(
+                    ix + track_w + layout_metrics::pixel::FORM_SLIDER_VALUE_GAP,
+                    vy,
+                    value_w,
+                    value_h,
+                ),
+                &value_str,
+                field_fg,
+            );
+        }
+    }
+
+    /// A boxed field with the chosen option and a trailing chevron.
+    pub(crate) fn paint_dropdown(
+        surface: &mut dyn PaintSurface,
+        cc: &ControlCtx,
+        options: &[StyledText],
+        selected_idx: usize,
+    ) {
+        let ControlCtx {
+            row_rect,
+            control_start,
+            available,
+            field_fg,
+            control_width: resolved_control_width,
+            min_control_width,
+            theme,
+            ..
+        } = *cc;
+        let row_h = row_rect.height;
+        // A boxed field with a trailing chevron, like a
+        // native `<select>` — not bare text next to a
+        // floating glyph, so the control reads as
+        // clickable even before its option list opens.
+        let chosen = options
+            .get(selected_idx)
+            .map(plain_text)
+            .unwrap_or_default();
+        if available > 0.0 {
+            // Codicon `chevron-down`, not the plain `▾`
+            // TUI's own `tui::form` paints — see
+            // `crate::codicon`'s module doc for why every
+            // GUI backend substitutes this unconditionally.
+            let chevron = crate::codicon::CHEVRON_DOWN.to_string();
+            let (chev_w, _) = surface.surface_measure_text(&chevron);
+            let natural_w =
+                surface.surface_measure_text(&chosen).0 + TEXT_BOX_PADDING * 2.0 + chev_w + 4.0;
+            let control_w = resolved_control_width.resolve(natural_w, available, min_control_width);
+            let box_w = control_w.max(TEXT_BOX_PADDING * 2.0 + chev_w);
+            let box_x = resolved_control_width.place(control_start, cc.control_end, box_w);
+            let box_rect = Rect::new(box_x, row_rect.y + 2.0, box_w, (row_h - 4.0).max(1.0));
+            surface.surface_stroke_rect(box_rect, theme.muted_fg, 1.0);
+            let text_budget = (box_w - TEXT_BOX_PADDING * 2.0 - chev_w - 4.0).max(0.0);
+            let (drawn_len, cw, ch) = clip_run_to_width(surface, &chosen, text_budget);
+            let shown = &chosen[..drawn_len];
+            let ty = box_rect.y + (box_rect.height - ch) / 2.0;
+            surface.surface_draw_text_run(
+                Rect::new(box_x + TEXT_BOX_PADDING, ty, cw, ch),
+                shown,
+                field_fg,
+            );
+            let chev_x = box_rect.x + box_rect.width - TEXT_BOX_PADDING - chev_w;
+            surface.surface_draw_text_run(
+                Rect::new(chev_x, ty, chev_w, ch),
+                &chevron,
+                theme.muted_fg,
+            );
+        }
+    }
 
     /// Longest leading run of `text` that measures no wider than
     /// `budget`, as a byte length plus that prefix's `(width, height)`.
@@ -2325,16 +2914,6 @@ mod native_surface_paint {
         masked: bool,
         mask_char: char,
     ) {
-        let masked_value: String;
-        let shown: &str = if value.is_empty() {
-            placeholder
-        } else if masked {
-            masked_value = value.chars().map(|_| mask_char).collect();
-            &masked_value
-        } else {
-            value
-        };
-        let input_fg = if value.is_empty() { dim_fg } else { field_fg };
         let row_h = row_rect.height;
 
         // The box spans exactly `[control_start, control_start +
@@ -2363,7 +2942,63 @@ mod native_surface_paint {
         // comes from `box_w` rather than `box_right - ix` so it stays
         // independent of how far right the control column sits.
         let text_budget = (box_w - TEXT_BOX_PADDING * 2.0).max(0.0);
-        let (drawn_len, shown_w, shown_h) = clip_run_to_width(surface, shown, text_budget);
+        paint_text_run_with_caret(
+            surface,
+            row_rect,
+            ix + TEXT_BOX_PADDING,
+            text_budget,
+            value,
+            placeholder,
+            cursor,
+            selection_anchor,
+            field_fg,
+            dim_fg,
+            sel_bg,
+            accent_fg,
+            masked,
+            mask_char,
+        );
+    }
+
+    /// The inside-the-box half of [`paint_text_input_box`]: `value` (or
+    /// dimmed `placeholder` when empty) clipped to `budget`, a selection
+    /// highlight, and a block caret, all starting at the pre-resolved
+    /// column `ix` — no stroke, no padding math. [`paint_text_input_box`]
+    /// derives `ix`/`budget` from a field's `control_start`/
+    /// `control_width` and calls this directly afterward;
+    /// [`crate::primitives::text_field::TextField`]'s own GUI painter
+    /// calls it with its `text_rect`'s own origin/width instead, so the
+    /// two never carry separate copies of the selection/caret math.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_text_run_with_caret(
+        surface: &mut dyn PaintSurface,
+        row_rect: Rect,
+        ix: f32,
+        budget: f32,
+        value: &str,
+        placeholder: &str,
+        cursor: Option<usize>,
+        selection_anchor: Option<usize>,
+        field_fg: Color,
+        dim_fg: Color,
+        sel_bg: Color,
+        accent_fg: Color,
+        masked: bool,
+        mask_char: char,
+    ) {
+        let masked_value: String;
+        let shown: &str = if value.is_empty() {
+            placeholder
+        } else if masked {
+            masked_value = value.chars().map(|_| mask_char).collect();
+            &masked_value
+        } else {
+            value
+        };
+        let input_fg = if value.is_empty() { dim_fg } else { field_fg };
+        let row_h = row_rect.height;
+
+        let (drawn_len, shown_w, shown_h) = clip_run_to_width(surface, shown, budget);
         let shown = &shown[..drawn_len];
 
         let y = row_rect.y + (row_h - shown_h) / 2.0;
@@ -2381,40 +3016,18 @@ mod native_surface_paint {
             let (pw, _) = surface.surface_measure_text(prefix);
             let (sw, _) = surface.surface_measure_text(sel_text);
             surface.surface_fill_rect(
-                Rect::new(
-                    ix + TEXT_BOX_PADDING + pw,
-                    row_rect.y + 2.0,
-                    sw,
-                    row_h - 4.0,
-                ),
+                Rect::new(ix + pw, row_rect.y + 2.0, sw, row_h - 4.0),
                 sel_bg,
             );
+            surface.surface_draw_text_run(Rect::new(ix, y, pw, shown_h), prefix, input_fg);
+            surface.surface_draw_text_run(Rect::new(ix + pw, y, sw, shown_h), sel_text, field_fg);
             surface.surface_draw_text_run(
-                Rect::new(ix + TEXT_BOX_PADDING, y, pw, shown_h),
-                prefix,
-                input_fg,
-            );
-            surface.surface_draw_text_run(
-                Rect::new(ix + TEXT_BOX_PADDING + pw, y, sw, shown_h),
-                sel_text,
-                field_fg,
-            );
-            surface.surface_draw_text_run(
-                Rect::new(
-                    ix + TEXT_BOX_PADDING + pw + sw,
-                    y,
-                    shown_w - pw - sw,
-                    shown_h,
-                ),
+                Rect::new(ix + pw + sw, y, shown_w - pw - sw, shown_h),
                 suffix,
                 input_fg,
             );
         } else {
-            surface.surface_draw_text_run(
-                Rect::new(ix + TEXT_BOX_PADDING, y, shown_w, shown_h),
-                shown,
-                input_fg,
-            );
+            surface.surface_draw_text_run(Rect::new(ix, y, shown_w, shown_h), shown, input_fg);
         }
 
         if !masked {
@@ -2422,7 +3035,7 @@ mod native_surface_paint {
                 if !value.is_empty() {
                     let prefix = &shown[..snap_to_char_boundary(shown, cur)];
                     let (pw, _) = surface.surface_measure_text(prefix);
-                    let cx = ix + TEXT_BOX_PADDING + pw;
+                    let cx = ix + pw;
                     surface.surface_fill_rect(
                         Rect::new(cx, row_rect.y + 3.0, 1.5, row_h - 6.0),
                         accent_fg,
@@ -2434,300 +3047,12 @@ mod native_surface_paint {
                 let char_pos = value[..snap_to_char_boundary(value, cur)].chars().count();
                 let prefix: String = shown.chars().take(char_pos).collect();
                 let (pw, _) = surface.surface_measure_text(&prefix);
-                let cx = ix + TEXT_BOX_PADDING + pw;
+                let cx = ix + pw;
                 surface.surface_fill_rect(
                     Rect::new(cx, row_rect.y + 3.0, 1.5, row_h - 6.0),
                     accent_fg,
                 );
             }
-        }
-    }
-
-    /// Cursor width for the settings-chrome search row — matches every
-    /// per-backend `draw_settings_chrome` twin's caret width
-    /// (`gtk::form`'s literal `1.5`, `macos::form::SETTINGS_CURSOR_W`,
-    /// `win::form::SETTINGS_CURSOR_W`).
-    const SETTINGS_CURSOR_W: f32 = 1.5;
-    /// Prefix rendered before the settings-chrome search query — the
-    /// same string every per-backend painter uses.
-    const SETTINGS_SEARCH_PREFIX: &str = " /  ";
-
-    /// Paint settings-panel chrome: a header row and, when
-    /// `rect.height` leaves room for it, a search input row beneath it
-    /// — designed to sit immediately above a [`Form`] body. Replaces
-    /// the three near-identical per-backend `draw_settings_chrome`
-    /// copies (`gtk::form`, `macos::form`, `win::form`); adopting it
-    /// from each backend is follow-on scope.
-    ///
-    /// The header row always paints at one `line_height` tall. The
-    /// search row paints only when `rect.height >= line_height * 1.5`
-    /// — a caller reserving a single row gets a header-only strip
-    /// instead of an unrequested second row painted past its own rect.
-    /// When the search row does paint, its full-width background is
-    /// `theme.selected_bg` when `active`, otherwise `theme.tab_bar_bg`.
-    /// Layout left to right: [`SETTINGS_SEARCH_PREFIX`] in
-    /// `theme.muted_fg`, then either `query` (in `theme.foreground`) or
-    /// `placeholder` (in `theme.muted_fg`, shown only when the query is
-    /// empty *and* the row is inactive). A [`SETTINGS_CURSOR_W`]-wide
-    /// `theme.accent_fg` cursor follows the query when `active`.
-    ///
-    /// Chrome only — the form body and any scrollbar layered below are
-    /// painted separately by the caller.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_settings_chrome(
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        rect: Rect,
-        line_height: f32,
-        header_text: &str,
-        query: &str,
-        placeholder: &str,
-        active: bool,
-    ) {
-        if rect.width <= 0.0 || line_height <= 0.0 {
-            return;
-        }
-
-        // Row 0: header bar.
-        surface.surface_fill_rect(
-            Rect::new(rect.x, rect.y, rect.width, line_height),
-            theme.header_bg,
-        );
-        let (header_w, header_h) = surface.surface_measure_text(header_text);
-        let header_y = rect.y + ((line_height - header_h) / 2.0).max(0.0);
-        surface.surface_draw_text_run(
-            Rect::new(rect.x + 2.0, header_y, header_w, header_h),
-            header_text,
-            theme.header_fg,
-        );
-
-        // Row 1: search input — only when `rect.height` leaves room
-        // for it (see this fn's doc). Skipped for a header-only strip
-        // instead of overpainting whatever the caller placed directly
-        // beneath it.
-        if rect.height >= line_height * 1.5 {
-            let search_y = rect.y + line_height;
-            let row_bg = if active {
-                theme.selected_bg
-            } else {
-                theme.tab_bar_bg
-            };
-            surface.surface_fill_rect(Rect::new(rect.x, search_y, rect.width, line_height), row_bg);
-
-            let (prefix_w, prefix_h) = surface.surface_measure_text(SETTINGS_SEARCH_PREFIX);
-            let prefix_y = search_y + ((line_height - prefix_h) / 2.0).max(0.0);
-            surface.surface_draw_text_run(
-                Rect::new(rect.x + 2.0, prefix_y, prefix_w, prefix_h),
-                SETTINGS_SEARCH_PREFIX,
-                theme.muted_fg,
-            );
-
-            let q_x = rect.x + 2.0 + prefix_w;
-            let show_placeholder = query.is_empty() && !placeholder.is_empty() && !active;
-            let (text, color) = if show_placeholder {
-                (placeholder, theme.muted_fg)
-            } else if query.is_empty() {
-                (query, theme.muted_fg)
-            } else {
-                (query, theme.foreground)
-            };
-            let (text_w, text_h) = surface.surface_measure_text(text);
-            let text_y = search_y + ((line_height - text_h) / 2.0).max(0.0);
-            surface.surface_draw_text_run(Rect::new(q_x, text_y, text_w, text_h), text, color);
-
-            if active {
-                let (query_w, _) = surface.surface_measure_text(query);
-                let cur_x = q_x + if query.is_empty() { 0.0 } else { query_w };
-                surface.surface_fill_rect(
-                    Rect::new(
-                        cur_x,
-                        search_y + 2.0,
-                        SETTINGS_CURSOR_W,
-                        (line_height - 4.0).max(0.0),
-                    ),
-                    theme.accent_fg,
-                );
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod settings_chrome_tests {
-        use super::*;
-        use crate::backend::ImagePaintResult;
-        use crate::event::Viewport;
-        use crate::types::Color;
-        use crate::Image;
-
-        /// Records every drawing verb `paint_settings_chrome` issues —
-        /// mirrors `primitives::progress::native_surface_paint`'s own
-        /// `RecordingSurface`.
-        #[derive(Default)]
-        struct RecordingSurface {
-            fills: Vec<(Rect, Color)>,
-            text_runs: Vec<(Rect, String, Color)>,
-        }
-
-        impl PaintSurface for RecordingSurface {
-            fn surface_begin_frame(&mut self, _viewport: Viewport) {}
-            fn surface_end_frame(&mut self) {}
-            fn surface_viewport(&self) -> Viewport {
-                Viewport::new(300.0, 60.0, 1.0)
-            }
-            fn surface_line_height(&self) -> f32 {
-                16.0
-            }
-            fn surface_char_width(&self) -> f32 {
-                8.0
-            }
-            fn surface_measure_text(&self, text: &str) -> (f32, f32) {
-                (text.chars().count() as f32 * 8.0, 14.0)
-            }
-            fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
-                self.fills.push((rect, color));
-            }
-            fn surface_fill_rounded_rect(&mut self, rect: Rect, _radius: f32, color: Color) {
-                self.fills.push((rect, color));
-            }
-            fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
-            fn surface_stroke_rounded_rect(
-                &mut self,
-                _rect: Rect,
-                _radius: f32,
-                _color: Color,
-                _stroke_width: f32,
-            ) {
-            }
-            fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
-                self.text_runs.push((rect, text.to_string(), color));
-            }
-            fn surface_draw_line(
-                &mut self,
-                _from: crate::Point,
-                _to: crate::Point,
-                _color: Color,
-                _stroke_width: f32,
-            ) {
-            }
-            fn surface_push_clip(&mut self, _rect: Rect) {}
-            fn surface_pop_clip(&mut self) {}
-            fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
-                ImagePaintResult::Unsupported
-            }
-        }
-
-        fn paint_one_row(surface: &mut RecordingSurface, height: f32, active: bool) {
-            paint_settings_chrome(
-                surface,
-                &Theme::default(),
-                Rect::new(0.0, 0.0, 200.0, height),
-                16.0,
-                "Settings",
-                "",
-                "Search",
-                active,
-            );
-        }
-
-        /// A one-`line_height`-tall rect leaves no room for the search
-        /// row — only the header paints.
-        #[test]
-        fn one_row_height_paints_no_search_row() {
-            let mut surface = RecordingSurface::default();
-            paint_one_row(&mut surface, 16.0, false);
-            assert_eq!(surface.fills.len(), 1, "only the header bar should fill");
-            assert!(surface.text_runs.iter().any(|(_, t, _)| t == "Settings"));
-            assert!(!surface.text_runs.iter().any(|(_, t, _)| t == "Search"));
-        }
-
-        /// A two-`line_height`-tall rect leaves room for the search
-        /// row, which shows the placeholder when `query` is empty and
-        /// the row is inactive.
-        #[test]
-        fn two_row_height_paints_search_row_with_placeholder() {
-            let mut surface = RecordingSurface::default();
-            paint_one_row(&mut surface, 32.0, false);
-            assert_eq!(
-                surface.fills.len(),
-                2,
-                "header bar + search row should fill"
-            );
-            assert!(surface.text_runs.iter().any(|(_, t, _)| t == "Search"));
-            assert!(surface
-                .text_runs
-                .iter()
-                .any(|(_, t, _)| t == SETTINGS_SEARCH_PREFIX));
-        }
-
-        /// An active search row with a non-empty query paints the
-        /// query (not the placeholder) plus a cursor fill.
-        #[test]
-        fn active_row_paints_query_and_cursor() {
-            let mut surface = RecordingSurface::default();
-            paint_settings_chrome(
-                &mut surface,
-                &Theme::default(),
-                Rect::new(0.0, 0.0, 200.0, 32.0),
-                16.0,
-                "Settings",
-                "abc",
-                "Search",
-                true,
-            );
-            let theme = Theme::default();
-            assert!(surface.text_runs.iter().any(|(_, t, _)| t == "abc"));
-            assert!(!surface.text_runs.iter().any(|(_, t, _)| t == "Search"));
-            // Row bg + cursor are both fills distinct from the header fill.
-            assert!(surface.fills.iter().any(|(_, c)| *c == theme.selected_bg));
-            assert!(surface
-                .fills
-                .iter()
-                .any(|(r, c)| *c == theme.accent_fg && r.width == SETTINGS_CURSOR_W));
-        }
-
-        /// Inactive row background is `tab_bar_bg`, not `selected_bg`.
-        #[test]
-        fn inactive_row_uses_tab_bar_bg() {
-            let mut surface = RecordingSurface::default();
-            paint_one_row(&mut surface, 32.0, false);
-            let theme = Theme::default();
-            assert!(surface.fills.iter().any(|(_, c)| *c == theme.tab_bar_bg));
-            assert!(!surface.fills.iter().any(|(_, c)| *c == theme.selected_bg));
-        }
-
-        /// Zero-width rect is a no-op: nothing paints.
-        #[test]
-        fn zero_width_is_a_no_op() {
-            let mut surface = RecordingSurface::default();
-            paint_settings_chrome(
-                &mut surface,
-                &Theme::default(),
-                Rect::new(0.0, 0.0, 0.0, 32.0),
-                16.0,
-                "Settings",
-                "",
-                "Search",
-                false,
-            );
-            assert!(surface.fills.is_empty());
-            assert!(surface.text_runs.is_empty());
-        }
-
-        /// Chrome paints at a non-zero origin, not hardcoded to (0, 0).
-        #[test]
-        fn paints_at_a_nonzero_origin() {
-            let mut surface = RecordingSurface::default();
-            paint_settings_chrome(
-                &mut surface,
-                &Theme::default(),
-                Rect::new(7.0, 13.0, 200.0, 32.0),
-                16.0,
-                "Settings",
-                "",
-                "",
-                false,
-            );
-            assert!(surface.fills.iter().all(|(r, _)| r.x == 7.0 && r.y >= 13.0));
         }
     }
 
@@ -2744,8 +3069,8 @@ mod native_surface_paint {
         /// Records every drawing verb `paint` issues, so a paint
         /// assertion can run on any host — no cairo, Core Graphics or
         /// Direct2D needed. The pixel backends' own probes
-        /// (`macos::form`'s `BitmapSurface`, `gtk::form`'s
-        /// `ImageSurface`) still cover "the verb reached real pixels";
+        /// (the macOS `BitmapSurface`, GTK `ImageSurface` and Win
+        /// headless-target tests) still cover "the verb reached real pixels";
         /// this covers "the shared painter emits the right verb at all",
         /// on every leg of the quality gate rather than only the macOS
         /// one.
@@ -2759,6 +3084,11 @@ mod native_surface_paint {
             /// `surface_stroke_rect` call, so tests can assert the drawn
             /// checkbox / text-input-box borders.
             strokes: Vec<(Rect, Color, f32)>,
+            /// `(rect, radius, color, stroke_width)` for every
+            /// `surface_stroke_rounded_rect` call — a real `Button`'s
+            /// border and focus ring, unlike the square `strokes` list
+            /// above.
+            rounded_strokes: Vec<(Rect, f32, Color, f32)>,
             /// Every rect passed to `surface_push_clip`, in push order —
             /// so a regression test can assert `paint` clips to the
             /// form's own bounds exactly once.
@@ -2807,11 +3137,13 @@ mod native_surface_paint {
             }
             fn surface_stroke_rounded_rect(
                 &mut self,
-                _rect: Rect,
-                _radius: f32,
-                _color: Color,
-                _stroke_width: f32,
+                rect: Rect,
+                radius: f32,
+                color: Color,
+                stroke_width: f32,
             ) {
+                self.rounded_strokes
+                    .push((rect, radius, color, stroke_width));
             }
             fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
                 self.text_runs.push((rect, text.to_string(), color));
@@ -2835,7 +3167,7 @@ mod native_surface_paint {
             }
         }
 
-        /// Lay `form` out the way every pixel backend's `form_layout`
+        /// Lay `form` out the way the widget contract's pixel layout
         /// does, paint it through the shared painter, and hand back the
         /// recorded fills alongside the layout.
         fn paint_recorded(form: &Form) -> (RecordingSurface, FormLayout) {
@@ -2884,6 +3216,68 @@ mod native_surface_paint {
             }
         }
 
+        /// The groove a `FieldKind::Slider` field paints must be exactly
+        /// its single `item_bounds` entry — that rect is what
+        /// the form's click routing maps a pointer x across, so
+        /// a drift between the two would hand a user a value that
+        /// doesn't match the fill under their cursor. Asserted for a
+        /// *labeled* field, the form-wide `LabelPosition::Left` default:
+        /// mapping across the whole row instead would put `min` under
+        /// the label text.
+        #[test]
+        fn slider_track_fill_matches_the_item_bounds_click_routing_reads() {
+            let mut field_with_label = one_field_form(
+                "font-size",
+                FieldKind::Slider {
+                    value: 20.0,
+                    min: 8.0,
+                    max: 32.0,
+                    step: 1.0,
+                },
+            );
+            field_with_label.fields[0].label = StyledText::plain("Font size");
+
+            let (surface, flayout) = paint_recorded(&field_with_label);
+            let vf = &flayout.visible_fields[0];
+            let (item_id, track) = vf.item_bounds.first().expect("Slider has one item");
+            assert_eq!(
+                *item_id,
+                WidgetId::new("font-size"),
+                "the item carries the field's own id, so a click on it resolves to the field"
+            );
+            assert!(
+                track.x > vf.bounds.x,
+                "a labeled slider's track must start past its label column"
+            );
+
+            let groove = surface
+                .fills
+                .iter()
+                .find(|(r, c)| *c == Theme::default().muted_fg && r.height == 4.0)
+                .map(|(r, _)| *r)
+                .expect("the slider paints a 4px groove");
+            assert_eq!(groove.x, track.x, "groove x must be the item rect's x");
+            assert_eq!(
+                groove.width, track.width,
+                "groove width must be the item rect's width"
+            );
+
+            // The accent fill is the same fraction of that rect a click
+            // at the pointer resolves to: value 20 of [8, 32] is exactly
+            // half way.
+            let fill = surface
+                .fills
+                .iter()
+                .find(|(r, c)| *c == Theme::default().accent_fg && r.height == 4.0)
+                .map(|(r, _)| *r)
+                .expect("the slider paints an accent fill");
+            assert_eq!(
+                fill.width,
+                track.width / 2.0,
+                "a half-way value must fill half the track rect"
+            );
+        }
+
         /// A `Danger` spec on a `ButtonRowItem` paints through
         /// `button::native_surface_paint::paint` —
         /// `theme.button_danger_bg()`, not this arm's own plain
@@ -2920,6 +3314,145 @@ mod native_surface_paint {
                 surface.text_runs.iter().any(|(_, t, _)| t == "Delete all"),
                 "the button label must still be painted through the shared \
                  Button path; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// A standalone `FieldKind::Button` paints through the shared
+        /// `button::native_surface_paint::paint` chrome — a filled box
+        /// carrying its caption — instead of `<label>` bracket glyphs.
+        /// The fill/border must also actually reach `Style::control_height`
+        /// (`26px`) and `button_radius` (`2.0`), not just exist — the
+        /// row this paints at (`form_row_height(14.0) == 22`) is shorter
+        /// than that on its own, so `form_field_measure_inner`'s
+        /// `FieldKind::Button` arm must floor the row to make room.
+        #[test]
+        fn button_field_paints_through_shared_button_chrome_not_bracket_glyphs() {
+            let mut form = one_field_form("save", FieldKind::Button);
+            form.fields[0].label = StyledText::plain("Save");
+            let theme = Theme::default();
+            let style = crate::style::Style::default();
+            let (surface, _) = paint_recorded(&form);
+
+            let fill = surface
+                .fills
+                .iter()
+                .find(|(_, c)| *c == theme.surface_bg)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "a plain (Secondary-variant) Button must fill through \
+                         the shared button chrome; fills were {:?}",
+                        surface.fills,
+                    )
+                });
+            assert!(
+                fill.0.height >= style.control_height,
+                "the button box must be at least `Style::control_height` \
+                 ({}) tall, got {}",
+                style.control_height,
+                fill.0.height,
+            );
+            let border = surface
+                .rounded_strokes
+                .iter()
+                .find(|(_, _, c, _)| *c == theme.border_fg)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "an unfocused, enabled Button must stroke a border; \
+                         rounded strokes were {:?}",
+                        surface.rounded_strokes,
+                    )
+                });
+            assert_eq!(
+                border.1, style.button_radius,
+                "the button border must be stroked at `Style::button_radius`",
+            );
+            assert!(
+                border.0.height >= style.control_height,
+                "the button border's own box must also be at least \
+                 `Style::control_height` ({}) tall, got {}",
+                style.control_height,
+                border.0.height,
+            );
+            assert!(
+                surface.text_runs.iter().any(|(_, t, _)| t == "Save"),
+                "the caption must still be painted; text runs were {:?}",
+                surface.text_runs,
+            );
+            assert!(
+                !surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, _)| t == "<" || t == ">"),
+                "no `<`/`>` bracket glyphs: text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// `FieldKind::Dropdown` paints a stroked box around its chosen
+        /// option and trailing chevron, instead of bare text next to a
+        /// floating glyph with no box.
+        #[test]
+        fn dropdown_field_paints_a_boxed_chevron_field() {
+            let mut form = one_field_form(
+                "theme-choice",
+                FieldKind::Dropdown {
+                    options: vec![StyledText::plain("Dark"), StyledText::plain("Light")],
+                    selected_idx: 0,
+                },
+            );
+            form.fields[0].label = StyledText::plain("Theme");
+            let theme = Theme::default();
+            let (surface, _) = paint_recorded(&form);
+
+            assert!(
+                surface.strokes.iter().any(|(_, c, _)| *c == theme.muted_fg),
+                "the dropdown's value must be boxed with a stroked \
+                 rect; strokes were {:?}",
+                surface.strokes,
+            );
+            assert!(
+                surface.text_runs.iter().any(|(_, t, _)| t == "Dark"),
+                "the chosen option must still be painted; text runs \
+                 were {:?}",
+                surface.text_runs,
+            );
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, _)| t == crate::codicon::CHEVRON_DOWN.to_string().as_str()),
+                "the codicon chevron must still be painted; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// `FieldKind::ComboBox` paints the same codicon `chevron-down`
+        /// trailing glyph `FieldKind::Dropdown` does, not the plain `▾`
+        /// `tui::form`'s own cell-grid renderer keeps.
+        #[test]
+        fn combo_box_field_paints_the_codicon_chevron() {
+            let form = one_field_form(
+                "language",
+                FieldKind::ComboBox(crate::primitives::combo_box::ComboBox::new(
+                    WidgetId::new("language-combo"),
+                    vec!["rust-analyzer".into(), "pyright".into()],
+                )),
+            );
+            let (surface, _) = paint_recorded(&form);
+
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, _)| t == crate::codicon::CHEVRON_DOWN.to_string().as_str()),
+                "the codicon chevron must be painted; text runs were {:?}",
+                surface.text_runs,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "\u{25BE}"),
+                "the plain Unicode chevron must not leak through on a pixel \
+                 backend; text runs were {:?}",
                 surface.text_runs,
             );
         }
@@ -3124,6 +3657,179 @@ mod native_surface_paint {
             );
         }
 
+        /// [`FormLayout::toolbar_field_rect`] is the formula every
+        /// embedded-`Toolbar` rasteriser (the widget contract's layout, the
+        /// `MultiSectionView` form bodies)
+        /// calls to find where to paint its toolbar strip. It has to
+        /// report the exact `x` [`Form::layout`] already widened this
+        /// same field's own `VisibleFormField::item_bounds` to — a drift
+        /// between the two is paint↔hit-test divergence: a click lands on
+        /// an `item_bounds` rect the painter never drew a button under.
+        ///
+        /// Runs on every feature config this module compiles for
+        /// (`gtk`, `win`, `macos`), unlike the pixel-backend-specific
+        /// form paint tests each of those backends carries, so a Linux
+        /// `--features gtk,tui` CI job exercises this without a real
+        /// macOS host.
+        ///
+        /// A short-labelled `Toolbar` field sharing a form with a much
+        /// longer-labelled `TextInput` pins both: the `Toolbar`'s own
+        /// `items_start_x` (and so its `item_bounds`) widens to the
+        /// shared column, not just its own short label, and
+        /// `toolbar_field_rect` reports that exact same `x`.
+        #[test]
+        fn toolbar_field_rect_matches_the_shared_item_bounds_start() {
+            use crate::primitives::toolbar::{Toolbar, ToolbarButton};
+
+            let toolbar_field = FormField {
+                id: WidgetId::new("toolbar"),
+                label: StyledText::plain("Go"),
+                kind: FieldKind::Toolbar(Toolbar {
+                    id: WidgetId::new("tb"),
+                    buttons: vec![ToolbarButton::Separator],
+                    bg: None,
+                    focused_index: None,
+                    ..Default::default()
+                }),
+                hint: StyledText::default(),
+                disabled: false,
+                validation: None,
+                label_position: None,
+                label_align: None,
+                label_width: None,
+                tab_index: None,
+                control_width: None,
+                min_control_width: None,
+                row_align: None,
+            };
+            let long_labelled_field = FormField {
+                id: WidgetId::new("name"),
+                label: StyledText::plain("A much longer label"),
+                kind: FieldKind::TextInput {
+                    value: String::new(),
+                    placeholder: String::new(),
+                    cursor: None,
+                    selection_anchor: None,
+                },
+                hint: StyledText::default(),
+                disabled: false,
+                validation: None,
+                label_position: None,
+                label_align: None,
+                label_width: None,
+                tab_index: None,
+                control_width: None,
+                min_control_width: None,
+                row_align: None,
+            };
+            let form = Form {
+                id: WidgetId::new("toolbar-rect"),
+                fields: vec![toolbar_field, long_labelled_field],
+                focused_field: None,
+                scroll_offset: 0,
+                has_focus: false,
+                label_position: Default::default(),
+                label_align: Default::default(),
+                label_width: None,
+                control_width: Default::default(),
+                min_control_width: None,
+                spacing: Default::default(),
+            };
+
+            let (_, flayout) = paint_recorded(&form);
+            let toolbar_vf = &flayout.visible_fields[0];
+            let (item_id, item_rect) = toolbar_vf
+                .item_bounds
+                .first()
+                .expect("Toolbar has one item (a Separator still measures a width)");
+            assert_eq!(*item_id, WidgetId::new("toolbar"));
+
+            // Same inputs a `draw_form`/`draw_form_body` call site has in
+            // hand: the row's own absolute bounds (origin at (0, 0) here,
+            // matching `paint_recorded`'s own origin) and the field's own
+            // measured label width (`FixedMeasure`'s 6.0/char * 2 chars).
+            let row_x = toolbar_vf.bounds.x as f64;
+            let row_w = toolbar_vf.bounds.width as f64;
+            let (toolbar_x, toolbar_w) = flayout.toolbar_field_rect(row_x, row_w, 12.0, false);
+
+            assert_eq!(
+                toolbar_x, item_rect.x as f64,
+                "toolbar_field_rect's x must match the item_bounds x \
+                 Form::layout already widened this field's own control to, \
+                 or a backend painting from toolbar_field_rect draws at a \
+                 different x than hit-testing uses",
+            );
+            assert!(toolbar_w > 0.0, "toolbar strip must have positive width");
+        }
+
+        /// [`FormLayout::left_label_width`] honours a `Form::label_width`
+        /// override the same way [`left_label_column_width`] does at
+        /// paint time — [`Form::resolved_label_width`] counts toward the
+        /// max instead of each field's raw measured label — so an
+        /// item-bearing field's widened `items_start_x` lines up with an
+        /// explicitly pinned label column too, not just the widest
+        /// measured label among the form's fields.
+        #[test]
+        fn left_label_width_honours_a_label_width_override() {
+            use crate::primitives::toolbar::{Toolbar, ToolbarButton};
+
+            let toolbar_field = FormField {
+                id: WidgetId::new("toolbar"),
+                label: StyledText::plain("Go"), // 2 chars * 6.0 = 12.0 measured
+                kind: FieldKind::Toolbar(Toolbar {
+                    id: WidgetId::new("tb"),
+                    buttons: vec![ToolbarButton::Separator],
+                    bg: None,
+                    focused_index: None,
+                    ..Default::default()
+                }),
+                hint: StyledText::default(),
+                disabled: false,
+                validation: None,
+                label_position: None,
+                label_align: None,
+                label_width: None,
+                tab_index: None,
+                control_width: None,
+                min_control_width: None,
+                row_align: None,
+            };
+            let form = Form {
+                id: WidgetId::new("toolbar-override"),
+                fields: vec![toolbar_field],
+                focused_field: None,
+                scroll_offset: 0,
+                has_focus: false,
+                label_position: Default::default(),
+                label_align: Default::default(),
+                // Wider than the field's own measured 12.0 label — every
+                // `Left`-resolved field (item-bearing or not) must widen
+                // to this pinned column, not stop at its own label.
+                label_width: Some(200.0),
+                control_width: Default::default(),
+                min_control_width: None,
+                spacing: Default::default(),
+            };
+
+            let (_, flayout) = paint_recorded(&form);
+            assert_eq!(
+                flayout.left_label_width, 200.0,
+                "the shared column must report the pinned override, not the \
+                 field's own narrower measured label",
+            );
+            let item_rect = flayout.visible_fields[0]
+                .item_bounds
+                .first()
+                .expect("Toolbar has one item")
+                .1;
+            assert_eq!(
+                item_rect.x,
+                6.0 + 200.0 + 12.0,
+                "the toolbar's own items_start_x must widen to the pinned \
+                 override column, not its own 12.0-wide measured label",
+            );
+        }
+
         fn text_input_field(
             id: &str,
             value: &str,
@@ -3228,6 +3934,33 @@ mod native_surface_paint {
                 "value run (right edge {run_right}) must fit inside the stroked \
                  box (right edge {box_right}), not spill past it"
             );
+        }
+
+        /// `ControlWidth::ContentEnd` keeps `Content`'s box width but ends
+        /// the box at the same right edge a `Fill` box reaches.
+        #[test]
+        fn content_end_control_width_box_ends_at_the_fill_edge() {
+            let content = text_input_field("name", "value", Some(ControlWidth::Content));
+            let (content_surface, _) = paint_recorded(&form_with_one_field(content));
+            let content_box = content_surface.strokes.first().expect("stroked box").0;
+
+            let fill = text_input_field("name", "value", Some(ControlWidth::Fill));
+            let (fill_surface, _) = paint_recorded(&form_with_one_field(fill));
+            let fill_box = fill_surface.strokes.first().expect("stroked box").0;
+
+            let end = text_input_field("name", "value", Some(ControlWidth::ContentEnd));
+            let (end_surface, _) = paint_recorded(&form_with_one_field(end));
+            let end_box = end_surface.strokes.first().expect("stroked box").0;
+
+            assert_eq!(end_box.width, content_box.width);
+            assert_eq!(end_box.x + end_box.width, fill_box.x + fill_box.width);
+            assert!(end_box.x > content_box.x);
+            let run = end_surface
+                .text_runs
+                .iter()
+                .find(|(_, text, _)| text == "value")
+                .expect("the value is drawn as a text run");
+            assert!(run.0.x > end_box.x && run.0.x + run.0.width <= end_box.x + end_box.width);
         }
 
         /// A `ControlWidth::Fixed` column narrower than its value must
@@ -3511,6 +4244,52 @@ mod native_surface_paint {
             );
         }
 
+        /// A single-line `TextInput`/`PasswordInput`'s stroked box must
+        /// actually reach `Style::control_height` (`26px`), not just
+        /// exist — the row this paints at (`form_row_height(14.0) == 20`)
+        /// is shorter than that on its own, so `layout_metrics::
+        /// form_field_measure_inner`'s `TextInput`/`PasswordInput` arm
+        /// must floor the row to make room, the same pattern
+        /// `FieldKind::Button`'s own floor arm uses.
+        #[test]
+        fn text_input_and_password_input_box_reach_control_height() {
+            let style = crate::style::Style::default();
+
+            for kind in [
+                FieldKind::TextInput {
+                    value: "hello".into(),
+                    placeholder: String::new(),
+                    cursor: None,
+                    selection_anchor: None,
+                },
+                FieldKind::PasswordInput {
+                    value: "hunter2".into(),
+                    placeholder: String::new(),
+                    cursor: None,
+                    mask_char: '•',
+                },
+            ] {
+                let form = one_field_form("name", kind);
+                let (surface, _) = paint_recorded(&form);
+
+                assert_eq!(
+                    surface.strokes.len(),
+                    1,
+                    "exactly one stroked box should bound the input; \
+                     strokes were {:?}",
+                    surface.strokes,
+                );
+                let (box_rect, _, _) = surface.strokes[0];
+                assert!(
+                    box_rect.height >= style.control_height,
+                    "the input box must be at least `Style::control_height` \
+                     ({}) tall, got {}",
+                    style.control_height,
+                    box_rect.height,
+                );
+            }
+        }
+
         /// A field's validation message must not overlap its label —
         /// regression for the bug where both were painted vertically
         /// centred in the same row.
@@ -3628,7 +4407,7 @@ mod native_surface_paint {
             );
         }
 
-        /// A required-field marker span (as [`crate::compose::form_controller`]
+        /// A required-field marker span (as [`crate::validation::mark_required`]
         /// appends to `label.spans`) paints as its own text run, in its own
         /// colour, laid out right after the label's own span — not merged
         /// into one plain-coloured string, and not overlapping the label or
@@ -3845,9 +4624,13 @@ mod native_surface_paint {
             // `Top` stacks the label above the value within the row
             // height it's given — `Form::layout` doesn't grow rows for it
             // (out of this painter's scope), so the test supplies a row
-            // tall enough for both lines, the way a real backend's
-            // two-line `measure_field` for a `Top`-labelled field would.
-            let row_h = form_row_height(14.0) * 2.0;
+            // tall enough for both the label's line and a full
+            // `control_height` box, the way a real backend's two-line
+            // `measure_field` for a `Top`-labelled field would. Below
+            // that, `TextInput`/`PasswordInput` falls back to `Left`
+            // instead (see `text_input_top_label_fallback_box_reaches_
+            // control_height`).
+            let row_h = 64.0;
             let measure = form_field_measure(&form.fields[0], row_h, &FixedMeasure);
             let flayout = form.layout(320.0, 160.0, |_| measure.clone());
             let mut surface = RecordingSurface::default();
@@ -4022,15 +4805,27 @@ mod native_surface_paint {
 
         #[test]
         fn label_position_top_falls_back_to_left_when_the_row_cannot_fit_both_bands() {
-            // At a real backend's default row height (`form_row_height`,
-            // undoubled — unlike
-            // `label_position_top_places_label_above_the_field_row`
-            // above, which hands the row double the height precisely to
-            // dodge this case) there isn't room for both the label's own
-            // line and a usable field body, so `Top` must fall back to
-            // `Left`'s side-by-side layout rather than collapsing the
-            // field body to a zero/negative-height strip.
-            let form = labeled_text_field_form(Some(LabelPosition::Top), None, None);
+            // At a real backend's default row height (`form_row_height`)
+            // — unlike `label_position_top_places_label_above_the_field_
+            // row` above, which hands the row a tall enough height to
+            // dodge this case — there isn't room for both the label's
+            // own line and a usable field body, so `Top` must fall back
+            // to `Left`'s side-by-side layout rather than collapsing the
+            // field body to a zero/negative-height strip. This exercises
+            // a `ReadOnly` field, which has no `control_height` floor of
+            // its own and so falls back purely on the label-line
+            // threshold; `text_input_top_label_fallback_box_reaches_
+            // control_height` below covers the `TextInput`/
+            // `PasswordInput` case, whose floor keeps the row taller but
+            // still not tall enough to stack both bands.
+            let mut form = one_field_form(
+                "name",
+                FieldKind::ReadOnly {
+                    value: StyledText::plain("val"),
+                },
+            );
+            form.fields[0].label = StyledText::plain("Name");
+            form.fields[0].label_position = Some(LabelPosition::Top);
             let (surface, _) = paint_recorded(&form);
 
             let (label_rect, _, _) = surface
@@ -4055,6 +4850,35 @@ mod native_surface_paint {
                 value_rect.height > 0.0,
                 "fallback must give the field body positive height; \
                  value run was {value_rect:?}",
+            );
+        }
+
+        /// A `Top`-labelled `TextInput`/`PasswordInput` row must still
+        /// paint a box reaching `Style::control_height`: the row's own
+        /// floor (`form_field_measure_inner`'s `TextInput`/
+        /// `PasswordInput` arm) keeps the row taller than
+        /// `form_row_height`, but not tall enough to stack both the
+        /// label's line and a full-height box, so `native_surface_
+        /// paint::paint`'s `Top` arm must fall back to `Left`'s
+        /// side-by-side layout instead of shrinking the stroked box
+        /// below `control_height`.
+        #[test]
+        fn text_input_top_label_fallback_box_reaches_control_height() {
+            let style = crate::style::Style::default();
+            let form = labeled_text_field_form(Some(LabelPosition::Top), None, None);
+            let (surface, _) = paint_recorded(&form);
+
+            let (box_rect, _, _) = surface
+                .strokes
+                .first()
+                .expect("the input paints a stroked box");
+            assert!(
+                box_rect.height >= style.control_height,
+                "a Top-labelled TextInput's box must still reach \
+                 `Style::control_height` ({}) via the Left fallback, \
+                 got {}",
+                style.control_height,
+                box_rect.height,
             );
         }
 
@@ -4206,10 +5030,14 @@ mod native_surface_paint {
     all(feature = "macos", target_os = "macos")
 ))]
 #[allow(unused_imports)]
-pub(crate) use native_surface_paint::{left_control_column_start, paint, paint_settings_chrome};
+pub(crate) use native_surface_paint::{
+    left_control_column_start, paint, paint_text_run_with_caret,
+};
 
 /// Events a `Form` emits back to the app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum FormEvent {
     /// A `Toggle` field's value changed.
     ToggleChanged { id: WidgetId, value: bool },
@@ -4234,6 +5062,32 @@ pub enum FormEvent {
         id: WidgetId,
         value: crate::primitives::date_picker::CalendarDate,
     },
+    /// A `DatePicker`'s keyboard cursor moved to a different day without
+    /// confirming it — the arrow-key / `PageUp` / `PageDown` scrubbing
+    /// [`crate::primitives::date_picker::DatePickerEvent::FocusMoved`]
+    /// reports. Mirrors `TextInputChanged`'s "fires every keystroke"
+    /// shape, where [`Self::DateChanged`] is the confirm-only channel.
+    ///
+    /// Applying this event means writing `value` onto the picker's
+    /// `focused`, and — when `value` falls outside the month on screen —
+    /// its `visible_month` too.
+    ///
+    /// `id` names the picker the same way [`Self::DateChanged`]'s does:
+    /// the widget's own id for a standalone picker reached through
+    /// [`crate::frame::Surface::Widget`], the **`FormField`'s** id for
+    /// one embedded in a `Form`. Only the standalone path reports it;
+    /// the form keeps an embedded picker's scrub position in its
+    /// [`FormState`] (`date_edit`) and surfaces only
+    /// [`Self::DateChanged`].
+    DateFocusMoved {
+        id: WidgetId,
+        value: crate::primitives::date_picker::CalendarDate,
+    },
+    /// A dropdown `DatePicker` asked for its calendar popup to open or
+    /// close — [`crate::primitives::date_picker::DatePickerEvent::OpenChanged`].
+    /// Applying it means writing `open` onto the picker's `open`. Only a
+    /// standalone picker reports it, under its own id.
+    DateOpenChanged { id: WidgetId, open: bool },
     /// Keyboard focus moved to a different field.
     FocusChanged { id: WidgetId },
     /// A `Button` was clicked or activated with Enter / Space.
@@ -4258,7 +5112,7 @@ pub enum FormEvent {
     /// id)`. Applying this event must also set `open = true` on the
     /// `ComboBox`, per [`crate::primitives::combo_box::ComboBox`]'s
     /// apply contract: the host owns opening the dropdown on the first
-    /// keystroke, `FormController` does not do it for you.
+    /// keystroke, the form does not do it for you.
     ComboBoxTextChanged { id: WidgetId, value: String },
     /// A `ComboBox` field's highlighted dropdown item changed (arrow-key
     /// navigation while the dropdown is open). `id` is the `FormField`'s
@@ -4271,10 +5125,10 @@ pub enum FormEvent {
     /// `TextInputCommitted`'s "fires once, on confirm" shape rather than
     /// `ComboBoxTextChanged`'s "fires every keystroke" shape. `id` is
     /// the `FormField`'s id, as with [`Self::ComboBoxTextChanged`].
-    /// `Form`/`FormController` route this only from a key press
+    /// `Form` routes this only from a key press
     /// (`form_click_event` has no `ComboBox` arm); an app that wants a
     /// click on a dropdown item to also commit must call
-    /// [`crate::primitives::combo_box::ComboBox::click`] itself and
+    /// [`crate::primitives::combo_box::ComboBox::pick`] itself and
     /// apply the resulting event the same way.
     ComboBoxCommitted { id: WidgetId, value: String },
     /// A `ComboBox` field's in-progress edit was cancelled (Escape),
@@ -4924,6 +5778,17 @@ mod tests {
         assert_eq!(ControlWidth::Fill.resolve(10.0, 42.0, None), 42.0);
         assert_eq!(ControlWidth::Fixed(15.0).resolve(10.0, 42.0, None), 15.0);
         assert_eq!(ControlWidth::Content.resolve(10.0, 42.0, None), 10.0);
+        assert_eq!(ControlWidth::ContentEnd.resolve(10.0, 42.0, None), 10.0);
+    }
+
+    #[test]
+    fn control_width_place_ends_only_content_end_at_the_control_end() {
+        assert_eq!(ControlWidth::ContentEnd.place(9.0, 38.0, 3.0), 35.0);
+        assert_eq!(ControlWidth::Content.place(9.0, 38.0, 3.0), 9.0);
+        assert_eq!(ControlWidth::Fill.place(9.0, 38.0, 29.0), 9.0);
+        // Too narrow to end at `control_end`: never starts inside the
+        // label column.
+        assert_eq!(ControlWidth::ContentEnd.place(9.0, 10.0, 3.0), 9.0);
     }
 
     #[test]
@@ -5181,5 +6046,73 @@ mod tests {
         };
 
         assert_eq!(item.resolved_button_spec(), explicit);
+    }
+}
+
+/// Event parity's assistive-technology leg for [`Form`]: an
+/// [`crate::a11y::A11yAction::Click`] on a form whose focused field is a
+/// toggle flips it with exactly the event a click on that row produces on
+/// the `TuiDriver` leg (`tests/palette_form_event_parity.rs`) and the
+/// binding-host leg (`quadraui-binding-core`'s engine tests).
+#[cfg(test)]
+mod event_parity_tests {
+    use super::*;
+    use crate::types::StyledText;
+
+    fn form() -> Form {
+        Form {
+            id: WidgetId::new("settings"),
+            fields: vec![FormField {
+                id: WidgetId::new("notify"),
+                label: StyledText::plain("Notify"),
+                kind: FieldKind::Toggle { value: false },
+                hint: StyledText::default(),
+                disabled: false,
+                validation: None,
+                label_position: None,
+                label_align: None,
+                label_width: None,
+                tab_index: None,
+                control_width: None,
+                min_control_width: None,
+                row_align: None,
+            }],
+            focused_field: Some(WidgetId::new("notify")),
+            scroll_offset: 0,
+            has_focus: true,
+            label_position: Default::default(),
+            label_align: Default::default(),
+            label_width: None,
+            control_width: Default::default(),
+            min_control_width: None,
+            spacing: Default::default(),
+        }
+    }
+
+    #[test]
+    fn route_widget_action_click_matches_the_toggle_click_parity_event() {
+        let f = form();
+        let id = f.id;
+        let mut tree = crate::frame_tree::FrameTree::new();
+        tree.push(id, crate::Rect::new(2.0, 1.0, 30.0, 10.0), Box::new(f));
+        let mut states = crate::widget_state::WidgetStateStore::new();
+        let ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, false);
+        let events = crate::a11y::route_widget_action(
+            &tree,
+            &mut states,
+            &ctx,
+            id,
+            crate::a11y::A11yAction::Click,
+        );
+        assert_eq!(
+            events,
+            vec![crate::UiEvent::Form(
+                id,
+                FormEvent::ToggleChanged {
+                    id: WidgetId::new("notify"),
+                    value: true
+                }
+            )]
+        );
     }
 }

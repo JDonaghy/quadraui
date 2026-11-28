@@ -8,7 +8,7 @@
 //! grid to scan the way `TuiDriver::screen` does. Recording per-primitive
 //! geometry does not scale to all 37 rasterisers:
 //!
-//! * The rasterisers are free functions (`quadraui::gtk::draw_tree` etc.)
+//! * The rasterisers are free functions (the list painter etc.)
 //!   with no `&mut GtkBackend` to record into, and they are **`pub`** — a
 //!   sink parameter or a changed return type would be a breaking change
 //!   for every path-dep consumer.
@@ -35,12 +35,7 @@
 //! runners leave it off so a live app never allocates a `String` per
 //! painted text run. When enabled, `GtkBackend::enter_frame_scope`
 //! installs a fresh sink for the duration of the frame's paint pass and
-//! drains it into `GtkBackend::painted_text` afterwards. Draining *after*
-//! the frame keeps the pre-existing logical records (whole status-bar
-//! segments, whole data-table cells) ahead of the per-glyph-run records
-//! in the map, so `find_bounds` still resolves those primitives to their
-//! hit-testable label rect rather than to a vertically-centred glyph run
-//! inside it.
+//! drains it into `GtkBackend::painted_text` afterwards.
 
 use gtk4::cairo::Context;
 use gtk4::pango;
@@ -58,8 +53,8 @@ use crate::Rect;
 ///
 /// Bounds are converted with `Context::user_to_device`, so a rasteriser
 /// painting under an active `cr.translate(...)` / `cr.scale(...)` (e.g.
-/// `Backend::draw_activity_bar`, which translates by the bar's origin
-/// before delegating) still records absolute surface coordinates — the
+/// a rasteriser that translates by its own origin before delegating)
+/// still records absolute surface coordinates — the
 /// space `GtkDriver::click` takes.
 pub(crate) fn show_layout(cr: &Context, layout: &pango::Layout) {
     if crate::testing::text_run_sink_active() {
@@ -89,20 +84,17 @@ pub(crate) fn show_layout(cr: &Context, layout: &pango::Layout) {
 mod tests {
     use crate::backend::Backend;
     use crate::gtk::backend::GtkBackend;
-    use crate::gtk::testing::GtkDriver;
-    use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
     use crate::runner::{AppLogic, Reaction};
-    use crate::types::{Color, WidgetId};
-    use crate::{InteractionState, Rect, UiEvent};
+    use crate::types::WidgetId;
+    use crate::{Rect, UiEvent};
     use pangocairo::cairo::{Context, Format, ImageSurface};
 
     const W: i32 = 200;
     const H: i32 = 60;
     const ROW_H: f32 = 20.0;
 
-    /// Two stacked `StatusBar`s — the primitive that records *both* a
-    /// logical label (from `GtkBackend::draw_status_bar`) and a per-glyph-run
-    /// record (from this module). Used to pin the ordering contract.
+    /// Two stacked one-column `DataTable`s whose header titles are the
+    /// needles, each recorded as one glyph run by this module.
     struct StackedBarsApp;
 
     impl AppLogic for StackedBarsApp {
@@ -110,20 +102,36 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             for (i, label) in ["row zero", "row one"].into_iter().enumerate() {
-                backend.draw_status_bar_interactive(
+                let table = crate::DataTable {
+                    selection_mode: Default::default(),
+                    selected_indices: Vec::new(),
+                    id: WidgetId::new(format!("row-{i}")),
+                    columns: vec![crate::Column {
+                        title: label.to_string(),
+                        width: crate::ColumnWidth::Flex(1.0),
+                        align: crate::ColumnAlign::Left,
+                    }],
+                    rows: vec![],
+                    selected_idx: None,
+                    scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    sort: None,
+                    has_focus: false,
+                    show_scrollbar: false,
+                    min_total_width: None,
+                    h_scroll: 0.0,
+                    column_overrides: vec![],
+                    footer: None,
+                    bordered: false,
+                    striped: false,
+                    glyphs: None,
+                };
+                let _ = crate::backend::DrawsPrimitives::draw_dyn(
+                    backend,
                     Rect::new(0.0, i as f32 * ROW_H, W as f32, ROW_H),
-                    &StatusBar {
-                        id: WidgetId::new(format!("row-{i}")),
-                        left_segments: vec![StatusBarSegment {
-                            text: label.to_string(),
-                            fg: Color::rgb(255, 255, 255),
-                            bg: Color::rgb(20, 20, 20),
-                            bold: false,
-                            action_id: None,
-                        }],
-                        right_segments: vec![],
-                    },
-                    &InteractionState::new(),
+                    &table,
+                    &(),
                 );
             }
         }
@@ -150,12 +158,7 @@ mod tests {
         crate::gtk::run::render_frame(&mut backend, &StackedBarsApp, &cr, W, H);
         let with = backend.painted_text_for_test().len();
 
-        // Only the two logical `draw_status_bar` records survive with the
-        // sink off; enabling it adds the frame's glyph runs on top.
-        assert_eq!(
-            without, 2,
-            "with recording off only the trait method's own records should land"
-        );
+        assert_eq!(without, 0, "with recording off nothing should land");
         assert!(
             with > without,
             "enabling recording should add the frame's painted glyph runs \
@@ -163,44 +166,9 @@ mod tests {
         );
     }
 
-    /// Ordering contract: a primitive that records a *logical* label must
-    /// keep winning `find_bounds`, because that rect is the one aligned
-    /// with the primitive's hit regions. The glyph run inside it is
-    /// vertically centred, so resolving to it instead would silently
-    /// change the y a `find`-driven click lands on.
-    #[test]
-    fn logical_records_precede_glyph_runs_in_the_map() {
-        let driver = GtkDriver::new(StackedBarsApp, W, H);
-
-        let row0 = driver.find_bounds("row zero").expect("row zero painted");
-        let row1 = driver.find_bounds("row one").expect("row one painted");
-
-        assert_eq!(
-            row0.y, 0.0,
-            "row 0 should resolve to `draw_status_bar`'s own record at the bar's y"
-        );
-        assert_eq!(
-            row1.y, ROW_H,
-            "row 1 should resolve to its own bar's y, not row 0's"
-        );
-        // Both rows still contribute a glyph run — the same text appears
-        // twice in the map, the logical record first.
-        assert_eq!(
-            driver
-                .painted_texts()
-                .iter()
-                .filter(|t| t.contains("row zero"))
-                .count(),
-            2,
-            "expected one logical record plus one glyph run: {:?}",
-            driver.painted_texts()
-        );
-    }
-
     /// Bounds are recorded in device (surface) space, so a rasteriser
     /// painting under an active transform still reports coordinates
-    /// `GtkDriver::click` can use verbatim. `Backend::draw_activity_bar`
-    /// is the real caller that does this.
+    /// `GtkDriver::click` can use verbatim.
     #[test]
     fn translated_paints_record_absolute_coordinates() {
         let surface = ImageSurface::create(Format::ARgb32, W, H).expect("surface");

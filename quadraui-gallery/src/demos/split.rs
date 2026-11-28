@@ -6,14 +6,30 @@
 //! with both dividers draggable through the shared
 //! `DragTarget::SplitDivider` dispatch path.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, DragState, DragTarget, InteractionState, Reaction, Rect, Split,
-    SplitDirection, SplitHit, SplitTree, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, BackendCaps, Color, DragState, DragTarget, Reaction, Rect, Split, SplitDirection,
+    SplitHit, SplitTree, StatusBar, StatusBarSegment, Style, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("split.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 const DIVIDER_TOLERANCE: f32 = 2.0;
@@ -62,7 +78,7 @@ impl SplitDemo {
     }
 
     fn fill_pane(backend: &mut dyn Backend, bounds: Rect, label: &str, fg: Color, bg: Color) {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         let label_rect = Rect::new(bounds.x, bounds.y, bounds.width, lh.min(bounds.height));
         let bar = StatusBar {
             id: WidgetId::new(format!("gallery:split:label:{label}")),
@@ -75,7 +91,7 @@ impl SplitDemo {
             }],
             right_segments: vec![],
         };
-        let _ = backend.draw_status_bar_interactive(label_rect, &bar, &InteractionState::new());
+        let _ = backend.draw_dyn(label_rect, &bar, &());
     }
 }
 
@@ -101,7 +117,7 @@ impl Demo for SplitDemo {
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         if variant == 0 {
             let split = self.split();
-            let layout = backend.draw_split(area, &split);
+            let layout = backend.draw_primitive(area, &split);
             Self::fill_pane(
                 backend,
                 layout.first_bounds,
@@ -117,7 +133,7 @@ impl Demo for SplitDemo {
                 Color::rgb(100, 60, 60),
             );
         } else {
-            let layout = backend.draw_split_tree(area, &self.tree);
+            let layout = backend.draw_primitive(area, &self.tree);
             let colors = [
                 (Color::rgb(255, 255, 255), Color::rgb(60, 60, 100)),
                 (Color::rgb(255, 255, 255), Color::rgb(60, 100, 60)),
@@ -141,7 +157,7 @@ impl Demo for SplitDemo {
             match event {
                 UiEvent::MouseDown { position, .. } => {
                     let split = self.split();
-                    let layout = backend.split_layout(area, &split);
+                    let layout = backend.layout_primitive(area, &split);
                     if let SplitHit::Divider(_) = layout.hit_test(position.x, position.y) {
                         self.dragging = true;
                     }
@@ -183,7 +199,7 @@ impl Demo for SplitDemo {
         } else {
             match event {
                 UiEvent::MouseDown { position, .. } => {
-                    let layout = backend.split_tree_layout(area, &self.tree);
+                    let layout = backend.layout_primitive(area, &self.tree);
                     if let Some(split_index) = layout.hit_test_divider(*position, DIVIDER_TOLERANCE)
                     {
                         if let Some(div) = layout
@@ -193,10 +209,7 @@ impl Demo for SplitDemo {
                         {
                             self.tree_drag.begin(DragTarget::SplitDivider {
                                 tree: WidgetId::new("gallery:split-tree"),
-                                split_index,
-                                direction: div.direction,
-                                axis_start: div.axis_start,
-                                axis_size: div.axis_size,
+                                divider: *div,
                             });
                         }
                     }

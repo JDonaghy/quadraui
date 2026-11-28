@@ -4,11 +4,12 @@
 //! matches the inset paint, and a focus ring over the same `area` that
 //! never overwrites table content.
 
-use quadraui::tui::{draw_data_table, draw_focus_ring, ratatui_color};
+use quadraui::tui::{draw_focus_ring, ratatui_color, BufferCellSurface};
 use quadraui::{
     Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableHit, Decoration, SortDirection,
     StyledText, Theme, WidgetId,
 };
+use quadraui::{LayoutCtx, PaintEnv, Primitive, Style};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -29,6 +30,8 @@ fn col(title: &str, width: ColumnWidth, align: ColumnAlign) -> Column {
 
 fn make_table() -> DataTable {
     DataTable {
+        selection_mode: Default::default(),
+        selected_indices: Vec::new(),
         id: WidgetId::new("test"),
         columns: vec![
             col("Name", ColumnWidth::Flex(2.0), ColumnAlign::Left),
@@ -41,6 +44,8 @@ fn make_table() -> DataTable {
         ],
         selected_idx: Some(0),
         scroll_offset: 0,
+        items_window: None,
+        scroll_px: None,
         sort: Some((0, SortDirection::Ascending)),
         has_focus: true,
         show_scrollbar: false,
@@ -49,13 +54,28 @@ fn make_table() -> DataTable {
         column_overrides: Vec::new(),
         footer: None,
         bordered: true,
+        striped: false,
+        glyphs: None,
     }
 }
 
 fn paint(table: &DataTable, area: Rect) -> (Buffer, quadraui::DataTableLayout) {
     let mut buf = Buffer::empty(area);
-    let layout = draw_data_table(&mut buf, area, table, &Theme::default(), None);
-    (buf, layout)
+    let rect = quadraui::Rect::new(
+        area.x as f32,
+        area.y as f32,
+        area.width as f32,
+        area.height as f32,
+    );
+    let layout = Primitive::layout(table, &LayoutCtx::new(1.0, 1.0, false), rect);
+    let theme = Theme::default();
+    let style = Style::default();
+    table.paint_cells(
+        &layout,
+        &mut BufferCellSurface::new(&mut buf),
+        &PaintEnv::new(&theme, &style),
+    );
+    (buf, layout.layout)
 }
 
 /// The header and row 0 paint one cell inset from `area`'s top-left; the
@@ -78,7 +98,11 @@ fn bordered_insets_header_and_first_row_away_from_the_top_left_corner() {
 fn focus_ring_over_bordered_table_never_overwrites_content() {
     let area = Rect::new(0, 0, 40, 6);
     let (mut buf, _) = paint(&make_table(), area);
-    draw_focus_ring(&mut buf, area, &Theme::default());
+    draw_focus_ring(
+        &mut quadraui::tui::BufferCellSurface::new(&mut buf),
+        quadraui::Rect::new(0.0, 0.0, 40.0, 6.0),
+        &Theme::default(),
+    );
     assert_eq!(buf[(0, 0)].symbol(), "╭");
     assert_eq!(buf[(1, 1)].symbol(), "N", "ring overwrote the header");
     assert_eq!(buf[(1, 2)].symbol(), "p", "ring overwrote row content");

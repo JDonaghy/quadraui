@@ -1,4 +1,4 @@
-//! `TabGroupController` demo (GTK backend).
+//! `TabGroup` demo (GTK backend).
 //!
 //! Two split panes, each with its own tab bar. Demonstrates tab
 //! switching, closing, new-tab, pane focus, and divider dragging.
@@ -24,6 +24,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::gtk::run(common::TabGroupDemo::new())
 }

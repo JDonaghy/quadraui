@@ -40,9 +40,12 @@ Two subcommands:
      line in the lockfile;
   7. rewrites README.md's Status section (`` `X.Y.x` ``) and
      getting-started dependency snippet (`quadraui = { version = "X.Y"`),
-     and `quadraui/src/lib.rs`'s crate-doc `## Status` section
-     (`` `X.Y.x` ``), to match the new version — the exact strings
-     `tests/readme_truth.rs` cross-checks against `CARGO_PKG_VERSION`;
+     the same snippet in `quadraui/docs/INSTALL.md` and
+     `quadraui/docs/GUIDE.md`, and `quadraui/src/lib.rs`'s crate-doc
+     `## Status` section (`` `X.Y.x` ``), to match the new version — the
+     exact strings `tests/readme_truth.rs` cross-checks against
+     `CARGO_PKG_VERSION` — plus the `cargo generate` starter template's
+     `quadraui` pin (`templates/app/Cargo.toml.liquid`);
   8. assembles every `changelog.d/*.md` fragment into `[Unreleased]`'s own
      body (grouped by `### Kind` heading in Keep-a-Changelog order, sorted
      by issue number within each heading, appended below whatever bullets
@@ -51,20 +54,36 @@ Two subcommands:
      above it;
   9. deletes every fragment file `changelog.d/*.md` (except `README.md`)
      it just assembled;
-  10. commits the five version-string files plus the deleted fragments;
-  11. prints the `git push` and `gh pr create --base develop` commands for
+  10. unconditionally (no flag) bumps `quadraui-binding-core/Cargo.toml`'s
+      `[package] version` and `quadraui-node/package.json`'s `"version"` to
+      the same `X.Y.Z`, but only when each one's own minor doesn't already
+      match `X.Y` — leaving a binding's independent patch number alone
+      otherwise. `BINDING_VERSION_POLICY.md` requires every binding's minor
+      to track the crate's at all times, and `release_decide.py
+      check-binding-versions` enforces it on every `develop` -> `main`
+      promotion regardless of which `prepare` flags produced that
+      promotion's bump commit, so this step is not gated behind `--with-py`.
+      When `quadraui-node/package.json` is bumped this way, its
+      `CHANGELOG.md` is retitled the same as step 8 (no fragments — this
+      package has no `changelog.d/` step) and
+      `quadraui-node/package-lock.json`'s two root `"version"` fields move
+      to the same `X.Y.Z`;
+  11. commits the version-string files plus the deleted fragments;
+  12. prints the `git push` and `gh pr create --base develop` commands for
       a human to run.
 
 `--with-py` additionally releases the `quadraui` PyPI wheel (`quadraui-py`)
 in lockstep, in the same branch/commit: it bumps
 `quadraui-py/pyproject.toml`'s `[project] version` and
-`quadraui-py/Cargo.toml`'s `[package] version` to the same `X.Y.Z`, and the
-lock refresh in step 6 also passes `-p quadraui-py`. It refuses if `X.Y.Z`
-is not greater than the current wheel version (PyPI is append-only — a wheel
-version can never go down). Without the flag the wheel is untouched: the two
-artifacts version independently by design (the binding surface is a
-narrower, slower-moving subset of the crate), so most crate releases do not
-ship a wheel. The wheel's own release trigger is a `py-v<version>` tag, which
+`quadraui-py/Cargo.toml`'s `[package] version` to the same `X.Y.Z`, retitles
+`quadraui-py/CHANGELOG.md` the same way step 8 retitles the root one (no
+fragments), and the lock refresh in step 6 also passes `-p quadraui-py`. It
+refuses if `X.Y.Z` is not greater than the current wheel version (PyPI is
+append-only — a wheel version can never go down). Without the flag the wheel
+is untouched: the two artifacts version independently by design (the binding
+surface is a narrower, slower-moving subset of the crate), so most crate
+releases do not ship a wheel. The wheel's own release trigger is a
+`py-v<version>` tag, which
 `promote` prints (see below) — not this bump PR.
 
 All refusals exit 1 before touching the working tree (step 4 is the first
@@ -83,12 +102,19 @@ the next promotion's merge-base. When `quadraui-py`'s current version has no
 `py-v<version>` tag yet, `promote` also prints the `git tag py-v<version>` +
 `git push` step to run after the promotion merges — the trigger that
 publishes the wheel to PyPI — so one `--with-py` release flows crate and
-wheel through together.
+wheel through together. Independently of that, when `quadraui-node`'s
+current version (`quadraui-node/package.json`) has no `node-v<version>` tag
+yet, `promote` also prints the matching `git tag node-v<version>` + `git
+push` step — the trigger that publishes `@quadraui/node` to npm. The two
+checks are unconditional (no `--with-node` flag): `quadraui-node/package.json`
+always carries a version per `BINDING_VERSION_POLICY.md`, so `promote` can
+always tell whether it is already tagged.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import re
 import subprocess
 import sys
@@ -108,6 +134,17 @@ PRE_1_0_STATUS_RE = re.compile(r"`\d+\.\d+\.x`")
 # leads with, e.g. `quadraui = { version = "0.3"`. Matches
 # `tests/readme_truth.rs`'s `major_minor()`.
 DEPENDENCY_SNIPPET_RE = re.compile(r'(quadraui = \{ version = )"\d+\.\d+"')
+
+# Every file `prepare` rewrites the dependency snippet in, besides
+# README.md: the install and guide docs `tests/readme_truth.rs` also
+# cross-checks against `major_minor()`, and the `cargo generate` starter
+# template, whose `quadraui` pin must match the release's major.minor so a
+# freshly generated app depends on the release it was generated from.
+DEPENDENCY_SNIPPET_PATHS = (
+    "quadraui/docs/INSTALL.md",
+    "quadraui/docs/GUIDE.md",
+    "templates/app/Cargo.toml.liquid",
+)
 
 # -- changelog.d/ fragments (#2419) ------------------------------------
 #
@@ -313,12 +350,72 @@ def set_version_line(text: str, new_version: str, *, label: str) -> str:
     return new_text
 
 
+def read_package_json_version(text: str, *, label: str) -> str:
+    """Return a `package.json` document's top-level `"version"` field.
+
+    Mirrors `scripts/release_decide.py`'s `package_json_version`, but raises
+    `ReleaseError` instead of returning `None` — `promote` has no "report,
+    don't guess" caller to hand a missing/malformed version back to."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ReleaseError(f"{label} is not valid JSON: {exc}") from exc
+    value = data.get("version") if isinstance(data, dict) else None
+    if not isinstance(value, str):
+        raise ReleaseError(f'could not find a string "version" field in {label}')
+    return value
+
+
 def read_package_version(cargo_toml_text: str) -> str:
     return read_version_line(cargo_toml_text, label="quadraui/Cargo.toml")
 
 
 def set_package_version(cargo_toml_text: str, new_version: str) -> str:
     return set_version_line(cargo_toml_text, new_version, label="quadraui/Cargo.toml")
+
+
+def set_package_json_version(text: str, new_version: str, *, label: str) -> str:
+    """Rewrite a `package.json` document's top-level `"version"` field to
+    `new_version` in place, by regex rather than a `json.loads`/`json.dumps`
+    round-trip -- so every other field (key order, indentation) is left
+    byte-for-byte untouched. Mirrors `set_version_line`'s TOML counterpart;
+    pairs with `read_package_json_version` above."""
+    pattern = re.compile(r'("version"\s*:\s*)"[^"]*"')
+    new_text, count = pattern.subn(rf'\1"{new_version}"', text, count=1)
+    if count != 1:
+        raise ReleaseError(f'could not find a "version" field in {label}')
+    return new_text
+
+
+PACKAGE_LOCK_ROOT_VERSION_RE = re.compile(
+    r'("name":\s*"@quadraui/node",\n\s*"version":\s*)"[^"]*"'
+)
+
+
+def set_package_lock_root_version(text: str, new_version: str, *, label: str) -> str:
+    """Rewrite `quadraui-node/package-lock.json`'s two root-level
+    `"version"` fields -- the top-level lockfile version and its matching
+    `packages[""]` entry, each immediately following a `"name":
+    "@quadraui/node"` line -- to `new_version`. Matched by that preceding
+    `"name"` line rather than position, so none of the lockfile's many
+    other, unrelated `"version"` fields (one per resolved dependency) are
+    ever touched.
+    """
+    new_text, count = PACKAGE_LOCK_ROOT_VERSION_RE.subn(
+        rf'\1"{new_version}"', text
+    )
+    if count != 2:
+        raise ReleaseError(
+            f'expected exactly two root "version" fields in {label}, found {count}'
+        )
+    return new_text
+
+
+def minor_pair(version: str) -> tuple[int, int]:
+    """`(major, minor)` of an `X.Y.Z` version string -- what
+    `BINDING_VERSION_POLICY.md`'s minor-tracking comparison is keyed on."""
+    major, minor, _ = parse_version(version)
+    return (major, minor)
 
 
 def pre_1_0_status_string(version: str) -> str:
@@ -350,8 +447,8 @@ def set_pre_1_0_status_string(text: str, version: str, *, label: str) -> str:
 
 
 def set_dependency_snippet_version(text: str, version: str, *, label: str) -> str:
-    """Rewrite README.md's `quadraui = { version = "X.Y"` getting-started
-    snippet to match `version`."""
+    """Rewrite every `quadraui = { version = "X.Y"` dependency snippet in
+    `text` to match `version`."""
     new_text, count = DEPENDENCY_SNIPPET_RE.subn(
         rf'\1"{published_dependency_version(version)}"', text
     )
@@ -523,12 +620,19 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     lib_rs_path = repo_dir / "quadraui" / "src" / "lib.rs"
     py_pyproject_path = repo_dir / "quadraui-py" / "pyproject.toml"
     py_cargo_toml_path = repo_dir / "quadraui-py" / "Cargo.toml"
+    py_changelog_path = repo_dir / "quadraui-py" / "CHANGELOG.md"
+    binding_core_cargo_toml_path = repo_dir / "quadraui-binding-core" / "Cargo.toml"
+    node_package_json_path = repo_dir / "quadraui-node" / "package.json"
+    node_changelog_path = repo_dir / "quadraui-node" / "CHANGELOG.md"
+    node_package_lock_path = repo_dir / "quadraui-node" / "package-lock.json"
 
     try:
         if not git_is_clean(repo_dir):
             raise ReleaseError(
                 "working tree is dirty; commit or stash before running `prepare`"
             )
+
+        date = args.date or datetime.date.today().isoformat()
 
         target = parse_version(args.version)
         cargo_toml_text = cargo_toml_path.read_text(encoding="utf-8")
@@ -622,7 +726,82 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 ),
                 encoding="utf-8",
             )
+            if py_changelog_path.exists():
+                py_changelog_path.write_text(
+                    retitle_changelog(
+                        py_changelog_path.read_text(encoding="utf-8"),
+                        args.version,
+                        date,
+                    ),
+                    encoding="utf-8",
+                )
             lock_packages = ("quadraui", "quadraui-py")
+
+        # Unconditional (no flag gates this, unlike quadraui-py above):
+        # BINDING_VERSION_POLICY.md requires every binding's minor to track
+        # the crate's at all times, not just on a release that also ships
+        # that binding, and `release_decide.py check-binding-versions`
+        # enforces it on every `develop` -> `main` promotion regardless of
+        # which `prepare` flags produced that promotion's bump commit. Only
+        # touch a binding manifest whose minor actually needs to move —
+        # leave it alone (and its independent patch number) when its minor
+        # already matches the crate's new minor. Skip a manifest that
+        # doesn't exist in this checkout (mirrors `cmd_promote`'s own
+        # `.exists()` guards for the same two files).
+        target_minor = minor_pair(args.version)
+
+        bump_binding_core = False
+        if binding_core_cargo_toml_path.exists():
+            binding_core_text = binding_core_cargo_toml_path.read_text(encoding="utf-8")
+            binding_core_current = read_version_line(
+                binding_core_text, label="quadraui-binding-core/Cargo.toml"
+            )
+            bump_binding_core = minor_pair(binding_core_current) != target_minor
+            if bump_binding_core:
+                binding_core_cargo_toml_path.write_text(
+                    set_version_line(
+                        binding_core_text,
+                        args.version,
+                        label="quadraui-binding-core/Cargo.toml",
+                    ),
+                    encoding="utf-8",
+                )
+                lock_packages = (*lock_packages, "quadraui-binding-core")
+
+        bump_node = False
+        if node_package_json_path.exists():
+            node_package_json_text = node_package_json_path.read_text(encoding="utf-8")
+            node_current = read_package_json_version(
+                node_package_json_text, label="quadraui-node/package.json"
+            )
+            bump_node = minor_pair(node_current) != target_minor
+            if bump_node:
+                node_package_json_path.write_text(
+                    set_package_json_version(
+                        node_package_json_text,
+                        args.version,
+                        label="quadraui-node/package.json",
+                    ),
+                    encoding="utf-8",
+                )
+                if node_changelog_path.exists():
+                    node_changelog_path.write_text(
+                        retitle_changelog(
+                            node_changelog_path.read_text(encoding="utf-8"),
+                            args.version,
+                            date,
+                        ),
+                        encoding="utf-8",
+                    )
+                if node_package_lock_path.exists():
+                    node_package_lock_path.write_text(
+                        set_package_lock_root_version(
+                            node_package_lock_path.read_text(encoding="utf-8"),
+                            args.version,
+                            label="quadraui-node/package-lock.json",
+                        ),
+                        encoding="utf-8",
+                    )
 
         refresh_lock(repo_dir, lock_packages)
         verify_lock_diff_is_version_lines_only(repo_dir)
@@ -636,13 +815,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         )
         readme_path.write_text(readme_text, encoding="utf-8")
 
+        for rel_path in DEPENDENCY_SNIPPET_PATHS:
+            snippet_path = repo_dir / rel_path
+            snippet_path.write_text(
+                set_dependency_snippet_version(
+                    snippet_path.read_text(encoding="utf-8"),
+                    args.version,
+                    label=rel_path,
+                ),
+                encoding="utf-8",
+            )
+
         lib_rs_text = lib_rs_path.read_text(encoding="utf-8")
         lib_rs_text = set_pre_1_0_status_string(
             lib_rs_text, args.version, label="quadraui/src/lib.rs's crate doc"
         )
         lib_rs_path.write_text(lib_rs_text, encoding="utf-8")
 
-        date = args.date or datetime.date.today().isoformat()
         fragment_triples = [
             (issue, kind, content) for issue, kind, content, _path in fragments
         ]
@@ -663,12 +852,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "quadraui/Cargo.toml",
             "Cargo.lock",
             "README.md",
+            *DEPENDENCY_SNIPPET_PATHS,
             "quadraui/src/lib.rs",
             "CHANGELOG.md",
             *fragment_rel_paths,
         ]
         if args.with_py:
             paths_to_add += ["quadraui-py/pyproject.toml", "quadraui-py/Cargo.toml"]
+            if py_changelog_path.exists():
+                paths_to_add.append("quadraui-py/CHANGELOG.md")
+        if bump_binding_core:
+            paths_to_add.append("quadraui-binding-core/Cargo.toml")
+        if bump_node:
+            paths_to_add.append("quadraui-node/package.json")
+            if node_changelog_path.exists():
+                paths_to_add.append("quadraui-node/CHANGELOG.md")
+            if node_package_lock_path.exists():
+                paths_to_add.append("quadraui-node/package-lock.json")
         run_git(["add", *paths_to_add], repo_dir)
 
         commit_subject = (
@@ -707,6 +907,20 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             f"\nThis release also bumps quadraui-py to {args.version}. After the "
             f"develop -> main promotion merges, `promote` will print the "
             f"`py-v{args.version}` tag step that publishes the wheel to PyPI."
+        )
+    bumped_bindings = [
+        name
+        for name, bumped in (
+            ("quadraui-binding-core/Cargo.toml", bump_binding_core),
+            ("quadraui-node/package.json", bump_node),
+        )
+        if bumped
+    ]
+    if bumped_bindings:
+        print(
+            f"\nAlso bumped {' and '.join(bumped_bindings)} to {args.version} to "
+            "keep their minor in step with the crate's, per "
+            "quadraui/docs/decisions/BINDING_VERSION_POLICY.md."
         )
     return 0
 
@@ -765,6 +979,37 @@ def cmd_promote(args: argparse.Namespace) -> int:
             print(
                 f"\nThe {tag} push triggers `quadraui-py-release.yml`, which asserts "
                 "the tag matches quadraui-py/pyproject.toml before building."
+            )
+
+    # npm lockstep, unconditional (no flag gates it): if quadraui-node's
+    # current version has no `node-v<version>` tag yet, this promotion also
+    # carries an unreleased npm package — print the tag step that
+    # `quadraui-node-release.yml` fires on.
+    node_package_json_path = repo_dir / "quadraui-node" / "package.json"
+    if node_package_json_path.exists():
+        try:
+            node_version = read_package_json_version(
+                node_package_json_path.read_text(encoding="utf-8"),
+                label="quadraui-node/package.json",
+            )
+        except ReleaseError as exc:
+            print(f"::error::{exc}", file=sys.stderr)
+            return 1
+        tag = f"node-v{node_version}"
+        existing_tag = run_git(["tag", "-l", tag], repo_dir).stdout.strip()
+        if not existing_tag:
+            print(
+                f"\nquadraui-node is at {node_version} with no {tag} tag yet, so "
+                "this promotion also carries an unpublished npm package. After "
+                "the promotion merges to `main`, publish it to npm:\n"
+            )
+            print("  git fetch origin main")
+            print(f"  git tag {tag} origin/main")
+            print(f"  git push origin {tag}")
+            print(
+                f"\nThe {tag} push triggers `quadraui-node-release.yml`, which "
+                "asserts the tag matches quadraui-node/package.json before "
+                "building."
             )
     return 0
 

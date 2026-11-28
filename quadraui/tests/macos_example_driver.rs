@@ -188,7 +188,7 @@ fn appshell_demo_renders_shell_chrome_via_driver_with_shell() {
 
 /// `Tab` focuses the activity bar, `j` `j` moves the keyboard cursor down
 /// two items (explorer → search → git), and `Enter` activates the
-/// selection — switching the *real* `AppShell` panel, visible as the
+/// selection — switching the *real* `ShellView` panel, visible as the
 /// sidebar header flipping from "EXPLORER" to "SOURCE CONTROL".
 ///
 /// This is the acceptance criterion that the macOS test path and the live
@@ -254,7 +254,7 @@ fn appshell_demo_tab_focus_then_jj_enter_switches_panel() {
     );
 }
 
-/// `ctx.shell_mut()` reaches the real `AppShell` instance `ShellAdapter`
+/// `ctx.shell_mut()` reaches the real `ShellView` instance `ShellAdapter`
 /// renders, so `Ctrl+B` hides/shows the sidebar `driver_with_shell` actually
 /// painted — not a shadow copy. Mirrors `tests/tui_example_driver.rs` /
 /// `tests/gtk_example_driver.rs`'s `appshell_demo_ctrl_b_toggles_the_real_rendered_sidebar`.
@@ -272,7 +272,7 @@ fn appshell_demo_ctrl_b_toggles_the_real_rendered_sidebar() {
     assert_eq!(
         reaction,
         Reaction::Redraw,
-        "Ctrl+B toggling the real AppShell must redraw"
+        "Ctrl+B toggling the real ShellView must redraw"
     );
     assert!(
         driver.find_bounds("(sidebar content here)").is_none(),
@@ -420,8 +420,8 @@ fn data_table_divider_before_last_column_resizes_in_drag_direction() {
 
 // ─── MinimapApp / ImageApp: macOS must degrade, not panic ──────────────────
 //
-// `MacBackend::draw_minimap`/`draw_image` now have real implementations
-// on macOS. `MacDriver::new` paints the first frame immediately (same as every
+// The minimap and the image paint real pixels on macOS through their
+// widget contracts. `MacDriver::new` paints the first frame immediately (same as every
 // other constructor in this file), so constructing either driver below
 // demonstrates these backends no longer panic on macOS — the exact inverse of
 // the four-backend promise these fixtures already prove on TUI/GTK
@@ -431,7 +431,7 @@ fn data_table_divider_before_last_column_resizes_in_drag_direction() {
 const MINIMAP_W: u32 = 800;
 const MINIMAP_H: u32 = 300;
 
-/// `draw_minimap` is called every frame `MinimapApp::render` runs; this
+/// The minimap paints every frame `MinimapApp::render` runs; this
 /// proves that keeps working (and keeps scrolling) on macOS. The minimap
 /// track has a real Core Graphics/Core Text rasteriser.
 #[test]
@@ -454,7 +454,7 @@ fn minimap_app_renders_every_frame_without_panicking_and_scrolls() {
 const IMAGE_W: u32 = 400;
 const IMAGE_H: u32 = 200;
 
-/// `draw_image` decodes the demo's real `quadra_logo.png` asset and
+/// The image decodes the demo's real `quadra_logo.png` asset and
 /// paints it via Core Graphics/ImageIO on macOS — no longer the only
 /// backend that could paint nothing for `ImageApp`'s logo. The menu bar
 /// beside the icon still routes clicks correctly, proving the real paint
@@ -506,19 +506,19 @@ fn image_app_logo_paints_and_menu_click_routing_still_works() {
 
 // ─── TabIconsDemo: the CoreText icon-width pass ───────────────────────────
 //
-// The macOS half of icon-width handling. `MacBackend::draw_tab_bar_icons`
-// processes the sidecar for decorated tabs, so glyphs paint and labels shift
-// correctly. The pixel-level paint↔hit round trip lives in
-// `src/macos/tab_bar.rs`'s `#[cfg(test)]` block; this file covers the same
-// behaviour through the example an operator actually runs.
+// The macOS half of icon-width handling. The tab strip's shared pixel
+// painter processes the `TabBar::icons` sidecar for decorated tabs, so
+// glyphs paint and labels shift correctly. The pixel-level paint↔hit
+// round trip lives in `src/primitives/tab_bar.rs`'s `#[cfg(test)]`
+// block; this file covers the same behaviour through the example an
+// operator actually runs.
 
 const TAB_ICONS_W: u32 = 640;
 const TAB_ICONS_H: u32 = 120;
 
-/// Mirrors the private `macos::tab_bar::TAB_ICON_GAP` (and GTK's
-/// `TAB_ICON_GAP`, deliberately the same value) — duplicated here on
-/// purpose so a backend that quietly changes its gap has to come and
-/// change this cross-backend parity number too.
+/// Mirrors `primitives::layout_metrics::pixel::TAB_ICON_GAP` —
+/// duplicated here on purpose so a change to the shared gap has to come
+/// and change this cross-backend parity number too.
 const TAB_ICON_GAP_PT: f32 = 6.0;
 
 #[test]
@@ -583,11 +583,11 @@ fn tab_icons_demo_toggling_the_sidecar_shifts_labels_by_the_reservation() {
     );
 }
 
-/// A click on the *trailing* end of a decorated tab — past where an
-/// icon-blind layout would have put that tab's slot — still routes to the
-/// tab the user saw. Three upstream icon reservations have pushed tab 2's
-/// slot right, so a rasteriser that painted glyphs without widening the
-/// slots would leave tab 0 active.
+/// A click on the *trailing* end of a decorated tab's slot — past its
+/// close button, in the tab-outer-gap padding before the next tab would
+/// start — still routes to the tab the user saw. Three upstream icon
+/// reservations have pushed tab 2's slot right, so a rasteriser that
+/// painted glyphs without widening the slots would leave tab 0 active.
 #[test]
 fn tab_icons_demo_click_past_a_decorated_tab_label_activates_that_tab() {
     let mut driver = MacDriver::new(TabIconsDemo::new(), TAB_ICONS_W, TAB_ICONS_H);
@@ -614,12 +614,13 @@ fn tab_icons_demo_click_past_a_decorated_tab_label_activates_that_tab() {
         "tab 0 starts active and tab 2 inactive, so their fills differ",
     );
 
-    // Just past the label's trailing edge — the close-glyph end of tab 2's
-    // slot, derived from painted geometry rather than hardcoded.
-    driver.click(
-        readme.x + readme.width + 4.0,
-        readme.y + readme.height / 2.0,
-    );
+    // Past tab 2's close box but still inside its slot — the tab's own
+    // trailing padding, derived from painted geometry (not a hardcoded
+    // offset from the label) so it stays correct however wide the icon
+    // reservation or close hit region is.
+    let (x, y) = tab_icons_initial_slot_tail(&driver, 2);
+    driver.click(x, y);
+    tab_icons_move_off_bar(&mut driver);
 
     let main_after = bg_at(&driver, &main);
     let readme_after = bg_at(&driver, &readme);
@@ -631,6 +632,30 @@ fn tab_icons_demo_click_past_a_decorated_tab_label_activates_that_tab() {
 }
 
 #[test]
+fn tab_icons_demo_hovering_an_inactive_tab_tints_it_until_the_pointer_leaves() {
+    let mut driver = MacDriver::new(TabIconsDemo::new(), TAB_ICONS_W, TAB_ICONS_H);
+    let readme = driver
+        .find_bounds("README.md")
+        .expect("tab 2's label should paint");
+    let bg = |d: &MacDriver<TabIconsDemo>| {
+        d.pixel(
+            (readme.x - TAB_ICON_GAP_PT / 2.0) as u32,
+            (readme.y + readme.height / 2.0) as u32,
+        )
+    };
+    let resting = bg(&driver);
+
+    driver.mouse_move(
+        readme.x + readme.width / 2.0,
+        readme.y + readme.height / 2.0,
+    );
+    assert_ne!(bg(&driver), resting, "a hovered tab paints its hover tint");
+
+    tab_icons_move_off_bar(&mut driver);
+    assert_eq!(bg(&driver), resting, "moving off restores the resting fill");
+}
+
+#[test]
 fn tab_icons_demo_pressing_q_exits() {
     let mut driver = MacDriver::new(TabIconsDemo::new(), TAB_ICONS_W, TAB_ICONS_H);
     assert!(!driver.exited());
@@ -638,17 +663,21 @@ fn tab_icons_demo_pressing_q_exits() {
     assert!(driver.exited(), "'q' should make the demo exit");
 }
 
-/// Close-glyph center for tab `tab_idx` in `TabIconsDemo`'s initial
-/// layout (all three `tab_icons_demo::LABELS` open, tab 0 active).
-/// `MacDriver` has no `tab_close_center` helper of its own (unlike
-/// `TuiDriver`/`GtkDriver`, which cache a `TabBarLayout` per paint), so
-/// this resolves the same geometry `TabIconsDemo::handle` does: build the
-/// identical `TabBar` + icon sidecar and run them through
-/// `Backend::tab_bar_layout_icons`, the no-paint twin of the call
-/// `TabIconsDemo::render` paints with. `rect.x` is `0.0`, so the returned
-/// bounds are already in the surface coordinates `MacDriver::click` takes.
-#[allow(deprecated)] // `Backend::tab_bar_layout_icons` returns `TabBarHits`
-fn tab_icons_initial_close_center(driver: &MacDriver<TabIconsDemo>, tab_idx: usize) -> (f32, f32) {
+/// [`crate::TabBarHits`] for `TabIconsDemo`'s initial layout (all three
+/// `tab_icons_demo::LABELS` open, tab 0 active). `MacDriver` has no
+/// `tab_close_center` helper of its own (unlike `TuiDriver`/`GtkDriver`,
+/// which cache a `TabBarLayout` per paint), so this resolves the same
+/// geometry `TabIconsDemo::handle` does: build the identical `TabBar` +
+/// icon sidecar and run them through
+/// `DrawsPrimitives::layout_primitive`, the no-paint twin of the
+/// `draw_dyn` call `TabIconsDemo::render` paints with, narrowed to the
+/// legacy span shape by `backend::tab_bar_hits_from_layout`. `rect.x` is
+/// `0.0`, so the returned bounds are already in the surface coordinates
+/// `MacDriver::click` takes. Shared by
+/// [`tab_icons_initial_close_center`] and [`tab_icons_initial_slot_tail`],
+/// which each read a different span out of the same hits.
+#[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
+fn tab_icons_initial_hits(driver: &MacDriver<TabIconsDemo>) -> quadraui::TabBarHits {
     let viewport = driver.backend().viewport();
     let lh = driver.backend().line_height();
     let bar = quadraui::TabBar {
@@ -667,15 +696,57 @@ fn tab_icons_initial_close_center(driver: &MacDriver<TabIconsDemo>, tab_idx: usi
         active_accent: None,
         show_tab_close: true,
         compact: false,
+        icons: TabIconsDemo::new().icons(),
+        ..Default::default()
     };
-    let icons = TabIconsDemo::new().icons();
-    let hits = driver.backend().tab_bar_layout_icons(
+    let strip = quadraui::DrawsPrimitives::layout_primitive(
+        driver.backend(),
         quadraui::Rect::new(0.0, 0.0, viewport.width, lh),
         &bar,
-        &icons,
     );
+    quadraui::backend::tab_bar_hits_from_layout(&strip.layout, &bar)
+}
+
+/// Close-glyph center for tab `tab_idx` in `TabIconsDemo`'s initial
+/// layout — see [`tab_icons_initial_hits`].
+#[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
+fn tab_icons_initial_close_center(driver: &MacDriver<TabIconsDemo>, tab_idx: usize) -> (f32, f32) {
+    let lh = driver.backend().line_height();
+    let hits = tab_icons_initial_hits(driver);
     let (start, end) = hits.close_bounds[tab_idx].expect("every tab in this demo is closable");
     (((start + end) / 2.0) as f32, lh / 2.0)
+}
+
+/// A point inside tab `tab_idx`'s painted slot that is past its close
+/// hit region — the tab's own trailing padding, flush against the next
+/// tab's leading edge (or the bar's own right edge, for the last tab) —
+/// for [`TabIconsDemo`]'s initial layout. See [`tab_icons_initial_hits`].
+#[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
+/// Releases the button and moves the pointer below the tab bar, so a tab
+/// that a click left (or slid) under the pointer paints its resting
+/// colour rather than pressed or hovered. `click` only presses.
+fn tab_icons_move_off_bar(driver: &mut MacDriver<TabIconsDemo>) {
+    let (x, y) = (1.0, TAB_ICONS_H as f32 - 1.0);
+    driver.mouse_up(x, y);
+    driver.mouse_move(x, y);
+}
+
+fn tab_icons_initial_slot_tail(driver: &MacDriver<TabIconsDemo>, tab_idx: usize) -> (f32, f32) {
+    let lh = driver.backend().line_height();
+    let hits = tab_icons_initial_hits(driver);
+    let (_, slot_end) = hits.slot_positions[tab_idx];
+    let close_end = hits.close_bounds[tab_idx]
+        .expect("every tab in this demo is closable")
+        .1;
+    assert!(
+        close_end < slot_end,
+        "tab {tab_idx}'s slot must have trailing padding past its close \
+         region for this point to exist (close ends {close_end}, slot ends {slot_end})",
+    );
+    (
+        (((close_end + slot_end) / 2.0).clamp(close_end, slot_end)) as f32,
+        lh / 2.0,
+    )
 }
 
 #[test]
@@ -712,6 +783,7 @@ fn tab_icons_demo_closing_the_active_tab_activates_the_next_one() {
 
     let (x, y) = tab_icons_initial_close_center(&driver, 0);
     driver.click(x, y);
+    tab_icons_move_off_bar(&mut driver);
     assert!(
         driver.find_bounds("main.rs").is_none(),
         "closing the active tab should remove it: {:?}",
@@ -770,6 +842,7 @@ fn tab_icons_demo_closing_a_middle_active_tab_activates_its_right_neighbour() {
     // tab 1's close-glyph center correctly here.
     let (x, y) = tab_icons_initial_close_center(&driver, 1);
     driver.click(x, y);
+    tab_icons_move_off_bar(&mut driver);
     assert!(
         driver.find_bounds("Cargo.toml").is_none(),
         "closing tab 1 should remove it: {:?}",
@@ -873,12 +946,10 @@ fn tab_icons_demo_closing_the_last_active_tab_activates_its_left_neighbour() {
     );
 }
 
-// ─── flex-layout packing stays identical on macOS ──────────────────────────
+// ─── 1D packing on macOS ───────────────────────────────────────────────────
 //
-// `AppShell`, `Form` and `Toolbar` each route their 1D position arithmetic
-// through `crate::flex::pack_1d` when the `layout` feature is enabled, and
-// through the original hand-rolled arithmetic when it is not. The three
-// tests below are the macOS twins of `tests/tui_example_driver.rs`'s
+// `ShellView`, `Form` and `Toolbar` each pack their items along one axis.
+// The three tests below are the macOS twins of `tests/tui_example_driver.rs`'s
 // `toolbar_items_pack_left_to_right_in_one_row` /
 // `appshell_chrome_bands_carve_left_to_right` /
 // `form_fields_stack_and_group_items_pack` — same fixtures, same packing
@@ -886,7 +957,7 @@ fn tab_icons_demo_closing_the_last_active_tab_activates_its_left_neighbour() {
 // character-grid `screen()` string, since `MacDriver` has no grid to scan:
 // there is no `row_containing`/divider-column-scan equivalent here, and
 // activity-bar icons paint as Nerd-Font glyphs (not the ASCII `E`/`S`/`G`
-// fallback TUI's test keys off), so the AppShell band check below is
+// fallback TUI's test keys off), so the ShellView band check below is
 // `find_bounds` on painted *text* chrome only (sidebar header, main-area
 // hint), not the activity bar itself.
 
@@ -974,47 +1045,61 @@ fn appshell_chrome_bands_carve_left_to_right() {
 fn form_fields_stack_and_group_items_pack() {
     let driver = MacDriver::new(FormGroupsApp::new(), 700, 400);
     let line_height = driver.backend().line_height();
-    // `Form` rows are `(line_height * 1.4).round()` tall
-    // (`layout_metrics::form_row_height`), not `line_height` itself —
-    // every `FormField` (including `ToggleGroup`/`ButtonRow`) measures
-    // exactly one row of this height
-    // (`form_field_measure_height_is_one_row_for_every_field_kind`).
-    let row_h = quadraui::primitives::layout_metrics::form_row_height(line_height as f64);
+    // Most `Form` rows are `(line_height * 1.4).round()` tall
+    // (`layout_metrics::form_row_height`), not `line_height` itself.
+    let row_h = quadraui::primitives::layout_metrics::form_row_height(line_height as f64) as f32;
+    // A single-line `TextInput`/`PasswordInput` row is the exception: it
+    // floors at `Style::control_height + 4.0`, so the stroked input box
+    // the macOS rasteriser paints (the row inset by 2px top and bottom)
+    // reaches the full `control_height` every other control is sized
+    // against — the same floor `FieldKind::Button` rows carry.
+    let input_row_h = (quadraui::Style::default().control_height + 4.0).max(row_h);
 
     // Each field's top edge is the running sum of the row heights above
-    // it. The fixture's five fields are: "search" (label "Find"),
-    // "toggles" (`ToggleGroup`, no label), "replace" (label "Replace"),
-    // "buttons" (`ButtonRow`, no label — one of its buttons is itself
-    // labelled "Replace"), "scope" (label "Scope"). So the row carrying
-    // the "Replace" label sits two rows below "Find" (skipping
-    // "toggles"), and "Scope" sits two rows below that (skipping
-    // "buttons").
+    // it. The fixture's five fields are: "search" (label "Find",
+    // `TextInput`), "toggles" (`ToggleGroup`, no label), "replace"
+    // (label "Replace", `TextInput`), "buttons" (`ButtonRow`, no label —
+    // one of its buttons is itself labelled "Replace"), "scope" (label
+    // "Scope", `Toolbar`). Top-down, that stacks rows of `input_row_h`,
+    // `row_h`, `input_row_h`, `row_h`, `row_h`.
+    //
+    // A row paints its label and control text vertically centred in its
+    // own height, so the row's top edge is recoverable from the painted
+    // text as `text.y - (row_height - text.height) / 2` — independent of
+    // the font's actual text height, which cancels. Compared with a
+    // tolerance rather than `assert_eq!`: centring halves a fractional
+    // row height, so adding that offset and subtracting it again costs a
+    // few ULPs of `f32`. The geometric claim is the exact row stack, at
+    // point precision.
     //
     // The "replace" field's `TextInput` is empty, so it paints its
     // placeholder `"Replace…"` (with the ellipsis glyph) in the same row
     // as the "Replace" label — unlike the bare label text, this needle
     // can't collide with the "Replace"/"Replace All" buttons painted
     // later in the "buttons" row, which don't share that glyph.
-    let [(_, find_y, _), (_, replace_y, _), (_, scope_y, _)] =
-        mac_bounds_of(&driver, &["Find", "Replace…", "Scope"])[..]
-    else {
-        unreachable!("mac_bounds_of returns one entry per needle")
+    let row_top = |needle: &str, row_height: f32| {
+        let b = driver
+            .find_bounds(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not painted: {:?}", driver.painted_texts()));
+        b.y - (row_height - b.height) / 2.0
     };
-    // Compared with a tolerance rather than `assert_eq!`: every row
-    // centres its text vertically by a fractional offset
-    // `(row_h - text_h) / 2`, and adding that offset to a two-row
-    // baseline before subtracting it again costs a few ULPs of `f32`.
-    // The geometric claim is "exactly two rows", at point precision.
-    let two_rows = 2.0 * row_h as f32;
+    let find_top = row_top("Find", input_row_h);
+    let replace_top = row_top("Replace…", input_row_h);
+    let scope_top = row_top("Scope", row_h);
     assert!(
-        (replace_y - find_y - two_rows).abs() < 0.01,
-        "Replace field stacks two rows below Find, skipping the toggles row \
-         (find_y={find_y}, replace_y={replace_y}, row_h={row_h})"
+        find_top.abs() < 0.01,
+        "the first field starts at the top of the form area (find_top={find_top})"
     );
     assert!(
-        (scope_y - replace_y - two_rows).abs() < 0.01,
-        "Scope field stacks two rows below Replace, skipping the buttons row \
-         (replace_y={replace_y}, scope_y={scope_y}, row_h={row_h})"
+        (replace_top - (input_row_h + row_h)).abs() < 0.01,
+        "Replace field stacks below Find plus the toggles row \
+         (replace_top={replace_top}, input_row_h={input_row_h}, row_h={row_h})"
+    );
+    assert!(
+        (scope_top - (2.0 * input_row_h + 2.0 * row_h)).abs() < 0.01,
+        "Scope field stacks below both input rows plus the toggles and \
+         buttons rows (scope_top={scope_top}, input_row_h={input_row_h}, \
+         row_h={row_h})"
     );
 
     // The other half of `Form`'s packing: items *inside* one field pack
@@ -1182,7 +1267,7 @@ fn canvas_demo_escape_exits() {
 // ─── CanvasShapesApp: the Canvas v2 op set — real macOS rendering ──────────
 //
 // `tests/tui_example_driver.rs`'s `canvas_shapes_demo_*` tests already prove
-// the whole `Backend::draw_canvas` round trip reaches the screen for the new
+// the whole `draw_primitive` round trip reaches the screen for the new
 // op set generically (every op degrades to TUI's braille grid), and
 // `tests/gtk_example_driver.rs` proves it on GTK's real rasteriser. These
 // check *real* pixel colour and glyph runs on macOS — `impl PaintSurface for
@@ -1536,7 +1621,7 @@ fn canvas_shapes_demo_escape_exits() {
 // Neither shipped Canvas example uses a translucent `Color` (every op uses
 // `Color::rgb`, always `a: 255`), so asserting against them alone would
 // never exercise alpha blending. This probe draws two overlapping
-// opaque/translucent `DrawOp::Rect`s through one `Backend::draw_canvas` call
+// opaque/translucent `DrawOp::Rect`s through one `draw_primitive` call
 // and checks the overlap is a genuine blend of the two.
 
 const ALPHA_PROBE_BASE: quadraui::Color = quadraui::Color::rgb(20, 20, 200);
@@ -1551,6 +1636,8 @@ impl quadraui::AppLogic for CanvasAlphaProbe {
         let rect = quadraui::Rect::new(0.0, 0.0, 60.0, 60.0);
         let canvas = quadraui::Canvas {
             id: quadraui::WidgetId::new("probe:canvas-alpha"),
+            regions: vec![],
+            focusable: false,
             ops: vec![
                 quadraui::DrawOp::Rect {
                     rect: quadraui::Rect::new(0.0, 0.0, 60.0, 60.0),
@@ -1562,7 +1649,7 @@ impl quadraui::AppLogic for CanvasAlphaProbe {
                 },
             ],
         };
-        let _ = backend.draw_canvas(rect, &canvas);
+        let _ = quadraui::DrawsPrimitives::draw_primitive(backend, rect, &canvas);
     }
 
     fn handle(&mut self, _event: quadraui::UiEvent, _backend: &mut dyn Backend) -> Reaction {

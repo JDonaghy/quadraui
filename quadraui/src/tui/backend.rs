@@ -47,34 +47,57 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::backend::{activity_bar_hits, tab_bar_hits_from_layout, ColorDepth};
+use crate::backend::{ColorDepth, Screenshot, ScreenshotRun};
 use crate::dispatch::TextRegion;
 use crate::testing::ZoneRec;
 use crate::{
-    Accelerator, AcceleratorId, ActivityBar, Backend, Color, CommandLine, DragState, Form,
-    ListView, MenuBar, ModalStack, Palette, PlatformServices, Point, Rect as QRect, Split,
-    StatusBar, TabBar, TabBarLayout, TabChrome, TabFrame, Terminal as TerminalPrim,
-    TerminalCellSize, TextDisplay, TreeView, UiEvent, Viewport, WidgetId,
+    Accelerator, AcceleratorId, Backend, DragState, ModalStack, PlatformServices, Point,
+    Rect as QRect, TerminalCellSize, UiEvent, Viewport, WidgetId,
 };
-// `KeyBinding`/`DragTarget`/`AcceleratorScope` are only referenced by
-// `#[cfg(test)]` code below — `route_pointer` absorbed
-// `apply_dispatch`'s own `DragTarget::TextSelection` match, and
-// `register_accelerator`/`match_keypress` moved their `AcceleratorScope`
-// check into `BackendCore` — so this file's non-test code no
-// longer names either type directly. Gate the import so a non-test
-// build doesn't flag it as unused.
+// `KeyBinding`/`DragTarget`/`AcceleratorScope` and the `TabBar` family are
+// only referenced by `#[cfg(test)]` code below: `route_pointer` absorbs
+// `apply_dispatch`'s own `DragTarget::TextSelection` match,
+// `register_accelerator`/`match_keypress` keep their `AcceleratorScope`
+// check in `BackendCore`, and a tab strip paints through the `TabBar`
+// widget contract rather than a method on this backend — so this file's
+// non-test code names none of them directly. Gate the import so a
+// non-test build doesn't flag it as unused.
 #[cfg(test)]
-use crate::{AcceleratorScope, DragTarget, KeyBinding};
+use crate::{AcceleratorScope, DragTarget, KeyBinding, TabBar};
 use ratatui::layout::Rect;
 use ratatui::Frame;
 
 use super::services::TuiPlatformServices;
-use super::text::display_width;
+use super::text::{char_cell_width, display_width};
 
-/// Minimum gap (in cells) between left and right status-bar halves
-/// before priority drop kicks in. Mirrors `crate::gtk::status_bar`'s
-/// `MIN_GAP_PX = 16.0`. Irrelevant for bars without right segments.
-const MIN_GAP_CELLS: f32 = 2.0;
+/// Frames a Kitty-graphics id may go untouched before
+/// [`TuiBackend::end_frame`] expires and deletes it. `1` — not a
+/// multi-frame grace period — because `begin_frame` already ages every
+/// entry before this frame's image paints get a chance to
+/// [`crate::tui::kitty_graphics::IdRegistry::touch`] it back to `0`: an
+/// id still untouched by the time `end_frame` runs genuinely didn't
+/// paint this frame (its image scrolled out of the layout, or the
+/// layout stopped including it), so there is nothing to wait for.
+#[cfg(feature = "tui-images")]
+const KITTY_IMAGE_EXPIRE_IDLE_FRAMES: u32 = 1;
+
+/// Kitty-protocol-graphics-with-Unicode-placeholders capability, returned
+/// by [`TuiBackend::kitty_graphics`]. `Some` only on a terminal this crate
+/// has confirmed — by live protocol probe, environment heuristic, or the
+/// `QUADRAUI_TUI_GRAPHICS=kitty` override — supports the protocol *and*
+/// whose per-cell pixel size could be resolved; see `super::caps`'s
+/// module doc ("Kitty graphics protocol" section) for the full detection
+/// story. This type only reports what a later rasteriser is safe to
+/// attempt — nothing in this crate emits a real Kitty graphics escape
+/// sequence yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KittyGraphics {
+    /// The pixel `(width, height)` of one terminal cell — needed to
+    /// convert a primitive's cell-based placement into the pixel offsets
+    /// the Kitty graphics protocol's placement commands expect.
+    pub cell_px: (u16, u16),
+}
 
 /// TUI backend implementing [`crate::Backend`].
 ///
@@ -138,6 +161,19 @@ pub struct TuiBackend {
     /// [`crate::tui::testing::TuiDriver::inventory`] to populate
     /// [`crate::testing::FrameInventory::zones`].
     zones: Vec<ZoneRec>,
+    /// Cell rects a rasteriser filled with non-text content this frame —
+    /// e.g. a Kitty graphics placeholder cell whose foreground colour
+    /// encodes an image id rather than a real glyph colour. Registered via
+    /// [`Self::register_opaque_rect`]; cleared at the start of each frame
+    /// by [`Self::begin_frame`], same lifecycle as `zones`/`text_regions`.
+    /// [`Self::apply_selection_highlight`] skips these cells instead of
+    /// inverting their fg/bg, and instead of copying their raw symbols
+    /// into the selection text substitutes each rect's `fallback_text`
+    /// (if any) once per contiguous run.
+    /// [`crate::tui::testing::TuiDriver::row_cells`] reports them as blank
+    /// so `find`/`inventory`'s text-run scan treats them as a gap rather
+    /// than matching on placeholder codepoints.
+    opaque_rects: Vec<OpaqueRect>,
     /// Text extracted from the last rendered buffer for the active
     /// selection. Populated by `apply_selection_highlight` (which has
     /// access to the live buffer inside `terminal.draw`). After the
@@ -146,53 +182,12 @@ pub struct TuiBackend {
     /// caching here is the only reliable way to get the text.
     cached_selection_text: String,
     /// `WidgetId` of the `ActivityBar` that declared `is_keyboard_focused`
-    /// during the most recent render pass. Set by `draw_activity_bar`;
-    /// cleared at the start of each frame by `begin_frame` (same lifecycle
+    /// during the most recent render pass. Set by `end_frame` from the
+    /// painted-widget record; cleared at the start of each frame by `begin_frame` (same lifecycle
     /// as `text_regions`). When `Some`, `apply_dispatch` converts incoming
     /// `KeyPressed` events to `UiEvent::ActivityBar(id, KeyPressed { … })`
     /// so app logic receives activity-bar keys through a typed channel.
     focused_activity_bar: Option<WidgetId>,
-    /// Screen-space `(x, y)` for `Frame::set_cursor_position`, cached from
-    /// the most recent [`Backend::draw_editor`] call **that reported a
-    /// `Some` position** this frame.
-    ///
-    /// `draw_editor` only has access to the ratatui buffer, not the `Frame`
-    /// itself (see [`Self::current_frame_mut`]'s note on why trait methods
-    /// can't reach `Frame::set_cursor_position` directly), so it stashes
-    /// the position here. [`super::run::render_frame`] takes it via
-    /// [`Self::take_last_cursor_position`] after the render closure returns
-    /// and applies it to the real `Frame`, mirroring how
-    /// `apply_selection_highlight` bridges buffer-only paint to a
-    /// frame-level side effect.
-    ///
-    /// Cleared at the start of every frame by [`Self::begin_frame`] (same
-    /// lifecycle as `text_regions`) so a frame that doesn't paint an editor
-    /// doesn't inherit a stale cursor position from the previous one. Within
-    /// a frame, the `draw_editor` call site only overwrites this on a
-    /// `Some` result — a frame can call `draw_editor` once
-    /// per window (e.g. a split), and only the active window ever reports
-    /// `Some`; an inactive window's later, cursor-less call must not
-    /// clobber an active window's `Some` recorded earlier in the same
-    /// frame regardless of paint order.
-    last_cursor_position: Option<(u16, u16)>,
-    /// `(bar rect, resolved layout)` from the most recent `draw_tab_bar`
-    /// call, per tab-bar `WidgetId`. Cleared at the start of every frame
-    /// by [`Self::begin_frame`] (same lifecycle as `zones`) so a tab bar
-    /// that stops painting doesn't leave a stale entry that would resolve
-    /// a tab no longer on screen.
-    ///
-    /// `TabBarLayout`'s own `visible_tabs`/`close_bounds` rects are
-    /// bar-relative (origin at the bar's own top-left) — the same
-    /// convention `crate::tui::draw_tab_bar` paints with (it adds
-    /// `area.x`/`area.y` itself). [`Self::cached_tab_bar_layout`] hands
-    /// back the paired rect so callers can shift into absolute
-    /// screen-space coordinates. Read by
-    /// [`crate::tui::testing::TuiDriver::tab_center`] /
-    /// [`crate::tui::testing::TuiDriver::tab_close_center`]
-    /// — every tab paints the same close glyph, so `find` can't
-    /// disambiguate tab 3's target from tab 0's the way it can for
-    /// uniquely-labeled text.
-    tab_bar_layouts: HashMap<WidgetId, (QRect, TabBarLayout)>,
     /// Colour fidelity this backend's rasterisers should quantise to —
     /// see [`crate::backend::ColorDepth`]. Detected from the process
     /// environment (`COLORTERM`/`TERM`) at construction time via
@@ -264,12 +259,47 @@ pub struct TuiBackend {
     /// cell's `underline_color` back to `Reset` each frame, instead of
     /// leaving behind the colour ConPTY misparses as blink/faint.
     underline_color_supported: bool,
-    /// Single owner of keyboard focus — see
-    /// [`crate::focus`]'s module doc. Mutated only by the shared
-    /// Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]
-    /// via [`crate::runtime::PreprocessBackend::focus_manager_mut`];
-    /// read elsewhere via [`Backend::focus_manager`].
-    focus: crate::focus::FocusManager,
+    /// Whether this session's terminal has confirmed Kitty-protocol
+    /// graphics-with-Unicode-placeholders support — the boolean half of
+    /// [`Self::kitty_graphics`]'s state, paired with the
+    /// `kitty_graphics_cell_px` field below. Seeded from
+    /// [`super::caps::detect_kitty_graphics`]'s cheap environment
+    /// heuristic at construction time, then overwritten by
+    /// [`super::run::run`] via [`Self::set_kitty_graphics_supported`]
+    /// once it has [`super::caps::probe_kitty_graphics`]'s live answer
+    /// (or the `QUADRAUI_TUI_GRAPHICS` override) — same two-stage shape
+    /// as [`Self::kitty_keyboard`]. Deliberately **not** folded into
+    /// [`crate::backend::BackendCaps`]: native backends always rasterise
+    /// regardless, so there is nothing there for this TUI-only,
+    /// runtime-detected fact to add — see `super::caps`'s module doc.
+    kitty_graphics_supported: bool,
+    /// This session's measured terminal-cell pixel size for Kitty
+    /// graphics placement, independent of the `kitty_graphics_supported`
+    /// flag above — `None` until [`super::run::run`] resolves a real
+    /// reading (`TIOCGWINSZ`, falling back to a live `CSI 16 t` query)
+    /// via [`Self::set_kitty_graphics_cell_px`], and again on every raw
+    /// `WindowResized` event, before debouncing (a font-size change
+    /// invalidates it the same way it invalidates
+    /// [`Self::cell_pixel_size`]).
+    /// [`Self::kitty_graphics`] treats a `None` here as "unsupported"
+    /// regardless of the flag above — there is no correct way to place a
+    /// graphic without knowing the cell's pixel size.
+    kitty_graphics_cell_px: Option<(u16, u16)>,
+    /// The image caches every frame's [`Self::cell_surface`] paints
+    /// through — the Kitty tier's decode cache, id registry and queued
+    /// transmit/placement/delete bytes, and the half-block tier's decode
+    /// cache. See [`super::cell_surface::ImageGraphicsState`]'s doc.
+    /// Absent on a bare `tui` build (no `tui-images`, no decoder to cache
+    /// anything from).
+    #[cfg(feature = "tui-images")]
+    image_graphics: super::cell_surface::ImageGraphicsState,
+    /// Single owner of keyboard focus — see [`crate::focus`]'s module
+    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
+    /// and by the shared Tab/Shift+Tab intercept in
+    /// [`crate::runtime::preprocess_event`] via
+    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
+    /// elsewhere via [`Backend::focus_tree`].
+    focus_tree: crate::focus::FocusTree,
     /// Thread-safe inbox for [`crate::UiEvent::User`] payloads (issue
     /// #831) — see [`crate::runtime::UserEventQueue`]'s doc. [`Self::waker`]
     /// clones this `Arc` into the closure it hands out; [`Self::poll_events`]/
@@ -318,36 +348,69 @@ pub struct TuiBackend {
     /// [`Self::input_gone`]'s doc and the `stdin_hung_up` guard (below in
     /// this file) for the full rationale.
     input_gone: bool,
-    /// Row-pitch strategy [`Backend::draw_minimap`]/[`Backend::minimap_layout`]
-    /// resolve from, set via [`Backend::set_minimap_sizing`]. `None` (the
-    /// default) means "use this rasteriser's own hardcoded default" —
-    /// `crate::tui::tui_minimap_layout`'s `FixedPitch(1.0)`
-    /// (`#[doc(hidden)]`, so not linked here) — so a host
-    /// that never calls the setter sees byte-for-byte the same layout and
-    /// paint as before this field existed.
-    minimap_sizing: Option<crate::primitives::minimap::MinimapSizing>,
-    /// Column count reserved between the editor's text area and its
-    /// vertical scrollbar, set via
-    /// [`Backend::set_editor_right_reserve_w`]. `None` (the default)
-    /// reserves nothing — [`Self::draw_editor`]/[`Backend::editor_layout`]
-    /// paint and hit-test exactly as before this field existed. The
-    /// setter quantises to a whole cell at set-time (one TUI cell is one
-    /// pixel unit here, so this is a no-op for already-integral input),
-    /// which is what keeps this value's two readers in agreement:
-    /// [`Backend::editor_layout`]'s default body folds the raw `f32` in
-    /// directly, while `crate::tui::draw_editor_with_reserve`
-    /// (`#[doc(hidden)]`, so not linked here) takes a
-    /// `u16` and would otherwise round independently (and possibly
-    /// differently, for a non-integral input) from what `editor_layout`
-    /// saw.
-    editor_right_reserve_w: Option<f32>,
     /// Active [`Backend::push_clip`]/[`Backend::pop_clip`] stack — see
     /// [`Self::push_clip`]'s doc for how each frame's snapshot lets
     /// `pop_clip` roll back anything painted outside the narrowed clip.
     /// Cleared at the start of every frame by [`Self::begin_frame`] (same
     /// lifecycle as `zones`): an unbalanced push from a previous frame
     /// must never narrow the next one's painting.
-    clip_stack: Vec<super::canvas::TuiClipFrame>,
+    clip_stack: Vec<super::cell_surface::TuiClipFrame>,
+    /// Opt-in retention of the frame this backend last painted, handed
+    /// out by [`Backend::frame_capture`] and read by
+    /// [`Backend::last_frame`]. Disabled and empty by default, so a live
+    /// runner that never opts in never pays for the clone
+    /// [`crate::frame::ScreenLayout::draw`] would otherwise build. See
+    /// `crate::frame`'s module doc, "Live-frame capture for
+    /// accessibility".
+    frame_capture: crate::frame::FrameCapture,
+    /// Opt-in retention of the cell grid this backend last painted, handed
+    /// out by [`Backend::screenshot`] — the text counterpart of
+    /// `frame_capture` above, read back by `quadraui::control`'s
+    /// `screenshot` tool. Same opt-in gate: built in
+    /// [`Self::enter_frame_scope`] only while `frame_capture.is_enabled()`,
+    /// so a runner that never opts into live-frame capture never pays for
+    /// this clone either.
+    last_screenshot: Option<Screenshot>,
+    /// Scratch slot for the wrapper [`Self::cell_surface`] hands back, so
+    /// that `&mut dyn CellSurface` borrows from `self` instead of a local.
+    /// Its buffer pointer is live only inside [`Self::enter_frame_scope`].
+    cell_surface_scratch: Option<super::cell_surface::TuiCellSurface>,
+    /// `(x, y, shape)` from the most recent [`crate::CellSurface::set_cursor`]
+    /// call on the surface [`Self::cell_surface`] hands out this frame.
+    ///
+    /// [`Self::cell_surface`] passes `&mut self.last_cell_surface_cursor`
+    /// into [`super::cell_surface::TuiCellSurface::over`] as its write-back
+    /// sink: a widget painting into the buffer cannot reach the `Frame`
+    /// (see [`Self::current_frame_mut`]), so the caret it places is
+    /// applied afterwards. [`Self::take_last_cell_surface_cursor`] consumes it
+    /// once per frame in [`super::run::paint_frame`], which applies the
+    /// position via `Frame::set_cursor_position` and the shape via a
+    /// DECSCUSR write, then [`Self::begin_frame`] clears it so a frame that
+    /// never calls `set_cursor` doesn't inherit a stale value.
+    last_cell_surface_cursor: Option<(u16, u16, crate::CursorShape)>,
+    /// The hardware caret shape last written to the terminal, so a caret a
+    /// widget places every frame rewrites the shape only when it changes.
+    hardware_caret_shape: Option<crate::CursorShape>,
+}
+
+/// One cell rect registered via [`TuiBackend::register_opaque_rect`] —
+/// see that method's doc and the `opaque_rects` field's doc on
+/// [`TuiBackend`] for the post-paint passes that consult it.
+#[derive(Debug, Clone)]
+struct OpaqueRect {
+    /// Copied into the selection-text cache once per contiguous run over
+    /// this rect when a selection spans it. `None` contributes nothing —
+    /// the rect is simply absent from copied text, same as a gap.
+    fallback_text: Option<String>,
+    /// Each covered cell's `symbol()` at registration time, keyed by
+    /// `(col, row)`. A later paint (a menu, toast, or dialog opened on top
+    /// of this rect in the same frame) overwrites some of these cells in
+    /// the live buffer before any post-paint pass runs; comparing the live
+    /// buffer back against this stamp — not just testing cell membership
+    /// against a static rect — is what lets that overlay's cells behave
+    /// as ordinary text without this rect ever being re-asserted or
+    /// shrunk. See [`TuiBackend::opaque_rect_index_at`].
+    cell_stamps: HashMap<(u16, u16), String>,
 }
 
 impl TuiBackend {
@@ -371,24 +434,30 @@ impl TuiBackend {
             double_click: super::events::DoubleClickDetector::new(),
             double_click_folding: true,
             zones: Vec::new(),
+            opaque_rects: Vec::new(),
             cached_selection_text: String::new(),
             focused_activity_bar: None,
-            last_cursor_position: None,
-            tab_bar_layouts: HashMap::new(),
             color_depth: super::caps::detect_color_depth(),
             kitty_keyboard: super::caps::detect_kitty_keyboard(),
             mouse_enabled: true,
             sgr_pixel_mouse: super::caps::detect_sgr_pixel_mouse(),
             cell_pixel_size: TerminalCellSize::new(1.0, 1.0),
             underline_color_supported: super::caps::detect_underline_color_support(),
-            focus: crate::focus::FocusManager::new(),
+            kitty_graphics_supported: super::caps::detect_kitty_graphics(),
+            kitty_graphics_cell_px: None,
+            #[cfg(feature = "tui-images")]
+            image_graphics: super::cell_surface::ImageGraphicsState::new(),
+            focus_tree: crate::focus::FocusTree::new(),
             user_events: crate::runtime::UserEventQueue::new(),
             frame_scheduler: crate::runtime::FrameScheduler::new(),
             full_repaint_requested: false,
             input_gone: false,
-            minimap_sizing: None,
-            editor_right_reserve_w: None,
             clip_stack: Vec::new(),
+            frame_capture: crate::frame::FrameCapture::default(),
+            last_screenshot: None,
+            cell_surface_scratch: None,
+            last_cell_surface_cursor: None,
+            hardware_caret_shape: None,
         }
     }
 
@@ -586,6 +655,40 @@ impl TuiBackend {
         self.cell_pixel_size = size;
     }
 
+    /// The Kitty-protocol-graphics-with-Unicode-placeholders capability
+    /// this session's terminal has — `Some` only once both the support
+    /// flag [`Self::set_kitty_graphics_supported`] sets and the cell size
+    /// [`Self::set_kitty_graphics_cell_px`] sets agree; see
+    /// [`KittyGraphics`]'s doc and `super::caps`'s module doc ("Kitty
+    /// graphics protocol" section) for the detection story this combines.
+    pub fn kitty_graphics(&self) -> Option<KittyGraphics> {
+        if !self.kitty_graphics_supported {
+            return None;
+        }
+        self.kitty_graphics_cell_px
+            .map(|cell_px| KittyGraphics { cell_px })
+    }
+
+    /// Override the Kitty-graphics-support flag — see
+    /// [`Self::kitty_graphics`]. [`super::run::run`] calls this once at
+    /// startup with [`super::caps::probe_kitty_graphics`]'s live answer
+    /// (or the `QUADRAUI_TUI_GRAPHICS` override), overwriting the
+    /// environment-only guess [`Self::new`] seeded it with. Also the hook
+    /// a test uses to pin the value without a real terminal.
+    pub fn set_kitty_graphics_supported(&mut self, supported: bool) {
+        self.kitty_graphics_supported = supported;
+    }
+
+    /// Override the measured Kitty-graphics cell pixel size — see
+    /// [`Self::kitty_graphics`]. [`super::run::run`] calls this once at
+    /// startup and again on every raw `WindowResized` event, before
+    /// debouncing, mirroring [`Self::set_cell_pixel_size`]'s own resize
+    /// handling. Also the hook a test uses to exercise the capability
+    /// without a real terminal.
+    pub fn set_kitty_graphics_cell_px(&mut self, cell_px: Option<(u16, u16)>) {
+        self.kitty_graphics_cell_px = cell_px;
+    }
+
     /// Whether this session's terminal correctly renders SGR 58
     /// (`underline_color`) — see [`Self::set_underline_color_supported`]
     /// and `super::caps`'s module doc.
@@ -610,8 +713,8 @@ impl TuiBackend {
     /// Runs once per frame, over the whole buffer, from
     /// [`super::run::paint_frame`] right after every rasteriser for the
     /// frame has painted — not threaded as a parameter through
-    /// `draw_tab_bar`/`draw_editor`/`draw_terminal` (the three call
-    /// sites that currently set `underline_color`). A
+    /// the tab strip/the editor/the terminal cell painter (the three
+    /// call sites that set `underline_color`). A
     /// single per-frame sweep here can't miss a call site a
     /// future primitive adds, costs nothing beyond one extra `bool`
     /// branch per cell on the common (`true`) case, and is exactly what
@@ -645,6 +748,17 @@ impl TuiBackend {
     ///      the inner call would overwrite the pointer with the
     ///      same `&mut` (already aliased) which Rust's borrow-checker
     ///      forbids at the caller side.
+    ///
+    /// Also where [`Backend::screenshot`]'s capture happens, gated behind
+    /// the same [`crate::frame::FrameCapture::is_enabled`] opt-in as
+    /// [`Backend::last_frame`]: once `f` has painted, this reads `frame`'s
+    /// buffer back into `self.last_screenshot` before clearing the
+    /// pointer. That is strictly *before* `tui::run::paint_frame`'s
+    /// post-render passes over the same buffer (selection highlight, the
+    /// focus ring) — both run directly against `frame.buffer_mut()` after
+    /// this call returns, so a screenshot taken immediately after an
+    /// `act`/`key` never shows either overlay, only the content
+    /// `AppLogic::render` itself painted.
     pub fn enter_frame_scope<R>(
         &mut self,
         frame: &mut Frame<'_>,
@@ -654,7 +768,71 @@ impl TuiBackend {
         let prev = self.current_frame_ptr.replace(ptr);
         let result = f(self);
         self.current_frame_ptr.set(prev);
+        if self.frame_capture.is_enabled() {
+            self.last_screenshot = Some(self.capture_screenshot(frame.buffer_mut()));
+        }
         result
+    }
+
+    /// Build a [`Screenshot::Text`] from `buf` — the same row/cell walk
+    /// [`crate::tui::testing::TuiDriver::screen`]/`style_at` do, folded
+    /// into one pass that also run-length-encodes same-styled cells into
+    /// [`ScreenshotRun`]s. An [`Self::is_opaque_cell`] cell (a Kitty
+    /// graphics placeholder) contributes a blank space with no style,
+    /// same as `screen()`'s treatment, so a screenshot never leaks a raw
+    /// placeholder codepoint or claims a style for content that isn't
+    /// really text.
+    fn capture_screenshot(&self, buf: &ratatui::buffer::Buffer) -> Screenshot {
+        let area = buf.area;
+        let mut rows = Vec::with_capacity(area.height as usize);
+        let mut spans = Vec::with_capacity(area.height as usize);
+        for y in area.top()..area.bottom() {
+            let mut row_text = String::new();
+            let mut row_spans: Vec<ScreenshotRun> = Vec::new();
+            let mut x = area.left();
+            while x < area.right() {
+                let cell = &buf[(x, y)];
+                let symbol = cell.symbol();
+                let ch = symbol.chars().next().unwrap_or(' ');
+                let opaque = self.is_opaque_cell(buf, x, y);
+                let (text, fg, bg, bold, italic, underline) = if opaque {
+                    (" ".to_string(), None, None, false, false, false)
+                } else {
+                    (
+                        symbol.to_string(),
+                        ratatui_color_to_string(cell.fg),
+                        ratatui_color_to_string(cell.bg),
+                        cell.modifier.contains(ratatui::style::Modifier::BOLD),
+                        cell.modifier.contains(ratatui::style::Modifier::ITALIC),
+                        cell.modifier.contains(ratatui::style::Modifier::UNDERLINED),
+                    )
+                };
+                row_text.push_str(&text);
+                let same_style = row_spans.last().is_some_and(|last: &ScreenshotRun| {
+                    last.fg == fg
+                        && last.bg == bg
+                        && last.bold == bold
+                        && last.italic == italic
+                        && last.underline == underline
+                });
+                if same_style {
+                    row_spans.last_mut().unwrap().text.push_str(&text);
+                } else {
+                    row_spans.push(ScreenshotRun {
+                        text,
+                        fg,
+                        bg,
+                        bold,
+                        italic,
+                        underline,
+                    });
+                }
+                x += char_cell_width(ch).max(1);
+            }
+            rows.push(row_text);
+            spans.push(row_spans);
+        }
+        Screenshot::Text { rows, spans }
     }
 
     /// Get the current frame inside [`Self::enter_frame_scope`], or
@@ -675,7 +853,12 @@ impl TuiBackend {
             // The `'static` lifetime here is a fiction — the borrow
             // is actually scoped to the enclosing
             // `enter_frame_scope` call. Methods using this never let
-            // the borrow escape past their own return.
+            // the borrow escape past their own return, with one
+            // exception: `Self::cell_surface` derives a raw `*mut Buffer`
+            // from it and stores that pointer on `self` — see
+            // `super::cell_surface::TuiCellSurface`'s own doc for why that
+            // is still sound (the pointer's validity window matches this
+            // one exactly, it is just type-erased, not lifetime-extended).
             Some(unsafe { &mut *(ptr as *mut Frame<'static>) })
         }
     }
@@ -689,9 +872,8 @@ impl TuiBackend {
 
     /// Update the cached quadraui style. Call once per frame from
     /// `paint`, before any `backend.draw_*` calls. Subsequent
-    /// `draw_*` invocations consume the stored style — currently only
-    /// [`Self::draw_palette`] reads it, via
-    /// [`crate::Style::backdrop_opacity`].
+    /// `draw_*` invocations and widget-contract paints consume the stored
+    /// style (a palette reads [`crate::Style::backdrop_opacity`] from it).
     pub fn set_current_style(&mut self, style: crate::Style) {
         self.current_style = style;
     }
@@ -704,16 +886,104 @@ impl TuiBackend {
         &self.zones
     }
 
-    /// The `(bar rect, resolved layout)` cached from the most recent
-    /// `draw_tab_bar` call for tab bar `id` this frame, or `None` if that
-    /// bar didn't paint this frame. See [`Self::tab_bar_layouts`]'s docs
-    /// for the coordinate-space contract. Read by
-    /// [`crate::tui::testing::TuiDriver::tab_center`] /
-    /// [`crate::tui::testing::TuiDriver::tab_close_center`].
-    pub(crate) fn cached_tab_bar_layout(&self, id: &WidgetId) -> Option<(QRect, &TabBarLayout)> {
-        self.tab_bar_layouts
-            .get(id)
-            .map(|(rect, layout)| (*rect, layout))
+    /// Register `bounds` as painted with non-text content this frame —
+    /// e.g. a Kitty graphics placeholder cell whose foreground colour
+    /// encodes an image id rather than a real glyph colour, so a rasteriser
+    /// that paints such a cell calls this instead of (or in addition to)
+    /// [`Self::register_zone`]. `buf` is the same buffer the rasteriser
+    /// just painted `bounds` into — this snapshots each covered cell's
+    /// `symbol()` so a later paint over part of this rect, in the same
+    /// frame, can be told apart from the still-unpainted-over rest (see
+    /// [`Self::opaque_rect_index_at`]).
+    ///
+    /// Also registers `id`/`bounds` as a zone (same as a direct
+    /// [`Self::register_zone`] call) so
+    /// [`crate::tui::testing::TuiDriver::inventory`] reports the rect as a
+    /// [`ZoneRec`] rather than as a [`crate::testing::TextRun`] — a caller
+    /// never needs both calls.
+    ///
+    /// `fallback_text`, when given, is copied into the selection-text
+    /// cache once per contiguous run over this rect when an active
+    /// selection spans it (see [`Self::apply_selection_highlight`]); `None`
+    /// means the rect contributes nothing to copied text, same as a gap.
+    ///
+    /// Cleared at the start of every frame by [`Self::begin_frame`], same
+    /// lifecycle as `zones`/`text_regions`.
+    ///
+    /// Called by [`Backend::register_zone`] for an image the cell surface
+    /// painted with real pixels this frame.
+    #[cfg_attr(not(feature = "tui-images"), allow(dead_code))]
+    pub(crate) fn register_opaque_rect(
+        &mut self,
+        id: WidgetId,
+        bounds: QRect,
+        buf: &ratatui::buffer::Buffer,
+        fallback_text: Option<String>,
+    ) {
+        self.register_zone(id, bounds);
+        let area = buf.area;
+        let x0 = (bounds.x.max(0.0) as u16).max(area.x);
+        let y0 = (bounds.y.max(0.0) as u16).max(area.y);
+        let x1 = ((bounds.x + bounds.width).max(0.0) as u16).min(area.x + area.width);
+        let y1 = ((bounds.y + bounds.height).max(0.0) as u16).min(area.y + area.height);
+        let mut cell_stamps = HashMap::new();
+        for row in y0..y1 {
+            for col in x0..x1 {
+                cell_stamps.insert((col, row), buf[(col, row)].symbol().to_string());
+            }
+        }
+        self.opaque_rects.push(OpaqueRect {
+            fallback_text,
+            cell_stamps,
+        });
+    }
+
+    /// Index into `self.opaque_rects` of the rect (if any) still covering
+    /// cell `(col, row)` in the live buffer `buf`. A cell only counts as
+    /// still-opaque when `buf`'s current `symbol()` there matches the
+    /// stamp [`Self::register_opaque_rect`] captured — the moment a later
+    /// paint (a menu, toast, or dialog opened on top in the same frame)
+    /// overwrites that cell, the stamp no longer matches and this cell
+    /// reads back as ordinary text, with no need for the overlay to
+    /// re-register or shrink this rect itself.
+    fn opaque_rect_index_at(
+        &self,
+        buf: &ratatui::buffer::Buffer,
+        col: u16,
+        row: u16,
+    ) -> Option<usize> {
+        self.opaque_rects.iter().position(|r| {
+            r.cell_stamps
+                .get(&(col, row))
+                .is_some_and(|stamp| buf[(col, row)].symbol() == stamp.as_str())
+        })
+    }
+
+    /// True if cell `(col, row)` is still covered by an opaque rect in the
+    /// live buffer `buf` — see [`Self::opaque_rect_index_at`]. Read by
+    /// [`crate::tui::testing::TuiDriver::row_cells`] so the headless
+    /// driver's text-run/needle scan treats these cells as a blank gap
+    /// instead of matching on whatever filler content was painted there.
+    pub(crate) fn is_opaque_cell(&self, buf: &ratatui::buffer::Buffer, col: u16, row: u16) -> bool {
+        self.opaque_rect_index_at(buf, col, row).is_some()
+    }
+
+    /// Drain this frame's queued Kitty-graphics transmit/placement/
+    /// delete escape bytes (see [`super::cell_surface::KittyImageState::pending_writes`]).
+    /// Called by [`super::run::flush_kitty_graphics_writes`] right after
+    /// `terminal.draw` returns — raw APC bytes can't go through
+    /// `ratatui::buffer::Buffer`'s cell grid, so they're queued here
+    /// during painting and written to the real terminal separately.
+    /// Always empty on a build without the `tui-images` feature.
+    pub(crate) fn take_pending_kitty_graphics_writes(&mut self) -> Vec<u8> {
+        #[cfg(feature = "tui-images")]
+        {
+            std::mem::take(&mut self.image_graphics.kitty.pending_writes)
+        }
+        #[cfg(not(feature = "tui-images"))]
+        {
+            Vec::new()
+        }
     }
 
     // ── Text selection ─────────────────────────────────────────────────────
@@ -806,8 +1076,7 @@ impl TuiBackend {
         rect: QRect,
     ) {
         let theme = self.current_theme;
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::draw_focus_ring(buf, area, &theme);
+        crate::tui::draw_focus_ring(&mut crate::tui::BufferCellSurface::new(buf), rect, &theme);
         self.register_zone(WidgetId::new("chrome:focus-ring"), rect);
     }
 
@@ -841,15 +1110,37 @@ impl TuiBackend {
         // `text_selection_line_range` reports cell-space columns as f32;
         // TUI cells are always whole units, so round-trip
         // through `u16` for buffer indexing.
+        //
+        // A cell inside a registered `opaque_rects` entry (see that
+        // field's doc) never contributes its raw `symbol()` — that would
+        // copy a Kitty placeholder codepoint plus its image-id-encoding
+        // diacritics into the clipboard. `last_opaque` tracks the most
+        // recently emitted rect within this row so a contiguous run over
+        // one rect contributes its `fallback_text` once, not once per
+        // cell.
         let mut lines: Vec<String> = Vec::with_capacity(ranges.len());
         for &(row, col_start, col_end) in &ranges {
             if row >= area.y + area.height {
                 continue;
             }
             let mut line = String::new();
+            let mut last_opaque: Option<usize> = None;
             for col in (col_start as u16)..(col_end as u16) {
                 if col < area.x + area.width {
-                    line.push_str(buf[(col, row)].symbol());
+                    match self.opaque_rect_index_at(buf, col, row) {
+                        Some(idx) => {
+                            if last_opaque != Some(idx) {
+                                if let Some(text) = &self.opaque_rects[idx].fallback_text {
+                                    line.push_str(text);
+                                }
+                                last_opaque = Some(idx);
+                            }
+                        }
+                        None => {
+                            last_opaque = None;
+                            line.push_str(buf[(col, row)].symbol());
+                        }
+                    }
                 }
             }
             let trimmed = line.trim_end_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -857,10 +1148,15 @@ impl TuiBackend {
         }
         self.cached_selection_text = lines.join("\n");
 
-        // Now invert cells for the highlight.
+        // Now invert cells for the highlight — skipping opaque cells so a
+        // Kitty placeholder's foreground (which encodes an image id, not a
+        // real colour) is never swapped into the background and back.
         for (row, col_start, col_end) in ranges {
             for col in (col_start as u16)..(col_end as u16) {
-                if col < area.x + area.width && row < area.y + area.height {
+                if col < area.x + area.width
+                    && row < area.y + area.height
+                    && !self.is_opaque_cell(buf, col, row)
+                {
                     let cell = &mut buf[(col, row)];
                     let fg = cell.fg;
                     let bg = cell.bg;
@@ -879,18 +1175,47 @@ impl TuiBackend {
         self.cached_selection_text.clone()
     }
 
-    /// Take the editor cursor position cached by the most recent
-    /// [`Backend::draw_editor`] call this frame, leaving `None` behind.
+    /// Take the `(x, y, shape)` cached by the most recent
+    /// [`crate::CellSurface::set_cursor`] call this frame, leaving `None`
+    /// behind.
     ///
-    /// Called by [`super::run::render_frame`] once per frame, after the
-    /// render closure returns but still inside `terminal.draw(|frame| …)`,
-    /// so it can apply `frame.set_cursor_position(pos)` — the only place
-    /// with access to the real `Frame`. "Take" (not a plain
-    /// getter) because the value is frame-scoped: [`Self::begin_frame`]
-    /// clears it again before the next `draw_editor` call, so nothing relies
-    /// on the value surviving past this one read.
-    pub(crate) fn take_last_cursor_position(&mut self) -> Option<(u16, u16)> {
-        self.last_cursor_position.take()
+    /// Called by [`super::run::paint_frame`] once per frame. "Take", not a
+    /// plain getter, because the value is frame-scoped: cleared again by [`Self::begin_frame`] before the next
+    /// `set_cursor` call, so nothing relies on it surviving past this read.
+    pub(crate) fn take_last_cell_surface_cursor(
+        &mut self,
+    ) -> Option<(u16, u16, crate::CursorShape)> {
+        self.last_cell_surface_cursor.take()
+    }
+
+    /// Apply the `(x, y, shape)` [`Self::take_last_cell_surface_cursor`]
+    /// returns, if any: moves the terminal cursor via
+    /// `frame.set_cursor_position` and, when the shape differs from the
+    /// last one written, steers its hardware shape via the same best-effort
+    /// DECSCUSR write [`Backend::set_caret_shape`] uses. A no-op when
+    /// nothing called [`crate::CellSurface::set_cursor`] this frame.
+    pub(crate) fn apply_last_cell_surface_cursor(&mut self, frame: &mut Frame<'_>) {
+        let Some((x, y, shape)) = self.take_last_cell_surface_cursor() else {
+            return;
+        };
+        frame.set_cursor_position((x, y));
+        if self.hardware_caret_shape != Some(shape) {
+            self.write_hardware_caret_shape(shape);
+        }
+    }
+
+    /// Write `shape` to the terminal's hardware caret (DECSCUSR) and
+    /// remember it. Best-effort: a failed write is swallowed.
+    fn write_hardware_caret_shape(&mut self, shape: crate::CursorShape) {
+        use ratatui::crossterm::cursor::SetCursorStyle;
+        use ratatui::crossterm::execute;
+        let style = match shape {
+            crate::CursorShape::Block => SetCursorStyle::SteadyBlock,
+            crate::CursorShape::Bar => SetCursorStyle::SteadyBar,
+            crate::CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
+        };
+        let _ = execute!(std::io::stdout(), style);
+        self.hardware_caret_shape = Some(shape);
     }
 
     /// Set the active selection to cover the entire visible content of the
@@ -1037,8 +1362,7 @@ impl TuiBackend {
                     repeat,
                 } => {
                     if let Some(id) = self.focused_activity_bar {
-                        let key_str =
-                            crate::primitives::activity_bar::key_to_activity_bar_string(&key);
+                        let key_str = crate::primitives::list::key_to_event_string(&key);
                         out.push(UiEvent::ActivityBar(
                             id,
                             crate::ActivityBarEvent::KeyPressed {
@@ -1201,10 +1525,6 @@ impl crate::runtime::PreprocessBackend for TuiBackend {
         self.focused_activity_bar_id()
     }
 
-    fn focus_manager_mut(&mut self) -> &mut crate::focus::FocusManager {
-        &mut self.focus
-    }
-
     fn match_keypress(
         &self,
         key: &crate::Key,
@@ -1238,13 +1558,26 @@ impl crate::runtime::PreprocessBackend for TuiBackend {
             && !modifiers.alt
             && !modifiers.cmd
     }
+
+    /// Forwards to the [`crate::widget_state::WidgetRoutingState`] in
+    /// this backend's [`crate::backend_core::BackendCore`] — see
+    /// [`crate::runtime::PreprocessBackend::widget_routing_mut`]'s doc
+    /// for what a backend keeping the trait's `None` default opts out of.
+    fn widget_routing_mut(&mut self) -> Option<&mut crate::widget_state::WidgetRoutingState> {
+        Some(self.core.widget_routing_mut())
+    }
+
+    fn focus_tree_mut(&mut self) -> &mut crate::focus::FocusTree {
+        &mut self.focus_tree
+    }
 }
 
 /// Convert a [`crate::Rect`] (f32 coordinates) to a
 /// [`ratatui::layout::Rect`] (u16). Any negative values clamp to 0;
-/// fractional widths/heights round to nearest. Used by every trait
-/// `draw_*` method to translate the trait's `Rect` argument.
-fn q_rect_to_ratatui(r: QRect) -> Rect {
+/// fractional widths/heights round to nearest. Shared by every cell
+/// painter that hands a widget's `Rect` to ratatui, so they all quantise
+/// it the same way.
+pub(crate) fn q_rect_to_ratatui(r: QRect) -> Rect {
     let x = r.x.max(0.0).round() as u16;
     let y = r.y.max(0.0).round() as u16;
     let w = r.width.max(0.0).round() as u16;
@@ -1252,61 +1585,33 @@ fn q_rect_to_ratatui(r: QRect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Shared tab-width measurement for [`TuiBackend::draw_tab_bar_with_chrome`]
-/// and its glyph-override sibling. A bracket-framed active tab reserves
-/// one extra column on each side of its ordinary close-column
-/// reservation — see `tui::tab_bar`'s module doc for the cell-by-cell
-/// breakdown — and a glyph override only ever substitutes a single-cell
-/// glyph, never the reserved width, so both callers measure through this
-/// one helper rather than two copies that could drift apart.
-fn tab_bar_chrome_layout(bar: &TabBar, area: Rect, chrome: &TabChrome) -> TabBarLayout {
-    let close_cols = if bar.show_tab_close {
-        crate::tui::TAB_CLOSE_COLS as usize
-    } else {
-        0
-    };
-    let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
-    let tab_widths: Vec<usize> = bar
-        .tabs
-        .iter()
-        .map(|t| {
-            let has_close = bar.show_tab_close && t.is_closable;
-            let is_bracket = brackets && t.is_active;
-            let base = display_width(&t.label);
-            if is_bracket && has_close {
-                // '[' + glyph(1) + ']' , replacing the plain
-                // glyph+separator reservation.
-                base + 1 + 1 + 1
-            } else if is_bracket {
-                // '[' + ']' around a label with no close button.
-                base + 2
-            } else if has_close {
-                base + close_cols
-            } else {
-                // No close button and no bracket framing to supply a
-                // visual boundary — reserve a column for the separator
-                // glyph so adjacent labels don't run together.
-                base + crate::tui::TAB_SEPARATOR_COLS as usize
-            }
-        })
-        .collect();
-    bar.layout(
-        area.width as f32,
-        area.height as f32,
-        0.0,
-        |i| {
-            let has_close = bar.show_tab_close && bar.tabs[i].is_closable;
-            let is_bracket = brackets && bar.tabs[i].is_active;
-            if is_bracket && has_close {
-                crate::TabMeasure::new(tab_widths[i] as f32, 1.0).with_trailing(1.0)
-            } else if has_close {
-                crate::TabMeasure::new(tab_widths[i] as f32, close_cols as f32)
-            } else {
-                crate::TabMeasure::new(tab_widths[i] as f32, 0.0)
-            }
-        },
-        |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-    )
+/// A stable string form of a ratatui [`ratatui::style::Color`], for
+/// [`TuiBackend::capture_screenshot`]'s [`ScreenshotRun`]s — `None` for
+/// `Color::Reset`, matching [`ScreenshotRun::fg`]/[`ScreenshotRun::bg`]'s
+/// own "default colour" convention.
+fn ratatui_color_to_string(color: ratatui::style::Color) -> Option<String> {
+    use ratatui::style::Color;
+    match color {
+        Color::Reset => None,
+        Color::Black => Some("black".into()),
+        Color::Red => Some("red".into()),
+        Color::Green => Some("green".into()),
+        Color::Yellow => Some("yellow".into()),
+        Color::Blue => Some("blue".into()),
+        Color::Magenta => Some("magenta".into()),
+        Color::Cyan => Some("cyan".into()),
+        Color::Gray => Some("gray".into()),
+        Color::DarkGray => Some("dark_gray".into()),
+        Color::LightRed => Some("light_red".into()),
+        Color::LightGreen => Some("light_green".into()),
+        Color::LightYellow => Some("light_yellow".into()),
+        Color::LightBlue => Some("light_blue".into()),
+        Color::LightMagenta => Some("light_magenta".into()),
+        Color::LightCyan => Some("light_cyan".into()),
+        Color::White => Some("white".into()),
+        Color::Indexed(i) => Some(format!("indexed({i})")),
+        Color::Rgb(r, g, b) => Some(format!("rgb({r},{g},{b})")),
+    }
 }
 
 /// Reassemble one leaked SGR mouse escape sequence out of a run of
@@ -1916,6 +2221,10 @@ impl Backend for TuiBackend {
         self.viewport
     }
 
+    fn cell_grid(&self) -> bool {
+        true
+    }
+
     fn begin_frame(&mut self, viewport: Viewport) {
         self.viewport = viewport;
         // Clear per-frame text regions so stale registrations from the
@@ -1924,32 +2233,65 @@ impl Backend for TuiBackend {
         // Clear per-frame widget zones for the same reason. Same
         // lifecycle as text_regions.
         self.zones.clear();
-        // Clear the focused activity bar — re-set by draw_activity_bar
+        // Clear per-frame opaque-cell rects for the same reason — a rect
+        // that stops painting (e.g. its image scrolled off) must stop
+        // shielding its old cells from selection/copy.
+        self.opaque_rects.clear();
+        // Clear the focused activity bar — re-set by end_frame
         // during the render pass if still focused.
         self.focused_activity_bar = None;
-        // Clear the cached editor cursor position — re-set by draw_editor
-        // during the render pass if an editor paints this frame. Without
-        // this a frame that stops painting an editor (e.g. it's hidden)
-        // would keep showing the terminal cursor at the last-known spot.
-        self.last_cursor_position = None;
-        // Clear per-frame tab-bar layout cache for the same reason as
-        // `zones` — a bar that stops painting must stop resolving
-        // `tab_center`/`tab_close_center` too.
-        self.tab_bar_layouts.clear();
+        // Clear the cached cell-surface cursor — a frame that stops calling
+        // `CellSurface::set_cursor` (an editor that is hidden) must stop
+        // showing the terminal cursor at the last-known spot. Also drops
+        // the previous frame's scratch `TuiCellSurface`, whose buffer
+        // pointer is only valid inside the `enter_frame_scope` call that
+        // produced it.
+        self.last_cell_surface_cursor = None;
+        self.cell_surface_scratch = None;
         // Clear last frame's modal paint marks so this frame has
-        // to earn them again (via draw_dialog/draw_palette/draw_context_menu).
+        // to earn them again (via draw_primitive/draw_dyn).
         self.modal_stack.borrow_mut().reset_frame_paint();
         // Clear any unbalanced push_clip left over from the previous
         // frame — see `clip_stack`'s own doc for why a stale narrowed
         // clip must never leak into the next frame's painting.
         self.clip_stack.clear();
+        // Age every live Kitty-graphics id by one frame — the graphics
+        // channel resets an id's idle counter back to 0 for every image it
+        // actually touches this frame (see `KittyImageState::registry`),
+        // so one that stops appearing (scrolled off, removed) ages
+        // until `end_frame` expires and deletes it.
+        #[cfg(feature = "tui-images")]
+        self.image_graphics.kitty.registry.begin_frame();
+        #[cfg(feature = "tui-images")]
+        self.image_graphics.painted.clear();
     }
 
     fn register_text_region(&mut self, region: TextRegion) {
         self.core.register_text_region(region);
     }
 
+    /// An image the cell surface painted with real pixels this frame
+    /// registers as an opaque rect instead, so selection and copy skip its
+    /// cells.
     fn register_zone(&mut self, id: WidgetId, bounds: QRect) {
+        #[cfg(feature = "tui-images")]
+        if let Some(i) = self.image_graphics.painted.iter().position(|p| p.id == id) {
+            let painted = self.image_graphics.painted.swap_remove(i);
+            // A raw pointer, not a `&Buffer` borrow: `current_frame_mut`'s
+            // loan on `self` would otherwise conflict with the `&mut self`
+            // `register_opaque_rect` call below.
+            let buf_ptr: Option<*const ratatui::buffer::Buffer> = self
+                .current_frame_mut()
+                .map(|frame| frame.buffer_mut() as *const _);
+            if let Some(buf_ptr) = buf_ptr {
+                // SAFETY: `buf_ptr` points at the live frame buffer the
+                // image painted into; nothing mutates it for the duration
+                // of this call.
+                let buf = unsafe { &*buf_ptr };
+                self.register_opaque_rect(id, bounds, buf, painted.fallback_text);
+                return;
+            }
+        }
         self.zones.push(ZoneRec { id, bounds });
     }
 
@@ -1958,10 +2300,32 @@ impl Backend for TuiBackend {
     }
 
     fn end_frame(&mut self) {
-        // No-op. The frame's actual flush happens when ratatui's
-        // `terminal.draw(|frame| …)` closure returns; this method
-        // exists for parity with backends that need explicit flush.
+        // The rail that holds keyboard focus is whichever activity bar this
+        // frame painted with `is_keyboard_focused` set.
+        self.focused_activity_bar = crate::primitives::activity_bar::painted_keyboard_focused_bar();
+        // The frame's actual cell-grid flush happens when ratatui's
+        // `terminal.draw(|frame| …)` closure returns; this method's
+        // own work is bookkeeping that must run after every `draw_*`
+        // call this frame has had a chance to fire, not a real flush
+        // itself.
         //
+        // Expire any Kitty-graphics id `begin_frame` aged past the
+        // idle threshold (not touched by an image paint this
+        // frame) and queue its delete bytes — see
+        // `KITTY_IMAGE_EXPIRE_IDLE_FRAMES`'s doc for why that threshold
+        // is 1, not a multi-frame grace period.
+        #[cfg(feature = "tui-images")]
+        for id in self
+            .image_graphics
+            .kitty
+            .registry
+            .expire(KITTY_IMAGE_EXPIRE_IDLE_FRAMES)
+        {
+            self.image_graphics
+                .kitty
+                .pending_writes
+                .extend(crate::tui::kitty_graphics::delete_image(id).into_bytes());
+        }
         // In debug builds, warn about any modal that's registered
         // in the ModalStack (and therefore hit-testable) but that this
         // frame's `AppLogic::render` never painted — the "registered but
@@ -2225,17 +2589,16 @@ impl Backend for TuiBackend {
         self.drag_state.clone()
     }
 
-    fn focus_manager(&self) -> &crate::focus::FocusManager {
-        &self.focus
+    fn focus_tree(&self) -> &crate::focus::FocusTree {
+        &self.focus_tree
     }
 
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
-        self.focus.set_focus(id)
+        self.focus_tree.set_focus(id.map(|id| (id, None)))
     }
 
     fn draw_focus_ring(&mut self, rect: QRect) {
         let theme = self.current_theme;
-        let area = q_rect_to_ratatui(rect);
         let Some(frame) = self.current_frame_mut() else {
             debug_assert!(
                 false,
@@ -2243,11 +2606,41 @@ impl Backend for TuiBackend {
             );
             return;
         };
-        crate::tui::draw_focus_ring(frame.buffer_mut(), area, &theme);
+        crate::tui::draw_focus_ring(
+            &mut crate::tui::BufferCellSurface::new(frame.buffer_mut()),
+            rect,
+            &theme,
+        );
         // A chrome-only paint (no text of its own) is only "observable" via a
-        // registered zone — mirrors `draw_terminal_divider`'s identical
-        // registration above.
+        // registered zone.
         self.register_zone(WidgetId::new("chrome:focus-ring"), rect);
+    }
+
+    fn frame_capture(&mut self) -> Option<&mut crate::frame::FrameCapture> {
+        Some(&mut self.frame_capture)
+    }
+
+    fn last_frame(&self) -> Option<&crate::frame::OwnedFrame> {
+        self.frame_capture.last_frame()
+    }
+
+    /// `Some` of the text grid [`Self::enter_frame_scope`] most recently
+    /// captured while [`Self::frame_capture`] was enabled, `None`
+    /// otherwise — see that method's doc for exactly when the capture
+    /// runs relative to post-render overlays.
+    ///
+    /// Re-checks [`crate::frame::FrameCapture::is_enabled`] on every call
+    /// rather than trusting `last_screenshot` alone: disabling capture
+    /// drops the retained frame for [`Self::last_frame`]
+    /// (`FrameCapture::set_enabled`'s documented invariant), and this
+    /// method honors the same contract so a consumer that opts out can't
+    /// still be served a stale screen through here.
+    fn screenshot(&self) -> Option<Screenshot> {
+        if self.frame_capture.is_enabled() {
+            self.last_screenshot.clone()
+        } else {
+            None
+        }
     }
 
     fn services(&self) -> &dyn PlatformServices {
@@ -2335,19 +2728,45 @@ impl Backend for TuiBackend {
         }
     }
 
+    /// `Some` of the current frame's [`crate::CellSurface`] while inside
+    /// [`Self::enter_frame_scope`], `None` outside it — the shape
+    /// [`crate::backend::Backend::cell_surface`]'s own doc describes.
+    /// Reached through `&mut dyn Backend` from
+    /// [`crate::backend::DrawsPrimitives::draw_primitive`]'s default
+    /// body, this is TUI's half of the `Primitive` paint seam:
+    /// [`crate::primitive::Primitive::paint_cells`] paints through the
+    /// surface this returns, the same way [`Self::paint_surface`] (always `None` here —
+    /// `PaintSurface`'s module doc, "Why TUI stays out") feeds
+    /// [`crate::primitive::Primitive::paint`] on a pixel backend.
+    fn cell_surface(&mut self) -> Option<&mut dyn crate::CellSurface> {
+        let depth = self.color_depth;
+        // Take this as a raw pointer *before* `current_frame_mut` borrows
+        // `self` again below — two `&mut self.<field>` borrows in the same
+        // expression would conflict even though the fields are disjoint,
+        // since `current_frame_mut`'s return value keeps the first one
+        // alive for the compiler's purposes. See
+        // `TuiCellSurface::over`'s doc for why the parameter itself is a
+        // raw pointer.
+        let cursor_sink: *mut Option<(u16, u16, crate::CursorShape)> =
+            &mut self.last_cell_surface_cursor;
+        #[cfg(feature = "tui-images")]
+        let graphics = super::cell_surface::GraphicsChannel {
+            state: &mut self.image_graphics,
+            kitty_cell_px: self.kitty_graphics().map(|kg| kg.cell_px),
+            background: self.current_theme.background,
+        };
+        let buf = self.current_frame_mut()?.buffer_mut();
+        let surface = super::cell_surface::TuiCellSurface::over(buf, depth, cursor_sink);
+        #[cfg(feature = "tui-images")]
+        let surface = surface.with_graphics(graphics);
+        Some(self.cell_surface_scratch.insert(surface))
+    }
+
     fn line_height(&self) -> f32 {
         1.0
     }
 
     fn char_width(&self) -> f32 {
-        1.0
-    }
-
-    /// One terminal cell, same as [`Self::char_width`] — `draw_list`
-    /// paints every row on the same fixed character grid `char_width`
-    /// measures, so there is no mismatch on TUI: a column is a column
-    /// regardless of which primitive it belongs to.
-    fn list_char_width(&self) -> f32 {
         1.0
     }
 
@@ -2377,27 +2796,12 @@ impl Backend for TuiBackend {
         }
     }
 
-    /// TUI's terminal scrollbar gutter is one character cell, not GTK's
-    /// 8px default — matching `src/tui/terminal.rs`'s
-    /// `sb_cols: … .unwrap_or(1)` default.
-    fn terminal_scrollbar_default_width(&self) -> f32 {
-        1.0
-    }
-
     fn snap_height(&self, h: f32) -> f32 {
         // Mirrors the height component of `q_rect_to_ratatui` exactly —
         // same `.max(0.0).round()` — so a height computed via this method
         // always matches what a rect with that height paints as. A unit
         // test below pins the two against each other so they can't drift
         h.max(0.0).round()
-    }
-
-    /// `draw_context_menu` paints the menu's border on a whole cell
-    /// outside `layout.bounds`, one cell on every side — a one-character
-    /// reservation on each viewport edge keeps that border cell on-screen
-    /// when the menu is anchored flush against any of them.
-    fn context_menu_border_inset(&self) -> f32 {
-        super::context_menu::BORDER_INSET
     }
 
     // ─── Clipping ────────────────────────────────────────────────────────
@@ -2408,7 +2812,7 @@ impl Backend for TuiBackend {
         let outer = self
             .clip_stack
             .last()
-            .map(super::canvas::TuiClipFrame::active);
+            .map(super::cell_surface::TuiClipFrame::active);
         let Some(frame) = self.current_frame_mut() else {
             debug_assert!(
                 false,
@@ -2418,7 +2822,7 @@ impl Backend for TuiBackend {
         };
         let buf = frame.buffer_mut();
         let outer = outer.unwrap_or(buf.area);
-        let clip_frame = super::canvas::TuiClipFrame::push(buf, outer, rect);
+        let clip_frame = super::cell_surface::TuiClipFrame::push(buf, outer, rect);
         self.clip_stack.push(clip_frame);
     }
 
@@ -2444,1457 +2848,6 @@ impl Backend for TuiBackend {
         top.pop(frame.buffer_mut());
     }
 
-    // ─── Drawing ───────────────────────────────────────────────────────────
-    //
-    // Implementations call into the public `crate::tui::draw_*` free
-    // functions; this trait impl is the thin wrapper. The frame is
-    // stashed by `enter_frame_scope`; the theme by `set_current_theme`.
-    // Calling these outside `enter_frame_scope` is a programmer error: a
-    // `debug_assert!` makes it loud in dev builds, per
-    // `current_frame_mut`'s doc; release builds degrade instead of
-    // aborting — a void method silently skips the paint, a
-    // layout-returning method falls back to its pure `*_layout`/
-    // `*_hits`-style twin (or an already-computed local `layout`) so a
-    // host that queries geometry still gets a real answer, and
-    // `draw_minimap`/`draw_image` report `painted: false`/`Unsupported`
-    // exactly as their "no rasteriser available" paths already do
-    // elsewhere.
-
-    fn draw_tree(&mut self, rect: QRect, tree: &TreeView) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tree called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_tree(frame.buffer_mut(), area, tree, &theme, nerd_fonts);
-    }
-
-    /// Honours `state.scroll_px` via `crate::tui::draw_tree_with_scroll_px`
-    /// (`#[doc(hidden)]`, so not linked here)
-    /// — TUI quantises it to a whole row (never a partial one); see that
-    /// function's doc. Hover/press tinting (`state.hovered_idx`/
-    /// `pressed_idx`) isn't painted on TUI today, the same gap
-    /// [`Self::draw_tree`] already has.
-    fn draw_tree_with_state(
-        &mut self,
-        rect: QRect,
-        tree: &TreeView,
-        state: &crate::primitives::tree::TreePaintState,
-        _focus_ring_visible: bool,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tree_with_state called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_tree_with_scroll_px(
-            frame.buffer_mut(),
-            area,
-            tree,
-            &theme,
-            nerd_fonts,
-            state.scroll_px,
-        );
-    }
-
-    fn draw_list(&mut self, rect: QRect, list: &ListView) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_list called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_list(frame.buffer_mut(), area, list, &theme, nerd_fonts);
-    }
-
-    /// Honours `state.scroll_px` via `crate::tui::draw_list_with_scroll_px`
-    /// (`#[doc(hidden)]`, so not linked here)
-    /// — TUI quantises it to a whole row (never a partial one); see that
-    /// function's doc. Hover/press tinting (`state.hovered_idx`/
-    /// `pressed_idx`) isn't painted on TUI today, the same gap
-    /// [`Self::draw_list`] already has.
-    fn draw_list_with_state(
-        &mut self,
-        rect: QRect,
-        list: &ListView,
-        state: &crate::primitives::list::ListPaintState,
-        _focus_ring_visible: bool,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_list_with_state called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_list_with_scroll_px(
-            frame.buffer_mut(),
-            area,
-            list,
-            &theme,
-            nerd_fonts,
-            state.scroll_px,
-        );
-    }
-
-    fn draw_data_table(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        hovered_idx: Option<usize>,
-    ) -> crate::DataTableLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_data_table called outside enter_frame_scope"
-            );
-            return self.data_table_layout(rect, table);
-        };
-        crate::tui::draw_data_table(frame.buffer_mut(), area, table, &theme, hovered_idx)
-    }
-
-    fn draw_data_table_with_glyphs(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        hovered_idx: Option<usize>,
-        glyphs: Option<&crate::primitives::data_table::DataTableGlyphs>,
-    ) -> crate::DataTableLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_data_table_with_glyphs called outside enter_frame_scope"
-            );
-            return self.data_table_layout(rect, table);
-        };
-        crate::tui::draw_data_table_with_glyphs(
-            frame.buffer_mut(),
-            area,
-            table,
-            &theme,
-            hovered_idx,
-            glyphs,
-            nerd_fonts,
-        )
-    }
-
-    /// Honours `state.scroll_px` via
-    /// `crate::tui::draw_data_table_with_state` (`#[doc(hidden)]`, so not
-    /// linked here) — TUI quantises it to
-    /// a whole row (never a partial one); see
-    /// [`DataTable::effective_scroll_offset`](crate::DataTable::effective_scroll_offset)'s
-    /// doc.
-    fn draw_data_table_with_state(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        state: &crate::primitives::data_table::DataTablePaintState,
-    ) -> crate::DataTableLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_data_table_with_state called outside enter_frame_scope"
-            );
-            return self.data_table_layout(rect, table);
-        };
-        crate::tui::draw_data_table_with_state(frame.buffer_mut(), area, table, &theme, state)
-    }
-
-    fn data_table_layout(&self, rect: QRect, table: &crate::DataTable) -> crate::DataTableLayout {
-        // Must go through the same resolver `draw_data_table` uses — in
-        // particular the cell-granular `h_scroll.round()`. This is the
-        // cache-free, layout-on-demand path real apps hit-test through, so
-        // resolving the geometry independently here can cause fractional
-        // `h_scroll` mismatches.
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::data_table_layout(area, table)
-    }
-
-    fn list_hscrollbar(&self, rect: QRect, list: &ListView) -> Option<crate::Scrollbar> {
-        // Snap through the same u16 cell truncation `draw_list` uses so
-        // the consumer's thumb hit-region matches the painted thumb.
-        let area = q_rect_to_ratatui(rect);
-        list.hscrollbar(
-            crate::event::Rect::new(
-                area.x as f32,
-                area.y as f32,
-                area.width as f32,
-                area.height as f32,
-            ),
-            1.0,
-        )
-    }
-
-    fn list_vscrollbar(&self, rect: QRect, list: &ListView) -> Option<crate::Scrollbar> {
-        // Snap through the same u16 cell truncation `draw_list` uses so
-        // the consumer's thumb hit-region matches the painted thumb.
-        let area = q_rect_to_ratatui(rect);
-        list.vscrollbar(
-            crate::event::Rect::new(
-                area.x as f32,
-                area.y as f32,
-                area.width as f32,
-                area.height as f32,
-            ),
-            1.0,
-        )
-    }
-
-    fn list_layout(&self, rect: QRect, list: &ListView) -> crate::ListViewLayout {
-        crate::tui::tui_list_layout(q_rect_to_ratatui(rect), list)
-    }
-
-    fn draw_form(&mut self, rect: QRect, form: &Form) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_form called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_form(frame.buffer_mut(), area, form, &theme);
-    }
-
-    fn draw_palette(&mut self, rect: QRect, palette: &Palette) {
-        // Mark before borrowing the frame — a modal-stack entry
-        // whose id matches this palette is now known-painted this frame.
-        self.modal_stack.borrow_mut().mark_painted(&palette.id);
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let style = self.current_style;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_palette called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_palette_with_style(
-            frame.buffer_mut(),
-            area,
-            palette,
-            &theme,
-            &style,
-            nerd_fonts,
-        );
-    }
-
-    fn palette_layout(&self, rect: QRect, palette: &Palette) -> crate::PaletteLayout {
-        crate::tui::tui_palette_layout(q_rect_to_ratatui(rect), palette)
-    }
-
-    fn draw_settings_chrome(
-        &mut self,
-        rect: QRect,
-        header_text: &str,
-        query: &str,
-        placeholder: &str,
-        active: bool,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_settings_chrome called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_settings_chrome(
-            frame.buffer_mut(),
-            area,
-            header_text,
-            query,
-            placeholder,
-            active,
-            &theme,
-        );
-    }
-
-    // ─── Layout-passthrough primitives — Stage 3 / trait migration ──────
-    //
-    // These take a pre-computed `*Layout` in their existing TUI
-    // shims. Migrating them through the trait needs either the
-    // trait to take `&Layout` (per `docs/decisions/BACKEND_TRAIT_PROPOSAL.md` §6.2)
-    // or a per-method recompute. Deferred until Stage 3.
-
-    // Phase B.5b Stage 9: trait extended with `&Layout` parameters
-    // per `docs/decisions/BACKEND_TRAIT_PROPOSAL.md` §6.2. The TUI free functions
-    // for these primitives take `&Layout` directly — the trait impls
-    // are now thin pass-throughs, mirroring the GTK impls in
-    // `gtk/backend.rs`.
-
-    fn draw_status_bar_interactive(
-        &mut self,
-        rect: QRect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-    ) -> crate::StatusBarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let layout = bar.layout(area.width as f32, 1.0, MIN_GAP_CELLS, |seg| {
-            crate::StatusSegmentMeasure::new(seg.text.chars().count() as f32)
-        });
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_status_bar called outside enter_frame_scope"
-            );
-            return layout;
-        };
-        crate::tui::draw_status_bar(
-            frame.buffer_mut(),
-            area,
-            bar,
-            &layout,
-            &theme,
-            hovered_id,
-            pressed_id,
-        )
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> crate::TabBarHits {
-        // Icon-less bars are the empty-sidecar case of the icon path, so
-        // there is exactly one measurer + one paint loop to keep in sync.
-        self.draw_tab_bar_icons(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// Issue #919's `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar`] above — same icon-less-sidecar delegation.
-    fn draw_tab_bar_layout(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        self.draw_tab_bar_icons_layout(rect, bar, &[], hovered_close_tab)
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_icons(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        _hovered_close_tab: Option<usize>,
-    ) -> crate::TabBarHits {
-        // TUI doesn't render close-button hover bg; the parameter is
-        // accepted for trait parity with GTK.
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        // Cell-unit measurer mirrors `render_impl::render_tab_bar`.
-        // Respect per-tab `is_closable`: non-closable tabs get no close-column
-        // reservation even when `show_tab_close` is set on the bar.
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        // Measure in display columns, not `char`s — a CJK/emoji
-        // glyph occupies two columns, and `draw_tab_bar_icons` paints
-        // with `char_cell_width` strides, so the budget must agree. Also
-        // add `tab_icon_cols` so a tab's optional icon glyph + gap
-        // is reserved the same way the GTK rasteriser reserves its own
-        // Pango-measured icon width.
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let tab_close = if bar.show_tab_close && t.is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                // No close button to reserve? Reserve a separator column
-                // instead, so adjacent labels on a bar with
-                // `show_tab_close: false` (or a non-closable tab) paint
-                // with a visible boundary rather than running together.
-                let sep = if tab_close == 0 {
-                    crate::tui::TAB_SEPARATOR_COLS as usize
-                } else {
-                    0
-                };
-                display_width(&t.label) + tab_close + sep + crate::tab_icon_cols(icons, i) as usize
-            })
-            .collect();
-        let layout = bar.layout(
-            area.width as f32,
-            area.height as f32,
-            0.0, // no scroll arrows in TUI
-            |i| {
-                let tab_close_cols = if bar.show_tab_close && bar.tabs[i].is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                crate::TabMeasure::new(tab_widths[i] as f32, tab_close_cols as f32)
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        );
-        // Cache the resolved layout for this bar's WidgetId before it's
-        // consumed below — `TuiDriver::tab_center`/`tab_close_center`
-        // resolve against this, since a driver sitting
-        // outside the app has no other way to reach a specific tab's
-        // geometry (every tab paints the same close glyph, so `find`
-        // can't disambiguate tab N's target).
-        self.tab_bar_layouts.insert(bar.id, (rect, layout.clone()));
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tab_bar called outside enter_frame_scope"
-            );
-            // `tab_bar_layout_icons` is the pure (no-frame) twin that resolves the
-            // identical `TabBarHits` geometry.
-            return self.tab_bar_layout_icons(rect, bar, icons);
-        };
-        crate::tui::draw_tab_bar_icons(frame.buffer_mut(), area, bar, icons, &layout, &theme)
-    }
-
-    /// `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar_icons`] above. Computes the identical
-    /// `layout` that method's paint loop consumes, paints from it via
-    /// the same `crate::tui::draw_tab_bar_icons` (`#[doc(hidden)]`, so
-    /// not linked here) call (discarding its
-    /// `TabBarHits` return value — this method's contract is the
-    /// `TabBarLayout` it hands back instead), and caches it under
-    /// `bar.id` exactly as [`Self::draw_tab_bar_icons`] does, so
-    /// `TuiDriver::tab_center`/`tab_close_center` keep working
-    /// regardless of which of the two paint entry points a caller used
-    /// this frame.
-    fn draw_tab_bar_icons_layout(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        _hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let tab_close = if bar.show_tab_close && t.is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                // No close button to reserve? Reserve a separator column
-                // instead, so adjacent labels on a bar with
-                // `show_tab_close: false` (or a non-closable tab) paint
-                // with a visible boundary rather than running together.
-                let sep = if tab_close == 0 {
-                    crate::tui::TAB_SEPARATOR_COLS as usize
-                } else {
-                    0
-                };
-                display_width(&t.label) + tab_close + sep + crate::tab_icon_cols(icons, i) as usize
-            })
-            .collect();
-        let layout = bar.layout(
-            area.width as f32,
-            area.height as f32,
-            0.0,
-            |i| {
-                let tab_close_cols = if bar.show_tab_close && bar.tabs[i].is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                crate::TabMeasure::new(tab_widths[i] as f32, tab_close_cols as f32)
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        );
-        self.tab_bar_layouts.insert(bar.id, (rect, layout.clone()));
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tab_bar_icons_layout called outside enter_frame_scope"
-            );
-            return layout;
-        };
-        #[allow(deprecated)] // discarded `TabBarHits` — issue #823
-        let _ =
-            crate::tui::draw_tab_bar_icons(frame.buffer_mut(), area, bar, icons, &layout, &theme);
-        layout
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_chrome(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        _hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-    ) -> crate::TabBarHits {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let layout = tab_bar_chrome_layout(bar, area, chrome);
-        self.tab_bar_layouts.insert(bar.id, (rect, layout.clone()));
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tab_bar_with_chrome called outside enter_frame_scope"
-            );
-            // `tab_bar_layout_with_chrome` is the pure (no-frame) twin that resolves
-            // the identical `TabBarHits` geometry, brackets included.
-            return self.tab_bar_layout_with_chrome(rect, bar, chrome);
-        };
-        crate::tui::draw_tab_bar_with_chrome(frame.buffer_mut(), area, bar, chrome, &layout, &theme)
-    }
-
-    /// [`Self::draw_tab_bar_with_chrome`] plus an optional
-    /// [`crate::primitives::tab_bar::TabBarGlyphs`] override for the
-    /// close/dirty marks, honoured in full here (unlike the trait
-    /// default, which ignores `glyphs`).
-    ///
-    /// Shares [`tab_bar_chrome_layout`] with [`Self::draw_tab_bar_with_chrome`]
-    /// — an override only ever substitutes a single-cell glyph, it never
-    /// changes a tab's reserved width — so the two methods measure through
-    /// the same helper rather than risking the arithmetic drifting apart.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_chrome_and_glyphs(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        _hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-        glyphs: Option<&crate::primitives::tab_bar::TabBarGlyphs>,
-    ) -> crate::TabBarHits {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let layout = tab_bar_chrome_layout(bar, area, chrome);
-        self.tab_bar_layouts.insert(bar.id, (rect, layout.clone()));
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tab_bar_with_chrome_and_glyphs called outside enter_frame_scope"
-            );
-            return self.tab_bar_layout_with_chrome(rect, bar, chrome);
-        };
-        crate::tui::draw_tab_bar_icons_with_chrome_and_glyphs(
-            frame.buffer_mut(),
-            area,
-            bar,
-            &[],
-            chrome,
-            &layout,
-            &theme,
-            glyphs,
-            nerd_fonts,
-        )
-    }
-
-    /// Issue #919's `TabBarLayout`-returning counterpart to
-    /// [`Self::draw_tab_bar_with_chrome`] above — overridden (rather than
-    /// taking the trait default) because TUI, like GTK, honours
-    /// [`crate::TabFrame::Brackets`] and must reserve the same
-    /// bracket-widened columns its Hits-returning sibling does.
-    fn draw_tab_bar_with_chrome_layout(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        _hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-    ) -> TabBarLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .map(|t| {
-                let has_close = bar.show_tab_close && t.is_closable;
-                let is_bracket = brackets && t.is_active;
-                let base = display_width(&t.label);
-                if is_bracket && has_close {
-                    base + 1 + 1 + 1
-                } else if is_bracket {
-                    base + 2
-                } else if has_close {
-                    base + close_cols
-                } else {
-                    // No close button and no bracket framing to supply a
-                    // visual boundary — reserve a column for the separator
-                    // glyph so adjacent labels don't run together.
-                    base + crate::tui::TAB_SEPARATOR_COLS as usize
-                }
-            })
-            .collect();
-        let layout = bar.layout(
-            area.width as f32,
-            area.height as f32,
-            0.0,
-            |i| {
-                let has_close = bar.show_tab_close && bar.tabs[i].is_closable;
-                let is_bracket = brackets && bar.tabs[i].is_active;
-                if is_bracket && has_close {
-                    crate::TabMeasure::new(tab_widths[i] as f32, 1.0).with_trailing(1.0)
-                } else if has_close {
-                    crate::TabMeasure::new(tab_widths[i] as f32, close_cols as f32)
-                } else {
-                    crate::TabMeasure::new(tab_widths[i] as f32, 0.0)
-                }
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        );
-        self.tab_bar_layouts.insert(bar.id, (rect, layout.clone()));
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tab_bar_with_chrome_layout called outside enter_frame_scope"
-            );
-            return layout;
-        };
-        #[allow(deprecated)] // discarded `TabBarHits` — issue #823
-        let _ = crate::tui::draw_tab_bar_with_chrome(
-            frame.buffer_mut(),
-            area,
-            bar,
-            chrome,
-            &layout,
-            &theme,
-        );
-        layout
-    }
-
-    fn draw_activity_bar(
-        &mut self,
-        rect: QRect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-    ) -> Vec<crate::ActivityBarRowHit> {
-        // Track keyboard focus: if this bar declares `is_keyboard_focused`,
-        // record its id so `apply_dispatch` can convert incoming `KeyPressed`
-        // events to `UiEvent::ActivityBar(id, KeyPressed { … })`.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_activity_bar called outside enter_frame_scope"
-            );
-            return self.activity_bar_layout(rect, bar);
-        };
-        crate::tui::draw_activity_bar(
-            frame.buffer_mut(),
-            area,
-            bar,
-            &theme,
-            hovered_idx,
-            nerd_fonts,
-        )
-    }
-
-    fn draw_activity_bar_with_style(
-        &mut self,
-        rect: QRect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-        style: &crate::ActivityBarStyle,
-    ) -> Vec<crate::ActivityBarRowHit> {
-        // Track keyboard focus: if this bar declares `is_keyboard_focused`,
-        // record its id so `apply_dispatch` can convert incoming `KeyPressed`
-        // events to `UiEvent::ActivityBar(id, KeyPressed { … })`.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_activity_bar_with_style called outside enter_frame_scope"
-            );
-            return self.activity_bar_layout(rect, bar);
-        };
-        crate::tui::draw_activity_bar_with_style(
-            frame.buffer_mut(),
-            area,
-            bar,
-            style,
-            &theme,
-            hovered_idx,
-            nerd_fonts,
-        )
-    }
-
-    fn status_bar_layout(&self, rect: QRect, bar: &StatusBar) -> crate::StatusBarLayout {
-        bar.layout(rect.width, 1.0, MIN_GAP_CELLS, |seg| {
-            crate::StatusSegmentMeasure::new(seg.text.chars().count() as f32)
-        })
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout(&self, rect: QRect, bar: &TabBar) -> crate::TabBarHits {
-        self.tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    /// Issue #919's `TabBarLayout`-returning counterpart to
-    /// [`Self::tab_bar_layout`] above.
-    fn resolve_tab_bar_layout(&self, rect: QRect, bar: &TabBar) -> TabBarLayout {
-        self.resolve_tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_icons(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> crate::TabBarHits {
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        // Compute per-tab widths respecting `is_closable`: non-closable tabs
-        // get no close-column reservation even when `show_tab_close` is set.
-        // Measured in display columns, not `char`s — see the twin
-        // computation in `draw_tab_bar_icons` above for why. The
-        // `tab_icon_cols` term is that twin's too: the no-paint
-        // path must reserve the icon exactly as the paint does, or click
-        // routing lands left of the glyphs the user sees.
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let tab_close = if bar.show_tab_close && t.is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                // No close button to reserve? Reserve a separator column
-                // instead, so adjacent labels on a bar with
-                // `show_tab_close: false` (or a non-closable tab) paint
-                // with a visible boundary rather than running together.
-                let sep = if tab_close == 0 {
-                    crate::tui::TAB_SEPARATOR_COLS as usize
-                } else {
-                    0
-                };
-                display_width(&t.label) + tab_close + sep + crate::tab_icon_cols(icons, i) as usize
-            })
-            .collect();
-        let layout = bar.layout(
-            rect.width,
-            rect.height,
-            0.0,
-            |i| {
-                let tab_close_cols = if bar.show_tab_close && bar.tabs[i].is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                crate::TabMeasure::new(tab_widths[i] as f32, tab_close_cols as f32)
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        );
-
-        let mut hits = tab_bar_hits_from_layout(&layout, bar);
-        // `TabBarHits` are target-surface (absolute) coordinates per the
-        // trait doc — the same space `draw_tab_bar` returns. Without this
-        // the no-paint path returned bar-relative x, off by `rect.x`
-        // (nonzero for any tab bar right of a sidebar). Issue #552.
-        crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-
-        let active_idx = bar.tabs.iter().position(|t| t.is_active);
-        let reserved: usize = bar
-            .right_segments
-            .iter()
-            .map(|s| s.width_cells as usize)
-            .sum();
-        let effective_tab_area = (rect.width as usize).saturating_sub(reserved);
-
-        hits.correct_scroll_offset = if let Some(active) = active_idx {
-            TabBar::fit_active_scroll_offset(active, bar.tabs.len(), effective_tab_area, |i| {
-                tab_widths[i]
-            })
-        } else {
-            bar.scroll_offset
-        };
-
-        hits
-    }
-
-    /// Issue #919's `TabBarLayout`-returning counterpart to
-    /// [`Self::tab_bar_layout_icons`] above. Computes the exact same
-    /// `layout` that method narrows down to `TabBarHits` and returns it
-    /// verbatim, bar-relative (not shifted by `rect.x`, unlike the
-    /// `TabBarHits` twin — see [`crate::Backend::resolve_tab_bar_layout`]'s
-    /// doc for why).
-    fn resolve_tab_bar_layout_icons(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> TabBarLayout {
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let tab_close = if bar.show_tab_close && t.is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                // No close button to reserve? Reserve a separator column
-                // instead, so adjacent labels on a bar with
-                // `show_tab_close: false` (or a non-closable tab) paint
-                // with a visible boundary rather than running together.
-                let sep = if tab_close == 0 {
-                    crate::tui::TAB_SEPARATOR_COLS as usize
-                } else {
-                    0
-                };
-                display_width(&t.label) + tab_close + sep + crate::tab_icon_cols(icons, i) as usize
-            })
-            .collect();
-        bar.layout(
-            rect.width,
-            rect.height,
-            0.0,
-            |i| {
-                let tab_close_cols = if bar.show_tab_close && bar.tabs[i].is_closable {
-                    close_cols
-                } else {
-                    0
-                };
-                crate::TabMeasure::new(tab_widths[i] as f32, tab_close_cols as f32)
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        )
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_with_chrome(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        chrome: &TabChrome,
-    ) -> crate::TabBarHits {
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
-        // Mirrors `draw_tab_bar_with_chrome`'s measurer exactly — the
-        // no-paint twin must reserve the same columns the paint path did.
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .map(|t| {
-                let has_close = bar.show_tab_close && t.is_closable;
-                let is_bracket = brackets && t.is_active;
-                let base = display_width(&t.label);
-                if is_bracket && has_close {
-                    base + 1 + 1 + 1
-                } else if is_bracket {
-                    base + 2
-                } else if has_close {
-                    base + close_cols
-                } else {
-                    // No close button and no bracket framing to supply a
-                    // visual boundary — reserve a column for the separator
-                    // glyph so adjacent labels don't run together.
-                    base + crate::tui::TAB_SEPARATOR_COLS as usize
-                }
-            })
-            .collect();
-        let layout = bar.layout(
-            rect.width,
-            rect.height,
-            0.0,
-            |i| {
-                let has_close = bar.show_tab_close && bar.tabs[i].is_closable;
-                let is_bracket = brackets && bar.tabs[i].is_active;
-                if is_bracket && has_close {
-                    crate::TabMeasure::new(tab_widths[i] as f32, 1.0).with_trailing(1.0)
-                } else if has_close {
-                    crate::TabMeasure::new(tab_widths[i] as f32, close_cols as f32)
-                } else {
-                    crate::TabMeasure::new(tab_widths[i] as f32, 0.0)
-                }
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        );
-
-        let mut hits = tab_bar_hits_from_layout(&layout, bar);
-        crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-
-        let active_idx = bar.tabs.iter().position(|t| t.is_active);
-        let reserved: usize = bar
-            .right_segments
-            .iter()
-            .map(|s| s.width_cells as usize)
-            .sum();
-        let effective_tab_area = (rect.width as usize).saturating_sub(reserved);
-
-        hits.correct_scroll_offset = if let Some(active) = active_idx {
-            TabBar::fit_active_scroll_offset(active, bar.tabs.len(), effective_tab_area, |i| {
-                tab_widths[i]
-            })
-        } else {
-            bar.scroll_offset
-        };
-
-        hits
-    }
-
-    /// Issue #919's `TabBarLayout`-returning counterpart to
-    /// [`Self::tab_bar_layout_with_chrome`] above — overridden (rather
-    /// than the trait default) for the same reason
-    /// [`Self::draw_tab_bar_with_chrome_layout`] is: TUI honours
-    /// [`crate::TabFrame::Brackets`] and must reserve the bracket-widened
-    /// columns.
-    fn resolve_tab_bar_layout_with_chrome(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        chrome: &TabChrome,
-    ) -> TabBarLayout {
-        let close_cols = if bar.show_tab_close {
-            crate::tui::TAB_CLOSE_COLS as usize
-        } else {
-            0
-        };
-        let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
-        let tab_widths: Vec<usize> = bar
-            .tabs
-            .iter()
-            .map(|t| {
-                let has_close = bar.show_tab_close && t.is_closable;
-                let is_bracket = brackets && t.is_active;
-                let base = display_width(&t.label);
-                if is_bracket && has_close {
-                    base + 1 + 1 + 1
-                } else if is_bracket {
-                    base + 2
-                } else if has_close {
-                    base + close_cols
-                } else {
-                    // No close button and no bracket framing to supply a
-                    // visual boundary — reserve a column for the separator
-                    // glyph so adjacent labels don't run together.
-                    base + crate::tui::TAB_SEPARATOR_COLS as usize
-                }
-            })
-            .collect();
-        bar.layout(
-            rect.width,
-            rect.height,
-            0.0,
-            |i| {
-                let has_close = bar.show_tab_close && bar.tabs[i].is_closable;
-                let is_bracket = brackets && bar.tabs[i].is_active;
-                if is_bracket && has_close {
-                    crate::TabMeasure::new(tab_widths[i] as f32, 1.0).with_trailing(1.0)
-                } else if has_close {
-                    crate::TabMeasure::new(tab_widths[i] as f32, close_cols as f32)
-                } else {
-                    crate::TabMeasure::new(tab_widths[i] as f32, 0.0)
-                }
-            },
-            |i| crate::SegmentMeasure::new(bar.right_segments[i].width_cells as f32),
-        )
-    }
-
-    fn activity_bar_layout(&self, rect: QRect, bar: &ActivityBar) -> Vec<crate::ActivityBarRowHit> {
-        let lh = 1.0_f32;
-        activity_bar_hits(rect, bar, lh)
-    }
-
-    fn draw_terminal(&mut self, rect: QRect, term: &TerminalPrim) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_terminal called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_terminal(frame.buffer_mut(), area, term, &theme);
-    }
-
-    fn draw_terminal_divider(&mut self, rect: QRect) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_terminal_divider called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_terminal_divider(frame.buffer_mut(), area.x, area.y, area.height, &theme);
-        // The primitive takes no `WidgetId` of its own (there is at
-        // most one divider on screen at a time), so register a fixed
-        // chrome id — otherwise this frame is indistinguishable from one
-        // where the no-op trait default silently dropped the call (C0
-        // paint smoke, contract §5b).
-        self.register_zone(WidgetId::new("chrome:terminal-divider"), rect);
-    }
-
-    fn draw_solid_fill(&mut self, rect: QRect, color: Color) {
-        let area = q_rect_to_ratatui(rect);
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_solid_fill called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_solid_fill(frame.buffer_mut(), area, color);
-        // Chrome-only paint (no text of its own) — only "observable"
-        // via a registered zone, mirroring `draw_terminal_divider`'s
-        // identical registration above. Callers that need a *semantic*
-        // id for click routing (e.g. `AppShell`'s divider) register their
-        // own zone on top of this one; this fixed id just proves the
-        // frame isn't the no-op trait default silently dropping the call
-        // (C0 paint smoke, contract §5b).
-        self.register_zone(WidgetId::new("chrome:solid-fill"), rect);
-    }
-
-    fn draw_text_display(&mut self, rect: QRect, td: &TextDisplay) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_text_display called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_text_display(frame.buffer_mut(), area, td, &theme);
-    }
-
-    fn draw_command_line(&mut self, rect: QRect, cmd: &CommandLine) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_command_line called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::command_line::draw_command_line(frame.buffer_mut(), area, cmd, &theme);
-    }
-
-    fn draw_command_line_selection(
-        &mut self,
-        rect: QRect,
-        cmd: &CommandLine,
-        selection: Option<(usize, usize)>,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_command_line_selection called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::command_line::draw_command_line_selection(
-            frame.buffer_mut(),
-            area,
-            cmd,
-            &theme,
-            selection,
-        );
-    }
-
-    fn command_line_layout(
-        &self,
-        rect: QRect,
-        cmd: &CommandLine,
-    ) -> crate::primitives::command_line::CommandLineLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::command_line::tui_command_line_layout(cmd, area)
-    }
-
-    fn text_display_layout(
-        &self,
-        rect: QRect,
-        td: &TextDisplay,
-    ) -> crate::primitives::text_display::TextDisplayLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_text_display_layout(td, area)
-    }
-
-    fn draw_text_input(
-        &mut self,
-        rect: QRect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_text_input called outside enter_frame_scope"
-            );
-            return self.text_input_layout(rect, ti);
-        };
-        crate::tui::draw_text_input(frame.buffer_mut(), area, ti, &theme)
-    }
-
-    fn text_input_layout(
-        &self,
-        rect: QRect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_text_input_layout(ti, area)
-    }
-
-    fn draw_tooltip(&mut self, tooltip: &crate::Tooltip, layout: &crate::TooltipLayout) {
-        self.draw_tooltip_with_chrome(tooltip, layout, &crate::TooltipChrome::default());
-    }
-
-    fn draw_tooltip_with_chrome(
-        &mut self,
-        tooltip: &crate::Tooltip,
-        layout: &crate::TooltipLayout,
-        chrome: &crate::TooltipChrome,
-    ) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_tooltip called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_tooltip_with_chrome(frame.buffer_mut(), tooltip, layout, chrome, &theme);
-        // Register the tooltip's own surface so a structural-parity
-        // observer (`ConformanceDriver::inventory().zones()`) can see the
-        // tooltip was drawn at all, not just infer it from text presence —
-        // `screen_has("Keybindings")` stayed true on both backends through
-        // #541 even though only one of them drew the chrome around it.
-        //
-        // Register `tooltip_painted_bounds`, not the raw float
-        // `layout.bounds` — `draw_tooltip` rounds to whole cells before
-        // painting, and registering the unrounded rect would report a
-        // surface that doesn't match what was actually drawn.
-        self.register_zone(tooltip.id, crate::tui::tooltip_painted_bounds(layout));
-    }
-
-    fn draw_context_menu(
-        &mut self,
-        menu: &crate::ContextMenu,
-        layout: &crate::ContextMenuLayout,
-    ) -> Vec<(QRect, crate::WidgetId)> {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&menu.id);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        // Issue #1117: the returned `Vec` is derived from `layout` (an
-        // argument, not frame state) below regardless of whether painting
-        // happens, so a missing frame only skips the paint, not the hit
-        // data a host still needs to route clicks.
-        if let Some(frame) = self.current_frame_mut() {
-            // No app-supplied glyph overrides on this path (that's
-            // `draw_context_menu_with_glyphs`'s job) — but an item's own
-            // `icon` still needs `nerd_fonts_enabled` to resolve its glyph
-            // instead of always falling back to ASCII.
-            crate::tui::draw_context_menu_with_glyphs(
-                frame.buffer_mut(),
-                menu,
-                layout,
-                &theme,
-                None,
-                nerd_fonts,
-            );
-        } else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_context_menu called outside enter_frame_scope"
-            );
-        }
-        // TUI rasteriser doesn't return hit data — derive from layout.
-        // The primitive's hit_test() is the canonical way; this Vec
-        // is here for trait parity with GTK.
-        let _ = menu;
-        layout
-            .hit_regions
-            .iter()
-            .filter_map(|(rect, hit)| match hit {
-                crate::primitives::context_menu::ContextMenuHit::Item(id) => Some((*rect, *id)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn draw_context_menu_with_glyphs(
-        &mut self,
-        menu: &crate::ContextMenu,
-        layout: &crate::ContextMenuLayout,
-        glyphs: Option<&crate::primitives::context_menu::ContextMenuGlyphs>,
-    ) -> Vec<(QRect, crate::WidgetId)> {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&menu.id);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        if let Some(frame) = self.current_frame_mut() {
-            crate::tui::draw_context_menu_with_glyphs(
-                frame.buffer_mut(),
-                menu,
-                layout,
-                &theme,
-                glyphs,
-                nerd_fonts,
-            );
-        } else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_context_menu_with_glyphs called outside enter_frame_scope"
-            );
-        }
-        layout
-            .hit_regions
-            .iter()
-            .filter_map(|(rect, hit)| match hit {
-                crate::primitives::context_menu::ContextMenuHit::Item(id) => Some((*rect, *id)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn draw_dialog(
-        &mut self,
-        dialog: &crate::primitives::dialog::Dialog,
-        layout: &crate::primitives::dialog::DialogLayout,
-    ) -> Vec<QRect> {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&dialog.id);
-        let theme = self.current_theme;
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        // Issue #1117: same rationale as `draw_context_menu` just above —
-        // the returned `Vec` comes from `layout`, not frame state.
-        if let Some(frame) = self.current_frame_mut() {
-            crate::tui::draw_dialog_with_nerd_fonts(
-                frame.buffer_mut(),
-                dialog,
-                layout,
-                &theme,
-                nerd_fonts_enabled,
-            );
-        } else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_dialog called outside enter_frame_scope"
-            );
-        }
-        // Derive button rects from the layout (TUI rasteriser doesn't
-        // return them; the primitive owns the layout).
-        layout
-            .visible_buttons
-            .iter()
-            .map(|vis| vis.bounds)
-            .collect()
-    }
-
-    fn draw_float(
-        &mut self,
-        float: &crate::primitives::float::Float,
-        layout: &crate::primitives::float::FloatLayout,
-    ) {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&float.id);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_float called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_float(frame.buffer_mut(), float, layout, &theme);
-        // Same convention `draw_scrollbar` uses for a chrome-only
-        // primitive: register the float's own bounds under its id so
-        // it's inventory-observable even when `border: false` leaves no
-        // painted glyph behind.
-        self.register_zone(float.id, layout.bounds);
-    }
-
-    // ─── #13: trait coverage for the rest of the rasterised primitives ──
-
-    fn draw_multi_section_view(
-        &mut self,
-        rect: QRect,
-        view: &crate::primitives::multi_section_view::MultiSectionView,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_multi_section_view called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_multi_section_view(frame.buffer_mut(), area, view, &theme, nerd_fonts);
-    }
-
-    fn msv_layout(
-        &self,
-        rect: QRect,
-        view: &crate::primitives::multi_section_view::MultiSectionView,
-    ) -> crate::primitives::multi_section_view::MultiSectionViewLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_msv_layout(view, area)
-    }
-
-    fn msv_metrics(&self) -> crate::primitives::multi_section_view::MsvLayoutMetrics {
-        crate::primitives::multi_section_view::MsvLayoutMetrics {
-            header_size: 1.0,
-            divider_size: 0.0,
-            scrollbar_size: 1.0,
-            cell_quantum: 1.0,
-        }
-    }
-
-    fn tree_layout(&self, rect: QRect, tree: &TreeView) -> crate::primitives::tree::TreeViewLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_tree_layout(tree, area)
-    }
-
-    fn tree_vscrollbar(&self, rect: QRect, tree: &TreeView) -> Option<crate::Scrollbar> {
-        // TUI rows are uniform 1-cell tall (see `tui_tree_layout`'s doc).
-        let area = q_rect_to_ratatui(rect);
-        tree.vscrollbar_with_track_width(
-            crate::event::Rect::new(
-                area.x as f32,
-                area.y as f32,
-                area.width as f32,
-                area.height as f32,
-            ),
-            1.0,
-            1.0,
-        )
-    }
-
-    fn form_layout(&self, rect: QRect, form: &Form) -> crate::primitives::form::FormLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_form_layout(form, area)
-    }
-
-    fn draw_editor(
-        &mut self,
-        rect: QRect,
-        editor: &crate::primitives::editor::Editor,
-    ) -> crate::backend::EditorPaintResult {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let right_reserve = self.editor_right_reserve_w.unwrap_or(0.0).max(0.0).round() as u16;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_editor called outside enter_frame_scope"
-            );
-            return crate::backend::EditorPaintResult::default();
-        };
-        let tui_result = crate::tui::draw_editor_with_reserve(
-            frame.buffer_mut(),
-            area,
-            editor,
-            &theme,
-            right_reserve,
-        );
-        // Cache for `render_frame` — `draw_editor` only sees
-        // the buffer, not the `Frame`, so it can't call
-        // `Frame::set_cursor_position` itself. See
-        // `last_cursor_position`'s field doc for the full handoff.
-        //
-        // Only overwrite on `Some`: a frame can call
-        // `draw_editor` once per window (e.g. a split), and only the active
-        // window's editor ever reports a `Some` cursor position — inactive
-        // windows correctly report `None` (see `RenderedWindow.cursor`'s
-        // `is_active` gating on the consumer side). Whichever call happened
-        // to run last used to win unconditionally, so an inactive window's
-        // `None` could clobber the active window's `Some` recorded earlier
-        // in the same frame, hiding the caret whenever paint order didn't
-        // happen to place the active window last. `begin_frame`
-        // already resets this to `None` at frame-start, so within a frame we
-        // only ever want to move from `None` to `Some`, never back.
-        if tui_result.cursor_position.is_some() {
-            self.last_cursor_position = tui_result.cursor_position;
-        }
-        crate::backend::EditorPaintResult {
-            // `tui_result.cursor_position` is the TUI-internal, already
-            // cell-rounded `(u16, u16)` shape `Frame::set_cursor_position`
-            // needs (see `last_cursor_position`'s doc); widen to the
-            // portable `Point` for the trait's return value.
-            cursor_position_native: tui_result
-                .cursor_position
-                .map(|(x, y)| crate::event::Point::new(x as f32, y as f32)),
-        }
-    }
-
     /// Steers the terminal emulator's hardware caret via DECSCUSR
     /// (crossterm's `SetCursorStyle`) — see [`Backend::set_caret_shape`]'s
     /// doc for why TUI is the one backend that overrides this (issue
@@ -3912,781 +2865,11 @@ impl Backend for TuiBackend {
     /// sequence didn't land." Errors are swallowed rather than
     /// propagated, matching this trait method's `()` return.
     fn set_caret_shape(&mut self, shape: crate::EditorCursorShape) {
-        use ratatui::crossterm::cursor::SetCursorStyle;
-        use ratatui::crossterm::execute;
-        let style = match shape {
-            crate::EditorCursorShape::Block => SetCursorStyle::SteadyBlock,
-            crate::EditorCursorShape::Bar => SetCursorStyle::SteadyBar,
-            crate::EditorCursorShape::Underline => SetCursorStyle::SteadyUnderScore,
-        };
-        let _ = execute!(std::io::stdout(), style);
-    }
-
-    fn draw_message_list(
-        &mut self,
-        rect: QRect,
-        list: &crate::primitives::message_list::MessageList,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let panel_bg = self.current_theme.background;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_message_list called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_message_list(frame.buffer_mut(), area, list, panel_bg);
-    }
-
-    fn draw_rich_text_popup(
-        &mut self,
-        popup: &crate::primitives::rich_text_popup::RichTextPopup,
-        layout: &crate::primitives::rich_text_popup::RichTextPopupLayout,
-    ) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_rich_text_popup called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_rich_text_popup(frame.buffer_mut(), popup, layout, &theme);
-    }
-
-    fn draw_find_replace(
-        &mut self,
-        rect: QRect,
-        panel: &crate::primitives::find_replace::FindReplacePanel,
-    ) {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        // TUI free function takes `editor_left: u16` for editor-relative
-        // positioning. The trait abstraction passes the panel's full
-        // rect; downstream consumers that want a non-zero editor offset
-        // should compose into a sub-rect.
-        let editor_left = area.x;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_find_replace called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_find_replace(frame.buffer_mut(), area, panel, &theme, editor_left);
-    }
-
-    fn draw_completions(
-        &mut self,
-        completions: &crate::primitives::completions::Completions,
-        layout: &crate::primitives::completions::CompletionsLayout,
-    ) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_completions called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_completions(frame.buffer_mut(), completions, layout, &theme);
-    }
-
-    fn draw_number_input(
-        &mut self,
-        number_input: &crate::primitives::number_input::NumberInput,
-        layout: &crate::primitives::number_input::NumberInputLayout,
-    ) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_number_input called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_number_input(frame.buffer_mut(), number_input, layout, &theme);
-        self.register_zone(number_input.id, layout.bounds);
-    }
-
-    fn draw_combo_box(
-        &mut self,
-        combo_box: &crate::primitives::combo_box::ComboBox,
-        layout: &crate::primitives::combo_box::ComboBoxLayout,
-    ) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_combo_box called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_combo_box(frame.buffer_mut(), combo_box, layout, &theme);
-        self.register_zone(combo_box.id, layout.field_bounds);
-    }
-
-    fn draw_date_picker(
-        &mut self,
-        date_picker: &crate::primitives::date_picker::DatePicker,
-        layout: &crate::primitives::date_picker::DatePickerLayout,
-    ) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_date_picker called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_date_picker(frame.buffer_mut(), date_picker, layout, &theme);
-        self.register_zone(date_picker.id, layout.bounds());
-    }
-
-    fn draw_scrollbar(
-        &mut self,
-        _rect: QRect,
-        scrollbar: &crate::primitives::scrollbar::Scrollbar,
-    ) {
-        let theme = self.current_theme;
-        let cell_bg = theme.background;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_scrollbar called outside enter_frame_scope"
-            );
-            return;
-        };
-        // The standalone TUI scrollbar primitive paints from its own
-        // `track` bounds; `rect` is unused (the primitive owns layout).
-        // Forward-compat parameter for backends that need a clip rect.
-        crate::tui::draw_scrollbar(frame.buffer_mut(), scrollbar, &theme, cell_bg);
-        // A scrollbar paints only glyphs (thumb/track), so on a
-        // pixel backend it would otherwise be indistinguishable from the
-        // no-op default. Register the primitive's own id at its own
-        // track bounds (not `_rect`, which the primitive ignores).
-        self.register_zone(scrollbar.id, scrollbar.track);
-    }
-
-    fn draw_drop_overlay(&mut self, overlay: &crate::primitives::drop_zone::DropOverlay) {
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_drop_overlay called outside enter_frame_scope"
-            );
-            return;
-        };
-        crate::tui::draw_drop_overlay(frame.buffer_mut(), overlay, &theme);
-        // `DropOverlay` carries no `WidgetId` (there is at most one
-        // overlay active at a time), so register a fixed chrome id at
-        // whichever sub-rect it actually drew — otherwise this frame is
-        // indistinguishable from one where the no-op default silently
-        // dropped the call (C0 paint smoke, contract §5b).
-        if let Some(bounds) = overlay.highlight.or(overlay.insertion_bar) {
-            self.register_zone(WidgetId::new("chrome:drop-overlay"), bounds);
-        }
-    }
-
-    fn draw_menu_bar(
-        &mut self,
-        rect: QRect,
-        bar: &MenuBar,
-    ) -> crate::primitives::menu_bar::MenuBarLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_menu_bar called outside enter_frame_scope"
-            );
-            return self.menu_bar_layout(rect, bar);
-        };
-        crate::tui::draw_menu_bar(frame.buffer_mut(), area, bar, &theme)
-    }
-
-    fn menu_bar_layout(
-        &self,
-        rect: QRect,
-        bar: &MenuBar,
-    ) -> crate::primitives::menu_bar::MenuBarLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_menu_bar_layout(bar, area)
-    }
-
-    fn draw_split(&mut self, rect: QRect, split: &Split) -> crate::primitives::split::SplitLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_split called outside enter_frame_scope"
-            );
-            // No zone registration either — nothing was actually painted.
-            return self.split_layout(rect, split);
-        };
-        let layout = crate::tui::draw_split(frame.buffer_mut(), area, split, &theme);
-        // `Split` paints a divider only — no text of its own — so a
-        // registered zone is the only way this frame is attributable to
-        // the primitive rather than indistinguishable from the trait's
-        // no-op default (C0 paint smoke, contract §5b).
-        self.register_zone(split.id, rect);
-        layout
-    }
-
-    fn split_layout(&self, rect: QRect, split: &Split) -> crate::primitives::split::SplitLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_split_layout(split, area)
-    }
-
-    fn draw_split_tree(
-        &mut self,
-        rect: QRect,
-        tree: &crate::primitives::split_tree::SplitTree,
-    ) -> crate::primitives::split_tree::SplitTreeLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_split_tree called outside enter_frame_scope"
-            );
-            // No zone registration either — nothing was actually painted.
-            return self.split_tree_layout(rect, tree);
-        };
-        let layout = crate::tui::draw_split_tree(frame.buffer_mut(), area, tree, &theme);
-        // Dividers only, and `SplitTree` (unlike `Split`) carries no
-        // id of its own — register a fixed chrome id, same pattern as
-        // `draw_terminal_divider` / `draw_drop_overlay`.
-        self.register_zone(WidgetId::new("chrome:split-tree"), rect);
-        layout
-    }
-
-    fn split_tree_layout(
-        &self,
-        rect: QRect,
-        tree: &crate::primitives::split_tree::SplitTree,
-    ) -> crate::primitives::split_tree::SplitTreeLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_split_tree_layout(tree, area)
-    }
-
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn draw_panel(
-        &mut self,
-        rect: QRect,
-        panel: &crate::primitives::panel::Panel,
-    ) -> crate::primitives::panel::PanelLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_panel called outside enter_frame_scope"
-            );
-            return self.panel_layout(rect, panel);
-        };
-        crate::tui::draw_panel(frame.buffer_mut(), area, panel, &theme)
-    }
-
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn panel_layout(
-        &self,
-        rect: QRect,
-        panel: &crate::primitives::panel::Panel,
-    ) -> crate::primitives::panel::PanelLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_panel_layout(panel, area)
-    }
-
-    fn draw_canvas(
-        &mut self,
-        rect: QRect,
-        canvas: &crate::primitives::canvas::Canvas,
-    ) -> crate::primitives::canvas::CanvasLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_canvas called outside enter_frame_scope"
-            );
-            return self.canvas_layout(rect, canvas);
-        };
-        crate::tui::draw_canvas(frame.buffer_mut(), area, canvas, &theme)
-    }
-
-    fn draw_toast_overlay(
-        &mut self,
-        rect: QRect,
-        stack: &crate::primitives::toast::ToastOverlay,
-    ) -> crate::primitives::toast::ToastStackLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_toast_stack called outside enter_frame_scope"
-            );
-            return self.toast_stack_layout(rect, stack);
-        };
-        crate::tui::draw_toast_stack(frame.buffer_mut(), area, stack, &theme)
-    }
-
-    fn toast_stack_layout(
-        &self,
-        rect: QRect,
-        stack: &crate::primitives::toast::ToastOverlay,
-    ) -> crate::primitives::toast::ToastStackLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_toast_stack_layout(stack, area)
-    }
-
-    fn draw_pipeline_view(
-        &mut self,
-        rect: QRect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_pipeline_view called outside enter_frame_scope"
-            );
-            return self.pipeline_view_layout(rect, view);
-        };
-        crate::tui::draw_pipeline_view(frame.buffer_mut(), area, view, &theme)
-    }
-
-    fn pipeline_view_layout(
-        &self,
-        rect: QRect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_pipeline_view_layout(view, area)
-    }
-
-    fn draw_progress(
-        &mut self,
-        rect: QRect,
-        bar: &crate::primitives::progress::ProgressBar,
-    ) -> crate::primitives::progress::ProgressBarLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_progress called outside enter_frame_scope"
-            );
-            return self.progress_layout(rect, bar);
-        };
-        crate::tui::draw_progress(frame.buffer_mut(), area, bar, &theme)
-    }
-
-    fn progress_layout(
-        &self,
-        rect: QRect,
-        bar: &crate::primitives::progress::ProgressBar,
-    ) -> crate::primitives::progress::ProgressBarLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_progress_layout(bar, area)
-    }
-
-    fn draw_spinner(
-        &mut self,
-        rect: QRect,
-        spinner: &crate::primitives::spinner::Spinner,
-    ) -> crate::primitives::spinner::SpinnerLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_spinner called outside enter_frame_scope"
-            );
-            return self.spinner_layout(rect, spinner);
-        };
-        crate::tui::draw_spinner(frame.buffer_mut(), area, spinner, &theme)
-    }
-
-    fn spinner_layout(
-        &self,
-        rect: QRect,
-        spinner: &crate::primitives::spinner::Spinner,
-    ) -> crate::primitives::spinner::SpinnerLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_spinner_layout(spinner, area)
-    }
-
-    fn draw_button(
-        &mut self,
-        rect: QRect,
-        button: &crate::primitives::button::Button,
-    ) -> crate::primitives::button::ButtonLayout {
-        self.draw_button_with_state(rect, button, &crate::InteractionState::new())
-    }
-
-    fn draw_button_with_state(
-        &mut self,
-        rect: QRect,
-        button: &crate::primitives::button::Button,
-        interaction: &crate::InteractionState,
-    ) -> crate::primitives::button::ButtonLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_button called outside enter_frame_scope"
-            );
-            return self.button_layout(rect, button);
-        };
-        crate::tui::draw_button_interactive(
-            frame.buffer_mut(),
-            area,
-            button,
-            &theme,
-            interaction.is_hovered(&button.id),
-            interaction.is_pressed(&button.id),
-            nerd_fonts,
-        )
-    }
-
-    fn button_layout(
-        &self,
-        rect: QRect,
-        button: &crate::primitives::button::Button,
-    ) -> crate::primitives::button::ButtonLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_button_layout(button, area)
-    }
-
-    fn draw_radio_group(
-        &mut self,
-        rect: QRect,
-        group: &crate::primitives::radio_group::RadioGroup,
-    ) -> crate::primitives::radio_group::RadioGroupLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_radio_group called outside enter_frame_scope"
-            );
-            return self.radio_group_layout(rect, group);
-        };
-        crate::tui::draw_radio_group(frame.buffer_mut(), area, group, &theme)
-    }
-
-    fn radio_group_layout(
-        &self,
-        rect: QRect,
-        group: &crate::primitives::radio_group::RadioGroup,
-    ) -> crate::primitives::radio_group::RadioGroupLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_radio_group_layout(group, area)
-    }
-
-    fn draw_switch(
-        &mut self,
-        rect: QRect,
-        switch: &crate::primitives::switch::Switch,
-    ) -> crate::primitives::switch::SwitchLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_switch called outside enter_frame_scope"
-            );
-            return self.switch_layout(rect, switch);
-        };
-        crate::tui::draw_switch(frame.buffer_mut(), area, switch, &theme)
-    }
-
-    fn switch_layout(
-        &self,
-        rect: QRect,
-        switch: &crate::primitives::switch::Switch,
-    ) -> crate::primitives::switch::SwitchLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_switch_layout(switch, area)
-    }
-
-    fn draw_command_center(
-        &mut self,
-        rect: QRect,
-        cc: &crate::primitives::command_center::CommandCenter,
-    ) -> crate::primitives::command_center::CommandCenterLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_command_center called outside enter_frame_scope"
-            );
-            return self.command_center_layout(rect, cc);
-        };
-        crate::tui::draw_command_center(frame.buffer_mut(), area, cc, &theme)
-    }
-
-    fn command_center_layout(
-        &self,
-        rect: QRect,
-        cc: &crate::primitives::command_center::CommandCenter,
-    ) -> crate::primitives::command_center::CommandCenterLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_command_center_layout(cc, area)
-    }
-
-    fn draw_chart(
-        &mut self,
-        rect: QRect,
-        chart: &crate::primitives::chart::Chart,
-        hovered_point: Option<(usize, usize)>,
-        crosshair_x: Option<f64>,
-    ) -> crate::primitives::chart::ChartLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_chart called outside enter_frame_scope"
-            );
-            return self.chart_layout(rect, chart);
-        };
-        crate::tui::draw_chart(
-            frame.buffer_mut(),
-            area,
-            chart,
-            &theme,
-            hovered_point,
-            crosshair_x,
-        )
-    }
-
-    fn chart_layout(
-        &self,
-        rect: QRect,
-        chart: &crate::primitives::chart::Chart,
-    ) -> crate::primitives::chart::ChartLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_chart_layout(chart, area)
-    }
-
-    fn draw_toolbar_with_options(
-        &mut self,
-        rect: QRect,
-        bar: &crate::primitives::toolbar::Toolbar,
-        interaction: &crate::interaction::InteractionState,
-        options: crate::primitives::toolbar::ToolbarPaintOptions,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_toolbar_with_options called outside enter_frame_scope"
-            );
-            return self.toolbar_layout(rect, bar);
-        };
-        crate::tui::draw_toolbar_with_options(
-            frame.buffer_mut(),
-            area,
-            bar,
-            &theme,
-            interaction.hovered(),
-            interaction.pressed(),
-            options,
-        )
-    }
-
-    fn toolbar_layout(
-        &self,
-        rect: QRect,
-        bar: &crate::primitives::toolbar::Toolbar,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_toolbar_layout(bar, area)
-    }
-
-    fn draw_sidebar_panel_interactive(
-        &mut self,
-        rect: QRect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-        interaction: &crate::interaction::InteractionState,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let (hovered_toolbar_id, pressed_toolbar_id) =
-            (interaction.hovered(), interaction.pressed());
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_sidebar_panel called outside enter_frame_scope"
-            );
-            return self.sidebar_panel_layout(rect, panel);
-        };
-        crate::tui::draw_sidebar_panel(
-            frame.buffer_mut(),
-            area,
-            panel,
-            &theme,
-            hovered_toolbar_id,
-            pressed_toolbar_id,
-        )
-    }
-
-    fn sidebar_panel_layout(
-        &self,
-        rect: QRect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let area = q_rect_to_ratatui(rect);
-        crate::tui::tui_sidebar_panel_layout(panel, area)
-    }
-
-    fn draw_diff_view(
-        &mut self,
-        rect: QRect,
-        view: &crate::primitives::diff_view::DiffView,
-    ) -> crate::primitives::diff_view::DiffViewLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_diff_view called outside enter_frame_scope"
-            );
-            return self.diff_view_layout(rect, view);
-        };
-        crate::tui::draw_diff_view(frame.buffer_mut(), area, view, &theme)
-    }
-
-    fn draw_board(
-        &mut self,
-        rect: QRect,
-        model: &crate::primitives::board::BoardModel,
-    ) -> crate::primitives::board::BoardLayout {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_board called outside enter_frame_scope"
-            );
-            return self.board_layout(rect, model);
-        };
-        crate::tui::draw_board(frame.buffer_mut(), area, model, &theme)
-    }
-
-    fn board_layout(
-        &self,
-        rect: QRect,
-        model: &crate::primitives::board::BoardModel,
-    ) -> crate::primitives::board::BoardLayout {
-        crate::tui::tui_board_layout(model, q_rect_to_ratatui(rect))
-    }
-
-    fn draw_minimap(
-        &mut self,
-        rect: QRect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::backend::MinimapPaintResult {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let sizing = self.minimap_sizing;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_minimap called outside enter_frame_scope"
-            );
-            // Mirrors `MacBackend`'s pre-#802 `painted: false` report — the
-            // real layout, nothing rasterised, no zone registered.
-            return crate::backend::MinimapPaintResult {
-                layout: self.minimap_layout(rect, minimap),
-                painted: false,
-            };
-        };
-        let layout = match sizing {
-            Some(sizing) => {
-                let cols_per_cell =
-                    crate::tui::minimap::resolve_cols_per_cell(minimap, area.width as usize);
-                crate::tui::draw_minimap_with_sizing(
-                    frame.buffer_mut(),
-                    area,
-                    minimap,
-                    &theme,
-                    cols_per_cell,
-                    sizing,
-                )
-            }
-            None => crate::tui::draw_minimap(frame.buffer_mut(), area, minimap, &theme),
-        };
-        self.register_zone(minimap.id, rect);
-        crate::backend::MinimapPaintResult {
-            layout,
-            painted: true,
-        }
-    }
-
-    fn minimap_layout(
-        &self,
-        rect: QRect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::primitives::minimap::MinimapLayout {
-        let area = q_rect_to_ratatui(rect);
-        match self.minimap_sizing {
-            Some(sizing) => crate::tui::tui_minimap_layout_with_sizing(minimap, area, sizing),
-            None => crate::tui::tui_minimap_layout(minimap, area),
-        }
-    }
-
-    fn minimap_sizing(&self) -> Option<crate::primitives::minimap::MinimapSizing> {
-        self.minimap_sizing
-    }
-
-    fn set_minimap_sizing(&mut self, sizing: Option<crate::primitives::minimap::MinimapSizing>) {
-        self.minimap_sizing = sizing;
-    }
-
-    fn editor_right_reserve_w(&self) -> Option<f32> {
-        self.editor_right_reserve_w
-    }
-
-    fn set_editor_right_reserve_w(&mut self, px: Option<f32>) {
-        // Quantise to a whole cell at set-time (one TUI cell == one pixel
-        // unit here), so the stored value already matches what
-        // `draw_editor_with_reserve`'s `.round() as u16` produces. Without
-        // this, a non-integral `px` (e.g. `Some(2.5)`) would round one way
-        // for `editor_layout`'s raw-`f32` fold and round again
-        // (independently) for the `u16` cast, and the two could disagree.
-        self.editor_right_reserve_w = px.map(|v| v.max(0.0).round());
-    }
-
-    fn draw_image(
-        &mut self,
-        rect: QRect,
-        image: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        let area = q_rect_to_ratatui(rect);
-        let theme = self.current_theme;
-        let Some(frame) = self.current_frame_mut() else {
-            debug_assert!(
-                false,
-                "TuiBackend::draw_image called outside enter_frame_scope"
-            );
-            // Mirrors the win/macOS "no rasteriser" report —
-            // no zone registered either, since nothing was painted.
-            return crate::backend::ImagePaintResult::Unsupported;
-        };
-        let result = crate::tui::draw_image(frame.buffer_mut(), area, image, &theme);
-        self.register_zone(image.id, rect);
-        result
+        self.write_hardware_caret_shape(match shape {
+            crate::EditorCursorShape::Block => crate::CursorShape::Block,
+            crate::EditorCursorShape::Bar => crate::CursorShape::Bar,
+            crate::EditorCursorShape::Underline => crate::CursorShape::Underline,
+        });
     }
 
     // ─── Window control ─────────────────────────────────────────────────
@@ -4724,9 +2907,8 @@ impl crate::backend::WindowControl for TuiBackend {
 //
 // Phase B.4 Stage 3b: prove the `Backend` trait is genuinely consumable
 // by app code that's *generic* over the backend, not just by `TuiBackend`
-// specifically. A minimal `MockBackend` records each `draw_*` call into
-// a `Vec<DrawCall>`; a generic `<B: Backend>` helper invokes the trait
-// methods; assertions verify the calls landed.
+// specifically: a generic `<B: Backend>` helper paints through the trait,
+// and a minimal `MockBackend` with no paint or cell surface implements it.
 //
 // This is the architectural proof point Stage 3 was designed around:
 // once the trait works against TuiBackend AND a foreign mock, future
@@ -4736,57 +2918,28 @@ impl crate::backend::WindowControl for TuiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::MessageDialogOptions;
-    use crate::{
-        ListItem, ListView, Palette, PaletteItem, StyledSpan, StyledText, TerminalCursorShape,
-        WidgetId,
-    };
-
-    /// Records every draw call so tests can assert what the trait
-    /// boundary actually delivers.
-    #[derive(Debug, Clone, PartialEq)]
-    enum DrawCall {
-        List { rect: QRect, item_count: usize },
-        Palette { rect: QRect, item_count: usize },
-    }
-
-    /// An empty [`TabBarLayout`] for this mock's issue #919 stubs —
-    /// `TabBarLayout` has no `Default` impl (unlike `TabBarHits`), so the
-    /// inert-but-real return value needs a literal.
-    fn mock_empty_tab_bar_layout() -> TabBarLayout {
-        TabBarLayout {
-            bar_width: 0.0,
-            bar_height: 0.0,
-            visible_tabs: Vec::new(),
-            visible_segments: Vec::new(),
-            scroll_left: None,
-            scroll_right: None,
-            hit_regions: Vec::new(),
-            resolved_scroll_offset: 0,
-        }
-    }
+    use crate::backend::{DrawsPrimitives, MessageDialogOptions};
+    use crate::{ListItem, ListView, Palette, PaletteItem, StyledSpan, StyledText, WidgetId};
 
     struct MockBackend {
-        calls: Vec<DrawCall>,
         modal_stack: Rc<RefCell<ModalStack>>,
         drag_state: Rc<RefCell<DragState>>,
         services: crate::testing::NullPlatformServices,
         viewport: Viewport,
         theme: crate::Theme,
-        focus: crate::focus::FocusManager,
+        focus_tree: crate::focus::FocusTree,
         invalidation_log: crate::backend::InvalidationLog,
     }
 
     impl MockBackend {
         fn new() -> Self {
             Self {
-                calls: Vec::new(),
                 modal_stack: Rc::new(RefCell::new(ModalStack::new())),
                 drag_state: Rc::new(RefCell::new(DragState::new())),
                 services: crate::testing::NullPlatformServices::new(),
                 viewport: Viewport::new(80.0, 24.0, 1.0),
                 theme: crate::Theme::default(),
-                focus: crate::focus::FocusManager::new(),
+                focus_tree: crate::focus::FocusTree::new(),
                 invalidation_log: crate::backend::InvalidationLog::new(),
             }
         }
@@ -4812,7 +2965,7 @@ mod tests {
             Vec::new()
         }
         fn waker(&self) -> std::sync::Arc<dyn Fn(crate::UserPayload) + Send + Sync> {
-            // `MockBackend` only records `draw_*` calls for assertions — no
+            // `MockBackend` has no
             // event loop for a wake to reach. No-op, matching `poll_events`/
             // `wait_events` above. Real cross-thread wake delivery is
             // covered against `TuiBackend` itself, not this recorder.
@@ -4835,11 +2988,11 @@ mod tests {
         fn drag_state_handle(&self) -> Rc<RefCell<DragState>> {
             self.drag_state.clone()
         }
-        fn focus_manager(&self) -> &crate::focus::FocusManager {
-            &self.focus
+        fn focus_tree(&self) -> &crate::focus::FocusTree {
+            &self.focus_tree
         }
         fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
-            self.focus.set_focus(id)
+            self.focus_tree.set_focus(id.map(|id| (id, None)))
         }
         fn draw_focus_ring(&mut self, _r: QRect) {}
         fn services(&self) -> &dyn PlatformServices {
@@ -4850,266 +3003,10 @@ mod tests {
             crate::backend::BackendCaps::empty()
         }
 
-        fn draw_list(&mut self, rect: QRect, list: &ListView) {
-            self.calls.push(DrawCall::List {
-                rect,
-                item_count: list.items.len(),
-            });
-        }
-
-        fn draw_data_table(
-            &mut self,
-            _rect: QRect,
-            _table: &crate::DataTable,
-            _hovered_idx: Option<usize>,
-        ) -> crate::DataTableLayout {
-            crate::DataTableLayout {
-                header_height: 0.0,
-                row_height: 0.0,
-                columns: Vec::new(),
-                visible_rows: 0,
-                viewport_width: 0.0,
-                viewport_height: 0.0,
-                scrollbar_width: 0.0,
-                content_width: 0.0,
-                h_scrollbar_height: 0.0,
-                footer_height: 0.0,
-                h_scroll: 0.0,
-                inset_x: 0.0,
-                inset_y: 0.0,
-            }
-        }
-        fn data_table_layout(
-            &self,
-            _rect: QRect,
-            _table: &crate::DataTable,
-        ) -> crate::DataTableLayout {
-            crate::DataTableLayout {
-                header_height: 0.0,
-                row_height: 0.0,
-                columns: Vec::new(),
-                visible_rows: 0,
-                viewport_width: 0.0,
-                viewport_height: 0.0,
-                scrollbar_width: 0.0,
-                content_width: 0.0,
-                h_scrollbar_height: 0.0,
-                footer_height: 0.0,
-                h_scroll: 0.0,
-                inset_x: 0.0,
-                inset_y: 0.0,
-            }
-        }
-        fn list_hscrollbar(&self, _rect: QRect, _list: &ListView) -> Option<crate::Scrollbar> {
-            None
-        }
-        fn list_vscrollbar(&self, _rect: QRect, _list: &ListView) -> Option<crate::Scrollbar> {
-            None
-        }
-        fn list_layout(&self, rect: QRect, list: &ListView) -> crate::ListViewLayout {
-            crate::tui::tui_list_layout(q_rect_to_ratatui(rect), list)
-        }
-        fn draw_palette(&mut self, rect: QRect, palette: &Palette) {
-            self.calls.push(DrawCall::Palette {
-                rect,
-                item_count: palette.items.len(),
-            });
-        }
-        fn palette_layout(&self, rect: QRect, palette: &Palette) -> crate::PaletteLayout {
-            crate::tui::tui_palette_layout(q_rect_to_ratatui(rect), palette)
-        }
-
-        // The other 7 trait methods are unimplemented — this mock only
-        // records the ones the cross-backend test actually exercises.
-        fn draw_tree(&mut self, _r: QRect, _t: &TreeView) {}
-        fn draw_form(&mut self, _r: QRect, _f: &Form) {}
-        fn draw_settings_chrome(
-            &mut self,
-            _r: QRect,
-            _header_text: &str,
-            _query: &str,
-            _placeholder: &str,
-            _active: bool,
-        ) {
-        }
-        fn draw_status_bar_interactive(
-            &mut self,
-            _r: QRect,
-            _b: &StatusBar,
-            _interaction: &crate::interaction::InteractionState,
-        ) -> crate::StatusBarLayout {
-            crate::StatusBarLayout {
-                bar_width: 0.0,
-                bar_height: 0.0,
-                visible_segments: Vec::new(),
-                hit_regions: Vec::new(),
-                resolved_right_start: 0,
-            }
-        }
-        #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-        fn draw_tab_bar(
-            &mut self,
-            _r: QRect,
-            _b: &TabBar,
-            _hovered_close_tab: Option<usize>,
-        ) -> crate::TabBarHits {
-            crate::TabBarHits::default()
-        }
-        #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-        fn draw_tab_bar_icons(
-            &mut self,
-            _r: QRect,
-            _b: &TabBar,
-            _icons: &[Option<crate::TabIcon>],
-            _hovered_close_tab: Option<usize>,
-        ) -> crate::TabBarHits {
-            crate::TabBarHits::default()
-        }
-        fn draw_tab_bar_layout(
-            &mut self,
-            _r: QRect,
-            _b: &TabBar,
-            _hovered_close_tab: Option<usize>,
-        ) -> TabBarLayout {
-            mock_empty_tab_bar_layout()
-        }
-        fn draw_tab_bar_icons_layout(
-            &mut self,
-            _r: QRect,
-            _b: &TabBar,
-            _icons: &[Option<crate::TabIcon>],
-            _hovered_close_tab: Option<usize>,
-        ) -> TabBarLayout {
-            mock_empty_tab_bar_layout()
-        }
-        fn draw_activity_bar(
-            &mut self,
-            _r: QRect,
-            _b: &ActivityBar,
-            _h: Option<usize>,
-        ) -> Vec<crate::ActivityBarRowHit> {
-            Vec::new()
-        }
-        fn draw_terminal(&mut self, _r: QRect, _t: &TerminalPrim) {}
-        fn draw_terminal_divider(&mut self, _r: QRect) {}
-        fn draw_solid_fill(&mut self, _r: QRect, _c: Color) {}
-        fn draw_text_display(&mut self, _r: QRect, _t: &TextDisplay) {}
-        fn draw_command_line(&mut self, _r: QRect, _c: &CommandLine) {}
-        fn draw_command_line_selection(
-            &mut self,
-            _r: QRect,
-            _c: &CommandLine,
-            _s: Option<(usize, usize)>,
-        ) {
-        }
-        fn command_line_layout(
-            &self,
-            _r: QRect,
-            _c: &CommandLine,
-        ) -> crate::primitives::command_line::CommandLineLayout {
-            Default::default()
-        }
-        fn status_bar_layout(&self, _r: QRect, _b: &StatusBar) -> crate::StatusBarLayout {
-            crate::StatusBarLayout {
-                bar_width: 0.0,
-                bar_height: 0.0,
-                visible_segments: Vec::new(),
-                hit_regions: Vec::new(),
-                resolved_right_start: 0,
-            }
-        }
-        #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-        fn tab_bar_layout(&self, _r: QRect, _b: &TabBar) -> crate::TabBarHits {
-            crate::TabBarHits::default()
-        }
-        #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-        fn tab_bar_layout_icons(
-            &self,
-            _r: QRect,
-            _b: &TabBar,
-            _icons: &[Option<crate::TabIcon>],
-        ) -> crate::TabBarHits {
-            crate::TabBarHits::default()
-        }
-        fn resolve_tab_bar_layout(&self, _r: QRect, _b: &TabBar) -> TabBarLayout {
-            mock_empty_tab_bar_layout()
-        }
-        fn resolve_tab_bar_layout_icons(
-            &self,
-            _r: QRect,
-            _b: &TabBar,
-            _icons: &[Option<crate::TabIcon>],
-        ) -> TabBarLayout {
-            mock_empty_tab_bar_layout()
-        }
-        fn activity_bar_layout(
-            &self,
-            _r: QRect,
-            _b: &ActivityBar,
-        ) -> Vec<crate::ActivityBarRowHit> {
-            Vec::new()
-        }
-        fn text_display_layout(
-            &self,
-            r: QRect,
-            td: &TextDisplay,
-        ) -> crate::primitives::text_display::TextDisplayLayout {
-            td.layout(r.width, r.height, |_| {
-                crate::primitives::text_display::TextDisplayLineMeasure::new(1.0)
-            })
-        }
-        fn draw_text_input(
-            &mut self,
-            r: QRect,
-            ti: &crate::primitives::text_input::TextInput,
-        ) -> crate::primitives::text_input::TextInputLayout {
-            ti.layout(
-                r,
-                crate::primitives::text_input::TextInputMeasure::new(1.0, 1.0),
-            )
-        }
-        fn text_input_layout(
-            &self,
-            r: QRect,
-            ti: &crate::primitives::text_input::TextInput,
-        ) -> crate::primitives::text_input::TextInputLayout {
-            ti.layout(
-                r,
-                crate::primitives::text_input::TextInputMeasure::new(1.0, 1.0),
-            )
-        }
-        fn draw_number_input(&mut self, _n: &crate::NumberInput, _l: &crate::NumberInputLayout) {}
-        fn draw_combo_box(&mut self, _c: &crate::ComboBox, _l: &crate::ComboBoxLayout) {}
-        fn draw_date_picker(&mut self, _d: &crate::DatePicker, _l: &crate::DatePickerLayout) {}
-        fn draw_tooltip(&mut self, _t: &crate::Tooltip, _l: &crate::TooltipLayout) {}
-        fn draw_context_menu(
-            &mut self,
-            _m: &crate::ContextMenu,
-            _l: &crate::ContextMenuLayout,
-        ) -> Vec<(QRect, crate::WidgetId)> {
-            Vec::new()
-        }
-        fn draw_dialog(
-            &mut self,
-            _d: &crate::primitives::dialog::Dialog,
-            _l: &crate::primitives::dialog::DialogLayout,
-        ) -> Vec<QRect> {
-            Vec::new()
-        }
-        fn draw_float(
-            &mut self,
-            _f: &crate::primitives::float::Float,
-            _l: &crate::primitives::float::FloatLayout,
-        ) {
-        }
-
         fn char_width(&self) -> f32 {
             1.0
         }
         fn line_height(&self) -> f32 {
-            1.0
-        }
-        fn list_char_width(&self) -> f32 {
             1.0
         }
 
@@ -5125,538 +3022,14 @@ mod tests {
                 ui_size_pt: 0.0,
             }
         }
-
-        // ── #13: stubs for the trait methods added with this issue ──
-
-        fn draw_multi_section_view(
-            &mut self,
-            _r: QRect,
-            _v: &crate::primitives::multi_section_view::MultiSectionView,
-        ) {
-        }
-
-        fn msv_layout(
-            &self,
-            r: QRect,
-            v: &crate::primitives::multi_section_view::MultiSectionView,
-        ) -> crate::primitives::multi_section_view::MultiSectionViewLayout {
-            // Mock returns the primitive's natural layout with default
-            // metrics — sufficient for cross-backend compile checks.
-            v.layout(
-                r,
-                crate::primitives::multi_section_view::MsvLayoutMetrics::default(),
-                |_| crate::primitives::multi_section_view::SectionMeasure::default(),
-            )
-        }
-
-        fn msv_metrics(&self) -> crate::primitives::multi_section_view::MsvLayoutMetrics {
-            crate::primitives::multi_section_view::MsvLayoutMetrics::default()
-        }
-
-        fn tree_layout(&self, r: QRect, t: &TreeView) -> crate::primitives::tree::TreeViewLayout {
-            t.layout(r.width, r.height, |_| {
-                crate::primitives::tree::TreeRowMeasure::new(1.0)
-            })
-        }
-
-        fn tree_vscrollbar(&self, r: QRect, t: &TreeView) -> Option<crate::Scrollbar> {
-            t.vscrollbar_with_track_width(r, 1.0, 1.0)
-        }
-
-        fn form_layout(&self, r: QRect, form: &Form) -> crate::primitives::form::FormLayout {
-            let area = q_rect_to_ratatui(r);
-            crate::tui::tui_form_layout(form, area)
-        }
-
-        fn draw_editor(
-            &mut self,
-            _r: QRect,
-            _e: &crate::primitives::editor::Editor,
-        ) -> crate::backend::EditorPaintResult {
-            crate::backend::EditorPaintResult::default()
-        }
-
-        fn draw_message_list(
-            &mut self,
-            _r: QRect,
-            _l: &crate::primitives::message_list::MessageList,
-        ) {
-        }
-
-        fn draw_rich_text_popup(
-            &mut self,
-            _p: &crate::primitives::rich_text_popup::RichTextPopup,
-            _l: &crate::primitives::rich_text_popup::RichTextPopupLayout,
-        ) {
-        }
-
-        fn draw_find_replace(
-            &mut self,
-            _r: QRect,
-            _p: &crate::primitives::find_replace::FindReplacePanel,
-        ) {
-        }
-
-        fn draw_completions(
-            &mut self,
-            _c: &crate::primitives::completions::Completions,
-            _l: &crate::primitives::completions::CompletionsLayout,
-        ) {
-        }
-
-        fn draw_scrollbar(&mut self, _r: QRect, _s: &crate::primitives::scrollbar::Scrollbar) {}
-        fn draw_drop_overlay(&mut self, _o: &crate::primitives::drop_zone::DropOverlay) {}
-
-        fn draw_menu_bar(
-            &mut self,
-            _r: QRect,
-            bar: &MenuBar,
-        ) -> crate::primitives::menu_bar::MenuBarLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            bar.layout(bounds, |_| {
-                crate::primitives::menu_bar::MenuBarItemMeasure::new(0.0)
-            })
-        }
-
-        fn menu_bar_layout(
-            &self,
-            _r: QRect,
-            bar: &MenuBar,
-        ) -> crate::primitives::menu_bar::MenuBarLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            bar.layout(bounds, |_| {
-                crate::primitives::menu_bar::MenuBarItemMeasure::new(0.0)
-            })
-        }
-
-        fn draw_split(
-            &mut self,
-            _r: QRect,
-            split: &Split,
-        ) -> crate::primitives::split::SplitLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            split.layout(bounds, crate::primitives::split::SplitMeasure::new(1.0))
-        }
-
-        fn split_layout(&self, _r: QRect, split: &Split) -> crate::primitives::split::SplitLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            split.layout(bounds, crate::primitives::split::SplitMeasure::new(1.0))
-        }
-
-        fn draw_split_tree(
-            &mut self,
-            _r: QRect,
-            tree: &crate::primitives::split_tree::SplitTree,
-        ) -> crate::primitives::split_tree::SplitTreeLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            tree.layout(
-                bounds,
-                crate::primitives::split_tree::SplitTreeMeasure::new(1.0),
-            )
-        }
-
-        fn split_tree_layout(
-            &self,
-            _r: QRect,
-            tree: &crate::primitives::split_tree::SplitTree,
-        ) -> crate::primitives::split_tree::SplitTreeLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            tree.layout(
-                bounds,
-                crate::primitives::split_tree::SplitTreeMeasure::new(1.0),
-            )
-        }
-
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`; this test double is its own plumbing.
-        fn draw_panel(
-            &mut self,
-            _r: QRect,
-            panel: &crate::primitives::panel::Panel,
-        ) -> crate::primitives::panel::PanelLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            panel.layout(bounds, crate::primitives::panel::PanelMeasure::new(1.0))
-        }
-
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`; this test double is its own plumbing.
-        fn panel_layout(
-            &self,
-            _r: QRect,
-            panel: &crate::primitives::panel::Panel,
-        ) -> crate::primitives::panel::PanelLayout {
-            let bounds = crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height);
-            panel.layout(bounds, crate::primitives::panel::PanelMeasure::new(1.0))
-        }
-
-        fn draw_canvas(
-            &mut self,
-            r: QRect,
-            canvas: &crate::primitives::canvas::Canvas,
-        ) -> crate::primitives::canvas::CanvasLayout {
-            let bounds = crate::event::Rect::new(r.x, r.y, r.width, r.height);
-            canvas.layout(bounds)
-        }
-
-        fn draw_toast_overlay(
-            &mut self,
-            _r: QRect,
-            stack: &crate::primitives::toast::ToastOverlay,
-        ) -> crate::primitives::toast::ToastStackLayout {
-            stack.layout(_r.x, _r.y, _r.width, _r.height, 1.0, 1.0, |_| {
-                crate::primitives::toast::ToastMeasure::new(40.0, 1.0)
-            })
-        }
-
-        fn toast_stack_layout(
-            &self,
-            _r: QRect,
-            stack: &crate::primitives::toast::ToastOverlay,
-        ) -> crate::primitives::toast::ToastStackLayout {
-            stack.layout(_r.x, _r.y, _r.width, _r.height, 1.0, 1.0, |_| {
-                crate::primitives::toast::ToastMeasure::new(40.0, 1.0)
-            })
-        }
-
-        fn draw_pipeline_view(
-            &mut self,
-            _r: QRect,
-            view: &crate::primitives::pipeline_view::PipelineView,
-        ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-            view.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::pipeline_view::PipelineViewMeasure::new(
-                    _r.width, _r.height, 4.0, 10.0,
-                ),
-            )
-        }
-
-        fn pipeline_view_layout(
-            &self,
-            _r: QRect,
-            view: &crate::primitives::pipeline_view::PipelineView,
-        ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-            view.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::pipeline_view::PipelineViewMeasure::new(
-                    _r.width, _r.height, 4.0, 10.0,
-                ),
-            )
-        }
-
-        fn draw_progress(
-            &mut self,
-            _r: QRect,
-            bar: &crate::primitives::progress::ProgressBar,
-        ) -> crate::primitives::progress::ProgressBarLayout {
-            bar.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::progress::ProgressBarMeasure::new(_r.width, _r.height),
-            )
-        }
-
-        fn progress_layout(
-            &self,
-            _r: QRect,
-            bar: &crate::primitives::progress::ProgressBar,
-        ) -> crate::primitives::progress::ProgressBarLayout {
-            bar.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::progress::ProgressBarMeasure::new(_r.width, _r.height),
-            )
-        }
-
-        fn draw_spinner(
-            &mut self,
-            _r: QRect,
-            spinner: &crate::primitives::spinner::Spinner,
-        ) -> crate::primitives::spinner::SpinnerLayout {
-            spinner.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::spinner::SpinnerMeasure::new(_r.width, 1.0),
-            )
-        }
-
-        fn spinner_layout(
-            &self,
-            _r: QRect,
-            spinner: &crate::primitives::spinner::Spinner,
-        ) -> crate::primitives::spinner::SpinnerLayout {
-            spinner.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::spinner::SpinnerMeasure::new(_r.width, 1.0),
-            )
-        }
-
-        fn draw_button(
-            &mut self,
-            r: QRect,
-            button: &crate::primitives::button::Button,
-        ) -> crate::primitives::button::ButtonLayout {
-            button.layout(crate::event::Rect::new(r.x, r.y, r.width, r.height))
-        }
-
-        fn button_layout(
-            &self,
-            r: QRect,
-            button: &crate::primitives::button::Button,
-        ) -> crate::primitives::button::ButtonLayout {
-            button.layout(crate::event::Rect::new(r.x, r.y, r.width, r.height))
-        }
-
-        fn draw_radio_group(
-            &mut self,
-            r: QRect,
-            group: &crate::primitives::radio_group::RadioGroup,
-        ) -> crate::primitives::radio_group::RadioGroupLayout {
-            let bounds = crate::event::Rect::new(r.x, r.y, r.width, r.height);
-            group.layout(
-                bounds,
-                |_option: &crate::primitives::radio_group::RadioOption| {
-                    crate::primitives::radio_group::RadioOptionMeasure {
-                        width: bounds.width,
-                        height: 1.0,
-                    }
-                },
-            )
-        }
-
-        fn radio_group_layout(
-            &self,
-            r: QRect,
-            group: &crate::primitives::radio_group::RadioGroup,
-        ) -> crate::primitives::radio_group::RadioGroupLayout {
-            let bounds = crate::event::Rect::new(r.x, r.y, r.width, r.height);
-            group.layout(
-                bounds,
-                |_option: &crate::primitives::radio_group::RadioOption| {
-                    crate::primitives::radio_group::RadioOptionMeasure {
-                        width: bounds.width,
-                        height: 1.0,
-                    }
-                },
-            )
-        }
-
-        fn draw_switch(
-            &mut self,
-            r: QRect,
-            switch: &crate::primitives::switch::Switch,
-        ) -> crate::primitives::switch::SwitchLayout {
-            switch.layout(crate::event::Rect::new(r.x, r.y, r.width, r.height))
-        }
-
-        fn switch_layout(
-            &self,
-            r: QRect,
-            switch: &crate::primitives::switch::Switch,
-        ) -> crate::primitives::switch::SwitchLayout {
-            switch.layout(crate::event::Rect::new(r.x, r.y, r.width, r.height))
-        }
-
-        fn draw_command_center(
-            &mut self,
-            _r: QRect,
-            cc: &crate::primitives::command_center::CommandCenter,
-        ) -> crate::primitives::command_center::CommandCenterLayout {
-            cc.layout(
-                crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height),
-                crate::primitives::command_center::CommandCenterMeasure {
-                    arrow_width: 2.0,
-                    gap: 1.0,
-                    search_box_width: 0.0,
-                    height: 1.0,
-                },
-            )
-        }
-
-        fn command_center_layout(
-            &self,
-            _r: QRect,
-            cc: &crate::primitives::command_center::CommandCenter,
-        ) -> crate::primitives::command_center::CommandCenterLayout {
-            cc.layout(
-                crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height),
-                crate::primitives::command_center::CommandCenterMeasure {
-                    arrow_width: 2.0,
-                    gap: 1.0,
-                    search_box_width: 0.0,
-                    height: 1.0,
-                },
-            )
-        }
-
-        fn draw_chart(
-            &mut self,
-            _r: QRect,
-            chart: &crate::primitives::chart::Chart,
-            _hovered_point: Option<(usize, usize)>,
-            _crosshair_x: Option<f64>,
-        ) -> crate::primitives::chart::ChartLayout {
-            chart.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::chart::ChartMeasure {
-                    width: _r.width,
-                    height: _r.height,
-                    char_width: 1.0,
-                    line_height: 1.0,
-                },
-            )
-        }
-
-        fn chart_layout(
-            &self,
-            _r: QRect,
-            chart: &crate::primitives::chart::Chart,
-        ) -> crate::primitives::chart::ChartLayout {
-            chart.layout(
-                _r.x,
-                _r.y,
-                crate::primitives::chart::ChartMeasure {
-                    width: _r.width,
-                    height: _r.height,
-                    char_width: 1.0,
-                    line_height: 1.0,
-                },
-            )
-        }
-
-        fn draw_toolbar_with_options(
-            &mut self,
-            r: QRect,
-            bar: &crate::primitives::toolbar::Toolbar,
-            _interaction: &crate::interaction::InteractionState,
-            _options: crate::primitives::toolbar::ToolbarPaintOptions,
-        ) -> crate::primitives::toolbar::ToolbarLayout {
-            bar.layout(r.x, r.y, r.width, r.height, |_| {
-                crate::primitives::toolbar::ToolbarItemMeasure::new(0.0)
-            })
-        }
-
-        fn toolbar_layout(
-            &self,
-            r: QRect,
-            bar: &crate::primitives::toolbar::Toolbar,
-        ) -> crate::primitives::toolbar::ToolbarLayout {
-            bar.layout(r.x, r.y, r.width, r.height, |_| {
-                crate::primitives::toolbar::ToolbarItemMeasure::new(0.0)
-            })
-        }
-
-        fn draw_sidebar_panel_interactive(
-            &mut self,
-            r: QRect,
-            panel: &crate::primitives::sidebar_panel::SidebarPanel,
-            _interaction: &crate::interaction::InteractionState,
-        ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-            panel.layout(
-                r,
-                crate::primitives::sidebar_panel::SidebarPanelMeasure::new(1.0, 0.0),
-                |_| crate::primitives::toolbar::ToolbarItemMeasure::new(0.0),
-            )
-        }
-
-        fn sidebar_panel_layout(
-            &self,
-            r: QRect,
-            panel: &crate::primitives::sidebar_panel::SidebarPanel,
-        ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-            panel.layout(
-                r,
-                crate::primitives::sidebar_panel::SidebarPanelMeasure::new(1.0, 0.0),
-                |_| crate::primitives::toolbar::ToolbarItemMeasure::new(0.0),
-            )
-        }
-
-        fn draw_diff_view(
-            &mut self,
-            _r: QRect,
-            view: &crate::primitives::diff_view::DiffView,
-        ) -> crate::primitives::diff_view::DiffViewLayout {
-            crate::primitives::diff_view::DiffViewLayout {
-                visible_rows: 0,
-                total_rows: view.total_rows(),
-            }
-        }
-
-        fn draw_board(
-            &mut self,
-            r: QRect,
-            model: &crate::primitives::board::BoardModel,
-        ) -> crate::primitives::board::BoardLayout {
-            crate::primitives::board::board_layout(
-                model,
-                r.x,
-                r.y,
-                r.width,
-                r.height,
-                crate::primitives::board::BoardMeasure::new(
-                    crate::tui::board::TUI_BOARD_COL_MIN_CELLS,
-                    1.0,
-                    1.0,
-                    crate::tui::board::TUI_BOARD_CARD_H,
-                    0.0,
-                ),
-            )
-        }
-
-        fn board_layout(
-            &self,
-            r: QRect,
-            model: &crate::primitives::board::BoardModel,
-        ) -> crate::primitives::board::BoardLayout {
-            crate::primitives::board::board_layout(
-                model,
-                r.x,
-                r.y,
-                r.width,
-                r.height,
-                crate::primitives::board::BoardMeasure::new(
-                    crate::tui::board::TUI_BOARD_COL_MIN_CELLS,
-                    1.0,
-                    1.0,
-                    crate::tui::board::TUI_BOARD_CARD_H,
-                    0.0,
-                ),
-            )
-        }
-
-        fn draw_minimap(
-            &mut self,
-            _r: QRect,
-            _m: &crate::primitives::minimap::Minimap,
-        ) -> crate::backend::MinimapPaintResult {
-            crate::backend::MinimapPaintResult::default()
-        }
-
-        fn minimap_layout(
-            &self,
-            _r: QRect,
-            _m: &crate::primitives::minimap::Minimap,
-        ) -> crate::primitives::minimap::MinimapLayout {
-            crate::primitives::minimap::MinimapLayout::default()
-        }
-
-        fn draw_image(
-            &mut self,
-            _r: QRect,
-            _i: &crate::primitives::image::Image,
-        ) -> crate::backend::ImagePaintResult {
-            crate::backend::ImagePaintResult::Unsupported
-        }
     }
 
     /// Generic helper — the minimal "app render code" that consumes
     /// `Backend` through `<B>`. Future backends slot in here without
     /// changes.
     fn paint_overlays<B: Backend>(backend: &mut B, palette: &Palette, list: &ListView) {
-        backend.draw_palette(QRect::new(10.0, 5.0, 60.0, 14.0), palette);
-        backend.draw_list(QRect::new(0.0, 20.0, 80.0, 4.0), list);
+        crate::DrawsPrimitives::draw_dyn(backend, QRect::new(10.0, 5.0, 60.0, 14.0), palette, &());
+        crate::DrawsPrimitives::draw_dyn(backend, QRect::new(0.0, 20.0, 80.0, 4.0), list, &());
     }
 
     fn sample_palette() -> Palette {
@@ -5697,6 +3070,7 @@ mod tests {
             create_label: None,
             preview: None,
             mode: crate::primitives::palette::PaletteMode::List,
+            show_mode_badge: true,
         }
     }
 
@@ -5714,31 +3088,119 @@ mod tests {
             }],
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
+            striped: false,
         }
     }
 
+    /// A small branch-plus-leaf tree — the TUI-side twin of
+    /// `crate::primitives::tree::primitive_parity_tests::sample_tree`,
+    /// used by the `Primitive` TUI parity tests below.
+    fn sample_tree_view() -> crate::TreeView {
+        fn row(path: &[u16], indent: u16, label: &str, expanded: Option<bool>) -> crate::TreeRow {
+            crate::TreeRow {
+                path: path.to_vec(),
+                indent,
+                icon: None,
+                text: StyledText::plain(label),
+                badge: None,
+                is_expanded: expanded,
+                decoration: crate::Decoration::Normal,
+                edit: None,
+            }
+        }
+        crate::TreeView {
+            id: WidgetId::new("test:tree-primitive-pilot"),
+            rows: vec![
+                row(&[0], 0, "src", Some(true)),
+                row(&[0, 0], 1, "main.rs", None),
+                row(&[1], 0, "Cargo.toml", None),
+            ],
+            selection_mode: crate::SelectionMode::Single,
+            selected_path: Some(vec![0, 0]),
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            style: crate::TreeStyle::default(),
+            has_focus: true,
+        }
+    }
+
+    /// A small table — the TUI-side twin of
+    /// `crate::primitives::data_table::primitive_parity_tests::sample_table`,
+    /// used by the `Primitive` TUI parity tests below.
+    fn sample_data_table() -> crate::DataTable {
+        crate::DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
+            id: WidgetId::new("test:data-table-primitive-pilot"),
+            columns: vec![
+                crate::Column {
+                    title: "Name".to_string(),
+                    width: crate::ColumnWidth::Flex(2.0),
+                    align: crate::ColumnAlign::Left,
+                },
+                crate::Column {
+                    title: "Age".to_string(),
+                    width: crate::ColumnWidth::FixedCells(5.0),
+                    align: crate::ColumnAlign::Right,
+                },
+            ],
+            rows: (0..4)
+                .map(|i| crate::DataRow {
+                    cells: vec![
+                        StyledText::plain(format!("pod-{i}")),
+                        StyledText::plain("3d"),
+                    ],
+                    decoration: crate::Decoration::Normal,
+                })
+                .collect(),
+            selected_idx: Some(1),
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: None,
+            has_focus: true,
+            show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: Vec::new(),
+            footer: None,
+            bordered: true,
+            striped: false,
+            glyphs: None,
+        }
+    }
+
+    /// A [`crate::TreeTable`] wrapping [`sample_data_table`] with one
+    /// branch (row 0) and one leaf below it, parallel to its rows — the
+    /// TUI-side twin of
+    /// `crate::primitives::tree_table::primitive_parity_tests::sample_tree_table`.
+    fn sample_tree_table() -> crate::TreeTable {
+        use crate::primitives::tree_table::TreeTableNode;
+        let table = sample_data_table();
+        let tree = vec![
+            TreeTableNode::new(vec![0], 0).with_expanded(true),
+            TreeTableNode::new(vec![0, 0], 1),
+            TreeTableNode::new(vec![1], 0),
+            TreeTableNode::new(vec![2], 0),
+        ];
+        crate::TreeTable::new(table, tree)
+    }
+
+    /// The palette and the list paint through their widget contracts,
+    /// which need a paint or cell surface; a mock that offers neither
+    /// still runs the generic render code to completion.
     #[test]
-    fn paint_overlays_records_through_mock_backend() {
+    fn paint_overlays_runs_through_a_surfaceless_mock_backend() {
         let mut mock = MockBackend::new();
-        let palette = sample_palette();
-        let list = sample_list();
-
-        paint_overlays(&mut mock, &palette, &list);
-
-        assert_eq!(mock.calls.len(), 2);
-        assert!(matches!(
-            mock.calls[0],
-            DrawCall::Palette { item_count: 2, .. }
-        ));
-        assert!(matches!(
-            mock.calls[1],
-            DrawCall::List { item_count: 1, .. }
-        ));
+        paint_overlays(&mut mock, &sample_palette(), &sample_list());
     }
 
     #[test]
@@ -5751,12 +3213,11 @@ mod tests {
         let _: fn(&mut TuiBackend, &Palette, &ListView) = paint_overlays::<TuiBackend>;
     }
 
-    /// `Backend::set_style` → `TuiBackend::current_style` →
-    /// `TuiBackend::draw_palette` must carry a caller-set
-    /// `backdrop_opacity` all the way to the painted buffer — proving
-    /// the live-style wiring, not just the free `draw_palette_with_style`
-    /// function called directly with an explicit `&Style` (as the
-    /// `tui::palette` module's own tests do).
+    /// `Backend::set_style` → `TuiBackend::current_style` → a palette
+    /// painted through `DrawsPrimitives::draw_dyn` must carry a
+    /// caller-set `backdrop_opacity` all the way to the painted buffer,
+    /// proving the live-style wiring rather than the cell painter called
+    /// with an explicit opacity.
     #[test]
     fn draw_palette_paints_with_backend_live_style() {
         use ratatui::backend::TestBackend;
@@ -5771,7 +3232,7 @@ mod tests {
         terminal
             .draw(|frame| {
                 backend.enter_frame_scope(frame, |b| {
-                    b.draw_palette(rect, &palette);
+                    crate::DrawsPrimitives::draw_dyn(b, rect, &palette, &());
                 });
             })
             .expect("draw");
@@ -5846,54 +3307,78 @@ mod tests {
         assert_eq!(chrome_w, editor_w, "role has nothing to select on TUI");
     }
 
-    /// `Backend::context_menu_viewport` is the surface a caller lays a
-    /// context menu out in: the viewport inset on all four sides by
-    /// `context_menu_border_inset`, so the chrome the rasteriser paints
-    /// *outside* the menu's item region has a cell to live on. TUI's box
-    /// border is one cell, so each edge moves in by one and both
-    /// dimensions shrink by two.
+    /// A script-authored widget reads `Backend::cell_grid` to decide
+    /// whether to lay out in whole cells or in sub-cell pixels, and
+    /// `Viewport::scale` cannot tell it apart: a pixel backend at scale
+    /// `1.0` is numerically identical to this one. TUI is the backend
+    /// that answers `true`, at any scale.
     #[test]
-    fn tui_backend_context_menu_viewport_reserves_border_on_all_four_sides() {
+    fn tui_backend_reports_a_cell_grid_at_every_scale() {
+        let mut backend = TuiBackend::new();
+        assert!(Backend::cell_grid(&backend));
+
+        backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
+        assert!(Backend::cell_grid(&backend));
+
+        backend.begin_frame(Viewport::new(80.0, 24.0, 2.0));
+        assert!(
+            Backend::cell_grid(&backend),
+            "a cell grid stays a cell grid whatever the viewport's DPI scale says"
+        );
+    }
+
+    fn empty_context_menu() -> crate::ContextMenu {
+        crate::ContextMenu {
+            id: WidgetId::new("menu"),
+            items: Vec::new(),
+            selected_idx: 0,
+            bg: None,
+            placement: crate::primitives::context_menu::ContextMenuPlacement::default(),
+            glyphs: Default::default(),
+        }
+    }
+
+    /// The widget contract's popup layout reserves TUI's one-cell box
+    /// border on all four sides of the rect it is handed, so a host that
+    /// lays a menu out over the whole surface keeps every edge's chrome
+    /// on screen.
+    #[test]
+    fn tui_context_menu_layout_reserves_border_on_all_four_sides() {
         let mut backend = TuiBackend::new();
         backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
 
+        let layout = crate::DrawsPrimitives::layout_primitive(
+            &backend,
+            QRect::new(0.0, 0.0, 80.0, 24.0),
+            &empty_context_menu(),
+        );
         assert_eq!(
-            Backend::context_menu_border_inset(&backend),
-            1.0,
+            layout.border_inset, 1.0,
             "TUI paints a one-cell box border outside the item region"
         );
         assert_eq!(
-            Backend::context_menu_viewport(&backend),
+            layout.viewport,
             QRect::new(1.0, 1.0, 78.0, 22.0),
             "all four edges must be reserved, not just the top-left"
         );
     }
 
-    /// A viewport too small to hold the chrome must degrade to an empty
-    /// surface rather than a negative-width rect (which would make the
-    /// menu's own clamping arithmetic nonsense).
+    /// A rect too small to hold the chrome degrades to an empty viewport
+    /// rather than a negative-width rect (which would make the menu's own
+    /// clamping arithmetic nonsense).
     #[test]
-    fn tui_backend_context_menu_viewport_clamps_tiny_viewport_to_empty() {
+    fn tui_context_menu_layout_clamps_a_tiny_rect_to_empty() {
         let mut backend = TuiBackend::new();
         backend.begin_frame(Viewport::new(1.0, 1.0, 1.0));
 
-        let vp = Backend::context_menu_viewport(&backend);
+        let vp = crate::DrawsPrimitives::layout_primitive(
+            &backend,
+            QRect::new(0.0, 0.0, 1.0, 1.0),
+            &empty_context_menu(),
+        )
+        .viewport;
         assert_eq!(vp.width, 0.0, "width cannot go negative: {vp:?}");
         assert_eq!(vp.height, 0.0, "height cannot go negative: {vp:?}");
-    }
-
-    /// A backend that paints its menu chrome *inside* the item region
-    /// reserves nothing: with the default `0.0` inset the menu surface
-    /// is the whole viewport, so the shared helper is a no-op there.
-    #[test]
-    fn default_border_inset_leaves_the_whole_viewport_for_the_menu() {
-        let backend = MockBackend::new();
-
-        assert_eq!(Backend::context_menu_border_inset(&backend), 0.0);
-        assert_eq!(
-            Backend::context_menu_viewport(&backend),
-            QRect::new(0.0, 0.0, 80.0, 24.0)
-        );
     }
 
     /// Issue #1156: TUI has no font concept at all, so `default_fonts()`
@@ -5945,15 +3430,15 @@ mod tests {
         assert!(h2.borrow().is_active());
     }
 
-    /// `TuiBackend::draw_dialog` must mark the modal
-    /// stack entry it paints, so `ModalStack::unpainted_ids` can catch a
-    /// backend that registers a modal for hit-testing but never actually
-    /// paints it — vimcode#587's exact failure shape ("registered but
-    /// invisible"), reproduced here at the backend-wiring level rather
-    /// than `ModalStack` in isolation (already covered in
-    /// `crate::modal_stack::tests`).
+    /// Painting a `Dialog` through the widget contract must mark the
+    /// modal stack entry it paints, so `ModalStack::unpainted_ids` can
+    /// catch a host that registers a modal for hit-testing but never
+    /// actually paints it — vimcode#587's exact failure shape
+    /// ("registered but invisible"), reproduced here at the
+    /// backend-wiring level rather than `ModalStack` in isolation
+    /// (already covered in `crate::modal_stack::tests`).
     #[test]
-    fn draw_dialog_marks_its_modal_stack_entry_painted() {
+    fn drawing_a_dialog_marks_its_modal_stack_entry_painted() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
@@ -5975,28 +3460,15 @@ mod tests {
             vertical_buttons: false,
             input: None,
         };
-        let measure = crate::DialogMeasure {
-            width: 40.0,
-            title_height: 1.0,
-            body_height: 1.0,
-            table_height: 0.0,
-            input_height: 0.0,
-            button_row_height: 1.0,
-            button_width: 10.0,
-            button_gap: 2.0,
-            padding: 1.0,
-        };
         let viewport_rect = QRect::new(0.0, 0.0, 80.0, 24.0);
-        let layout = dialog.layout(viewport_rect, measure, |_| {
-            crate::ToolbarItemMeasure::new(0.0)
-        });
+        let bounds = crate::primitives::dialog::cell_layout(&dialog, viewport_rect).bounds;
 
         let mut backend = TuiBackend::new();
         backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
         backend
             .modal_stack_handle()
             .borrow_mut()
-            .push(dialog_id.clone(), layout.bounds);
+            .push(dialog_id.clone(), bounds);
 
         // Registered but not yet drawn this frame — exactly the drift
         // #455 wants surfaced.
@@ -6009,22 +3481,22 @@ mod tests {
         terminal
             .draw(|frame| {
                 backend.enter_frame_scope(frame, |b| {
-                    b.draw_dialog(&dialog, &layout);
+                    b.draw_dyn(viewport_rect, &dialog, &());
                 });
             })
             .expect("draw");
 
-        // draw_dialog ran through the real trait method and marked its
-        // own id painted — the drift is gone for this frame.
+        // The contract paint marked the dialog's own id painted — the
+        // drift is gone for this frame.
         assert!(backend
             .modal_stack_handle()
             .borrow()
             .unpainted_ids()
             .is_empty());
 
-        // The next frame must reset the mark: a backend that stops
-        // calling draw_dialog (even though the modal stays registered)
-        // has to be caught again, not remembered as painted forever.
+        // The next frame must reset the mark: a host that stops painting
+        // the dialog (even though the modal stays registered) has to be
+        // caught again, not remembered as painted forever.
         backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
         assert_eq!(
             backend.modal_stack_handle().borrow().unpainted_ids(),
@@ -6060,6 +3532,8 @@ mod tests {
     /// in a 60-wide viewport — the #550 repro geometry.
     fn wide_hscroll_table() -> crate::DataTable {
         crate::DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("wide-hscroll"),
             columns: ["a", "b", "c", "d"]
                 .iter()
@@ -6080,6 +3554,8 @@ mod tests {
             }],
             selected_idx: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -6088,16 +3564,14 @@ mod tests {
             column_overrides: Vec::new(),
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         }
     }
 
-    /// #550 round 3: `Backend::data_table_layout` is the *cache-free,
-    /// layout-on-demand* hit-test path (see
-    /// `examples/common/data_table_app.rs`, which calls it from every
-    /// mouse handler without repainting). It resolved geometry with its
-    /// own `table.layout(..)` call and so returned the raw fractional
-    /// `h_scroll`, while `draw_data_table` painted at the rounded one —
-    /// reopening the original defect through a second entry point.
+    /// The no-paint layout a mouse handler hit-tests against must carry
+    /// the same rounded `h_scroll` the cell painter paints at, not the raw
+    /// fractional one a trackpad scroll leaves on the descriptor.
     #[test]
     fn data_table_layout_rounds_h_scroll_like_the_renderer() {
         let backend = TuiBackend::new();
@@ -6107,7 +3581,7 @@ mod tests {
         // A trackpad/wheel h-scroll lands on an arbitrary fraction; the
         // example's `UiEvent::Scroll` handler does no rounding at all.
         table.h_scroll = 23.7;
-        let layout = backend.data_table_layout(rect, &table);
+        let layout = backend.layout_primitive(rect, &table).layout;
         assert_eq!(
             layout.h_scroll, 24.0,
             "layout-on-demand must carry the same rounded offset the renderer paints at"
@@ -6115,7 +3589,7 @@ mod tests {
 
         // The review's exact repro value, and the click it misroutes.
         table.h_scroll = 15.6;
-        let layout = backend.data_table_layout(rect, &table);
+        let layout = backend.layout_primitive(rect, &table).layout;
         assert_eq!(layout.h_scroll, 16.0);
         assert_eq!(
             layout.column_hit(14.0),
@@ -6127,30 +3601,6 @@ mod tests {
             Some(0),
             "un-rounded 15.6 would put this at content x=29.6, inside c0"
         );
-    }
-
-    /// The two TUI entry points must be interchangeable: a consumer that
-    /// hit-tests against a repaint-free layout has to land on exactly
-    /// what the last `draw_data_table` put on screen.
-    #[test]
-    fn data_table_layout_matches_draw_data_table_at_every_fractional_offset() {
-        let backend = TuiBackend::new();
-        let rect = QRect::new(0.0, 0.0, 60.0, 3.0);
-        let area = q_rect_to_ratatui(rect);
-        let mut table = wide_hscroll_table();
-
-        for tenths in 0..=600u32 {
-            table.h_scroll = tenths as f32 / 10.0;
-            let on_demand = backend.data_table_layout(rect, &table);
-            let mut buf = ratatui::buffer::Buffer::empty(area);
-            let painted =
-                crate::tui::draw_data_table(&mut buf, area, &table, &backend.current_theme, None);
-            assert_eq!(
-                on_demand, painted,
-                "layouts diverged at h_scroll = {}",
-                table.h_scroll
-            );
-        }
     }
 
     #[test]
@@ -6462,6 +3912,181 @@ mod tests {
         assert_eq!(buf[(1u16, 2u16)].bg, RC::Black);
     }
 
+    /// An opaque rect registered via `register_opaque_rect` keeps its
+    /// fg/bg under an active selection that covers it, and contributes its
+    /// `fallback_text` once (not once per cell) to the copied selection
+    /// text — the issue's "selection, copy and inventory off non-text
+    /// cells" acceptance scenario.
+    #[test]
+    fn opaque_rect_is_skipped_by_selection_highlight_and_copy() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect as RRect;
+        use ratatui::style::Color as RC;
+
+        // 10 wide x 1 tall buffer: "ab" + 3 placeholder cells + "fg".
+        let area = RRect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        for (col, ch) in "ab".chars().enumerate() {
+            buf[(col as u16, 0)]
+                .set_char(ch)
+                .set_fg(RC::White)
+                .set_bg(RC::Black);
+        }
+        for col in 2u16..5u16 {
+            // A placeholder codepoint standing in for a Kitty graphics
+            // cell — its "colour" would really encode an image id, not a
+            // real fg colour.
+            buf[(col, 0)]
+                .set_char('\u{10EEEE}')
+                .set_fg(RC::Red)
+                .set_bg(RC::Black);
+        }
+        for (i, ch) in "fg".chars().enumerate() {
+            buf[(5 + i as u16, 0)]
+                .set_char(ch)
+                .set_fg(RC::White)
+                .set_bg(RC::Black);
+        }
+
+        let mut backend = TuiBackend::new();
+        backend.register_opaque_rect(
+            WidgetId::new("img:logo"),
+            crate::event::Rect::new(2.0, 0.0, 3.0, 1.0),
+            &buf,
+            Some("[image]".to_string()),
+        );
+        backend.register_text_region(crate::dispatch::TextRegion {
+            id: WidgetId::new("log:body"),
+            bounds: crate::event::Rect::new(0.0, 0.0, 10.0, 1.0),
+            lines: vec![],
+        });
+        // Select the whole row, spanning the opaque rect on both sides.
+        backend.set_active_text_selection(
+            WidgetId::new("log:body"),
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+        );
+        backend.apply_selection_highlight(&mut buf);
+
+        // Surrounding text inverted normally.
+        assert_eq!(buf[(0u16, 0u16)].fg, RC::Black);
+        assert_eq!(buf[(0u16, 0u16)].bg, RC::White);
+        assert_eq!(buf[(5u16, 0u16)].fg, RC::Black);
+        assert_eq!(buf[(5u16, 0u16)].bg, RC::White);
+        // Opaque cells untouched — still their original fg/bg, not
+        // inverted.
+        for col in 2u16..5u16 {
+            assert_eq!(
+                buf[(col, 0u16)].fg,
+                RC::Red,
+                "opaque cell {col} fg must not be swapped"
+            );
+            assert_eq!(
+                buf[(col, 0u16)].bg,
+                RC::Black,
+                "opaque cell {col} bg must not be swapped"
+            );
+        }
+        // Copied text has the surrounding letters plus "[image]" once,
+        // never the raw placeholder codepoint.
+        assert_eq!(backend.cached_selection_text(), "ab[image]fg");
+    }
+
+    /// `begin_frame` clears opaque rects, same lifecycle as `zones` —
+    /// a rect that stops painting (its image scrolled away) must stop
+    /// shielding its old cells.
+    #[test]
+    fn opaque_rects_cleared_on_begin_frame() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect as RRect;
+
+        let area = RRect::new(0, 0, 5, 1);
+        let buf = Buffer::empty(area);
+        let mut backend = TuiBackend::new();
+        backend.register_opaque_rect(
+            WidgetId::new("img:logo"),
+            crate::event::Rect::new(0.0, 0.0, 5.0, 1.0),
+            &buf,
+            None,
+        );
+        assert!(backend.is_opaque_cell(&buf, 0, 0));
+        backend.begin_frame(Viewport::default());
+        assert!(!backend.is_opaque_cell(&buf, 0, 0));
+    }
+
+    /// A later overlay (a dialog, menu or toast painted on top of an
+    /// opaque rect's cells, within the same frame) wins those cells: once
+    /// its real content overwrites the registered placeholder, the
+    /// overwritten cells behave as ordinary text again — selectable and
+    /// copyable — without the opaque rect ever being re-asserted or
+    /// shrunk.
+    #[test]
+    fn overlay_painted_over_half_an_opaque_rect_is_selectable_normally() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect as RRect;
+        use ratatui::style::Color as RC;
+
+        let area = RRect::new(0, 0, 6, 1);
+        let mut buf = Buffer::empty(area);
+        for col in 0u16..6u16 {
+            buf[(col, 0)]
+                .set_char('\u{10EEEE}')
+                .set_fg(RC::Red)
+                .set_bg(RC::Black);
+        }
+
+        let mut backend = TuiBackend::new();
+        backend.register_opaque_rect(
+            WidgetId::new("img:logo"),
+            crate::event::Rect::new(0.0, 0.0, 6.0, 1.0),
+            &buf,
+            Some("[image]".to_string()),
+        );
+
+        // An overlay repaints the left half (cols 0..3) with real text,
+        // after the rect was registered — exactly like a later paint call
+        // in the same `app.render` pass would.
+        for (col, ch) in "hi!".chars().enumerate() {
+            buf[(col as u16, 0)]
+                .set_char(ch)
+                .set_fg(RC::White)
+                .set_bg(RC::Black);
+        }
+
+        backend.register_text_region(crate::dispatch::TextRegion {
+            id: WidgetId::new("log:body"),
+            bounds: crate::event::Rect::new(0.0, 0.0, 6.0, 1.0),
+            lines: vec![],
+        });
+        backend.set_active_text_selection(
+            WidgetId::new("log:body"),
+            Point::new(0.0, 0.0),
+            Point::new(6.0, 0.0),
+        );
+        backend.apply_selection_highlight(&mut buf);
+
+        // The overlaid half inverted normally, like any other text.
+        for col in 0u16..3u16 {
+            assert_eq!(
+                buf[(col, 0u16)].fg,
+                RC::Black,
+                "overlaid cell {col} should invert normally"
+            );
+            assert_eq!(buf[(col, 0u16)].bg, RC::White);
+        }
+        // The still-untouched right half stays shielded.
+        for col in 3u16..6u16 {
+            assert_eq!(
+                buf[(col, 0u16)].fg,
+                RC::Red,
+                "still-opaque cell {col} must not be swapped"
+            );
+        }
+        // Copied text is the overlay's real text plus one "[image]" for
+        // the remaining opaque run — never three.
+        assert_eq!(backend.cached_selection_text(), "hi![image]");
+    }
+
     #[test]
     fn selection_clears_on_clear_text_selection() {
         let mut backend = TuiBackend::new();
@@ -6622,34 +4247,22 @@ mod tests {
         );
     }
 
-    /// `key_to_activity_bar_string` maps printable chars and common
+    /// `key_to_event_string` maps printable chars and common
     /// named keys to their expected string forms.
     #[test]
-    fn key_to_activity_bar_string_maps_correctly() {
-        use crate::primitives::activity_bar::key_to_activity_bar_string;
+    fn key_to_event_string_maps_correctly() {
+        use crate::primitives::list::key_to_event_string;
 
-        assert_eq!(key_to_activity_bar_string(&Key::Char('j')), "j");
-        assert_eq!(key_to_activity_bar_string(&Key::Char('K')), "K");
-        assert_eq!(
-            key_to_activity_bar_string(&Key::Named(NamedKey::Escape)),
-            "Escape"
-        );
-        assert_eq!(
-            key_to_activity_bar_string(&Key::Named(NamedKey::Enter)),
-            "Enter"
-        );
-        assert_eq!(key_to_activity_bar_string(&Key::Named(NamedKey::Up)), "Up");
-        assert_eq!(
-            key_to_activity_bar_string(&Key::Named(NamedKey::Down)),
-            "Down"
-        );
+        assert_eq!(key_to_event_string(&Key::Char('j')), "j");
+        assert_eq!(key_to_event_string(&Key::Char('K')), "K");
+        assert_eq!(key_to_event_string(&Key::Named(NamedKey::Escape)), "Escape");
+        assert_eq!(key_to_event_string(&Key::Named(NamedKey::Enter)), "Enter");
+        assert_eq!(key_to_event_string(&Key::Named(NamedKey::Up)), "Up");
+        assert_eq!(key_to_event_string(&Key::Named(NamedKey::Down)), "Down");
         // F13+ round-trips to "F13" rather than collapsing to a generic
         // placeholder — the shared `NamedKey::name` table has no F-key
         // upper bound.
-        assert_eq!(
-            key_to_activity_bar_string(&Key::Named(NamedKey::F(13))),
-            "F13"
-        );
+        assert_eq!(key_to_event_string(&Key::Named(NamedKey::F(13))), "F13");
     }
 
     // ── coalesce_mouse_moved tests ────────────────────────────────────────────
@@ -6987,22 +4600,8 @@ mod tests {
         assert!(matches!(&out[3], UiEvent::MouseMoved { position, .. } if position.x == 10.0));
     }
 
-    // ── Issue #552 sibling audit: tab-bar hit geometry ──────────────
-    //
-    // `TabBarHits` is documented as **target-surface (absolute)**
-    // coordinates — the opposite convention from `ActivityBarRowHit`,
-    // which is bar-relative. `draw_tab_bar` honoured that on both TUI and
-    // GTK by shifting the primitive's bar-relative output by the bar's
-    // origin. `Backend::tab_bar_layout` honoured it on neither: it
-    // returned `tab_bar_hits_from_layout` verbatim, so the no-paint path
-    // was off by `rect.x` — nonzero for any tab bar sitting right of a
-    // sidebar, which is every AppShell layout.
-    //
-    // Same class of defect as #552 itself (a hit-region seam silently
-    // disagreeing about coordinate space), one primitive over, found by
-    // the audit the issue asked for. Both backends now route through the
-    // shared `backend::shift_tab_bar_hits`.
-
+    /// A two-tab, closable strip for the glyph-override reachability
+    /// test below.
     fn audit_bar() -> TabBar {
         TabBar {
             id: WidgetId::new("tabs"),
@@ -7027,24 +4626,28 @@ mod tests {
             scroll_offset: 0,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         }
     }
 
-    /// The glyph-override `Backend` trait methods are reachable through
-    /// `TuiBackend` and actually honour an app-supplied override — not
-    /// just present with an ignored default body. Drives all three
-    /// through a real frame scope, the same production path `AppLogic`
-    /// implementations use.
+    /// The glyph-override paint paths are reachable through `TuiBackend`
+    /// and actually honour an app-supplied override — not just present
+    /// with an ignored default body. Drives all three through a real
+    /// frame scope, the same production path `AppLogic` implementations
+    /// use: the tab strip through its `Primitive` contract (its glyph
+    /// override rides on the descriptor's own `glyphs` field), the menu
+    /// the same way, and the table through its `Backend` method.
     #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
     fn backend_trait_glyph_overrides_are_reachable_and_honoured() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
         let mut backend = TuiBackend::new();
         backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
-        let bar = audit_bar();
-        let tab_glyphs = crate::primitives::tab_bar::TabBarGlyphs::new().with_close_glyph("x");
+        let bar = TabBar {
+            glyphs: crate::primitives::tab_bar::TabBarGlyphs::new().with_close_glyph("x"),
+            ..audit_bar()
+        };
 
         let menu = crate::ContextMenu {
             id: WidgetId::new("menu"),
@@ -7059,6 +4662,8 @@ mod tests {
             selected_idx: 0,
             bg: None,
             placement: crate::primitives::context_menu::ContextMenuPlacement::default(),
+            glyphs: crate::primitives::context_menu::ContextMenuGlyphs::new()
+                .with_checked_glyph("+"),
         };
         let menu_layout = menu.layout(
             2.0,
@@ -7067,10 +4672,10 @@ mod tests {
             20.0,
             |_| crate::primitives::context_menu::ContextMenuItemMeasure::new(1.0),
         );
-        let menu_glyphs =
-            crate::primitives::context_menu::ContextMenuGlyphs::new().with_checked_glyph("+");
 
         let table = crate::DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("table"),
             columns: vec![crate::primitives::data_table::Column {
                 title: "Name".into(),
@@ -7080,6 +4685,8 @@ mod tests {
             rows: vec![],
             selected_idx: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: Some((0, crate::primitives::data_table::SortDirection::Ascending)),
             has_focus: false,
             show_scrollbar: false,
@@ -7088,6 +4695,8 @@ mod tests {
             column_overrides: Vec::new(),
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         };
         let table_glyphs =
             crate::primitives::data_table::DataTableGlyphs::new().with_sort_ascending_glyph("^");
@@ -7099,13 +4708,7 @@ mod tests {
         tab_terminal
             .draw(|frame| {
                 backend.enter_frame_scope(frame, |b| {
-                    b.draw_tab_bar_with_chrome_and_glyphs(
-                        QRect::new(0.0, 0.0, 40.0, 1.0),
-                        &bar,
-                        None,
-                        &TabChrome::default(),
-                        Some(&tab_glyphs),
-                    );
+                    crate::DrawsPrimitives::draw_dyn(b, QRect::new(0.0, 0.0, 40.0, 1.0), &bar, &());
                 });
             })
             .expect("draw");
@@ -7115,7 +4718,7 @@ mod tests {
             "overridden tab close glyph should reach the screen, got: {tab_screen}"
         );
         assert!(
-            !tab_screen.contains(crate::tui::tab_bar::TAB_CLOSE_CHAR),
+            !tab_screen.contains(crate::tui::TAB_CLOSE_CHAR),
             "default tab close glyph should not leak through the override, got: {tab_screen}"
         );
 
@@ -7123,7 +4726,18 @@ mod tests {
         menu_terminal
             .draw(|frame| {
                 backend.enter_frame_scope(frame, |b| {
-                    b.draw_context_menu_with_glyphs(&menu, &menu_layout, Some(&menu_glyphs));
+                    let bounds = menu_layout.bounds;
+                    crate::DrawsPrimitives::draw_dyn(
+                        b,
+                        QRect::new(
+                            bounds.x - 1.0,
+                            bounds.y - 1.0,
+                            bounds.width + 2.0,
+                            bounds.height + 2.0,
+                        ),
+                        &menu,
+                        &(),
+                    );
                 });
             })
             .expect("draw");
@@ -7142,13 +4756,12 @@ mod tests {
         let mut table_terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
         table_terminal
             .draw(|frame| {
+                let table = crate::DataTable {
+                    glyphs: Some(table_glyphs.clone()),
+                    ..table.clone()
+                };
                 backend.enter_frame_scope(frame, |b| {
-                    b.draw_data_table_with_glyphs(
-                        QRect::new(0.0, 0.0, 40.0, 5.0),
-                        &table,
-                        None,
-                        Some(&table_glyphs),
-                    );
+                    b.draw_primitive(QRect::new(0.0, 0.0, 40.0, 5.0), &table);
                 });
             })
             .expect("draw");
@@ -7172,233 +4785,6 @@ mod tests {
         })
     }
 
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_returns_absolute_x_not_bar_relative() {
-        let backend = TuiBackend::new();
-        let bar = audit_bar();
-
-        let at_origin = backend.tab_bar_layout(QRect::new(0.0, 0.0, 40.0, 1.0), &bar);
-        let shifted = backend.tab_bar_layout(QRect::new(12.0, 0.0, 40.0, 1.0), &bar);
-
-        assert!(
-            !at_origin.slot_positions.is_empty(),
-            "sanity: some tabs should be laid out"
-        );
-        for (i, (base, moved)) in at_origin
-            .slot_positions
-            .iter()
-            .zip(shifted.slot_positions.iter())
-            .enumerate()
-        {
-            if *base == (0.0, 0.0) {
-                // Scrolled-out sentinel — must stay recognisable, not
-                // become (12.0, 12.0).
-                assert_eq!(
-                    *moved,
-                    (0.0, 0.0),
-                    "tab {i}: the scrolled-out sentinel must not be shifted"
-                );
-                continue;
-            }
-            assert_eq!(
-                (moved.0, moved.1),
-                (base.0 + 12.0, base.1 + 12.0),
-                "tab {i}: `tab_bar_layout` is documented to return \
-                 target-surface coordinates, so moving the bar right by 12 \
-                 must move its hit spans right by 12 (issue #552 audit)"
-            );
-        }
-    }
-
-    /// The no-paint path must agree with the painting path, since callers
-    /// use them interchangeably to route the same clicks. Runs
-    /// `draw_tab_bar` through a real frame scope so it goes down the
-    /// production rasteriser, not a reimplementation of it.
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_agrees_with_draw_tab_bar_on_coordinate_space() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut backend = TuiBackend::new();
-        backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
-        let bar = audit_bar();
-        // Nonzero x: the whole point. At x = 0 the two paths agreed even
-        // before the fix, which is exactly how the defect stayed hidden.
-        let rect = QRect::new(12.0, 0.0, 40.0, 1.0);
-
-        let from_layout = backend.tab_bar_layout(rect, &bar);
-
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let mut painted = None;
-        terminal
-            .draw(|frame| {
-                painted =
-                    Some(backend.enter_frame_scope(frame, |b| b.draw_tab_bar(rect, &bar, None)));
-            })
-            .expect("draw");
-        let from_paint = painted.expect("draw closure ran");
-
-        assert!(
-            from_paint.slot_positions.iter().any(|s| *s != (0.0, 0.0)),
-            "sanity: the rasteriser should have placed at least one tab"
-        );
-        assert_eq!(
-            from_layout.slot_positions, from_paint.slot_positions,
-            "`tab_bar_layout` and `draw_tab_bar` must report tab slots in \
-             the same coordinate space (issue #552 audit)"
-        );
-        assert_eq!(
-            from_layout.close_bounds, from_paint.close_bounds,
-            "close-button spans must match between the paint and no-paint \
-             paths too"
-        );
-    }
-
-    /// Issue #919: the new `TabBarLayout`-returning accessors must report
-    /// the exact geometry their deprecated `TabBarHits`-returning siblings
-    /// do — same pattern as `gtk::testing::tab_bar_layout_twin_matches_painted_geometry_headless`.
-    /// `TabBarLayout`'s own bounds are **bar-relative** (see its doc), so
-    /// this adds `rect.x` back before comparing against the absolute
-    /// `TabBarHits` contract.
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn resolve_tab_bar_layout_matches_tab_bar_layout_hits_geometry() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut backend = TuiBackend::new();
-        backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
-        let bar = audit_bar();
-        let rect = QRect::new(12.0, 0.0, 40.0, 1.0);
-
-        let hits = backend.tab_bar_layout(rect, &bar);
-        let resolved = backend.resolve_tab_bar_layout(rect, &bar);
-
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let mut painted_hits = None;
-        let mut painted_layout = None;
-        terminal
-            .draw(|frame| {
-                backend.enter_frame_scope(frame, |b| {
-                    painted_hits = Some(b.draw_tab_bar(rect, &bar, None));
-                    painted_layout = Some(b.draw_tab_bar_layout(rect, &bar, None));
-                });
-            })
-            .expect("draw");
-        let painted_hits = painted_hits.expect("draw closure ran");
-        let painted_layout = painted_layout.expect("draw closure ran");
-
-        assert!(
-            !resolved.visible_tabs.is_empty(),
-            "sanity: some tabs should be laid out"
-        );
-
-        for vt in &resolved.visible_tabs {
-            let expected = (
-                (rect.x + vt.bounds.x) as f64,
-                (rect.x + vt.bounds.x + vt.bounds.width) as f64,
-            );
-            assert_eq!(
-                hits.slot_positions[vt.tab_idx], expected,
-                "tab {}: `resolve_tab_bar_layout` (shifted by rect.x) must \
-                 match `tab_bar_layout`'s absolute slot",
-                vt.tab_idx
-            );
-            let expected_close = vt
-                .close_bounds
-                .map(|cb| ((rect.x + cb.x) as f64, (rect.x + cb.x + cb.width) as f64));
-            assert_eq!(
-                hits.close_bounds[vt.tab_idx], expected_close,
-                "tab {}: close-button span must match too",
-                vt.tab_idx
-            );
-        }
-
-        // The paint path's `TabBarLayout` twin must report the same
-        // bar-relative geometry the paint path's `TabBarHits` reports
-        // once shifted back by `rect.x` — i.e. painting through either
-        // entry point produces one, indivisible geometry.
-        for vt in &painted_layout.visible_tabs {
-            let expected = (
-                (rect.x + vt.bounds.x) as f64,
-                (rect.x + vt.bounds.x + vt.bounds.width) as f64,
-            );
-            assert_eq!(
-                painted_hits.slot_positions[vt.tab_idx], expected,
-                "tab {}: `draw_tab_bar_layout` (shifted by rect.x) must \
-                 match `draw_tab_bar`'s absolute slot",
-                vt.tab_idx
-            );
-        }
-
-        assert_eq!(
-            resolved.visible_tabs, painted_layout.visible_tabs,
-            "the no-paint and paint `TabBarLayout` accessors must agree \
-             on geometry for the same bar and rect"
-        );
-    }
-
-    /// `Backend::draw_tab_bar_with_chrome_layout`'s own doc says a `None`
-    /// [`TabChrome::focused_index`] with no [`TabFrame`] framing request
-    /// reproduces plain [`Backend::draw_tab_bar_layout`] — the property
-    /// `quadraui-binding-core`'s `render::paint_layout` leans on for its
-    /// `LayoutNode::Tabs` arm's `focused_index: None` common case. Unlike
-    /// `empty_icon_sidecar_paints_identically_to_draw_tab_bar` (which
-    /// compares the free paint functions directly), this drives the same
-    /// comparison through the actual `Backend` trait methods a caller like
-    /// `paint_layout` holds a `&mut dyn Backend` and calls.
-    #[test]
-    fn draw_tab_bar_with_chrome_layout_default_chrome_matches_draw_tab_bar_layout() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut backend = TuiBackend::new();
-        backend.begin_frame(Viewport::new(80.0, 24.0, 1.0));
-        let bar = audit_bar();
-        let rect = QRect::new(0.0, 0.0, 40.0, 1.0);
-
-        let mut plain_terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let mut plain_layout = None;
-        plain_terminal
-            .draw(|frame| {
-                backend.enter_frame_scope(frame, |b| {
-                    plain_layout = Some(b.draw_tab_bar_layout(rect, &bar, None));
-                });
-            })
-            .expect("draw");
-        let plain_layout = plain_layout.expect("draw closure ran");
-        let plain_screen = screen_text(plain_terminal.backend().buffer());
-
-        let mut chrome_terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let mut chrome_layout = None;
-        chrome_terminal
-            .draw(|frame| {
-                backend.enter_frame_scope(frame, |b| {
-                    chrome_layout = Some(b.draw_tab_bar_with_chrome_layout(
-                        rect,
-                        &bar,
-                        None,
-                        &TabChrome::default(),
-                    ));
-                });
-            })
-            .expect("draw");
-        let chrome_layout = chrome_layout.expect("draw closure ran");
-        let chrome_screen = screen_text(chrome_terminal.backend().buffer());
-
-        assert_eq!(
-            plain_layout, chrome_layout,
-            "draw_tab_bar_with_chrome_layout(TabChrome::default()) must \
-             report the same TabBarLayout as draw_tab_bar_layout"
-        );
-        assert_eq!(
-            plain_screen, chrome_screen,
-            "and must paint the identical screen too"
-        );
-    }
-
     /// `Backend::snap_height` must agree with `q_rect_to_ratatui`'s height
     /// rounding for every height a rect can carry, since it exists to let
     /// consumers predict that rounding without reimplementing it.
@@ -7419,66 +4805,6 @@ mod tests {
                  height {via_rect} for the same input"
             );
         }
-    }
-
-    /// TUI has no windowing scrollbar overlay to dodge, so it
-    /// relies on `Backend::scrollbar_reserve`'s trait default (0.0)
-    /// rather than overriding it — unlike GTK (see
-    /// `GtkBackend::scrollbar_reserve`, 8.0).
-    #[test]
-    fn tui_backend_scrollbar_reserve_uses_the_zero_default() {
-        let backend = TuiBackend::new();
-        assert_eq!(Backend::scrollbar_reserve(&backend), 0.0);
-    }
-
-    /// Issue #1045 item 2: TUI is a fixed-cell backend with no font size
-    /// to scale, so it doesn't override
-    /// `Backend::draw_status_bar_interactive_scaled` — this pins that the
-    /// trait's own default (ignore `font_scale`, forward unscaled) is
-    /// what actually runs, by checking a scaled call paints byte-for-byte
-    /// the same layout an unscaled call does.
-    #[test]
-    fn tui_backend_draw_status_bar_interactive_scaled_uses_the_unscaled_default() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let bar = crate::primitives::status_bar::StatusBar {
-            id: WidgetId::new("status"),
-            left_segments: vec![crate::primitives::status_bar::StatusBarSegment {
-                text: "READY".into(),
-                fg: crate::Color::rgb(255, 255, 255),
-                bg: crate::Color::rgb(0, 0, 0),
-                bold: false,
-                action_id: None,
-            }],
-            right_segments: vec![],
-        };
-        let rect = QRect::new(0.0, 0.0, 40.0, 1.0);
-        let interaction = crate::InteractionState::new();
-
-        let mut unscaled_backend = TuiBackend::new();
-        let mut scaled_backend = TuiBackend::new();
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let unscaled_result = std::cell::RefCell::new(None);
-        let scaled_result = std::cell::RefCell::new(None);
-        terminal
-            .draw(|frame| {
-                let unscaled = unscaled_backend.enter_frame_scope(frame, |b| {
-                    b.draw_status_bar_interactive(rect, &bar, &interaction)
-                });
-                *unscaled_result.borrow_mut() = Some(unscaled);
-                let scaled = scaled_backend.enter_frame_scope(frame, |b| {
-                    b.draw_status_bar_interactive_scaled(rect, &bar, &interaction, 0.5)
-                });
-                *scaled_result.borrow_mut() = Some(scaled);
-            })
-            .expect("draw");
-
-        assert_eq!(
-            unscaled_result.into_inner().unwrap(),
-            scaled_result.into_inner().unwrap(),
-            "TUI has no font to scale; the default impl must ignore font_scale entirely"
-        );
     }
 
     /// A pixel backend must not quantize — `snap_height` returns the input
@@ -7517,256 +4843,236 @@ mod tests {
         assert!(backend.services().show_message_dialog(opts).is_none());
     }
 
-    /// Issue #506: `list_layout` is documented **LOCAL** — a caller
-    /// subtracts `rect.x`/`rect.y` itself before hit-testing — so a
-    /// non-zero origin must not change the returned geometry at all
-    /// (same regression shape as `gtk_backend_data_table_layout_ignores_rect_origin`).
+    /// `ListView` painted through `crate::primitive::Primitive`
+    /// (via [`crate::backend::DrawsPrimitives::draw_primitive`]'s default
+    /// body, which calls [`crate::backend::Backend::cell_surface`] then
+    /// `Primitive::paint_cells`) must match the list's cell painter run
+    /// straight onto a buffer, byte-for-byte. Routed
+    /// through `&mut dyn Backend`, not a concrete `&mut TuiBackend` — the
+    /// shape every `compose::*` controller's `render` is handed — so this
+    /// proves the seam works through the generic trait path, not only an
+    /// inherent shortcut only reachable with a concrete receiver type.
+    /// Covers the whole surface a cell-quantised `PaintSurface` impl could
+    /// not reach: a `bordered` box (box-drawing glyphs), a title row,
+    /// per-item icon/detail/decoration, and both scrollbars (an
+    /// overflowing `max_content_width` for the horizontal one, more items
+    /// than fit for the vertical one).
     #[test]
-    fn list_layout_ignores_rect_origin() {
-        let backend = TuiBackend::new();
-        let list = sample_list();
+    fn list_primitive_paint_cells_matches_the_cell_painter() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
 
-        let at_origin = backend.list_layout(QRect::new(0.0, 0.0, 20.0, 5.0), &list);
-        let shifted = backend.list_layout(QRect::new(7.0, 3.0, 20.0, 5.0), &list);
-
-        assert_eq!(
-            at_origin, shifted,
-            "list_layout must ignore rect.x/rect.y (LOCAL frame, issue #505)"
-        );
-        assert!(
-            !at_origin.visible_items.is_empty(),
-            "sanity: the sample list has an item to lay out"
-        );
-    }
-
-    /// `list_layout` must be the exact resolver `draw_list` uses
-    /// internally, not a parallel reimplementation that can drift from
-    /// it (`PRIMITIVE_RULES.md` rule 5) — paint into a real `Buffer` (the
-    /// same free-fn path `crate::tui::draw_list` uses) and compare the
-    /// helper both paths share.
-    #[test]
-    fn list_layout_matches_draw_list_resolver() {
-        let backend = TuiBackend::new();
-        let list = sample_list();
-        let rect = QRect::new(3.0, 1.0, 20.0, 5.0);
-        let area = q_rect_to_ratatui(rect);
-
-        let no_paint = backend.list_layout(rect, &list);
-
-        // `draw_list` returns `()`, but it computes its geometry by
-        // calling `tui_list_layout(area, list)` internally (see
-        // `tui/list.rs::draw_list`) — the same helper `list_layout`
-        // calls. Paint into a real buffer (proving it doesn't panic on
-        // the shared geometry) and assert the helper output directly.
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        crate::tui::draw_list(&mut buf, area, &list, &backend.current_theme, false);
-        let via_paint_helper = crate::tui::tui_list_layout(area, &list);
-
-        assert_eq!(
-            no_paint, via_paint_helper,
-            "list_layout must equal the exact helper draw_list uses internally"
-        );
-        assert!(
-            !no_paint.visible_items.is_empty(),
-            "sanity: the sample list has an item to lay out"
-        );
-    }
-
-    /// Issue #506: `board_layout` is documented **ABSOLUTE** — bounds
-    /// are shifted by `rect.x`/`rect.y`, matching `BoardLayout::hit_test`'s
-    /// contract that a caller compares it directly against raw click
-    /// coordinates. Also proves `board_layout` and `draw_board` agree
-    /// byte-for-byte, since both route through `tui_board_layout`.
-    #[test]
-    fn board_layout_is_absolute_and_matches_draw_board() {
-        let backend = TuiBackend::new();
-        let model = crate::primitives::board::BoardModel {
-            id: WidgetId::new("test:board"),
-            columns: vec![crate::primitives::board::BoardColumn {
-                id: WidgetId::new("col:a"),
-                title: "Backlog".into(),
-                cards: vec![crate::primitives::board::BoardCard {
-                    id: WidgetId::new("card:1"),
-                    title: "Do the thing".into(),
-                    labels: vec![],
-                    badges: vec![],
-                    hint: None,
-                }],
-                scroll_offset: 0,
-            }],
-            selected_card_id: None,
-            col_scroll_offset: 0,
-        };
-        let rect = QRect::new(5.0, 2.0, 40.0, 12.0);
-        let area = q_rect_to_ratatui(rect);
-
-        let no_paint = backend.board_layout(rect, &model);
-        assert_eq!(
-            no_paint.bounds,
-            crate::event::Rect::new(rect.x, rect.y, rect.width, rect.height),
-            "board_layout must fold rect's origin into `bounds` (ABSOLUTE, issue #505)"
-        );
-
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        let painted = crate::tui::draw_board(&mut buf, area, &model, &backend.current_theme);
-        assert_eq!(
-            no_paint, painted,
-            "board_layout must equal the exact layout draw_board painted with"
-        );
-    }
-
-    /// Issue #506 review fix: `terminal_layout`'s default body must
-    /// reserve the same scrollbar gutter width `draw_terminal` reserves
-    /// before iterating cells (`cell_area_w =
-    /// area.width.saturating_sub(sb_cols)`, `src/tui/terminal.rs`), or a
-    /// click on the gutter resolves to `TerminalHit::Cell` when the
-    /// paint path shows a scrollbar there, not a cell — "paint and
-    /// no-paint silently disagree" (rule 5).
-    #[test]
-    fn terminal_layout_reserves_scrollbar_gutter_matching_draw_terminal() {
-        let backend = TuiBackend::new();
-        let cell = crate::TerminalCell {
-            text: "x".to_string(),
-            fg: crate::Color::rgb(200, 200, 200),
-            bg: crate::Color::rgb(20, 20, 20),
-            bold: false,
-            italic: false,
-            underline: false,
-            dim: false,
-            selected: false,
-            is_cursor: false,
-            is_find_match: false,
-            is_find_active: false,
-            cursor_shape: TerminalCursorShape::Block,
-            cursor_blinking: false,
-        };
-        let term = TerminalPrim {
-            id: WidgetId::new("t"),
-            cells: vec![vec![cell; 20]; 5],
-            scrollbar: Some(crate::TerminalScrollbar {
-                total_lines: 100,
-                visible_lines: 5,
-                scroll_offset: 0,
-                inverted: false,
-                // `None` — draw_terminal's `sb_cols: … .unwrap_or(1)` fallback,
-                // which `terminal_scrollbar_default_width` must reproduce.
-                width: None,
-            }),
-        };
-        let rect = QRect::new(0.0, 0.0, 10.0, 5.0);
-        let area = q_rect_to_ratatui(rect);
-
-        let layout = backend.terminal_layout(rect, &term);
-        assert_eq!(
-            layout.grid_cols, 9,
-            "terminal_layout must reserve the 1-column scrollbar gutter (TUI's \
-             terminal_scrollbar_default_width), not the full unreduced rect.width"
-        );
-        assert_eq!(
-            layout.hit_test(9.0, 0.0),
-            crate::primitives::terminal::TerminalHit::Empty,
-            "a click at x=9 (the scrollbar gutter column) must not resolve to a grid cell"
-        );
-
-        // Confirm against the real paint path: column 9 is where
-        // draw_terminal paints the scrollbar track, not cell glyphs.
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        crate::tui::draw_terminal(&mut buf, area, &term, &backend.current_theme);
-        assert_ne!(
-            buf[(area.x + 9, area.y)].symbol(),
-            "x",
-            "column 9 is draw_terminal's scrollbar gutter — it must not show painted cell \
-             content, matching terminal_layout's grid_cols=9 exclusion of that column"
-        );
-    }
-
-    /// Minimal two-row-hunk `DiffView` fixture for `diff_view_layout`
-    /// parity tests below.
-    fn sample_diff_view(mode: crate::DiffMode, left_label: Option<String>) -> crate::DiffView {
-        crate::DiffView {
-            id: WidgetId::new("diff"),
-            left: String::new(),
-            right: String::new(),
-            left_label,
-            right_label: None,
-            hunks: vec![crate::DiffHunk {
-                left_start: 1,
-                right_start: 1,
-                rows: vec![
-                    crate::DiffRow {
-                        left: Some("alpha".into()),
-                        right: Some("ALPHA".into()),
-                        kind: crate::DiffRowKind::Changed,
+        let list = ListView {
+            id: WidgetId::new("test:list-primitive-pilot"),
+            title: Some(StyledText::plain("QUICKFIX")),
+            items: (0..8)
+                .map(|i| ListItem {
+                    text: StyledText::plain(format!("row {i} some long content here")),
+                    icon: Some(crate::types::Icon::new("", "*")),
+                    detail: Some(StyledText::plain("detail")),
+                    decoration: if i == 1 {
+                        crate::Decoration::Error
+                    } else {
+                        crate::Decoration::Normal
                     },
-                    crate::DiffRow {
-                        left: Some("beta".into()),
-                        right: Some("beta".into()),
-                        kind: crate::DiffRowKind::Same,
-                    },
-                ],
-            }],
-            mode,
-            editability: crate::DiffEditability::ReadOnly,
-            scroll_offset: 0,
-            focused_pane: crate::DiffPane::Left,
-            has_focus: false,
-        }
+                })
+                .collect(),
+            selected_idx: 2,
+            scroll_offset: 1,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: true,
+            h_scroll: 0,
+            max_content_width: Some(80),
+            show_v_scrollbar: true,
+            striped: false,
+        };
+        let rect = QRect::new(2.0, 1.0, 24.0, 6.0);
+
+        let mut via_primitive_backend = TuiBackend::new();
+        let mut via_primitive_terminal =
+            Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+        via_primitive_terminal
+            .draw(|frame| {
+                via_primitive_backend.enter_frame_scope(frame, |b| {
+                    let b: &mut dyn Backend = b;
+                    b.draw_primitive(rect, &list);
+                });
+            })
+            .expect("draw");
+
+        let mut direct = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 12));
+        crate::primitives::list::paint_cells::paint(
+            &mut crate::tui::BufferCellSurface::new(&mut direct),
+            rect,
+            &list,
+            &crate::Theme::default(),
+            false,
+            None,
+            false,
+            crate::CellOverflow::Ellipsis,
+        );
+
+        assert_eq!(
+            via_primitive_terminal.backend().buffer(),
+            &direct,
+            "ListView painted through Primitive::paint_cells must match \
+             its cell painter byte-for-byte"
+        );
+        let screen = screen_text(via_primitive_terminal.backend().buffer());
+        assert!(
+            screen.contains("QUICKFIX") && screen.contains("row 2"),
+            "sanity: the list actually painted its title/rows, got: {screen}"
+        );
     }
 
-    /// Issue #506 review fix: `diff_view_layout` is claimed to be
-    /// "verified byte-for-byte against each backend's real paint
-    /// formula" — this is the test that makes that claim true rather
-    /// than aspirational. `draw_diff_view` returns its `DiffViewLayout`
-    /// directly, so this compares the no-paint default body against the
-    /// exact value the real paint path produced, in `SideBySide` mode
-    /// with a header row reserved.
+    /// [`crate::backend::DrawsPrimitives::draw_primitive`]'s returned
+    /// [`crate::ListViewPrimitiveLayout`] must hit-test against the same
+    /// absolute area it was just painted into — not merely paint the
+    /// same cells the painter does
+    /// ([`list_primitive_paint_cells_matches_the_cell_painter`] above), but
+    /// also resolve to the same row its local [`crate::ListViewLayout`]
+    /// does for a click at that row's position. Routed through `&mut dyn Backend`,
+    /// same reasoning as that test.
     #[test]
-    fn diff_view_layout_matches_draw_diff_view_side_by_side_with_header() {
-        let backend = TuiBackend::new();
-        let view = sample_diff_view(crate::DiffMode::SideBySide, Some("left.txt".into()));
-        let rect = QRect::new(0.0, 0.0, 40.0, 5.0);
-        let area = q_rect_to_ratatui(rect);
+    fn list_primitive_draw_primitive_layout_hit_tests_correctly() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
 
-        let no_paint = backend.diff_view_layout(rect, &view);
+        let list = sample_list();
+        let rect = QRect::new(2.0, 1.0, 20.0, 5.0);
 
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        let painted = crate::tui::draw_diff_view(&mut buf, area, &view, &backend.current_theme);
+        let mut backend = TuiBackend::new();
+        let mut captured = None;
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    let b: &mut dyn Backend = b;
+                    captured = Some(b.draw_primitive(rect, &list));
+                });
+            })
+            .expect("draw");
+        let primitive_layout = captured.expect("draw_primitive ran inside the frame scope");
 
         assert_eq!(
-            no_paint, painted,
-            "diff_view_layout must equal the exact layout draw_diff_view painted with"
-        );
-        assert_eq!(
-            no_paint.visible_rows, 4,
-            "a 5-row rect minus a 1-row header (left_label is set) leaves 4 content rows"
+            primitive_layout.hit_test(rect.x, rect.y),
+            primitive_layout.layout.hit_test(0.0, 0.0),
+            "Primitive::layout's absolute hit_test must agree with \
+             the list's local layout at the same point"
         );
     }
 
-    /// Same parity check in `Unified` mode, where no header row is
-    /// reserved and `total_rows` folds in one synthesized `@@` header
-    /// line per hunk.
+    /// [`DrawsPrimitives::draw_primitive`]'s returned
+    /// [`crate::TreeViewPrimitiveLayout`] must hit-test against the same
+    /// absolute area it was just painted into, resolving to the same row
+    /// the no-paint `layout_primitive` does for a click at that row's
+    /// position — the tree twin of
+    /// [`list_primitive_draw_primitive_layout_hit_tests_correctly`].
     #[test]
-    fn diff_view_layout_matches_draw_diff_view_unified() {
-        let backend = TuiBackend::new();
-        let view = sample_diff_view(crate::DiffMode::Unified, None);
-        let rect = QRect::new(0.0, 0.0, 40.0, 5.0);
-        let area = q_rect_to_ratatui(rect);
+    fn tree_view_primitive_draw_primitive_layout_hit_tests_correctly() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
 
-        let no_paint = backend.diff_view_layout(rect, &view);
+        let tree = sample_tree_view();
+        let rect = QRect::new(2.0, 1.0, 20.0, 5.0);
 
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        let painted = crate::tui::draw_diff_view(&mut buf, area, &view, &backend.current_theme);
+        let mut backend = TuiBackend::new();
+        let mut captured = None;
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    let b: &mut dyn Backend = b;
+                    captured = Some(b.draw_primitive(rect, &tree));
+                });
+            })
+            .expect("draw");
+        let primitive_layout = captured.expect("draw_primitive ran inside the frame scope");
 
+        let no_paint_layout = backend.layout_primitive(rect, &tree);
         assert_eq!(
-            no_paint, painted,
-            "diff_view_layout must equal the exact layout draw_diff_view painted with (unified \
-             mode reserves no header band)"
+            primitive_layout.hit_test(rect.x, rect.y),
+            no_paint_layout.hit_test(rect.x, rect.y),
+            "the painted layout's hit_test must agree with the \
+             no-paint layout_primitive one at the same point"
         );
     }
 
-    /// Minimal blank `EditorLine` for `editor_layout` parity tests below
-    /// — content doesn't matter, only that `lines.len()` matches the
-    /// viewport row count so `draw_editor` doesn't early-`break`.
+    /// [`DrawsPrimitives::draw_primitive`]'s returned
+    /// [`crate::DataTablePrimitiveLayout`] must hit-test against the same
+    /// absolute area it was just painted into, resolving to the same hit
+    /// the no-paint `layout_primitive` does for a click at that point.
+    #[test]
+    fn data_table_primitive_draw_primitive_layout_hit_tests_correctly() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let table = sample_data_table();
+        let rect = QRect::new(2.0, 1.0, 30.0, 5.0);
+
+        let mut backend = TuiBackend::new();
+        let mut captured = None;
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    let b: &mut dyn Backend = b;
+                    captured = Some(b.draw_primitive(rect, &table));
+                });
+            })
+            .expect("draw");
+        let primitive_layout = captured.expect("draw_primitive ran inside the frame scope");
+
+        let no_paint_layout = backend.layout_primitive(rect, &table);
+        assert_eq!(
+            primitive_layout.hit_test(rect.x, rect.y),
+            no_paint_layout.hit_test(rect.x, rect.y),
+            "the painted layout's hit_test must agree with the no-paint \
+             layout_primitive one at the same point"
+        );
+    }
+
+    /// [`DrawsPrimitives::draw_primitive`]'s returned
+    /// [`crate::primitives::tree_table::TreeTablePrimitiveLayout`] must
+    /// hit-test against the same absolute area it was just painted into,
+    /// resolving to the same hit the no-paint `layout_primitive` does
+    /// for a click at that point — including the chevron, the one hit
+    /// region a plain `DataTable` doesn't have.
+    #[test]
+    fn tree_table_primitive_draw_primitive_layout_hit_tests_correctly() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let tt = sample_tree_table();
+        let rect = QRect::new(2.0, 1.0, 30.0, 5.0);
+
+        let mut backend = TuiBackend::new();
+        let mut captured = None;
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    let b: &mut dyn Backend = b;
+                    captured = Some(b.draw_primitive(rect, &tt));
+                });
+            })
+            .expect("draw");
+        let primitive_layout = captured.expect("draw_primitive ran inside the frame scope");
+
+        let no_paint_layout = backend.layout_primitive(rect, &tt);
+        assert_eq!(
+            primitive_layout.hit_test(rect.x, rect.y),
+            no_paint_layout.hit_test(rect.x, rect.y),
+            "the painted layout's hit_test must agree with the \
+             no-paint layout_primitive one at the same point"
+        );
+    }
+
+    /// Minimal blank `EditorLine` for the editor layout tests below —
+    /// content doesn't matter, only that `lines.len()` matches the
+    /// viewport row count so the paint doesn't early-`break`.
     fn blank_editor_line(idx: usize) -> crate::EditorLine {
         crate::EditorLine {
             raw_text: String::new(),
@@ -7793,18 +5099,12 @@ mod tests {
         }
     }
 
-    /// Issue #506 review fix: `editor_layout` is claimed to be
-    /// "verified byte-for-byte against each backend's real paint
-    /// formula" — this test makes that claim true for TUI. TUI's
-    /// `draw_editor` re-derives its own scrollbar-presence formula by
-    /// hand rather than calling `Editor::layout` (`src/tui/editor.rs`:
-    /// `has_scrollbar = total_lines > viewport_lines && area.width >
-    /// gutter_w + 1`, v-scrollbar track at `(area.x + area.width - 1,
-    /// area.y, 1, track_h)`); this test pins `editor_layout`'s
-    /// `v_scrollbar_bounds` against that exact independently-derived
-    /// track, so the two can't silently drift apart.
+    /// The editor's cell layout on TUI puts the v-scrollbar track in the
+    /// last column, `(area.x + area.width - 1, area.y, 1, track_h)`, and
+    /// its own hit-test resolves the track's origin as the scrollbar.
     #[test]
-    fn editor_layout_matches_draw_editor_scrollbar_track() {
+    fn editor_layout_puts_the_scrollbar_track_in_the_last_column() {
+        use crate::backend::DrawsPrimitives;
         let backend = TuiBackend::new();
         let rect = QRect::new(2.0, 1.0, 20.0, 5.0);
         let editor = crate::Editor {
@@ -7836,56 +5136,36 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '!',
+            paint_options: Default::default(),
         };
 
-        let layout = backend.editor_layout(rect, &editor);
+        let layout = backend.layout_primitive(rect, &editor);
         let vsb = layout
             .v_scrollbar_bounds
             .expect("100 lines in a 5-row viewport must trigger a v-scrollbar");
         assert_eq!(
             vsb,
             crate::event::Rect::new(rect.x + rect.width - 1.0, rect.y, 1.0, rect.height),
-            "editor_layout's v_scrollbar_bounds must match draw_editor's own track formula \
-             `(area.x + area.width - 1, area.y, 1, track_h)` (src/tui/editor.rs)"
+            "the v-scrollbar track must be `(area.x + area.width - 1, area.y, 1, track_h)`"
         );
-
-        // Paint via the exact free fn TuiBackend::draw_editor calls —
-        // proves the shared scrollbar-presence formula doesn't panic
-        // against this geometry, and that the hit-test the layout
-        // exposes resolves at the painted track's own origin.
-        let area = q_rect_to_ratatui(rect);
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        crate::tui::draw_editor(&mut buf, area, &editor, &backend.current_theme);
-
         assert_eq!(
             layout.hit_test(vsb.x, vsb.y),
             crate::EditorHit::VScrollbar,
-            "a click at the painted scrollbar track's origin must resolve via editor_layout's \
-             own hit_test as VScrollbar"
+            "a click at the scrollbar track's origin must resolve as VScrollbar"
         );
     }
 
-    /// `Backend::set_editor_right_reserve_w`/`editor_right_reserve_w` must
-    /// round-trip, default to `None`, and `TuiBackend::editor_layout` must
-    /// fold the stored value into `Editor::layout_with_options_and_reserve`
-    /// so `text_bounds`/`h_scrollbar_bounds` narrow by the reserve while
-    /// `v_scrollbar_bounds` keeps hugging the true right edge — matching
-    /// `draw_editor`'s own `right_reserve` handling (`src/tui/editor.rs`).
-    /// `max_col` is large enough (relative to the 20-column viewport) that
-    /// an h-scrollbar is actually present in both the baseline and the
-    /// reserved layout, so `h_scrollbar_bounds` narrowing is a real
-    /// assertion rather than a vacuous `None`. The paint call at the end
-    /// cross-checks `editor_layout` against `draw_editor` at this same
-    /// *non-zero* reserve, not just at `0` (which is all
-    /// `editor_layout_matches_draw_editor_scrollbar_track` above covers).
+    /// An editor's `paint_options.right_reserve_w` narrows
+    /// `text_bounds`/`h_scrollbar_bounds` by the reserve while
+    /// `v_scrollbar_bounds` keeps hugging the true right edge. `max_col` is
+    /// large enough (relative to the 20-column viewport) that an
+    /// h-scrollbar is present in both the baseline and the reserved
+    /// layout, so `h_scrollbar_bounds` narrowing is a real assertion
+    /// rather than a vacuous `None`.
     #[test]
     fn editor_right_reserve_w_narrows_layout_without_moving_scrollbar() {
-        let mut backend = TuiBackend::new();
-        assert_eq!(
-            backend.editor_right_reserve_w(),
-            None,
-            "a host that never calls the setter must see no reserve"
-        );
+        use crate::backend::DrawsPrimitives;
+        let backend = TuiBackend::new();
 
         let rect = QRect::new(2.0, 1.0, 20.0, 5.0);
         let editor = crate::Editor {
@@ -7916,13 +5196,14 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '!',
+            paint_options: Default::default(),
         };
 
-        let baseline = backend.editor_layout(rect, &editor);
+        let baseline = backend.layout_primitive(rect, &editor);
 
-        backend.set_editor_right_reserve_w(Some(3.0));
-        assert_eq!(backend.editor_right_reserve_w(), Some(3.0));
-        let reserved = backend.editor_layout(rect, &editor);
+        let mut reserved_editor = editor.clone();
+        reserved_editor.paint_options.right_reserve_w = 3.0;
+        let reserved = backend.layout_primitive(rect, &reserved_editor);
 
         let vsb = baseline
             .v_scrollbar_bounds
@@ -7949,37 +5230,22 @@ mod tests {
             baseline_hsb.width - 3.0,
             "h_scrollbar_bounds must narrow by exactly the stored reserve, same as text_bounds"
         );
-
-        // Cross-check against the real `draw_editor` paint at this same
-        // non-zero reserve: `v_scrollbar_bounds` must match the track
-        // `draw_editor` actually painted (area.x + area.width - 1, …),
-        // same invariant as the reserve-0 test above but exercised here
-        // with `right_reserve = 3`.
-        let area = q_rect_to_ratatui(rect);
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        crate::tui::draw_editor_with_reserve(&mut buf, area, &editor, &backend.current_theme, 3);
         assert_eq!(
             vsb.x,
             rect.x + rect.width - 1.0,
-            "v_scrollbar_bounds's x must match draw_editor's track formula \
-             (area.x + area.width - 1) even with a non-zero reserve"
+            "the v-scrollbar track stays in the last column with a non-zero reserve"
         );
     }
 
-    /// An inactive window's `None` cursor must not clobber
-    /// an active window's `Some` position recorded earlier in the same
-    /// frame. A split has one `draw_editor` call per window; only the
-    /// active window's `Editor.cursor` is `Some` (the consumer only ever
-    /// sets `RenderedWindow.cursor` for the active window), so the
-    /// inactive window's call correctly reports `None` — but before this
-    /// fix `last_cursor_position` was overwritten unconditionally on every
-    /// call, so whichever window painted *last* decided the whole frame's
-    /// caret, not whichever window was actually active. This reproduces
-    /// vimcode#1039's "active window, wrong paint order ⇒ no caret" shape
-    /// by painting the active window first and the inactive window
-    /// second.
+    /// An inactive window's caret-less editor must not clobber the
+    /// active window's caret placed earlier in the same frame. A split
+    /// paints one editor per window and only the active window's
+    /// `Editor.cursor` is `Some`, so whichever window paints last must not
+    /// decide the frame's caret. Paints the active window first and the
+    /// inactive window second.
     #[test]
-    fn draw_editor_none_does_not_clobber_earlier_some_cursor_in_same_frame() {
+    fn caretless_editor_does_not_clobber_an_earlier_caret_in_the_same_frame() {
+        use crate::backend::DrawsPrimitives;
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
@@ -8015,6 +5281,7 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '!',
+            paint_options: Default::default(),
         };
         let mut inactive_editor = active_editor.clone();
         inactive_editor.id = WidgetId::new("inactive");
@@ -8028,29 +5295,17 @@ mod tests {
         terminal
             .draw(|frame| {
                 backend.enter_frame_scope(frame, |b| {
-                    // Active window paints first and reports `Some` —
-                    // mirrors vimcode's pre-workaround fixed paint order
-                    // (left, then right), which broke whenever the left
-                    // (active) window wasn't the one painted last.
-                    let active_result = b.draw_editor(rect, &active_editor);
-                    assert_eq!(
-                        active_result.cursor_position_native,
-                        Some(crate::event::Point::new(0.0, 0.0))
-                    );
-
-                    // Inactive window paints second and correctly reports
-                    // `None` — this must not clobber the cache.
-                    let inactive_result = b.draw_editor(rect, &inactive_editor);
-                    assert_eq!(inactive_result.cursor_position_native, None);
+                    b.draw_primitive(rect, &active_editor);
+                    b.draw_primitive(rect, &inactive_editor);
                 });
             })
             .expect("draw");
 
         assert_eq!(
-            backend.take_last_cursor_position(),
-            Some((0, 0)),
-            "an inactive window's None cursor_position must not clobber the active \
-             window's Some position recorded earlier in the same frame (quadraui#1002)"
+            backend.take_last_cell_surface_cursor(),
+            Some((0, 0, crate::CursorShape::Bar)),
+            "an inactive window's caret-less paint must not clobber the active \
+             window's caret placed earlier in the same frame"
         );
     }
 
@@ -8247,123 +5502,224 @@ mod tests {
         );
     }
 
-    // ─── Issue #1117: setup-order panics degrade instead of aborting ────
-    //
-    // `.expect()` used to fire in every build profile, not just debug —
-    // `current_frame_mut`'s own doc claimed "panic in dev, silent return
-    // otherwise" while every real call site ignored that and panicked
-    // unconditionally. The fix routes through `debug_assert!` (loud in
-    // dev, matching every sibling "outside enter_frame_scope" contract
-    // elsewhere in this file/`gtk`/`macos`) plus a per-method graceful
-    // default. `cargo test`'s default profile has `debug_assertions`
-    // on, so the panic-in-dev half is exercised by an ordinary
-    // `#[should_panic]` test below; the release half — the actual
-    // behavioural change — needs `debug_assertions` off to reach the
-    // non-panicking branch at all, so those tests are gated
-    // `cfg(not(debug_assertions))` and verified with:
-    //   RUSTFLAGS="-C debug-assertions=off" cargo test --features tui \
-    //     -p quadraui --lib tui::backend::tests::draw_ -- --ignored
-    // (they aren't `--ignored`; that invocation is just illustrative —
-    // any `cargo test` run built with debug-assertions off runs them
-    // normally). They compile to nothing, and therefore never run,
-    // under this repo's ordinary `cargo test --features tui` gate.
+    // ── Kitty graphics protocol ─────────────────────────────────────────
 
-    fn empty_tree() -> TreeView {
-        TreeView {
-            id: WidgetId::new("tree:empty"),
-            rows: Vec::new(),
-            selection_mode: crate::types::SelectionMode::default(),
-            selected_path: None,
-            scroll_offset: 0,
-            style: crate::TreeStyle::default(),
-            has_focus: false,
+    /// `kitty_graphics` is `None` until both halves of its state are set —
+    /// a backend whose pixel size was never measured must never report a
+    /// capability a later rasteriser could act on, even if the support
+    /// flag alone says "likely yes".
+    #[test]
+    fn kitty_graphics_is_none_without_a_measured_cell_size() {
+        let mut backend = TuiBackend::new();
+        backend.set_kitty_graphics_supported(true);
+        assert_eq!(backend.kitty_graphics(), None);
+    }
+
+    /// Symmetric case: a measured cell size with the support flag left
+    /// `false` (or explicitly cleared) must also report `None` — a
+    /// terminal confirmed-unsupported stays unsupported regardless of
+    /// whether a pixel size happens to be on file.
+    #[test]
+    fn kitty_graphics_is_none_without_the_support_flag() {
+        let mut backend = TuiBackend::new();
+        backend.set_kitty_graphics_supported(false);
+        backend.set_kitty_graphics_cell_px(Some((8, 16)));
+        assert_eq!(backend.kitty_graphics(), None);
+    }
+
+    /// `set_kitty_graphics_supported`/`set_kitty_graphics_cell_px`
+    /// round-trip through `kitty_graphics` once both agree — the same
+    /// two-piece-state shape `set_sgr_pixel_mouse`/`set_cell_pixel_size`
+    /// already has, and deliberately absent from `backend_caps()` (see
+    /// `kitty_graphics`'s doc: a TUI-only fact, not a
+    /// `crate::backend::BackendCaps` field).
+    #[test]
+    fn kitty_graphics_round_trips_once_both_halves_are_set() {
+        let mut backend = TuiBackend::new();
+        backend.set_kitty_graphics_supported(true);
+        backend.set_kitty_graphics_cell_px(Some((8, 16)));
+        assert_eq!(
+            backend.kitty_graphics(),
+            Some(KittyGraphics { cell_px: (8, 16) })
+        );
+
+        backend.set_kitty_graphics_supported(false);
+        assert_eq!(backend.kitty_graphics(), None);
+    }
+
+    /// Resetting the cell size back to `None` (mirroring what a resize
+    /// handler does when a live re-measurement fails) collapses the
+    /// capability back to unsupported even with the flag still `true`.
+    #[test]
+    fn kitty_graphics_degrades_when_cell_px_is_cleared() {
+        let mut backend = TuiBackend::new();
+        backend.set_kitty_graphics_supported(true);
+        backend.set_kitty_graphics_cell_px(Some((9, 18)));
+        assert!(backend.kitty_graphics().is_some());
+
+        backend.set_kitty_graphics_cell_px(None);
+        assert_eq!(backend.kitty_graphics(), None);
+    }
+
+    /// An image painted on a confirmed-Kitty-graphics truecolor backend
+    /// paints real Unicode placeholder cells and
+    /// shields them from selection/copy via `register_opaque_rect` —
+    /// not the plain `register_zone` a fallback-text paint gets.
+    #[test]
+    #[cfg(feature = "tui-images")]
+    fn image_on_confirmed_kitty_terminal_paints_real_pixels_and_registers_opaque() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        fn tiny_png_bytes() -> Vec<u8> {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]));
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .expect("encode tiny test PNG");
+            out
         }
-    }
 
-    // Gated on `debug_assertions` to mirror its release-mode sibling below:
-    // the loud-panic contract only exists while `debug_assert!` is live, so
-    // an ungated `#[should_panic]` here fails any `cargo test --release`.
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "TuiBackend::draw_tree called outside enter_frame_scope")]
-    fn draw_tree_outside_frame_scope_panics_loudly_in_dev() {
         let mut backend = TuiBackend::new();
-        // No `enter_frame_scope` — `debug_assert!` must still catch this
-        // during development, exactly as the old `.expect()` did.
-        backend.draw_tree(QRect::new(0.0, 0.0, 10.0, 5.0), &empty_tree());
-    }
+        backend.set_color_depth(crate::backend::ColorDepth::TrueColor);
+        backend.set_kitty_graphics_supported(true);
+        backend.set_kitty_graphics_cell_px(Some((8, 16)));
+        backend.begin_frame(Viewport::new(20.0, 5.0, 1.0));
 
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn draw_tree_outside_frame_scope_does_not_panic_in_release() {
-        let mut backend = TuiBackend::new();
-        // Must not panic in release builds.
-        backend.draw_tree(QRect::new(0.0, 0.0, 10.0, 5.0), &empty_tree());
-    }
-
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn draw_pipeline_view_outside_frame_scope_degrades_to_pure_layout() {
-        let mut backend = TuiBackend::new();
-        let view = crate::primitives::pipeline_view::PipelineView {
-            id: WidgetId::new("pipeline"),
-            stages: Vec::new(),
-            focused_stage: None,
-        };
-        let rect = QRect::new(0.0, 0.0, 40.0, 10.0);
-
-        let degraded = backend.draw_pipeline_view(rect, &view);
-        let pure = backend.pipeline_view_layout(rect, &view);
-        assert_eq!(
-            degraded, pure,
-            "a missing frame must fall back to exactly what the pure \
-             `pipeline_view_layout` twin would have computed"
-        );
-    }
-
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn draw_minimap_outside_frame_scope_reports_not_painted() {
-        let mut backend = TuiBackend::new();
-        let minimap = crate::primitives::minimap::Minimap {
-            id: WidgetId::new("minimap"),
-            lines: Vec::new(),
-            syntax_spans: Vec::new(),
-            visible_row_start: 0,
-            visible_row_count: 0,
-            total_buffer_lines: 0,
-        };
-        let rect = QRect::new(0.0, 0.0, 10.0, 20.0);
-
-        let result = backend.draw_minimap(rect, &minimap);
-        assert!(
-            !result.painted,
-            "no frame means nothing was actually rasterised"
-        );
-        assert_eq!(
-            result.layout,
-            backend.minimap_layout(rect, &minimap),
-            "the reported layout must still be the real geometry, not a stub"
-        );
-    }
-
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn draw_image_outside_frame_scope_reports_unsupported() {
-        let mut backend = TuiBackend::new();
         let image = crate::primitives::image::Image {
-            id: WidgetId::new("image"),
-            source: crate::primitives::image::ImageSource::Bytes(Vec::new()),
-            intrinsic_size: None,
-            fit: crate::primitives::image::ImageFit::Contain,
-            fallback_text: "[image]".to_string(),
+            id: WidgetId::new("photo"),
+            source: crate::primitives::image::ImageSource::Bytes(tiny_png_bytes()),
+            intrinsic_size: Some((4, 4)),
+            fit: crate::primitives::image::ImageFit::Fill,
+            fallback_text: "[PHOTO]".to_string(),
         };
-        let rect = QRect::new(0.0, 0.0, 10.0, 10.0);
+        let rect = QRect::new(0.0, 0.0, 4.0, 4.0);
 
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    b.draw_primitive(rect, &image);
+                });
+            })
+            .expect("draw into TestBackend is infallible");
+
+        let buf = terminal.backend().buffer();
+        assert!(
+            backend.is_opaque_cell(buf, 0, 0),
+            "a real Kitty-graphics paint must register the rect as opaque, \
+             not a plain zone"
+        );
+    }
+
+    /// An image painted on a truecolor backend that has NOT confirmed Kitty
+    /// graphics falls through to the half-block mosaic (registered
+    /// opaque) rather than plain fallback text —
+    /// the degrade tier between the Kitty path above and
+    /// `image_falls_back_to_text_on_256_color_terminal` below.
+    #[test]
+    #[cfg(feature = "tui-images")]
+    fn image_on_truecolor_terminal_without_kitty_paints_halfblock_mosaic_and_registers_opaque() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        fn tiny_png_bytes() -> Vec<u8> {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]));
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .expect("encode tiny test PNG");
+            out
+        }
+
+        let mut backend = TuiBackend::new();
+        backend.set_color_depth(crate::backend::ColorDepth::TrueColor);
+        backend.set_kitty_graphics_supported(false);
+        backend.begin_frame(Viewport::new(20.0, 5.0, 1.0));
+
+        let image = crate::primitives::image::Image {
+            id: WidgetId::new("photo"),
+            source: crate::primitives::image::ImageSource::Bytes(tiny_png_bytes()),
+            intrinsic_size: Some((4, 4)),
+            fit: crate::primitives::image::ImageFit::Fill,
+            fallback_text: "[PHOTO]".to_string(),
+        };
+        let rect = QRect::new(0.0, 0.0, 4.0, 4.0);
+
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    b.draw_primitive(rect, &image);
+                });
+            })
+            .expect("draw into TestBackend is infallible");
+
+        let buf = terminal.backend().buffer();
         assert_eq!(
-            backend.draw_image(rect, &image),
-            crate::backend::ImagePaintResult::Unsupported,
-            "mirrors the win/macOS \"no rasteriser available\" report (issue #924)"
+            buf[(0, 0)].symbol(),
+            "▀",
+            "half-block mosaic cells carry the upper-half-block glyph, not fallback text"
+        );
+        assert!(
+            backend.is_opaque_cell(buf, 0, 0),
+            "a half-block mosaic paint must register the rect as opaque, \
+             not a plain zone"
+        );
+    }
+
+    /// Same source and rect as the two tests above, but on a 256-colour
+    /// backend: neither the Kitty path nor the half-block path applies,
+    /// so the image falls all the way back to `Image::fallback_text`.
+    #[test]
+    #[cfg(feature = "tui-images")]
+    fn image_falls_back_to_text_on_256_color_terminal() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        fn tiny_png_bytes() -> Vec<u8> {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]));
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .expect("encode tiny test PNG");
+            out
+        }
+
+        let mut backend = TuiBackend::new();
+        backend.set_color_depth(crate::backend::ColorDepth::Indexed256);
+        backend.set_kitty_graphics_supported(false);
+        backend.begin_frame(Viewport::new(20.0, 5.0, 1.0));
+
+        let image = crate::primitives::image::Image {
+            id: WidgetId::new("photo"),
+            source: crate::primitives::image::ImageSource::Bytes(tiny_png_bytes()),
+            intrinsic_size: Some((4, 4)),
+            fit: crate::primitives::image::ImageFit::Fill,
+            fallback_text: "[PHOTO]".to_string(),
+        };
+        // Wide enough for the 7-char fallback text to paint in full,
+        // rather than clip against a narrow `rect` — unlike the two
+        // tests above, this one cares about the text itself.
+        let rect = QRect::new(0.0, 0.0, 20.0, 3.0);
+
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                backend.enter_frame_scope(frame, |b| {
+                    b.draw_primitive(rect, &image);
+                });
+            })
+            .expect("draw into TestBackend is infallible");
+
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for x in 0..20 {
+            text.push_str(buf[(x, 1)].symbol());
+        }
+        assert!(
+            text.contains("[PHOTO]"),
+            "256-colour terminal must still get the plain fallback text:\n{text}"
         );
     }
 
@@ -8379,7 +5735,7 @@ mod tests {
     // the exact `paint_frame` the live runner and `TuiDriver` both call.
 
     /// `TabBar` with one active tab and an accent colour — the fixture
-    /// `tab_bar::draw_tab_bar`'s `set_cell_styled` call sets
+    /// the tab strip's `set_cell_styled` call sets
     /// `Cell::underline_color` for.
     fn underline_fixture_tab_bar() -> TabBar {
         TabBar {
@@ -8396,12 +5752,13 @@ mod tests {
             scroll_offset: 0,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         }
     }
 
     /// One-line `Editor` carrying a diagnostic and a spell error at
-    /// distinct columns — the two decoration categories `editor::draw_editor`
-    /// sets `Cell::underline_color` for.
+    /// distinct columns — the two decoration categories the editor's cell
+    /// painter sets `Cell::underline_color` for.
     fn underline_fixture_editor() -> crate::Editor {
         let line = crate::EditorLine {
             raw_text: "x".repeat(20),
@@ -8459,20 +5816,22 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '!',
+            paint_options: Default::default(),
         }
     }
 
     /// Paints [`underline_fixture_tab_bar`] + [`underline_fixture_editor`]
-    /// through the real `Backend` trait methods — the production call
-    /// path, not the free rasteriser functions directly.
+    /// through the real production call path — the tab strip through its
+    /// `Primitive` contract, the editor through its own —
+    /// not the free rasteriser functions directly.
     struct UnderlineFixtureApp;
     impl crate::runner::AppLogic for UnderlineFixtureApp {
         type AreaId = ();
         fn render(&self, backend: &mut dyn crate::backend::Backend, _area: ()) {
             let bar = underline_fixture_tab_bar();
-            backend.draw_tab_bar(QRect::new(0.0, 0.0, 20.0, 1.0), &bar, None);
+            crate::DrawsPrimitives::draw_dyn(backend, QRect::new(0.0, 0.0, 20.0, 1.0), &bar, &());
             let editor = underline_fixture_editor();
-            backend.draw_editor(editor.rect, &editor);
+            crate::DrawsPrimitives::draw_primitive(backend, editor.rect, &editor);
         }
         fn handle(
             &mut self,
@@ -8487,7 +5846,7 @@ mod tests {
     /// caps, [`UnderlineFixtureApp`] must still leave a real,
     /// non-`Reset` `underline_color` painted somewhere — otherwise the
     /// "stripped on Windows" assertion below would pass vacuously even
-    /// if `draw_tab_bar`/`draw_editor` stopped setting `underline_color`
+    /// if the tab strip's or the editor's paint stopped setting `underline_color`
     /// at all. This is also the explicit non-regression case the issue
     /// asks for: a non-Windows terminal's accent underline must be
     /// unaffected by this fix.
@@ -8603,6 +5962,148 @@ mod tests {
                  {should_contain_sgr_58}, got {contains_sgr_58}"
             );
         }
+    }
+
+    /// A list app whose selected row paints a `▶ ` prefix no other row
+    /// has (the list cell painter's own tests document this) — enough
+    /// to tell one row's text apart from another's in a captured
+    /// screenshot without needing any style assertion.
+    struct ScreenshotListApp {
+        items: Vec<&'static str>,
+        selected: usize,
+    }
+
+    impl crate::AppLogic for ScreenshotListApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let mut layout = crate::ScreenLayout::new();
+            layout.push(crate::Surface::Widget {
+                rect: QRect::new(0.0, 0.0, 20.0, 5.0),
+                widget: Box::new(ListView {
+                    id: WidgetId::new("rows"),
+                    title: None,
+                    items: self
+                        .items
+                        .iter()
+                        .map(|text| ListItem {
+                            text: crate::StyledText::plain(*text),
+                            icon: None,
+                            detail: None,
+                            decoration: crate::Decoration::default(),
+                        })
+                        .collect(),
+                    selected_idx: self.selected,
+                    scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    has_focus: true,
+                    bordered: false,
+                    h_scroll: 0,
+                    max_content_width: None,
+                    show_v_scrollbar: false,
+                    striped: false,
+                }),
+            });
+            layout.draw(backend);
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> crate::Reaction {
+            if let UiEvent::List(_, crate::ListViewEvent::ItemActivated { idx }) = event {
+                self.selected = idx;
+                return crate::Reaction::Redraw;
+            }
+            crate::Reaction::Continue
+        }
+    }
+
+    /// [`Backend::screenshot`] is `None` until live-frame capture is
+    /// enabled — same opt-in gate as [`Backend::last_frame`], never a
+    /// panic on an app that never calls `set_frame_capture`.
+    #[test]
+    fn screenshot_is_none_until_frame_capture_is_enabled() {
+        let app = ScreenshotListApp {
+            items: vec!["alpha", "beta"],
+            selected: 0,
+        };
+        let driver = crate::tui::testing::TuiDriver::new(app, 20, 5);
+        assert!(driver.backend().screenshot().is_none());
+    }
+
+    /// Once capture is enabled, [`Backend::screenshot`] answers
+    /// [`Screenshot::Text`] whose rows reflect whatever the app most
+    /// recently painted — and the row an app-level state change (here,
+    /// selecting "beta") altered shows up in the *next* capture, not the
+    /// one taken before the change.
+    #[test]
+    fn screenshot_text_shows_the_row_a_repaint_changed() {
+        let app = ScreenshotListApp {
+            items: vec!["alpha", "beta"],
+            selected: 0,
+        };
+        let mut driver = crate::tui::testing::TuiDriver::new(app, 20, 5);
+        {
+            let (backend, _app) = driver.parts_mut();
+            assert!(
+                crate::frame::set_frame_capture(backend, true),
+                "TuiBackend offers a frame-capture slot"
+            );
+        }
+        driver.render();
+
+        let Screenshot::Text { rows: before, .. } =
+            driver.backend().screenshot().expect("capture is enabled");
+        assert!(
+            before.iter().any(|r| r.trim_end() == "  beta"),
+            "row 1 must not be marked selected before the change: {before:?}"
+        );
+        assert!(!before.iter().any(|r| r.contains("▶ beta")));
+
+        driver.dispatch(UiEvent::List(
+            WidgetId::new("rows"),
+            crate::ListViewEvent::ItemActivated { idx: 1 },
+        ));
+
+        let Screenshot::Text { rows: after, .. } =
+            driver.backend().screenshot().expect("capture is enabled");
+        assert!(
+            after.iter().any(|r| r.contains("▶ beta")),
+            "row 1 must show the selection marker after the change: {after:?}"
+        );
+    }
+
+    /// Opting out of capture is not one-way: once a frame has been
+    /// captured, disabling it via
+    /// [`crate::frame::set_frame_capture`] must make
+    /// [`Backend::screenshot`] answer `None` again, not keep handing out
+    /// the last painted grid — the same "turning it off also drops the
+    /// retained frame" contract [`crate::frame::FrameCapture::set_enabled`]
+    /// documents for [`Backend::last_frame`].
+    #[test]
+    fn screenshot_is_none_again_after_frame_capture_is_disabled() {
+        let app = ScreenshotListApp {
+            items: vec!["alpha", "beta"],
+            selected: 0,
+        };
+        let mut driver = crate::tui::testing::TuiDriver::new(app, 20, 5);
+        {
+            let (backend, _app) = driver.parts_mut();
+            assert!(crate::frame::set_frame_capture(backend, true));
+        }
+        driver.render();
+        assert!(
+            driver.backend().screenshot().is_some(),
+            "capture is enabled and a frame has painted"
+        );
+
+        {
+            let (backend, _app) = driver.parts_mut();
+            assert!(crate::frame::set_frame_capture(backend, false));
+        }
+        assert!(
+            driver.backend().screenshot().is_none(),
+            "disabling capture must not leave a stale screenshot readable"
+        );
     }
 }
 

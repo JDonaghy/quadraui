@@ -16,7 +16,7 @@
 //!
 //! ## What's in the box
 //!
-//! 50 primitive modules (one each under `src/primitives/`) — widgets,
+//! 59 primitive modules (one each under `src/primitives/`) — widgets,
 //! each declarative + serde-friendly so apps and Lua plugins can
 //! describe UI as data, plus the `layout_metrics` and `row_stack`
 //! shared-math helpers the widget modules reuse. A representative
@@ -54,8 +54,8 @@
 //! };
 //!
 //! // Backend (one of the four in-tree ones — see "Backend implementors"
-//! // below) — measure + paint:
-//! draw_status_bar(cr, &bar, &theme);
+//! // below) — measure + paint through the widget contract:
+//! backend.draw_dyn(rect, &bar, &());
 //! ```
 //!
 //! ## Backend implementors
@@ -76,7 +76,7 @@
 //! documented stable surface — the backend struct itself, `events`,
 //! `services`, `shell_runner`, `testing`, and (where it exists) `text` —
 //! plus a flat re-export of the handful of free-function rasterisers an
-//! app calls directly (`draw_tab_bar`, `mac_tree_layout`, …). Everything
+//! app calls directly (`mac_tree_layout`, …). Everything
 //! else is a per-primitive painter internal: `#[doc(hidden)]` where it
 //! must stay `pub mod` for compatibility (see `src/macos/mod.rs`), or
 //! simply private where nothing outside the backend needs the submodule
@@ -114,10 +114,10 @@
 //!
 //! ## Status
 //!
-//! `0.11.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.12.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
-//! `quadraui/docs/decisions/DECISIONS.md`. 50 primitive modules
+//! `quadraui/docs/decisions/DECISIONS.md`. 59 primitive modules
 //! shipped. The TUI and GTK backends have full feature parity and are
 //! battle-tested by vimcode (5000+ tests). The macOS backend
 //! implements the whole `Backend` trait and is built/tested for real
@@ -152,11 +152,13 @@
 // The handful of genuinely CLI-shaped call sites this deny would otherwise
 // break (the GTK headless-smoke harness in `gtk/run.rs`, the macOS
 // visual-confirmation dev tool in `macos/headless.rs`, a test-skip notice
-// in `gtk/services.rs`) carry their own justified
-// `#[allow(clippy::print_stderr)]` — they print to a human running a tool
-// directly, not into a host's live UI. `examples/*` and any `bin/` are
-// compiled as separate crates and are unaffected by this inner attribute;
-// they're expected to print freely.
+// in `gtk/services.rs`, the stale-GUI-session activation hint both macOS
+// backends print via `macos_session_hint::activation_hint`, the `--json`
+// Level 2 command helper in `control::cli::run`) carry their own justified
+// `#[allow(clippy::print_stdout, clippy::print_stderr)]` — they print to a
+// human running a tool directly, not into a host's live UI. `examples/*`
+// and any `bin/` are compiled as separate crates and are unaffected by
+// this inner attribute; they're expected to print freely.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 // `doc(cfg(..))` is a nightly-only rustdoc attribute; docs.rs builds with
 // `--cfg docsrs` so feature-gated items can be annotated. A plain build on
@@ -174,6 +176,26 @@
 // checks, etc.) still fails the build. Do not widen this allow list without
 // updating this comment.
 #![allow(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
+
+/// Implements `schemars::JsonSchema` for a type whose serde impl is
+/// hand-written, by describing it with the schema of the type its wire
+/// form actually has.
+#[cfg(feature = "schema")]
+macro_rules! schema_as {
+    ($ty:ty, $name:literal, $wire:ty) => {
+        impl schemars::JsonSchema for $ty {
+            fn schema_name() -> ::std::borrow::Cow<'static, str> {
+                $name.into()
+            }
+
+            fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                <$wire as schemars::JsonSchema>::json_schema(generator)
+            }
+        }
+    };
+}
+#[cfg(feature = "schema")]
+pub(crate) use schema_as;
 
 // Not `pub mod`, and not under `primitives/`: `A11yInfo` is shared
 // accessibility groundwork, not a widget primitive — no `Layout`, no
@@ -237,6 +259,11 @@ pub mod layout;
 pub mod paths;
 pub mod prelude;
 pub mod primitives;
+// Pure cursor/selection arithmetic `primitives::cell_grid::CellGrid`'s
+// `Interactive` impl needs against the row/column grid — crate-private
+// since `CellGrid`'s own public shape doesn't change; its internals call
+// through it instead of hand-rolling the same geometry.
+pub(crate) mod cell_grid_nav;
 pub mod shell;
 pub mod style;
 pub mod terminal_style;
@@ -263,7 +290,7 @@ pub mod validation;
 // Not under `primitives/`, same reasoning as `validation` above: declarative
 // show/hide and enable/disable rules are not a widget — no `Layout`, no
 // `hit_test`, no `Backend::draw_*` method of its own; they decide which
-// `primitives::form::FormField`s `compose::FormController` keeps in its
+// `primitives::form::FormField`s a host keeps in its
 // rendered `Form` and whether each is `disabled` — so this must not inflate
 // the primitive count `readme_truth.rs` derives from `primitives/mod.rs`'s
 // `pub mod` list. Built on `expr::Expr`, so it stays binding-neutral the
@@ -277,34 +304,37 @@ pub mod visibility;
 #[cfg_attr(docsrs, doc(cfg(feature = "terminal")))]
 pub mod terminal_engine;
 
-// ── Optional flex/grid layout module ──────────────────────────────────────
-// Gated behind the `layout` feature so apps that hand-compute every `Rect`
-// today don't pull in `taffy`. Unit-agnostic (plain `f32` in, plain `f32`
-// out) and pairs with any backend feature, or none — see `flex`'s module
-// doc.
-#[cfg(feature = "layout")]
-#[cfg_attr(docsrs, doc(cfg(feature = "layout")))]
-pub mod flex;
-
-// Small LRU cache for decoded image rasterisations, shared by every pixel
-// backend's `Backend::draw_image` that actually uses it.
-// Crate-internal — only backend modules need it. `gtk` needs no
-// `target_os` gate (gdk_pixbuf runs anywhere); `macos` mirrors `mod
-// macos`'s own `all(feature = "macos", target_os = "macos")` gate below,
-// since `macos::image` (the only user) is itself gated the same way.
-// `win` deliberately does NOT wire this cache in yet — see
-// `win::image`'s "No decode cache here yet" module doc for why
-// (an `ID2D1Bitmap` is bound to the render target that created it, so
-// caching one across `WinBackend::ensure_surface`'s device-lost recovery
-// needs its own invalidation logic this change doesn't add) — so `win`
-// stays off this gate: turning it on with no real user would leave the
-// module provably dead code under `cargo check --features win` on
-// Linux (`win::image` itself is `target_os = "windows"`-gated, so that
-// check never reaches a call site) and fail that leg's `-D warnings`.
-// `tui` needs it not at all — it paints `Image::fallback_text` instead,
-// see `tui::image`'s module doc.
-#[cfg(any(feature = "gtk", all(feature = "macos", target_os = "macos")))]
+// Small LRU cache for decoded image rasterisations, shared by every
+// surface's `PaintSurface::surface_draw_image` (and TUI's graphics
+// channel). Crate-internal — only backend modules need it. `gtk` needs no
+// `target_os` gate (gdk_pixbuf runs anywhere); `macos` and `win` mirror
+// their image modules' own `target_os` gates, so a cross-platform
+// `cargo check` never compiles the cache without a call site and fails
+// `-D warnings` on dead code. `tui` alone paints `Image::fallback_text`
+// and needs no cache; `tui-images` keys `tui::image_decode`'s decode
+// cache on the same `(ImageSource, target size, scale)` shape, with
+// `tui::image_decode::DecodedImage` as the cached value type.
+#[cfg(any(
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    all(feature = "win", target_os = "windows"),
+    feature = "tui-images"
+))]
 pub(crate) mod image_cache;
+
+// Shared "macOS never activated this window" stderr diagnostic —
+// `macos::run::QuadraAppDelegate`'s `applicationDidFinishLaunching:` and
+// `gtk::run`'s post-`present()` macOS check both call
+// `macos_session_hint::activation_hint`. Both call sites live inside a
+// `cfg(target_os = "macos")` block of their own (`macos::run` is
+// target-gated in full; `gtk::run`'s is the inner block alongside
+// `activate_macos_process`), so this module is gated the same way —
+// `feature = "gtk"` alone (any other target) or `feature = "macos"` alone
+// (never true off `target_os = "macos"`, see `mod macos`'s own gate below)
+// would leave it compiled with no caller and fail `-D warnings` as dead
+// code.
+#[cfg(all(any(feature = "gtk", feature = "macos"), target_os = "macos"))]
+pub(crate) mod macos_session_hint;
 
 // Bundled codicon icon font: the PUA codepoints + font bytes every GUI
 // backend self-registers so built-in chrome glyphs (tree chevrons, tab
@@ -356,6 +386,9 @@ pub mod tui;
 #[cfg_attr(docsrs, doc(cfg(feature = "win")))]
 pub mod win;
 
+// The model-view-update app layer: `View`, `Node` trees laid out by the
+// core stack solver, and the `Run` adapter onto `AppLogic`.
+pub mod app;
 pub mod compose;
 
 // ── Phase B.1: Backend trait + UiEvent + Accelerator ────────────────────────
@@ -404,6 +437,13 @@ pub mod crash;
 // backend feature; see `update`'s module doc.
 pub mod update;
 
+// Unified `run`/`run_with` return type — the seam every backend's
+// `run.rs`/`shell_runner.rs` converges on, one per-backend issue at a
+// time. Compiled unconditionally, like `crash`/`update`/`power`: the
+// type itself carries no backend-specific state; see `run_error`'s
+// module doc for the full why-not-`ExitCode` rationale.
+pub mod run_error;
+
 // ── PaintSurface ────────────────────────────────────────────────────────
 // The ~15-verb drawing trait underneath the three pixel backends —
 // extracted from helpers each of GtkBackend/MacBackend/WinBackend already
@@ -417,6 +457,61 @@ pub mod update;
 // still implement it), so no `-D warnings` dead-code lint applies here the
 // way it did back when this was `pub(crate)`.
 pub mod paint_surface;
+
+// ── CellSurface ─────────────────────────────────────────────────────────
+// `PaintSurface`'s cell-grid counterpart — the drawing seam every cell
+// painter writes through. Compiled unconditionally, same rationale as
+// `paint_surface` above: every type it trades in is already
+// feature-independent.
+pub mod cell_surface;
+
+// ── Primitive ──────────────────────────────────────────────────────────────
+// The `Primitive` trait — one `layout()` + `paint()` pair a widget outside
+// this crate implements to compose with every `PaintSurface` backend through
+// `DrawsPrimitives::draw_primitive`, without a bespoke `draw_*`/`*_layout` pair added
+// to the sealed `Backend` trait. Compiled unconditionally, same rationale as
+// `paint_surface` above: a `pub` trait with zero in-crate implementors on a
+// `tui`-only build is not dead code from this crate's own boundary.
+pub mod primitive;
+
+// ── Interactive ──────────────────────────────────────────────────────────
+// The behaviour half of the widget contract: the `Interactive` trait,
+// `RoutedEvent`/`EventHost`/`EventCx`, `FocusSpec`/`FocusStop`, and the
+// `non_interactive!` macro for a `Primitive` with no behaviour of its own.
+// `Primitive` above is the paint half. Compiled unconditionally, same
+// rationale as `primitive` above: a `pub` trait with zero in-crate
+// implementors on a `tui`-only build is not dead code from this crate's
+// own boundary — the runtime that calls `Interactive::handle` is a later
+// addition, not a precondition for the trait itself to exist.
+pub mod interactive;
+
+// ── Widget-contract routing engine ───────────────────────────────────────
+// `FrameTree` — the current frame's `Interactive` widgets as (id, rect,
+// widget) nodes, and `WidgetStateStore`/`WidgetRoutingState` — persistent
+// per-widget state plus hover/capture bookkeeping. Together they back the
+// hit-test/capture/Enter-Leave/focus/bubbling algorithm in
+// `crate::runtime::preprocess_event`. Compiled unconditionally, same
+// rationale as `primitive`/`interactive` above.
+pub mod frame_tree;
+pub mod widget_state;
+
+// Widget-owned popups: `Popup`, what `Interactive::popups` returns; the
+// resolved `OpenPopup`; and the per-frame queue the runner paints above
+// the frame. Compiled unconditionally, same rationale as `frame_tree`.
+pub mod popup;
+
+// `kind` string → descriptor type registry a binding/wire layer decodes
+// a JSON-shaped widget payload against, without knowing the concrete
+// `Primitive` type that kind names — see that module's own doc.
+pub mod widget_kinds;
+
+// ── Behaviour ─────────────────────────────────────────────────────────────
+// The single shared implementation of scroll-into-view, list/tree
+// navigation and typeahead every widget's `Interactive` impl builds from —
+// `behaviour::scroll`, `behaviour::nav`, `behaviour::typeahead`. Compiled
+// unconditionally, same rationale as `primitive`/`interactive` above: pure
+// arithmetic with no native dependency, so every backend gets it for free.
+pub mod behaviour;
 
 // Host-independent paint-geometry helpers — pure rect/inset
 // arithmetic pulled out from behind `src/macos/`'s whole-module
@@ -439,6 +534,15 @@ pub mod modal_stack;
 // runners (in `quadraui::tui::run`, `quadraui::gtk::run`) drive against.
 // See `docs/BACKEND_SETUP_AUDIT.md` for design rationale.
 pub mod runner;
+
+// Backend-neutral control channel: a cloneable, `Send` handle a thread
+// that does not own the event loop uses to drive a running `AppLogic` app
+// (snapshot/act/key/type) without knowing which backend is running it.
+// Gated behind the `control` feature so an app that never needs this
+// doesn't pay for it — see that module's doc.
+#[cfg(feature = "control")]
+#[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+pub mod control;
 // `ShellAdapter` is constructed only by the TUI/GTK/macOS/Win-GUI shell
 // runners. Gate the module on the features that actually consume it rather
 // than allowing dead code under `-D warnings`.
@@ -500,14 +604,20 @@ mod text_selection;
 ))]
 mod backend_core;
 
+/// Routes an assistive-technology action straight to a live
+/// `Surface::Widget`'s `Interactive::handle`, so a widget defined outside
+/// this crate answers assistive technology through the same `handle` its
+/// mouse and keyboard input reach.
+pub use a11y::route_widget_action;
 pub use a11y::{
-    frame_to_tree, frame_to_tree_with_modal, markdown_a11y_children, A11yChecked, A11yChild,
-    A11yInfo, A11yLive, A11yNodeId, A11yPrimitive, A11yRole, A11yTree, A11yTreeBuilder,
-    A11yTreeNode, A11yUpdate, A11yValueRange,
+    backend_a11y_tree, frame_to_tree, frame_to_tree_with_modal, markdown_a11y_children, A11yAction,
+    A11yActionValue, A11yChecked, A11yChild, A11yInfo, A11yLive, A11yNodeId, A11yPrimitive,
+    A11yRole, A11yTree, A11yTreeBuilder, A11yTreeNode, A11yUpdate, A11yValueRange, FocusSource,
 };
+pub use behaviour::row_window::ItemsWindow;
 pub use caret_blink::CaretBlinkState;
 pub use diff::compute_hunks;
-pub use focus::FocusManager;
+pub use focus::{FocusAddress, FocusTree};
 pub use font_role::{ChromePrimitive, EditorClassPrimitive, FontRole};
 pub use generic_font::GenericFamily;
 pub use primitives::activity_bar::{
@@ -516,20 +626,28 @@ pub use primitives::activity_bar::{
     DEFAULT_ACTIVITY_ICON_SIZE_PX,
 };
 pub use primitives::board::{
-    board_layout, BadgeStatus, BoardAction, BoardCard, BoardColumn, BoardHit, BoardLayout,
+    measured_board_layout, BadgeStatus, BoardAction, BoardCard, BoardColumn, BoardHit, BoardLayout,
     BoardMeasure, BoardModel, CardBadge, CardId, CardLayout, ColumnLayout, MoveDir,
 };
 pub use primitives::button::{
     Button, ButtonEvent, ButtonHit, ButtonIconPosition, ButtonLayout, ButtonMetrics, ButtonSpec,
     ButtonVariant,
 };
-pub use primitives::canvas::{Canvas, CanvasHit, CanvasLayout, DrawOp};
-pub use primitives::chart::{
-    Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, Series,
+pub use primitives::canvas::{
+    Canvas, CanvasCursor, CanvasHit, CanvasLayout, CanvasRegion, CanvasState, DrawOp,
 };
-pub use primitives::combo_box::{ComboBox, ComboBoxEvent, ComboBoxHit, ComboBoxLayout};
+pub use primitives::cell_grid::{
+    column_letters, Cell, CellAlign, CellGrid, CellGridEvent, CellGridHit, CellGridLayout,
+    CellGridPrimitiveLayout, CellGridState, CellStyle, CellsWindow, ResolvedSpan,
+};
+pub use primitives::chart::{
+    Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, ChartPrimitiveLayout,
+    ChartState, Series,
+};
+pub use primitives::combo_box::{ComboBox, ComboBoxEvent};
 pub use primitives::command_center::{
-    CommandCenter, CommandCenterHit, CommandCenterLayout, CommandCenterMeasure,
+    CommandCenter, CommandCenterAction, CommandCenterHit, CommandCenterLayout,
+    CommandCenterMeasure, CommandCenterTarget,
 };
 pub use primitives::command_line::{CommandLine, CommandLineLayout, CommandLineMeasure};
 pub use primitives::completions::{
@@ -550,57 +668,96 @@ pub use primitives::date_picker::{
     DatePickerLayout, DayCell, TimeOfDay, Weekday,
 };
 pub use primitives::dialog::{
-    native_dialog_options, Dialog, DialogButton, DialogHit, DialogInput, DialogLayout,
-    DialogMeasure, DialogSeverity, DialogTable, DialogTextInput, VisibleDialogButton,
+    native_dialog_options, Dialog, DialogButton, DialogContentSlot, DialogHit, DialogInput,
+    DialogLayout, DialogMeasure, DialogSeverity, DialogTable, DialogTextInput, VisibleDialogButton,
 };
 pub use primitives::diff_view::{
     DiffDisplayLine, DiffEditability, DiffHeaderGeometry, DiffHunk, DiffLineContent, DiffMode,
-    DiffPane, DiffPaneGeometry, DiffRow, DiffRowKind, DiffView, DiffViewGeometry, DiffViewHit,
-    DiffViewLayout,
+    DiffPane, DiffPaneGeometry, DiffRow, DiffRowKind, DiffView, DiffViewEvent, DiffViewGeometry,
+    DiffViewHit, DiffViewLayout,
 };
 pub use primitives::drop_zone::{
     compute_drop_zone, drop_zone_hit_test, drop_zone_overlay, DropEdge, DropGroupRect, DropOverlay,
-    DropZone, DropZoneHit, DropZoneKind,
+    DropOverlayLayout, DropZone, DropZoneHit, DropZoneKind, DROP_OVERLAY_ZONE_ID,
 };
 pub use primitives::editor::{
     CursorPos as EditorCursorPos, CursorShape as EditorCursorShape, DiagnosticMark,
-    DiagnosticSeverity, DiffLine, Editor, EditorCursor, EditorHit, EditorLayout, EditorLine,
-    EditorPaintOptions, EditorSelection, EditorStyledSpan, GitLineStatus,
+    DiagnosticSeverity, DiffLine, Editor, EditorCursor, EditorEvent, EditorHit, EditorLayout,
+    EditorLine, EditorPaintOptions, EditorSelection, EditorState, EditorStyledSpan, GitLineStatus,
     SelectionCols as EditorSelectionCols, SelectionKind as EditorSelectionKind, SpellMark,
     Style as EditorStyle,
 };
 pub use primitives::find_replace::{
-    compute_hit_regions as compute_find_replace_hit_regions, FindReplaceClickTarget,
-    FindReplaceHit, FindReplacePanel, FrHitRegion, FR_PANEL_WIDTH,
+    compute_hit_regions as compute_find_replace_hit_regions,
+    compute_hit_regions_hiding as compute_find_replace_hit_regions_hiding, FindReplaceClickTarget,
+    FindReplaceEvent, FindReplaceField, FindReplaceHit, FindReplaceLayout, FindReplaceMetrics,
+    FindReplacePanel, FindReplaceToggle, FrHitRegion, FR_PANEL_WIDTH,
 };
 pub use primitives::float::{Float, FloatHit, FloatLayout, FloatMeasure};
 pub use primitives::form::{
-    ButtonRowItem, ControlWidth, FieldKind, Form, FormEvent, FormField, FormFieldMeasure, FormHit,
-    FormItemMeasure, FormLayout, FormSpacing, LabelAlign, LabelPosition, RowAlign, ToggleGroupItem,
-    ValidationState, VisibleFormField,
+    BareFieldLayout, ButtonRowItem, ControlWidth, FieldKind, Form, FormEvent, FormField,
+    FormFieldMeasure, FormHit, FormItemMeasure, FormLayout, FormSpacing, FormState, LabelAlign,
+    LabelPosition, RowAlign, ScrolledForm, ScrolledFormLayout, ToggleGroupItem, ValidationState,
+    VisibleFormField,
 };
+pub use primitives::icon_grid::{
+    icon_grid_move_selection, IconGrid, IconGridEvent, IconGridHit, IconGridItem, IconGridLayout,
+    IconGridNav, VisibleIconGridTile,
+};
+// `IconGrid`'s `Primitive::Layout` — defined on every feature set its
+// `impl Primitive for IconGrid` itself is (see that impl's own `cfg`):
+// the three pixel backends via `native_surface_paint`, plus `tui` via
+// `Primitive::paint_cells`.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use primitives::icon_grid::IconGridPrimitiveLayout;
 pub use primitives::image::{Image, ImageFit, ImageHit, ImageLayout, ImageSource};
 pub use primitives::list::{
     ListItem, ListItemMeasure, ListPaintState, ListView, ListViewEvent, ListViewHit,
-    ListViewLayout, VisibleListItem,
+    ListViewLayout, ListViewSubPart, VisibleListItem,
 };
+// `ListView`'s `Primitive::Layout`.
+pub use primitives::checkbox::{Checkbox, CheckboxAction};
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use primitives::list::ListViewPrimitiveLayout;
+pub use primitives::markdown::{Markdown, MarkdownAction, MarkdownLayout, MarkdownLink};
 pub use primitives::menu_bar::{
-    MenuBar, MenuBarHit, MenuBarItem, MenuBarItemMeasure, MenuBarLayout, VisibleMenuBarItem,
+    resolve_bar_height, MenuBar, MenuBarHit, MenuBarItem, MenuBarItemMeasure, MenuBarLayout,
+    VisibleMenuBarItem, BAR_HEIGHT,
 };
 pub use primitives::message_list::{
-    MessageList, MessageListHit, MessageListLayout, MessageListMeasure, MessageRow,
-    VisibleMessageRow,
+    MessageList, MessageListEvent, MessageListHit, MessageListLayout, MessageListMeasure,
+    MessageRow, VisibleMessageRow,
 };
 pub use primitives::minimap::{
     aggregate_spans, reserved_width, sample_blocks, sample_window, window_start_line, Minimap,
-    MinimapGrid, MinimapHit, MinimapLayout, MinimapLine, MinimapScale, MinimapSizing, MinimapSpan,
-    VisibleMinimapLine,
+    MinimapEvent, MinimapGrid, MinimapHit, MinimapLayout, MinimapLine, MinimapScale, MinimapSizing,
+    MinimapSpan, MinimapState, VisibleMinimapLine,
 };
 pub use primitives::multi_section_view::{
     ActionId as MsvActionId, AuxHit, Axis as MsvAxis, DividerBounds, EmptyBody, HeaderAction,
-    HeaderHit, InlineInput, MsvLayoutMetrics, MultiSectionView, MultiSectionViewHit,
-    MultiSectionViewLayout, ScrollMode, ScrollbarHit, Section, SectionAux, SectionBody,
-    SectionHeader, SectionId, SectionLayout, SectionMeasure, SectionSize,
+    HeaderHit, InlineInput, MsvLayoutMetrics, MultiSectionView, MultiSectionViewEvent,
+    MultiSectionViewHit, MultiSectionViewLayout, ScrollMode, ScrollbarHit, Section, SectionAux,
+    SectionBody, SectionHeader, SectionId, SectionLayout, SectionMeasure, SectionSize,
+};
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use primitives::multi_section_view::{
+    MultiSectionViewPrimitiveLayout, MultiSectionViewState, MultiSectionViewSubPart,
+    SectionBodyLayout, SectionBodyState, SectionBodyView,
 };
 pub use primitives::number_input::{
     NumberInput, NumberInputEvent, NumberInputHit, NumberInputLayout,
@@ -609,16 +766,10 @@ pub use primitives::palette::{
     Palette, PaletteEvent, PaletteHit, PaletteItem, PaletteItemMeasure, PaletteLayout, PaletteMode,
     PalettePreview, PaletteScrollbar, VisiblePaletteItem,
 };
-// `Panel`/`PanelAction` are `#[deprecated]` (use `SidebarPanel` + `Toolbar`
-// instead). Allow it here since `pub use` of a deprecated item is itself a
-// use site.
-#[allow(deprecated)]
-pub use primitives::panel::{
-    Panel, PanelAction, PanelHit, PanelLayout, PanelMeasure, VisiblePanelAction,
-};
+pub use primitives::password_input::{PasswordInput, PasswordInputAction};
 pub use primitives::pipeline_view::{
     PipelineEvent, PipelineHit, PipelineStage, PipelineView, PipelineViewLayout,
-    PipelineViewMeasure, StageBounds, StageStatus,
+    PipelineViewMeasure, PipelineViewPrimitiveLayout, StageBounds, StageStatus,
 };
 pub use primitives::progress::{
     ProgressBar, ProgressBarHit, ProgressBarLayout, ProgressBarMeasure,
@@ -630,16 +781,22 @@ pub use primitives::rich_text_popup::{
     PopupPlacement, PopupScrollbar, RichTextLink, RichTextPopup, RichTextPopupHit,
     RichTextPopupLayout, RichTextPopupMeasure, TextSelection, VisibleRichTextLine,
 };
-pub use primitives::scroll_view::{ScrollView, ScrollViewEvent};
+pub use primitives::scroll_view::{ScrollView, ScrollViewEvent, ScrollViewLayout, ScrollViewState};
 pub use primitives::scrollbar::{
     clamp_scroll_offset_f32, fit_thumb, scroll_by_clamped_f32, scroll_rows, wheel_delta,
-    wheel_row_delta, PressZone, ScrollAxis, Scrollbar,
+    wheel_row_delta, PressZone, ScrollAxis, Scrollbar, ScrollbarEvent, ScrollbarLayout,
+    ScrollbarState, SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH,
 };
+pub use primitives::select::{Select, SelectAction};
 pub use primitives::sidebar_panel::{
-    SidebarPanel, SidebarPanelHit, SidebarPanelLayout, SidebarPanelMeasure,
+    SidebarPanel, SidebarPanelAction, SidebarPanelHit, SidebarPanelLayout, SidebarPanelState,
 };
+pub use primitives::slider::{Slider, SliderAction, SliderState};
 pub use primitives::spinner::{Spinner, SpinnerHit, SpinnerLayout, SpinnerMeasure};
-pub use primitives::split::{Split, SplitDirection, SplitHit, SplitLayout, SplitMeasure};
+pub use primitives::split::{
+    Split, SplitDirection, SplitDividerDrag, SplitHit, SplitLayout, SplitMeasure, SplitState,
+    SplitTreeState,
+};
 pub use primitives::split_tree::{
     SplitTree, SplitTreeDivider, SplitTreeLayout, SplitTreeMeasure,
     MAX_RATIO as SPLIT_TREE_MAX_RATIO, MIN_RATIO as SPLIT_TREE_MIN_RATIO,
@@ -649,6 +806,7 @@ pub use primitives::status_bar::{
     StatusSegmentMeasure, StatusSegmentSide, VisibleStatusSegment,
 };
 pub use primitives::switch::{Switch, SwitchEvent, SwitchHit, SwitchLayout};
+pub use primitives::text_area::{TextArea, TextAreaAction};
 // `TabBarHits` is deprecated (D-6 pre-refactor hit struct; `TabBarLayout` with
 // `Rect` is the replacement). Allow it here since `pub use` of a deprecated
 // item is itself a use site. Removal is blocked on the six-method/four-backend
@@ -657,28 +815,39 @@ pub use primitives::switch::{Switch, SwitchEvent, SwitchHit, SwitchLayout};
 pub use primitives::tab_bar::{
     tab_icon_at, tab_icon_cols, SegmentMeasure, TabBar, TabBarEvent, TabBarGlyphs, TabBarHit,
     TabBarHits, TabBarLayout, TabBarSegment, TabChrome, TabFrame, TabIcon, TabItem, TabMeasure,
-    VisibleSegment, VisibleTab,
+    TabSeparator, VisibleSegment, VisibleTab,
 };
+// `TabBar`'s `Primitive::Layout` — unconditional, like `impl Primitive
+// for TabBar` itself: the three pixel backends paint it via
+// `native_surface_paint`, `tui` via
+// `Primitive::paint_cells`/`cell_paint::paint`, and a build with no
+// rasteriser at all still resolves the pixel-measured layout so a
+// backend-generic `AppLogic` type-checks.
+pub use primitives::tab_bar::TabBarPrimitiveLayout;
 pub use primitives::terminal::{
-    Terminal, TerminalCell, TerminalCellSize, TerminalCursorShape, TerminalEvent, TerminalHit,
-    TerminalLayout, TerminalScrollbar, TerminalSplitHit, TerminalSplitLayout,
+    Terminal, TerminalCell, TerminalCellSize, TerminalCursorShape, TerminalDivider,
+    TerminalDividerLayout, TerminalEvent, TerminalHit, TerminalLayout, TerminalScrollbar,
+    TerminalSplitHit, TerminalSplitLayout, TerminalState,
 };
 pub use primitives::text_display::{
     TextDisplay, TextDisplayEvent, TextDisplayHit, TextDisplayLayout, TextDisplayLine,
     TextDisplayLineMeasure, VisibleTextDisplayLine,
 };
+pub use primitives::text_field::{TextField, TextFieldHit, TextFieldLayout, TextFieldMeasure};
 pub use primitives::text_input::{
     EditOp, TextEditor, TextInput, TextInputHit, TextInputLayout, TextInputMeasure,
-    VisibleTextInputLine,
+    TextInputMetrics, VisibleTextInputLine,
 };
 pub use primitives::toast::{
     Toast, ToastButton, ToastCorner, ToastFocus, ToastFocusTarget, ToastHit, ToastMeasure,
     ToastOverlay, ToastSeverity, ToastStackLayout, VisibleToast,
 };
 pub use primitives::toolbar::{
-    Toolbar, ToolbarButton, ToolbarEvent, ToolbarHit, ToolbarIcons, ToolbarItemKind,
-    ToolbarItemMeasure, ToolbarItemRole, ToolbarLayout, ToolbarLayoutOptions, ToolbarOrientation,
+    GroupChildBounds, Toolbar, ToolbarButton, ToolbarEvent, ToolbarHit, ToolbarIcons,
+    ToolbarItemKind, ToolbarItemMeasure, ToolbarItemRole, ToolbarItemWidth, ToolbarLayout,
+    ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow, ToolbarOverflowPriorities,
     ToolbarPaintOptions, ToolbarRailStyle, ToolbarVAlign, VisibleToolbarItem,
+    TOOLBAR_OVERFLOW_ITEM_IDX,
 };
 pub use primitives::tooltip::{
     ResolvedPlacement, Tooltip, TooltipBorder, TooltipChrome, TooltipHit, TooltipLayout,
@@ -688,7 +857,10 @@ pub use primitives::tree::{
     selected_paths_for_indices, TreeEvent, TreePaintState, TreeRow, TreeRowEditState,
     TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout, VisibleTreeRow,
 };
-pub use style::Style;
+pub use primitives::tree_table::{
+    TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
+};
+pub use style::{CellOverflow, Style};
 pub use text_util::{
     fuzzy_score, next_char_boundary, prev_char_boundary, safe_prefix, safe_slice,
     snap_to_char_boundary, word_wrap, wrap_spans, WrapPolicy,
@@ -696,8 +868,8 @@ pub use text_util::{
 pub use theme::Theme;
 pub use transition::{lerp, lerp_rect, Transition};
 pub use types::{
-    apply_selection_gesture, Badge, Color, Decoration, Icon, Modifiers, SelectionGesture,
-    SelectionMode, StyledSpan, StyledText, TreePath, TreeStyle, WidgetId,
+    apply_selection_gesture, Badge, Color, Decoration, Icon, Modifiers, RowPress, SelectionCore,
+    SelectionGesture, SelectionMode, StyledSpan, StyledText, TreePath, TreeStyle, WidgetId,
 };
 pub use undo::UndoStack;
 
@@ -709,19 +881,23 @@ pub use accelerator::{
 };
 pub use backend::{
     Backend, BackendCaps, BackendError, Clipboard, ClipboardFormat, ColorDepth, Display,
-    FileDialogOptions, InvalidationLog, MenuStyle, MessageDialogButton, MessageDialogChoice,
-    MessageDialogOptions, Metrics, Notification, PlatformFontDefaults, PlatformServices,
-    PointerShape, ResizeEdge, ResolvedMenuStyle, RgbaImage, SecretStore, ServiceResult,
-    SystemTheme, WindowControl,
+    DrawsPrimitives, FileDialogOptions, InvalidationLog, MenuStyle, MessageDialogButton,
+    MessageDialogChoice, MessageDialogOptions, Metrics, Notification, PlatformFontDefaults,
+    PlatformServices, PointerShape, ResizeEdge, ResolvedMenuStyle, RgbaImage, Screenshot,
+    ScreenshotRun, SecretStore, ServiceResult, SystemTheme, WindowControl,
 };
 // `PlatformServices::update_service`'s vended trait and types — same
 // service-seam shape as `Clipboard`/`SecretStore` above; see `update`'s
 // module doc.
 pub use event::{
-    mouse_down, mouse_moved, mouse_up, scroll, window_resized, BackendNativeEvent, ButtonMask, Key,
-    MouseButton, NamedKey, Point, Rect, ScrollDelta, UiEvent, UserPayload, Viewport,
+    mouse_down, mouse_moved, mouse_up, scroll, window_resized, BackendNativeEvent, ButtonMask,
+    CanvasEvent, Key, MouseButton, NamedKey, Point, Rect, ScrollDelta, UiEvent, UserPayload,
+    Viewport,
 };
 pub use update::{StagedUpdate, UpdateFeed, UpdateInfo, UpdateInfoBuilder, UpdateService};
+// The unified `run`/`run_with` return type every backend converges on —
+// see `run_error`'s module doc.
+pub use run_error::RunError;
 // `PlatformServices::on_battery`/`thermal_state`/`begin_power_save_block`/
 // `end_power_save_block`'s types and `UiEvent::PowerStateChanged`'s
 // payload — see `power`'s module doc.
@@ -737,11 +913,52 @@ pub use login_item::LoginItemOptions;
 // at `quadraui::paths::*` only — call sites there, not here.
 pub use paths::AppPathKind;
 // The public paint-verb seam — see `paint_surface`'s module doc.
+// `FrameHitMap`/`FrameZone` are deprecated (use `crate::frame_tree::FrameTree`
+// instead — see their own `#[deprecated]` notes in `frame.rs`). Allow it here
+// since `pub use` of a deprecated item is itself a use site.
+#[allow(deprecated)]
 pub use frame::{
-    check_frame_order, compose_frame, FrameHitMap, FrameOrderViolation, FramePresence, FrameRung,
-    FrameZone, OwnedContent, OwnedFrame, OwnedNode, ScreenLayout, Surface,
+    check_frame_order, compose_frame, set_frame_capture, FrameCapture, FrameHitMap,
+    FrameOrderViolation, FramePresence, FrameRung, FrameZone, OwnedContent, OwnedFrame, OwnedNode,
+    ScreenLayout, Surface,
 };
-pub use paint_surface::{PaintSurface, PathVerb};
+pub use paint_surface::{AlphaSheet, PaintSurface, PathVerb, TextRunStyle};
+// `PaintSurface`'s cell-grid counterpart — see `cell_surface`'s module doc.
+// `CellStyle` is aliased the same way `primitives::editor`'s own
+// `CursorShape`/`CursorPos` are above (`EditorCursorShape`,
+// `EditorCursorPos`): `primitives::cell_grid` already has an unrelated,
+// unaliased `CellStyle` (spreadsheet-cell formatting) at this crate root.
+pub use cell_surface::{
+    BorderSet, CellModifier, CellStyle as CellSurfaceStyle, CellSurface, CursorShape,
+};
+// The `Primitive` trait — see that module's doc.
+pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive};
+// The behaviour half of the widget contract — see `interactive`'s module
+// doc. `non_interactive!` itself is exported at the crate root by
+// `#[macro_export]`, not re-exported here.
+pub use interactive::{
+    EventCx, EventHost, FocusIndicator, FocusSpec, FocusStop, Interactive, KeyEvent, Never,
+    PointerKind, RoutedEvent, WidgetAction,
+};
+// The widget-contract routing engine's two public types — see
+// `frame_tree`/`widget_state`'s own module docs.
+pub use frame_tree::{FrameHit, FrameTree, FrameTreeNode};
+pub use widget_state::{
+    lend_widget_state, with_widget_states, WidgetRoutingState, WidgetStateStore,
+};
+// Widget-owned popups — see `popup`'s own module doc.
+pub use popup::{
+    paint_open_popups, DismissReason, OpenPopup, Popup, PopupDismiss, PopupKey, PopupSide,
+};
+// `decode_widget`/`decode_widget_from`/`KindError` — see `widget_kinds`'s
+// own module doc. `widget_kinds!` itself is exported at the crate root by
+// `#[macro_export]`, not re-exported here, the same convention as
+// `non_interactive!` above.
+pub use widget_kinds::{
+    decode_widget, decode_widget_from, register_widget_kind, register_widget_kind_with_schema,
+    runtime_widget_kind_schema, unregister_widget_kind, visit_widget_kinds, widget_kind_names,
+    DecodeFn, KindError, KindSchema, KindVisitor, SchemaFn,
+};
 // `InteractionState` — a single hover/pressed store keyed by `WidgetId`,
 // meant to replace the bespoke per-primitive trackers and positional arguments
 // (`hovered_id`, `pressed_id`, `hovered_toolbar_id`) the old `Backend` methods
@@ -759,56 +976,69 @@ pub use interaction::InteractionState;
 // `Visible*{idx, bounds}` structs). Nothing in `primitives/` consumes
 // these yet — each primitive converges onto them in its own PR behind a
 // `#[deprecated]` shim per `docs/PRIMITIVE_RULES.md` rule 8.
-pub use layout::{visible_range_walk, Anchor, Axis, ResolvedSide, Side, VisibleItem};
+pub use layout::{visible_range_walk, Anchor, Axis, NaturalSize, ResolvedSide, Side, VisibleItem};
+// The stack layout solver's public vocabulary.
+pub use layout::stack::{Align, EdgeInsets, Justify, Spacing};
 pub use shell::{ShellApp, ShellConfig, ShellContext};
 
 // Phase B.4 re-exports.
 pub use compose::markdown::{
     render_markdown_to_styled, render_markdown_to_styled_wrapped, CodeBlockRange, RenderedMarkdown,
 };
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use compose::SidebarLayout;
+pub use compose::SidebarState;
+pub use compose::{drive_ui_event, Driven};
 pub use compose::{
-    filter_help_actions, help_actions_to_palette_items, notify_or_toast, AppShell, AppShellEvent,
-    AppShellLayout, BackendWidget, BottomBand, BottomPanelConfig, BottomPanelController,
-    BottomPanelEvent, BottomPanelLayout, BottomPanelTab, ChatController, ChatControllerAction,
-    ChatRole, ChatTurn, ContextMenuController, ContextMenuOutcome, DualModePaletteAction,
-    DualModePaletteController, Edge, FilePickerController, FilePickerMode, FocusGroup, FocusRing,
-    FolderPickerController, FormController, FormControllerAction, FormDialogAction,
-    FormDialogController, GroupLayout, Handled, HelpAction, HelpNote, HelpOverlayAction,
-    HelpOverlayController, HelpRegistry, ListHoverTracker, MenuDef, MenuEvent, MenuSystem,
-    MessageDialogController, NavigationMode, Pane, PaneDragRect, PaneTab, PanelDefinition,
-    PathPickerAction, SectionKind, ShellPosition, SidebarEvent, SidebarPanelBody,
-    SidebarPanelBodyLayout, SidebarPanelChrome, SidebarSectionDef, SidebarSystem,
-    StatusBarInteraction, TabGroupController, TabGroupEvent, TabGroupLayout, ToastStackAction,
-    ToastStackController, ToolbarHoverTracker, TreeController, TreeControllerEvent,
-    TreeHoverTracker, ViewHelp, WorkspaceController, WorkspaceDoc, WorkspaceEvent, WorkspaceLayout,
-    PALETTE_CHROME_ROWS,
+    filter_help_actions, help_actions_to_palette_items, notify_or_toast, BackendWidget, BottomBand,
+    BottomPanel, BottomPanelConfig, BottomPanelEvent, BottomPanelItem, BottomPanelPrimitiveLayout,
+    BottomPanelState, BottomPanelTab, Chat, ChatEvent, ChatLayout, ChatRole, ChatState, ChatTurn,
+    ChatZones, ContextMenuController, ContextMenuOutcome, DualModePaletteAction, Edge,
+    FilePickerMode, FormDialogAction, GroupLayout, Handled, HelpAction, HelpNote,
+    HelpOverlayAction, HelpRegistry, MenuDef, NavigationMode, PanelDefinition, PathPickerAction,
+    SectionKind, ShellDrag, ShellEvent, ShellLayout, ShellPosition, ShellRegion, ShellView,
+    ShellViewLayout, ShellViewState, Sidebar, SidebarAction, SidebarBody, SidebarPanelBody,
+    SidebarPanelBodyLayout, SidebarPanelChrome, SidebarSection, SidebarSectionDef,
+    StatusBarInteraction, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPaneLayout,
+    TabGroupPrimitiveLayout, TabGroupState, TabGroupSubPart, TabGroupTab, ToastStackAction,
+    ToastStackController, ToolbarHoverTracker, ViewHelp, Workspace, WorkspaceDoc, WorkspaceEvent,
+    WorkspacePrimitiveLayout, WorkspaceState, PALETTE_CHROME_ROWS,
 };
-// `StatusBarAction`, `MessageDialogEvent`, `ToastStackEvent`, `HelpOverlayEvent`,
-// `DualModePaletteEvent`, `FilePickerEvent`, `FolderPickerEvent`,
-// `FormControllerEvent`, `FormDialogEvent` and `ChatControllerEvent` are
-// `#[deprecated]` (use `StatusBarInteraction::handle_event`'s
-// `Handled<WidgetId>`, `MessageDialogController::handle_event`'s
-// `Handled<MessageDialogChoice>`, `ToastStackController::handle_event`'s
-// `Handled<ToastStackAction>`, `HelpOverlayController::handle_event`'s
-// `Handled<HelpOverlayAction>`, `DualModePaletteController::handle_event`'s
-// `Handled<DualModePaletteAction>`, `FilePickerController`/
-// `FolderPickerController::handle_event`'s `Handled<PathPickerAction>`,
-// `FormController::handle_event`/`handle_cached_event`'s
-// `Handled<FormControllerAction>`, `FormDialogController::handle_event`'s
-// `Handled<FormDialogAction>`, and `ChatController::handle_event`'s
-// `Handled<ChatControllerAction>` instead). Allow them here since `pub use`
-// of a deprecated item is itself a use site.
+pub use compose::{
+    AppMenu, AppMenuEvent, AppMenuState, AppMenuView, DualModePalette, DualModePaletteState,
+    FilePicker, FolderPicker, FormDialog, FormDialogState, HelpOverlay, HelpOverlayState,
+    MessageDialog, MessageDialogState, PathPicker, PathPickerEditState, PathPickerState,
+};
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use compose::{
+    TreeTableController, TreeTableControllerEvent, TreeTableModel, TreeTableModelState,
+    TreeTableNodeData,
+};
+// `NodeId` is `compose::tree_table_controller::NodeId` — a plain `String`
+// alias, not re-exported at the crate root to avoid shadowing any other
+// crate's own `NodeId`; reach it via `quadraui::compose::NodeId`.
+// `StatusBarAction` and `ToastStackEvent` are `#[deprecated]` (use
+// `StatusBarInteraction::handle_event`'s `Handled<WidgetId>` and
+// `ToastStackController::handle_event`'s `Handled<ToastStackAction>`
+// instead). Allow them here since `pub use` of a deprecated item is itself
+// a use site.
 #[allow(deprecated)]
-pub use compose::{
-    ChatControllerEvent, DualModePaletteEvent, FilePickerEvent, FolderPickerEvent,
-    FormControllerEvent, FormDialogEvent, HelpOverlayEvent, MessageDialogEvent, StatusBarAction,
-    ToastStackEvent,
-};
+pub use compose::{StatusBarAction, ToastStackEvent};
 pub use dispatch::{
     dispatch_click, dispatch_mouse_down, dispatch_mouse_drag, dispatch_mouse_up, dispatch_scroll,
     text_selection_line_range, DragState, DragTarget, ScrollSurface, SurfaceScrollbar, TextRegion,
 };
-pub use modal_stack::{Focusable, ModalEntry, ModalStack};
+pub use modal_stack::{ModalEntry, ModalStack};
 pub use runner::{AppLogic, Reaction, StepOutcome};
 
 /// Crate version, sourced from `Cargo.toml`.

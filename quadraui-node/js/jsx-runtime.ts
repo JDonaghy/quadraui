@@ -18,25 +18,6 @@
 // already exports, so a prop typo or a wrong value fails `tsc` the same way
 // a typo in a direct `Tree(rows, {...})` call would.
 //
-// Unlike every other module in this package, this file (and its
-// `./jsx-dev-runtime.ts` sibling) is written as a genuine ES module --
-// real `export`, not this package's usual `exports.X = ...` (see
-// `./index.ts`'s own header comment for why that convention exists
-// elsewhere). There is no tension with that rule here: a `.tsx` file can
-// never run under Node's native TypeScript support regardless of this
-// module's own export style (JSX syntax itself isn't valid JS), so nothing
-// ever `require()`s this file directly the way the rest of the package's
-// own tests do -- every real consumer reaches it exclusively through a
-// JSX-aware transform (`tsc`, esbuild, Bun) that already rewrites `import`/
-// `export` into whatever its own target module format needs. Writing this
-// pair as plain ESM is what makes the auto-import those transforms emit
-// (`import { jsx } from "<jsxImportSource>/jsx-runtime"`) resolve a real
-// named export instead of failing `tsc`'s own module checking the way a
-// `exports.jsx = ...` assignment would (`import`-ing a value out of a
-// module that mixes `export interface` with `exports.X = ...` doesn't
-// type-check -- only `import type` does, which is why `./app/nodes`'s own
-// node constructors are pulled in below through `require`, not `import`).
-//
 // `./app/nodes`'s own constructors (`Split`, `Column`, ...) take their
 // payload positionally (`Split(first, second, options)`); a JSX element
 // only ever has one `props` object (`children` included). The
@@ -63,51 +44,55 @@ declare function require(id: string): unknown;
 
 import type {
   ButtonOptions,
+  CheckboxOptions,
   ColumnOptions,
   ComponentLike,
+  FormFieldSpec,
+  FormOptions,
+  ListOptions,
   Node as QuiNode,
+  PasswordOptions,
   Renderable,
   RowOptions,
   ScrollOptions,
+  SelectOptions,
   SidebarPanelOptions,
+  SliderOptions,
   SplitOptions,
   StatusBarOptions,
   TableOptions,
   TabsOptions,
+  TextAreaOptions,
   TextDisplayOptions,
   TreeOptions,
 } from "./app/nodes";
+import type { WidgetA11yNode, WidgetConstraints, WidgetEvent, WidgetLayoutCtx, WidgetPaint, WidgetRect, WidgetSize } from "./app/widget";
 import type {
-  ColumnDescriptor,
-  DataRowDescriptor,
+  Column as ColumnDescriptor,
+  DataRow as DataRowDescriptor,
+  ListItem as ListItemDescriptor,
   StatusBarSegment,
-  TextDisplayLineDescriptor,
-  TreeRowDescriptor,
+  TextDisplayLine as TextDisplayLineDescriptor,
+  TreeRow as TreeRowDescriptor,
 } from "./wire";
-
-// --- node-constructor bindings ---------------------------------------------
+import * as nodeConstructors from "./app/nodes";
 
 /**
- * `./app/nodes`'s own runtime exports, reached through `require` (not
- * `import`) for the reason this file's own header doc gives, with the
- * signature each constructor's own doc (`./app/nodes.ts`) already
- * documents restated here by hand -- `require`'s result is otherwise
- * untyped, so this cast is what gives every call below its real parameter
- * types instead of `any`.
+ * `./app/widget`'s own `widgetFromIntrinsic` -- the `widget` intrinsic's
+ * adapter calls straight into it rather than duplicating `defineWidget`'s
+ * own registration logic; see that module's own header doc, "The JSX
+ * intrinsic". Loaded lazily, from inside the `widget` entry of
+ * `INTRINSICS` below rather than at this module's top level like
+ * `nodeConstructors` above: `./app/widget` itself imports `../index`,
+ * the native addon, and merely importing this JSX runtime must not drag
+ * that in for a consumer who never reaches for `<widget>` -- `require`
+ * caches the module, so this costs nothing beyond the first call.
  */
-const nodeConstructors = require("./app/nodes.ts") as {
-  Split(first: Renderable, second: Renderable, options?: SplitOptions): QuiNode;
-  Column(items: Renderable[], options?: ColumnOptions): QuiNode;
-  Row(items: Renderable[], options?: RowOptions): QuiNode;
-  SidebarPanel(content: Renderable, options?: SidebarPanelOptions): QuiNode;
-  Scroll(content: Renderable, options?: ScrollOptions): QuiNode;
-  Tabs(tabs: TabEntry[], options?: TabsOptions): QuiNode;
-  Tree(rows: TreeRowDescriptor[], options?: TreeOptions): QuiNode;
-  Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options?: TableOptions): QuiNode;
-  StatusBar(leftSegments: StatusBarSegment[], rightSegments: StatusBarSegment[], options?: StatusBarOptions): QuiNode;
-  TextDisplay(lines: TextDisplayLineDescriptor[], options?: TextDisplayOptions): QuiNode;
-  Button(label: string, options?: ButtonOptions): QuiNode;
-};
+type WidgetModule = typeof import("./app/widget");
+
+function widgetModule(): WidgetModule {
+  return require("./app/widget") as WidgetModule;
+}
 
 // --- intrinsic element props (the `tsc`-checked half) ----------------------
 
@@ -156,6 +141,10 @@ export interface TableProps extends TableOptions {
   rows: DataRowDescriptor[];
 }
 
+export interface ListProps extends ListOptions {
+  items: ListItemDescriptor[];
+}
+
 export interface StatusBarProps extends StatusBarOptions {
   leftSegments: StatusBarSegment[];
   rightSegments: StatusBarSegment[];
@@ -165,8 +154,61 @@ export interface TextDisplayProps extends TextDisplayOptions {
   lines: TextDisplayLineDescriptor[];
 }
 
+/** `<text>Count: {n}</text>`: the children are joined into one string for `Text`. */
+export interface TextProps extends TextDisplayOptions {
+  children?: string | number | ReadonlyArray<string | number>;
+}
+
 export interface ButtonProps extends ButtonOptions {
   label: string;
+}
+
+export interface FormProps extends FormOptions {
+  /** `FormFieldSpec` entries from `TextInputField`/`DropdownField`/`ToggleField`/`SliderField`/`PasswordField`/`TextAreaField` -- see `./app/nodes.ts`'s own doc for why these are a prop, not JSX children (same reason `Tab`/`Toolbar` are plain function calls there). */
+  fields: FormFieldSpec[];
+}
+
+export interface CheckboxProps extends CheckboxOptions {
+  value: boolean;
+}
+
+export interface SliderProps extends SliderOptions {
+  value: number;
+  min: number;
+  max: number;
+}
+
+export interface SelectProps extends SelectOptions {
+  choices: string[];
+}
+
+export interface PasswordProps extends PasswordOptions {
+  value: string;
+}
+
+export interface TextAreaProps extends TextAreaOptions {
+  value: string;
+}
+
+/**
+ * An ad hoc script-authored widget with no named `./app/widget`'s
+ * `defineWidget` component of its own -- `measure`/`paint` are required
+ * (mirroring `WidgetSpec`'s own required methods); `onEvent`/`a11y`/
+ * `initialState` default the same way `WidgetSpec`'s own optional methods
+ * do. `props` is this widget's own domain props, passed to
+ * `measure`/`paint`/`onEvent`/`a11y` as a single nested bag -- there is no
+ * `spec`'s own prop shape to flatten the way `defineWidget`'s returned
+ * factory flattens its own `options` into (see that function's own doc).
+ */
+export interface WidgetProps<P = Record<string, unknown>, S = Record<string, unknown>> {
+  measure(ctx: WidgetLayoutCtx, props: P, constraints: WidgetConstraints): WidgetSize;
+  paint(ctx: WidgetLayoutCtx, props: P, rect: WidgetRect): WidgetPaint;
+  onEvent?(event: WidgetEvent, props: P, state: S): boolean;
+  a11y?(props: P): WidgetA11yNode | null | undefined;
+  initialState?(props: P): S;
+  props?: P;
+  id?: string;
+  focusable?: boolean;
 }
 
 /**
@@ -188,9 +230,18 @@ export namespace JSX {
     tabs: TabsProps;
     tree: TreeProps;
     table: TableProps;
+    list: ListProps;
     statusBar: StatusBarProps;
     textDisplay: TextDisplayProps;
+    text: TextProps;
     button: ButtonProps;
+    form: FormProps;
+    checkbox: CheckboxProps;
+    slider: SliderProps;
+    select: SelectProps;
+    password: PasswordProps;
+    textarea: TextAreaProps;
+    widget: WidgetProps;
   }
   /** What any JSX expression (`<Foo/>`) evaluates to -- `createElement`'s own return type. */
   export type Element = Renderable;
@@ -289,6 +340,10 @@ const INTRINSICS: Record<IntrinsicTag, IntrinsicBuilder> = {
     const { columns, rows, ...options } = props as unknown as TableProps;
     return nodeConstructors.Table(columns, rows, options);
   },
+  list: (props) => {
+    const { items, ...options } = props as unknown as ListProps;
+    return nodeConstructors.List(items, options);
+  },
   statusBar: (props) => {
     const { leftSegments, rightSegments, ...options } = props as unknown as StatusBarProps;
     return nodeConstructors.StatusBar(leftSegments, rightSegments, options);
@@ -297,9 +352,45 @@ const INTRINSICS: Record<IntrinsicTag, IntrinsicBuilder> = {
     const { lines, ...options } = props as unknown as TextDisplayProps;
     return nodeConstructors.TextDisplay(lines, options);
   },
+  text: (props) => {
+    const typed = props as unknown as TextProps;
+    return nodeConstructors.Text(childList(typed.children).join(""), withoutChildren(typed));
+  },
   button: (props) => {
     const { label, ...options } = props as unknown as ButtonProps;
     return nodeConstructors.Button(label, options);
+  },
+  form: (props) => {
+    const { fields, ...options } = props as unknown as FormProps;
+    return nodeConstructors.Form(fields, options);
+  },
+  checkbox: (props) => {
+    const { value, ...options } = props as unknown as CheckboxProps;
+    return nodeConstructors.Checkbox(value, options);
+  },
+  slider: (props) => {
+    const { value, min, max, ...options } = props as unknown as SliderProps;
+    return nodeConstructors.Slider(value, min, max, options);
+  },
+  select: (props) => {
+    const { choices, ...options } = props as unknown as SelectProps;
+    return nodeConstructors.Select(choices, options);
+  },
+  password: (props) => {
+    const { value, ...options } = props as unknown as PasswordProps;
+    return nodeConstructors.Password(value, options);
+  },
+  textarea: (props) => {
+    const { value, ...options } = props as unknown as TextAreaProps;
+    return nodeConstructors.TextArea(value, options);
+  },
+  widget: (props) => {
+    const { measure, paint, onEvent, a11y, initialState, props: domainProps, id, focusable } =
+      props as unknown as WidgetProps;
+    return widgetModule().widgetFromIntrinsic(
+      { measure, paint, onEvent, a11y, initialState },
+      { id, focusable, props: domainProps },
+    );
   },
 };
 

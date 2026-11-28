@@ -5,7 +5,7 @@
 //! reason to exist: a track ([`DrawOp::Rect`]), a proportional fill
 //! ([`DrawOp::Rect`]), a 50% tick mark ([`DrawOp::Line`]), and a
 //! percentage label painted on top ([`DrawOp::TextRun`]) — all through
-//! one `Backend::draw_canvas` call, on every backend.
+//! one `draw_primitive` call, on every backend.
 //!
 //! Controls:
 //! - `+` / Up            raise the value by 10
@@ -13,9 +13,10 @@
 //! - click inside the gauge   jump to that position's value
 //! - q / Esc              quit
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Canvas, CanvasHit, Color, DrawOp, InteractionState, Key, MouseButton,
-    NamedKey, Point, Reaction, Rect, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    AppLogic, Backend, Canvas, CanvasHit, Color, DrawOp, Key, MouseButton, NamedKey, Point,
+    Reaction, Rect, StatusBar, StatusBarSegment, UiEvent, WidgetId,
 };
 
 pub struct CanvasApp {
@@ -56,6 +57,8 @@ impl CanvasApp {
         let text_color = Color::rgb(255, 255, 255);
         Canvas {
             id: WidgetId::new("gauge"),
+            regions: vec![],
+            focusable: false,
             ops: vec![
                 DrawOp::Rect {
                     rect: Rect::new(0.0, 0.0, w, h),
@@ -111,14 +114,10 @@ impl AppLogic for CanvasApp {
         let viewport = backend.viewport();
         let lh = backend.line_height();
         let rect = self.gauge_rect(backend);
-        let _ = backend.draw_canvas(rect, &self.gauge_canvas(rect));
+        let _ = backend.draw_primitive(rect, &self.gauge_canvas(rect));
 
         let status_rect = Rect::new(0.0, viewport.height - lh, viewport.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -160,11 +159,11 @@ impl AppLogic for CanvasApp {
             } => {
                 let rect = self.gauge_rect(backend);
                 // Same rect both `render` and this handler build the
-                // canvas from — `Backend::canvas_layout` (the no-paint
+                // canvas from — `layout_primitive` (the no-paint
                 // twin) so paint and click-routing can never disagree,
                 // the same contract every other primitive's `*_layout`
                 // method carries.
-                let layout = backend.canvas_layout(rect, &self.gauge_canvas(rect));
+                let layout = backend.layout_primitive(rect, &self.gauge_canvas(rect));
                 if layout.hit_test(position.x, position.y) == CanvasHit::Inside {
                     let frac = ((position.x - layout.bounds.x) / layout.bounds.width.max(1.0))
                         .clamp(0.0, 1.0);

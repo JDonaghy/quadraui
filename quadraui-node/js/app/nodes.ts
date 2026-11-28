@@ -12,33 +12,40 @@
 // than left as `unknown`/a bare object -- a malformed one is still rejected
 // only at the native extension's own decode step, but a caller's own editor
 // catches a typo before that.
-//
-// Runtime exports go through `exports.X = ...` rather than `export`, the
-// same reason `../index.ts`'s own header comment gives: this package's
-// `"type": "commonjs"` makes top-level runtime `export` syntax a hard parse
-// error under Node's native TypeScript support. `export interface`/
-// `export type` are exempt -- erasable, no runtime value.
 
 import type {
   ButtonIconPosition,
   ButtonVariant,
   Color,
-  ColumnDescriptor,
-  DataRowDescriptor,
+  Column as ColumnDescriptor,
+  ControlWidth,
+  DataRow as DataRowDescriptor,
+  FormSpacing,
   Icon,
+  LabelAlign,
+  LabelPosition,
   LayoutScrollPayload,
+  ListItem as ListItemDescriptor,
+  MouseButton,
   PaddingValue,
+  Point,
+  RowAlign,
+  SectionSize,
   SelectionMode,
   StatusBarSegment,
-  TabBarSegmentDescriptor,
-  TextDisplayLineDescriptor,
-  ToolbarButtonDescriptor,
-  ToolbarDescriptor,
-  TreePath,
-  TreeRowDescriptor,
+  StyledText,
+  TabBarSegment as TabBarSegmentDescriptor,
+  TextDisplayLine as TextDisplayLineDescriptor,
+  ToolbarButton as ToolbarButtonDescriptor,
+  Toolbar as ToolbarDescriptor,
+  TreeRow as TreeRowDescriptor,
   TreeStyle,
+  ValidationState,
   WidgetId,
 } from "../wire";
+
+/** A row path: the index at each tree depth. */
+type TreePath = number[];
 
 /**
  * A renderable value: a {@link Node}, a `Component` (duck-typed through
@@ -94,9 +101,76 @@ export interface Node {
   callbacks: Readonly<Record<string, (...args: unknown[]) => void>>;
   children: Readonly<Record<string, Renderable>>;
   build(resolvedId: string, resolvedChildren: Record<string, unknown>): Record<string, unknown>;
+  /**
+   * Extra id -> callbacks registrations this node owns besides its own
+   * `id`/`callbacks` -- {@link Form}'s own per-field `on_change`/`on_submit`,
+   * keyed by each field's own wire id rather than the `Form`'s. Takes the
+   * resolved node id (the same value `build`'s own first parameter gets) so
+   * a field with no explicit id can derive its auto-id from it. `./runtime.ts`'s
+   * `walk` merges every entry this returns into the same registry
+   * `callbacks` populates, so a later dispatch looks a field id up exactly
+   * the way it looks up any other widget id.
+   */
+  extraCallbacks?(resolvedId: string): Readonly<Record<string, Readonly<Record<string, AnyCallback>>>>;
+  /** The `size`/`min`/`max` sibling keys this node carries as a `Column`/`Row` child (see {@link LayoutOptions}), merged into the built object. */
+  layout?: Readonly<Record<string, unknown>>;
 }
 
 type AnyCallback = (...args: unknown[]) => void;
+
+/**
+ * How much of its parent `Column`/`Row` a child takes along the stack's main
+ * axis: a `number` is a fixed size in portable pixels (a TUI cell is 8 px
+ * wide and 16 px tall, so `size: 32` is two rows of a `Column` on TUI),
+ * `"30%"` a share of the parent, `"2fr"` a weight shared out of what is
+ * left, `"content"` the child's natural size, and omitted an equal share of
+ * what is left. A raw wire `SectionSize` (`{Weight: 2}`, `"Content"`) passes
+ * through unchanged.
+ */
+export type SizeSpec = number | "content" | `${number}%` | `${number}fr` | SectionSize;
+
+/**
+ * Per-child sizing every node constructor except `Slider` (whose `min`/`max`
+ * are its value range) accepts: `size` (a {@link SizeSpec}) and a
+ * `min`/`max` clamp on the resolved size, in the same portable pixels.
+ */
+export interface LayoutOptions {
+  size?: SizeSpec;
+  min?: number;
+  max?: number;
+}
+
+/** {@link SizeSpec} -> the wire `SectionSize` the stack solver reads. */
+function sizeWire(size: SizeSpec): SectionSize {
+  if (typeof size === "number") {
+    if (!Number.isInteger(size) || size < 0) {
+      throw new TypeError(`size must be a whole number of pixels, not ${size}`);
+    }
+    return { Fixed: size };
+  }
+  if (typeof size === "object" && size !== null) {
+    return size;
+  }
+  if (typeof size === "string") {
+    const text = size.trim();
+    if (text === "Content" || text === "EqualShare") return text;
+    if (text === "content") return "Content";
+    const percent = /^(\d+(?:\.\d+)?)%$/.exec(text);
+    if (percent) return { Percent: Number(percent[1]) / 100 };
+    const weight = /^(\d+(?:\.\d+)?)fr$/.exec(text);
+    if (weight) return { Weight: Number(weight[1]) };
+  }
+  throw new TypeError(`size must be a number, "N%", "Nfr", "content" or a wire SectionSize, not ${JSON.stringify(size)}`);
+}
+
+/** Records `options`' own `size`/`min`/`max` on `node` as a `Column`/`Row` child. */
+function sized(node: Node, options: LayoutOptions): Node {
+  const layout: Record<string, unknown> = {};
+  if (options.size !== undefined) layout.size = sizeWire(options.size);
+  if (options.min !== undefined) layout.min = options.min;
+  if (options.max !== undefined) layout.max = options.max;
+  return Object.keys(layout).length === 0 ? node : { ...node, layout };
+}
 
 function callbacksFrom(named: Record<string, AnyCallback | undefined>): Record<string, AnyCallback> {
   const result: Record<string, AnyCallback> = {};
@@ -110,7 +184,7 @@ function callbacksFrom(named: Record<string, AnyCallback | undefined>): Record<s
 
 // --- composition: split / column / row / sidebarPanel / scroll / tabs -----
 
-export interface SplitOptions {
+export interface SplitOptions extends LayoutOptions {
   id?: string;
   orientation?: "horizontal" | "vertical";
   ratio?: number;
@@ -124,7 +198,7 @@ export interface SplitOptions {
  * a user drag then persists in the framework's own widget-state store with
  * no state this layer needs to track; see `QuiApp.widgetState`'s own doc.
  */
-function Split(first: Renderable, second: Renderable, options: SplitOptions = {}): Node {
+export function Split(first: Renderable, second: Renderable, options: SplitOptions = {}): Node {
   const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -140,11 +214,10 @@ function Split(first: Renderable, second: Renderable, options: SplitOptions = {}
     return { split: payload };
   }
 
-  return { kind: "split", id, callbacks: {}, children: { first, second }, build };
+  return sized({ kind: "split", id, callbacks: {}, children: { first, second }, build }, options);
 }
-exports.Split = Split;
 
-export interface ColumnOptions {
+export interface ColumnOptions extends LayoutOptions {
   padding?: PaddingValue;
   margin?: number;
   gap?: number;
@@ -157,7 +230,7 @@ export interface ColumnOptions {
  * since an options object (this constructor's own `padding`/`margin`/
  * `gap`) can't follow a rest parameter.
  */
-function Column(items: Renderable[], options: ColumnOptions = {}): Node {
+export function Column(items: Renderable[], options: ColumnOptions = {}): Node {
   const { padding, margin, gap } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -168,18 +241,17 @@ function Column(items: Renderable[], options: ColumnOptions = {}): Node {
     return wire;
   }
 
-  return { kind: "column", id: null, callbacks: {}, children: { items: [...items] }, build };
+  return sized({ kind: "column", id: null, callbacks: {}, children: { items: [...items] }, build }, options);
 }
-exports.Column = Column;
 
-export interface RowOptions {
+export interface RowOptions extends LayoutOptions {
   padding?: PaddingValue;
   margin?: number;
   gap?: number;
 }
 
 /** A horizontal stack -- {@link Column}'s sibling, same unaddressable shape. */
-function Row(items: Renderable[], options: RowOptions = {}): Node {
+export function Row(items: Renderable[], options: RowOptions = {}): Node {
   const { padding, margin, gap } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -190,11 +262,10 @@ function Row(items: Renderable[], options: RowOptions = {}): Node {
     return wire;
   }
 
-  return { kind: "row", id: null, callbacks: {}, children: { items: [...items] }, build };
+  return sized({ kind: "row", id: null, callbacks: {}, children: { items: [...items] }, build }, options);
 }
-exports.Row = Row;
 
-export interface SidebarPanelOptions {
+export interface SidebarPanelOptions extends LayoutOptions {
   id?: string;
   toolbar?: ToolbarDescriptor;
   toolbarHeight?: number;
@@ -205,7 +276,7 @@ export interface SidebarPanelOptions {
  * `ToolbarDescriptor` (build one with {@link Toolbar}), not a child `Node`:
  * it paints above `content` but isn't itself a layout-tree child.
  */
-function SidebarPanel(content: Renderable, options: SidebarPanelOptions = {}): Node {
+export function SidebarPanel(content: Renderable, options: SidebarPanelOptions = {}): Node {
   const { id = null, toolbar, toolbarHeight } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -215,11 +286,10 @@ function SidebarPanel(content: Renderable, options: SidebarPanelOptions = {}): N
     return { sidebar_panel: payload };
   }
 
-  return { kind: "sidebar_panel", id, callbacks: {}, children: { content }, build };
+  return sized({ kind: "sidebar_panel", id, callbacks: {}, children: { content }, build }, options);
 }
-exports.SidebarPanel = SidebarPanel;
 
-export interface ScrollOptions {
+export interface ScrollOptions extends LayoutOptions {
   id?: string;
   axis?: LayoutScrollPayload["axis"];
   offset?: LayoutScrollPayload["offset"];
@@ -238,7 +308,7 @@ export interface ScrollOptions {
  * before `content` is measured/painted; there's no `gap` -- a scroll has
  * only one content subtree, nothing to space it from.
  */
-function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
+export function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
   const { id = null, axis, offset, padding, margin } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -251,9 +321,8 @@ function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
     return wire;
   }
 
-  return { kind: "scroll", id, callbacks: {}, children: { content }, build };
+  return sized({ kind: "scroll", id, callbacks: {}, children: { content }, build }, options);
 }
-exports.Scroll = Scroll;
 
 interface TabSpec {
   content: Renderable;
@@ -277,13 +346,12 @@ export interface TabOptions {
  * omitted -- stable across re-render as long as this tab's position among
  * its siblings doesn't change, the same rule `Node`'s own auto-id follows.
  */
-function Tab(content: Renderable, options: TabOptions): TabSpec {
+export function Tab(content: Renderable, options: TabOptions): TabSpec {
   const { title, id, closable, isDirty, isPreview } = options;
   return { content, title, id, closable, isDirty, isPreview };
 }
-exports.Tab = Tab;
 
-export interface TabsOptions {
+export interface TabsOptions extends LayoutOptions {
   id?: string;
   closable?: boolean;
   /**
@@ -316,7 +384,7 @@ export interface TabsOptions {
  * for how it is looked up. `onClose` fires on the tab's own `TabClosed`;
  * this node never removes the tab itself -- the caller still owns `tabs`.
  */
-function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
+export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
   const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -343,13 +411,12 @@ function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
 
   const callbacks = callbacksFrom({ on_close: onClose as AnyCallback | undefined, on_activate: onActivate as AnyCallback | undefined });
   const children = { tabs: tabs.map((spec) => spec.content) };
-  return { kind: "tabs", id, callbacks, children, build };
+  return sized({ kind: "tabs", id, callbacks, children, build }, options);
 }
-exports.Tabs = Tabs;
 
 // --- leaves -----------------------------------------------------------------
 
-/** `TreeViewDescriptor.style` is a required field on the wire -- used whenever {@link Tree} doesn't pass its own `style`. */
+/** `TreeView.style` is a required field on the wire -- used whenever {@link Tree} doesn't pass its own `style`. */
 const DEFAULT_TREE_STYLE: TreeStyle = {
   indent: 2,
   show_chevrons: true,
@@ -357,36 +424,44 @@ const DEFAULT_TREE_STYLE: TreeStyle = {
   chevron_collapsed: "▸",
 };
 
-export interface TreeOptions {
+export interface TreeOptions extends LayoutOptions {
   id?: string;
   selectionMode?: SelectionMode;
   selectedPath?: TreePath;
   hasFocus?: boolean;
   style?: TreeStyle;
-  onRowClick?: (path: TreePath) => void;
+  onClick?: (path: TreePath, button: MouseButton) => void;
   onToggleExpand?: (path: TreePath) => void;
   onActivate?: (path: TreePath) => void;
   onSelect?: (path: TreePath) => void;
+  onSelection?: (paths: TreePath[]) => void;
+  onContextMenu?: (path: TreePath, position: Point) => void;
 }
 
 /**
- * A `TreeRowDescriptor` list. `onRowClick` fires on `RowClicked` (a row
- * body click -- select it); `onToggleExpand` on `RowToggleExpand` (the
- * chevron); `onActivate` on `RowDoubleClicked`; `onSelect` on
- * `SelectionChanged`. Scroll is framework-owned; nothing here ever needs to
- * read or write it.
+ * A `TreeRowDescriptor` list. `onClick(path, button)` fires on
+ * `RowClicked` (a row body press with any button but the right one;
+ * `button` is `"Left"`, `"Middle"`, `"X1"`, ... as for `List` and
+ * `Table`); `onToggleExpand` on `RowToggleExpand` (the chevron);
+ * `onActivate` on `RowDoubleClicked`; `onSelect` on `SelectionChanged`;
+ * `onSelection(paths)` on `SelectionSet` (with `selectionMode: "Multi"`, a
+ * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
+ * `ContextMenuRequested` (a right-click). Scroll is framework-owned;
+ * nothing here ever needs to read or write it.
  */
-function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
+export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
   const {
     id = null,
     selectionMode = "Single",
     selectedPath,
     hasFocus = false,
     style,
-    onRowClick,
+    onClick,
     onToggleExpand,
     onActivate,
     onSelect,
+    onSelection,
+    onContextMenu,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -394,7 +469,7 @@ function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
       id: nodeId,
       rows,
       selection_mode: selectionMode,
-      selected_path: selectedPath ?? [],
+      selected_path: selectedPath ?? null,
       has_focus: hasFocus,
       style: style ?? DEFAULT_TREE_STYLE,
     };
@@ -402,51 +477,587 @@ function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
   }
 
   const callbacks = callbacksFrom({
-    on_row_click: onRowClick as AnyCallback | undefined,
+    on_click: onClick as AnyCallback | undefined,
     on_toggle_expand: onToggleExpand as AnyCallback | undefined,
     on_activate: onActivate as AnyCallback | undefined,
     on_select: onSelect as AnyCallback | undefined,
+    on_selection: onSelection as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
   });
-  return { kind: "tree", id, callbacks, children: {}, build };
+  return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
 }
-exports.Tree = Tree;
 
-export interface TableOptions {
+export interface TableOptions extends LayoutOptions {
   id?: string;
+  selectionMode?: SelectionMode;
+  /** The multi-selection to paint -- usually `onSelection`'s last set. */
+  selectedIndices?: number[];
   onActivate?: (idx: number) => void;
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
+  onSelection?: (indices: number[]) => void;
+  onContextMenu?: (idx: number, position: Point) => void;
+  onClick?: (idx: number, button: MouseButton) => void;
 }
 
 /**
- * A `DataTableDescriptor`. `onActivate` fires on either `RowDoubleClicked`
+ * A `DataTable`. `onActivate` fires on either `RowDoubleClicked`
  * or `RowActivated` (a mouse double-click and an Enter-to-activate both
  * mean "open this row"); `onSelect` on `RowSelected`; `onHeaderClick` on
  * `HeaderClicked`.
+ *
+ * With `selectionMode: "Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
+ * Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
+ * `onSelection(indices)` (`SelectionSet`); pass the set back as
+ * `selectedIndices` to paint it. `onContextMenu(idx, position)` fires on a
+ * right-click (`ContextMenuRequested`), and `onClick(idx, button)` on a
+ * middle or back/forward press (`RowClicked`).
  */
-function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
-  const { id = null, onActivate, onSelect, onHeaderClick } = options;
+export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
+  const {
+    id = null,
+    selectionMode = "Single",
+    selectedIndices,
+    onActivate,
+    onSelect,
+    onHeaderClick,
+    onSelection,
+    onContextMenu,
+    onClick,
+  } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
-    return { id: nodeId, data_table: { id: nodeId, columns, rows } };
+    const table: Record<string, unknown> = { id: nodeId, columns, rows, selection_mode: selectionMode };
+    if (selectedIndices !== undefined) table.selected_indices = selectedIndices;
+    return { id: nodeId, data_table: table };
   }
 
   const callbacks = callbacksFrom({
     on_activate: onActivate as AnyCallback | undefined,
     on_select: onSelect as AnyCallback | undefined,
     on_header_click: onHeaderClick as AnyCallback | undefined,
+    on_selection: onSelection as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_click: onClick as AnyCallback | undefined,
   });
-  return { kind: "data_table", id, callbacks, children: {}, build };
+  return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
 }
-exports.Table = Table;
 
-export interface StatusBarOptions {
+export interface ListOptions extends LayoutOptions {
+  id?: string;
+  /**
+   * The row index to render as selected -- defaults to `0`, the same as
+   * the underlying `ListView` field it fills. While this stays unset, the
+   * host owns and advances the cursor on its own (clicks, `j`/`k`, arrow
+   * keys) -- the same uncontrolled-unless-pinned shape {@link TreeOptions}'
+   * own `selectedPath` follows; pass a value on every render only to pin
+   * the cursor from app state, and once sent it latches as controlled for
+   * this widget id and does not go back.
+   */
+  selected?: number;
+  title?: StyledText;
+  hasFocus?: boolean;
+  bordered?: boolean;
+  onSelect?: (idx: number) => void;
+  onActivate?: (idx: number) => void;
+  onSelection?: (indices: number[]) => void;
+  onContextMenu?: (idx: number, position: Point) => void;
+  onClick?: (idx: number, button: MouseButton) => void;
+}
+
+/**
+ * A `ListView`. `onSelect` fires on `SelectionChanged` (a plain
+ * click, or `j`/`k` moving the keyboard selection); `onActivate` fires on
+ * either `ItemDoubleClicked` (a mouse double-click) or `ItemActivated`
+ * (Enter while a row holds the selection) -- the same "open this row"
+ * pairing {@link Table}'s own `onActivate` documents. `onSelection(indices)`
+ * fires on `SelectionSet` (a Ctrl/Cmd or Shift click, Ctrl/Cmd+A,
+ * Ctrl+Space/Insert), `onContextMenu(idx, position)` on a right-click
+ * (`ContextMenuRequested`) and `onClick(idx, button)` on a middle or
+ * back/forward press (`ItemClicked`). `KeyPressed` falls through to
+ * `onEvent`.
+ */
+export function List(items: ListItemDescriptor[], options: ListOptions = {}): Node {
+  const {
+    id = null,
+    selected,
+    title,
+    hasFocus = false,
+    bordered,
+    onSelect,
+    onActivate,
+    onSelection,
+    onContextMenu,
+    onClick,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      items,
+      selected_idx: selected ?? 0,
+      has_focus: hasFocus,
+    };
+    if (title !== undefined) payload.title = title;
+    if (bordered !== undefined) payload.bordered = bordered;
+    return { id: nodeId, list: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_select: onSelect as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_selection: onSelection as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_click: onClick as AnyCallback | undefined,
+  });
+  return sized({ kind: "list", id, callbacks, children: {}, build }, options);
+}
+
+// --- forms / form fields -----------------------------------------------
+
+/** `{text, fg: null, bg: null}` -- the plain-text `StyledText` shape every `label`/`hint` field option below accepts as a bare string, so a caller never has to spell out a `StyledText` literal just to label a field. */
+function plainText(text: string): StyledText {
+  return { spans: [{ text, fg: null, bg: null }] };
+}
+
+function fieldLabel(label: string | StyledText): StyledText {
+  return typeof label === "string" ? plainText(label) : label;
+}
+
+/**
+ * Options every field kind below shares -- the `FormField` keys
+ * that sit alongside `kind`, not inside it. `id` is the field's own wire
+ * id; omitted, {@link Form} derives `${formId}:field:${index}` for it, the
+ * same positional auto-id shape {@link Tabs}' own tabs use.
+ */
+export interface FormFieldCommonOptions {
+  id?: string;
+  hint?: string | StyledText;
+  disabled?: boolean;
+  validation?: ValidationState | null;
+  labelPosition?: LabelPosition | null;
+  labelAlign?: LabelAlign | null;
+  labelWidth?: number | null;
+  tabIndex?: number | null;
+  controlWidth?: ControlWidth | null;
+  minControlWidth?: number | null;
+  rowAlign?: RowAlign | null;
+}
+
+/**
+ * One {@link Form} field, awaiting its own wire id -- built by one of
+ * `TextInputField`/`DropdownField`/`ToggleField`/`SliderField`/
+ * `PasswordField`/`TextAreaField` below. Not a {@link Node}: a
+ * `FormField` is a flat entry in `Form.fields`, not a
+ * child in the layout tree, so it has no `children` slot of its own and
+ * resolves its id from {@link Form}'s own `build` directly rather than
+ * through `./runtime.ts`'s `walk`. Passing one of these directly into a
+ * container (`Column([ToggleField(...)])`) instead of `Form`'s own
+ * `fields` array is a mistake `./runtime.ts`'s `isNode`/`walk` cannot
+ * catch -- it has no `children`, so it fails neither the `isNode` check
+ * nor the `TypeError` path, and is passed through as a raw object
+ * containing a function.
+ */
+export interface FormFieldSpec {
+  id: string | null;
+  callbacks: Readonly<Record<string, AnyCallback>>;
+  build(fieldId: string): Record<string, unknown>;
+}
+
+function fieldPayload(
+  fieldId: string,
+  label: string | StyledText,
+  kind: Record<string, unknown> | string,
+  common: FormFieldCommonOptions,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { id: fieldId, label: fieldLabel(label), kind };
+  if (common.hint !== undefined) payload.hint = fieldLabel(common.hint);
+  if (common.disabled !== undefined) payload.disabled = common.disabled;
+  if (common.validation !== undefined) payload.validation = common.validation;
+  if (common.labelPosition !== undefined) payload.label_position = common.labelPosition;
+  if (common.labelAlign !== undefined) payload.label_align = common.labelAlign;
+  if (common.labelWidth !== undefined) payload.label_width = common.labelWidth;
+  if (common.tabIndex !== undefined) payload.tab_index = common.tabIndex;
+  if (common.controlWidth !== undefined) payload.control_width = common.controlWidth;
+  if (common.minControlWidth !== undefined) payload.min_control_width = common.minControlWidth;
+  if (common.rowAlign !== undefined) payload.row_align = common.rowAlign;
+  return payload;
+}
+
+export interface TextInputFieldOptions extends FormFieldCommonOptions {
+  placeholder?: string;
+  cursor?: number | null;
+  selectionAnchor?: number | null;
+  /** Fires on `FormEvent::TextInputChanged` -- every keystroke. */
+  onChange?: (value: string) => void;
+  /** Fires on `FormEvent::TextInputCommitted` -- Enter while this field is focused. */
+  onSubmit?: (value: string) => void;
+}
+
+/** A `FieldKind::TextInput` field: a single-line editable value with its own label. */
+export function TextInputField(label: string | StyledText, value: string, options: TextInputFieldOptions = {}): FormFieldSpec {
+  const { id = null, placeholder, cursor, selectionAnchor, onChange, onSubmit, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = { value };
+    if (placeholder !== undefined) kind.placeholder = placeholder;
+    if (cursor !== undefined) kind.cursor = cursor;
+    if (selectionAnchor !== undefined) kind.selection_anchor = selectionAnchor;
+    return fieldPayload(fieldId, label, { TextInput: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({
+    on_change: onChange as AnyCallback | undefined,
+    on_submit: onSubmit as AnyCallback | undefined,
+  });
+  return { id, callbacks, build };
+}
+
+export interface PasswordFieldOptions extends FormFieldCommonOptions {
+  placeholder?: string;
+  cursor?: number | null;
+  maskChar?: string;
+  /** Fires on `FormEvent::TextInputChanged` -- every keystroke. */
+  onChange?: (value: string) => void;
+  /** Fires on `FormEvent::TextInputCommitted` -- Enter while this field is focused. */
+  onSubmit?: (value: string) => void;
+}
+
+/** A `FieldKind::PasswordInput` field -- {@link TextInputField}'s masked sibling. */
+export function PasswordField(label: string | StyledText, value: string, options: PasswordFieldOptions = {}): FormFieldSpec {
+  const { id = null, placeholder, cursor, maskChar, onChange, onSubmit, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = { value };
+    if (placeholder !== undefined) kind.placeholder = placeholder;
+    if (cursor !== undefined) kind.cursor = cursor;
+    if (maskChar !== undefined) kind.mask_char = maskChar;
+    return fieldPayload(fieldId, label, { PasswordInput: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({
+    on_change: onChange as AnyCallback | undefined,
+    on_submit: onSubmit as AnyCallback | undefined,
+  });
+  return { id, callbacks, build };
+}
+
+export interface TextAreaFieldOptions extends FormFieldCommonOptions {
+  placeholder?: string;
+  cursor?: number | null;
+  visibleRows?: number;
+  /** Fires on `FormEvent::TextInputChanged` -- every keystroke. */
+  onChange?: (value: string) => void;
+}
+
+/**
+ * A `FieldKind::TextArea` field. No `onSubmit` -- unlike
+ * {@link TextInputField}/{@link PasswordField}, Enter inserts a newline on a
+ * focused `TextArea` instead of committing, so it never emits
+ * `FormEvent::TextInputCommitted`.
+ */
+export function TextAreaField(label: string | StyledText, value: string, options: TextAreaFieldOptions = {}): FormFieldSpec {
+  const { id = null, placeholder, cursor, visibleRows, onChange, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = { value };
+    if (placeholder !== undefined) kind.placeholder = placeholder;
+    if (cursor !== undefined) kind.cursor = cursor;
+    if (visibleRows !== undefined) kind.visible_rows = visibleRows;
+    return fieldPayload(fieldId, label, { TextArea: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+export interface ToggleFieldOptions extends FormFieldCommonOptions {
+  /** Fires on `FormEvent::ToggleChanged`. */
+  onChange?: (value: boolean) => void;
+}
+
+/** A `FieldKind::Toggle` field -- an on/off field, the Form-embedded sibling of the standalone {@link Checkbox} leaf. */
+export function ToggleField(label: string | StyledText, value: boolean, options: ToggleFieldOptions = {}): FormFieldSpec {
+  const { id = null, onChange, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    return fieldPayload(fieldId, label, { Toggle: { value } }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+export interface SliderFieldOptions extends FormFieldCommonOptions {
+  step?: number;
+  /** Fires on `FormEvent::SliderChanged`. */
+  onChange?: (value: number) => void;
+}
+
+/** A `FieldKind::Slider` field. */
+export function SliderField(
+  label: string | StyledText,
+  value: number,
+  min: number,
+  max: number,
+  options: SliderFieldOptions = {},
+): FormFieldSpec {
+  const { id = null, step, onChange, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = { value, min, max };
+    if (step !== undefined) kind.step = step;
+    return fieldPayload(fieldId, label, { Slider: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+export interface DropdownFieldOptions extends FormFieldCommonOptions {
+  /** Fires on `FormEvent::DropdownChanged`. */
+  onChange?: (selectedIdx: number) => void;
+}
+
+/** A `FieldKind::Dropdown` field -- a closed-options "select" field. */
+export function DropdownField(
+  label: string | StyledText,
+  choices: StyledText[],
+  selectedIdx: number,
+  options: DropdownFieldOptions = {},
+): FormFieldSpec {
+  const { id = null, onChange, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    return fieldPayload(fieldId, label, { Dropdown: { options: choices, selected_idx: selectedIdx } }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+/** Resolves field `i`'s own wire id: its own explicit id, or `${formId}:field:${i}` -- {@link Tabs}' own `${nodeId}:tab:${i}` auto-id, restated for a field. */
+function formFieldId(formId: string, spec: FormFieldSpec, index: number): string {
+  return spec.id ?? `${formId}:field:${index}`;
+}
+
+export interface FormOptions extends LayoutOptions {
+  id?: string;
+  focusedField?: WidgetId | null;
+  scrollOffset?: number;
+  hasFocus?: boolean;
+  labelPosition?: LabelPosition;
+  labelAlign?: LabelAlign;
+  labelWidth?: number | null;
+  controlWidth?: ControlWidth;
+  minControlWidth?: number | null;
+  spacing?: FormSpacing;
+}
+
+/**
+ * A `Form`: a vertical list of labeled fields built from
+ * `TextInputField`/`DropdownField`/`ToggleField`/`SliderField`/
+ * `PasswordField`/`TextAreaField` above. Each field's own `onChange`/
+ * `onSubmit` is registered under that field's own resolved id (see
+ * `Node.extraCallbacks`'s own doc) -- `Form` itself takes no callbacks,
+ * since nothing on the wire targets the form as a whole the way a field
+ * change does.
+ */
+export function Form(fields: FormFieldSpec[], options: FormOptions = {}): Node {
+  const {
+    id = null,
+    focusedField,
+    scrollOffset,
+    hasFocus,
+    labelPosition,
+    labelAlign,
+    labelWidth,
+    controlWidth,
+    minControlWidth,
+    spacing,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const wiredFields = fields.map((spec, i) => spec.build(formFieldId(nodeId, spec, i)));
+    const payload: Record<string, unknown> = { id: nodeId, fields: wiredFields };
+    if (focusedField !== undefined) payload.focused_field = focusedField;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (hasFocus !== undefined) payload.has_focus = hasFocus;
+    if (labelPosition !== undefined) payload.label_position = labelPosition;
+    if (labelAlign !== undefined) payload.label_align = labelAlign;
+    if (labelWidth !== undefined) payload.label_width = labelWidth;
+    if (controlWidth !== undefined) payload.control_width = controlWidth;
+    if (minControlWidth !== undefined) payload.min_control_width = minControlWidth;
+    if (spacing !== undefined) payload.spacing = spacing;
+    return { id: nodeId, form: payload };
+  }
+
+  function extraCallbacks(nodeId: string): Record<string, Record<string, AnyCallback>> {
+    const result: Record<string, Record<string, AnyCallback>> = {};
+    fields.forEach((spec, i) => {
+      if (Object.keys(spec.callbacks).length > 0) {
+        result[formFieldId(nodeId, spec, i)] = spec.callbacks;
+      }
+    });
+    return result;
+  }
+
+  return sized({ kind: "form", id, callbacks: {}, children: {}, build, extraCallbacks }, options);
+}
+
+// --- standalone leaves matching a Form field kind -----------------------
+//
+// Each of these mirrors a `Form` field kind above but stands on its own in
+// the layout tree as a `LayoutLeafNode` -- not a `FormField` --
+// with no `label`/`hint`/validation chrome of its own. Despite that, each
+// still emits its change through the same `FormEvent` shapes (see
+// `./runtime.ts`'s `FORM_FIELD_EVENT_MAP`), wrapped in the same `"Form"`
+// `UiEvent` key a real `Form` field uses -- the backend reuses one field
+// controller for both, keyed by this leaf's own id.
+//
+// `TextInput`/`Toggle` have no standalone-leaf constructor here: the
+// standalone `text_input`/`switch` wire kinds are their own, differently
+// shaped descriptors (`TextInput.lines: string[]`, a
+// multi-line editor; `Switch`), not a `FieldKind::TextInput`/
+// `FieldKind::Toggle` payload -- out of scope for this additive pass.
+
+export interface CheckboxOptions extends LayoutOptions {
+  id?: string;
+  disabled?: boolean;
+  focused?: boolean;
+  /** Fires on `FormEvent::ToggleChanged`. */
+  onChange?: (value: boolean) => void;
+}
+
+/** A `Checkbox` leaf. */
+export function Checkbox(value: boolean, options: CheckboxOptions = {}): Node {
+  const { id = null, disabled, focused, onChange } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, value };
+    if (disabled !== undefined) payload.disabled = disabled;
+    if (focused !== undefined) payload.focused = focused;
+    return { id: nodeId, checkbox: payload };
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return sized({ kind: "checkbox", id, callbacks, children: {}, build }, options);
+}
+
+export interface SliderOptions {
+  id?: string;
+  step?: number;
+  disabled?: boolean;
+  focused?: boolean;
+  /** Fires on `FormEvent::SliderChanged`. */
+  onChange?: (value: number) => void;
+}
+
+/** A `Slider` leaf. */
+export function Slider(value: number, min: number, max: number, options: SliderOptions = {}): Node {
+  const { id = null, step, disabled, focused, onChange } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, value, min, max };
+    if (step !== undefined) payload.step = step;
+    if (disabled !== undefined) payload.disabled = disabled;
+    if (focused !== undefined) payload.focused = focused;
+    return { id: nodeId, slider: payload };
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { kind: "slider", id, callbacks, children: {}, build };
+}
+
+export interface SelectOptions extends LayoutOptions {
+  id?: string;
+  selectedIdx?: number;
+  disabled?: boolean;
+  focused?: boolean;
+  /** Fires on `FormEvent::DropdownChanged`. */
+  onChange?: (selectedIdx: number) => void;
+}
+
+/** A `Select` leaf -- the standalone sibling of {@link DropdownField}. */
+export function Select(choices: string[], options: SelectOptions = {}): Node {
+  const { id = null, selectedIdx, disabled, focused, onChange } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, options: choices };
+    if (selectedIdx !== undefined) payload.selected_idx = selectedIdx;
+    if (disabled !== undefined) payload.disabled = disabled;
+    if (focused !== undefined) payload.focused = focused;
+    return { id: nodeId, select: payload };
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return sized({ kind: "select", id, callbacks, children: {}, build }, options);
+}
+
+export interface PasswordOptions extends LayoutOptions {
+  id?: string;
+  cursor?: number | null;
+  hasFocus?: boolean;
+  maskChar?: string;
+  /** Fires on `FormEvent::TextInputChanged` -- every keystroke. */
+  onChange?: (value: string) => void;
+  /** Fires on `FormEvent::TextInputCommitted` -- Enter while this leaf is focused. */
+  onSubmit?: (value: string) => void;
+}
+
+/** A `PasswordInput` leaf -- the standalone sibling of {@link PasswordField}. */
+export function Password(value: string, options: PasswordOptions = {}): Node {
+  const { id = null, cursor, hasFocus, maskChar, onChange, onSubmit } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, value };
+    if (cursor !== undefined) payload.cursor = cursor;
+    if (hasFocus !== undefined) payload.has_focus = hasFocus;
+    if (maskChar !== undefined) payload.mask_char = maskChar;
+    return { id: nodeId, password: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_change: onChange as AnyCallback | undefined,
+    on_submit: onSubmit as AnyCallback | undefined,
+  });
+  return sized({ kind: "password", id, callbacks, children: {}, build }, options);
+}
+
+export interface TextAreaOptions extends LayoutOptions {
+  id?: string;
+  placeholder?: string | null;
+  cursor?: number | null;
+  hasFocus?: boolean;
+  visibleRows?: number;
+  /** Fires on `FormEvent::TextInputChanged` -- every keystroke. */
+  onChange?: (value: string) => void;
+}
+
+/** A `TextArea` leaf -- the standalone sibling of {@link TextAreaField}; see that field's own doc for why there is no `onSubmit`. */
+export function TextArea(value: string, options: TextAreaOptions = {}): Node {
+  const { id = null, placeholder, cursor, hasFocus, visibleRows, onChange } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, value };
+    if (placeholder != null) payload.placeholder = placeholder;
+    if (cursor !== undefined) payload.cursor = cursor;
+    if (hasFocus !== undefined) payload.has_focus = hasFocus;
+    if (visibleRows !== undefined) payload.visible_rows = visibleRows;
+    return { id: nodeId, textarea: payload };
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return sized({ kind: "textarea", id, callbacks, children: {}, build }, options);
+}
+
+export interface StatusBarOptions extends LayoutOptions {
   id?: string;
   onSegmentClick?: (segmentId: WidgetId) => void;
 }
 
-/** A `StatusBarDescriptor`. `onSegmentClick` fires on `SegmentClicked`, with that segment's own `id`. */
-function StatusBar(
+/** A `StatusBar`. `onSegmentClick` fires on `SegmentClicked`, with that segment's own `id`. */
+export function StatusBar(
   leftSegments: StatusBarSegment[],
   rightSegments: StatusBarSegment[],
   options: StatusBarOptions = {},
@@ -461,27 +1072,44 @@ function StatusBar(
   }
 
   const callbacks = callbacksFrom({ on_segment_click: onSegmentClick as AnyCallback | undefined });
-  return { kind: "status_bar", id, callbacks, children: {}, build };
+  return sized({ kind: "status_bar", id, callbacks, children: {}, build }, options);
 }
-exports.StatusBar = StatusBar;
 
-export interface TextDisplayOptions {
+export interface TextDisplayOptions extends LayoutOptions {
   id?: string;
+  /** Paint a scrollbar and make the pane a Tab stop the keyboard can scroll. */
+  showScrollbar?: boolean;
 }
 
-/** A `TextDisplayDescriptor` leaf -- plain read-only text. */
-function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDisplayOptions = {}): Node {
-  const { id = null } = options;
+/**
+ * A `TextDisplay` leaf -- plain read-only text. It is not a Tab stop;
+ * `showScrollbar: true` paints a scrollbar and makes the pane a Tab stop
+ * the keyboard can scroll, as in Rust.
+ */
+export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDisplayOptions = {}): Node {
+  const { id = null, showScrollbar = false } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
-    return { id: nodeId, text_display: { id: nodeId, lines } };
+    const payload: Record<string, unknown> = { id: nodeId, lines };
+    if (showScrollbar) payload.show_scrollbar = true;
+    return { id: nodeId, text_display: payload };
   }
 
-  return { kind: "text_display", id, callbacks: {}, children: {}, build };
+  return sized({ kind: "text_display", id, callbacks: {}, children: {}, build }, options);
 }
-exports.TextDisplay = TextDisplay;
 
-export interface ButtonOptions {
+/**
+ * Plain text: a {@link TextDisplay} with one unstyled line per
+ * `\n`-separated line of `text`. Sized to its content by default, so a
+ * label in a `Column` takes one row rather than an equal share; pass
+ * `size: "EqualShare"` for an equal share instead.
+ */
+export function Text(text: string, options: TextDisplayOptions = {}): Node {
+  const lines = text.split("\n").map((line) => ({ spans: [{ text: line }] }));
+  return TextDisplay(lines, { size: "content", ...options });
+}
+
+export interface ButtonOptions extends LayoutOptions {
   id?: string;
   onClick?: () => void;
   variant?: ButtonVariant;
@@ -493,16 +1121,15 @@ export interface ButtonOptions {
 }
 
 /**
- * A `ButtonDescriptor` leaf. `quadraui` never turns a raw `MouseDown` into
- * "this button was clicked" on its own (there is no dedicated
- * `ButtonPressed` `UiEvent`) -- it only hit-tests the click and attaches
- * *which* button it landed on (`widget` plus a `button_body` `hit`). So
- * `onClick` is dispatched by `./runtime.ts`'s `App` itself, from whichever
- * of the two real signals a backend actually sends: that hit-tested
- * `MouseDown`, or an `Enter`/`Space` `KeyPressed` while this button is
- * focused.
+ * A `Button` leaf. `quadraui` hit-tests a press landing on the
+ * leaf and replaces it outright with a `ButtonActivated` event naming the
+ * button, for both a pointer click on its body and an `Enter`/`Space` while
+ * it holds real keyboard focus. `onClick` is dispatched by `./runtime.ts`'s
+ * `App` itself, from that activation or -- for a button this layer marked
+ * `focused` without the engine's own focus tree agreeing -- from a raw
+ * `Enter`/`Space` `KeyPressed`.
  */
-function Button(label: string, options: ButtonOptions = {}): Node {
+export function Button(label: string, options: ButtonOptions = {}): Node {
   const { id = null, onClick, variant, icon, iconPosition, tooltip, focused, disabled } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -517,9 +1144,8 @@ function Button(label: string, options: ButtonOptions = {}): Node {
   }
 
   const callbacks = callbacksFrom({ on_click: onClick as AnyCallback | undefined });
-  return { kind: "button", id, callbacks, children: {}, build };
+  return sized({ kind: "button", id, callbacks, children: {}, build }, options);
 }
-exports.Button = Button;
 
 let toolbarAutoIds = 0;
 
@@ -531,7 +1157,7 @@ export interface ToolbarOptions {
  * A raw `ToolbarDescriptor` -- not a `Node`: every place a toolbar can go
  * ({@link SidebarPanel}'s own `toolbar`, a `LayoutLeafNode`'s `"toolbar"`
  * key) wants the descriptor object directly, and the bindings don't yet
- * route toolbar button clicks to an event (see `ButtonDescriptor`'s own
+ * route toolbar button clicks to an event (see `Button`'s own
  * doc on why `onClick` lives on {@link Button}, not here).
  *
  * Because this result never passes through `Node`/`./runtime.ts`'s `walk`,
@@ -543,8 +1169,7 @@ export interface ToolbarOptions {
  * once, e.g. as a module-level constant reused every frame); give an
  * explicit `id` if constructing a fresh one inside `view()` itself.
  */
-function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
+export function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
   const resolvedId = options.id ?? `auto:toolbar:${toolbarAutoIds++}`;
   return { id: resolvedId, buttons };
 }
-exports.Toolbar = Toolbar;

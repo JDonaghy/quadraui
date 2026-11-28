@@ -302,7 +302,7 @@ const BACKEND_TRAIT_SRC: &str = include_str!("../../src/backend.rs");
 ///
 /// `CAP_CONTRACTS` covers the ones a `BackendCaps` field gates, and C0 covers the
 /// defaulted `draw_*` methods. This returns the remainder — `set_theme`, `set_nerd_fonts`,
-/// `scales_text_rows`, `editor_col_at_x`, `register_zone` — that nothing else in this
+/// `scales_text_rows`, `register_zone` — that nothing else in this
 /// suite looks at.
 ///
 /// Derived from source rather than listed, so a new defaulted method enters the report
@@ -430,24 +430,6 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
         "a terminal cell cannot grow; the `false` default is the correct answer, not a missing \
          one — scaled rows render bold at normal cell height",
     ),
-    (
-        "tui",
-        "editor_col_at_x",
-        "the default *is* uniform-monospace division (`EditorLayout::col_at_x`), which is exact \
-         for a cell grid — GTK overrides it only because Pango advance widths vary",
-    ),
-    // TUI: `tree_paints_own_scrollbar` — scrolling a tree in a terminal has
-    // no spare pixels for an overlay scrollbar, so `draw_tree` never paints
-    // one and the default `false` is the honest answer: the host
-    // (`TreeController`) reserves a column and paints the scrollbar itself.
-    // GTK, macOS and Win all override this to `true` because each paints the
-    // overlay inside `draw_tree`.
-    (
-        "tui",
-        "tree_paints_own_scrollbar",
-        "a terminal has no spare pixels for an overlay scrollbar, so `draw_tree` never paints \
-         one — the host reserves a column and paints it instead (quadraui#1476)",
-    ),
     // TUI: `has_font_family` answers "does the platform have
     // this font installed", which a terminal emulator's hosting process
     // cannot answer — the terminal's own font choice is invisible to
@@ -480,25 +462,6 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
     ),
     (
         "macos",
-        "editor_col_at_x",
-        "no CoreText hit-test resolution yet; the uniform-division default is used",
-    ),
-    (
-        "macos",
-        "tab_bar_layout_with_chrome",
-        "#631's `TabFrame::Brackets` isn't wired to the CoreText tab-bar rasteriser yet — the \
-         issue's acceptance bar is TUI + GTK; macOS falls back to the plain `tab_bar_layout` \
-         geometry (no bracket reservation) until that lands",
-    ),
-    (
-        "macos",
-        "resolve_tab_bar_layout_with_chrome",
-        "issue #919's `TabBarLayout`-returning counterpart to `tab_bar_layout_with_chrome` — same \
-         gap, same reason: #631's `TabFrame::Brackets` isn't wired to the CoreText tab-bar \
-         rasteriser, so this falls back to the plain `resolve_tab_bar_layout` geometry too",
-    ),
-    (
-        "macos",
         "snap_height",
         "pixel backend — CoreText paints fractional heights exactly, so the identity default is \
          correct, not unfinished work (quadraui#632)",
@@ -506,18 +469,6 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
     // Win: every method is a `todo!()` stub. Listed one by one anyway — "the whole
     // backend is a stub" is exactly the kind of blanket excuse that outlives the stub.
     ("win", "scales_text_rows", "stub backend — see #19"),
-    ("win", "editor_col_at_x", "stub backend — see #19"),
-    (
-        "win",
-        "tab_bar_layout_with_chrome",
-        "stub backend — see #19",
-    ),
-    (
-        "win",
-        "resolve_tab_bar_layout_with_chrome",
-        "issue #919's `TabBarLayout`-returning counterpart to `tab_bar_layout_with_chrome` — same \
-         stub-backend gap, see #19",
-    ),
     (
         "win",
         "snap_height",
@@ -554,194 +505,6 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
          Win-GUI window keeps its native non-client titlebar, so no Win-drawn control overlaps \
          the app's title band; override this and delete this line when CSD lands",
     ),
-    // `terminal_layout` / `editor_layout` / `diff_view_layout` each ship with a trait
-    // default that is a pure function of `Backend::char_width()` / `Backend::line_height()`
-    // (plus, for `diff_view_layout`, `DiffView::mode`) — the exact same values every
-    // backend's own `draw_terminal` / `draw_editor` / `draw_diff_view` already resolves
-    // them to. There is no backend-specific measurement these three could add, unlike
-    // `board_layout` / `list_layout`, which route through backend-native constants and
-    // have no default at all. All four backends take the default as the honest answer.
-    //
-    // `diff_view_layout`'s default still holds after the row/pane geometry lift: its
-    // default body keeps its own copy of the pane math rather than delegating to
-    // `DiffView::layout`, differing only in one degenerate corner.
-    //
-    // `terminal_scrollbar_default_width` backs `terminal_layout`'s scrollbar-gutter
-    // reservation. GTK, macOS, and Win all default `TerminalScrollbar::width` to 8px —
-    // exactly the trait default — so the three take it as the honest answer. TUI
-    // overrides it to `1.0` (one cell).
-    (
-        "gtk",
-        "terminal_scrollbar_default_width",
-        "pixel backend default (8px) matches draw_terminal's own `unwrap_or(8.0)` fallback \
-         (issue #506 review fix)",
-    ),
-    (
-        "macos",
-        "terminal_scrollbar_default_width",
-        "pixel backend default (8px) matches draw_terminal's own `unwrap_or(8.0)` fallback \
-         (issue #506 review fix)",
-    ),
-    (
-        "win",
-        "terminal_scrollbar_default_width",
-        "pixel backend default (8px) matches draw_terminal's own `unwrap_or(8.0)` fallback \
-         (issue #506 review fix)",
-    ),
-    (
-        "tui",
-        "terminal_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "tui",
-        "editor_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "tui",
-        "diff_view_layout",
-        "pure fn of line_height() + DiffView::mode — see the block comment above (#506)",
-    ),
-    (
-        "gtk",
-        "terminal_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "gtk",
-        "editor_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "gtk",
-        "diff_view_layout",
-        "pure fn of line_height() + DiffView::mode — see the block comment above (#506)",
-    ),
-    (
-        "macos",
-        "terminal_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "macos",
-        "editor_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "macos",
-        "diff_view_layout",
-        "pure fn of line_height() + DiffView::mode — see the block comment above (#506)",
-    ),
-    (
-        "win",
-        "terminal_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "win",
-        "editor_layout",
-        "pure fn of char_width()/line_height() — see the block comment above (#506)",
-    ),
-    (
-        "win",
-        "diff_view_layout",
-        "pure fn of line_height() + DiffView::mode — see the block comment above (#506)",
-    ),
-    // `canvas_layout` is `CanvasLayout { bounds: rect }` — a pure function of `rect`
-    // alone, with no backend-specific metric. All four backends take the default.
-    (
-        "tui",
-        "canvas_layout",
-        "pure identity fn of rect — Canvas::layout has no backend-specific metric (#1102)",
-    ),
-    (
-        "gtk",
-        "canvas_layout",
-        "pure identity fn of rect — Canvas::layout has no backend-specific metric (#1102)",
-    ),
-    (
-        "macos",
-        "canvas_layout",
-        "pure identity fn of rect — Canvas::layout has no backend-specific metric (#1102)",
-    ),
-    (
-        "win",
-        "canvas_layout",
-        "pure identity fn of rect — Canvas::layout has no backend-specific metric (#1102)",
-    ),
-    // `scrollbar_reserve` is the width of *toolkit* scrollbar chrome that a backend paints
-    // over the content edge. GTK is the only backend that hosts its content inside
-    // something with such chrome (a `ScrolledWindow`). The other three draw into a surface
-    // they own end to end, and any scrollbar visible in them is quadraui's own `Scrollbar`
-    // primitive, laid out *inside* the rect, not floated on top. `0.0` is the answer.
-    (
-        "tui",
-        "scrollbar_reserve",
-        "no toolkit overlay chrome — a terminal has no scrollbar of its own, and the `Scrollbar` \
-         primitive TUI paints occupies a real cell column inside the caller's rect (#776)",
-    ),
-    (
-        "macos",
-        "scrollbar_reserve",
-        "no toolkit overlay chrome — `MacBackend` draws into a `CGContext` it owns, not an \
-         `NSScrollView`, and paints the `Scrollbar` primitive inside the caller's rect (#776)",
-    ),
-    (
-        "win",
-        "scrollbar_reserve",
-        "no toolkit overlay chrome — Direct2D paints into the HWND's render target directly, with \
-         no native scrollbar floated over the content edge; unrelated to the #19 stub gaps above \
-         (#776)",
-    ),
-    // `context_menu_border_inset` is the chrome a backend paints *outside* a
-    // `ContextMenuLayout`'s item region, which the caller must reserve when it lays the menu
-    // out. Only TUI has any: its box border lives on the cells around `bounds`. The pixel
-    // backends draw their frame inside the item region, so there is nothing to reserve.
-    // `context_menu_viewport` then applies whatever that inset is to all four viewport edges —
-    // identical arithmetic everywhere, so a backend tunes it by overriding the inset instead.
-    (
-        "gtk",
-        "context_menu_border_inset",
-        "menu chrome is painted inside the item region — Cairo's frame needs no cell reserved \
-         outside `bounds`, so `0.0` is the answer (#1560)",
-    ),
-    (
-        "macos",
-        "context_menu_border_inset",
-        "menu chrome is painted inside the item region — the CoreGraphics frame needs no cell \
-         reserved outside `bounds`, so `0.0` is the answer (#1560)",
-    ),
-    (
-        "win",
-        "context_menu_border_inset",
-        "menu chrome is painted inside the item region — the Direct2D frame needs no cell \
-         reserved outside `bounds`, so `0.0` is the answer (#1560)",
-    ),
-    (
-        "tui",
-        "context_menu_viewport",
-        "pure fn of viewport()/context_menu_border_inset() — see the block comment above; TUI's \
-         1-cell border is already expressed by its inset override (#1560)",
-    ),
-    (
-        "gtk",
-        "context_menu_viewport",
-        "pure fn of viewport()/context_menu_border_inset() — see the block comment above; with a \
-         `0.0` inset the menu surface is the whole viewport (#1560)",
-    ),
-    (
-        "macos",
-        "context_menu_viewport",
-        "pure fn of viewport()/context_menu_border_inset() — see the block comment above; with a \
-         `0.0` inset the menu surface is the whole viewport (#1560)",
-    ),
-    (
-        "win",
-        "context_menu_viewport",
-        "pure fn of viewport()/context_menu_border_inset() — see the block comment above; with a \
-         `0.0` inset the menu surface is the whole viewport (#1560)",
-    ),
     // `measure` bundles `char_width()`/`line_height()` into one `Metrics` value. Its trait
     // default is a pure function of those two *required* methods, so every backend's default
     // answer is that backend's own real metrics. There is nothing backend-specific left to add.
@@ -771,135 +534,25 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
     ),
     // `set_caret_shape` drives the terminal/OS *hardware* caret to match an Editor's shape.
     // TUI is the only backend with a hardware caret distinct from the one it paints (DECSCUSR).
-    // GTK/macOS/Win-GUI all paint their own caret glyph as part of `draw_editor` and have no
+    // GTK/macOS/Win-GUI all paint their own caret glyph as part of the editor paint and have no
     // separate hardware cursor to steer, so the trait's no-op default is the honest answer.
     (
         "gtk",
         "set_caret_shape",
-        "GtkBackend paints its own caret in draw_editor; there is no separate hardware caret to \
+        "GtkBackend paints its own caret in the editor paint; there is no separate hardware caret to \
          steer (#1015)",
     ),
     (
         "macos",
         "set_caret_shape",
-        "MacBackend paints its own caret in draw_editor; there is no separate hardware caret to \
+        "MacBackend paints its own caret in the editor paint; there is no separate hardware caret to \
          steer (#1015)",
     ),
     (
         "win",
         "set_caret_shape",
-        "WinBackend paints its own caret in draw_editor; there is no separate hardware caret to \
+        "WinBackend paints its own caret in the editor paint; there is no separate hardware caret to \
          steer (#1015)",
-    ),
-    // `minimap_scale`/`set_minimap_scale` pick the on-screen size of one character cell in
-    // `MinimapRenderMode::Characters`. TUI's braille rasteriser has no font to scale at all
-    // (it packs 4 buffer lines x 2 columns into one cell-native `U+2800`-block dot cell),
-    // so the trait's no-op default is the correct answer. GTK/macOS/Win-GUI override both.
-    (
-        "tui",
-        "minimap_scale",
-        "braille has no font to scale — the cell-native dot packing described in \
-         primitives::minimap's module doc has no `MinimapScale` concept to hold (#1143)",
-    ),
-    (
-        "tui",
-        "set_minimap_scale",
-        "braille has no font to scale — the cell-native dot packing described in \
-         primitives::minimap's module doc has no `MinimapScale` concept to hold (#1143)",
-    ),
-    // `minimap_sizing`/`set_minimap_sizing` let a host override the row-pitch strategy
-    // (e.g. `MinimapSizing::RepeatToFill` to stretch a short file across a tall strip).
-    // `RepeatToFill` exists to solve a problem specific to a cell-native rasteriser: TUI can
-    // only address whole terminal-cell rows, so stretching a short file to fill a tall strip
-    // needs the whole-number-multiple trick to avoid a fractional, unaddressable pitch.
-    // GTK/macOS/Win-GUI paint `FixedPitch` at a continuous float pixel `y` (see each
-    // rasteriser's `vline.bounds.y`-driven paint loop), so the same stretch is already just a
-    // larger `FixedPitch(px)` literal with no cell-boundary rounding to solve — they have
-    // nothing to opt into and the trait's no-op default is the correct answer.
-    (
-        "gtk",
-        "minimap_sizing",
-        "paints `FixedPitch` at a continuous float pixel y, so stretching a short file is \
-         already just a larger `FixedPitch(px)` literal — `RepeatToFill`'s whole-number-\
-         multiple trick solves a cell-quantisation problem that is TUI-only",
-    ),
-    (
-        "gtk",
-        "set_minimap_sizing",
-        "paints `FixedPitch` at a continuous float pixel y, so stretching a short file is \
-         already just a larger `FixedPitch(px)` literal — `RepeatToFill`'s whole-number-\
-         multiple trick solves a cell-quantisation problem that is TUI-only",
-    ),
-    (
-        "macos",
-        "minimap_sizing",
-        "paints `FixedPitch` at a continuous float pixel y, so stretching a short file is \
-         already just a larger `FixedPitch(px)` literal — `RepeatToFill`'s whole-number-\
-         multiple trick solves a cell-quantisation problem that is TUI-only",
-    ),
-    (
-        "macos",
-        "set_minimap_sizing",
-        "paints `FixedPitch` at a continuous float pixel y, so stretching a short file is \
-         already just a larger `FixedPitch(px)` literal — `RepeatToFill`'s whole-number-\
-         multiple trick solves a cell-quantisation problem that is TUI-only",
-    ),
-    (
-        "win",
-        "minimap_sizing",
-        "paints `FixedPitch` at a continuous float pixel y, so stretching a short file is \
-         already just a larger `FixedPitch(px)` literal — `RepeatToFill`'s whole-number-\
-         multiple trick solves a cell-quantisation problem that is TUI-only",
-    ),
-    (
-        "win",
-        "set_minimap_sizing",
-        "paints `FixedPitch` at a continuous float pixel y, so stretching a short file is \
-         already just a larger `FixedPitch(px)` literal — `RepeatToFill`'s whole-number-\
-         multiple trick solves a cell-quantisation problem that is TUI-only",
-    ),
-    // `set_editor_right_reserve_w`/`editor_right_reserve_w` let a host reserve a trailing
-    // strip (e.g. a docked minimap) between the editor's text area and its vertical
-    // scrollbar without moving the scrollbar. Only the TUI rasteriser implements it so
-    // far; on GTK/macOS/Win-GUI the setter is dropped and the getter answers `None`, so
-    // `draw_editor` and `editor_layout` both reserve nothing — painting and hit-testing
-    // stay consistent with each other, the strip is just not carved out yet. Each
-    // pixel backend picks this up in its own per-backend issue.
-    (
-        "gtk",
-        "set_editor_right_reserve_w",
-        "unimplemented on GTK — draw_editor reserves no trailing strip yet; the TUI \
-         rasteriser is the only implementer so far (one backend per issue)",
-    ),
-    (
-        "gtk",
-        "editor_right_reserve_w",
-        "answers `None` because the setter is a no-op here, which keeps editor_layout's \
-         hit-testing in agreement with what draw_editor actually painted",
-    ),
-    (
-        "macos",
-        "set_editor_right_reserve_w",
-        "unimplemented on macOS — draw_editor reserves no trailing strip yet; the TUI \
-         rasteriser is the only implementer so far (one backend per issue)",
-    ),
-    (
-        "macos",
-        "editor_right_reserve_w",
-        "answers `None` because the setter is a no-op here, which keeps editor_layout's \
-         hit-testing in agreement with what draw_editor actually painted",
-    ),
-    (
-        "win",
-        "set_editor_right_reserve_w",
-        "unimplemented on Win-GUI — draw_editor reserves no trailing strip yet; the TUI \
-         rasteriser is the only implementer so far (one backend per issue)",
-    ),
-    (
-        "win",
-        "editor_right_reserve_w",
-        "answers `None` because the setter is a no-op here, which keeps editor_layout's \
-         hit-testing in agreement with what draw_editor actually painted",
     ),
     // `set_current_line_height`/`set_current_char_width` let a host re-apply a pixel
     // backend's font-derived metrics. TUI is a fixed-cell backend — its line height and
@@ -960,22 +613,27 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
         "a terminal cell grid has no sub-cell Rect to paint into — PaintSurface's own module \
          doc, \"Why TUI stays out\", explains why TuiBackend never implements this trait (#1101)",
     ),
-    // ── TUI: `set_editor_v_scrollbar_width` / `editor_v_scrollbar_width`.
-    // The editor's vertical scrollbar on a terminal is one cell wide by
-    // construction — a pixel width has no cell grid to land on — so TUI
-    // ignores the setter and reports `None`, per the trait doc. GUI
-    // backends override both.
+    // ── GTK/macOS/Win: `cell_surface` — `paint_surface`'s mirror image.
+    // Each has a real pixel canvas, not a cell grid, so there is no
+    // `CellSurface` to hand back; `TuiBackend` is the only backend that
+    // overrides this.
     (
-        "tui",
-        "set_editor_v_scrollbar_width",
-        "a terminal scrollbar column is one cell wide; a pixel width has nothing to map to, \
-         per Backend::set_editor_v_scrollbar_width's own doc",
+        "gtk",
+        "cell_surface",
+        "GTK paints a pixel canvas through PaintSurface, not a cell grid — there is no \
+         CellSurface to hand back",
     ),
     (
-        "tui",
-        "editor_v_scrollbar_width",
-        "TUI ignores set_editor_v_scrollbar_width, so the always-None default is the truthful \
-         answer",
+        "macos",
+        "cell_surface",
+        "macOS paints a pixel canvas through PaintSurface, not a cell grid — there is no \
+         CellSurface to hand back",
+    ),
+    (
+        "win",
+        "cell_surface",
+        "Win-GUI paints a pixel canvas through PaintSurface, not a cell grid — there is no \
+         CellSurface to hand back",
     ),
     // ── wheel_delta_rows: TUI, GTK and Win32 all already report wheel
     // deltas in row-notch units (crossterm's `±1.0` per notch, GTK's
@@ -1002,24 +660,6 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
         "Win32's raw_delta / WHEEL_DELTA is already in row-notch units, so the identity default \
          is correct — see Backend::wheel_delta_rows's own doc",
     ),
-    // ── tree_scroll_row_height: the row-pitch basis
-    // `TreeController::scroll_by_wheel` converts wheel notches into the
-    // `scroll_px` currency with. A backend only needs to override it
-    // when its painted `TreeView` row pitch differs from
-    // `Self::line_height` — `GtkBackend`, `MacBackend` and `WinBackend`
-    // all do (they run `layout_metrics::tree_row_pitch` over a font
-    // metric of their own), so all three override it. TUI does not
-    // paint a sub-row `scroll_px` for `TreeView` at all, so the
-    // default's exact relationship to its own `tree_layout` row pitch is
-    // TUI's own pixel-smooth-tree-scroll issue's job to verify when it
-    // wires that up. See `Backend::tree_scroll_row_height`'s own doc.
-    (
-        "tui",
-        "tree_scroll_row_height",
-        "TUI's tree painter ignores the sub-row scroll_px, so this basis is unobservable there; \
-         verifying it against TUI's own tree row pitch is a TUI pixel-smooth-tree-scroll \
-         sibling issue's job",
-    ),
     // ── push_clip / pop_clip: the backend-neutral clip-rect seam.
     // `TuiBackend` overrides both, reusing `tui::canvas`'s own
     // cell-quantised clip bookkeeping; `GtkBackend`, `WinBackend` and
@@ -1028,6 +668,39 @@ pub const ACCEPTED_DEFAULTS: &[(&str, &str, &str)] = &[
     // save/clip/restore on GTK, Direct2D's clip stack on Win, Core
     // Graphics' save/clip/restore on macOS) instead of a second clip
     // stack.
+    // ── frame_capture / last_frame: the opt-in live-frame capture the
+    // agent-control epic builds an accessibility tree from. A backend
+    // joins by owning one `frame::FrameCapture` field and handing it out;
+    // `TuiBackend`, `GtkBackend`, `MacBackend` and `WinBackend` all do —
+    // every backend in the fleet has adopted capture.
+    // ── screenshot: the agent-visible capture of what is on screen.
+    // `TuiBackend` overrides it with `Screenshot::Text`, reading back its
+    // own cell grid. The GUI backends answer `None`: the only pixel
+    // read-back in the tree is `quadraui-gallery`'s headless `--capture`,
+    // which paints a fresh offscreen surface through a test driver rather
+    // than reading the live window a running runner is painting, so a
+    // `Screenshot` pixel variant is a per-backend issue of its own.
+    (
+        "gtk",
+        "screenshot",
+        "no live-window pixel read-back yet — GTK's only capture path is quadraui-gallery's \
+         headless offscreen Cairo ImageSurface, not the painted GtkDrawingArea a running runner \
+         owns; a Screenshot pixel variant is GTK's own screenshot issue",
+    ),
+    (
+        "macos",
+        "screenshot",
+        "no live-window pixel read-back yet — macOS's only capture path is quadraui-gallery's \
+         headless offscreen CGBitmapContext, not the painted NSView a running runner owns; a \
+         Screenshot pixel variant is macOS's own screenshot issue",
+    ),
+    (
+        "win",
+        "screenshot",
+        "no live-window pixel read-back yet — Win-GUI's only capture path is quadraui-gallery's \
+         headless Direct2D DC render target, not the painted HWND a running runner owns; a \
+         Screenshot pixel variant is Win-GUI's own screenshot issue",
+    ),
 ];
 
 /// The capabilities `name`'s `backend_caps` declares, parsed from source.
@@ -1638,7 +1311,10 @@ mod tests {
             fn_name("fn cancel_text_selection_drag_impl(&mut self) {"),
             Some("cancel_text_selection_drag_impl")
         );
-        assert_eq!(fn_name("fn draw_chart<T>(&mut self) {"), Some("draw_chart"));
+        assert_eq!(
+            fn_name("fn draw_widget<T>(&mut self) {"),
+            Some("draw_widget")
+        );
         assert_eq!(fn_name("let x = 1;"), None);
     }
 }

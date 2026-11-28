@@ -5,7 +5,8 @@
 // `instanceof InvalidDescriptorError` check keeps matching unchanged;
 // the message is tagged with the subclass name, so a regex on the message
 // must name the subclass), carry a `code` property mirroring
-// `quadraui_binding_core::DecodeError::code`, and raise with a message
+// `quadraui_binding_core::DecodeError::code`, a `path` property mirroring
+// `quadraui_binding_core::DecodeError::path`, and raise with a message
 // naming the full path into the layout tree at which the problem was
 // found -- not just a bare field name.
 //
@@ -26,7 +27,7 @@ const {
   UnknownKeyError,
   UnknownVariantError,
   VersionMismatchError,
-} = require("../js/index.ts");
+} = require("@quadraui/node");
 
 function button(id: string, label: string) {
   return { id, button: { id, label } };
@@ -110,15 +111,15 @@ test("a wire_version newer than this host understands raises VersionMismatchErro
 test("a duplicate leaf id raises DecodeFailedError naming both leaves", () => {
   // The catch-all `DecodeError::Borrow` variant -- a bespoke cross-field
   // validation (`validate_unique_leaf_ids`) rather than a missing/wrongly
-  // typed/unknown field -- raises `DecodeFailedError`, with `code ==
-  // "borrow"`, instead of the bare `InvalidDescriptorError` every other
-  // non-`DecodeError` raise in this binding also uses.
+  // typed/unknown field -- raises `DecodeFailedError`, with
+  // `code == "decode_failed"`, instead of the bare `InvalidDescriptorError`
+  // every other non-`DecodeError` raise in this binding also uses.
   const app = new QuiApp(20, 5);
   app.setRender(() => ({ row: [button("a", "A"), button("a", "A")] }));
   assert.throws(() => app.screen(), (err: unknown) => {
     assert.ok(err instanceof DecodeFailedError);
     assert.ok(err instanceof InvalidDescriptorError);
-    assert.equal((err as { code: string }).code, "borrow");
+    assert.equal((err as { code: string }).code, "decode_failed");
     assert.match((err as Error).message, /leaf#a/);
     assert.match((err as Error).message, /duplicate leaf id "a"/);
     return true;
@@ -135,7 +136,7 @@ test("a deeply nested decode error names every ancestor on the way down", () => 
           id: "one",
           title: "One",
           content: {
-            panel: {
+            sidebar_panel: {
               id: "chrome",
               content: {
                 split: {
@@ -155,8 +156,19 @@ test("a deeply nested decode error names every ancestor on the way down", () => 
     assert.ok(err instanceof MissingFieldError);
     const message = (err as Error).message;
     assert.match(message, /tabs#frm/);
-    assert.match(message, /panel#chrome/);
+    assert.match(message, /sidebar_panel#chrome/);
     assert.match(message, /split#inner/);
+    // `.path` carries the same dotted path, independent of the message
+    // text, and the NUL byte used to smuggle it across the napi-rs
+    // boundary (see `toQuadrauiError`'s own doc) never leaks into either.
+    const path = (err as { path?: string }).path;
+    assert.equal(typeof path, "string");
+    assert.ok(!(path as string).includes("\u0000"));
+    assert.ok(!message.includes("\u0000"));
+    assert.match(path as string, /tabs#frm/);
+    assert.match(path as string, /sidebar_panel#chrome/);
+    assert.match(path as string, /split#inner/);
+    assert.ok(!(err as Error).stack!.includes("\u0000"));
     return true;
   });
 });

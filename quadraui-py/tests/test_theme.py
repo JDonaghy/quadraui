@@ -41,7 +41,7 @@ def test_set_theme_changes_the_painted_background_colour():
     # An empty `StatusBar` fills its row with `Theme::default()`'s
     # background (`20, 22, 30` from `theme.rs`) for both halves of the
     # cell -- the fallback fill paints a blank glyph, so fg and bg are the
-    # same colour (see `draw_status_bar`'s own fallback-fill code).
+    # same colour (see the status bar's own fallback-fill code).
     assert app.cell_colors(0, 0) == ((20, 22, 30), (20, 22, 30))
 
     app.set_theme({"background": "#112233"})
@@ -91,9 +91,9 @@ def test_set_theme_error_fg_recolours_the_derived_toast_danger_background():
     # set directly. Overriding the field it derives from must still
     # change what an `Error`-severity `Toast` paints.
     app = QuiApp(40, 20)
-    app.show_toast(
-        {"id": "toast:before", "title": "Boom", "body": "", "severity": "Error"},
-        "top_left",
+    app.show_overlay(
+        "toast",
+        {"id": "toast:before", "title": "Boom", "body": "", "severity": "Error", "corner": "top_left"},
     )
     # Sample the toast box's top-left border cell -- every cell in the
     # box shares the same background fill regardless of row/column (see
@@ -102,9 +102,9 @@ def test_set_theme_error_fg_recolours_the_derived_toast_danger_background():
     _, before_bg = app.cell_colors(1, 1)
 
     app.set_theme({"error_fg": "#ff0000"})
-    app.show_toast(
-        {"id": "toast:after", "title": "Boom", "body": "", "severity": "Error"},
-        "top_left",
+    app.show_overlay(
+        "toast",
+        {"id": "toast:after", "title": "Boom", "body": "", "severity": "Error", "corner": "top_left"},
     )
     _, after_bg = app.cell_colors(1, 1)
 

@@ -16,6 +16,7 @@ use quadraui::gtk::testing::{driver_with_shell as gtk_driver_with_shell, GtkDriv
 use quadraui::testing::{ConformanceDriver, FrameInventory, LogicalViewport};
 use quadraui::tui::ratatui_color;
 use quadraui::tui::testing::{driver_with_shell as tui_driver_with_shell, TuiDriver};
+use quadraui::DrawsPrimitives;
 use quadraui::{
     AppLogic, Backend, Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableLayout,
     NamedKey, Reaction, Rect, StyledText, Theme, Tooltip, TooltipBorder, TooltipChrome,
@@ -41,10 +42,6 @@ use appshell_demo::{ActivityProbe, AppShellDemo};
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
 use data_table_app::DataTableApp;
-
-#[path = "../examples/common/panel_app.rs"]
-mod panel_app;
-use panel_app::PanelApp;
 
 #[path = "../examples/common/minimap_app.rs"]
 mod minimap_app;
@@ -79,8 +76,8 @@ impl<A: AppLogic> ActivityBarProbeDriver for TuiDriver<A> {
     }
 
     fn activity_row_height(&self) -> f32 {
-        // `tui::activity_bar` lays out with a row height of 1.0 — one
-        // terminal text row per icon.
+        // A cell-grid activity bar lays out one terminal text row per
+        // icon.
         1.0
     }
 }
@@ -95,7 +92,7 @@ impl<A: AppLogic> ActivityBarProbeDriver for GtkDriver<A> {
     }
 
     fn activity_row_height(&self) -> f32 {
-        quadraui::gtk::ACTIVITY_ROW_PX as f32
+        quadraui::primitives::activity_bar::PIXEL_ROW_HEIGHT
     }
 }
 
@@ -232,7 +229,7 @@ fn form_all_field_kinds_render_on_macos() {
 
 // ─── TabChrome parity: bracket framing encloses the close glyph on both
 // backends, and a click on it resolves to *close*, never *activate* — the
-// logical distinction made declarative through `Backend::draw_tab_bar_with_chrome`.
+// logical distinction made declarative through `TabBar::chrome`.
 
 /// Script: read the hint bar before touching anything, click the `×` glyph
 /// (unique on screen — only the active tab in [`TabChromeDemo`] is
@@ -338,53 +335,6 @@ fn appshell_demo_parity_tui_and_gtk_agree_on_logical_state() {
         vec![false, true, true],
         "expected: no Source Control mention before activating the cursor item, \
          a mention after Tab+j+j+Enter switches to panel:git, and exited after 'q'"
-    );
-}
-
-// ─── ConformanceDriver: a shared `drag_text` step ───────────────────────────
-//
-// The shared test body defines one generic test body with one `drag_text` step,
-// constructed via the trait's `LogicalViewport`-aligned `new_fixture` and run
-// against both drivers unmodified.
-
-/// Drag-select from "brown" (content line 0) to "wizards" (content line 3)
-/// across `PanelApp`'s selectable content block — the same fixture and
-/// substrings `tests/tui_example_driver.rs::panel_drag_selects_text_and_ctrl_c_copies_it`
-/// already proves work — and report whether the shell reacted with a
-/// "Selecting row…" status message, i.e. the drag actually started a
-/// `TextSelectionChanged` sequence rather than a no-op click.
-fn run_panel_drag_select_script<D: ConformanceDriver<App = PanelApp>>(d: &mut D) -> bool {
-    let before = d.screen_has("Selecting row");
-    d.drag_text("brown", "wizards");
-    let after = d.screen_has("Selecting row");
-    !before && after
-}
-
-#[test]
-fn panel_drag_text_selects_across_lines_parity_tui_and_gtk_agree() {
-    // `new_fixture` is `ConformanceDriver`'s LogicalViewport-aligned constructor
-    // — the same 80×24 logical size on both backends, each interpreting it in
-    // its own native units.
-    let mut tui = TuiDriver::new_fixture(PanelApp::new(), LogicalViewport::new(80, 24));
-    let mut gtk = GtkDriver::new_fixture(PanelApp::new(), LogicalViewport::new(80, 24));
-
-    let tui_selected = run_panel_drag_select_script(&mut tui);
-    let gtk_selected = run_panel_drag_select_script(&mut gtk);
-
-    assert!(
-        tui_selected,
-        "TUI: dragging from \"brown\" to \"wizards\" should start a text \
-         selection spanning both content lines:\n{}",
-        tui.screen()
-    );
-    assert!(
-        gtk_selected,
-        "GTK: dragging from \"brown\" to \"wizards\" should start a text \
-         selection spanning both content lines"
-    );
-    assert_eq!(
-        tui_selected, gtk_selected,
-        "both backends should agree that drag_text produced a selection"
     );
 }
 
@@ -667,7 +617,7 @@ fn data_table_divider_drag_overflows_into_h_scroll_parity_tui_and_gtk_agree() {
 // coordinate spaces comparable without naming either unit in the shared body.
 
 /// Resolves a declared column width through one backend's own
-/// `data_table_layout`, so the assertions below read real per-backend font
+/// `layout_primitive`, so the assertions below read real per-backend font
 /// metrics rather than a test-local approximation of them.
 trait ColumnUnitProbe {
     /// Resolved native width of `table`'s first column.
@@ -681,7 +631,8 @@ impl ColumnUnitProbe for TuiDriver<DataTableApp> {
     fn probe_column_width(&self, table: &DataTable) -> f32 {
         // Same viewport the shared `DataTableDriverCtor` builds, in cells.
         self.backend()
-            .data_table_layout(Rect::new(0.0, 0.0, 100.0, 26.0), table)
+            .layout_primitive(Rect::new(0.0, 0.0, 100.0, 26.0), table)
+            .layout
             .columns[0]
             .width
     }
@@ -695,7 +646,8 @@ impl ColumnUnitProbe for GtkDriver<DataTableApp> {
     fn probe_column_width(&self, table: &DataTable) -> f32 {
         // Same viewport the shared `DataTableDriverCtor` builds, in pixels.
         self.backend()
-            .data_table_layout(Rect::new(0.0, 0.0, 900.0, 600.0), table)
+            .layout_primitive(Rect::new(0.0, 0.0, 900.0, 600.0), table)
+            .layout
             .columns[0]
             .width
     }
@@ -711,6 +663,8 @@ impl ColumnUnitProbe for GtkDriver<DataTableApp> {
 /// viewport" pass never masks what column 0 asked for.
 fn declared_width_in_chars<D: ColumnUnitProbe>(d: &D, width: ColumnWidth) -> f32 {
     let table = DataTable {
+        selection_mode: Default::default(),
+        selected_indices: Vec::new(),
         id: WidgetId::new("table:column-unit-probe"),
         columns: vec![
             Column {
@@ -730,6 +684,8 @@ fn declared_width_in_chars<D: ColumnUnitProbe>(d: &D, width: ColumnWidth) -> f32
         }],
         selected_idx: None,
         scroll_offset: 0,
+        items_window: None,
+        scroll_px: None,
         sort: None,
         has_focus: false,
         show_scrollbar: false,
@@ -738,6 +694,8 @@ fn declared_width_in_chars<D: ColumnUnitProbe>(d: &D, width: ColumnWidth) -> f32
         column_overrides: vec![],
         footer: None,
         bordered: false,
+        striped: false,
+        glyphs: None,
     };
     d.probe_column_width(&table) / d.probe_char_width()
 }
@@ -790,41 +748,33 @@ fn fixed_px_describes_the_same_column_width_on_tui_and_gtk() {
 }
 
 #[test]
-fn deprecated_fixed_width_is_the_ambiguity_fixed_cells_and_fixed_px_replace() {
-    // The negative control for the two tests above: the same declared `10.0`
-    // is ten characters on a terminal and roughly one on a pixel surface.
-    // `ColumnWidth::Fixed` is deprecated precisely because of this gap, so
-    // naming it here is deliberate.
-    #[allow(deprecated)]
-    let ratio = tui_over_gtk_char_ratio(ColumnWidth::Fixed(10.0));
+fn native_width_is_exactly_n_cells_on_tui_and_n_px_on_gtk() {
+    let tui = TuiDriver::<DataTableApp>::new_default();
+    let gtk = GtkDriver::<DataTableApp>::new_default();
+    let tui_units =
+        declared_width_in_chars(&tui, ColumnWidth::Native(12.0)) * tui.probe_char_width();
+    let gtk_units =
+        declared_width_in_chars(&gtk, ColumnWidth::Native(12.0)) * gtk.probe_char_width();
     assert!(
-        ratio > 3.0,
-        "Fixed(10.0) is expected to read as far more characters on TUI than on \
-         GTK — that unit ambiguity is what FixedCells/FixedPx exist to fix — \
-         but the TUI/GTK character ratio is only {ratio}"
+        (tui_units - 12.0).abs() < 0.01,
+        "TUI: Native(12.0) must resolve to exactly 12 cells, got {tui_units}"
     );
-    let cells_ratio = tui_over_gtk_char_ratio(ColumnWidth::FixedCells(10.0));
     assert!(
-        cells_ratio < ratio,
-        "FixedCells(10.0) must agree across backends better than Fixed(10.0): \
-         cells ratio {cells_ratio}, Fixed ratio {ratio}"
+        (gtk_units - 12.0).abs() < 0.01,
+        "GTK: Native(12.0) must resolve to exactly 12 px, got {gtk_units}"
     );
 }
 
 // ─── Issue #552: activity-bar hit regions vs. a revealed title bar ───────────
 //
-// `Backend::draw_activity_bar` returns `ActivityBarRowHit`s whose `y_start`/`y_end`
-// are **bar-relative** — measured from the `rect` the bar was drawn into. `AppShell`
-// adds `activity_bar_bounds.y` itself in both its click reader (`cached_activity_hit`)
-// and its hover reader (`update_hover`). The TUI rasteriser used to fold that origin
-// in a second time, so every TUI hit region sat `activity_bar_bounds.y` too low.
-// That offset is **zero while the title bar is hidden**, which is why the bug was
-// invisible to every existing test: they all construct in a fixed state. Only the
-// *transition* — hidden bar, then `set_title_bar_visible(true)` — makes the origin
-// nonzero and the double-count observable.
-//
-// GTK was always correct here, so the GTK half of each test below is the parity
-// guard: it pins the behaviour TUI now has to match.
+// An activity bar's `ActivityBarRowHit`s carry `y_start`/`y_end` **bar-relative** —
+// measured from the `rect` the bar was drawn into. `ShellView` adds
+// `activity_bar_bounds.y` itself in both its click reader (`cached_activity_hit`)
+// and its hover reader (`update_hover`), so a painter that also folded the origin in
+// would place every hit region `activity_bar_bounds.y` too low. That offset is
+// **zero while the title bar is hidden**; only the *transition* — hidden bar, then
+// `set_title_bar_visible(true)` — makes the origin nonzero and a double count
+// observable, so each test below drives that transition on both backends.
 
 /// Center of activity-bar row `idx` in the driver's native units, derived
 /// from the bounds the *shell* reported this frame — never a literal.
@@ -1112,13 +1062,13 @@ fn frame_inventory_relations_agree_tui_and_gtk() {
 // (room enough to close on every backend) specifically so this divergence never
 // fires here.
 //
-// Scope note — the tooltip-border harness below is still *two*-backend only, not
-// three. `ConformanceDriver` now has a `MacDriver` impl, but `TooltipBorderFixture`
-// below asserts on a registered zone (`border_tooltip_zone`), and
-// `macos::backend::MacBackend::draw_tooltip_with_chrome` doesn't call
-// `Backend::register_zone` the way `TuiBackend` and `GtkBackend` do — so macOS
-// still can't participate in this specific harness. macOS's side is covered instead
-// by direct pixel-probe unit tests in `src/macos/tooltip.rs`.
+// Scope note — the tooltip-border harness below is *two*-backend only, not three.
+// `ConformanceDriver` has a `MacDriver` impl, but a macOS arm only exists in a
+// build that is both `--features macos` and `target_os = "macos"`, so folding one
+// in here would make this harness host-dependent the way
+// `pipeline_parity_macos_agrees_with_tui_and_gtk_on_logical_state` above is
+// deliberately kept separate to avoid. macOS's own tooltip chrome is covered by
+// the direct pixel-probe unit tests in `src/macos/tooltip.rs`.
 
 const BORDER_TOOLTIP_ID: &str = "cbp:541:tooltip";
 const BORDER_TOOLTIP_TEXT: &str = "BorderProbe";
@@ -1147,11 +1097,8 @@ impl AppLogic for TooltipBorderFixture {
         let viewport = Rect::new(0.0, 0.0, vp.width, vp.height);
         let anchor = Rect::new(0.0, 0.0, vp.width, lh);
 
-        // `border`/`title` travel in a `TooltipChrome` sidecar
-        // passed alongside the tooltip and its layout — not as fields on
-        // either. See `primitives::tooltip`'s module doc for why: it keeps
-        // every exhaustive `Tooltip { .. }` *and* `TooltipLayout { .. }`
-        // literal (in-tree and downstream) compiling untouched.
+        // `border`/`title` travel on the descriptor, in its
+        // `TooltipChrome` field — one value is the whole paint input.
         let mut tooltip = Tooltip::new(
             WidgetId::new(BORDER_TOOLTIP_ID),
             BORDER_TOOLTIP_TEXT.to_string(),
@@ -1164,10 +1111,17 @@ impl AppLogic for TooltipBorderFixture {
             cw * (BORDER_TOOLTIP_TEXT.chars().count() as f32 + 4.0),
             lh * self.rows,
         );
+        tooltip.chrome = TooltipChrome::new(self.border);
+        tooltip.chrome.title = self.title.clone();
         let layout = tooltip.layout(anchor, viewport, measure, lh);
-        let mut chrome = TooltipChrome::new(self.border);
-        chrome.title = self.title.clone();
-        backend.draw_tooltip_with_chrome(&tooltip, &layout, &chrome);
+        backend.draw_dyn(layout.bounds, &tooltip, &());
+        // The host registers the zone it painted into, the same way a
+        // dragging `TabGroup`'s host does for its drop overlay: the
+        // widget-contract paint path records a `PaintedWidget`, not a
+        // frame zone, so a structural-parity observer
+        // (`ConformanceDriver::inventory().zones()`) only sees the
+        // tooltip's own box because this call puts it there.
+        backend.register_zone(tooltip.id, layout.bounds);
     }
 
     fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
@@ -1386,8 +1340,8 @@ fn title_does_not_reach_the_screen_when_border_is_not_full() {
 // The two backends that rasterise both primitives agree on the resulting logical
 // state, the same "one AppLogic, one script, both backends" shape.
 
-/// Bounds of the zone [`minimap_app::MinimapApp`] registers every frame
-/// via `Backend::draw_minimap`'s `register_zone` call — read from each
+/// Bounds of the zone [`minimap_app::MinimapApp`]'s minimap registers every
+/// frame through its widget contract — read from each
 /// driver's own [`FrameInventory`] rather than recomputing the app's
 /// private `minimap_rect` math, so the click point below is never a
 /// hardcoded coordinate in either backend's units.
@@ -1448,16 +1402,16 @@ fn scroll_line_number(status: &str) -> u32 {
 /// mathematically the same result as the CPU-side pre-mix TUI must do instead,
 /// since a terminal cell's background has no alpha channel to composite through.
 ///
-/// Drives each backend's real, production `draw_minimap` rasteriser directly
+/// Drives each backend's real, production minimap painter directly
 /// (not through an `AppLogic`/driver), using an all-blank-lines fixture so nothing
 /// paints over the highlight band on either backend. TUI's cell read is exact;
 /// GTK's is Cairo's alpha-composited byte result, allowed a small rounding tolerance.
 #[test]
 fn minimap_viewport_slider_is_a_blended_tint_not_opaque_accent_bg_on_tui_and_gtk() {
     use gtk4::cairo::{Context as CairoContext, Format, ImageSurface};
-    use quadraui::gtk::draw_minimap as gtk_draw_minimap;
-    use quadraui::tui::draw_minimap as tui_draw_minimap;
-    use quadraui::{Minimap, MinimapLine};
+    use quadraui::gtk::GtkBackend;
+    use quadraui::tui::BufferCellSurface;
+    use quadraui::{Minimap, MinimapLine, MinimapSizing, PaintEnv, Primitive, Style};
 
     let theme = Theme::default();
     let expected = theme.background.blend(theme.accent_bg, 0.25);
@@ -1475,6 +1429,8 @@ fn minimap_viewport_slider_is_a_blended_tint_not_opaque_accent_bg_on_tui_and_gtk
             visible_row_start: 0,
             visible_row_count: 4,
             total_buffer_lines: total_lines,
+            scale: Default::default(),
+            sizing: None,
         }
     }
 
@@ -1486,7 +1442,16 @@ fn minimap_viewport_slider_is_a_blended_tint_not_opaque_accent_bg_on_tui_and_gtk
     let tui_mm = blank_minimap(16);
     let tui_area = ratatui::layout::Rect::new(0, 0, 4, 4);
     let mut tui_buf = ratatui::buffer::Buffer::empty(tui_area);
-    tui_draw_minimap(&mut tui_buf, tui_area, &tui_mm, &theme);
+    let tui_layout = tui_mm.cell_layout(
+        Rect::new(0.0, 0.0, 4.0, 4.0),
+        MinimapSizing::FixedPitch(1.0),
+    );
+    let style = Style::default();
+    tui_mm.paint_cells(
+        &tui_layout,
+        &mut BufferCellSurface::new(&mut tui_buf),
+        &PaintEnv::new(&theme, &style),
+    );
     let tui_bg = tui_buf[(0u16, 0u16)].bg;
     let expected_ratatui = ratatui_color(expected);
     let opaque_accent_ratatui = ratatui_color(theme.accent_bg);
@@ -1509,7 +1474,10 @@ fn minimap_viewport_slider_is_a_blended_tint_not_opaque_accent_bg_on_tui_and_gtk
     {
         let cr = CairoContext::new(&surface).expect("Context::new");
         let pango_layout = pangocairo::functions::create_layout(&cr);
-        gtk_draw_minimap(&cr, &pango_layout, 0.0, 0.0, 40.0, 40.0, &gtk_mm, &theme);
+        let mut backend = GtkBackend::new();
+        backend.enter_frame_scope(&cr, &pango_layout, |b| {
+            b.draw_primitive(Rect::new(0.0, 0.0, 40.0, 40.0), &gtk_mm);
+        });
     }
     surface.flush();
     let stride = surface.stride() as usize;
@@ -1567,8 +1535,8 @@ fn minimap_seek_click_agrees_tui_and_gtk_on_resulting_scroll_line() {
 
 /// The two halves of #662 (real pixels on GTK, `Unsupported` + `fallback_text`
 /// on TUI) still must not desync the menu bar's icon-reserved click routing —
-/// `ImageApp::bar_rects` narrows the same way regardless of which `ImagePaintResult`
-/// `draw_image` returns.
+/// `ImageApp::bar_rects` narrows the same way regardless of which tier the
+/// image painted with.
 #[test]
 fn image_menu_click_agrees_tui_and_gtk_on_activated_action() {
     fn activated_after_clicking_file<D: ConformanceDriver>(d: &mut D) -> bool {
@@ -1589,4 +1557,189 @@ fn image_menu_click_agrees_tui_and_gtk_on_activated_action() {
         "GTK: clicking the File menu item (beside the real painted image) \
          should update the status bar"
     );
+}
+
+// ─── GTK pixel effect of `TabBar`'s chrome / icon descriptor fields ───
+//
+// The pixel-backend leg of the claim `tui_example_driver.rs`'s
+// `tab_bar_descriptor_fields` module makes on the cell grid:
+// `draw_primitive(rect, &bar)` honours `TabBar::chrome` / `TabBar::icons`
+// — each field changes the rasterised pixels, puts its own glyphs in the
+// painted Pango runs, and (for an icon) widens the tab that carries it.
+mod gtk_tab_bar_descriptor_fields {
+    use quadraui::gtk::testing::GtkDriver;
+    use quadraui::primitives::layout_metrics::pixel::TAB_PAD;
+    use quadraui::{
+        AppLogic, Backend, Color, DrawsPrimitives, Reaction, Rect, Style, TabBar, TabBarLayout,
+        TabChrome, TabFrame, TabIcon, TabItem, UiEvent, WidgetId,
+    };
+    use std::cell::RefCell;
+
+    const BAR: Rect = Rect::new(0.0, 0.0, 700.0, 35.0);
+    const LABELS: [&str; 3] = ["main.rs", "lib.rs", "mod.rs"];
+
+    fn tabs() -> Vec<TabItem> {
+        LABELS
+            .iter()
+            .enumerate()
+            .map(|(i, label)| TabItem {
+                label: (*label).to_string(),
+                is_active: i == 1,
+                is_closable: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The two configurations this lane pins: bracket framing around the
+    /// active tab, and a per-tab icon.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        /// No frame, no icons — the baseline both other cases must
+        /// differ from.
+        Plain,
+        FocusedFrame,
+        Icons,
+    }
+
+    impl Case {
+        fn chrome(self) -> TabChrome {
+            match self {
+                Case::FocusedFrame => {
+                    TabChrome::new(TabFrame::Brackets).with_focused_index(Some(1))
+                }
+                _ => TabChrome::default(),
+            }
+        }
+
+        /// Bundled codicon glyphs rather than plain ASCII ones: GTK
+        /// measures a tab icon in a Nerd-Font/codicon family while
+        /// `Primitive::layout` measures it through `FontRole::Chrome`, so
+        /// only a glyph both resolve in the same face reserves the same
+        /// column on both paths.
+        fn icons(self) -> Vec<Option<TabIcon>> {
+            match self {
+                Case::Icons => vec![
+                    TabIcon::codicon("file-code", Color::rgb(222, 165, 132)),
+                    None,
+                    TabIcon::codicon("markdown", Color::rgb(120, 170, 240)),
+                ],
+                _ => Vec::new(),
+            }
+        }
+
+        fn descriptor(self) -> TabBar {
+            TabBar {
+                id: WidgetId::new("tabs:gtk-parity"),
+                tabs: tabs(),
+                chrome: self.chrome(),
+                icons: self.icons(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn tab_ranges(layout: &TabBarLayout, tab_count: usize) -> Vec<(f32, f32)> {
+        let mut ranges = vec![(0.0, 0.0); tab_count];
+        for vt in &layout.visible_tabs {
+            ranges[vt.tab_idx] = (vt.bounds.x, vt.bounds.x + vt.bounds.width);
+        }
+        ranges
+    }
+
+    struct SeamApp {
+        case: Case,
+        ranges: RefCell<Vec<(f32, f32)>>,
+    }
+
+    impl AppLogic for SeamApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            // `Primitive::layout` reserves `pixel::TAB_PAD` per side,
+            // since `LayoutCtx` carries no style token. Hold the
+            // backend's own token at the same value so a case-to-case
+            // comparison is about the chrome and icon fields rather than
+            // that difference.
+            backend.set_style(Style::default().with_tab_padding_x(TAB_PAD));
+            let layout = backend.draw_primitive(BAR, &self.case.descriptor()).layout;
+            *self.ranges.borrow_mut() = tab_ranges(&layout, LABELS.len());
+        }
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            Reaction::Continue
+        }
+    }
+
+    /// The rasterised surface, the Pango runs it painted, and the hit
+    /// ranges the seam resolved for `case`.
+    fn paint(case: Case) -> (Vec<u8>, Vec<String>, Vec<(f32, f32)>) {
+        let mut driver = GtkDriver::new(
+            SeamApp {
+                case,
+                ranges: RefCell::new(Vec::new()),
+            },
+            BAR.width as i32,
+            60,
+        );
+        driver.render();
+        let texts: Vec<String> = driver
+            .painted_texts()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let ranges = driver.app().ranges.borrow().clone();
+        let pixels = driver.screen();
+        (pixels, texts, ranges)
+    }
+
+    /// The baseline every case shares: the field has to actually change
+    /// what GTK rasterises, relative to a bar with neither chrome nor
+    /// icons, and every tab still has to resolve a non-empty hit range.
+    fn assert_field_changes_the_raster(case: Case) {
+        let (case_pixels, _, case_ranges) = paint(case);
+        let (plain_pixels, _, _) = paint(Case::Plain);
+        assert_ne!(
+            case_pixels, plain_pixels,
+            "{case:?}: the descriptor fields should change what GTK rasterises"
+        );
+        assert!(
+            case_ranges.iter().all(|(lo, hi)| hi > lo),
+            "{case:?}: every tab should have a non-empty hit range: {case_ranges:?}"
+        );
+    }
+
+    #[test]
+    fn focused_frame_chrome_reaches_the_gtk_raster_through_the_seam() {
+        assert_field_changes_the_raster(Case::FocusedFrame);
+        let (_, texts, _) = paint(Case::FocusedFrame);
+        assert!(
+            texts.iter().any(|t| t == "[") && texts.iter().any(|t| t == "]"),
+            "bracket framing should reach the painted runs: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn icon_bar_reaches_the_gtk_raster_through_the_seam() {
+        assert_field_changes_the_raster(Case::Icons);
+        let (_, texts, icon_ranges) = paint(Case::Icons);
+        let (_, _, plain_ranges) = paint(Case::Plain);
+        let expected: Vec<String> = Case::Icons
+            .icons()
+            .into_iter()
+            .flatten()
+            .map(|icon| icon.glyph)
+            .collect();
+        assert!(
+            expected
+                .iter()
+                .all(|glyph| texts.iter().any(|run| run == glyph)),
+            "the descriptor's icon glyphs {expected:?} should reach the painted runs: {texts:?}"
+        );
+        let width = |r: (f32, f32)| r.1 - r.0;
+        assert!(
+            width(icon_ranges[0]) > width(plain_ranges[0]),
+            "an icon should widen its own tab: {icon_ranges:?} vs {plain_ranges:?}"
+        );
+    }
 }

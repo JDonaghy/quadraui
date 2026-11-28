@@ -7,14 +7,30 @@
 //! through `TextEditor::apply(EditOp)`, never hand-rolled
 //! insert/backspace/cursor logic.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, EditOp, InteractionState, MouseButton, Reaction, Rect, StatusBar,
-    StatusBarSegment, TextEditor, TextInput, TextInputHit, UiEvent, WidgetId,
+    Backend, BackendCaps, Color, EditOp, MouseButton, Reaction, Rect, StatusBar, StatusBarSegment,
+    Style, TextEditor, TextInput, TextInputHit, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("text_input.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct TextInputDemo {
@@ -76,12 +92,12 @@ impl TextInputDemo {
     }
 
     fn input_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0))
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -107,14 +123,10 @@ impl Demo for TextInputDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let input_rect = Self::input_rect(area, backend);
-        backend.draw_text_input(input_rect, self.editor(variant));
+        backend.draw_dyn(input_rect, &self.editor(variant).input, &());
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(variant),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(variant), &());
     }
 
     fn handle(
@@ -132,7 +144,7 @@ impl Demo for TextInputDemo {
                 ..
             } => {
                 let rect = Self::input_rect(area, backend);
-                let layout = backend.text_input_layout(rect, &self.inputs[idx]);
+                let layout = backend.layout_primitive(rect, &self.inputs[idx].input);
                 let op = match layout.hit_test(position.x, position.y) {
                     TextInputHit::Line { line_idx } => EditOp::SetCursor {
                         line: line_idx,

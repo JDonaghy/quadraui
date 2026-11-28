@@ -36,7 +36,7 @@
 // `Tabs`/`Tree`/`Table`, which already took an array on both sides.
 //
 // **Callbacks.** `Button("Save", {onClick: self.save})`, `Tree(rows,
-// {onRowClick: self.select, onActivate: self.open})` -- each node's own
+// {onSelect: self.select, onActivate: self.open})` -- each node's own
 // constructor documents which raw `UiEvent` shape each `on*` option
 // answers (a tree row click, a double-click, …). `App` rebuilds an
 // id -> callback registry on every render and dispatches a later event by
@@ -79,38 +79,47 @@
 // a JS view must call *through* the preserved object or the module
 // exports (`{view: () => myApp.view()}`) rather than capture a function.
 //
-// **Testing.** `require("../testing.ts").harness(app)` wraps an `App` for
+// **Testing.** `require("@quadraui/node/testing").harness(app)` wraps an `App` for
 // a test that queries by widget id/role/text, synthesises the clicks and
 // keys a user performs, and asserts on the rendered frame -- without a
 // test ever spelling out a wire event or a coordinate. See that module's
 // own doc; it mirrors `quadraui.testing` the same way this file mirrors
 // `quadraui.app`.
-//
-// Runtime exports go through `exports.X = ...` rather than `export`, the
-// same reason `../index.ts`'s own header comment gives.
 
-const nodes = require("./nodes.ts");
-const { Component } = require("./component.ts");
-const { App, keyName } = require("./runtime.ts");
+export { App, WIRE_VERSION, keyName } from "./runtime";
+export { Component } from "./component";
+export { defineWidget } from "./widget";
+export {
+  Split,
+  Column,
+  Row,
+  SidebarPanel,
+  Scroll,
+  Tab,
+  Tabs,
+  Tree,
+  Table,
+  List,
+  StatusBar,
+  TextDisplay,
+  Text,
+  Button,
+  Toolbar,
+  Form,
+  TextInputField,
+  DropdownField,
+  ToggleField,
+  SliderField,
+  PasswordField,
+  TextAreaField,
+  Checkbox,
+  Slider,
+  Select,
+  Password,
+  TextArea,
+} from "./nodes";
 
-exports.App = App;
-exports.keyName = keyName;
-exports.Component = Component;
-exports.Split = nodes.Split;
-exports.Column = nodes.Column;
-exports.Row = nodes.Row;
-exports.SidebarPanel = nodes.SidebarPanel;
-exports.Scroll = nodes.Scroll;
-exports.Tab = nodes.Tab;
-exports.Tabs = nodes.Tabs;
-exports.Tree = nodes.Tree;
-exports.Table = nodes.Table;
-exports.StatusBar = nodes.StatusBar;
-exports.TextDisplay = nodes.TextDisplay;
-exports.Button = nodes.Button;
-exports.Toolbar = nodes.Toolbar;
-
-export type { Node, Renderable, ComponentLike } from "./nodes";
+export type { Node, Renderable, ComponentLike, LayoutOptions, SizeSpec } from "./nodes";
 export type {
   SplitOptions,
   ColumnOptions,
@@ -121,10 +130,37 @@ export type {
   TabsOptions,
   TreeOptions,
   TableOptions,
+  ListOptions,
   StatusBarOptions,
   TextDisplayOptions,
   ButtonOptions,
   ToolbarOptions,
+  FormFieldSpec,
+  FormFieldCommonOptions,
+  FormOptions,
+  TextInputFieldOptions,
+  DropdownFieldOptions,
+  ToggleFieldOptions,
+  SliderFieldOptions,
+  PasswordFieldOptions,
+  TextAreaFieldOptions,
+  CheckboxOptions,
+  SliderOptions,
+  SelectOptions,
+  PasswordOptions,
+  TextAreaOptions,
 } from "./nodes";
 export type { ComponentState } from "./component";
 export type { AppOptions, HotReloadOptions } from "./runtime";
+export type {
+  WidgetA11yNode,
+  WidgetConstraints,
+  WidgetEvent,
+  WidgetFrameworkOptions,
+  WidgetLayoutCtx,
+  WidgetOptions,
+  WidgetPaint,
+  WidgetRect,
+  WidgetSize,
+  WidgetSpec,
+} from "./widget";

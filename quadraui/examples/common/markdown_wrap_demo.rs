@@ -89,6 +89,7 @@ impl Default for MarkdownWrapDemo {
 impl AppLogic for MarkdownWrapDemo {
     type AreaId = ();
 
+    #[allow(deprecated)]
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let theme = quadraui::Theme::default();
         let width = Self::content_cols(backend);
@@ -117,15 +118,23 @@ impl AppLogic for MarkdownWrapDemo {
             items,
             selected_idx: self.selected_idx.min(n.saturating_sub(1)),
             scroll_offset: self.scroll_offset,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: true,
+            striped: false,
         };
 
         let vp = backend.viewport();
-        backend.draw_list(quadraui::Rect::new(0.0, 0.0, vp.width, vp.height), &list);
+        let _ = quadraui::DrawsPrimitives::draw_dyn(
+            backend,
+            quadraui::Rect::new(0.0, 0.0, vp.width, vp.height),
+            &list,
+            &(),
+        );
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {

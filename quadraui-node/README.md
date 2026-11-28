@@ -7,8 +7,69 @@ descriptors and drive them headlessly, or take over a real terminal/native
 window with them.
 
 ```ts
-const { QuiApp } = require("@quadraui/node");
+import { QuiApp } from "@quadraui/node";
 ```
+
+See *Install* below for how to get `@quadraui/node` itself.
+
+## Install
+
+```bash
+npm install @quadraui/node
+```
+
+`npm install` pulls in a prebuilt native addon for the installing machine's
+platform as an optional dependency — see *Prebuilt binaries* below for which
+platforms have one, and what happens on a platform that doesn't.
+
+### From source
+
+A platform with no prebuilt binary (Linux arm64, musl, macOS x86_64, Windows
+arm64, …), or a local change to the Rust side of this package, needs a
+build from source instead of `npm install @quadraui/node`:
+
+```bash
+git clone https://github.com/JDonaghy/quadraui.git
+cd quadraui/quadraui-node
+npm install   # pulls this package's own devDependencies, not @quadraui/node itself
+npm run build # napi build --platform --release — compiles the Rust addon for this machine
+```
+
+`npm run build` needs a Rust toolchain (`cargo`/`rustc`, usually installed
+via `rustup`) on `PATH`; everything else it needs (`@napi-rs/cli`,
+`typescript`, …) comes from `npm install`. Use `npm run build:debug`
+instead for a faster, unoptimized build while iterating locally.
+
+## Run
+
+The examples live in this repo's `examples/` directory, which is not part of
+the published npm package — running them means a clone of the repo, built
+from source as above (`### From source`), not a plain `npm install
+@quadraui/node` into your own project.
+
+Every `.ts` file directly under `examples/` runs on its own once
+`npm run build` has built the native addon and `npm run build:dist` has
+compiled the package:
+
+```bash
+node examples/appshell_demo.ts
+node examples/file_manager_app.ts
+node examples/sample_app.ts
+```
+
+(`examples/file_manager_app_jsx.tsx` is the one exception — Node doesn't
+type-strip `.tsx`, so it needs a transform first; see *JSX* below.
+`examples/hot_reload/notes_view.ts` is a module another example requires,
+not a runnable demo on its own.)
+
+Running directly relies on Node's own native TypeScript support (type
+stripping — no `ts-node`/`tsx`/`esbuild-register` needed) and on the
+compiled `dist/`; see *TypeScript, `require` and `import`* below.
+
+`npm test` runs this package's own `node --test` suite
+(`tests/*.test.ts`), and `npm run typecheck:examples` type-checks every
+`.ts` example with `tsc --strict` without running any of them (the `.tsx`
+example is covered separately by `npm run typecheck:jsx`; see *JSX* below).
 
 ## Version compatibility
 
@@ -16,9 +77,8 @@ This package's minor version always equals the `quadraui` Rust crate's own
 minor version; the patch component moves independently in either direction
 (see
 [`BINDING_VERSION_POLICY.md`](https://github.com/JDonaghy/quadraui/blob/main/quadraui/docs/decisions/BINDING_VERSION_POLICY.md)).
-`@quadraui/node` is not yet published to npm (tracked by #2239) — this
-package stays `"private": true` until then — but its `package.json`
-`"version"` field already follows this table:
+A released `quadraui` version is always `npm install`-able as the matching
+`@quadraui/node` minor:
 
 | `quadraui` (Rust crate) | `@quadraui/node` |
 |---|---|
@@ -28,17 +88,64 @@ For example, both `quadraui` crate `0.10.1` and `0.10.3` pair with any
 `@quadraui/node` `0.10.x` version; a crate `0.11.0` needs a `0.11.x`
 `package.json` bump, not `0.10.x`.
 
+## Prebuilt binaries
+
+`npm install @quadraui/node` installs one of three prebuilt native addons as
+an optional dependency, matching the installing machine's platform:
+
+- **macOS (arm64)** — `@quadraui/node-darwin-arm64`
+- **Linux (x86_64, glibc)** — `@quadraui/node-linux-x64-gnu`
+- **Windows (x86_64)** — `@quadraui/node-win32-x64-msvc`
+
+All three are headless/TUI builds — `startNative` raises `NoNativeBackendError`
+rather than opening a real window on any of them, the same as building from
+source with no native-window feature enabled. A different platform (Linux
+arm64, musl, macOS x86_64, Windows arm64, etc.) has no prebuilt binary;
+`npm install` still succeeds
+there (optional dependencies that don't match the install platform are
+silently skipped) but the generated loader then fails at runtime with
+"Failed to load native binding" — see *Install > From source* above.
+
+## TypeScript, `require` and `import`
+
+Every entry point — `@quadraui/node`, `@quadraui/node/app`,
+`@quadraui/node/testing`, `@quadraui/node/jsx-runtime` and
+`@quadraui/node/jsx-dev-runtime` — is compiled CommonJS in `dist/` with a
+generated `.d.ts` beside it, so `require(...)` and `import ... from ...` both
+work from `node_modules`, and TypeScript sees the real types:
+
+```ts
+import { App, Button } from "@quadraui/node/app";
+import { harness } from "@quadraui/node/testing";
+```
+
+TypeScript reads the package's `exports` map only with `"module"` set to
+`"node16"`, `"nodenext"` or `"bundler"`; the legacy `"node"` resolution
+reports `TS2307` for every subpath.
+
+In this repo, the examples and tests are `.ts` files Node runs directly
+(type stripping), and they import the package by its own name, so they run
+against `dist/`. `npm test` rebuilds `dist/` first; after editing anything
+under `js/` before running an example, run `npm run build:dist`.
+`scripts/pack_smoke.ts` (`npm run smoke:pack`) packs the root and platform
+packages, installs them into a clean project and runs the hero counter
+from there, the same check CI runs before a release.
+
 ## Building and testing an app
 
-`@quadraui/node/app` (`js/app/`) is a thin layer over `QuiApp`: a `view()`
-returning typed node trees (`Split`, `Tree`, `Button`, ...), `on*` callbacks
-on those nodes instead of one app-wide event switch, `Component` for
+`@quadraui/node/app` is a thin layer over `QuiApp`: a `view()`
+returning typed node trees (`Split`, `Tree`, `List`, `Form`, `Button`, ...),
+`on*` callbacks on those nodes instead of one app-wide event switch,
+`App.confirm`/`App.alert` for an in-canvas dialog that resolves a promise
+instead of a hand-written `MessageDialogResolved` branch, `Component` for
 reusable view + local state, and `App.enableHotReload(...)` to pick up
 edits to your view code while the app runs, keeping the state you built up.
-See `js/app/index.ts`'s own module doc for the full contract, and
-`examples/file_manager_app.ts` for a worked example.
+See `js/app/index.ts`'s own module doc for the full contract,
+`examples/sample_app.ts` for the smallest list + detail form + confirm
+dialog + status bar app that uses all of those, and
+`examples/file_manager_app.ts` for a larger worked example.
 
-`js/testing.ts` is the harness you write that app's own tests against — it
+`@quadraui/node/testing` is the harness you write that app's own tests against — it
 queries the frame the app actually rendered and synthesises the gestures a
 user performs, so a test never spells out a wire event or a coordinate.
 
@@ -88,17 +195,6 @@ esbuild.build({
 
 Bun picks up `tsconfig.json`'s `jsx`/`jsxImportSource` automatically; no
 separate Bun-specific configuration is needed.
-
-**Bundling (not just transforming) with esbuild**: esbuild's own
-module-type inference mishandles `js/app/nodes.ts` once it sees a sibling
-`export interface` in that file — it infers the whole module is ESM and
-emits a namespace with no callable values, so a *bundled* esbuild build
-hits `nodeConstructors.Split is not a function` at runtime even though the
-JSX itself transforms cleanly. This is a property of `js/app/nodes.ts`'s
-own `exports.X = ...` convention, not of the JSX runtime; it only shows up
-once esbuild inlines that file instead of leaving it to `require` at
-runtime. Transform-only (`esbuild.transformSync`/`.transform`, or a build
-with `js/app/*` left external) avoids it.
 
 ### Intrinsic elements vs. components
 

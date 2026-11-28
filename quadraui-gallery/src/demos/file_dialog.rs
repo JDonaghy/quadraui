@@ -4,11 +4,11 @@
 //! Exercises `PlatformServices::show_file_open_dialog` /
 //! `show_file_save_dialog` / `show_folder_open_dialog` — the *native*
 //! dialog layer, distinct from the gallery's own "File Picker" demo
-//! (`Content` group), which drives `FilePickerController` /
-//! `FolderPickerController` directly as an always-in-canvas widget. This
+//! (`Content` group), which drives `FilePicker` /
+//! `FolderPicker` directly as an always-in-canvas widget. This
 //! demo instead shows the one call an app makes and lets each backend
 //! supply its own answer: a real native `gtk4::FileDialog` on GTK, and a
-//! real in-canvas `FilePickerController` / `FolderPickerController` driven
+//! real in-canvas `FilePicker` / `FolderPicker` driven
 //! through a nested draw-and-read loop on TUI — same call either way (see
 //! [`Self::caps_note`]).
 //!
@@ -21,17 +21,33 @@
 //! itself (see [`build_demo_tree`]), so the listing is a fixed set of
 //! names on every machine and every checkout.
 
+use quadraui::DrawsPrimitives;
 use std::path::PathBuf;
 
 use quadraui::{
-    Backend, BackendCaps, Color, FileDialogOptions, InteractionState, Key, Reaction, Rect,
-    StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, BackendCaps, Color, FileDialogOptions, Key, Reaction, Rect, StatusBar,
+    StatusBarSegment, Style, UiEvent, WidgetId,
 };
 use tempfile::TempDir;
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("file_dialog.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 /// Materialise a small, fixed directory tree for the native dialogs to
@@ -177,13 +193,9 @@ impl Demo for FileDialogDemo {
     }
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         let status_rect = Rect::new(area.x, area.y + area.height - lh, area.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(variant),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(variant), &());
     }
 
     fn handle(
@@ -248,13 +260,13 @@ impl Demo for FileDialogDemo {
             0 | 1 if !caps.file_dialogs => Some(
                 "This backend has no native file-picker facility (BackendCaps::file_dialogs is \
                  false) — open/save still resolve a real path through an in-canvas \
-                 FilePickerController driven by a nested draw-and-read loop."
+                 FilePicker driven by a nested draw-and-read loop."
                     .into(),
             ),
             2 if !caps.folder_dialogs => Some(
                 "This backend has no native folder-picker facility (BackendCaps::folder_dialogs \
                  is false) — the folder dialog still resolves a real path through an in-canvas \
-                 FolderPickerController driven by a nested draw-and-read loop."
+                 FolderPicker driven by a nested draw-and-read loop."
                     .into(),
             ),
             _ => None,

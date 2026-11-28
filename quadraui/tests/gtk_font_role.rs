@@ -4,8 +4,8 @@
 //!
 //! On GTK, `GtkBackend`'s own `PaintSurface` implementation is the
 //! default surface every non-editor-class primitive paints through —
-//! Form, Palette, TextInput, Completions, Panel and Toast among them.
-//! This file paints each of those six primitives twice, with the
+//! Form, Palette, TextInput, Completions and Toast among them.
+//! This file paints each of those five primitives twice, with the
 //! chrome/editor font sizes swapped between runs, and asserts the
 //! painted text run tracks the chrome font's size every time, proving
 //! the primitive paints in [`quadraui::FontRole::Chrome`] regardless of
@@ -14,8 +14,7 @@
 //! its test would have gone, just above `draw_form_paints_in_chrome_font`
 //! below.
 //!
-//! `Spinner`, `Tooltip`, the settings header/search box
-//! (`Backend::draw_settings_chrome`) and `MessageList` paint through a
+//! `Spinner`, `Tooltip` and `MessageList` paint through a
 //! different seam — each has its own `(cr, pango_layout)` call site in
 //! `GtkBackend` rather than going through `PaintSurface` — but the same
 //! chrome-by-default policy applies to all four (none is editor-class),
@@ -31,7 +30,7 @@
 //! `DiffView` each paint through `EditorSurface` instead (the dedicated
 //! adapter that opts them back into the editor font), so
 //! `draw_text_display_paints_in_editor_font`,
-//! `draw_terminal_paints_in_editor_font` and
+//! `terminal_paints_in_editor_font` and
 //! `draw_diff_view_paints_in_editor_font` run the same paired-run probe
 //! with the assertion flipped, proving each call site tracks the
 //! *editor* font's size regardless of what chrome is set to.
@@ -55,12 +54,12 @@
 //! scope. A primitive is intentionally absent from this file if it is
 //! editor-class (paints in the editor font on purpose —
 //! `crate::font_role::EditorClassPrimitive::ALL`) or if it paints no
-//! text of its own (`draw_split`, `draw_split_tree`, `draw_scrollbar`,
-//! `draw_drop_overlay`).
+//! text of its own (`Split`, `SplitTree`, `Scrollbar`).
 
 #![cfg(feature = "gtk")]
 
 use quadraui::gtk::testing::GtkDriver;
+use quadraui::DrawsPrimitives;
 use quadraui::{
     AppLogic, Backend, Color, CompletionItem, CompletionItemMeasure, CompletionKind, Completions,
     Decoration, DiffEditability, DiffHunk, DiffMode, DiffPane, DiffRow, DiffRowKind, DiffView,
@@ -69,10 +68,6 @@ use quadraui::{
     TextDisplayLine, TextInput, Toast, ToastCorner, ToastOverlay, ToastSeverity, Tooltip,
     TooltipMeasure, UiEvent, WidgetId,
 };
-// `Panel` is `#[deprecated]`; imported separately so the allow stays
-// scoped to the one chrome-font paint case below.
-#[allow(deprecated)]
-use quadraui::Panel;
 
 const W: i32 = 640;
 const H: i32 = 400;
@@ -236,13 +231,14 @@ fn draw_text_display_paints_in_editor_font() {
                 timestamp: None,
             }],
             scroll_offset: 0,
+            items_window: None,
             auto_scroll: true,
             max_lines: 0,
             has_focus: false,
             title: None,
             show_scrollbar: false,
         };
-        b.draw_text_display(area, &td);
+        b.draw_dyn(area, &td, &());
     });
 }
 
@@ -251,9 +247,9 @@ fn draw_text_display_paints_in_editor_font() {
 /// defaults to chrome. One run per cell, so the needle is one glyph —
 /// see this file's module doc.
 #[test]
-fn draw_terminal_paints_in_editor_font() {
+fn terminal_paints_in_editor_font() {
     const CELL: &str = "Z";
-    assert_run_paints_in_editor_font("draw_terminal", CELL, |b, area| {
+    assert_run_paints_in_editor_font("Terminal", CELL, |b, area| {
         let mut term = Terminal::default();
         term.id = id("terminal");
         term.cells = vec![vec![TerminalCell {
@@ -271,7 +267,7 @@ fn draw_terminal_paints_in_editor_font() {
             is_find_match: false,
             is_find_active: false,
         }]];
-        b.draw_terminal(area, &term);
+        quadraui::DrawsPrimitives::draw_primitive(b, area, &term);
     });
 }
 
@@ -280,7 +276,7 @@ fn draw_terminal_paints_in_editor_font() {
 /// stop lining up with the editor the diff was opened from.
 #[test]
 fn draw_diff_view_paints_in_editor_font() {
-    assert_paints_in_editor_font("draw_diff_view", |b, area| {
+    assert_paints_in_editor_font("DiffView", |b, area| {
         let view = DiffView {
             id: id("diff-view"),
             left: LABEL.to_string(),
@@ -302,21 +298,13 @@ fn draw_diff_view_paints_in_editor_font() {
             focused_pane: DiffPane::Left,
             has_focus: false,
         };
-        let _ = b.draw_diff_view(area, &view);
+        let _ = b.draw_primitive(area, &view);
     });
 }
 
-// `draw_data_table` is deliberately absent from this file: the bounds
-// `draw_data_table` records into `painted_text` (what `find_bounds`
-// reads) are derived from `DataTableLayout`'s declarative column
-// geometry, not re-measured Pango glyph extent (see
-// `GtkBackend::draw_data_table`'s own doc comment on that recording),
-// so a `find_bounds`-width probe can't tell which font shaped a cell's
-// glyphs — both runs report the same column width regardless of font
-// size. `gtk_backend_draw_data_table_uses_ui_font_not_editor_font` in
-// `src/gtk/backend.rs`'s own test module covers this primitive instead,
-// with a pixel-ink scan as the oracle — the same shape
-// `gtk_backend_draw_tree_uses_ui_font_not_editor_font` already uses.
+// `DataTable` is covered by `gtk_data_table_uses_ui_font_not_editor_font`
+// in `src/gtk/backend.rs`'s own test module, with a pixel-ink scan as the
+// oracle.
 
 #[test]
 fn draw_form_paints_in_chrome_font() {
@@ -350,7 +338,7 @@ fn draw_form_paints_in_chrome_font() {
             min_control_width: None,
             spacing: Default::default(),
         };
-        b.draw_form(area, &form);
+        quadraui::DrawsPrimitives::draw_dyn(b, area, &form, &());
     });
 }
 
@@ -370,22 +358,7 @@ fn draw_toast_overlay_paints_in_chrome_font() {
             }],
             focus: None,
         };
-        let _ = b.draw_toast_overlay(area, &stack);
-    });
-}
-
-#[test]
-#[allow(deprecated)] // constructs the deprecated `Panel`
-fn draw_panel_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_panel", |b, area| {
-        let panel = Panel {
-            id: id("panel"),
-            title: Some(StyledText::plain(LABEL)),
-            actions: vec![],
-            accent: None,
-            collapsed: false,
-        };
-        let _ = b.draw_panel(area, &panel);
+        b.draw_dyn(area, &stack, &());
     });
 }
 
@@ -404,7 +377,7 @@ fn draw_palette_paints_in_chrome_font() {
             expandable: false,
             expanded: false,
         }];
-        b.draw_palette(area, &palette);
+        quadraui::DrawsPrimitives::draw_dyn(b, area, &palette, &());
     });
 }
 
@@ -415,7 +388,7 @@ fn draw_palette_paints_in_chrome_font() {
 fn draw_text_input_paints_in_chrome_font() {
     assert_paints_in_chrome_font("draw_text_input", |b, area| {
         let ti = TextInput::new(id("text-input")).with_lines(vec![LABEL.to_string()]);
-        let _ = b.draw_text_input(area, &ti);
+        b.draw_dyn(area, &ti, &());
     });
 }
 
@@ -444,24 +417,22 @@ fn draw_completions_paints_in_chrome_font() {
             area.height.min(200.0),
             |_| CompletionItemMeasure::new(PINNED_LINE_HEIGHT),
         );
-        b.draw_completions(&completions, &layout);
+        b.draw_dyn(layout.bounds, &completions, &());
     });
 }
 
 /// `Spinner`'s label (e.g. "Indexing…") is chrome — a status indicator,
-/// not editor content. Its GTK call site (`GtkBackend::draw_spinner`)
-/// paints through its own `(cr, pango_layout)` pair rather than
-/// `PaintSurface`.
+/// not editor content.
 #[test]
-fn draw_spinner_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_spinner", |b, area| {
+fn spinner_paints_in_chrome_font() {
+    assert_paints_in_chrome_font("draw_dyn(Spinner)", |b, area| {
         let spinner = Spinner {
             id: id("spinner"),
             label: LABEL.to_string(),
             frame_idx: 0,
             accent: None,
         };
-        let _ = b.draw_spinner(area, &spinner);
+        let _ = quadraui::DrawsPrimitives::draw_dyn(b, area, &spinner, &());
     });
 }
 
@@ -478,6 +449,7 @@ fn draw_tooltip_paints_in_chrome_font() {
             placement: Default::default(),
             bg: None,
             fg: None,
+            chrome: Default::default(),
         };
         let layout = tooltip.layout(
             Rect::new(area.x, area.y, 10.0, 10.0),
@@ -489,35 +461,73 @@ fn draw_tooltip_paints_in_chrome_font() {
             TooltipMeasure::new(160.0, PINNED_LINE_HEIGHT + 20.0),
             4.0,
         );
-        b.draw_tooltip(&tooltip, &layout);
-    });
-}
-
-/// The settings panel header/search box is chrome — unambiguously host
-/// UI, not editor content. Its GTK call site
-/// (`GtkBackend::draw_settings_chrome`) paints through its own
-/// `(cr, layout)` pair rather than `PaintSurface`.
-#[test]
-fn draw_settings_chrome_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_settings_chrome", |b, area| {
-        b.draw_settings_chrome(area, LABEL, "", "placeholder", true);
+        b.draw_dyn(layout.bounds, &tooltip, &());
     });
 }
 
 /// `MessageList` rows are chrome — a transcript panel, not editor
 /// content. Absent from both `ChromePrimitive::ALL` and
 /// `EditorClassPrimitive::ALL` in `crate::font_role`, so per that
-/// module's policy it is chrome by default. Its GTK call site
-/// (`GtkBackend::draw_message_list`) paints through its own
-/// `(cr, pango_layout)` pair rather than `PaintSurface`.
+/// module's policy it is chrome by default.
 #[test]
 fn draw_message_list_paints_in_chrome_font() {
-    assert_paints_in_chrome_font("draw_message_list", |b, area| {
+    assert_paints_in_chrome_font("MessageList", |b, area| {
         let list = MessageList {
             id: id("message-list"),
             rows: vec![MessageRow::new(LABEL, Color::rgb(220, 220, 220), 0.0)],
             scroll_top: 0,
         };
-        b.draw_message_list(area, &list);
+        b.draw_primitive(area, &list);
     });
+}
+
+/// A styled `MessageList` row with `scale` 2.0 (a markdown H1) paints its
+/// glyphs at twice the chrome font's size, so its run is wider and taller
+/// than an unscaled row of the same length.
+#[test]
+fn message_list_scaled_row_paints_larger_glyphs() {
+    let driver = GtkDriver::new(
+        PaintApp {
+            ui_font_desc: "Sans 10",
+            editor_pt: 10.0,
+            paint: |b: &mut dyn Backend, area: Rect| {
+                let list = MessageList {
+                    id: id("message-list-scale"),
+                    rows: vec![
+                        MessageRow::styled(
+                            StyledText {
+                                spans: vec![StyledSpan::plain("HEADINGX")],
+                            },
+                            Color::rgb(220, 220, 220),
+                            0.0,
+                            2.0,
+                        ),
+                        MessageRow::styled(
+                            StyledText {
+                                spans: vec![StyledSpan::plain("BODYTEXT")],
+                            },
+                            Color::rgb(220, 220, 220),
+                            0.0,
+                            1.0,
+                        ),
+                    ],
+                    scroll_top: 0,
+                };
+                b.draw_primitive(area, &list);
+            },
+        },
+        W,
+        H,
+    );
+    let heading = driver
+        .find_bounds("HEADINGX")
+        .unwrap_or_else(|| panic!("no heading run: {:?}", driver.painted_texts()));
+    let body = driver
+        .find_bounds("BODYTEXT")
+        .unwrap_or_else(|| panic!("no body run: {:?}", driver.painted_texts()));
+    assert!(
+        heading.width > body.width * 1.5 && heading.height > body.height * 1.5,
+        "a scale-2.0 row must paint larger glyphs than a scale-1.0 row: \
+         heading={heading:?}, body={body:?}"
+    );
 }

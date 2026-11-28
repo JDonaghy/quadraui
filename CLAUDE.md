@@ -9,6 +9,28 @@ quadraui is **self-contained at design time** (no primitive encodes a consumer's
 domain model) but **not at delivery time**: published consumers build against it.
 Read *Downstream consumers* before changing any `pub` item.
 
+## North star: extend, don't fork
+
+Before adding a primitive, painter, controller or layout helper, find the closest
+existing one and **build from its parts**. A widget that combines existing ones
+(a table with a tree column, a list with checkboxes) composes them: it holds the
+existing descriptor, calls its layout, and paints through its helpers. It does not
+get its own copy of them.
+
+- **If the part you need isn't callable, extracting it is in scope.** That applies
+  when it is private, inside a monolithic `paint`/`draw_*_inner` function, or tied
+  to one row type. Do it even when the file is outside your issue's `## Files`, and
+  name the extraction in your final message.
+- **Copying more than ~20 lines from another primitive or backend is a review
+  reject.** That includes "modelled on X" rewrites that reproduce X's logic.
+- **A combination widget adds nothing under `src/{tui,gtk,macos,win}`.** It
+  holds its children's descriptors and paints them through their own
+  `Primitive` painters, reading their hover through
+  `PaintEnv::child_interaction`. If a child's painter is missing a hook, add
+  the hook.
+- **If your briefing tells you to write a parallel copy**, say so in your final
+  message. Don't follow it.
+
 ## Codebase navigation — query the graph first
 
 `graphify-out/` holds a knowledge graph of this repo. For "where is this handled /
@@ -22,29 +44,63 @@ No reading chain is required at session start. The background docs (README,
 in `AGENT_REFERENCE.md`. **Exception:** read `quadraui/docs/PRIMITIVE_RULES.md`
 rule 8 before removing or renaming anything `pub`.
 
-## Cross-backend portability commitment
+## The widget contract
 
-Goal: a future agent can write a whole new backend (Windows, macOS) just by
-implementing the `Backend` trait — zero consumer-side changes, zero per-example
-rewrites. Non-negotiable:
+A widget has **one implementation**: a descriptor plus `Primitive`
+(+ `A11yPrimitive`) for layout and paint, and `Interactive` for behaviour
+(`non_interactive!` when it has none). A leaf widget lives in
+`quadraui/src/primitives/<name>.rs`; a composite built from other widgets (a
+dialog, a picker, an app shell) lives in `quadraui/src/compose/`. Backends are
+**platform services and rasterisers only**: GTK, macOS and Win implement
+`PaintSurface`, TUI implements `CellSurface`, and none of them knows any widget.
+A new backend therefore implements `Backend` (platform services) plus one of
+those two surfaces, and every widget paints on it with no further change. The
+Python/Node bindings reach the same implementation: `quadraui-binding-core`
+decodes a widget by its `widget_kinds!` kind and paints, routes and keeps its
+state through its own `Primitive`/`Interactive`, with no binding-side copy. How
+to write a widget: `quadraui/docs/PRIMITIVE_RULES.md`. Non-negotiable:
 
-1. **Every primitive MUST have a `Backend` trait method.** TUI + GTK rasterisers
-   with no trait method is a bug — add the trait method.
-2. **Apps and examples go through `AppLogic` + `quadraui::{tui,gtk}::run`.** Render
-   code is backend-generic; one `AppLogic` impl drives every backend.
-3. **Examples are paired by shape, not backend:** one `AppLogic` in
+1. **A widget never gets a `Backend` method or a per-backend file.** `layout()`
+   resolves geometry once; `paint()` draws it through `&mut dyn PaintSurface`;
+   `paint_cells()` draws it through `&mut dyn CellSurface` for TUI. Hosts reach
+   it through `DrawsPrimitives::draw_dyn` (or `Surface::Widget` in a
+   `ScreenLayout`), never a widget-named `draw_*`. `Backend` is sealed;
+   `tests/backend_method_ratchet.rs` pins it to its platform methods and
+   `tests/per_backend_file_ratchet.rs` pins each backend directory to its
+   platform modules, so neither grows for a widget.
+2. **Input routes through `FrameTree`.** An app returns its widgets from
+   `AppLogic::frame_tree`; the runtime hit-tests, focuses, and calls
+   `Interactive::handle` with a `RoutedEvent` in widget-local coordinates.
+   Persistent per-widget state is `Interactive::State`, kept by id in
+   `WidgetStateStore` and handed back at paint as `PaintEnv::widget_state`.
+   Visible state (selection, open, scroll, active tab) is a descriptor field
+   the app may control: the widget resolves it from its own `State` until
+   the app sends a changed value (`behaviour::row_window::HostLatch`), and
+   reports every move as its event. A collection too large to send whole
+   sets `items_window` and answers `UiEvent::RowsRequested`; windowing is
+   the widget's job (`Interactive::data_requested`), never the host's.
+3. **Hover and press come from `PaintEnv`** (`env.is_hovered(id)`,
+   `env.pressed_sub(id)`, …), not from descriptor fields, hover trackers, or
+   a per-widget hit map.
+4. **One layout feeds paint, routing and hit-testing.** A host that hit-tests
+   outside the runtime resolves the same layout with
+   `DrawsPrimitives::layout_primitive`, or reads the frame's painted record
+   (`primitive::painted_hit`). It never re-derives geometry.
+5. **Apps and examples go through `AppLogic` + `quadraui::{tui,gtk,macos,win}::run`**,
+   or through the `quadraui::app` layer (`View`, run with `run_tui`/`run_native`),
+   whose `Run` adapter is an `AppLogic`.
+   Render code is backend-generic; one `AppLogic` drives every backend. An
+   example with its own event loop means the trait is missing something —
+   fix the trait. Examples pair by shape: one `AppLogic` in
    `examples/common/<shape>.rs`, one ~10-line runner per backend.
-4. **Bypassing the runner is a smell** — an example with its own event loop means
-   the trait is missing something. Fix the trait, not the example.
-5. **Layout helpers go through `Backend` too**; consumer click routers stay
-   backend-agnostic.
-6. **Events are unified at `UiEvent`** before reaching `AppLogic::handle`.
+6. **Events are unified at `UiEvent`** before reaching `AppLogic::handle`; a
+   widget's `Action` becomes one through `WidgetAction::into_ui_event`.
 
 **TUI is a first-class backend.** A user-facing capability (menus, pickers,
 dialogs, buttons, text boxes, lists) must *work* on TUI, not return
 `Unsupported`/`None` — reserve that for things physically absent on a terminal
 (tray icon, dock badge, OS global shortcut). **The crate owns the degrade, in
-`compose/`, behind the same call** (pattern: `compose::FolderPickerController`).
+`compose/`, behind the same call** (pattern: `compose::FolderPicker`).
 When adding a capability, state its TUI story and ship a `tui_*` test.
 
 **One backend per issue.** A quadraui issue targets exactly one backend (`tui`, `gtk`, `macos` or `win`) and is verified only on that backend's host; the Test stage routes it there. A cross-backend feature is split into a backend-neutral seam issue (trait method, primitive, layout, with a `tui_*`/headless test) plus one issue per backend that implements it. TUI issues are verified with the headless `TuiDriver`, which runs on any host; a real-terminal check on Linux, macOS and Windows is needed only when the issue is about terminal behaviour itself. If your issue spans several backends, do the one it names (or the seam) and list the rest in your final message instead of doing them.
@@ -52,6 +108,30 @@ When adding a capability, state its TUI story and ship a `tui_*` test.
 **Clipboard events:** `UiEvent::ClipboardPaste(String)` inserts pasted text into
 the focused input; `UiEvent::TextCopied(String)` only confirms a copy happened.
 Ctrl-C copy in a new backend/primitive emits `TextCopied`, never `ClipboardPaste`.
+
+## Review gate: no new `Backend` methods, no widget duplication
+
+The adversarial reviewer reads this file. A diff that does any of the following
+gets an unconditional `request-changes` — same weight as the sealed-suite rule
+below — unless the linked issue's body carries an explicit operator-approved
+exemption:
+
+- adds a method to `trait Backend` in `quadraui/src/backend.rs`;
+- adds a non-test file under `quadraui/src/{tui,gtk,macos,win}/` that paints,
+  lays out or routes a widget, rather than a platform service (clipboard,
+  trash, secret store, dialogs, …) or a rasteriser verb;
+- adds a widget that does not implement `Primitive` + `A11yPrimitive` +
+  `Interactive` (or `non_interactive!`), or a `Surface`/`FrameZone` variant
+  for one widget instead of using `Surface::Widget`;
+- adds a second implementation of logic that already exists elsewhere —
+  navigation, scroll-into-view, hit-testing, focus, hover tracking, or
+  painting the same widget twice via two different call paths.
+
+**Reviewers: grep the diff for `fn draw_` / `fn *_layout` inside `impl Backend`
+or `trait Backend`, and for new files under the four backend directories.** A
+hit is the signal this rule exists to catch — see *The widget contract* and
+`quadraui/docs/PRIMITIVE_RULES.md`'s "Adding a widget" checklist for the path a
+new widget takes instead.
 
 ## Finish the issue — `partial` is not a scope choice
 
@@ -68,12 +148,12 @@ If the whole issue really is too big for one session, don't merge a slice. Say i
 
 ## Downstream consumers — READ BEFORE CHANGING ANY `pub` ITEM
 
-quadraui is **published on crates.io** (`quadraui/Cargo.toml` `version`, 0.1.x);
+quadraui is **published on crates.io** (`quadraui/Cargo.toml` `version`, `0.MINOR.x`);
 `release.yml` publishes when a `develop` → `main` promotion carries a version bump.
 
 | Consumer | Declaration | Breaks when |
 |---|---|---|
-| `vimcode` — `JDonaghy/vimcode` | `quadraui = { version = "0.1.x", … }` from crates.io | the next 0.1.x it `cargo update`s to — so **a breaking change in a 0.1.x release is a semver violation** |
+| `vimcode` — `JDonaghy/vimcode` | `quadraui = { version = "0.MINOR", … }` from crates.io | the next patch release it `cargo update`s to — so **a breaking change needs a minor bump; in a patch release it is a semver violation** |
 | `coord-tui` — `JDonaghy/coord-tui` | `quadraui = { git = …, rev = "<pinned sha>" }` | its next deliberate rev bump |
 
 `ci.yml`'s `downstream` job `cargo check --all-targets`s both consumers against the
@@ -88,22 +168,21 @@ three load-bearing properties** (`working-directory:` not `--manifest-path`,
    `grep -rn '<symbol>' ~/src/coord-tui/src ~/src/vimcode/src`. Zero hits and no
    in-tree use ⇒ free to remove. Any hit ⇒ breaking; rules 2–4 apply.
 2. **Prefer a non-breaking shape**, in order: a default impl on a trait consumers
-   implement (`ShellApp`, `AppLogic` — *not* `Backend`, which is in-tree-only and
-   deliberately has no defaults); `#[non_exhaustive]` on public structs/enums; a
-   new `Default` field or builder instead of a new required argument; a new
-   function alongside the old one instead of a rename.
+   implement (`ShellApp`, `AppLogic`, `Primitive`, `Interactive` — *not*
+   `Backend`, which is in-tree only); `#[non_exhaustive]` on public
+   structs/enums; a new `Default` field or builder instead of a new required
+   argument; a new function alongside the old one instead of a rename.
 
-   **Prefer descriptors with no renderer-derived state.** The declarative
-   descriptors (`primitives/*`) are built by consumers with full struct literals,
-   so a required-field add (#1451) or a field-type change (#1584) is *breaking*,
-   and it also breaks the in-repo sealed acceptance oracle — which a work leg
-   cannot edit. Breaking is allowed (consumers pin a release and adopt on their own
-   schedule), but it costs a same-PR sealed-oracle update (operator / test-author,
-   not a work leg) and a minor version bump at the develop→main promotion, enforced
-   by `cargo-semver-checks`. So default to additive: keep selection / scroll /
-   focus state the renderer derives in a controller (`compose/`), not on the
-   descriptor — selection in the app (#1451), the scroll fraction in the controller
-   (#1584) — and reserve a descriptor-shape break for when it earns those costs.
+   **Keep renderer-derived state off the descriptor.** Descriptors
+   (`primitives/*`) are built by consumers with full struct literals, so a
+   required-field add or a field-type change is *breaking*, and it also breaks
+   the in-repo sealed acceptance oracle — which a work leg cannot edit. Breaking
+   is allowed, but it costs a same-PR sealed-oracle update (operator /
+   test-author, not a work leg) and a minor version bump at the develop→main
+   promotion, enforced by `cargo-semver-checks`. So default to additive: state
+   the widget derives for itself (hover, press, a drag in progress) lives in
+   `Interactive::State` or comes from `PaintEnv`, not in a new descriptor
+   field. Descriptor fields are for state the app owns and sets.
 3. **If it must break, deprecate first — two PRs.** PR 1 adds the new shape and
    keeps the old one compiling behind `#[deprecated(since = "…", note = "use X
    instead")]` (alias / `From` / forwarding method), migrates every **in-repo**
@@ -168,8 +247,10 @@ The `--features win` lines above are a type-check on non-Windows hosts, not a te
 of Windows code. **Win-GUI milestone work runs for real on `dell64`**: build with
 `cargo xwin build` and test with `tools/win-test.sh` (playbook + traps in
 `quadraui/docs/TESTING.md` and `AGENT_REFERENCE.md`). Rasteriser issues there all
-edit `quadraui/src/win/backend.rs` — touch only the `draw_*` methods your issue
-names.
+edit `quadraui/src/win/backend.rs` — touch only the `PaintSurface` verbs
+(`surface_*`) or platform-service methods your issue names. A widget that paints
+wrong on one backend is fixed in its shared painter or in the verb, never with a
+per-backend branch.
 
 ## Code Style
 
@@ -207,9 +288,12 @@ headers`, `test(quadraui): TUI tree paint/click round-trip harness`. Scope is
   `tests/tui_example_driver.rs`: drive the real `event → handle → render` path on
   the headless backend and assert with `find()` + `screen_contains()` — **never
   hardcode coordinates** (`quadraui::tui::testing::{TuiDriver, driver_with_shell}`).
-  Primitive paint/click changes stay covered by the round-trip harness. GTK-example
-  coverage waits on `GtkDriver` — **TUI only for now**. The adversarial reviewer
-  rejects a `tui_*` example change without its driver test. Tier details:
+  A new or changed widget gets `tests/widget_contract_<name>.rs`: paint it as
+  `Surface::Widget`, route through `FrameTree`, assert the `UiEvent` the app
+  receives. GUI examples have the same harness per backend (`GtkDriver`,
+  `MacDriver`, `WinDriver` in `tests/{gtk,macos,win}_example_driver.rs`); use
+  the one for the backend your issue names. The adversarial reviewer rejects a
+  `tui_*` example or widget change without its driver test. Tier details:
   `quadraui/docs/TESTING.md`.
 
 ## Oracle acceptance suite (sealed — do not edit)

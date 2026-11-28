@@ -1,26 +1,26 @@
-//! Divider and tree-scrollbar drag state, plus the small hit-map lookups
-//! ([`find_split_layout`], [`find_data_table_layout`], [`tree_row_path`],
-//! [`tree_scroll_state`], [`tab_bar_for_right_segment`]) that arm and drive
-//! them. A binding arms [`ActiveDrag`]/[`ScrollbarDrag`]/
-//! [`DataTableColumnDrag`]/[`ScrollDrag`] on the matching `MouseDown` and
-//! clears it on the matching `MouseUp`; while armed, every `MouseMoved`
-//! becomes a synthesized `UiEvent::SplitDividerDragged`/
-//! `ScrollOffsetChanged`/`UiEvent::DataTable(.., ColumnResized)` instead of
-//! the raw move. [`scroll_view_at`]/[`scroll_scrollbar`]/
-//! [`enclosing_scroll_child`] are the `LayoutNode::Scroll` counterpart of
-//! [`tree_scroll_state`] — a generic container has no row-indexed geometry
-//! of its own, so these rebuild a [`quadraui::ScrollView`] (for the
-//! wheel/keyboard delta math) and hand back the already-painted
-//! [`quadraui::Scrollbar`] separately, rather than one combined tuple.
+//! Container drag state, plus the small hit-map lookups
+//! ([`find_split_layout`], [`find_split_tree_layout`], [`scroll_view_at`],
+//! [`scroll_scrollbar`], [`enclosing_scroll_child`]) that arm and drive
+//! them. A binding arms [`ActiveDrag`]/[`ScrollDrag`] on the matching
+//! `MouseDown` and clears it on the matching `MouseUp`; while armed, every
+//! `MouseMoved` becomes a synthesized `UiEvent::SplitDividerDragged`/
+//! `ScrollOffsetChanged` instead of the raw move. A widget's own drags (a
+//! table's column divider, a list's or tree's scrollbar thumb) are the
+//! widget's: it captures the pointer through its `Interactive::handle`.
+//! [`GestureDrag`] is a different shape entirely: a generic draggable/
+//! drop-target gesture over ANY leaf `InteractionEngine::drag_roles`
+//! marks, rather than a fixed-geometry divider/thumb — see its own doc,
+//! and [`DragGestureWireEvent`] for what it reports.
+
+use std::collections::HashMap;
 
 use quadraui::primitives::scrollbar::ThumbDrag;
 use quadraui::{
-    DataTableLayout, Point, Rect, ScrollAxis, ScrollView, Scrollbar, SplitDirection, SplitHit,
-    SplitLayout, SplitTreeLayout, TabBarHit, TreePath, WidgetId,
+    Point, ScrollAxis, ScrollView, Scrollbar, SplitHit, SplitLayout, SplitTreeLayout, WidgetId,
 };
 
-use crate::extra_paint::{extra_as, Markdown};
-use crate::hit::PaintedHit;
+use crate::hit::{hit_test_painted, HitDetail, PaintedHit};
+use crate::wire::DragRole;
 
 /// A divider drag in progress: armed by the binding's own event handler on a
 /// `MouseDown` landing on `HitDetail::SplitDivider` (a two-pane
@@ -62,60 +62,26 @@ impl ActiveDrag {
         }
     }
 
-    /// The ratio `point` (in the same absolute frame as the snapshotted
-    /// layout) implies along this divider's axis, clamped to `[0.0, 1.0]`.
-    /// For a two-pane [`ActiveDrag::Split`], falls back to the divider's
-    /// own already-resolved ratio when it has no room to drag in (e.g. a
-    /// pane collapsed to zero by its own `first_min`/`second_min`), rather
-    /// than dividing by zero. For an [`ActiveDrag::SplitTree`], returns
-    /// `None` instead — a `SplitTreeDivider` carries no equivalent
-    /// already-resolved ratio to fall back to, so the caller leaves the
-    /// drag a no-op for that move rather than dividing by zero or
-    /// snapping to a magic ratio. Also returns `None` when `split_index`
-    /// names a divider the snapshotted layout no longer has — unreachable
-    /// today, since the index came from a hit test on this same snapshot.
+    /// The ratio that puts the dragged divider's leading edge at `point`
+    /// (same absolute frame as the snapshotted layout), clamped to
+    /// `[0.0, 1.0]` — [`SplitLayout::ratio_at`] /
+    /// [`quadraui::SplitTreeDivider::ratio_at`], the exact inverse of the
+    /// layout the divider was painted from. A two-pane split with no room
+    /// to drag in keeps its resolved ratio; a tree divider with none (or
+    /// one the snapshot no longer has) answers `None`, and the caller
+    /// leaves that move a no-op.
     pub fn ratio_at(&self, point: Point) -> Option<f32> {
         match self {
-            ActiveDrag::Split { layout, .. } => {
-                let divider = layout.divider_bounds;
-                let bounds = layout.bounds;
-                let vertical_divider = divider.width < divider.height;
-                let (total, offset, divider_thickness) = if vertical_divider {
-                    (bounds.width, point.x - bounds.x, divider.width)
-                } else {
-                    (bounds.height, point.y - bounds.y, divider.height)
-                };
-                let available = (total - divider_thickness).max(0.0);
-                if available <= 0.0 {
-                    return Some(layout.resolved_ratio);
-                }
-                Some((offset / available).clamp(0.0, 1.0))
-            }
+            ActiveDrag::Split { layout, .. } => Some(layout.ratio_at(point)),
             ActiveDrag::SplitTree {
                 layout,
                 split_index,
                 ..
-            } => {
-                let divider = layout
-                    .dividers
-                    .iter()
-                    .find(|d| d.split_index == *split_index)?;
-                if divider.axis_size <= 0.0 {
-                    return None;
-                }
-                let axis_point = match divider.direction {
-                    SplitDirection::Horizontal => point.x,
-                    SplitDirection::Vertical => point.y,
-                };
-                // Matches `dispatch_mouse_moved`'s own `DragTarget::SplitDivider`
-                // conversion (`quadraui/src/dispatch.rs`): divide the cursor's
-                // offset from the divider's axis start by the FULL parent
-                // span, not the span minus the divider's own thickness — so
-                // the same physical drag yields the same ratio through this
-                // binding as through a Rust app driving the primitive
-                // directly.
-                Some(((axis_point - divider.axis_start) / divider.axis_size).clamp(0.0, 1.0))
-            }
+            } => layout
+                .dividers
+                .iter()
+                .find(|d| d.split_index == *split_index)?
+                .ratio_at(point),
         }
     }
 }
@@ -153,161 +119,9 @@ pub fn find_split_tree_layout(hit_map: &[PaintedHit], id: WidgetId) -> Option<Sp
     })
 }
 
-/// A column-resize drag in progress: armed by the binding's own event
-/// handler on a `MouseDown` landing on `HitDetail::DataTableHeaderDivider`,
-/// and cleared on the matching `MouseUp` — mirrors [`ActiveDrag`]'s divider
-/// bookkeeping. `area`/`layout` are the `DataTable`'s own paint geometry as
-/// painted the frame the drag started, snapshotted (rather than re-read each
-/// move) for the same reason `ActiveDrag::layout` is: a drag stays anchored
-/// to the geometry the user actually grabbed even if a handler-driven
-/// re-render shifts the divider under the cursor mid-drag. `col` is the
-/// column to the LEFT of the dragged divider, per
-/// [`quadraui::DataTableHit::HeaderDivider`].
-pub struct DataTableColumnDrag {
-    pub widget: WidgetId,
-    pub col: usize,
-    pub area: Rect,
-    pub layout: DataTableLayout,
-}
-
-impl DataTableColumnDrag {
-    /// Floor a dragged column is clamped to, so a drag can never collapse it
-    /// (or, by underflow, the divider past it) to nothing.
-    const MIN_WIDTH: f32 = 4.0;
-
-    /// The width `col` should resize to for a pointer now at `point` (same
-    /// absolute frame as `area`), per the "`App should update
-    /// column_overrides[col]`" contract [`quadraui::DataTableEvent::ColumnResized`]
-    /// documents — a single column's width, not the paired
-    /// last-column-absorbs model [`DataTableLayout::drag_divider`] computes
-    /// for a Rust app driving the primitive directly.
-    pub fn width_at(&self, point: Point) -> f32 {
-        let local_x = point.x - self.area.x;
-        let content_x = (local_x - self.layout.inset_x) + self.layout.h_scroll;
-        let col_x = self.layout.columns[self.col].x;
-        (content_x - col_x).max(Self::MIN_WIDTH)
-    }
-}
-
-/// Re-finds the `(area, layout)` of the `DataTable` hit painted under id
-/// `id` this frame, so a `MouseDown` landing on
-/// `HitDetail::DataTableHeaderDivider` can snapshot it into a
-/// [`DataTableColumnDrag`].
-pub fn find_data_table_layout(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(Rect, DataTableLayout)> {
-    hit_map.iter().find_map(|hit| match hit {
-        PaintedHit::DataTable {
-            id: hit_id,
-            area,
-            layout,
-            ..
-        } if *hit_id == id => Some((*area, layout.clone())),
-        _ => None,
-    })
-}
-
-/// The [`TreePath`] of the row at visual index `row` within the `Tree` hit
-/// painted under id `id` this frame, or `None` if that tree isn't in the
-/// current hit map (e.g. the frame that produced this hit test is stale).
-pub fn tree_row_path(hit_map: &[PaintedHit], id: WidgetId, row: usize) -> Option<TreePath> {
-    hit_map.iter().find_map(|hit| match hit {
-        PaintedHit::Tree {
-            id: hit_id,
-            row_paths,
-            ..
-        } if *hit_id == id => row_paths.get(row).cloned(),
-        _ => None,
-    })
-}
-
-/// A tree scrollbar thumb drag in progress: armed by the binding's own event handler
-/// on a `MouseDown` landing on `HitDetail::TreeScrollbarThumb`, and cleared
-/// on the matching `MouseUp` — mirrors [`ActiveDrag`]'s divider-drag
-/// bookkeeping. `drag` is the [`ThumbDrag`] snapshotted the frame the drag
-/// started, so a later re-render shifting the thumb under the cursor never
-/// retargets a drag already in progress.
-pub struct ScrollbarDrag {
-    pub widget: WidgetId,
-    pub drag: ThumbDrag,
-}
-
-/// The `(Scrollbar, total_rows, viewport_rows, scroll_offset)` of the
-/// `Tree` hit painted under id `id` this frame, or `None` if that tree
-/// isn't in the current hit map or has no scrollbar (its rows fit without
-/// scrolling). Used both to arm a thumb drag (needs [`Scrollbar::travel`]
-/// and the current `scroll_offset` as the drag's origin) and to compute a
-/// track-click page or a wheel notch (needs `total_rows`/`viewport_rows`
-/// for the `max_offset` clamp and `scroll_offset` as the value to move
-/// from).
-pub fn tree_scroll_state(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(Scrollbar, usize, usize, usize)> {
-    hit_map.iter().find_map(|hit| match hit {
-        PaintedHit::Tree {
-            id: hit_id,
-            scrollbar,
-            row_paths,
-            viewport_rows,
-            scroll_offset,
-            ..
-        } if *hit_id == id => scrollbar
-            .clone()
-            .map(|sb| (sb, row_paths.len(), *viewport_rows, *scroll_offset)),
-        _ => None,
-    })
-}
-
-/// The `(total_lines, viewport_lines, scroll_offset)` of the `TextDisplay`
-/// hit painted under id `id` this frame, or `None` if that display isn't in
-/// the current hit map — mirrors [`tree_scroll_state`], minus the
-/// `Scrollbar` (a wheel notch over a `TextDisplay` scrolls it whether or not
-/// `show_scrollbar` painted one).
-pub fn text_display_scroll_state(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(usize, usize, usize)> {
-    hit_map.iter().find_map(|hit| match hit {
-        PaintedHit::TextDisplay {
-            id: hit_id,
-            layout,
-            total_lines,
-            viewport_lines,
-            ..
-        } if *hit_id == id => Some((*total_lines, *viewport_lines, layout.resolved_scroll_offset)),
-        _ => None,
-    })
-}
-
-/// The `(area, Markdown)` painted under `id` this frame, when `id` names a
-/// `"markdown"` extra leaf's own [`PaintedHit::Extra`] entry — the
-/// `Markdown`-shaped counterpart of [`text_display_scroll_state`]. Unlike
-/// that lookup, this can't hand back a ready `(total_lines, viewport_lines,
-/// scroll_offset)` triple: a `PaintedHit::Extra` carries no precomputed
-/// layout of its own (unlike `PaintedHit::TextDisplay`), so the caller
-/// re-derives the line counts via [`Markdown::viewport_lines`] against a
-/// live `Backend`, which this lookup alone has no access to.
-pub fn markdown_at(hit_map: &[PaintedHit], id: WidgetId) -> Option<(Rect, Markdown)> {
-    hit_map.iter().find_map(|hit| match hit {
-        PaintedHit::Extra {
-            id: hit_id,
-            area,
-            extra,
-            ..
-        } if *hit_id == id => extra_as::<Markdown>(extra).map(|md| (*area, md.clone())),
-        _ => None,
-    })
-}
-
 /// A `Scroll` scrollbar thumb drag in progress: armed by the binding's own
 /// event handler on a `MouseDown` landing on `HitDetail::ScrollScrollbarThumb`,
-/// and cleared on the matching `MouseUp` — mirrors [`ScrollbarDrag`]'s own
-/// bookkeeping, kept as a separate field/type rather than reused outright
-/// because a `Scroll` can scroll along either axis (a `Tree`'s own
-/// scrollbar is always vertical, so [`ScrollbarDrag`]'s own `MouseMoved`
-/// continuation only ever reads `position.y`). `axis` is the dragged
+/// and cleared on the matching `MouseUp`. `axis` is the dragged
 /// scrollbar's own [`ScrollAxis`] — [`Self`]'s own `MouseMoved`
 /// continuation reads `position.y` for [`ScrollAxis::Vertical`],
 /// `position.x` for [`ScrollAxis::Horizontal`].
@@ -348,8 +162,8 @@ pub fn scroll_view_at(hit_map: &[PaintedHit], id: WidgetId) -> Option<ScrollView
 
 /// The [`Scrollbar`] [`crate::render::paint_scroll`] painted this frame for
 /// the `Scroll` hit under id `id`, or `None` when that scroll isn't in the
-/// current hit map or has nothing to scroll (no scrollbar painted, same as
-/// [`tree_scroll_state`]'s own `None` case) — used both to arm a thumb drag
+/// current hit map or has nothing to scroll (no scrollbar painted) — used
+/// both to arm a thumb drag
 /// ([`Scrollbar::travel`], feeding [`ThumbDrag::begin`]'s own `travel`) and
 /// to page the track ([`Scrollbar::press_zone`]).
 pub fn scroll_scrollbar(hit_map: &[PaintedHit], id: WidgetId) -> Option<Scrollbar> {
@@ -387,20 +201,116 @@ pub fn enclosing_scroll_child(
     })
 }
 
-/// The tab bar's own id for a `TabBarRightSegment` hit, given the `id` of
-/// the clicked button — `hit_test_painted` returns the button's id (the one
-/// [`TabBarHit::RightSegment`] carries), not the enclosing bar's, so this
-/// walks the hit map's painted tab bars to find the one whose
-/// `hit_regions` contains that button id.
-pub fn tab_bar_for_right_segment(hit_map: &[PaintedHit], button_id: WidgetId) -> Option<WidgetId> {
-    hit_map.iter().find_map(|hit| match hit {
-        PaintedHit::TabBar { id, layout, .. }
-            if layout.hit_regions.iter().any(
-                |(_, hit)| matches!(hit, TabBarHit::RightSegment(rid) if *rid == button_id),
-            ) =>
-        {
-            Some(*id)
-        }
-        _ => None,
-    })
+/// A draggable-leaf gesture in progress: armed by
+/// [`crate::engine::InteractionEngine::handle`] on a `MouseDown` landing on
+/// a leaf whose [`DragRole::draggable`] is set (per
+/// [`crate::engine::InteractionEngine::drag_roles`]), continued on every
+/// `MouseMoved` via [`gesture_target_at`], and cleared on the matching
+/// `MouseUp` — mirrors [`ActiveDrag`]'s own arm/continue/clear lifecycle,
+/// but tracks an opaque drag source/target pair (any leaf, keyed by
+/// whatever [`crate::wire::DecodeDiagnostics::drag_roles`] recorded for it)
+/// rather than a fixed divider/thumb geometry. Unlike every other drag in
+/// this module, arming one never rewrites the raw `MouseMoved`/`MouseUp`
+/// into a replacement `UiEvent`: a draggable leaf's own click/selection
+/// semantics (e.g. a `List` row's `ListViewEvent::SelectionChanged`) keep
+/// firing exactly as without a gesture armed, and
+/// `InteractionEngine::handle` dispatches the
+/// [`DragGestureWireEvent::DragStarted`]/`DragOver`/
+/// `Dropped` wire events alongside them, through
+/// [`crate::engine::EventSink::dispatch_drag_gesture`].
+pub struct GestureDrag {
+    /// The leaf the gesture started on.
+    pub source: WidgetId,
+    /// The [`HitDetail`] the originating `MouseDown` landed on within
+    /// [`Self::source`] — [`HitDetail::WidgetBody`] for a widget leaf,
+    /// which resolves its own sub-regions.
+    pub source_detail: HitDetail,
+    /// The leaf (and its own [`HitDetail`]) currently under the pointer,
+    /// when that leaf's own [`DragRole::drop_target`] is set — `None`
+    /// while the pointer hovers nothing accepting a drop, including right
+    /// after arming (before the first `MouseMoved`). Updated by every
+    /// `MouseMoved` while this gesture is armed, via [`gesture_target_at`];
+    /// read back on the terminating `MouseUp` to resolve `Dropped`'s own
+    /// target — a `MouseUp` with this still `None` ends the gesture with
+    /// no `Dropped` dispatched at all.
+    pub target: Option<(WidgetId, HitDetail)>,
+}
+
+/// The drop-target `(id, HitDetail)` the pointer at `point` currently
+/// resolves to, if any — `None` when `point` lands on nothing painted this
+/// frame, or on a leaf whose `drag_roles` entry has
+/// [`DragRole::drop_target`] `false` (including a leaf absent from
+/// `drag_roles` altogether, the common case for a binding that never calls
+/// [`crate::engine::InteractionEngine::set_drag_roles`]). The `MouseMoved`
+/// continuation of an armed [`GestureDrag`] calls this on every move to
+/// decide whether its own [`GestureDrag::target`] changed — a target hit
+/// on the gesture's own [`GestureDrag::source`] counts the same as any
+/// other leaf: nothing here special-cases "dropping back onto where the
+/// drag started" as a no-op, since that's just as meaningful a drop as any
+/// other for a leaf marked both `draggable` and `drop_target` (e.g.
+/// reordering a `List` by dragging one row onto another row of the same
+/// list).
+pub fn gesture_target_at(
+    hit_map: &[PaintedHit],
+    drag_roles: &HashMap<WidgetId, DragRole>,
+    point: Point,
+) -> Option<(WidgetId, HitDetail)> {
+    let (id, detail) = hit_test_painted(hit_map, point)?;
+    if drag_roles.get(&id).is_some_and(|role| role.drop_target) {
+        Some((id, detail))
+    } else {
+        None
+    }
+}
+
+/// Wire-shaped drag-gesture event [`crate::engine::InteractionEngine::handle`]
+/// dispatches through [`crate::engine::EventSink::dispatch_drag_gesture`],
+/// a default method on that trait: it defaults to ignoring the event and
+/// reporting [`quadraui::Reaction::Continue`], so every existing
+/// [`crate::engine::EventSink`] impl keeps compiling unchanged until a
+/// binding deliberately overrides it to thread this to its own callback.
+/// Derives `Serialize` only, not `Deserialize`: [`HitDetail`] — the shape
+/// every `*_detail` field below reuses rather than inventing a second
+/// drag-specific hit description — has no `Deserialize` of its own either,
+/// since neither type has a reverse (host -> engine) decode path.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DragGestureWireEvent {
+    /// A `MouseDown` landed on a leaf
+    /// [`crate::engine::InteractionEngine::drag_roles`] marks
+    /// [`crate::wire::DragRole::draggable`] — the gesture's own arming
+    /// moment. Dispatched before the leaf's own ordinary click/selection
+    /// semantics (if any) also fire through [`crate::engine::EventSink::dispatch`]
+    /// for the same `MouseDown` — the two are independent effects of one
+    /// press, not alternatives.
+    DragStarted {
+        source: WidgetId,
+        source_detail: HitDetail,
+    },
+    /// The pointer moved onto a NEW leaf `drag_roles` marks
+    /// [`crate::wire::DragRole::drop_target`] while the gesture above is
+    /// still armed — dispatched once per target change (including back to
+    /// the same leaf under a different [`HitDetail`], e.g. a different
+    /// `List` row), never on every `MouseMoved` pixel that lands on the
+    /// unchanged target.
+    DragOver {
+        source: WidgetId,
+        source_detail: HitDetail,
+        target: WidgetId,
+        target_detail: HitDetail,
+    },
+    /// The gesture ended (`MouseUp`) while hovering a valid drop target —
+    /// the host applies whatever mutation `source`/`source_detail` dropped
+    /// onto `target`/`target_detail` stands for (e.g. reordering a
+    /// `List`'s own backing collection from `source_detail`'s row index to
+    /// `target_detail`'s). A `MouseUp` with no drop target under the
+    /// pointer ends the gesture silently instead — no `Dropped` is
+    /// dispatched at all.
+    Dropped {
+        source: WidgetId,
+        source_detail: HitDetail,
+        target: WidgetId,
+        target_detail: HitDetail,
+    },
 }

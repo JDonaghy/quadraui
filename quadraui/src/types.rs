@@ -26,6 +26,7 @@ fn hex_byte(s: &str, i: usize) -> Option<u8> {
 /// Matches the shape of `vimcode::Color` conceptually. Adapter code in apps
 /// (e.g. vimcode) maps app-specific colour types to this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -157,10 +158,18 @@ impl Color {
             mix(self.b, over.b),
         )
     }
+
+    /// Perceptual luminance (ITU-R BT.601), `0.0` (black) to `255.0`
+    /// (white), ignoring alpha — enough to tell whether two colours read
+    /// apart, without a colour-science dependency.
+    pub fn luminance(self) -> f64 {
+        0.299 * self.r as f64 + 0.587 * self.g as f64 + 0.114 * self.b as f64
+    }
 }
 
 /// A contiguous run of text sharing a single style.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StyledSpan {
     pub text: String,
     pub fg: Option<Color>,
@@ -199,6 +208,7 @@ impl StyledSpan {
 
 /// A sequence of styled spans rendered inline on one line.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StyledText {
     pub spans: Vec<StyledSpan>,
 }
@@ -340,6 +350,30 @@ impl Icon {
     }
 }
 
+/// [`Icon`]'s two accepted wire shapes. `serde` tries an
+/// `#[serde(untagged)]` enum's variants in declaration order, so `Codicon`
+/// (the only shape with a `codicon` field) is listed first.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+enum IconWire {
+    Codicon {
+        codicon: String,
+        fallback: String,
+        #[serde(default)]
+        color: Option<Color>,
+    },
+    Glyph {
+        glyph: String,
+        fallback: String,
+        #[serde(default)]
+        color: Option<Color>,
+    },
+}
+
+#[cfg(feature = "schema")]
+crate::schema_as!(Icon, "Icon", IconWire);
+
 /// Accepts both of [`Icon`]'s wire shapes — see that type's doc. `serde`
 /// tries an `#[serde(untagged)]` enum's variants in declaration order and
 /// commits to the first one whose required fields are all present, so
@@ -351,25 +385,8 @@ impl<'de> Deserialize<'de> for Icon {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Codicon {
-                codicon: String,
-                fallback: String,
-                #[serde(default)]
-                color: Option<Color>,
-            },
-            Glyph {
-                glyph: String,
-                fallback: String,
-                #[serde(default)]
-                color: Option<Color>,
-            },
-        }
-
-        match Wire::deserialize(deserializer)? {
-            Wire::Glyph {
+        match IconWire::deserialize(deserializer)? {
+            IconWire::Glyph {
                 glyph,
                 fallback,
                 color,
@@ -378,7 +395,7 @@ impl<'de> Deserialize<'de> for Icon {
                 fallback,
                 color,
             }),
-            Wire::Codicon {
+            IconWire::Codicon {
                 codicon,
                 fallback,
                 color,
@@ -526,6 +543,9 @@ impl Serialize for WidgetId {
     }
 }
 
+#[cfg(feature = "schema")]
+crate::schema_as!(WidgetId, "WidgetId", String);
+
 impl<'de> Deserialize<'de> for WidgetId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -555,6 +575,7 @@ impl From<&String> for WidgetId {
 
 /// Keyboard modifier state carried alongside input events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Modifiers {
     #[serde(default)]
     pub shift: bool,
@@ -576,6 +597,7 @@ pub type TreePath = Vec<u16>;
 /// Selection behaviour for row-oriented widgets (`TreeView`, `ListView`,
 /// `DataTable`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SelectionMode {
     /// Rows cannot be selected.
     None,
@@ -668,6 +690,170 @@ pub fn apply_selection_gesture(
     next
 }
 
+/// The multi-selection a row widget grows with Ctrl/Cmd and Shift
+/// gestures: the selected index set and the anchor a Shift range extends
+/// from. A widget keeps one in its `Interactive::State`; its own cursor
+/// row (and whatever the app echoes back as the single selected row)
+/// stays the widget's business.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectionCore {
+    /// The index a [`SelectionGesture::Range`] grows from — the last
+    /// `Replace` or `Toggle` target. `None` until the first gesture.
+    pub anchor: Option<usize>,
+    /// The selected set, sorted and de-duplicated. Empty until the first
+    /// gesture.
+    pub selected: Vec<usize>,
+    /// The descriptor's painted set (`selected_indices`) as of the last
+    /// [`Self::sync_painted`] — what tells a change the app made apart
+    /// from the app echoing this core's own set back.
+    pub painted: Vec<usize>,
+}
+
+/// What one pointer press on a row of a row-oriented widget (`DataTable`,
+/// `ListView`, `TreeView`, `TreeTable`) means — resolved by
+/// [`SelectionCore::press`] for every widget and every binding alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowPress {
+    /// A primary press that selects this row alone: a plain click, or any
+    /// primary click outside [`SelectionMode::Multi`].
+    Select,
+    /// A Ctrl/Cmd or Shift primary press in [`SelectionMode::Multi`]: the
+    /// complete new selection.
+    Set(Vec<usize>),
+    /// A secondary (right) press: the row's context menu.
+    ContextMenu,
+    /// Any other button — middle, back/forward (`X1`/`X2`), or a
+    /// backend-specific one — reported with that button so an app can bind
+    /// "open in new tab" or history navigation to it.
+    Click(crate::event::MouseButton),
+}
+
+impl SelectionCore {
+    /// Adopts `painted`, the set the widget's descriptor paints, when it
+    /// differs from the set the last call saw: an app that selects or
+    /// clears rows itself is followed, while an app that never paints a
+    /// set (or echoes this core's own set back) leaves it alone.
+    pub fn sync_painted(&mut self, painted: &[usize]) {
+        if self.painted != painted {
+            self.painted = painted.to_vec();
+            self.selected = painted.to_vec();
+        }
+    }
+
+    /// Resolves a press of `button` with `mods` on row `idx`. `current` is
+    /// the widget's cursor row before the press. A primary press updates
+    /// the set (to `[idx]` for [`RowPress::Select`]); every other button
+    /// leaves it alone.
+    pub fn press(
+        &mut self,
+        mode: SelectionMode,
+        current: Option<usize>,
+        idx: usize,
+        button: crate::event::MouseButton,
+        mods: Modifiers,
+    ) -> RowPress {
+        use crate::event::MouseButton;
+        match button {
+            MouseButton::Left => {}
+            MouseButton::Right => return RowPress::ContextMenu,
+            other => return RowPress::Click(other),
+        }
+        let gesture = SelectionGesture::from_modifiers(mods);
+        if mode == SelectionMode::Multi && gesture != SelectionGesture::Replace {
+            return RowPress::Set(self.on_gesture(current, idx, gesture));
+        }
+        self.on_gesture(current, idx, SelectionGesture::Replace);
+        RowPress::Select
+    }
+
+    /// Shift+Up/Down with no cursor of the widget's own to move: grows the
+    /// range from the anchor by `delta` rows past its moving end — the end
+    /// of the set opposite the anchor, or `current` before any range —
+    /// clamped to `total` rows, and returns the complete new set.
+    pub fn extend_by(&mut self, current: Option<usize>, delta: isize, total: usize) -> Vec<usize> {
+        let end = match (self.anchor, self.selected.first(), self.selected.last()) {
+            (Some(anchor), Some(&lo), Some(&hi)) => {
+                if lo == anchor {
+                    hi
+                } else {
+                    lo
+                }
+            }
+            _ => current.unwrap_or(0),
+        };
+        let target = end
+            .saturating_add_signed(delta)
+            .min(total.saturating_sub(1));
+        self.on_gesture(current, target, SelectionGesture::Range)
+    }
+
+    /// The keyboard multi-select chords of a focused row widget in
+    /// [`SelectionMode::Multi`]: Ctrl/Cmd+A selects all `total` rows, and
+    /// Ctrl+Space or Insert toggles the `cursor` row. Returns the complete
+    /// new set, or `None` for any other key, outside `Multi`, or with no
+    /// row to act on. Plain Space is deliberately not a toggle: apps bind
+    /// it to activation or preview, and type-ahead text can contain it.
+    pub fn key(
+        &mut self,
+        mode: SelectionMode,
+        key: &crate::event::Key,
+        mods: Modifiers,
+        cursor: Option<usize>,
+        total: usize,
+    ) -> Option<Vec<usize>> {
+        use crate::event::{Key, NamedKey};
+        if mode != SelectionMode::Multi || total == 0 {
+            return None;
+        }
+        match key {
+            Key::Char('a' | 'A') if mods.ctrl || mods.cmd => {
+                self.selected = (0..total).collect();
+                self.anchor = Some(total - 1);
+                Some(self.selected.clone())
+            }
+            Key::Char(' ') if mods.ctrl => {
+                Some(self.on_gesture(cursor, cursor?, SelectionGesture::Toggle))
+            }
+            Key::Named(NamedKey::Insert) => {
+                Some(self.on_gesture(cursor, cursor?, SelectionGesture::Toggle))
+            }
+            _ => None,
+        }
+    }
+
+    /// Apply `gesture` targeting row `index` and return the new selection
+    /// set. `current` is the widget's cursor row before the gesture: it
+    /// seeds the set and the anchor when no gesture has grown them yet, so
+    /// the first Ctrl/Cmd or Shift click keeps the row already selected.
+    pub fn on_gesture(
+        &mut self,
+        current: Option<usize>,
+        index: usize,
+        gesture: SelectionGesture,
+    ) -> Vec<usize> {
+        let seed: Vec<usize> = if self.selected.is_empty() {
+            current.into_iter().collect()
+        } else {
+            self.selected.clone()
+        };
+        match gesture {
+            SelectionGesture::Replace => {
+                self.anchor = Some(index);
+                self.selected = vec![index];
+            }
+            SelectionGesture::Toggle => {
+                self.selected = apply_selection_gesture(&seed, index, index, gesture);
+                self.anchor = Some(index);
+            }
+            SelectionGesture::Range => {
+                let anchor = *self.anchor.get_or_insert(current.unwrap_or(index));
+                self.selected = apply_selection_gesture(&seed, anchor, index, gesture);
+            }
+        }
+        self.selected.clone()
+    }
+}
+
 /// Optional visual decoration applied to a row beyond its text colour.
 ///
 /// Backends map each variant to an appropriate visual treatment. For row
@@ -676,6 +862,7 @@ pub fn apply_selection_gesture(
 /// `Warning` override the foreground with theme error/warning colours;
 /// `Modified` implies italic but otherwise normal colouring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Decoration {
     /// Rendered with default foreground and background.
     #[default]
@@ -700,6 +887,7 @@ pub enum Decoration {
 /// foreground/background colouring. Used by `TreeView` / `ListView` /
 /// `DataTable` for git-status letters, item counts, conflict markers, etc.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Badge {
     pub text: String,
     pub fg: Option<Color>,
@@ -726,6 +914,7 @@ impl Badge {
 
 /// Visual style configuration for a `TreeView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TreeStyle {
     /// Cells / pixels per visual indent level.
     pub indent: u16,
@@ -760,7 +949,7 @@ pub struct TreeStyle {
     /// to whole native units before painting.
     ///
     /// Both `gtk_tree_layout` / `mac_tree_layout` (hit-test) and
-    /// `draw_tree` (paint) read this same field, so paint and hit-test
+    /// `TreeView`'s paint (paint) read this same field, so paint and hit-test
     /// stay in sync by construction.
     #[serde(default = "TreeStyle::default_row_height")]
     pub row_height: Option<u16>,
@@ -776,18 +965,33 @@ pub struct TreeStyle {
     /// first row and outer columns. Set this when the tree can receive
     /// that ring.
     ///
-    /// **Currently only the TUI rasteriser (`crate::tui::draw_tree`)
+    /// **Currently only the TUI rasteriser (`TreeView::paint_cells`)
     /// paints the reserved margin as a border** — same opt-in-per-backend
     /// precedent as `row_height` above. GTK/macOS/Win rasterisers don't
     /// yet draw a frame in the reserved space; setting this on those
     /// backends only shrinks the content area.
     #[serde(default)]
     pub bordered: bool,
+    /// Treat an unmodified `j` / `k` as Down / Up in the tree's own key
+    /// handling. Off by default, so those letters reach type-to-jump
+    /// like every other printable key.
+    #[serde(default)]
+    pub vim_keys: bool,
+    /// Paint a vertical scrollbar when the rows overflow the viewport. On
+    /// by default. Off, a cell grid gives every column to the rows instead
+    /// of taking the rightmost one for the track, and a pixel backend
+    /// paints no overlay scrollbar.
+    #[serde(default = "TreeStyle::default_show_scrollbar")]
+    pub show_scrollbar: bool,
 }
 
 impl TreeStyle {
     fn default_row_height() -> Option<u16> {
         Some(22)
+    }
+
+    fn default_show_scrollbar() -> bool {
+        true
     }
 }
 
@@ -800,6 +1004,8 @@ impl Default for TreeStyle {
             chevron_collapsed: "▸".into(),
             row_height: Self::default_row_height(),
             bordered: false,
+            vim_keys: false,
+            show_scrollbar: Self::default_show_scrollbar(),
         }
     }
 }
@@ -1086,6 +1292,139 @@ mod tests {
             SelectionGesture::from_modifiers(cmd_only),
             SelectionGesture::Toggle
         );
+    }
+
+    #[test]
+    fn selection_core_first_toggle_keeps_the_cursor_row_and_range_extends_from_it() {
+        let mut core = SelectionCore::default();
+        assert_eq!(
+            core.on_gesture(Some(2), 4, SelectionGesture::Toggle),
+            vec![2, 4]
+        );
+        assert_eq!(core.anchor, Some(4));
+        assert_eq!(
+            core.on_gesture(Some(4), 6, SelectionGesture::Range),
+            vec![4, 5, 6]
+        );
+        assert_eq!(
+            core.on_gesture(Some(6), 1, SelectionGesture::Replace),
+            vec![1]
+        );
+        assert_eq!(core.anchor, Some(1));
+    }
+
+    #[test]
+    fn selection_core_first_range_anchors_at_the_cursor_row() {
+        let mut core = SelectionCore::default();
+        assert_eq!(
+            core.on_gesture(Some(3), 1, SelectionGesture::Range),
+            vec![1, 2, 3]
+        );
+        assert_eq!(core.anchor, Some(3));
+    }
+
+    #[test]
+    fn selection_core_press_resolves_each_button() {
+        use crate::event::MouseButton;
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let mut core = SelectionCore::default();
+        let multi = SelectionMode::Multi;
+        assert_eq!(
+            core.press(multi, None, 1, MouseButton::Left, Modifiers::default()),
+            RowPress::Select
+        );
+        assert_eq!(
+            core.press(multi, Some(1), 3, MouseButton::Left, ctrl),
+            RowPress::Set(vec![1, 3])
+        );
+        assert_eq!(
+            core.press(multi, Some(1), 2, MouseButton::Right, ctrl),
+            RowPress::ContextMenu
+        );
+        assert_eq!(
+            core.press(multi, Some(1), 2, MouseButton::Middle, ctrl),
+            RowPress::Click(MouseButton::Middle)
+        );
+        assert_eq!(
+            core.selected,
+            vec![1, 3],
+            "only a left press changes the set"
+        );
+        assert_eq!(
+            core.press(SelectionMode::Single, Some(1), 2, MouseButton::Left, ctrl),
+            RowPress::Select
+        );
+    }
+
+    #[test]
+    fn selection_core_follows_a_set_the_app_changes() {
+        let mut core = SelectionCore::default();
+        core.sync_painted(&[]);
+        core.on_gesture(None, 2, SelectionGesture::Replace);
+        core.sync_painted(&[]);
+        assert_eq!(
+            core.selected,
+            vec![2],
+            "an unchanged empty paint keeps the set"
+        );
+        core.sync_painted(&[4, 5]);
+        assert_eq!(core.selected, vec![4, 5]);
+        core.sync_painted(&[]);
+        assert!(
+            core.selected.is_empty(),
+            "an app clearing its set clears it"
+        );
+    }
+
+    #[test]
+    fn selection_core_keys_and_extension() {
+        use crate::event::{Key, NamedKey};
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let multi = SelectionMode::Multi;
+        let mut core = SelectionCore::default();
+        assert_eq!(
+            core.key(multi, &Key::Char('a'), ctrl, Some(0), 3),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            core.key(multi, &Key::Char(' '), ctrl, Some(1), 3),
+            Some(vec![0, 2])
+        );
+        assert_eq!(
+            core.key(
+                multi,
+                &Key::Named(NamedKey::Insert),
+                Modifiers::default(),
+                Some(1),
+                3
+            ),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            core.key(multi, &Key::Char(' '), Modifiers::default(), Some(1), 3),
+            None
+        );
+        assert_eq!(
+            core.key(SelectionMode::Single, &Key::Char('a'), ctrl, Some(0), 3),
+            None
+        );
+
+        let mut core = SelectionCore::default();
+        core.on_gesture(None, 1, SelectionGesture::Replace);
+        assert_eq!(core.extend_by(Some(1), 1, 4), vec![1, 2]);
+        assert_eq!(core.extend_by(Some(1), 1, 4), vec![1, 2, 3]);
+        assert_eq!(
+            core.extend_by(Some(1), 1, 4),
+            vec![1, 2, 3],
+            "clamped to the last row"
+        );
+        assert_eq!(core.extend_by(Some(1), -1, 4), vec![1, 2]);
     }
 
     #[test]

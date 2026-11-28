@@ -14,10 +14,10 @@
 //! - t       toggle a title (only visible when border is Full)
 //! - q / Esc quit
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, Color, InteractionState, Key, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, Tooltip, TooltipBorder, TooltipChrome, TooltipMeasure, TooltipPlacement,
-    UiEvent, WidgetId,
+    AppLogic, Backend, Color, Key, NamedKey, Reaction, Rect, StatusBar, StatusBarSegment, Tooltip,
+    TooltipBorder, TooltipChrome, TooltipMeasure, TooltipPlacement, UiEvent, WidgetId,
 };
 
 const ANCHOR_TEXT: &str = "hover target";
@@ -40,6 +40,10 @@ impl TooltipDemo {
     fn tooltip(&self) -> Tooltip {
         let mut tip = Tooltip::new(WidgetId::new("tooltip-demo:tip"), TOOLTIP_TEXT);
         tip.placement = TooltipPlacement::Bottom;
+        tip.chrome = TooltipChrome::new(self.border);
+        if self.show_title && matches!(self.border, TooltipBorder::Full) {
+            tip.chrome.title = Some(TOOLTIP_TITLE.to_string());
+        }
         tip
     }
 
@@ -122,20 +126,12 @@ impl AppLogic for TooltipDemo {
 
         // Anchor bar at the top — the element the tooltip "describes".
         let anchor = Rect::new(0.0, 0.0, viewport.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            anchor,
-            &self.anchor_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(anchor, &self.anchor_bar(), &());
 
         // Status bar at the bottom shows the current border/title choice
         // plus the key hint.
         let status_rect = Rect::new(0.0, viewport.height - lh, viewport.width, lh);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status_bar(), &());
 
         // Tooltip renders between the two bars, below the anchor.
         let clamp = Rect::new(0.0, lh, viewport.width, viewport.height - 2.0 * lh);
@@ -145,11 +141,7 @@ impl AppLogic for TooltipDemo {
             lh * self.rows(),
         );
         let layout = tooltip.layout(anchor, clamp, measure, lh);
-        let mut chrome = TooltipChrome::new(self.border);
-        if self.show_title && matches!(self.border, TooltipBorder::Full) {
-            chrome.title = Some(TOOLTIP_TITLE.to_string());
-        }
-        backend.draw_tooltip_with_chrome(&tooltip, &layout, &chrome);
+        backend.draw_dyn(layout.bounds, &tooltip, &());
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {

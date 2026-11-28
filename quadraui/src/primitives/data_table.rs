@@ -33,9 +33,10 @@
 //!
 //! [`ResolvedColumn::x`] lives in **content space**: it always starts at
 //! `0.0` for the first column and runs to `content_width`, which may be
-//! wider than the viewport when `min_total_width` is set. Backends paint
-//! a column at `rc.x - h_scroll` (see `tui::data_table::draw_data_table`
-//! and its GTK/macOS peers), so **viewport space** — the space every
+//! wider than the viewport when `min_total_width` is set. Every painter
+//! (the cell-grid one in [`paint_cells`] and the pixel one in
+//! `native_surface_paint`) paints a column at `rc.x - h_scroll`, so
+//! **viewport space** — the space every
 //! click arrives in — is content space shifted left by `h_scroll`.
 //!
 //! Everything on [`DataTableLayout`] that takes an `x` from a pointer
@@ -56,22 +57,18 @@
 //! the `h_scroll` carried on the layout `hit_test` runs against, because
 //! `hit_test` does no rounding of its own.
 //!
-//! Pixel backends (GTK/macOS) paint at the exact fractional `h_scroll`,
-//! so the layout's `h_scroll` — copied verbatim from `DataTable::h_scroll`
-//! in [`DataTable::layout`] — already matches, and both their
-//! `draw_data_table` and their `Backend::data_table_layout` are
-//! self-consistent for free.
+//! Pixel backends paint at the exact fractional `h_scroll`, so the
+//! layout's `h_scroll` — copied verbatim from `DataTable::h_scroll` in
+//! [`DataTable::layout`] — already matches.
 //!
-//! The TUI backend is cell-granular: it paints at `h_scroll.round()`
-//! (`tui::data_table`'s `h_off`), so it must overwrite the returned
-//! layout's `h_scroll` with that same rounded value. It does that in one
-//! place — `tui::data_table_layout` (`#[doc(hidden)]`, so not linked
-//! here) — which **both** `tui::data_table::draw_data_table` and
-//! `Backend::data_table_layout` route through, so the layout-on-demand
-//! hit-test path (no repaint) agrees with the paint path bit-for-bit.
-//! Adding a third TUI entry point that calls [`DataTable::layout`]
-//! directly would reopen that issue; go through `tui::data_table_layout`
-//! instead. The same applies to any caller that hand-builds a
+//! A cell grid paints at `h_scroll.round()`, so the cell-grid layout
+//! overwrites the returned layout's `h_scroll` with that same rounded
+//! value. It does that in one place — `paint_cells::cell_data_table_layout`
+//! — which both the cell paint and the `Primitive::layout` a hit-test
+//! reads route through, so the layout-on-demand hit-test path (no
+//! repaint) agrees with the paint bit-for-bit. A cell-grid caller that
+//! calls [`DataTable::layout`] directly would reopen that mismatch; go
+//! through `Primitive::layout` instead. The same applies to any caller that hand-builds a
 //! `DataTableLayout` for a cell-granular surface: it must apply the
 //! rounding itself.
 //!
@@ -81,12 +78,23 @@
 //! whose resolved boundaries aren't integers (`Flex`/`Content` widths that
 //! don't divide evenly) the two can disagree by up to one cell.
 
+// Only the `Primitive` impl and its `Layout` type name `Rect` at module
+// scope; the paint helpers below import it inside their own backend-gated
+// modules. Gated to the same backend set those items are.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+use crate::event::Rect;
 use crate::primitives::layout_metrics;
-use crate::types::{Decoration, Icon, Modifiers, StyledText, WidgetId};
+use crate::types::{Decoration, Icon, Modifiers, SelectionMode, StyledText, WidgetId};
 use serde::{Deserialize, Serialize};
 
 /// Column definition for a `DataTable`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Column {
     pub title: String,
     /// Sizing strategy for this column.
@@ -103,23 +111,16 @@ pub struct Column {
 /// without breaking an external exhaustive `match` — see
 /// `CLAUDE.md`'s *Downstream consumers* section.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ColumnWidth {
-    /// Fixed width in surface-native units: cells on TUI, pixels on
-    /// GTK/macOS/Win. Not affected by flex distribution.
-    ///
-    /// Ambiguous across backends: a column tuned at `Fixed(10.0)` reads as
-    /// 10 cells on TUI but 10 *pixels* on a pixel backend — about one
-    /// average glyph wide instead of ten. Use [`ColumnWidth::FixedCells`]
-    /// (always reads as the same cell count) or [`ColumnWidth::FixedPx`]
-    /// (always reads as the same pixel count) instead, each of which
-    /// converts to the other backend family's native unit rather than
-    /// reinterpreting the number outright.
-    #[deprecated(
-        since = "0.9.0",
-        note = "ambiguous unit (cells on TUI, pixels on GTK/macOS/Win); use FixedCells or FixedPx instead"
-    )]
-    Fixed(f32),
+    /// Fixed width in the backend's **native unit**: exactly `n` cells on
+    /// TUI and exactly `n` pixels/DIPs on GTK/macOS/Win. Deliberately
+    /// unit-ambiguous across backend families, for a layout tuned per
+    /// backend; [`ColumnWidth::FixedCells`] and [`ColumnWidth::FixedPx`]
+    /// instead keep one meaning everywhere by converting to the other
+    /// family's unit. Not affected by flex distribution.
+    Native(f32),
     /// Fixed width in **cells**: exactly `n` cells on TUI, and `n` times
     /// the pixel backend's own average glyph width on GTK/macOS/Win — so
     /// the same declared width reads as roughly the same number of
@@ -148,6 +149,7 @@ impl Default for ColumnWidth {
 
 /// Horizontal text alignment within a column cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ColumnAlign {
     #[default]
     Left,
@@ -159,6 +161,7 @@ pub enum ColumnAlign {
 /// table's `columns`. Missing cells are treated as empty; extra cells
 /// are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DataRow {
     pub cells: Vec<StyledText>,
     #[serde(default)]
@@ -167,6 +170,7 @@ pub struct DataRow {
 
 /// Sort direction indicator for column headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SortDirection {
     Ascending,
     Descending,
@@ -175,13 +179,10 @@ pub enum SortDirection {
 /// Optional app-supplied override for the sort-direction glyphs
 /// `native_surface_paint` appends to a sorted column's header title.
 ///
-/// A separate, `#[non_exhaustive]` type rather than fields on
-/// [`DataTable`] — that descriptor stays exhaustive for downstream
-/// struct literals, so a glyph slot can only ever be added here.
-/// Passed as an extra argument to the GUI paint module's
-/// `paint_with_glyphs`; the plain `paint` every existing backend call
-/// site already uses keeps calling it with `None`, so today's codicon
-/// sort arrows render byte-for-byte unchanged until an app opts in.
+/// A separate, `#[non_exhaustive]` type carried by
+/// [`DataTable::glyphs`], so a glyph slot can be added here without
+/// touching the descriptor. `None` (the default) renders the codicon sort
+/// arrows on pixel backends and `▲`/`▼` on TUI.
 ///
 /// Each slot is an [`Icon`] — `glyph` for when
 /// [`crate::Backend::nerd_fonts_enabled`] is set, `fallback` otherwise
@@ -196,10 +197,13 @@ pub enum SortDirection {
 /// not truncated here. `Icon::color` is resolved but not painted on
 /// TUI either way: the header always uses the theme's header
 /// foreground colour.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct DataTableGlyphs {
+    #[serde(default)]
     sort_ascending: Option<Icon>,
+    #[serde(default)]
     sort_descending: Option<Icon>,
 }
 
@@ -248,6 +252,8 @@ impl DataTableGlyphs {
 /// use quadraui::{Column, ColumnMeasure, DataRow, DataTable, DataTableHit, StyledText, WidgetId};
 ///
 /// let table = DataTable {
+///     selection_mode: Default::default(),
+///     selected_indices: Vec::new(),
 ///     id: WidgetId::new("table:results"),
 ///     columns: vec![Column {
 ///         title: "Name".to_string(),
@@ -260,6 +266,8 @@ impl DataTableGlyphs {
 ///     }],
 ///     selected_idx: None,
 ///     scroll_offset: 0,
+///     items_window: None,
+///     scroll_px: None,
 ///     sort: None,
 ///     has_focus: true,
 ///     show_scrollbar: false,
@@ -268,20 +276,56 @@ impl DataTableGlyphs {
 ///     column_overrides: vec![],
 ///     footer: None,
 ///     bordered: false,
+///     striped: false,
+///     glyphs: None,
 /// };
 ///
 /// let layout = table.layout(80.0, 10.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(20.0));
 /// assert_eq!(layout.hit_test(0.0, 1.0, 0, table.rows.len()), DataTableHit::Row { idx: 0 });
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DataTable {
     pub id: WidgetId,
     pub columns: Vec<Column>,
     pub rows: Vec<DataRow>,
+    /// The cursor row, and the anchor a Shift range grows from.
     #[serde(default)]
     pub selected_idx: Option<usize>,
+    /// [`SelectionMode::Multi`] lets Ctrl/Cmd and Shift clicks, Shift+arrow
+    /// keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection,
+    /// reported as [`DataTableEvent::SelectionSet`]. Default `Single`.
+    #[serde(default)]
+    pub selection_mode: SelectionMode,
+    /// The multi-selection to paint (row indices), usually the last
+    /// [`DataTableEvent::SelectionSet`]'s `indices` echoed back. Painted
+    /// with the selection colour alongside `selected_idx`; empty paints
+    /// `selected_idx` alone.
+    #[serde(default)]
+    pub selected_indices: Vec<usize>,
     #[serde(default)]
     pub scroll_offset: usize,
+    /// Where the loaded rows sit in the real collection: when set, the
+    /// payload holds rows `start..` of `total`, and `scroll_offset`, the selection and
+    /// every row index in this widget's events are absolute indices into
+    /// those `total` rows.
+    ///
+    /// `None`: the payload is the whole collection. A windowed widget asks
+    /// for rows it scrolls to with [`crate::UiEvent::RowsRequested`], after
+    /// input only, so the app sends the rows its first viewport shows (and
+    /// any a larger viewport shows after a resize) without being asked;
+    /// unloaded rows paint as placeholders. See
+    /// [`crate::behaviour::row_window`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_window: Option<crate::behaviour::row_window::ItemsWindow>,
+    /// Scroll position finer than a whole row, in the surface's native
+    /// units — pixels on GTK, macOS and Windows, rows on TUI (where 1.0 is
+    /// one row); when set it wins over `scroll_offset`.
+    ///
+    /// A caller's [`crate::primitive::PaintState::scroll_px`] wins over
+    /// this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_px: Option<f32>,
     /// Which column is sorted, and in which direction. `None` = no
     /// sort indicator shown.
     #[serde(default)]
@@ -329,8 +373,8 @@ pub struct DataTable {
     /// would otherwise overwrite the table's own header, first column
     /// and last row. Set this when the table can receive that ring.
     ///
-    /// **Currently only the TUI rasteriser (`crate::tui::draw_data_table`)
-    /// paints the reserved margin as a border** — same opt-in-per-backend
+    /// **Currently only the cell-grid painter paints the reserved margin
+    /// as a border** — same opt-in-per-backend
     /// precedent as `TreeStyle::bordered`. GTK/macOS/Win rasterisers don't
     /// yet draw a frame in the reserved space, but [`DataTable::layout`]
     /// applies the inset unconditionally, so on those backends setting
@@ -340,10 +384,22 @@ pub struct DataTable {
     /// backend's rasteriser grows a border to match.
     #[serde(default)]
     pub bordered: bool,
+    /// Tint every other body row with
+    /// [`crate::theme::Theme::row_alt_bg`] ("zebra striping"), keyed on
+    /// the absolute row index so a row keeps its shade while scrolling.
+    /// A caller's [`crate::primitive::PaintState::striped`] also turns it
+    /// on; `false` (the default) paints no stripe.
+    #[serde(default)]
+    pub striped: bool,
+    /// Sort-direction glyph overrides for the header — see
+    /// [`DataTableGlyphs`]. `None` keeps each backend's default arrows.
+    #[serde(default)]
+    pub glyphs: Option<DataTableGlyphs>,
 }
 
 /// Events a `DataTable` emits back to the app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DataTableEvent {
     /// User clicked a column header — app should toggle sort.
     HeaderClicked { col: usize },
@@ -372,6 +428,53 @@ pub enum DataTableEvent {
     /// sorted, de-duplicated selection, not just the row that changed —
     /// see [`crate::types::apply_selection_gesture`].
     SelectionSet { indices: Vec<usize> },
+    /// The widget scrolled — a wheel, a scrollbar gesture, or a cursor
+    /// move brought its row into view. The app stores `scroll_offset` as
+    /// [`DataTable::scroll_offset`].
+    ScrollChanged { scroll_offset: usize },
+    /// Left/Right moved the keyboard's column cursor to `col`.
+    ColumnFocused { col: usize },
+    /// The user asked for row `idx`'s context menu (right-click);
+    /// `position` is where, in the same coordinates the table was laid
+    /// out in.
+    ContextMenuRequested {
+        idx: usize,
+        position: crate::event::Point,
+    },
+    /// Row `idx` was pressed with a button other than the primary and
+    /// secondary ones — middle (open in a new tab), `X1`/`X2` (back /
+    /// forward) or a backend-specific button. A left press selects
+    /// ([`Self::RowSelected`] / [`Self::SelectionSet`]); a right press asks
+    /// for the context menu ([`Self::ContextMenuRequested`]).
+    RowClicked {
+        idx: usize,
+        button: crate::event::MouseButton,
+        modifiers: Modifiers,
+    },
+}
+
+impl DataTableEvent {
+    /// The event a press on row `idx`, resolved by
+    /// [`crate::SelectionCore::press`], reports. `position` is the press
+    /// point in the coordinates the table was laid out in.
+    pub fn from_row_press(
+        press: crate::RowPress,
+        idx: usize,
+        modifiers: Modifiers,
+        position: crate::event::Point,
+    ) -> Self {
+        use crate::RowPress;
+        match press {
+            RowPress::Select => Self::RowSelected { idx },
+            RowPress::Set(indices) => Self::SelectionSet { indices },
+            RowPress::ContextMenu => Self::ContextMenuRequested { idx, position },
+            RowPress::Click(button) => Self::RowClicked {
+                idx,
+                button,
+                modifiers,
+            },
+        }
+    }
 }
 
 // ── Layout ──────────────────────────────────────────────────────────────
@@ -412,6 +515,9 @@ pub enum DataTableHit {
     Row { idx: usize },
     /// Click on the pinned footer/summary row.
     Footer,
+    /// Click on the vertical scrollbar's track
+    /// ([`DataTableLayout::v_scrollbar_track`]).
+    Scrollbar,
     /// Click on empty space below the last row.
     Empty,
 }
@@ -463,10 +569,8 @@ pub struct DataTableLayout {
     /// from each column's `x` — because `hit_test`/`column_hit` add this
     /// field back with no rounding of their own; a mismatch here
     /// misroutes clicks whenever `DataTable::h_scroll`'s fractional part
-    /// crosses 0.5. Both TUI entry points that produce a layout —
-    /// `tui::data_table::draw_data_table` and `Backend::data_table_layout`
-    /// — apply it via `tui::data_table_layout` (`#[doc(hidden)]`, so not
-    /// linked here).
+    /// crosses 0.5. The cell-grid layout `Primitive::layout` returns
+    /// applies it, so the paint and every hit-test agree.
     pub h_scroll: f32,
     /// Margin reserved on the left/right edges when [`DataTable::bordered`]
     /// is set — `1.0` in surface-native units (1 cell on TUI), `0.0`
@@ -485,6 +589,22 @@ pub struct DataTableLayout {
     /// shift an incoming `y` down by this amount before comparing
     /// against them.
     pub inset_y: f32,
+    /// The vertical scrollbar's track, relative to the table's own
+    /// origin: the rightmost [`Self::scrollbar_width`] of the interior,
+    /// from below the header to above the footer. `Some` only when
+    /// [`DataTable::show_scrollbar`] is set and the rows overflow. Every
+    /// painter draws the track here and [`Self::hit_test`] resolves it to
+    /// [`DataTableHit::Scrollbar`], so the two never disagree.
+    pub v_scrollbar_track: Option<crate::event::Rect>,
+    /// How far the first visible row is shifted up past the header, in
+    /// the same units as [`Self::row_height`] — the sub-row remainder of a
+    /// pixel-precise scroll ([`DataTable::scroll_sub_row_px`]). `0.0` from
+    /// [`DataTable::layout`]; the widget's `Primitive::layout` sets it
+    /// from its paint state's `scroll_px`, as does a painter that scrolls
+    /// by a fraction of a row on the layout it returns, so
+    /// [`Self::hit_test`] resolves rows at the offset they were painted
+    /// at.
+    pub scroll_sub_px: f32,
 }
 
 /// Grab zone half-width for column divider detection (surface units).
@@ -509,8 +629,13 @@ impl DataTableLayout {
     /// Also undoes [`Self::inset_x`]'s left-margin shift first — `0.0`
     /// when the table isn't [`DataTable::bordered`], so this is an
     /// identity add-on to the pre-existing behaviour.
+    ///
+    /// Public so every caller converting a pointer into column space —
+    /// [`crate::primitives::tree_table::TreeTableLayout::hit_test`]'s
+    /// chevron test, a host's own divider drag — reuses this formula
+    /// rather than re-deriving it.
     #[inline]
-    fn content_x(&self, x: f32) -> f32 {
+    pub fn content_x(&self, x: f32) -> f32 {
         (x - self.inset_x) + self.h_scroll
     }
 
@@ -559,6 +684,15 @@ impl DataTableLayout {
         {
             return DataTableHit::Empty;
         }
+        if let Some(track) = self.v_scrollbar_track {
+            if x >= track.x
+                && x < track.x + track.width
+                && y >= track.y
+                && y < track.y + track.height
+            {
+                return DataTableHit::Scrollbar;
+            }
+        }
         let y = y - self.inset_y;
         if y < self.header_height {
             // The vertical scrollbar owns its strip outright — never let
@@ -586,20 +720,19 @@ impl DataTableLayout {
                 None => DataTableHit::Empty,
             };
         }
-        // Row resolution is intentionally purely `y`-based and does NOT
-        // consult `in_v_scrollbar_strip` — a v-scrollbar-track click here
-        // falls through to `Row { .. }` as row resolution never looked at
-        // `x` at all. This is pre-existing behaviour. Callers that own a
-        // vertical scrollbar (e.g. coord-tui's `audit_scrollbar_hit`) are
-        // expected to intercept the strip themselves before calling `hit_test`.
+        // Rows resolve through the inverse of the painters' own row walk,
+        // so a sub-row scroll hit-tests the row painted under `y`.
         let body_bottom = self.header_height + self.visible_rows as f32 * self.row_height;
         if y < body_bottom {
-            let row_in_viewport = ((y - self.header_height) / self.row_height).floor() as usize;
-            let abs_idx = scroll_offset + row_in_viewport;
-            return if abs_idx < total_rows {
-                DataTableHit::Row { idx: abs_idx }
-            } else {
-                DataTableHit::Empty
+            return match crate::primitives::row_stack::row_index_at(
+                y,
+                self.header_height,
+                self.row_height,
+                scroll_offset,
+                self.scroll_sub_px,
+            ) {
+                Some(idx) if idx < total_rows => DataTableHit::Row { idx },
+                _ => DataTableHit::Empty,
             };
         }
         if self.footer_height > 0.0 && y < body_bottom + self.footer_height {
@@ -671,7 +804,7 @@ impl DataTableLayout {
     /// position and every column — including the last one — returns to
     /// exactly its starting value.
     ///
-    /// A `Fixed`-declared last column still absorbs: `drag_divider` already
+    /// A fixed-width last column still absorbs: `drag_divider` already
     /// pins every column as a numeric override regardless of its declared
     /// [`ColumnWidth`], so this falls out of the existing model rather than
     /// being a new special case.
@@ -731,6 +864,12 @@ impl DataTableLayout {
 }
 
 impl DataTable {
+    /// Whether row `idx` paints as selected: the cursor row
+    /// (`selected_idx`) or a member of `selected_indices`.
+    pub fn is_row_selected(&self, idx: usize) -> bool {
+        self.selected_idx == Some(idx) || self.selected_indices.contains(&idx)
+    }
+
     /// Compute layout from viewport dimensions and a column measurer.
     ///
     /// `row_height` is the backend's row height (1.0 for TUI, line_height
@@ -808,6 +947,14 @@ impl DataTable {
         } else {
             0
         };
+        let v_scrollbar_track = (sb_w > 0.0 && self.rows.len() > visible_rows).then(|| {
+            crate::event::Rect::new(
+                viewport_width - inset_x - sb_w,
+                inset_y + header_height,
+                sb_w,
+                (inner_height - header_height - footer_height).max(0.0),
+            )
+        });
         DataTableLayout {
             header_height,
             row_height,
@@ -822,6 +969,27 @@ impl DataTable {
             h_scroll: self.h_scroll,
             inset_x,
             inset_y,
+            v_scrollbar_track,
+            scroll_sub_px: 0.0,
+        }
+    }
+
+    /// How many rows the real collection has: the window's total when
+    /// [`Self::items_window`] is set, else [`Self::rows`]' length.
+    pub fn row_count(&self) -> usize {
+        match self.items_window {
+            Some(w) => w.row_count(self.rows.len()),
+            None => self.rows.len(),
+        }
+    }
+
+    /// [`Self::selection_mode`] as input applies it: `Single` over a
+    /// windowed table, whose selection set could span the whole
+    /// (unbounded) collection.
+    pub fn live_selection_mode(&self) -> SelectionMode {
+        match self.items_window {
+            Some(_) => SelectionMode::Single,
+            None => self.selection_mode,
         }
     }
 
@@ -883,34 +1051,16 @@ impl DataTable {
 /// plus a pixel-precise scroll position, neither of which lives on the
 /// declarative [`DataTable`] descriptor itself (see
 /// [`crate::primitives::list::ListPaintState`]'s doc for why — the same
-/// rule applies here).
-///
-/// `#[non_exhaustive]`: construct via [`Default::default`] plus the
-/// `with_*` builders, so a future field here is additive.
-///
-/// `scroll_px: None` paints exactly as reading
-/// [`DataTable::scroll_offset`] directly already does; `Some(px)` wins
-/// and is resolved via [`DataTable::effective_scroll_offset`] /
-/// [`DataTable::scroll_sub_row_px`] into a row index plus a sub-row
+/// rule applies here). Field-identical to
+/// [`crate::primitives::list::ListPaintState`] and
+/// [`crate::primitives::tree::TreePaintState`] (`DataTable` just never
+/// reads `pressed_idx`), so all three are aliases of the shared
+/// [`crate::primitives::row_stack::RowPaintState`] — see that type's doc
+/// for the full rationale and the `scroll_px` resolution rule, and
+/// [`DataTable::effective_scroll_offset`] / [`DataTable::scroll_sub_row_px`]
+/// for how `scroll_px: Some(_)` resolves into a row index plus a sub-row
 /// remainder.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct DataTablePaintState {
-    pub hovered_idx: Option<usize>,
-    pub scroll_px: Option<f32>,
-}
-
-impl DataTablePaintState {
-    pub fn with_hovered_idx(mut self, idx: Option<usize>) -> Self {
-        self.hovered_idx = idx;
-        self
-    }
-
-    pub fn with_scroll_px(mut self, px: Option<f32>) -> Self {
-        self.scroll_px = px;
-        self
-    }
-}
+pub type DataTablePaintState = crate::primitives::row_stack::RowPaintState;
 
 /// Resolve column widths from definitions + viewport width.
 /// Shared logic that TreeTable will also use.
@@ -950,12 +1100,12 @@ where
     let mut remaining = viewport_width;
     let mut total_flex = 0.0_f32;
 
-    // Pass 1: resolve Fixed/FixedCells/FixedPx and Content columns,
+    // Pass 1: resolve Native/FixedCells/FixedPx and Content columns,
     // accumulate flex weight. Column overrides replace the original
     // strategy with a literal native-unit width.
     //
     // Overrides are honored at face value — NOT clamped to `remaining`.
-    // Fixed/FixedCells/FixedPx/Content columns are still clamped: they
+    // Native/FixedCells/FixedPx/Content columns are still clamped: they
     // come from the table's own declared shape, which is expected to fit
     // the budget it was resolved against. An override, by contrast, is a deliberate
     // divider-drag request that may legitimately ask for more than
@@ -976,8 +1126,7 @@ where
             continue;
         }
         match col.width {
-            #[allow(deprecated)] // `ColumnWidth::Fixed` is `#[deprecated]`.
-            ColumnWidth::Fixed(w) => {
+            ColumnWidth::Native(w) => {
                 let w = w.min(remaining).max(0.0);
                 widths.push(w);
                 remaining -= w;
@@ -1088,64 +1237,57 @@ where
     resolved
 }
 
-// The shared paint implementation for **macOS and Windows** rasterisers only —
-// `gtk::data_table::draw_data_table` is not migrated and stays a full, bespoke
-// Cairo + Pango implementation.
+/// Cell-grid rasteriser behind [`DataTable`]'s `Primitive::paint_cells`
+/// and its cell-grid layout, shared with a `TreeTable`'s body rows.
+#[cfg(feature = "tui")]
+pub(crate) mod paint_cells;
+
+// The pixel painter every pixel backend reaches through `Primitive::paint`,
+// painting a cell's spans with a per-span `surface_draw_text_run` loop.
+// [`crate::primitives::tree_table::native_surface_paint`] builds on
+// [`paint_with_layout`]/[`paint_row`]/[`paint_cell`] for `TreeTable` too.
+// The contract every backend reaching this module holds to for a plain
+// `DataTable`:
 //
-// **Selection / hover row tint alpha-blending.** All three backends now use
-// alpha-blended fills. `gtk::data_table` already did; `win::data_table` used CPU-side
-// blending against an assumed background; `macos::data_table` used fully opaque fills.
-// The shared implementation uses [`PaintSurface::surface_fill_rect_alpha`] uniformly,
-// compositing a real translucent tint over whatever is already painted.
-//
-// **Scrollbar treatment.** All three backends now paint vertical and horizontal
-// scrollbars via [`crate::primitives::scrollbar::native_surface_paint::paint`]:
-// a translucent, hover/drag-aware track and thumb. `gtk::data_table` already used
-// this; `macos::data_table` and `win::data_table` each hand-rolled opaque fills.
-//
-// **Footer per-span colour.** All three backends now honour each span's own `fg`,
-// falling back to `theme.foreground`. Previously, `win::data_table` painted the
-// entire footer cell as one run in `theme.foreground`, discarding per-span colours.
-//
-// **Header/footer separator + vertical alignment.** The separator is drawn at
-// `sep_x - 0.5` (half-pixel inset for antialiasing). Header/footer text is painted
-// flush with the top of the band. Previously, `macos::data_table` vertically
-// centred header/footer text; the others painted top-flush.
-//
-// **Vertical scrollbar track height.** The track height is `rect.height - header_height
-// - footer_height`, independent of whether a horizontal scrollbar is showing.
-// Previously, `macos::data_table` additionally subtracted `h_scrollbar_height`.
-//
-// Not changed: per-span **bold** in header/footer text is carried via
-// [`PaintSurface::surface_draw_text_run_styled`]. `D2dSurface` honours it; `CgSurface`
-// takes the default, which drops style entirely — inert on macOS. Body-cell text was
-// never bold on any backend before and stays that way.
-#[cfg(any(feature = "win", all(feature = "macos", target_os = "macos")))]
+// * Selection/hover row tints alpha-blend via `surface_fill_rect_alpha`, so
+//   they composite over whatever is already painted underneath.
+// * Both scrollbars paint via `scrollbar::native_surface_paint::paint` — a
+//   translucent, hover/drag-aware track and thumb — and the vertical track is
+//   `rect.height - header_height - footer_height` whether or not the
+//   horizontal bar is showing.
+// * Header and footer separators sit at `sep_x - 0.5` (half-pixel antialiasing
+//   inset); footer text paints flush with the top of its band, in each span's
+//   own `fg` (else `theme.foreground`), bold via `surface_draw_text_run_styled`
+//   — honoured by `D2dSurface`, dropped by `CgSurface`. Body cells never bold.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        ColumnAlign, DataTable, DataTableGlyphs, DataTableLayout, DataTablePaintState,
-        SortDirection,
+        ColumnAlign, DataRow, DataTable, DataTableGlyphs, DataTableLayout, DataTablePaintState,
+        ResolvedColumn, SortDirection,
     };
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
     use crate::primitives::layout_metrics::{pixel_data_table_layout, TextMeasure};
+    use crate::primitives::row_stack::stack_rows_from;
     use crate::primitives::scrollbar::Scrollbar;
     use crate::theme::Theme;
-    use crate::types::Decoration;
+    use crate::types::{Decoration, StyledText};
 
-    /// Hover tint alpha for a non-selected hovered row — matches
-    /// `gtk::data_table`'s hardcoded `0.5`.
+    /// Hover tint alpha for a non-selected hovered row — `gtk::data_table`'s own.
     const HOVER_ALPHA: f32 = 0.5;
 
     /// Adapts a live `&dyn PaintSurface`'s plain (non-bold) text
     /// measurement into the [`TextMeasure`] `pixel_data_table_layout`
-    /// needs for `ColumnWidth::Content` sizing — mirrors what
-    /// `mac_data_table_layout`/`win_data_table_layout` already pass
-    /// (`&CTFont` / `&DWrite`, both plain-metric measurers; neither
-    /// backend's *layout* pass ever needed bold-aware widths, only the
-    /// separate paint-time header/footer alignment measurement does).
-    struct SurfaceTextMeasure<'a>(&'a dyn PaintSurface);
+    /// needs for `ColumnWidth::Content` sizing — the same plain-metric
+    /// shape `mac_data_table_layout`/`win_data_table_layout` pass
+    /// (`&CTFont` / `&DWrite`). Only the paint-time header/footer
+    /// alignment measurement needs bold-aware widths; layout does not.
+    pub(crate) struct SurfaceTextMeasure<'a>(pub(crate) &'a dyn PaintSurface);
 
     impl TextMeasure for SurfaceTextMeasure<'_> {
         fn width_of(&self, text: &str) -> f32 {
@@ -1161,180 +1303,104 @@ pub(crate) mod native_surface_paint {
         }
     }
 
-    /// Paint a [`DataTable`] into `rect` on `surface` and return the
-    /// resolved [`DataTableLayout`] — same contract as every backend's
-    /// `draw_data_table`.
-    ///
-    /// A non-positive `rect.width`/`rect.height` short-circuits to the
-    /// no-paint layout without touching `surface` at all.
-    pub(crate) fn paint(
-        table: &DataTable,
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        rect: Rect,
-        line_height: f32,
-        hovered_idx: Option<usize>,
-    ) -> DataTableLayout {
-        paint_with_glyphs(
-            table,
-            surface,
-            theme,
-            rect,
-            line_height,
-            hovered_idx,
-            None,
-            false,
-        )
+    /// Shared paint context for [`paint_header`], [`paint_row`] and the
+    /// footer band: the table, its resolved layout, the theme, the rect
+    /// this frame paints into and its body row height. Every column
+    /// position derives from these, `h_scroll` shift included.
+    #[derive(Clone, Copy)]
+    pub(crate) struct TablePaintCtx<'a> {
+        pub table: &'a DataTable,
+        pub layout: &'a DataTableLayout,
+        pub theme: &'a Theme,
+        pub rect: Rect,
+        pub line_height: f32,
     }
 
-    /// Identical to [`paint`], plus an optional [`DataTableGlyphs`]
-    /// override for the sort-direction glyphs and the `nerd_fonts_enabled`
-    /// flag (see [`crate::Backend::nerd_fonts_enabled`]) that selects each
-    /// override [`Icon`]'s `glyph` vs. `fallback` form. `glyphs: None`
-    /// (what [`paint`] passes) renders byte-for-byte the same as today's
-    /// codicon defaults.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_with_glyphs(
-        table: &DataTable,
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        rect: Rect,
-        line_height: f32,
-        hovered_idx: Option<usize>,
-        glyphs: Option<&DataTableGlyphs>,
-        nerd_fonts_enabled: bool,
-    ) -> DataTableLayout {
-        paint_inner(
-            table,
-            surface,
-            theme,
-            rect,
-            line_height,
-            hovered_idx,
-            glyphs,
-            nerd_fonts_enabled,
-            None,
-        )
-    }
-
-    /// [`paint_with_glyphs`], plus an explicit pixel-precise scroll
-    /// position (`scroll_px`) resolved via
-    /// [`DataTable::effective_scroll_offset`] /
-    /// [`DataTable::scroll_sub_row_px`] instead of only
-    /// [`DataTable::scroll_offset`]'s whole-row value — both the body
-    /// rows (shifted up by the sub-row remainder, clipped to the body
-    /// band below the fixed header) and the vertical scrollbar thumb
-    /// track it. `state.scroll_px: None` (the default a `state` built
-    /// with [`DataTablePaintState::default`] carries) paints
-    /// pixel-identically to [`paint_with_glyphs`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_with_state(
-        table: &DataTable,
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        rect: Rect,
-        line_height: f32,
-        state: &DataTablePaintState,
-        glyphs: Option<&DataTableGlyphs>,
-        nerd_fonts_enabled: bool,
-    ) -> DataTableLayout {
-        paint_inner(
-            table,
-            surface,
-            theme,
-            rect,
-            line_height,
-            state.hovered_idx,
-            glyphs,
-            nerd_fonts_enabled,
-            state.scroll_px,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_inner(
-        table: &DataTable,
-        surface: &mut dyn PaintSurface,
-        theme: &Theme,
-        rect: Rect,
-        line_height: f32,
-        hovered_idx: Option<usize>,
-        glyphs: Option<&DataTableGlyphs>,
-        nerd_fonts_enabled: bool,
-        scroll_px: Option<f32>,
-    ) -> DataTableLayout {
-        let layout = {
-            let measure = SurfaceTextMeasure(&*surface);
-            pixel_data_table_layout(table, rect.width, rect.height, line_height, &measure)
-        };
-
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return layout;
+    impl TablePaintCtx<'_> {
+        /// `rc`'s on-screen rect at `y`, shifted left by `h_scroll`.
+        fn column_rect(&self, rc: &ResolvedColumn, y: f32, height: f32) -> Rect {
+            let x = self.rect.x + rc.x - self.table.h_scroll;
+            Rect::new(x, y, rc.width, height)
         }
 
-        let h_off = table.h_scroll;
-        let header_height = layout.header_height;
-        let footer_h = layout.footer_height;
+        /// A half-pixel-inset 1-unit divider rule on the right edge of
+        /// every column but the last, filling `y..y + h`. `skip_empty`
+        /// drops the rule for a zero-width column: body rows do, the
+        /// header does not.
+        fn paint_separators(&self, s: &mut dyn PaintSurface, y: f32, h: f32, skip_empty: bool) {
+            let last = self.layout.columns.len().saturating_sub(1);
+            for (col_idx, rc) in self.layout.columns.iter().enumerate() {
+                if col_idx >= last || (skip_empty && rc.width <= 0.0) {
+                    continue;
+                }
+                let col = self.column_rect(rc, y, h);
+                let rule = Rect::new(col.x + col.width - 0.5, y, 1.0, h);
+                s.surface_fill_rect(rule, self.theme.separator);
+            }
+        }
+    }
 
-        surface.surface_push_clip(rect);
-
-        // ── Header ───────────────────────────────────────────────────────
+    /// Header row: background fill, title + sort glyph per column, then
+    /// the column-divider separators.
+    pub(crate) fn paint_header(
+        surface: &mut dyn PaintSurface,
+        ctx: &TablePaintCtx<'_>,
+        glyphs: Option<&DataTableGlyphs>,
+        nerd_fonts_enabled: bool,
+    ) {
+        let (table, theme, rect) = (ctx.table, ctx.theme, ctx.rect);
+        let header_height = ctx.layout.header_height;
         surface.surface_fill_rect(
             Rect::new(rect.x, rect.y, rect.width, header_height),
             theme.tab_bar_bg,
         );
 
-        // Resolved once, outside the per-column loop below — these two
-        // values are constant across the whole header row.
-        let sort_ascending_glyph: std::borrow::Cow<'_, str> = glyphs
-            .and_then(DataTableGlyphs::sort_ascending_glyph)
-            .map(|icon| std::borrow::Cow::Borrowed(icon.resolve(nerd_fonts_enabled)))
-            .unwrap_or(std::borrow::Cow::Owned(
-                crate::codicon::SORT_ASCENDING.to_string(),
-            ));
-        let sort_descending_glyph: std::borrow::Cow<'_, str> = glyphs
-            .and_then(DataTableGlyphs::sort_descending_glyph)
-            .map(|icon| std::borrow::Cow::Borrowed(icon.resolve(nerd_fonts_enabled)))
-            .unwrap_or(std::borrow::Cow::Owned(
-                crate::codicon::SORT_DESCENDING.to_string(),
-            ));
+        // The app-supplied override for `dir`, else the codicon default.
+        let sort_glyph = |dir: &SortDirection| -> String {
+            let (override_icon, default) = match dir {
+                SortDirection::Ascending => (
+                    glyphs.and_then(DataTableGlyphs::sort_ascending_glyph),
+                    crate::codicon::SORT_ASCENDING,
+                ),
+                SortDirection::Descending => (
+                    glyphs.and_then(DataTableGlyphs::sort_descending_glyph),
+                    crate::codicon::SORT_DESCENDING,
+                ),
+            };
+            override_icon
+                .map(|icon| icon.resolve(nerd_fonts_enabled).to_string())
+                .unwrap_or_else(|| default.to_string())
+        };
 
-        for (col_idx, rc) in layout.columns.iter().enumerate() {
+        for (col_idx, rc) in ctx.layout.columns.iter().enumerate() {
             let Some(col) = table.columns.get(col_idx) else {
                 break;
             };
             if rc.width <= 0.0 {
                 continue;
             }
-            let sort_suffix: Option<&str> = match &table.sort {
-                Some((si, dir)) if *si == col_idx => Some(match dir {
-                    SortDirection::Ascending => sort_ascending_glyph.as_ref(),
-                    SortDirection::Descending => sort_descending_glyph.as_ref(),
-                }),
-                _ => None,
+            let title = match &table.sort {
+                Some((si, dir)) if *si == col_idx => {
+                    format!("{} {}", col.title, sort_glyph(dir))
+                }
+                _ => col.title.clone(),
             };
-            let title = match sort_suffix {
-                Some(glyph) => format!("{} {glyph}", col.title),
-                None => col.title.clone(),
-            };
-            let col_x = rect.x + rc.x - h_off;
-            let col_w = rc.width;
+            let cell = ctx.column_rect(rc, rect.y, header_height);
 
-            surface.surface_push_clip(Rect::new(col_x, rect.y, col_w, header_height));
+            surface.surface_push_clip(cell);
             let (raw_tw, _) = surface.surface_measure_text_styled(&title, true);
             // An overflowing column header is ellipsis-truncated via the
             // shared `fit_text_prefix` rather than clipped mid-glyph.
-            let (title, tw) = if raw_tw <= col_w {
+            let (title, tw) = if raw_tw <= cell.width {
                 (title, raw_tw)
             } else {
-                crate::paint_surface::fit_text_prefix(surface, &title, true, col_w)
+                crate::paint_surface::fit_text_prefix(surface, &title, true, cell.width)
             };
             let (_, th) = surface.surface_measure_text_styled(&title, true);
-            let text_x = align_text_x(col_x, col_w, tw, col.align);
-            // Centred within `header_height`, which can be much taller than
-            // the title's own measured height on a pixel backend whose
-            // header slot is sized off `Style::row_height` rather than the
-            // chrome font's line height.
+            let text_x = align_text_x(cell.x, cell.width, tw, col.align);
+            // Centred within `header_height`, which on a pixel backend is
+            // sized off `Style::row_height` and so can be much taller
+            // than the title's own measured height.
             let text_y = rect.y + (header_height - th).max(0.0) / 2.0;
             surface.surface_draw_text_run_styled(
                 Rect::new(text_x, text_y, tw.max(1.0), th.max(1.0)),
@@ -1348,205 +1414,413 @@ pub(crate) mod native_surface_paint {
             surface.surface_pop_clip();
         }
 
-        for (col_idx, rc) in layout.columns.iter().enumerate() {
-            if col_idx + 1 >= layout.columns.len() {
-                break;
+        ctx.paint_separators(surface, rect.y, header_height, false);
+    }
+
+    /// Default body-cell text painter — ellipsis-truncated, muted or
+    /// per-span coloured — [`paint_row`]'s `cell_hook` stands in for.
+    /// Clips to `cell_rect`, so an overflowing cell never bleeds into
+    /// its neighbour.
+    pub(crate) fn paint_cell(
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        cell: Option<&StyledText>,
+        cell_rect: Rect,
+        align: ColumnAlign,
+        is_muted: bool,
+    ) {
+        let Some(styled) = cell.filter(|c| !c.spans.is_empty()) else {
+            return;
+        };
+        if cell_rect.width <= 0.0 {
+            return;
+        }
+        let (col_x, col_w) = (cell_rect.x, cell_rect.width);
+        surface.surface_push_clip(cell_rect);
+
+        let full_text: String = styled.spans.iter().map(|s| s.text.as_str()).collect();
+        let (raw_tw, th) = surface.surface_measure_text(&full_text);
+        // An over-long cell is ellipsis-truncated to its own column width
+        // via the shared `fit_text_prefix` rather than clipped mid-glyph,
+        // always left-aligned from `col_x`: an overflowing cell has no
+        // good right/centre anchor for its ellipsis.
+        let needs_ellipsis = raw_tw > col_w;
+        let text_x = if needs_ellipsis {
+            col_x
+        } else {
+            align_text_x(col_x, col_w, raw_tw, align)
+        };
+        let text_y = cell_rect.y + (cell_rect.height - th) / 2.0;
+        let budget = if needs_ellipsis { col_w } else { raw_tw };
+
+        if is_muted {
+            let (paint_text, paint_w) = if needs_ellipsis {
+                crate::paint_surface::fit_text_prefix(surface, &full_text, false, col_w)
+            } else {
+                (full_text, raw_tw)
+            };
+            surface.surface_draw_text_run(
+                Rect::new(text_x, text_y, paint_w.max(1.0), th.max(1.0)),
+                &paint_text,
+                theme.muted_fg,
+            );
+        } else {
+            let mut run_x = text_x;
+            let mut remaining = budget;
+            for span in &styled.spans {
+                if remaining <= 0.0 {
+                    break;
+                }
+                let (sw, sh) = surface.surface_measure_text(&span.text);
+                let span_fg = span.fg.unwrap_or(theme.foreground);
+                let (paint_text, paint_w, truncated) = if sw <= remaining {
+                    (span.text.clone(), sw, false)
+                } else {
+                    let (t, w) = crate::paint_surface::fit_text_prefix(
+                        surface, &span.text, false, remaining,
+                    );
+                    (t, w, true)
+                };
+                if paint_w <= 0.0 {
+                    break;
+                }
+                surface.surface_draw_text_run(
+                    Rect::new(run_x, text_y, paint_w.max(1.0), sh.max(1.0)),
+                    &paint_text,
+                    span_fg,
+                );
+                run_x += paint_w;
+                remaining -= paint_w;
+                if truncated {
+                    break;
+                }
             }
-            let sep_x = rect.x + rc.x + rc.width - h_off;
-            surface.surface_fill_rect(
-                Rect::new(sep_x - 0.5, rect.y, 1.0, header_height),
-                theme.separator,
+        }
+        surface.surface_pop_clip();
+    }
+
+    /// Given a column index + cell rect, paint it and return `true`, or
+    /// decline (`false`) to fall through to [`paint_cell`]. `TreeTable`
+    /// uses this to paint column 0 while every other column renders as
+    /// [`paint_cell`] always has.
+    ///
+    /// The rect spans the column's full width, unclipped — it can reach
+    /// past the table's own `rect` when `h_scroll` is non-zero — and no
+    /// clip is pushed around the hook, so a hook needing one must push
+    /// its own. The default [`paint_cell`] does.
+    pub(crate) type CellPaintHook<'a> = dyn FnMut(&mut dyn PaintSurface, usize, Rect) -> bool + 'a;
+
+    /// Body row: zebra stripe, selection/hover tint, every column's cell
+    /// (via `cell_hook` when present, else [`paint_cell`]), separators.
+    pub(crate) fn paint_row(
+        surface: &mut dyn PaintSurface,
+        ctx: &TablePaintCtx<'_>,
+        row_y: f32,
+        abs_idx: usize,
+        hovered_idx: Option<usize>,
+        striped: bool,
+        mut cell_hook: Option<&mut CellPaintHook<'_>>,
+    ) {
+        let (table, theme, rect) = (ctx.table, ctx.theme, ctx.rect);
+        let line_height = ctx.line_height;
+        let band = Rect::new(rect.x, row_y, rect.width, line_height);
+        let row = &table.rows[abs_idx];
+        let is_selected = table.is_row_selected(abs_idx);
+        let is_hovered = hovered_idx == Some(abs_idx) && !is_selected;
+
+        // Zebra stripe: a solid fill painted first, so the selection and
+        // hover tints below (both alpha blends) composite on top of it
+        // rather than replace it. Striped on the absolute row index, not
+        // the on-screen position, so a row keeps its stripe as the table
+        // scrolls — the convention Finder/Explorer use.
+        if striped && abs_idx % 2 == 1 {
+            surface.surface_fill_rect(band, theme.row_alt_bg(theme.background));
+        }
+        if is_selected {
+            surface.surface_fill_rect_alpha(band, theme.selection_bg, theme.selection_alpha);
+        } else if is_hovered {
+            surface.surface_fill_rect_alpha(band, theme.tab_bar_bg, HOVER_ALPHA);
+        }
+
+        let is_muted = row.decoration == Decoration::Muted;
+
+        for (col_idx, rc) in ctx.layout.columns.iter().enumerate() {
+            if rc.width <= 0.0 {
+                continue;
+            }
+            let cell_rect = ctx.column_rect(rc, row_y, line_height);
+            if let Some(hook) = cell_hook.as_mut() {
+                if hook(surface, col_idx, cell_rect) {
+                    continue;
+                }
+            }
+            let align = table
+                .columns
+                .get(col_idx)
+                .map(|c| c.align)
+                .unwrap_or(ColumnAlign::Left);
+            paint_cell(
+                surface,
+                theme,
+                row.cells.get(col_idx),
+                cell_rect,
+                align,
+                is_muted,
             );
         }
 
+        ctx.paint_separators(surface, row_y, line_height, true);
+    }
+
+    /// Pinned footer band: its top rule, background fill, then every
+    /// column's bold summary cell.
+    ///
+    /// Content sits on the band's bottom-most row. The band reserves two
+    /// rows via `footer_height == row_height * 2.0` (see
+    /// `DataTable::layout`), so no body row ever paints over it.
+    fn paint_footer(surface: &mut dyn PaintSurface, ctx: &TablePaintCtx<'_>, footer: &DataRow) {
+        let (table, theme, rect) = (ctx.table, ctx.theme, ctx.rect);
+        let (line_height, footer_h) = (ctx.line_height, ctx.layout.footer_height);
+        let band_top = rect.y + rect.height - footer_h;
+        let footer_y = rect.y + rect.height - line_height;
+
+        surface.surface_fill_rect(
+            Rect::new(rect.x, band_top - 0.5, rect.width, 1.0),
+            theme.separator,
+        );
+        surface.surface_fill_rect(
+            Rect::new(rect.x, band_top, rect.width, footer_h),
+            theme.tab_bar_bg,
+        );
+
+        for (col_idx, rc) in ctx.layout.columns.iter().enumerate() {
+            let Some(styled) = footer.cells.get(col_idx).filter(|c| !c.spans.is_empty()) else {
+                continue;
+            };
+            if rc.width <= 0.0 {
+                continue;
+            }
+            let cell = ctx.column_rect(rc, footer_y, line_height);
+            surface.surface_push_clip(cell);
+
+            let full_text: String = styled.spans.iter().map(|s| s.text.as_str()).collect();
+            let (tw, _th) = surface.surface_measure_text_styled(&full_text, true);
+            let align = table
+                .columns
+                .get(col_idx)
+                .map(|c| c.align)
+                .unwrap_or(ColumnAlign::Left);
+            let mut run_x = align_text_x(cell.x, cell.width, tw, align);
+            for span in &styled.spans {
+                let (sw, sh) = surface.surface_measure_text_styled(&span.text, true);
+                surface.surface_draw_text_run_styled(
+                    Rect::new(run_x, footer_y, sw.max(1.0), sh.max(1.0)),
+                    &span.text,
+                    span.fg.unwrap_or(theme.foreground),
+                    true,
+                    false,
+                    false,
+                    1.0,
+                );
+                run_x += sw;
+            }
+            surface.surface_pop_clip();
+        }
+    }
+
+    /// Paint a [`DataTable`] into `rect` on `surface` and return the
+    /// resolved [`DataTableLayout`] — the one entry point every
+    /// `PaintSurface`-backed backend's `Primitive::paint` goes through. A
+    /// non-positive `rect.width`/`rect.height` short-circuits to the
+    /// no-paint layout without touching `surface` at all.
+    ///
+    /// `glyphs` optionally overrides the sort-direction glyphs, with
+    /// `nerd_fonts_enabled` (see [`crate::Backend::nerd_fonts_enabled`])
+    /// picking each override [`Icon`]'s `glyph` vs. `fallback` form;
+    /// `None` renders the codicon defaults.
+    ///
+    /// `state.scroll_px: Some(_)` is a pixel-precise scroll position
+    /// resolved via [`DataTable::effective_scroll_offset`] /
+    /// [`DataTable::scroll_sub_row_px`], tracked by both the body rows
+    /// (shifted up by the sub-row remainder, clipped to the band below
+    /// the fixed header) and the scrollbar thumb; `None` paints from
+    /// [`DataTable::scroll_offset`]'s whole-row value alone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_with_state(
+        table: &DataTable,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        rect: Rect,
+        line_height: f32,
+        state: &DataTablePaintState,
+        glyphs: Option<&DataTableGlyphs>,
+        nerd_fonts_enabled: bool,
+    ) -> DataTableLayout {
+        let layout = {
+            let measure = SurfaceTextMeasure(&*surface);
+            pixel_data_table_layout(table, rect.width, rect.height, line_height, &measure)
+        };
+        paint_with_layout(
+            table,
+            surface,
+            theme,
+            rect,
+            line_height,
+            state,
+            glyphs,
+            nerd_fonts_enabled,
+            layout,
+            |surface, ctx, row_y, idx, hovered, striped| {
+                paint_row(surface, ctx, row_y, idx, hovered, striped, None)
+            },
+        )
+    }
+
+    /// Paint `table` at an already-resolved `layout` with the default
+    /// body row — [`paint_with_state`] minus its own layout pass, for a
+    /// caller (the widget's `Primitive::paint`) that hit-tests against the
+    /// same `layout` it paints.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_laid_out(
+        table: &DataTable,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        rect: Rect,
+        line_height: f32,
+        state: &DataTablePaintState,
+        nerd_fonts_enabled: bool,
+        layout: DataTableLayout,
+    ) -> DataTableLayout {
+        paint_with_layout(
+            table,
+            surface,
+            theme,
+            rect,
+            line_height,
+            state,
+            None,
+            nerd_fonts_enabled,
+            layout,
+            |surface, ctx, row_y, idx, hovered, striped| {
+                paint_row(surface, ctx, row_y, idx, hovered, striped, None)
+            },
+        )
+    }
+
+    /// [`paint_with_state`]'s header/body/scrollbar/footer skeleton,
+    /// generalised over how a body row paints (`body_row(surface, ctx,
+    /// row_y, abs_idx, hovered_idx, striped)` stands in for [`paint_row`]'s
+    /// own default call) and taking `layout` already resolved rather than
+    /// computing it from `table` — so [`crate::primitives::tree_table`]'s
+    /// `native_surface_paint` can paint column 0 as a tree cell while
+    /// reusing every other line of this function unchanged, and never
+    /// resolves the layout twice when it also needs it for chevron bounds.
+    /// Mirrors [`crate::tui::data_table::draw_data_table_body`]'s identical
+    /// split between TUI and this pixel path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_with_layout(
+        table: &DataTable,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        rect: Rect,
+        line_height: f32,
+        state: &DataTablePaintState,
+        glyphs: Option<&DataTableGlyphs>,
+        nerd_fonts_enabled: bool,
+        mut layout: DataTableLayout,
+        mut body_row: impl FnMut(
+            &mut dyn PaintSurface,
+            &TablePaintCtx<'_>,
+            f32,
+            usize,
+            Option<usize>,
+            bool,
+        ),
+    ) -> DataTableLayout {
+        layout.scroll_sub_px = table.scroll_sub_row_px(line_height, state.scroll_px);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return layout;
+        }
+
+        let (header_height, footer_h) = (layout.header_height, layout.footer_height);
+        let ctx = TablePaintCtx {
+            table,
+            layout: &layout,
+            theme,
+            rect,
+            line_height,
+        };
+        surface.surface_push_clip(rect);
+        let glyphs = glyphs.or(table.glyphs.as_ref());
+        let striped = state.striped || table.striped;
+
+        // ── Header ───────────────────────────────────────────────────────
+        paint_header(surface, &ctx, glyphs, nerd_fonts_enabled);
+
         // ── Body ─────────────────────────────────────────────────────────
         // `scroll_px` wins over `scroll_offset` when set (see
-        // `DataTable::effective_scroll_offset`); `scroll_sub_row_px`
-        // pairs with it to shift the body up by the sub-row remainder,
-        // revealing one more partially clipped row at the bottom —
-        // `scroll_px: None` always resolves `sub_px` to `0.0`, so
-        // `body_y`/`visible` collapse back to the pre-existing values.
-        let scroll_offset = table.effective_scroll_offset(line_height, scroll_px);
-        let sub_px = table.scroll_sub_row_px(line_height, scroll_px);
-        let body_y = rect.y + header_height - sub_px;
+        // `DataTable::effective_scroll_offset`); `None` resolves `sub_px`
+        // to `0.0`, collapsing the walk below back to the whole-row
+        // positions. `row_stack::stack_rows_from` rather than
+        // `layout_row_stack` — that function's doc carries why DataTable
+        // needs the count-bounded, unclamped, unclipped walk.
+        let scroll_offset = table.effective_scroll_offset(line_height, state.scroll_px);
+        let sub_px = layout.scroll_sub_px;
         let body_h = (rect.height - header_height - footer_h - layout.h_scrollbar_height).max(0.0);
-        let extra_row = usize::from(sub_px > 0.0);
-        let visible =
-            (layout.visible_rows + extra_row).min(table.rows.len().saturating_sub(scroll_offset));
+        let visible = (layout.visible_rows + usize::from(sub_px > 0.0))
+            .min(table.rows.len().saturating_sub(scroll_offset));
 
-        // Clip body rows to the band below the fixed header — `sub_px`
-        // can shift the first row's top above `header_height`, and
-        // without this clip its background would paint over the
-        // header's bottom edge instead of appearing to scroll in from
-        // underneath it. Gated on `sub_px > 0.0` so the `scroll_px: None`
-        // path never pushes a clip a pre-existing caller wouldn't expect
-        // — every row background/separator is already exactly
-        // `line_height` tall and `visible` already keeps the last row
-        // inside the body band, so the clip is a no-op there anyway.
-        let body_clip_active = sub_px > 0.0;
-        if body_clip_active {
-            surface.surface_push_clip(Rect::new(
-                rect.x,
-                rect.y + header_height,
-                rect.width,
-                body_h,
-            ));
+        // Clip body rows to the band below the fixed header: `sub_px` can
+        // shift the first row's top above `header_height`, and without
+        // this clip its background would paint over the header's bottom
+        // edge instead of scrolling in from underneath it. Gated on
+        // `sub_px > 0.0` because every row is exactly `line_height` tall
+        // and `visible` keeps the last one inside the band, so on the
+        // whole-row path the clip would be a no-op.
+        let body_clip = sub_px > 0.0;
+        if body_clip {
+            let band = Rect::new(rect.x, rect.y + header_height, rect.width, body_h);
+            surface.surface_push_clip(band);
         }
 
-        for row_idx in 0..visible {
-            let abs_idx = scroll_offset + row_idx;
-            let row = &table.rows[abs_idx];
-            let row_y = body_y + row_idx as f32 * line_height;
-            let is_selected = table.selected_idx == Some(abs_idx);
-            let is_hovered = hovered_idx == Some(abs_idx) && !is_selected;
-
-            if is_selected {
-                surface.surface_fill_rect_alpha(
-                    Rect::new(rect.x, row_y, rect.width, line_height),
-                    theme.selection_bg,
-                    theme.selection_alpha,
-                );
-            } else if is_hovered {
-                surface.surface_fill_rect_alpha(
-                    Rect::new(rect.x, row_y, rect.width, line_height),
-                    theme.tab_bar_bg,
-                    HOVER_ALPHA,
-                );
-            }
-
-            let is_muted = row.decoration == Decoration::Muted;
-
-            for (col_idx, rc) in layout.columns.iter().enumerate() {
-                let Some(styled) = row.cells.get(col_idx).filter(|c| !c.spans.is_empty()) else {
-                    continue;
-                };
-                if rc.width <= 0.0 {
-                    continue;
-                }
-                let col_x = rect.x + rc.x - h_off;
-                let col_w = rc.width;
-                surface.surface_push_clip(Rect::new(col_x, row_y, col_w, line_height));
-
-                let full_text: String = styled.spans.iter().map(|s| s.text.as_str()).collect();
-                let (raw_tw, th) = surface.surface_measure_text(&full_text);
-                let align = table
-                    .columns
-                    .get(col_idx)
-                    .map(|c| c.align)
-                    .unwrap_or(ColumnAlign::Left);
-                // An over-long cell is ellipsis-truncated to its own
-                // column width via the shared `fit_text_prefix` rather
-                // than clipped mid-glyph. Truncation always renders
-                // left-aligned from `col_x` — an overflowing cell has no
-                // good right/centre anchor for its ellipsis, so it uses
-                // the same left edge every other overflowing primitive
-                // ellipsizes from.
-                let needs_ellipsis = raw_tw > col_w;
-                let text_x = if needs_ellipsis {
-                    col_x
-                } else {
-                    align_text_x(col_x, col_w, raw_tw, align)
-                };
-                let text_y = row_y + (line_height - th) / 2.0;
-                let budget = if needs_ellipsis { col_w } else { raw_tw };
-
-                if is_muted {
-                    let (paint_text, paint_w) = if needs_ellipsis {
-                        crate::paint_surface::fit_text_prefix(surface, &full_text, false, col_w)
-                    } else {
-                        (full_text, raw_tw)
-                    };
-                    surface.surface_draw_text_run(
-                        Rect::new(text_x, text_y, paint_w.max(1.0), th.max(1.0)),
-                        &paint_text,
-                        theme.muted_fg,
-                    );
-                } else {
-                    let mut run_x = text_x;
-                    let mut remaining = budget;
-                    for span in &styled.spans {
-                        if remaining <= 0.0 {
-                            break;
-                        }
-                        let (sw, sh) = surface.surface_measure_text(&span.text);
-                        let span_fg = span.fg.unwrap_or(theme.foreground);
-                        let (paint_text, paint_w, truncated) = if sw <= remaining {
-                            (span.text.clone(), sw, false)
-                        } else {
-                            let (t, w) = crate::paint_surface::fit_text_prefix(
-                                surface, &span.text, false, remaining,
-                            );
-                            (t, w, true)
-                        };
-                        if paint_w <= 0.0 {
-                            break;
-                        }
-                        surface.surface_draw_text_run(
-                            Rect::new(run_x, text_y, paint_w.max(1.0), sh.max(1.0)),
-                            &paint_text,
-                            span_fg,
-                        );
-                        run_x += paint_w;
-                        remaining -= paint_w;
-                        if truncated {
-                            break;
-                        }
-                    }
-                }
-                surface.surface_pop_clip();
-            }
-
-            for (col_idx, rc) in layout.columns.iter().enumerate() {
-                if col_idx + 1 >= layout.columns.len() || rc.width <= 0.0 {
-                    continue;
-                }
-                let sep_x = rect.x + rc.x + rc.width - h_off;
-                surface.surface_fill_rect(
-                    Rect::new(sep_x - 0.5, row_y, 1.0, line_height),
-                    theme.separator,
-                );
-            }
+        let body_y = rect.y + header_height;
+        let rows = stack_rows_from(
+            scroll_offset,
+            sub_px,
+            visible,
+            rect.x,
+            body_y,
+            rect.width,
+            |_| (line_height, ()),
+        );
+        for r in rows {
+            body_row(surface, &ctx, r.bounds.y, r.idx, state.hovered_idx, striped);
         }
 
-        if body_clip_active {
+        if body_clip {
             surface.surface_pop_clip();
         }
 
         // ── Scrollbars ───────────────────────────────────────────────────
-        if table.show_scrollbar
-            && table.rows.len() > layout.visible_rows
-            && layout.scrollbar_width > 0.0
-        {
-            let sb_x = rect.x + rect.width - layout.scrollbar_width;
+        if let Some(local) = layout.v_scrollbar_track {
             let track = Rect::new(
-                sb_x,
-                rect.y + header_height,
-                layout.scrollbar_width,
-                (rect.height - header_height - footer_h).max(0.0),
+                rect.x + local.x,
+                rect.y + local.y,
+                local.width,
+                local.height,
             );
-            // `scroll_offset` + the sub-row fraction (`sub_px` as a
-            // fraction of `line_height`) — the thumb tracks the same
-            // pixel-precise position the body rows above were painted
-            // at, matching `TreeView`/`ListView`'s
-            // `vscrollbar_with_scroll_px` convention.
-            //
-            // Guarded against `line_height <= 0.0`: `sub_px` is always
-            // `0.0` on the `scroll_px: None` path, but `0.0 / 0.0` is
-            // still `NaN`, which would corrupt `Scrollbar::vertical`'s
-            // thumb math even though that path must stay provably
-            // unchanged from the pre-existing `scroll_offset as f32`.
-            let scroll_rows = if line_height > 0.0 {
-                scroll_offset as f32 + sub_px / line_height
-            } else {
-                scroll_offset as f32
-            };
-            let sb = Scrollbar::vertical(
+            // `vscrollbar_thumb` re-resolves `scroll_offset`/`scroll_px`
+            // itself, matching `TreeView`/`ListView`. `Scrollbar`'s own
+            // ratio clamp keeps the thumb identical to using
+            // `scroll_offset`/`sub_px` directly, stale offset included.
+            let sb = crate::primitives::row_stack::vscrollbar_thumb(
                 table.id,
                 track,
-                scroll_rows,
-                table.rows.len() as f32,
-                layout.visible_rows as f32,
+                table.scroll_offset,
+                state.scroll_px,
+                table.rows.len(),
                 line_height,
+                layout.visible_rows as f32,
             );
             crate::primitives::scrollbar::native_surface_paint::paint(&sb, surface, theme);
         }
@@ -1566,59 +1840,8 @@ pub(crate) mod native_surface_paint {
         }
 
         // ── Footer ───────────────────────────────────────────────────────
-        if let Some(footer) = &table.footer {
-            if footer_h > 0.0 {
-                let footer_band_top = rect.y + rect.height - footer_h;
-                let footer_y = rect.y + rect.height - line_height;
-
-                surface.surface_fill_rect(
-                    Rect::new(rect.x, footer_band_top - 0.5, rect.width, 1.0),
-                    theme.separator,
-                );
-                surface.surface_fill_rect(
-                    Rect::new(rect.x, footer_band_top, rect.width, footer_h),
-                    theme.tab_bar_bg,
-                );
-
-                for (col_idx, rc) in layout.columns.iter().enumerate() {
-                    let Some(styled) = footer.cells.get(col_idx).filter(|c| !c.spans.is_empty())
-                    else {
-                        continue;
-                    };
-                    if rc.width <= 0.0 {
-                        continue;
-                    }
-                    let col_x = rect.x + rc.x - h_off;
-                    let col_w = rc.width;
-                    surface.surface_push_clip(Rect::new(col_x, footer_y, col_w, line_height));
-
-                    let full_text: String = styled.spans.iter().map(|s| s.text.as_str()).collect();
-                    let (tw, _th) = surface.surface_measure_text_styled(&full_text, true);
-                    let align = table
-                        .columns
-                        .get(col_idx)
-                        .map(|c| c.align)
-                        .unwrap_or(ColumnAlign::Left);
-                    let text_x = align_text_x(col_x, col_w, tw, align);
-
-                    let mut run_x = text_x;
-                    for span in &styled.spans {
-                        let (sw, sh) = surface.surface_measure_text_styled(&span.text, true);
-                        let span_fg = span.fg.unwrap_or(theme.foreground);
-                        surface.surface_draw_text_run_styled(
-                            Rect::new(run_x, footer_y, sw.max(1.0), sh.max(1.0)),
-                            &span.text,
-                            span_fg,
-                            true,
-                            false,
-                            false,
-                            1.0,
-                        );
-                        run_x += sw;
-                    }
-                    surface.surface_pop_clip();
-                }
-            }
+        if let Some(footer) = table.footer.as_ref().filter(|_| footer_h > 0.0) {
+            paint_footer(surface, &ctx, footer);
         }
 
         surface.surface_pop_clip();
@@ -1633,6 +1856,12 @@ pub(crate) mod native_surface_paint {
         use crate::theme::Theme;
         use crate::types::{Color, StyledSpan, StyledText, WidgetId};
         use crate::Image;
+
+        /// Paint state carrying only a hovered row — the whole-row
+        /// scroll, unstriped default most assertions below want.
+        fn hover(idx: Option<usize>) -> DataTablePaintState {
+            DataTablePaintState::default().with_hovered_idx(idx)
+        }
 
         /// Records every surface verb this primitive's paint uses —
         /// mirrors `primitives::command_line`'s identical test double, so
@@ -1720,6 +1949,8 @@ pub(crate) mod native_surface_paint {
 
         fn two_col_table() -> DataTable {
             DataTable {
+                selection_mode: Default::default(),
+                selected_indices: Vec::new(),
                 id: WidgetId::new("dt"),
                 columns: vec![
                     Column {
@@ -1745,6 +1976,8 @@ pub(crate) mod native_surface_paint {
                 ],
                 selected_idx: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 sort: None,
                 has_focus: false,
                 show_scrollbar: false,
@@ -1753,6 +1986,8 @@ pub(crate) mod native_surface_paint {
                 column_overrides: Vec::new(),
                 footer: None,
                 bordered: false,
+                striped: false,
+                glyphs: None,
             }
         }
 
@@ -1762,7 +1997,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            paint(&table, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
 
             assert_eq!(surface.fills[0].1, theme.tab_bar_bg);
             // Header text painted bold.
@@ -1787,7 +2031,16 @@ pub(crate) mod native_surface_paint {
             let mut ascending = two_col_table();
             ascending.sort = Some((0, SortDirection::Ascending));
             let mut surface = RecordingSurface::default();
-            paint(&ascending, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &ascending,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
             let expected_asc = format!("Name {}", crate::codicon::SORT_ASCENDING);
             assert!(
                 surface.styled_runs.iter().any(|r| r.1 == expected_asc),
@@ -1800,7 +2053,16 @@ pub(crate) mod native_surface_paint {
             let mut descending = two_col_table();
             descending.sort = Some((0, SortDirection::Descending));
             let mut surface = RecordingSurface::default();
-            paint(&descending, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &descending,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
             let expected_desc = format!("Name {}", crate::codicon::SORT_DESCENDING);
             assert!(surface.styled_runs.iter().any(|r| r.1 == expected_desc));
             assert!(!surface.styled_runs.iter().any(|r| r.1.contains('\u{25BC}')));
@@ -1821,13 +2083,13 @@ pub(crate) mod native_surface_paint {
             // Override: the app's own glyph replaces the codicon default.
             let glyphs = DataTableGlyphs::new().with_sort_ascending_glyph("^");
             let mut surface = RecordingSurface::default();
-            paint_with_glyphs(
+            paint_with_state(
                 &ascending,
                 &mut surface,
                 &theme,
                 rect,
                 16.0,
-                None,
+                &hover(None),
                 Some(&glyphs),
                 true,
             );
@@ -1843,13 +2105,13 @@ pub(crate) mod native_surface_paint {
 
             // No override — byte-for-byte the same as `paint`'s default.
             let mut default_surface = RecordingSurface::default();
-            paint_with_glyphs(
+            paint_with_state(
                 &ascending,
                 &mut default_surface,
                 &theme,
                 rect,
                 16.0,
-                None,
+                &hover(None),
                 None,
                 false,
             );
@@ -1870,7 +2132,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            paint(&table, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
 
             assert_eq!(surface.fills_alpha.len(), 1);
             assert_eq!(surface.fills_alpha[0].1, theme.selection_bg);
@@ -1889,7 +2160,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            paint(&table, &mut surface, &theme, rect, 16.0, Some(1));
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(Some(1)),
+                None,
+                false,
+            );
 
             assert_eq!(surface.fills_alpha.len(), 1);
             assert_eq!(surface.fills_alpha[0].1, theme.tab_bar_bg);
@@ -1905,7 +2185,16 @@ pub(crate) mod native_surface_paint {
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
             // Row 0 is both selected and hovered — selection wins, no
             // double tint.
-            paint(&table, &mut surface, &theme, rect, 16.0, Some(0));
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(Some(0)),
+                None,
+                false,
+            );
             assert_eq!(surface.fills_alpha.len(), 1);
             assert_eq!(surface.fills_alpha[0].1, theme.selection_bg);
         }
@@ -1934,7 +2223,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            paint(&table, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
 
             let total_run = surface
                 .styled_runs
@@ -1967,7 +2265,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            paint(&table, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
 
             let alpha_run = surface
                 .text_runs
@@ -1987,7 +2294,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            paint(&table, &mut surface, &theme, rect, 16.0, None);
+            paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
 
             let cell_text = surface
                 .text_runs
@@ -2006,13 +2322,15 @@ pub(crate) mod native_surface_paint {
             let table = two_col_table();
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
-            paint(
+            paint_with_state(
                 &table,
                 &mut surface,
                 &theme,
                 Rect::new(0.0, 0.0, 0.0, 100.0),
                 16.0,
+                &hover(None),
                 None,
+                false,
             );
             assert!(surface.fills.is_empty());
             assert!(surface.text_runs.is_empty());
@@ -2026,7 +2344,16 @@ pub(crate) mod native_surface_paint {
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
-            let layout = paint(&table, &mut surface, &theme, rect, 16.0, None);
+            let layout = paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
 
             let expected_sep_x = layout.columns[0].x + layout.columns[0].width - 0.5;
             let sep_fills: Vec<_> = surface
@@ -2037,6 +2364,1195 @@ pub(crate) mod native_surface_paint {
             // One in the header band, one per visible body row (2 rows).
             assert_eq!(sep_fills.len(), 3);
         }
+
+        /// Header, footer, sort, selection, hover, and `h_scroll` all in
+        /// one paint — `paint_inner`'s loop over `paint_header`/`paint_row`
+        /// composes every optional feature exactly like a plainer table
+        /// does one at a time in the tests above.
+        #[test]
+        fn header_footer_sort_selection_hover_and_h_scroll_all_paint_together() {
+            let mut table = two_col_table();
+            table.sort = Some((0, SortDirection::Ascending));
+            table.selected_idx = Some(0);
+            table.h_scroll = 5.0;
+            table.footer = Some(DataRow {
+                cells: vec![StyledText::plain("Total"), StyledText::plain("3")],
+                decoration: Decoration::Normal,
+            });
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            // Row 1 hovered while row 0 is selected — exercises both
+            // tints in the same paint.
+            let layout = paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(Some(1)),
+                None,
+                false,
+            );
+
+            let expected_sort = format!("Name {}", crate::codicon::SORT_ASCENDING);
+            assert!(surface.styled_runs.iter().any(|r| r.1 == expected_sort));
+
+            assert_eq!(surface.fills_alpha.len(), 2);
+            assert!(surface
+                .fills_alpha
+                .iter()
+                .any(|(_, c, _)| *c == theme.selection_bg));
+            assert!(surface
+                .fills_alpha
+                .iter()
+                .any(|(_, c, _)| *c == theme.tab_bar_bg));
+
+            assert!(surface.styled_runs.iter().any(|r| r.1 == "Total"));
+
+            let expected_sep_x =
+                layout.columns[0].x + layout.columns[0].width - layout.h_scroll - 0.5;
+            assert!(surface
+                .fills
+                .iter()
+                .any(|(r, c)| *c == theme.separator && (r.x - expected_sep_x).abs() < 0.01));
+            assert_eq!(layout.h_scroll, 5.0);
+        }
+
+        /// [`paint_row`]'s `cell_hook` is tried for every column before the
+        /// default [`paint_cell`] text painter: declining (`false`) for a
+        /// column falls through to the default, so a consumer (e.g.
+        /// `TreeTable`) can override only column 0 while every other
+        /// column still renders exactly as [`paint_cell`] always has.
+        #[test]
+        fn paint_row_hook_paints_column_0_default_paints_the_rest() {
+            let table = two_col_table();
+            let theme = Theme::default();
+            let surface_for_measure = RecordingSurface::default();
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let layout = {
+                let measure = SurfaceTextMeasure(&surface_for_measure);
+                pixel_data_table_layout(&table, rect.width, rect.height, 16.0, &measure)
+            };
+
+            let mut surface = RecordingSurface::default();
+            let mut hook_calls: Vec<usize> = Vec::new();
+            let hook_color = Color::rgb(9, 9, 9);
+            let mut hook =
+                |surface: &mut dyn PaintSurface, col_idx: usize, cell_rect: Rect| -> bool {
+                    hook_calls.push(col_idx);
+                    if col_idx == 0 {
+                        surface.surface_fill_rect(cell_rect, hook_color);
+                        true
+                    } else {
+                        false
+                    }
+                };
+            let ctx = TablePaintCtx {
+                table: &table,
+                layout: &layout,
+                theme: &theme,
+                rect,
+                line_height: 16.0,
+            };
+            paint_row(
+                &mut surface,
+                &ctx,
+                rect.y + layout.header_height,
+                0,
+                None,
+                false,
+                Some(&mut hook),
+            );
+
+            assert_eq!(hook_calls, vec![0, 1]);
+            // Column 0 ("alpha") was painted by the hook's own fill, not
+            // the default text painter.
+            assert!(surface.fills.iter().any(|(_, c)| *c == hook_color));
+            assert!(!surface.text_runs.iter().any(|r| r.1 == "alpha"));
+            // Column 1 ("1") declined by the hook, so it fell through to
+            // the default `paint_cell` text painter.
+            assert!(surface.text_runs.iter().any(|r| r.1 == "1"));
+        }
+    }
+}
+
+// ── `crate::primitive::Primitive` impl ──────────────────────────────
+//
+// Mirrors `crate::primitives::list::ListView`'s pilot impl (see that
+// type's own "Primitive pilot" section): `paint`'s pixel-backend branch
+// needs `native_surface_paint`; `paint_cells` needs [`paint_cells`] and
+// `ratatui` — gated to whichever of those a build actually has, same as
+// those modules themselves.
+
+/// [`crate::primitive::Primitive::Layout`] for [`DataTable`] — the
+/// resolved [`DataTableLayout`] paired with the absolute area it was
+/// laid out into plus the row count/scroll offset
+/// [`DataTableLayout::hit_test`]'s fixed signature needs but doesn't
+/// itself carry (see that method's own `scroll_offset`/`total_rows`
+/// parameters).
+///
+/// `#[non_exhaustive]`: backend-returned, never constructed by a
+/// consumer via struct literal, same convention as [`DataTableLayout`]
+/// itself.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DataTablePrimitiveLayout {
+    /// Absolute area [`DataTable::layout`] was (indirectly) called
+    /// with — [`Self::hit_test`] subtracts this rect's origin before
+    /// delegating to [`DataTableLayout::hit_test`], whose own `x`/`y`
+    /// are relative to it.
+    pub area: Rect,
+    /// Row height resolved from the [`crate::primitive::LayoutCtx`]
+    /// [`Primitive::layout`](crate::primitive::Primitive::layout) was
+    /// called with.
+    pub line_height: f32,
+    /// Nerd-Font toggle resolved the same way.
+    pub nerd_fonts_enabled: bool,
+    /// The table-local layout itself.
+    pub layout: DataTableLayout,
+    /// The first painted row: [`DataTable::effective_scroll_offset`] for
+    /// the paint state's `scroll_px` at the time [`Primitive::layout`]
+    /// was called — [`Self::hit_test`] needs this to resolve a `y` into
+    /// an absolute row index, since [`DataTableLayout`] itself carries
+    /// no row count or scroll position.
+    pub scroll_offset: usize,
+    /// `self.rows.len()` at the same time, for the same reason — the real
+    /// extent for a windowed table.
+    pub total_rows: usize,
+    /// The band a windowed table ([`DataTable::items_window`]) was laid
+    /// out through, `None` for an unwindowed one. [`Self::scroll_offset`]
+    /// and [`Self::total_rows`] are absolute either way, so a hit resolves
+    /// to an absolute row.
+    pub window: Option<Box<crate::behaviour::row_window::WindowedLayout<DataTable>>>,
+    /// A windowed table's vertical scrollbar, sized from the real extent
+    /// and painted over the band's own; `None` for an unwindowed table.
+    pub vscrollbar: Option<crate::primitives::scrollbar::Scrollbar>,
+    /// [`Self::vscrollbar`]'s own resolved layout.
+    pub vscrollbar_layout: Option<crate::primitives::scrollbar::ScrollbarLayout>,
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTablePrimitiveLayout {
+    /// Hit-test at an absolute `(x, y)` — subtracts [`Self::area`]'s
+    /// origin before delegating to [`DataTableLayout::hit_test`].
+    pub fn hit_test(&self, x: f32, y: f32) -> DataTableHit {
+        self.layout.hit_test(
+            x - self.area.x,
+            y - self.area.y,
+            self.scroll_offset,
+            self.total_rows,
+        )
+    }
+}
+
+/// One addressable part of a laid-out [`DataTable`], packed into a
+/// [`crate::interactive::SubTarget`] for hover/press routing and the
+/// frame's sub-region zones.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataTableSubPart {
+    /// Column `col`'s header cell.
+    Header(usize),
+    /// The divider to the right of column `col`'s header.
+    HeaderDivider(usize),
+    /// Body row `idx` (absolute, into [`DataTable::rows`]).
+    Row(usize),
+    /// The vertical scrollbar track.
+    Scrollbar,
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTableSubPart {
+    /// This part as a [`crate::interactive::SubTarget`].
+    pub fn sub_target(self) -> crate::interactive::SubTarget {
+        let (kind, idx) = match self {
+            Self::Header(i) => (1u64, i as u64),
+            Self::HeaderDivider(i) => (2, i as u64),
+            Self::Row(i) => (3, i as u64),
+            Self::Scrollbar => (4, 0),
+        };
+        crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
+    }
+
+    /// The part `sub` names, or `None` for a target this widget never
+    /// produces.
+    pub fn from_sub_target(sub: crate::interactive::SubTarget) -> Option<Self> {
+        let idx = (sub.0 & 0xffff_ffff) as usize;
+        match sub.0 >> 32 {
+            1 => Some(Self::Header(idx)),
+            2 => Some(Self::HeaderDivider(idx)),
+            3 => Some(Self::Row(idx)),
+            4 => Some(Self::Scrollbar),
+            _ => None,
+        }
+    }
+
+    /// The body row this part is, if it is one.
+    pub fn row(self) -> Option<usize> {
+        match self {
+            Self::Row(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTable {
+    /// The row paint state for one paint: hover from the runtime's
+    /// pointer state for this table (falling back to the caller's own
+    /// [`crate::primitive::PaintState`]), and the caller's pixel-precise
+    /// scroll, press and stripe.
+    pub(crate) fn row_paint_state(&self, env: &crate::PaintEnv) -> DataTablePaintState {
+        self.row_paint_state_at(env, 0, env.state.scroll_px().or(self.scroll_px))
+    }
+
+    /// [`Self::row_paint_state`] for a band whose row `0` is absolute row
+    /// `band_start`, painted at sub-row `scroll_px`.
+    fn row_paint_state_at(
+        &self,
+        env: &crate::PaintEnv,
+        band_start: usize,
+        scroll_px: Option<f32>,
+    ) -> DataTablePaintState {
+        let in_range = |i: usize| {
+            i.checked_sub(band_start)
+                .filter(|rel| *rel < self.rows.len())
+        };
+        let row_of = |sub: Option<crate::interactive::SubTarget>| {
+            sub.and_then(DataTableSubPart::from_sub_target)
+                .and_then(DataTableSubPart::row)
+                .and_then(in_range)
+        };
+        DataTablePaintState::default()
+            .with_hovered_idx(row_of(env.hovered_sub(&self.id)).or(env.state.hovered_idx()))
+            .with_pressed_idx(row_of(env.pressed_sub(&self.id)).or(env.state.pressed_idx()))
+            .with_scroll_px(scroll_px)
+            .with_striped(self.striped || env.state.striped())
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTable {
+    /// The unwindowed layout at an explicit sub-row `scroll_px`.
+    fn layout_at(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+        scroll_px: Option<f32>,
+    ) -> DataTablePrimitiveLayout {
+        // `ctx.units()` separates TUI's whole-cell `line_height`
+        // convention from a real pixel font metric, even when both
+        // features are compiled into the same binary.
+        let scroll_offset = self.effective_scroll_offset(ctx.line_height, scroll_px);
+        #[cfg(feature = "tui")]
+        if ctx.units() == crate::primitive::Units::Cells {
+            let area = crate::tui::backend::q_rect_to_ratatui(rect);
+            let layout = paint_cells::cell_data_table_layout(area, self);
+            return DataTablePrimitiveLayout {
+                area: rect,
+                line_height: ctx.line_height,
+                nerd_fonts_enabled: ctx.nerd_fonts_enabled,
+                scroll_offset,
+                total_rows: self.rows.len(),
+                layout,
+                window: None,
+                vscrollbar: None,
+                vscrollbar_layout: None,
+            };
+        }
+        // Content columns measure their titles through the backend's own
+        // text measurer in the bold chrome font the header paints them
+        // in, so a title that sized its column paints in full and the
+        // column a click resolves to is the column painted there.
+        let measure = layout_metrics::LayoutCtxMeasure {
+            ctx,
+            role: crate::FontRole::Chrome,
+        };
+        let header_measure = layout_metrics::LayoutCtxMeasure {
+            ctx,
+            role: crate::FontRole::ChromeBold,
+        };
+        let mut layout = layout_metrics::pixel_data_table_layout_with_header(
+            self,
+            rect.width,
+            rect.height,
+            ctx.line_height,
+            &measure,
+            &header_measure,
+        );
+        layout.scroll_sub_px = self.scroll_sub_row_px(ctx.line_height, scroll_px);
+        DataTablePrimitiveLayout {
+            area: rect,
+            line_height: ctx.line_height,
+            nerd_fonts_enabled: ctx.nerd_fonts_enabled,
+            scroll_offset,
+            total_rows: self.rows.len(),
+            layout,
+            window: None,
+            vscrollbar: None,
+            vscrollbar_layout: None,
+        }
+    }
+
+    /// The layout of a windowed table: only the band of rows the viewport
+    /// shows is materialised (empty rows outside the loaded slice), laid
+    /// out at offset `0`; the hit geometry and the scrollbar use the
+    /// absolute offset and the real extent.
+    fn windowed_layout(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+        scroll_px: Option<f32>,
+        window: crate::behaviour::row_window::ItemsWindow,
+    ) -> DataTablePrimitiveLayout {
+        use crate::behaviour::row_window;
+        let cells = ctx.units() == crate::primitive::Units::Cells;
+        let row_h = if cells { 1.0 } else { ctx.line_height };
+        let (scroll, rem) = row_window::split_scroll_px(self.scroll_offset, scroll_px, row_h);
+        let rem = if cells { None } else { rem };
+        let loaded = self.rows.len();
+        let total = window.row_count(loaded);
+        let band_rows = row_window::band_rows_for(rect.height, row_h);
+        let band = row_window::band(window, loaded, scroll, band_rows);
+        let mut rows = row_window::materialise(&self.rows, window, band, |_| DataRow {
+            cells: Vec::new(),
+            decoration: Decoration::default(),
+        });
+        // A band near the end of an overflowing table is padded past the
+        // last row, so the band still overflows its viewport and reserves
+        // the scrollbar strip the real extent needs; the padding never
+        // hit-tests, since rows resolve against the real total.
+        if total > band_rows - row_window::BAND_PAD_ROWS {
+            rows.resize(
+                band_rows,
+                DataRow {
+                    cells: Vec::new(),
+                    decoration: Decoration::default(),
+                },
+            );
+        }
+        let band_table = DataTable {
+            rows,
+            scroll_offset: 0,
+            selected_idx: row_window::band_relative(self.selected_idx, band),
+            selected_indices: (self.selected_indices.iter())
+                .filter_map(|&i| row_window::band_relative(Some(i), band))
+                .collect(),
+            items_window: None,
+            scroll_px: None,
+            ..self.clone()
+        };
+        let mut layout = band_table.layout_at(ctx, rect, rem);
+        layout.scroll_offset = band.start;
+        layout.total_rows = total;
+        let viewport_rows = layout.layout.visible_rows;
+        layout.vscrollbar = layout.layout.v_scrollbar_track.and_then(|track| {
+            row_window::extent_scrollbar(
+                self.id,
+                Rect::new(
+                    rect.x + track.x,
+                    rect.y + track.y,
+                    track.width,
+                    track.height,
+                ),
+                total,
+                band.start,
+                rem,
+                viewport_rows,
+                layout.layout.row_height,
+            )
+        });
+        layout.vscrollbar_layout = layout
+            .vscrollbar
+            .as_ref()
+            .map(|sb| crate::primitive::Primitive::layout(sb, ctx, sb.track));
+        layout.window = Some(Box::new(row_window::WindowedLayout {
+            band,
+            total,
+            loaded: (window.start, loaded),
+            scroll: band.start,
+            viewport_rows,
+            scroll_px: rem,
+            live: Box::new(band_table),
+        }));
+        layout
+    }
+
+    /// What this table paints for `layout`: a windowed table's band, or
+    /// `live`; with the row paint state rebased onto it.
+    fn paint_target<'a>(
+        live: &'a DataTable,
+        layout: &'a DataTablePrimitiveLayout,
+        env: &crate::PaintEnv,
+    ) -> (&'a DataTable, DataTablePaintState) {
+        match &layout.window {
+            Some(w) => (
+                w.live.as_ref(),
+                w.live.row_paint_state_at(env, w.band.start, w.scroll_px),
+            ),
+            None => (live, live.row_paint_state(env)),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl crate::primitive::Primitive for DataTable {
+    type Layout = DataTablePrimitiveLayout;
+    type Event = DataTableEvent;
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::DataTable(self.clone())
+    }
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// One line-height row per row of the real collection — what a
+    /// container sizing this table to its content gives it. No intrinsic
+    /// width.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let _ = avail;
+        crate::NaturalSize::new(
+            None,
+            Some(self.row_count() as f32 * ctx.line_height.max(1.0)),
+        )
+    }
+
+    /// The table resolves through its own state first
+    /// ([`DataTable::live`]), and a windowed one
+    /// ([`DataTable::items_window`]) lays out only the band its viewport
+    /// shows — see [`crate::behaviour::row_window`].
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+        let resolved = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            state
+                .and_then(|s| s.downcast_ref::<DataTableState>())
+                .map(|s| self.resolved(s))
+        });
+        let live = self.live_at(resolved);
+        // The paint state's `scroll_px` resolves the starting row and its
+        // sub-row shift exactly as the painters resolve them, so a point
+        // hit-tests the row painted under it; it wins over the
+        // descriptor's own.
+        let scroll_px = ctx.paint_state().scroll_px().or(live.scroll_px);
+        match live.items_window {
+            None => live.layout_at(ctx, rect, scroll_px),
+            Some(window) => live.windowed_layout(ctx, rect, scroll_px, window),
+        }
+    }
+
+    fn paint(
+        &self,
+        layout: &Self::Layout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            let live = self.live(env.widget_state_as::<DataTableState>());
+            let (painted, state) = Self::paint_target(&live, layout, env);
+            native_surface_paint::paint_laid_out(
+                painted,
+                surface,
+                env.theme(),
+                layout.area,
+                layout.line_height,
+                &state,
+                layout.nerd_fonts_enabled,
+                layout.layout.clone(),
+            );
+            if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
+                crate::primitive::Primitive::paint(sb, sb_layout, surface, env);
+            }
+        }
+        // A `tui`-only build has no `PaintSurface` to paint into at all;
+        // TUI paints through `Self::paint_cells`.
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, env);
+        }
+    }
+
+    /// Paints through the cell-grid rasteriser, with this paint's row
+    /// state and the descriptor's glyphs.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &Self::Layout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let live = self.live(env.widget_state_as::<DataTableState>());
+        let (painted, state) = Self::paint_target(&live, layout, env);
+        let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
+        paint_cells::draw_data_table_inner(
+            cells,
+            area,
+            painted,
+            env.theme(),
+            &state,
+            None,
+            layout.nerd_fonts_enabled,
+        );
+        if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
+            crate::primitive::Primitive::paint_cells(sb, sb_layout, cells, env);
+        }
+    }
+}
+
+// ── Interactive: keyboard nav, typeahead, selection, resize, wheel ────
+//
+// Controlled mode: `selected_idx`, `scroll_offset` and `column_overrides`
+// stay descriptor fields the app owns. `handle` computes the next value
+// from the descriptor and reports it as a `DataTableEvent`; the app
+// applies it before the next frame. `DataTableState` holds only gesture
+// data.
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl crate::interactive::WidgetAction for DataTableEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::DataTable(id, self)
+    }
+}
+
+/// An in-progress header divider drag: the column left of the divider and
+/// the layout the drag started from, so every move resolves against the
+/// widths the user grabbed rather than the ones it has since produced.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[derive(Debug, Clone)]
+pub struct ColumnResizeDrag {
+    /// The column to the left of the dragged divider.
+    pub col: usize,
+    /// The table-local layout at the press.
+    pub base: DataTableLayout,
+}
+
+/// [`crate::interactive::Interactive::State`] for [`DataTable`]: gesture
+/// data only — the multi-selection a Ctrl/Cmd or Shift gesture grew, the
+/// typeahead buffer, the keyboard's column cursor and an in-progress
+/// column resize or scrollbar thumb drag.
+///
+/// `#[non_exhaustive]`: a future gesture field is additive.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[non_exhaustive]
+#[derive(Debug, Default)]
+pub struct DataTableState {
+    /// The multi-selection set and its range anchor.
+    pub selection: crate::types::SelectionCore,
+    /// The debounced "type to jump" buffer, matched on column 0's text.
+    pub typeahead: crate::behaviour::typeahead::Typeahead,
+    /// The column Left/Right last moved to.
+    pub cursor_col: Option<usize>,
+    /// The row the last keyboard move or click landed on — the moving end
+    /// of a Shift extension, which `DataTable::selected_idx` alone cannot
+    /// carry. It counts only while the descriptor's `selected_idx` lies
+    /// inside [`Self::selection`]'s set; once the app selects elsewhere,
+    /// the descriptor wins.
+    pub cursor: Option<usize>,
+    /// A header divider drag in progress.
+    pub resize: Option<ColumnResizeDrag>,
+    /// A scrollbar thumb drag in progress.
+    pub thumb: Option<crate::primitives::scrollbar::ThumbDrag>,
+    /// The selection the last move landed on, against the descriptor's
+    /// `selected_idx` — see [`crate::behaviour::row_window::HostLatch`].
+    pub selected: crate::behaviour::row_window::HostLatch<Option<usize>>,
+    /// The scroll row the last move or scroll landed on, against the
+    /// descriptor's `scroll_offset`.
+    pub scroll: crate::behaviour::row_window::HostLatch<usize>,
+    /// Repeat suppression for a windowed table's
+    /// [`crate::UiEvent::RowsRequested`].
+    pub rows_requested: crate::behaviour::row_window::RowsRequestLatch,
+    /// The descriptor `selected_idx` the last [`Interactive::settle`]
+    /// saw: a new one is the app moving the selection, which scrolls it
+    /// into view.
+    ///
+    /// [`Interactive::settle`]: crate::interactive::Interactive::settle
+    pub followed_selection: Option<Option<usize>>,
+}
+
+/// Narrowest width a divider drag shrinks a column to, in the table's
+/// native unit.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+const MIN_RESIZE_WIDTH: f32 = 4.0;
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTable {
+    /// Rows that fit the body, at least one.
+    fn page_rows(layout: &DataTablePrimitiveLayout) -> usize {
+        layout.layout.visible_rows.max(1)
+    }
+
+    /// The largest whole-row scroll offset.
+    fn max_scroll(&self, layout: &DataTablePrimitiveLayout) -> usize {
+        self.row_count().saturating_sub(layout.layout.visible_rows)
+    }
+
+    /// The `(selected_idx, scroll_offset)` `state` resolves this
+    /// descriptor to — see [`crate::behaviour::row_window::HostLatch`].
+    fn resolved(&self, state: &DataTableState) -> (Option<usize>, usize) {
+        (
+            state.selected.get(&self.selected_idx),
+            state.scroll.get(&self.scroll_offset),
+        )
+    }
+
+    /// This table with `state`'s resolved selection and scroll applied —
+    /// the descriptor it lays out and paints as.
+    pub fn live(&self, state: Option<&DataTableState>) -> std::borrow::Cow<'_, Self> {
+        self.live_at(state.map(|s| self.resolved(s)))
+    }
+
+    fn live_at(&self, resolved: Option<(Option<usize>, usize)>) -> std::borrow::Cow<'_, Self> {
+        match resolved {
+            Some((selected_idx, scroll_offset))
+                if (selected_idx, scroll_offset) != (self.selected_idx, self.scroll_offset) =>
+            {
+                std::borrow::Cow::Owned(Self {
+                    selected_idx,
+                    scroll_offset,
+                    ..self.clone()
+                })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// The keyboard cursor row: [`DataTableState::cursor`] while the
+    /// resolved selection still lies in the widget's own selection set,
+    /// otherwise the resolved selection.
+    fn current_idx(&self, state: &DataTableState) -> Option<usize> {
+        let selected = self.resolved(state).0;
+        let in_set = selected.is_some_and(|idx| state.selection.selected.contains(&idx));
+        match state.cursor {
+            Some(cursor) if in_set && cursor < self.row_count() => Some(cursor),
+            _ => selected,
+        }
+    }
+
+    /// Latch a scroll to `scroll_offset` and report it, or just consume
+    /// when it did not move.
+    fn scroll_to(
+        &self,
+        state: &mut DataTableState,
+        layout: &DataTablePrimitiveLayout,
+        scroll_offset: usize,
+    ) -> crate::Handled<DataTableEvent> {
+        if scroll_offset == layout.scroll_offset {
+            crate::Handled::Consumed
+        } else {
+            state.scroll.set(&self.scroll_offset, scroll_offset);
+            crate::Handled::Event(DataTableEvent::ScrollChanged { scroll_offset })
+        }
+    }
+
+    /// Move the cursor row to `target`, scroll it into view, and report
+    /// the move — a Shift-extended move grows the multi-selection instead
+    /// of collapsing it.
+    fn move_cursor(
+        &self,
+        state: &mut DataTableState,
+        target: usize,
+        extend: bool,
+        layout: &DataTablePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::interactive::WidgetAction;
+        use crate::types::SelectionGesture;
+        use crate::Handled;
+        let scroll_offset = crate::behaviour::scroll::ensure_visible(
+            layout.scroll_offset,
+            layout.layout.visible_rows,
+            target,
+        );
+        if scroll_offset != layout.scroll_offset {
+            state.scroll.set(&self.scroll_offset, scroll_offset);
+            cx.emit(DataTableEvent::ScrollChanged { scroll_offset }.into_ui_event(self.id));
+        }
+        let current = self.current_idx(state);
+        let selected = self.resolved(state).0;
+        state.cursor = Some(target);
+        state.selected.set(&self.selected_idx, Some(target));
+        // A windowed table's selection set could span the whole
+        // collection, so an extending move over one moves only the cursor.
+        if extend && self.items_window.is_none() {
+            let indices = state
+                .selection
+                .on_gesture(current, target, SelectionGesture::Range);
+            return Handled::Event(DataTableEvent::SelectionSet { indices });
+        }
+        let was_single = state.selection.selected.len() <= 1;
+        state
+            .selection
+            .on_gesture(Some(target), target, SelectionGesture::Replace);
+        if selected == Some(target) && was_single {
+            return Handled::Consumed;
+        }
+        Handled::Event(DataTableEvent::RowSelected { idx: target })
+    }
+
+    /// One keystroke while the table has focus.
+    fn handle_key(
+        &self,
+        state: &mut DataTableState,
+        event: &crate::interactive::KeyEvent,
+        layout: &DataTablePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::behaviour::nav::{FlatNav, NavKey};
+        use crate::event::{Key, NamedKey};
+        use crate::Handled;
+
+        let mods = event.modifiers;
+        let no_accel = !(mods.ctrl || mods.alt || mods.cmd);
+        if let Some(nav) = NavKey::from_key(event) {
+            let page = Self::page_rows(layout);
+            let nav = match nav {
+                NavKey::PageUp(_) => NavKey::PageUp(page),
+                NavKey::PageDown(_) => NavKey::PageDown(page),
+                other => other,
+            };
+            let current = self.current_idx(state);
+            let extend = mods.shift && self.live_selection_mode() == SelectionMode::Multi;
+            return match FlatNav::mv_all(self.row_count(), current, nav, false) {
+                Some(target) => self.move_cursor(state, target, extend, layout, cx),
+                None => Handled::Ignored,
+            };
+        }
+        let cursor = self.current_idx(state);
+        state.selection.sync_painted(&self.selected_indices);
+        if let Some(indices) = state.selection.key(
+            self.live_selection_mode(),
+            &event.key,
+            mods,
+            cursor,
+            self.rows.len(),
+        ) {
+            return Handled::Event(DataTableEvent::SelectionSet { indices });
+        }
+        match &event.key {
+            Key::Named(dir @ (NamedKey::Left | NamedKey::Right)) => {
+                if self.columns.is_empty() {
+                    return Handled::Ignored;
+                }
+                let last = self.columns.len() - 1;
+                let col = match (state.cursor_col, dir) {
+                    (None, _) => 0,
+                    (Some(c), NamedKey::Left) => c.saturating_sub(1),
+                    (Some(c), _) => (c + 1).min(last),
+                };
+                if state.cursor_col == Some(col) {
+                    return Handled::Consumed;
+                }
+                state.cursor_col = Some(col);
+                Handled::Event(DataTableEvent::ColumnFocused { col })
+            }
+            Key::Named(NamedKey::Enter) => match self.resolved(state).0 {
+                Some(idx) if idx < self.row_count() => {
+                    Handled::Event(DataTableEvent::RowActivated { idx })
+                }
+                _ => Handled::Ignored,
+            },
+            // Typeahead matches the loaded rows only, which a windowed
+            // table's absolute cursor does not index.
+            Key::Char(c) if no_accel && !c.is_control() && self.items_window.is_none() => {
+                let labels: Vec<String> = self
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.cells
+                            .first()
+                            .map(|cell| cell.spans.iter().map(|s| s.text.as_str()).collect())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let from = self.current_idx(state).unwrap_or(0);
+                match state
+                    .typeahead
+                    .push_now(*c, |i| labels[i].as_str(), labels.len(), from)
+                {
+                    Some(idx) => self.move_cursor(state, idx, false, layout, cx),
+                    None => Handled::Consumed,
+                }
+            }
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// A press of `button` on body row `idx`, resolved by
+    /// [`crate::SelectionCore::press`]: a left press selects (or, in
+    /// [`SelectionMode::Multi`], grows the set with Ctrl/Cmd or Shift), a
+    /// right press asks for the context menu, any other button reports
+    /// [`DataTableEvent::RowClicked`].
+    fn handle_row_press(
+        &self,
+        state: &mut DataTableState,
+        idx: usize,
+        button: crate::event::MouseButton,
+        mods: Modifiers,
+        position: crate::event::Point,
+    ) -> crate::Handled<DataTableEvent> {
+        let current = self.current_idx(state);
+        state.selection.sync_painted(&self.selected_indices);
+        let press = state
+            .selection
+            .press(self.live_selection_mode(), current, idx, button, mods);
+        if button == crate::event::MouseButton::Left {
+            state.cursor = Some(idx);
+            state.selected.set(&self.selected_idx, Some(idx));
+        }
+        crate::Handled::Event(DataTableEvent::from_row_press(press, idx, mods, position))
+    }
+
+    /// Left press on the scrollbar track: the thumb starts a captured
+    /// drag, either side of it pages.
+    fn handle_scrollbar_press(
+        &self,
+        state: &mut DataTableState,
+        local: crate::event::Point,
+        layout: &DataTablePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::primitives::scrollbar::{PressZone, ThumbDrag};
+        let Some(track) = layout.layout.v_scrollbar_track else {
+            return crate::Handled::Consumed;
+        };
+        let visible = layout.layout.visible_rows;
+        let max = self.max_scroll(layout);
+        let scroll = layout.scroll_offset;
+        let sb = crate::primitives::row_stack::vscrollbar_thumb(
+            self.id,
+            track,
+            scroll,
+            None,
+            self.row_count(),
+            layout.layout.row_height,
+            visible as f32,
+        );
+        match sb.press_zone(local.y) {
+            PressZone::Thumb => {
+                state.thumb = Some(ThumbDrag::begin(
+                    local.y,
+                    scroll as f32,
+                    sb.travel(),
+                    max as f32,
+                ));
+                cx.capture_pointer();
+                crate::Handled::Consumed
+            }
+            PressZone::Before => self.scroll_to(state, layout, scroll.saturating_sub(visible)),
+            PressZone::After => self.scroll_to(state, layout, (scroll + visible).min(max)),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl crate::interactive::Interactive for DataTable {
+    type State = DataTableState;
+    type Action = DataTableEvent;
+
+    const SCROLLS_OWN_ROWS: bool = true;
+
+    /// One focus stop as a whole — rows and columns are navigated inside
+    /// [`Self::handle`].
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::Stop
+    }
+
+    /// Every visible header cell, header divider and body row, then the
+    /// scrollbar track — in widget-local coordinates, resolved the same
+    /// way [`DataTableLayout::hit_test`] resolves a point.
+    fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        let l = &layout.layout;
+        let x0 = l.inset_x;
+        let x1 = (l.viewport_width - l.inset_x - l.scrollbar_width).max(x0);
+        let clip = |x: f32, w: f32| {
+            let a = x.max(x0);
+            let b = (x + w).min(x1);
+            (b > a).then_some((a, b - a))
+        };
+        let mut out = Vec::new();
+        for (i, col) in l.columns.iter().enumerate() {
+            let vx = x0 + col.x - l.h_scroll;
+            if let Some((x, w)) = clip(vx, col.width) {
+                out.push((
+                    Rect::new(x, l.inset_y, w, l.header_height),
+                    DataTableSubPart::Header(i).sub_target(),
+                ));
+            }
+        }
+        let body_y = l.inset_y + l.header_height;
+        let body_bottom = body_y + l.visible_rows as f32 * l.row_height;
+        let visible = (l.visible_rows + usize::from(l.scroll_sub_px > 0.0))
+            .min(layout.total_rows.saturating_sub(layout.scroll_offset));
+        for r in crate::primitives::row_stack::stack_rows_from(
+            layout.scroll_offset,
+            l.scroll_sub_px,
+            visible,
+            x0,
+            body_y,
+            x1 - x0,
+            |_| (l.row_height, ()),
+        ) {
+            let top = r.bounds.y.max(body_y);
+            let h = (r.bounds.y + r.bounds.height).min(body_bottom) - top;
+            if h > 0.0 {
+                out.push((
+                    Rect::new(r.bounds.x, top, r.bounds.width, h),
+                    DataTableSubPart::Row(r.idx).sub_target(),
+                ));
+            }
+        }
+        if let Some(track) = l.v_scrollbar_track {
+            out.push((track, DataTableSubPart::Scrollbar.sub_target()));
+        }
+        out
+    }
+
+    fn handle(
+        &self,
+        state: &mut DataTableState,
+        event: &crate::interactive::RoutedEvent,
+        layout: &Self::Layout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::a11y::A11yAction;
+        use crate::event::MouseButton;
+        use crate::interactive::{PointerKind, RoutedEvent};
+        use crate::Handled;
+
+        let total = layout.total_rows;
+        let hit = |local: &crate::event::Point| {
+            layout
+                .layout
+                .hit_test(local.x, local.y, layout.scroll_offset, total)
+        };
+        let abs = |local: &crate::event::Point| {
+            crate::event::Point::new(local.x + layout.area.x, local.y + layout.area.y)
+        };
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                local,
+                mods,
+                ..
+            } => {
+                cx.request_focus(None);
+                match hit(local) {
+                    DataTableHit::Scrollbar => {
+                        self.handle_scrollbar_press(state, *local, layout, cx)
+                    }
+                    DataTableHit::HeaderDivider { col } => {
+                        state.resize = Some(ColumnResizeDrag {
+                            col,
+                            base: layout.layout.clone(),
+                        });
+                        cx.capture_pointer();
+                        Handled::Consumed
+                    }
+                    DataTableHit::Header { col } => {
+                        Handled::Event(DataTableEvent::HeaderClicked { col })
+                    }
+                    DataTableHit::Row { idx } => {
+                        self.handle_row_press(state, idx, MouseButton::Left, *mods, abs(local))
+                    }
+                    DataTableHit::Footer | DataTableHit::Empty => Handled::Consumed,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(MouseButton::Left),
+                local,
+                ..
+            } => match hit(local) {
+                DataTableHit::Row { idx } => {
+                    Handled::Event(DataTableEvent::RowDoubleClicked { idx })
+                }
+                _ => Handled::Ignored,
+            },
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(button),
+                local,
+                mods,
+                ..
+            } => match hit(local) {
+                DataTableHit::Row { idx } => {
+                    self.handle_row_press(state, idx, *button, *mods, abs(local))
+                }
+                _ => Handled::Ignored,
+            },
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                ..
+            } if state.resize.is_some() || state.thumb.is_some() => {
+                if let Some(drag) = &state.resize {
+                    let col_x = drag.base.columns[drag.col].x;
+                    let width = (drag.base.content_x(local.x) - col_x).max(MIN_RESIZE_WIDTH);
+                    return Handled::Event(DataTableEvent::ColumnResized {
+                        col: drag.col,
+                        width,
+                    });
+                }
+                match state.thumb.as_ref().and_then(|t| t.offset_at(local.y)) {
+                    Some(offset) => self.scroll_to(state, layout, offset.round() as usize),
+                    None => Handled::Consumed,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(MouseButton::Left),
+                ..
+            } if state.resize.is_some() || state.thumb.is_some() => {
+                state.resize = None;
+                state.thumb = None;
+                cx.release_pointer();
+                Handled::Consumed
+            }
+            RoutedEvent::Wheel { dy, .. } => {
+                let rows = crate::primitives::scrollbar::wheel_row_delta(*dy, 1.0);
+                let target = crate::primitives::scrollbar::scroll_by_clamped(
+                    layout.scroll_offset.min(self.max_scroll(layout)),
+                    rows,
+                    self.max_scroll(layout),
+                );
+                self.scroll_to(state, layout, target)
+            }
+            RoutedEvent::Key(key_event) => self.handle_key(state, key_event, layout, cx),
+            RoutedEvent::Action(A11yAction::Click) => match self.resolved(state).0 {
+                Some(idx) if idx < total => Handled::Event(DataTableEvent::RowActivated { idx }),
+                _ => Handled::Ignored,
+            },
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// A selection the app moved (a new descriptor `selected_idx`) that
+    /// lies outside the viewport scrolls into view, the way a selection
+    /// the table's own keys moved does — so an app that owns the
+    /// selection but leaves the scroll to the table keeps its selection
+    /// visible.
+    fn settle(&self, state: &mut DataTableState, layout: &DataTablePrimitiveLayout) -> bool {
+        if state.followed_selection == Some(self.selected_idx) {
+            return false;
+        }
+        state.followed_selection = Some(self.selected_idx);
+        let Some(row) = self.selected_idx else {
+            return false;
+        };
+        if state.selected.get(&self.selected_idx) != Some(row) || row >= self.row_count() {
+            return false;
+        }
+        state
+            .scroll
+            .follow_selection(self.scroll_offset, Self::page_rows(layout), row)
+    }
+
+    /// A windowed table asks for the rows around its viewport once it
+    /// scrolls outside the loaded slice — see
+    /// [`crate::behaviour::row_window::RowsRequestLatch`].
+    fn data_requested(
+        &self,
+        state: &mut DataTableState,
+        layout: &DataTablePrimitiveLayout,
+    ) -> Option<crate::UiEvent> {
+        let window = layout.window.as_ref()?;
+        state.rows_requested.request(
+            self.id,
+            window.window(),
+            window.loaded.1,
+            window.scroll,
+            window.viewport_rows,
+        )
+    }
+
+    /// This widget scrolled so `row` is its first visible row.
+    fn scrolled_to_row(&self, row: usize) -> Option<Self> {
+        Some(Self {
+            scroll_offset: row,
+            ..self.clone()
+        })
+    }
+
+    fn state_summary(&self, state: &DataTableState) -> crate::interactive::StateSummary {
+        let (selected, scroll) = self.resolved(state);
+        crate::interactive::StateSummary::scroll(scroll).with_selected_idx(selected)
     }
 }
 
@@ -2044,6 +3560,30 @@ pub(crate) mod native_surface_paint {
 mod tests {
     use super::*;
     use crate::types::StyledText;
+
+    /// A selection the app moves below the viewport scrolls into view
+    /// through `settle`, once per new selection.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn settle_scrolls_a_selection_the_app_moved_into_view_once() {
+        use crate::interactive::Interactive;
+        use crate::primitive::{LayoutCtx, Primitive};
+        let mut table = make_table(2, 100);
+        table.selected_idx = Some(70);
+        let mut state = DataTableState::default();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&table, &ctx, Rect::new(0.0, 0.0, 30.0, 10.0));
+        assert!(Interactive::settle(&table, &mut state, &layout));
+        let scroll = table.live(Some(&state)).scroll_offset;
+        let rows = layout.layout.visible_rows.max(1);
+        assert!(scroll <= 70 && 70 < scroll + rows, "{scroll}");
+        assert!(!Interactive::settle(&table, &mut state, &layout));
+    }
 
     fn make_table(ncols: usize, nrows: usize) -> DataTable {
         let columns: Vec<Column> = (0..ncols)
@@ -2062,11 +3602,15 @@ mod tests {
             })
             .collect();
         DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
             id: WidgetId::new("test"),
             columns,
             rows,
             selected_idx: None,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             sort: None,
             has_focus: false,
             show_scrollbar: false,
@@ -2075,6 +3619,8 @@ mod tests {
             column_overrides: Vec::new(),
             footer: None,
             bordered: false,
+            striped: false,
+            glyphs: None,
         }
     }
 
@@ -2132,10 +3678,20 @@ mod tests {
         assert!((layout.columns[2].width - 35.0).abs() < 0.01);
     }
 
+    #[test]
+    fn native_width_is_the_number_in_each_backends_own_unit() {
+        let mut table = make_table(3, 0);
+        table.columns[0].width = ColumnWidth::Native(12.0);
+        let cells = table.layout(80.0, 20.0, 1.0, 1.0, 0.0, |_| ColumnMeasure::new(80.0));
+        assert_eq!(cells.columns[0].width, 12.0);
+        let px = table.layout(800.0, 400.0, 16.0, 19.0, 0.0, |_| ColumnMeasure::new(80.0));
+        assert_eq!(px.columns[0].width, 12.0);
+    }
+
     /// `FixedCells(10.0)` on a cell-grid backend (`row_height <= 1.5`) is
     /// exactly 10 native units — unaffected by the measurer, which a
     /// cell-grid backend always drives with a character-count closure
-    /// anyway (see `tui::data_table::data_table_layout`). Column 0 is not
+    /// anyway (see `paint_cells::cell_data_table_layout`). Column 0 is not
     /// the last column, so pass 4's "stretch the last column to fill the
     /// viewport" never masks its declared width with the leftover space.
     #[test]
@@ -3149,25 +4705,49 @@ mod tests {
     }
 
     #[test]
-    fn v_scrollbar_strip_row_click_is_a_caller_concern() {
-        // A click over the vertical scrollbar track on a body row falls
-        // through to `Row { .. }` as row resolution is purely `y`-based.
-        // This is pre-existing behaviour. Callers that own a vertical
-        // scrollbar are expected to intercept the strip themselves before
-        // calling `hit_test`.
+    fn v_scrollbar_track_click_resolves_to_the_scrollbar_not_a_row() {
         let mut table = make_wide_table(200);
         table.show_scrollbar = true;
         table.h_scroll = 45.0;
         let layout = table.layout(60.0, 20.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(0.0));
-        assert!(layout.scrollbar_width > 0.0);
-
-        let sb_x = layout.viewport_width - layout.scrollbar_width;
+        let track = layout
+            .v_scrollbar_track
+            .expect("an overflowing table with show_scrollbar has a track");
+        assert_eq!(track.x, layout.viewport_width - layout.scrollbar_width);
+        assert_eq!(track.y, layout.header_height);
         let y_in_body = layout.header_height + 0.5;
         assert_eq!(
-            layout.hit_test(sb_x + 0.5, y_in_body, 0, 200),
-            DataTableHit::Row { idx: 0 },
-            "row branch does not filter the v-scrollbar strip — intentional, see comment on \
-             the row branch in `hit_test`"
+            layout.hit_test(track.x + 0.5, y_in_body, 0, 200),
+            DataTableHit::Scrollbar
+        );
+        assert_eq!(
+            layout.hit_test(track.x - 0.5, y_in_body, 0, 200),
+            DataTableHit::Row { idx: 0 }
+        );
+    }
+
+    #[test]
+    fn v_scrollbar_track_is_absent_when_the_rows_fit() {
+        let mut table = make_table(3, 2);
+        table.show_scrollbar = true;
+        let layout = table.layout(60.0, 20.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(0.0));
+        assert_eq!(layout.v_scrollbar_track, None);
+    }
+
+    #[test]
+    fn hit_test_resolves_the_row_painted_under_a_sub_row_scroll() {
+        // Rows 16 tall under a 19-tall header, scrolled 6px into row 3:
+        // row 3 is painted from y = 13 to 29, row 4 from 29 to 45.
+        let table = make_table(2, 40);
+        let mut layout = table.layout(200.0, 200.0, 16.0, 19.0, 0.0, |_| ColumnMeasure::new(0.0));
+        layout.scroll_sub_px = 6.0;
+        assert_eq!(
+            layout.hit_test(5.0, 28.0, 3, 40),
+            DataTableHit::Row { idx: 3 }
+        );
+        assert_eq!(
+            layout.hit_test(5.0, 30.0, 3, 40),
+            DataTableHit::Row { idx: 4 }
         );
     }
 
@@ -3226,10 +4806,18 @@ mod tests {
                 for cell_y in 0..22u32 {
                     let x = cell_x as f32 + 0.5;
                     let y = cell_y as f32 + 0.5;
+                    let on_track = layout.v_scrollbar_track.is_some_and(|t| {
+                        x >= t.x && x < t.x + t.width && y >= t.y && y < t.y + t.height
+                    });
                     for scroll_offset in [0usize, 7] {
+                        let expected = if on_track {
+                            DataTableHit::Scrollbar
+                        } else {
+                            legacy_hit_test(&layout, x, y, scroll_offset, 40)
+                        };
                         assert_eq!(
                             layout.hit_test(x, y, scroll_offset, 40),
-                            legacy_hit_test(&layout, x, y, scroll_offset, 40),
+                            expected,
                             "shape {i}: hit_test({x}, {y}, {scroll_offset}, 40) must match the \
                              pre-#550 algorithm exactly"
                         );
@@ -3285,6 +4873,8 @@ mod tests {
         // outer size.
         let flat = DataTable {
             bordered: false,
+            striped: false,
+            glyphs: None,
             ..table.clone()
         };
         let flat_layout = flat.layout(40.0, 10.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(0.0));
@@ -3338,5 +4928,238 @@ mod tests {
             None,
             "right border column is not the last column"
         );
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[cfg(test)]
+mod primitive_parity_tests {
+    use super::*;
+    use crate::backend::ImagePaintResult;
+    use crate::event::{Point, Viewport};
+    use crate::primitive::{LayoutCtx, Primitive};
+    use crate::style::Style;
+    use crate::theme::Theme;
+    use crate::types::Color;
+    use crate::Image;
+    use crate::PaintSurface;
+
+    /// Records every verb call as a formatted line, in call order — a
+    /// byte-for-byte equal log from two different call paths is strong
+    /// evidence they painted the same thing. Mirrors
+    /// `crate::primitives::list::primitive_parity_tests::LogSurface`.
+    #[derive(Default)]
+    struct LogSurface {
+        calls: Vec<String>,
+    }
+
+    impl PaintSurface for LogSurface {
+        fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+        fn surface_end_frame(&mut self) {}
+        fn surface_viewport(&self) -> Viewport {
+            Viewport::new(300.0, 200.0, 1.0)
+        }
+        fn surface_line_height(&self) -> f32 {
+            16.0
+        }
+        fn surface_char_width(&self) -> f32 {
+            8.0
+        }
+        fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+            (text.chars().count() as f32 * 8.0, 14.0)
+        }
+        fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
+            self.calls.push(format!("fill_rect {rect:?} {color:?}"));
+        }
+        fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+            self.calls
+                .push(format!("fill_rounded_rect {rect:?} {radius} {color:?}"));
+        }
+        fn surface_stroke_rect(&mut self, rect: Rect, color: Color, stroke_width: f32) {
+            self.calls
+                .push(format!("stroke_rect {rect:?} {color:?} {stroke_width}"));
+        }
+        fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
+            self.calls
+                .push(format!("draw_text_run {rect:?} {text:?} {color:?}"));
+        }
+        fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
+            self.calls.push(format!(
+                "draw_line {from:?} {to:?} {color:?} {stroke_width}"
+            ));
+        }
+        fn surface_push_clip(&mut self, rect: Rect) {
+            self.calls.push(format!("push_clip {rect:?}"));
+        }
+        fn surface_pop_clip(&mut self) {
+            self.calls.push("pop_clip".to_string());
+        }
+        fn surface_draw_image(&mut self, rect: Rect, _image: &Image) -> ImagePaintResult {
+            self.calls.push(format!("surface_draw_image {rect:?}"));
+            ImagePaintResult::Unsupported
+        }
+    }
+
+    fn sample_table() -> DataTable {
+        DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
+            id: WidgetId::new("pods"),
+            columns: vec![
+                Column {
+                    title: "Name".to_string(),
+                    width: ColumnWidth::Flex(2.0),
+                    align: ColumnAlign::Left,
+                },
+                Column {
+                    title: "Age".to_string(),
+                    width: ColumnWidth::FixedCells(5.0),
+                    align: ColumnAlign::Right,
+                },
+            ],
+            rows: (0..5)
+                .map(|i| DataRow {
+                    cells: vec![
+                        StyledText::plain(format!("pod-{i}")),
+                        StyledText::plain("3d"),
+                    ],
+                    decoration: Decoration::default(),
+                })
+                .collect(),
+            selected_idx: Some(2),
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: Some((0, SortDirection::Ascending)),
+            has_focus: true,
+            show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: vec![],
+            footer: None,
+            bordered: false,
+            striped: false,
+            glyphs: None,
+        }
+    }
+
+    /// The acceptance criterion: `DataTable`'s [`Primitive::layout`] +
+    /// [`Primitive::paint`] must produce the exact same verb log as
+    /// calling [`native_surface_paint::paint_with_state`] directly with
+    /// the equivalent arguments.
+    #[test]
+    fn data_table_primitive_paint_matches_native_surface_paint() {
+        let table = sample_table();
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, true);
+        let theme = Theme::default();
+        let style = Style::default();
+
+        let via_primitive_layout = Primitive::layout(&table, &ctx, rect);
+        let mut via_primitive_surface = LogSurface::default();
+        Primitive::paint(
+            &table,
+            &via_primitive_layout,
+            &mut via_primitive_surface,
+            &crate::PaintEnv::new(&theme, &style),
+        );
+
+        let state = DataTablePaintState::default();
+        let mut direct_surface = LogSurface::default();
+        native_surface_paint::paint_with_state(
+            &table,
+            &mut direct_surface,
+            &theme,
+            rect,
+            ctx.line_height,
+            &state,
+            None,
+            ctx.nerd_fonts_enabled,
+        );
+
+        assert!(
+            !via_primitive_surface.calls.is_empty(),
+            "the table must paint something for this comparison to be meaningful"
+        );
+        assert_eq!(via_primitive_surface.calls, direct_surface.calls);
+
+        // Not just the same paint verbs: the exact geometry `Primitive::layout`
+        // resolved (and handed to a caller to hit-test against) must equal
+        // what the shared pixel resolver returns for this surface's own
+        // metrics, so a glyph-width estimate that drifted from what `paint`
+        // actually measured can't hide behind an unchanged paint-verb log.
+        let resolver_layout = layout_metrics::pixel_data_table_layout(
+            &table,
+            rect.width,
+            rect.height,
+            ctx.line_height,
+            &native_surface_paint::SurfaceTextMeasure(&LogSurface::default()),
+        );
+        assert_eq!(via_primitive_layout.layout, resolver_layout);
+    }
+
+    /// `Content` columns size through the backend's own text measurer
+    /// (the metric the painter positions text with), not a nominal
+    /// `char_width` per glyph.
+    #[test]
+    fn primitive_layout_sizes_content_columns_with_the_backends_measurer() {
+        let mut table = sample_table();
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 500.0,
+        };
+        let rect = Rect::new(0.0, 0.0, 400.0, 80.0);
+        let measure = |text: &str, _role: crate::FontRole| text.chars().count() as f32 * 3.0;
+        let ctx = LayoutCtx::new(16.0, 8.0, true).with_measurer(&measure);
+        let layout = Primitive::layout(&table, &ctx, rect);
+        let title_len = table.columns[0].title.chars().count() as f32;
+        assert_eq!(layout.layout.columns[0].width, title_len * 3.0);
+    }
+
+    /// The pixel paint reads its row state from the env: a caller's
+    /// `striped` paints the alternate-row tint, and the descriptor's own
+    /// `striped` does the same with no caller state at all.
+    #[test]
+    fn primitive_paint_stripes_from_the_env_state_or_the_descriptor() {
+        let mut table = sample_table();
+        let rect = Rect::new(0.0, 0.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, true);
+        let theme = Theme::default();
+        let style = Style::default();
+        let alt = format!("{:?}", theme.row_alt_bg(theme.background));
+        let paint = |table: &DataTable, state: &DataTablePaintState| {
+            let layout = Primitive::layout(table, &ctx, rect);
+            let mut surface = LogSurface::default();
+            let env = crate::PaintEnv::new(&theme, &style).with_state(state);
+            Primitive::paint(table, &layout, &mut surface, &env);
+            surface.calls.iter().any(|c| c.contains(&alt))
+        };
+        assert!(!paint(&table, &DataTablePaintState::default()));
+        assert!(paint(
+            &table,
+            &DataTablePaintState::default().with_striped(true)
+        ));
+        table.striped = true;
+        assert!(paint(&table, &DataTablePaintState::default()));
+    }
+
+    /// [`DataTablePrimitiveLayout::hit_test`] subtracts the area's
+    /// origin before delegating — a click at the layout's absolute
+    /// origin must resolve to the same hit as `(0, 0)` on the
+    /// table-local [`DataTableLayout::hit_test`].
+    #[test]
+    fn primitive_layout_hit_test_is_relative_to_area_origin() {
+        let table = sample_table();
+        let rect = Rect::new(10.0, 20.0, 200.0, 80.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, true);
+
+        let layout = Primitive::layout(&table, &ctx, rect);
+        let local = layout.layout.hit_test(0.0, 0.0, 0, table.rows.len());
+        let absolute = layout.hit_test(rect.x, rect.y);
+        assert_eq!(local, absolute);
     }
 }

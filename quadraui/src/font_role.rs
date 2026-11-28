@@ -7,12 +7,12 @@
 //!
 //! [`ChromePrimitive`] is an explicit allow-list of 13 primitives a
 //! backend's `draw_*`/`*_layout` method consults directly
-//! (`&self.chrome_font` et al. — see `macos::backend::MacBackend::draw_tree`'s
+//! (`&self.chrome_font` et al. — see the tree paint's
 //! own comment for the call-site convention).
 //!
 //! The shared paint seam, [`crate::PaintSurface::surface_draw_text_run`]
 //! (and its `_styled`/measure twins), sits one layer below that allow-list
-//! and governs every other primitive — DataTable, Form, Toast, Panel,
+//! and governs every other primitive — DataTable, Form, Toast,
 //! Tooltip, Palette, Progress, Spinner, and more — that paints through it
 //! without an explicit role. On the backends where that seam has been
 //! inverted (macOS so far; GTK and Win-GUI in their own follow-up work),
@@ -43,23 +43,41 @@
 //! widget. Keep new cross-cutting policy modules at the crate root.
 
 /// Which font a primitive paints in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Serialize`/`Deserialize` and `Default` are derived because the role
+/// is also a *descriptor* field on the primitives that carry one
+/// ([`crate::RichTextPopup::font_role`]), and descriptors must round-trip
+/// through serde (`PRIMITIVE_RULES.md` rule 8). [`Self::Chrome`] is the
+/// `Default`, matching this module's chrome-unless-editor-class rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FontRole {
     /// The host chrome / UI font — [`crate::Backend::set_ui_font`].
+    #[default]
     Chrome,
     /// The user's configured editor font — [`crate::Backend::set_editor_font`].
     Editor,
+    /// An icon glyph painted beside chrome text, such as a tab's file icon.
+    /// A backend whose rasteriser paints icons in a font of their own
+    /// (GTK appends a Nerd Font fallback family to the chrome font)
+    /// measures this role in that font, so a layout sized through
+    /// [`crate::Backend::measure_text`] reserves the width the icon
+    /// actually paints at. Everywhere else it is the chrome font.
+    Icon,
+    /// The chrome font at bold weight, such as a status-bar segment
+    /// flagged `bold`. A layout measures bold chrome text in this role so
+    /// its box matches the width the rasteriser paints it at. A backend
+    /// whose text measurement does not distinguish weights (macOS)
+    /// measures it as [`Self::Chrome`].
+    ChromeBold,
 }
 
 /// Every primitive family with a `Backend::draw_*` entry point that
 /// paints in the **chrome** font, on every pixel backend, by definition.
 ///
 /// A primitive with several `draw_*`/`*_layout` entry points (e.g. the
-/// tab bar's icon-less/icon/chrome-frame/layout-returning variants, all
-/// of which paint the same tab labels) still gets exactly one variant
-/// here — the font-role question has one answer per primitive, not per
-/// method, and most of those variants delegate to one root method
-/// anyway (see `Backend::draw_tab_bar_with_chrome`'s default body).
+/// data table's state-carrying and glyph-override variants, all of which
+/// paint the same cell text) still gets exactly one variant here — the
+/// font-role question has one answer per primitive, not per method.
 ///
 /// `#[non_exhaustive]`: adding a primitive here is exactly the kind of
 /// change downstream consumers never need to match on (see

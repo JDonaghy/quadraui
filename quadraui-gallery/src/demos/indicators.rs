@@ -5,14 +5,30 @@
 //! a cancel button) and an indeterminate one with the spinner's frame
 //! auto-advancing on every [`Demo::tick`].
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, InteractionState, Key, ProgressBar, ProgressBarHit, Reaction,
-    Rect, Spinner, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, BackendCaps, Color, Key, ProgressBar, ProgressBarHit, Reaction, Rect, Spinner,
+    StatusBar, StatusBarSegment, Style, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("indicators.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct IndicatorsDemo {
@@ -90,7 +106,7 @@ impl IndicatorsDemo {
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -116,17 +132,13 @@ impl Demo for IndicatorsDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let progress_rect = Self::progress_rect(area, backend);
-        let _ = backend.draw_progress(progress_rect, &self.progress_bar(variant));
+        let _ = backend.draw_dyn(progress_rect, &self.progress_bar(variant), &());
 
         let spinner_rect = Self::spinner_rect(area, backend);
-        let _ = backend.draw_spinner(spinner_rect, &self.spinner());
+        let _ = backend.draw_dyn(spinner_rect, &self.spinner(), &());
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(), &());
     }
 
     fn handle(
@@ -169,7 +181,7 @@ impl Demo for IndicatorsDemo {
             UiEvent::MouseDown { position, .. } => {
                 let progress_rect = Self::progress_rect(area, backend);
                 let bar = self.progress_bar(variant);
-                let layout = backend.progress_layout(progress_rect, &bar);
+                let layout = backend.layout_primitive(progress_rect, &bar);
                 match layout.hit_test(position.x, position.y) {
                     ProgressBarHit::Cancel(_) => {
                         self.last_message = "Cancelled!".into();

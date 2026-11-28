@@ -1,4 +1,4 @@
-//! `MessageDialogController` demo on the GTK runner.
+//! `MessageDialog` demo on the GTK runner.
 //!
 //! Demonstrates the compose controller **directly** — no
 //! `PlatformServices` involved. Contrast with `gtk_message_dialog.rs`
@@ -24,6 +24,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::gtk::run(common::MessageDialogApp::new())
 }

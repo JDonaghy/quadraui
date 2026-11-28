@@ -1,8 +1,10 @@
 """Unit tests for `quadraui.app`: id auto-assignment stability across
-re-render, callback dispatch (`Tree`, `Table`, `Tabs`, `Button`), component
-state survival, and redraw-on-mutation -- the four properties the app
-layer's own module doc promises and `examples/file_manager_app.py` relies
-on wholesale.
+re-render, callback dispatch (`Tree`, `Table`, `Tabs`, `Button`, `Form`
+and its field builders, and the standalone leaves that reuse `Form`'s
+own event shape), component state survival, and redraw-on-mutation -- the
+four properties the app layer's own module doc promises (Nodes /
+Callbacks / Components / Redraw), which `examples/file_manager_app.py`
+relies on wholesale -- plus `App.confirm`/`.alert`, which it does not.
 
 Run against a built wheel/extension, e.g.:
 
@@ -10,22 +12,41 @@ Run against a built wheel/extension, e.g.:
     pytest quadraui-py/tests/test_app_layer.py
 """
 
+import asyncio
+
+import pytest
+
+from quadraui import UnknownKeyError, VersionMismatchError
 from quadraui.app import (
     App,
     Button,
+    Checkbox,
     Column,
     Component,
+    Form,
+    List,
+    Password,
+    PasswordField,
+    Select,
+    SelectField,
     SidebarPanel,
+    Slider,
+    SliderField,
     Split,
     StatusBar,
     Table,
     Tabs,
     Tab,
+    TextArea,
+    TextAreaField,
     TextDisplay,
+    TextInputField,
+    ToggleField,
     Toolbar,
     Tree,
     key_name,
 )
+from quadraui.app import runtime as _runtime
 
 
 _NO_MODS = {"shift": False, "ctrl": False, "alt": False, "cmd": False}
@@ -85,10 +106,11 @@ def test_id_bearing_node_constructors_all_accept_an_omitted_id():
     def view():
         tree = Tree([], on_activate=lambda path: None)
         table = Table([], [])
+        lst = List([], on_select=lambda idx: None)
         status = StatusBar([], [])
         text = TextDisplay([])
         tabs = Tabs([Tab(text, title="one")])
-        panel = SidebarPanel(Column(tree, table, status, tabs))
+        panel = SidebarPanel(Column(tree, table, lst, status, tabs))
         return Split(panel, text)
 
     app = App(20, 5, view=view)
@@ -102,7 +124,7 @@ def test_auto_ids_from_node_constructors_are_stable_across_rerender():
 
     def view():
         return Split(
-            Tree([], on_row_click=lambda path: None),
+            Tree([], on_click=lambda path, button: None),
             Table([], [], on_select=lambda idx: None),
         )
 
@@ -117,7 +139,7 @@ def test_auto_ids_from_node_constructors_are_stable_across_rerender():
 def test_toolbar_without_an_explicit_id_still_builds_a_wire_dict():
     """`Toolbar` falls back to its own call-order counter (it never passes
     through `Node`/`_walk`), but omitting `id=` must still produce a
-    well-formed `ToolbarDescriptor` rather than raising."""
+    well-formed `Toolbar` rather than raising."""
     toolbar = Toolbar(buttons=[{"Action": {"id": "a", "label": "Go"}}])
     assert isinstance(toolbar["id"], str)
     assert toolbar["buttons"] == [{"Action": {"id": "a", "label": "Go"}}]
@@ -137,14 +159,14 @@ def test_tree_row_click_and_toggle_expand_dispatch_to_their_own_callback():
         return Tree(
             rows=[{"path": [0], "indent": 0, "icon": None, "text": {"spans": []}, "badge": None, "is_expanded": False}],
             id="t:tree",
-            on_row_click=lambda path: clicked.append(path),
+            on_click=lambda path, button: clicked.append((path, button)),
             on_toggle_expand=lambda path: toggled.append(path),
         )
 
     app = App(20, 5, view=view)
-    app.push_event({"Tree": ["t:tree", {"RowClicked": {"path": [0], "modifiers": _NO_MODS}}]})
+    app.push_event({"Tree": ["t:tree", {"RowClicked": {"path": [0], "button": "Left", "modifiers": _NO_MODS}}]})
     app.step()
-    assert clicked == [[0]]
+    assert clicked == [([0], "Left")]
     assert toggled == []
 
     app.push_event({"Tree": ["t:tree", {"RowToggleExpand": {"path": [0]}}]})
@@ -176,6 +198,121 @@ def test_table_row_double_clicked_dispatches_on_activate_not_on_select():
     assert activated == [0]
 
 
+def test_list_selection_changed_dispatches_on_select_not_on_activate():
+    selected = []
+    activated = []
+
+    def view():
+        return List(
+            items=[{"text": {"spans": [{"text": "a", "fg": None, "bg": None}]}}],
+            id="t:list",
+            on_select=lambda idx: selected.append(idx),
+            on_activate=lambda idx: activated.append(idx),
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event({"List": ["t:list", {"SelectionChanged": {"idx": 0}}]})
+    app.step()
+    assert selected == [0]
+    assert activated == []
+
+
+def test_list_item_double_clicked_and_item_activated_both_dispatch_on_activate():
+    """`on_activate` fires on either the mouse `ItemDoubleClicked` or the
+    keyboard `ItemActivated` -- the same "open this row" pairing `Table`'s
+    own `on_activate` documents."""
+    activated = []
+
+    def view():
+        return List(
+            items=[{"text": {"spans": [{"text": "a", "fg": None, "bg": None}]}}],
+            id="t:list",
+            on_activate=lambda idx: activated.append(idx),
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event({"List": ["t:list", {"ItemDoubleClicked": {"idx": 0}}]})
+    app.step()
+    assert activated == [0]
+
+    app.push_event({"List": ["t:list", {"ItemActivated": {"idx": 0}}]})
+    app.step()
+    assert activated == [0, 0]
+
+
+def test_list_without_selected_defaults_selected_idx_to_zero():
+    def view():
+        return List(items=[], id="t:list")
+
+    app = App(20, 5, view=view)
+    wire = app._render()
+    assert wire["list"]["selected_idx"] == 0
+
+
+def test_list_selected_title_and_bordered_reach_the_payload_when_passed():
+    def view():
+        return List(
+            items=[],
+            id="t:list",
+            selected=2,
+            title={"spans": [{"text": "Files", "fg": None, "bg": None}]},
+            bordered=True,
+        )
+
+    app = App(20, 5, view=view)
+    payload = app._render()["list"]
+    assert payload["selected_idx"] == 2
+    assert payload["title"] == {"spans": [{"text": "Files", "fg": None, "bg": None}]}
+    assert payload["bordered"] is True
+
+
+def test_list_title_and_bordered_are_omitted_when_not_passed():
+    def view():
+        return List(items=[], id="t:list")
+
+    app = App(20, 5, view=view)
+    payload = app._render()["list"]
+    assert "title" not in payload
+    assert "bordered" not in payload
+
+
+def test_list_key_pressed_falls_through_to_on_event():
+    """A focus-scoped `{"List": [id, {"KeyPressed": ...}]}` is not one of
+    `List`'s own callback variants (`SelectionChanged`/`ItemDoubleClicked`/
+    `ItemActivated`), so it must still reach the global `on_event` escape
+    hatch rather than being silently swallowed."""
+    fallen_through = []
+
+    def view():
+        return List(items=[], id="t:list", on_select=lambda idx: None)
+
+    app = App(20, 5, view=view, on_event=lambda event: fallen_through.append(event))
+    # `ListViewEvent::KeyPressed` carries a plain string key, unlike the
+    # top-level `{"KeyPressed": {"key": {...}, ...}}` shape -- see
+    # `quadraui.wire.ListViewEvent`'s own `_KeyPressedStrPayload`.
+    app.push_event({"List": ["t:list", {"KeyPressed": {"key": "j", "modifiers": _NO_MODS}}]})
+    app.step()
+    assert len(fallen_through) == 1
+    widget_id, activation = fallen_through[0]["List"]
+    assert widget_id == "t:list"
+    assert activation == {"KeyPressed": {"key": "j", "modifiers": _NO_MODS}}
+
+
+def test_list_selection_changed_with_no_on_select_falls_through_to_on_event():
+    fallen_through = []
+
+    def view():
+        return List(items=[], id="t:list")
+
+    app = App(20, 5, view=view, on_event=lambda event: fallen_through.append(event))
+    app.push_event({"List": ["t:list", {"SelectionChanged": {"idx": 0}}]})
+    app.step()
+    assert len(fallen_through) == 1
+    widget_id, activation = fallen_through[0]["List"]
+    assert widget_id == "t:list"
+    assert activation == {"SelectionChanged": {"idx": 0}}
+
+
 def test_tabs_closed_dispatches_on_close_with_the_index():
     closed = []
 
@@ -194,10 +331,10 @@ def test_tabs_closed_dispatches_on_close_with_the_index():
 
 def _click_at(app, x=0.0, y=0.0):
     """Pushes a `MouseDown` at `(x, y)` -- the real `InteractionEngine` hit-
-    tests it against whatever actually painted there and attaches the
-    `widget`/`hit` this layer's own `on_click` dispatch reads; a test never
-    sets either by hand (there is no way to invent a correct `hit` from
-    Python -- only the Rust-side layout knows what it painted where)."""
+    tests it against whatever actually painted there and resolves it to the
+    semantic event this layer's own callback dispatch reads; a test never
+    invents that resolution by hand (there is no way to name a correct hit
+    from Python -- only the Rust-side layout knows what it painted where)."""
     app.push_event({"MouseDown": {"button": "Left", "position": {"x": x, "y": y}, "modifiers": {}}})
     app.step()
 
@@ -230,8 +367,8 @@ def test_button_on_click_fires_on_enter_while_focused():
 def test_button_on_click_fires_on_enter_after_a_click_moved_real_focus_to_it():
     # A click leaves the *backend's* own focus on the button, not just this
     # layer's `_focused_id`, so the Enter that follows resolves to the
-    # button's semantic `Form`/`ButtonClicked` activation instead of a raw
-    # `KeyPressed`. Both routes must reach the same `on_click`.
+    # button's semantic `ButtonActivated` instead of a raw `KeyPressed`.
+    # Both routes must reach the same `on_click`.
     clicks = []
     fallback = []
 
@@ -241,7 +378,7 @@ def test_button_on_click_fires_on_enter_after_a_click_moved_real_focus_to_it():
     app = App(20, 5, view=view, on_event=lambda event: fallback.append(event))
     _click_at(app)
     assert clicks == [1], "the click itself must fire on_click exactly once"
-    assert not any("Form" in event for event in fallback), (
+    assert not any("ButtonActivated" in event for event in fallback), (
         "a button's own activation must never reach the on_event escape hatch"
     )
 
@@ -261,6 +398,465 @@ def test_unmatched_event_falls_through_to_on_event():
     app.step()
     assert len(seen) == 1
     assert key_name(seen[0]) == "Down"
+
+
+# --- Form / typed field builders -------------------------------------------
+
+
+def _form_event(field_id, variant, payload):
+    """A `{"Form": [widget_id, {variant: payload}]}` event -- the same
+    shape a real `Form`-embedded field or a standalone leaf reusing it
+    produces (see `_FORM_FIELD_EVENT_MAP`'s own doc on why dispatch keys
+    off `payload["id"]`, not the wrapper's `widget_id`); the wrapper id
+    below is deliberately *not* `field_id`, to prove dispatch really does
+    key off the payload."""
+    return {"Form": ["t:wrapper", {variant: {"id": field_id, **payload}}]}
+
+
+def test_toggle_field_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return Form([ToggleField(True, id="f:wrap", on_change=lambda v: seen.append(v))], id="t:form")
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:wrap", "ToggleChanged", {"value": False}))
+    app.step()
+    assert seen == [False]
+
+
+def test_checkbox_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return Checkbox(True, id="t:cb", on_change=lambda v: seen.append(v))
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:cb", "ToggleChanged", {"value": False}))
+    app.step()
+    assert seen == [False]
+
+
+def test_checkbox_on_change_fires_on_a_real_hit_tested_click():
+    """End-to-end, through the real engine's own hit-test and semantic
+    dispatch -- not a hand-built `Form` event -- the same way
+    `test_button_on_click_fires_on_a_hit_tested_mouse_down` proves
+    `Button`'s own wiring."""
+    seen = []
+
+    def view():
+        return Checkbox(True, id="t:cb", on_change=lambda v: seen.append(v))
+
+    app = App(20, 5, view=view)
+    _click_at(app)
+    assert seen == [False]
+
+
+def test_text_input_field_on_change_and_on_submit_fire_separately():
+    changed = []
+    submitted = []
+
+    def view():
+        return Form(
+            [
+                TextInputField(
+                    "hi",
+                    id="f:name",
+                    on_change=lambda v: changed.append(v),
+                    on_submit=lambda v: submitted.append(v),
+                )
+            ],
+            id="t:form",
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:name", "TextInputChanged", {"value": "hi!"}))
+    app.step()
+    assert changed == ["hi!"]
+    assert submitted == []
+
+    app.push_event(_form_event("f:name", "TextInputCommitted", {"value": "hi!"}))
+    app.step()
+    assert submitted == ["hi!"]
+    assert changed == ["hi!"], "a commit must not also re-fire on_change"
+
+
+def test_slider_field_on_change_fires_with_the_new_value():
+    # Hand-feeds the `SliderChanged` payload to pin the dispatch wiring; it
+    # does not prove the engine emits one for a real drag/arrow key on a
+    # `Form`-embedded slider -- see `SliderField`'s own doc for that gap.
+    seen = []
+
+    def view():
+        return Form([SliderField(5.0, 0.0, 10.0, id="f:vol", on_change=lambda v: seen.append(v))], id="t:form")
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:vol", "SliderChanged", {"value": 7.5}))
+    app.step()
+    assert seen == [7.5]
+
+
+def test_slider_leaf_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return Slider(5.0, 0.0, 10.0, id="t:vol", on_change=lambda v: seen.append(v))
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:vol", "SliderChanged", {"value": 2.5}))
+    app.step()
+    assert seen == [2.5]
+
+
+def test_select_field_on_change_fires_with_the_new_index():
+    seen = []
+
+    def view():
+        return Form(
+            [SelectField(["a", "b", "c"], 0, id="f:theme", on_change=lambda idx: seen.append(idx))], id="t:form"
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:theme", "DropdownChanged", {"selected_idx": 2}))
+    app.step()
+    assert seen == [2]
+
+
+def test_select_leaf_on_change_fires_with_the_new_index():
+    seen = []
+
+    def view():
+        return Select(["a", "b", "c"], id="t:theme", on_change=lambda idx: seen.append(idx))
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:theme", "DropdownChanged", {"selected_idx": 1}))
+    app.step()
+    assert seen == [1]
+
+
+def test_password_field_on_change_and_on_submit_fire_separately():
+    changed = []
+    submitted = []
+
+    def view():
+        return Form(
+            [
+                PasswordField(
+                    "secret",
+                    id="f:pw",
+                    on_change=lambda v: changed.append(v),
+                    on_submit=lambda v: submitted.append(v),
+                )
+            ],
+            id="t:form",
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:pw", "TextInputChanged", {"value": "secret!"}))
+    app.step()
+    assert changed == ["secret!"]
+
+    app.push_event(_form_event("f:pw", "TextInputCommitted", {"value": "secret!"}))
+    app.step()
+    assert submitted == ["secret!"]
+
+
+def test_password_leaf_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return Password("secret", id="t:pw", on_change=lambda v: seen.append(v))
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:pw", "TextInputChanged", {"value": "secret!"}))
+    app.step()
+    assert seen == ["secret!"]
+
+
+def test_text_area_field_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return Form([TextAreaField("line1", id="f:notes", on_change=lambda v: seen.append(v))], id="t:form")
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:notes", "TextInputChanged", {"value": "line1\nline2"}))
+    app.step()
+    assert seen == ["line1\nline2"]
+
+
+def test_text_area_leaf_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return TextArea("line1", id="t:notes", on_change=lambda v: seen.append(v))
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:notes", "TextInputChanged", {"value": "line1\nline2"}))
+    app.step()
+    assert seen == ["line1\nline2"]
+
+
+def test_form_field_callbacks_are_registered_under_the_fields_own_id_not_forms():
+    """`FormEvent`'s own `id` is the field's, never the wrapping `Form`'s
+    (see `quadraui::primitives::form::FormEvent`'s own doc) -- so a field's
+    `on_change` must be looked up by its own id, and a payload naming the
+    `Form`'s id instead must not accidentally match it."""
+    seen = []
+
+    def view():
+        return Form([ToggleField(True, id="f:toggle", on_change=lambda v: seen.append(v))], id="t:form")
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:form", "ToggleChanged", {"value": False}))
+    app.step()
+    assert seen == [], "the Form's own id must not be mistaken for the field's"
+
+
+def test_form_fields_resolve_auto_ids_from_their_position_under_fields():
+    def view():
+        return Form(
+            [ToggleField(True, on_change=lambda v: None), ToggleField(False, on_change=lambda v: None)],
+            id="t:form",
+        )
+
+    app = App(20, 5, view=view)
+    rendered_ids = [field["id"] for field in app._render()["form"]["fields"]]
+    assert len(rendered_ids) == 2
+    assert rendered_ids[0] != rendered_ids[1]
+    assert set(rendered_ids) <= set(app._registry.keys())
+
+
+def test_form_builds_a_well_formed_form_descriptor_with_every_field_kind():
+    form_node = Form(
+        [
+            ToggleField(True, id="f:toggle", label="Word wrap"),
+            TextInputField("hi", id="f:text", label="Name", placeholder="type a name"),
+            SliderField(5.0, 0.0, 10.0, id="f:slider", step=0.5, label="Vol"),
+            SelectField(["a", "b"], 1, id="f:select", label="Theme"),
+            PasswordField("pw", id="f:pw", label="Password", mask_char="*"),
+            TextAreaField("line1", id="f:area", label="Notes", visible_rows=4),
+        ],
+        id="t:form",
+        has_focus=True,
+    )
+    app = App(80, 20, view=lambda: form_node)
+    descriptor = app._render()["form"]
+    assert descriptor["id"] == "t:form"
+    assert descriptor["has_focus"] is True
+    fields_by_id = {field["id"]: field for field in descriptor["fields"]}
+    assert fields_by_id["f:toggle"]["kind"] == {"Toggle": {"value": True}}
+    assert fields_by_id["f:text"]["kind"] == {"TextInput": {"value": "hi", "placeholder": "type a name"}}
+    assert fields_by_id["f:slider"]["kind"] == {"Slider": {"value": 5.0, "min": 0.0, "max": 10.0, "step": 0.5}}
+    assert fields_by_id["f:select"]["kind"]["Dropdown"]["selected_idx"] == 1
+    assert fields_by_id["f:pw"]["kind"] == {"PasswordInput": {"value": "pw", "placeholder": "", "mask_char": "*"}}
+    assert fields_by_id["f:area"]["kind"] == {"TextArea": {"value": "line1", "placeholder": "", "visible_rows": 4}}
+    assert fields_by_id["f:toggle"]["label"] == {"spans": [{"text": "Word wrap", "fg": None, "bg": None}]}
+
+
+def test_form_field_event_with_no_matching_callback_falls_through_to_on_event():
+    fallback = []
+
+    def view():
+        return Form([ToggleField(True, id="f:toggle")], id="t:form")
+
+    app = App(20, 5, view=view, on_event=lambda event: fallback.append(event))
+    app.push_event(_form_event("f:toggle", "ToggleChanged", {"value": False}))
+    app.step()
+    assert len(fallback) == 1
+    assert "Form" in fallback[0]
+
+
+# --- confirm / alert ---------------------------------------------------------
+
+
+def _locate_text(app, needle):
+    """Scans the plain-text `screen()` dump for `needle` and returns the
+    `(row, col)` of its first occurrence -- no bounds/position pymethod is
+    exposed to Python, so this is the black-box way to turn a painted
+    label into click coordinates (same technique `test_extra_primitives.py`'s
+    own `_locate` uses)."""
+    for row, line in enumerate(app.screen().splitlines()):
+        col = line.find(needle)
+        if col != -1:
+            return row, col
+    raise AssertionError(f"{needle!r} not found on screen")
+
+
+def _click_text(app, needle):
+    row, col = _locate_text(app, needle)
+    app.push_event(
+        {"MouseDown": {"button": "Left", "position": {"x": col + 0.5, "y": row}, "modifiers": {}}}
+    )
+    app.step()
+
+
+def _confirm_buttons():
+    return [
+        {"id": "save", "label": "Save", "is_default": True},
+        {"id": "discard", "label": "Discard"},
+        {"id": "cancel", "label": "Cancel", "is_cancel": True},
+    ]
+
+
+def test_confirm_resolves_on_resolve_from_a_sync_click():
+    """The delete-confirmation shape a plain (non-`async def`) `on_click`
+    uses: `on_resolve` is called with the clicked button's id, no asyncio
+    loop required. 40x20 (not the 20x5 every other test in this file
+    uses) so `_click_text`'s nudge matches the known-good one
+    `test_extra_primitives.py`'s own dialog-button click test proved
+    against that same viewport size."""
+    resolved = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons(), on_resolve=resolved.append)
+    app.step()
+    assert app.screen_contains("Save")
+
+    _click_text(app, "Discard")
+    assert resolved == ["discard"]
+    assert not app.screen_contains("Save")
+
+
+def test_confirm_on_resolve_resolves_the_default_button_on_enter():
+    resolved = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(20, 5, view=view)
+    app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons(), on_resolve=resolved.append)
+    app.step()
+    app.push_event(_key_event({"Named": "Enter"}))
+    app.step()
+    assert resolved == ["save"]
+
+
+def test_confirm_on_resolve_resolves_the_cancel_button_on_escape():
+    resolved = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(20, 5, view=view)
+    app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons(), on_resolve=resolved.append)
+    app.step()
+    app.push_event(_key_event({"Named": "Escape"}))
+    app.step()
+    assert resolved == ["cancel"]
+
+
+def test_alert_default_button_id_and_label_are_overridable():
+    resolved = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    app.alert("Heads up", "Something happened.", id="dismiss", label="Got it", on_resolve=resolved.append)
+    app.step()
+    assert app.screen_contains("Got it")
+
+    _click_text(app, "Got it")
+    assert resolved == ["dismiss"]
+
+
+def test_a_message_dialog_resolved_with_no_pending_confirm_falls_through_to_on_event():
+    """A dialog opened through the lower-level
+    `actions.show_overlay("message_dialog", ...)` escape hatch directly, not
+    through `confirm`/`alert`: its resolution must not be swallowed by
+    `_dispatch_message_dialog_resolved`."""
+    fallback = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(20, 5, view=view, on_event=lambda event: fallback.append(event))
+    app.actions.show_overlay(
+        "message_dialog",
+        {"title": "Title", "body": "Body", "buttons": [{"id": "ok", "label": "OK", "is_default": True}]},
+    )
+    app.step()
+    app.push_event(_key_event({"Named": "Enter"}))
+    app.step()
+    assert fallback == [{"MessageDialogResolved": "ok"}]
+
+
+@pytest.mark.asyncio
+async def test_confirm_without_on_resolve_returns_an_awaitable_future_under_asyncio():
+    """The `quadraui.aio` half of the contract: with `on_resolve` omitted,
+    `confirm` returns a future an `async def` handler can `await` directly
+    to get the clicked button's id, needing only a running asyncio loop
+    (no `app.run_async()`/real event-loop drive required -- `step()` is
+    still called by hand, exactly like every synchronous test above)."""
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    pending = app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons())
+    assert isinstance(pending, asyncio.Future)
+    app.step()
+    assert app.screen_contains("Save")
+
+    _click_text(app, "Discard")
+    assert await pending == "discard"
+
+
+@pytest.mark.asyncio
+async def test_confirm_on_resolve_async_def_is_scheduled_as_a_task():
+    """`on_resolve` may itself be `async def`: `App.confirm` schedules it
+    through `quadraui.aio.schedule_callback` rather than calling it
+    directly (which would just hand back an unawaited coroutine), so its
+    body still runs -- to completion, including whatever it does after its
+    own `await` -- under the currently running loop."""
+    resolved = []
+
+    async def on_resolve(button_id):
+        await asyncio.sleep(0)
+        resolved.append(button_id)
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons(), on_resolve=on_resolve)
+    app.step()
+
+    _click_text(app, "Discard")
+    for _ in range(50):
+        if resolved:
+            break
+        await asyncio.sleep(0.01)
+    assert resolved == ["discard"]
+
+
+def test_confirm_with_on_resolve_opened_from_inside_a_button_on_click():
+    """The issue's own headline shape: a delete `Button.on_click` opens a
+    `confirm(..., on_resolve=...)` dialog, i.e. `confirm` is called from
+    inside a dispatched callback -- while `step()`'s `guarded` closure still
+    holds the `QuiApp` cell mutably borrowed -- rather than from top-level
+    script code like every other test above. `App.__init__` hoists
+    `self.qui.waker()` out of `confirm` for exactly this: a `waker()` call
+    made here instead would try to take a second, shared borrow of that
+    same cell and raise `RuntimeError: Already borrowed`."""
+    resolved = []
+
+    def on_delete_clicked():
+        app.confirm("Delete?", "Delete this item?", _confirm_buttons(), on_resolve=resolved.append)
+
+    def view():
+        return Button("Delete", id="t:delete", on_click=on_delete_clicked)
+
+    app = App(40, 20, view=view)
+    _click_at(app)
+    assert app.screen_contains("Save")
+
+    _click_text(app, "Discard")
+    assert resolved == ["discard"]
 
 
 # --- components -----------------------------------------------------------
@@ -372,3 +968,82 @@ def test_closing_and_reopening_a_row_does_not_resurrect_the_old_state():
     screen = app.screen()
     assert "count=2" not in screen
     assert screen.count("count=0") == 2
+
+
+def test_app_strict_true_raises_on_a_typo_in_a_raw_descriptor():
+    """`App(strict=True)` forwards `strict` straight to the underlying
+    `QuiApp`, so a misspelt optional key on a raw-dict escape-hatch node
+    (one `view()` returns unwrapped, bypassing every typed `Node`
+    constructor's own fixed keyword set) raises instead of decoding
+    silently -- the same policy `QuiApp(strict=True)` enforces on its own
+    `render` callback."""
+
+    def view():
+        return {"button": {"id": "b", "label": "Save", "labell": "typo"}}
+
+    app = App(20, 5, view=view, strict=True)
+    with pytest.raises(UnknownKeyError, match="labell"):
+        app.screen()
+
+
+def test_app_set_strict_toggles_the_policy_after_construction():
+    """`strict` can also be flipped at runtime through the underlying
+    `QuiApp`, reachable as `app.qui.set_strict`."""
+
+    def view():
+        return {"button": {"id": "b", "label": "Save", "labell": "typo"}}
+
+    app = App(20, 5, view=view)
+    app.screen()  # no `strict` set yet -- the typo is silently ignored
+
+    app.qui.set_strict(True)
+    with pytest.raises(UnknownKeyError, match="labell"):
+        app.screen()
+
+
+# --- wire_version ---------------------------------------------------------
+
+
+def test_rendered_tree_carries_the_current_wire_version():
+    """Every tree this layer renders gets a `"wire_version"` sibling key
+    added automatically (see `runtime._render_once`) -- a plain `Button`
+    tree with no version opinion of its own still decodes and renders,
+    the same way a hand-built wire dict carrying the current
+    `runtime.WIRE_VERSION` already does for `QuiApp` directly."""
+
+    def view():
+        return Button("OK", on_click=lambda: None)
+
+    app = App(20, 5, view=view)
+    assert app.screen_contains("OK")
+    assert app._render()["wire_version"] == _runtime.WIRE_VERSION
+
+
+def test_a_raw_escape_hatch_dict_that_sets_its_own_wire_version_wins():
+    """A `view()` that returns a raw wire dict (the escape hatch `Node`
+    constructors bypass) and already set its own `"wire_version"` is left
+    untouched -- this layer only fills the key in when it's missing."""
+
+    def view():
+        return {"wire_version": 1, "button": {"id": "b", "label": "OK"}}
+
+    app = App(20, 5, view=view)
+    assert app._render()["wire_version"] == 1
+
+
+def test_forcing_a_wire_version_newer_than_this_host_understands_raises():
+    """Bumping `runtime.WIRE_VERSION` past what the native extension's own
+    `quadraui_binding_core::WIRE_VERSION` accepts makes the host's version gate
+    reject the next render with `VersionMismatchError`, exactly as it
+    would for a hand-built wire dict carrying the same inflated value."""
+
+    def view():
+        return Button("OK", on_click=lambda: None)
+
+    app = App(20, 5, view=view)
+    try:
+        _runtime.WIRE_VERSION = 999
+        with pytest.raises(VersionMismatchError, match="wire_version"):
+            app.screen()
+    finally:
+        _runtime.WIRE_VERSION = 1

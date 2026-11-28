@@ -12,17 +12,9 @@
 //! [`PyAppLogic`]'s callback bridge and the `QuiApp` surface below.
 //!
 //! [`QuiApp`] wraps a `quadraui::tui::testing::TuiDriver` running an
-//! in-crate [`AppLogic`] that holds one optional descriptor per core
-//! primitive (button, text display, list, tree, data table, tab bar), plus
-//! any number of additive primitives (`insert_extra`/`insert_progress`/
-//! `insert_spinner`/`insert_image`) registered in
-//! `quadraui_binding_core::extra_paint`'s `extra_primitives!` table — see
-//! that macro's doc for why registering a further additive primitive never
-//! touches the six fixed slots. Each `insert_*` method takes a Python
-//! `dict`, decodes it into the matching descriptor type via
-//! [`pythonize::depythonize`], stores it in that primitive's slot, and
-//! re-renders immediately so `screen()`/`screen_contains()` reflect it
-//! without a separate step.
+//! in-crate [`AppLogic`] whose only way to show a descriptor is the
+//! `render` callback (`QuiApp(..., render=...)` or `set_render`) — see
+//! below.
 //!
 //! `push_event`/`push_key_event` queue a [`UiEvent`] (decoded from a Python
 //! dict, or synthesized from a key code); `step`/`run` drain that queue
@@ -37,18 +29,18 @@
 //!
 //! A registered event handler runs while the run loop holds the one
 //! mutable borrow of this app's [`PyAppLogic`] for the whole step, so it
-//! cannot call back into `QuiApp.insert_*`/`slot_clear` on the same
-//! instance — PyO3's runtime borrow guard rejects that second borrow. The
-//! `render` callback (`QuiApp(..., render=...)` or `set_render`) is the way
-//! around that: it takes no arguments and returns a `dict` mapping slot
-//! names (`"button"`, `"text_display"`, `"list"`, `"tree"`, `"data_table"`,
-//! `"tab_bar"`) to a descriptor `dict` (or `None`/omitted to draw nothing in
-//! that slot this frame). [`PyAppLogic::render`] calls it once per frame —
-//! the same frame the runner already repaints after every dispatched event
-//! or tick — so an app keeps its live state in a plain Python object the
-//! event handler mutates directly and the render callback reads back out,
-//! instead of mutating `QuiApp` itself. The render callback must not call
-//! back into `QuiApp` either; like the event handler, it only returns data.
+//! cannot call back into `QuiApp` on the same instance — PyO3's runtime
+//! borrow guard rejects that second borrow. The `render` callback
+//! (`QuiApp(..., render=...)` or `set_render`) is the way around that: it
+//! takes no arguments and returns a `dict` mapping slot names (`"button"`,
+//! `"text_display"`, `"list"`, `"tree"`, `"data_table"`, `"tab_bar"`) to a
+//! descriptor `dict` (or `None`/omitted to draw nothing in that slot this
+//! frame). [`PyAppLogic::render`] calls it once per frame — the same frame
+//! the runner already repaints after every dispatched event or tick — so an
+//! app keeps its live state in a plain Python object the event handler
+//! mutates directly and the render callback reads back out, instead of
+//! mutating `QuiApp` itself. The render callback must not call back into
+//! `QuiApp` either; like the event handler, it only returns data.
 //!
 //! Every error this binding can raise itself (as opposed to one a
 //! registered Python callback raised, which passes through unchanged) is a
@@ -100,8 +92,7 @@
 //! [`QuiApp::actions`] returns a [`QuiAppActions`] — the handler-side
 //! escape hatch for the overlay/OS-call/window-control methods this
 //! module doc's "cannot call back into `QuiApp`" note above otherwise
-//! rules out from inside a handler: `show_message_dialog`,
-//! `show_context_menu`, `show_toast`, `show_tooltip`, `hide_tooltip`,
+//! rules out from inside a handler: `show_overlay`, `dismiss_overlay`,
 //! `send_notification`,
 //! `open_path`, `reveal_in_file_manager`, `move_to_trash`,
 //! `restore_from_trash`, `set_title`, `set_document_edited`,
@@ -125,7 +116,6 @@
 // whenever this feature gate is active, including the non-native-`target_os`
 // typecheck arms, since `CapturedWaker` itself is defined and referenced at
 // that same gate.
-#[cfg(any(feature = "macos", feature = "win"))]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -138,20 +128,17 @@ use std::thread;
 use std::time::Duration;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyDeprecationWarning, PyException};
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 #[cfg(test)]
 use pyo3::types::PyTuple;
 use pyo3::types::{PyDict, PyList};
 
-#[cfg(test)]
-use quadraui::primitives::scrollbar::{scroll_by_clamped, ThumbDrag};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::tui::{RunConfig, StepOutcome, TuiBackend, TuiRunner};
 #[cfg(test)]
-use quadraui::wheel_row_delta;
-#[cfg(test)]
 use quadraui::AcceleratorScope;
+use quadraui::DrawsPrimitives;
 #[cfg(test)]
 use quadraui::Key;
 #[cfg(test)]
@@ -163,15 +150,15 @@ use quadraui::MouseButton;
 #[cfg(test)]
 use quadraui::NamedKey;
 #[cfg(test)]
-use quadraui::Scrollbar;
+use quadraui::Point;
 use quadraui::{
-    Accelerator, AcceleratorId, AppLogic, AppShellEvent, AppShellLayout, Backend, BackendCaps,
-    BottomPanelEvent, Completions, ContextMenu, ContextMenuItem, DialogButton, DialogSeverity,
-    FileDialogOptions, Float, FloatMeasure, GlobalShortcutId, ImageSource, MessageDialogOptions,
-    Notification, Point, PointerShape, Reaction, Rect, RgbaImage, RichTextPopup, ServiceResult,
-    ShellApp, ShellConfig, ShellContext, Theme, Toast, ToastCorner, Tooltip, UiEvent, UserPayload,
+    A11yChild, A11yInfo, Accelerator, AcceleratorId, AppLogic, Backend, BackendCaps,
+    BottomPanelEvent, ContextMenu, ContextMenuItem, FileDialogOptions, GlobalShortcutId,
+    ImageSource, LayoutCtx, Notification, PointerShape, Reaction, Rect, RgbaImage, ServiceResult,
+    ShellApp, ShellConfig, ShellContext, ShellEvent, ShellLayout, Theme, UiEvent, UserPayload,
     WidgetId,
 };
+use quadraui::{CanvasRegion, DrawOp};
 
 // The language-neutral `event -> hit -> semantic -> render` engine this
 // binding is a thin PyO3 leaf over -- see
@@ -179,31 +166,29 @@ use quadraui::{
 // bare names (rather than a `qbc::` path prefix) so this file's own call
 // sites, most of which predate the crate split, need no further change.
 use quadraui_binding_core::decode_style_overrides;
-#[cfg(test)]
-use quadraui_binding_core::tree_scroll_state;
+use quadraui_binding_core::validate_style_set_name;
 #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
 use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
-    add_recent_document, apply_tab_activated, begin_drag_out, begin_power_save_block,
-    callback_reaction, caret_shape, clear_recent_documents, click_down_up_events,
-    collect_leaf_tooltips, color_depth_name, data_table_rows_and_viewport, decode_extra_primitive,
-    dialog_severity, drag::scroll_view_at, draw_bands, end_power_save_block, font_role,
-    guarded as core_guarded, is_default_protocol_client, key_pressed_event, list_rows_and_viewport,
-    login_item_enabled, menu_for_surface, merge_overrides, message_dialog_options_from_buttons,
-    paint_layout, pointer_shape, record_pending_error, remove_as_default_protocol_client,
-    render_overlays, resolve_app_path, resolve_data_table_cursor, resolve_layout_tabs_active,
-    resolve_list_cursor, resolve_scroll_offset, resolve_split_ratio, resolve_tab_bar_active,
-    resolve_tree_cursor, resolve_tree_expansion, set_as_default_protocol_client, set_dock_menu,
-    set_jump_list, set_login_item, step_driver, take_pending_error as core_take_pending_error,
-    text_display_from_lines, theme_color_value, toast_corner, tree_rows_and_viewport,
+    add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction, caret_shape,
+    clear_recent_documents, click_down_up_events, collect_leaf_tooltips, color_depth_name,
+    draw_bands, end_power_save_block, font_role, guarded as core_guarded,
+    is_default_protocol_client, key_pressed_event, login_item_enabled, menu_for_surface,
+    merge_overrides, paint_layout, pointer_shape, record_pending_error,
+    remove_as_default_protocol_client, render_overlays, resolve_app_path, resolve_layout_node,
+    set_as_default_protocol_client, set_dock_menu, set_jump_list, set_login_item, step_driver,
+    take_pending_error as core_take_pending_error, text_display_from_lines, theme_color_value,
     update_apply_on_quit, update_check_for_update, update_download_and_stage,
     widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
     ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, LayoutLeaf,
-    LayoutNode, LeafDescriptor, OverrideError, PaintedHit, RenderFrame, RenderOutput, ServiceError,
-    StyleContext, UpdateInfoWire, WindowCloseHandling,
+    LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, StyleContext,
+    UpdateInfoWire, WindowCloseHandling,
 };
-use quadraui_binding_core::{decode_layout_dialog, decode_popover, DialogContentSize};
-use quadraui_binding_core::{validate_style_set_name, StyleOverride};
+use quadraui_binding_core::{apply_deferred_action, decode_overlay, DeferredAction, DeferredError};
+use quadraui_binding_core::{
+    ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedPaint,
+    ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState,
+};
 
 /// A [`Backend::waker`] closure, shared (and swapped, by `QuiApp::run_tui`
 /// and `QuiApp::run_native`) between a [`QuiApp`] and every [`QuiAppWaker`]
@@ -276,7 +261,7 @@ create_exception!(
     _quadraui,
     InvalidDescriptorError,
     QuadrauiError,
-    "A descriptor dict passed to `push_event` or an `insert_*` method did \
+    "A descriptor dict passed to `push_event` or a render callback did \
     not decode into the shape it was expected to have (mirrors \
     `QUI_ERR_INVALID_JSON`). [`decode_error_to_py`] raises one of the \
     subclasses below for every `quadraui_binding_core::DecodeError` \
@@ -342,23 +327,7 @@ create_exception!(
     validation this crate performs itself (a duplicate leaf id, an \
     out-of-range \"ratio\") -- mirrors \
     `quadraui_binding_core::DecodeError::Borrow`. Its `code` class \
-    attribute is `\"borrow\"`."
-);
-
-create_exception!(
-    _quadraui,
-    SlotOccupiedError,
-    QuadrauiError,
-    "An `insert_*` method was called on a slot that already holds a \
-    descriptor (mirrors `QUI_ERR_SLOT_OCCUPIED`)."
-);
-
-create_exception!(
-    _quadraui,
-    UnknownSlotError,
-    QuadrauiError,
-    "`slot_clear` was given an id that isn't one of this app's six fixed \
-    primitive slots (mirrors `QUI_ERR_UNKNOWN_SLOT`)."
+    attribute is `\"decode_failed\"`."
 );
 
 create_exception!(
@@ -457,6 +426,18 @@ create_exception!(
 
 create_exception!(
     _quadraui,
+    StaleRenderCtxError,
+    QuadrauiError,
+    "A `RenderCtx`'s `measure_text`/`line_height`/`char_width` was called \
+    after the `render`/`view` call that constructed it has already \
+    returned -- a `RenderCtx` is only valid for the duration of that one \
+    call (it proxies the live backend painting that frame), so a script \
+    that stashes it in a module global and calls it later gets this \
+    instead of a stale measurement."
+);
+
+create_exception!(
+    _quadraui,
     UnsupportedError,
     QuadrauiError,
     "A platform-services call (auto-update, the power-save blocker, launch- \
@@ -474,7 +455,7 @@ create_exception!(
     ReentrantCallError,
     QuadrauiError,
     "A `QuiApp` method restricted to top-level script code (one with a \
-    matching `QuiAppActions` method -- `show_message_dialog`, `set_title`, \
+    matching `QuiAppActions` method -- `show_overlay`, `set_title`, \
     ...) was called re-entrantly, from inside that same app's own \
     registered event/tick/render callback. PyO3 refuses the second \
     mutable borrow this requires with a generic `RuntimeError: Already \
@@ -489,113 +470,11 @@ create_exception!(
     which translates the matching generic napi-rs rejection the same way."
 );
 
-/// Slot id of the app's `Button` descriptor.
-const SLOT_BUTTON: i64 = quadraui_binding_core::SLOT_BUTTON;
-/// Slot id of the app's `TextDisplay` descriptor.
-const SLOT_TEXT_DISPLAY: i64 = quadraui_binding_core::SLOT_TEXT_DISPLAY;
-/// Slot id of the app's `ListView` descriptor.
-const SLOT_LIST: i64 = quadraui_binding_core::SLOT_LIST;
-/// Slot id of the app's `TreeView` descriptor.
-const SLOT_TREE: i64 = quadraui_binding_core::SLOT_TREE;
-/// Slot id of the app's `DataTable` descriptor.
-const SLOT_DATA_TABLE: i64 = quadraui_binding_core::SLOT_DATA_TABLE;
-/// Slot id of the app's `TabBar` descriptor.
-const SLOT_TAB_BAR: i64 = quadraui_binding_core::SLOT_TAB_BAR;
-
-/// One action a [`QuiAppActions`] method recorded, already decoded and
-/// validated, waiting for [`flush_deferred_actions`] to apply it. Each
-/// variant mirrors one of the `QuiApp` methods [`QuiAppActions`]'s own
-/// doc names (`show_message_dialog`, `show_context_menu`, `show_toast`,
-/// `show_tooltip`, `hide_tooltip`, `send_notification`, `open_path`,
-/// `reveal_in_file_manager`, `move_to_trash`, `restore_from_trash`,
-/// `set_title`, `set_document_edited`, `set_represented_filename`,
-/// `set_tray_icon`, `set_tray_tooltip`, `set_tray_menu`, `set_cursor`,
-/// `set_theme`, `define_style`) — carrying exactly the already-decoded arguments the
-/// matching `QuiApp` method passes to the same underlying
-/// `quadraui`/`quadraui_binding_core` call, so applying one is a direct call
-/// with no further decoding or validation left to do.
-///
-/// [`DeferredAction::HideTooltip`] is the one variant with no matching
-/// `QuiApp` method argument to carry — `QuiApp::hide_tooltip` itself takes
-/// none — so it stores nothing; [`flush_deferred_actions`] applies it via
-/// the same [`InteractionEngine::hide_tooltip`] call `QuiApp::hide_tooltip`
-/// makes directly.
-///
-/// `Theme`'s overrides are one exception: unlike `QuiApp::set_theme`,
-/// [`QuiAppActions::set_theme`] has no live backend to merge onto at queue
-/// time (that's the whole problem this type exists to solve), so each
-/// override is decoded and validated against [`Theme::default`]'s field set
-/// only — [`flush_deferred_actions`] re-merges the stored `(field, value)`
-/// pairs onto the real live backend's current theme right before applying
-/// it.
-///
-/// [`DeferredAction::ActivateTab`] is a third exception: it mirrors no
-/// `QuiApp` method at all (there is no reentrancy-restricted
-/// `QuiApp::apply_tab_activated` it stands in for), since the engine's
-/// widget-state store had no write-side binding surface before
-/// [`QuiAppActions::apply_tab_activated`] added one. [`flush_deferred_actions`]
-/// applies it via the exact same
-/// [`quadraui_binding_core::apply_tab_activated`] call
-/// `InteractionEngine::handle` itself makes for a real `TabActivated`
-/// click, so a programmatic "make tab N active" persists in the store the
-/// identical way, with no round trip through the next render's descriptor
-/// needed.
-///
-/// The ten platform-services variants below (`ApplyUpdateOnQuit` through
-/// `SetJumpList`) are a second exception, for the same underlying reason:
-/// every one of them is applied via a `quadraui_binding_core::services`
-/// function that itself takes the `&dyn PlatformServices` this type has no
-/// access to until [`flush_deferred_actions`] runs. Rather than decode (or
-/// call) twice, each stores its plain/wire argument unchanged and
-/// [`flush_deferred_actions`] calls the exact same core function
-/// `QuiApp`'s own matching method calls — so, like `Theme`, validation
-/// happens at flush time, surfaced via `pending_error` the same way a
-/// failing `OpenPath`/`MoveToTrash` already is.
-enum DeferredAction {
-    MessageDialog(MessageDialogOptions),
-    ContextMenu(Vec<ContextMenuItem>, Point),
-    Toast(Toast, ToastCorner),
-    Tooltip(Tooltip, Rect),
-    HideTooltip,
-    Notification(Notification),
-    OpenPath(PathBuf),
-    RevealInFileManager(PathBuf),
-    MoveToTrash(PathBuf),
-    RestoreFromTrash(PathBuf),
-    Title(String),
-    DocumentEdited(bool),
-    RepresentedFilename(Option<PathBuf>),
-    TrayIcon(ImageSource),
-    TrayTooltip(String),
-    TrayMenu(Vec<ContextMenuItem>),
-    Cursor(PointerShape),
-    Theme(Vec<(String, serde_json::Value)>),
-    ApplyUpdateOnQuit(u64),
-    EndPowerSaveBlock(u64),
-    SetLoginItem {
-        enabled: bool,
-        open_hidden: bool,
-        args: Vec<String>,
-    },
-    SetAsDefaultProtocolClient(String),
-    RemoveAsDefaultProtocolClient(String),
-    BeginDragOut {
-        files: Vec<String>,
-        text: Option<String>,
-    },
-    AddRecentDocument(PathBuf),
-    ClearRecentDocuments,
-    SetDockMenu(serde_json::Value),
-    SetJumpList(serde_json::Value),
-    ActivateTab(WidgetId, usize),
-    DefineStyle(String, StyleOverride),
-}
-
 /// The [`AppLogic`] a [`QuiApp`] drives: a thin PyO3 leaf around
-/// [`BindingHost`] (the six fixed primitive slots, any additive slots, and
-/// the backend-settings replay store — see that type's own doc) plus the
-/// Python-specific callback fields below. `render_callback`, when
-/// registered, overrides [`BindingHost`]'s static slots for every render —
+/// [`BindingHost`] (its per-kind widget map and the backend-settings replay
+/// store — see that type's own doc) plus the Python-specific callback
+/// fields below. `render_callback`, when registered, overrides
+/// [`BindingHost`]'s static widgets for every render —
 /// each frame asks it for a fresh set of descriptors instead.
 #[derive(Default)]
 struct PyAppLogic {
@@ -612,11 +491,10 @@ struct PyAppLogic {
     /// Registered via `QuiApp::set_render` / the `render` constructor
     /// argument; called with no arguments once per frame and expected to
     /// return a `dict` mapping slot names to a descriptor `dict` (or
-    /// `None`/omitted to draw nothing in that slot). When set, this
-    /// overrides [`Self::host`]'s static slots for every render — it is the
-    /// one way an app's displayed state can change after the runner has
-    /// taken over the event loop, since the event handler that mutates that
-    /// state cannot itself re-borrow this `QuiApp` to call `insert_*`.
+    /// `None`/omitted to draw nothing in that slot). This is the only way an
+    /// app's displayed state can change after the runner has taken over the
+    /// event loop, since the event handler that mutates that state cannot
+    /// itself re-borrow this `QuiApp`.
     render_callback: Option<Py<PyAny>>,
     /// Set by `handle`/`tick` when the Python callback they invoke raises.
     /// `step_once` takes this and re-raises it out of `step`/`run` instead
@@ -662,31 +540,6 @@ struct PyAppLogic {
 }
 
 impl PyAppLogic {
-    fn slot_occupied(&self, slot: i64) -> bool {
-        self.host.slot_occupied(slot)
-    }
-
-    /// Whether `slot` names one of this app's fixed primitive slots.
-    fn is_known_slot(slot: i64) -> bool {
-        BindingHost::is_known_slot(slot)
-    }
-
-    /// Empties one slot, returning whether it held anything.
-    fn clear_slot(&mut self, slot: i64) -> bool {
-        self.host.clear_slot(slot)
-    }
-
-    /// Whether `kind` names a currently-occupied additive primitive slot.
-    fn extra_occupied(&self, kind: &str) -> bool {
-        self.host.extra_occupied(kind)
-    }
-
-    /// Empties one additive primitive slot, returning whether it held
-    /// anything.
-    fn clear_extra_slot(&mut self, kind: &str) -> bool {
-        self.host.clear_extra_slot(kind)
-    }
-
     /// Drives [`Self::host`]'s hover-tooltip tracker for this dispatch —
     /// [`BindingHost::drive_hover_tooltip`] fed [`BindingHost::now_ms`]'s
     /// own real wall clock, or a test-pinned value once `QuiApp.set_test_clock_ms`
@@ -718,6 +571,244 @@ impl PyAppLogic {
 impl WindowCloseHandling for PyAppLogic {
     fn has_window_close_handler(&self) -> bool {
         self.handler.is_some()
+    }
+}
+
+// ─── Render context for script widgets ──────────────────────────
+//
+// A Rust widget's own `Backend::draw_*`/`*_layout` gets real text
+// measurement, cell-grid-vs-pixel surface facts and the live theme/style
+// straight from its `&mut dyn Backend` parameter. A Python `render`/`view`
+// callback has no such parameter -- `PyAppLogic::render` calls it with no
+// arguments (`render_output_from_callback`'s `callback.call0`), the same
+// contract every existing script already relies on. [`RenderCtx`] is the
+// seam that gives a callback the same capabilities anyway, without
+// changing that contract: `PyAppLogic::render` builds one fresh each frame
+// a render callback runs, stashes it in [`CURRENT_RENDER_CTX`] for the
+// span of that one `call0`, and clears it again immediately after --
+// [`current_ctx`] (exposed as `quadraui.current_ctx()`) is how a callback
+// running on this thread reaches it; `quadraui.app.runtime.App` forwards
+// the same object to the script's own `view(ctx)` positionally (detecting
+// whether `view` accepts one -- see that module's own doc), which is the
+// "ctx object passed to render" shape a script-widget render context
+// needs; a script using the native `QuiApp.set_render`/`QuiApp(render=...)`
+// entry point directly (bypassing the `App` wrapper) calls
+// `quadraui.current_ctx()` itself instead.
+//
+// `measure_text`/`line_height`/`char_width` are the one part of this that
+// must stay live for the real duration of the call -- they ask the actual
+// backend painting this frame, not a cached number -- so [`RenderCtx`]
+// holds a raw pointer to it rather than a snapshot, guarded by
+// [`RenderCtx::backend`]'s own `None` sentinel so a script that keeps the
+// object past its one valid frame (stashed in a module global, say) gets
+// [`StaleRenderCtxError`] instead of a dangling dereference.
+// `theme_token`/`style_token`/`cell_grid`/`scale` have no such liveness
+// need -- `Theme`/`Style` are `Copy`, so [`RenderCtx`] just snapshots them
+// once at construction and answers from that snapshot for as long as the
+// object itself survives.
+
+thread_local! {
+    /// Set by [`RenderCtxScope::enter`] for the duration of one
+    /// `PyAppLogic::render` call, read back by [`current_ctx`]. A plain
+    /// `thread_local!` is correct here, not a global: `QuiApp` is
+    /// `#[pyclass(unsendable)]`, pinned to the one Python thread that
+    /// constructed it (see that attribute's own doc on this type), so
+    /// every render this app ever drives -- headless, `run_tui`, or
+    /// `run_native` -- happens on that same thread. `RefCell`, not
+    /// `Cell<Option<Py<RenderCtx>>>`: `Py<T>` isn't `Copy`, which `Cell::get`
+    /// would need.
+    static CURRENT_RENDER_CTX: RefCell<Option<Py<RenderCtx>>> = const { RefCell::new(None) };
+}
+
+/// The [`RenderCtx`] for whichever `render`/`view` callback is currently
+/// executing on this thread, or `None` outside of one -- including from a
+/// `handle`/`tick` callback, which paints no frame of its own, and from any
+/// call before the first render. See the module section's own doc for who
+/// calls this and why.
+#[pyfunction]
+fn current_ctx(py: Python<'_>) -> Option<Py<RenderCtx>> {
+    CURRENT_RENDER_CTX.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.clone_ref(py)))
+}
+
+/// Render-time capabilities a script `render`/`view` callback needs from
+/// the live backend painting this frame -- real text measurement,
+/// cell-grid-vs-pixel surface facts, and read-only theme/style token
+/// lookup by name -- mirroring what a Rust widget already gets through its
+/// own `&mut dyn Backend` parameter. See the module section's own doc for
+/// the full contract and why `measure_text`/`line_height`/`char_width`
+/// alone need [`Self::backend`]'s liveness guard.
+#[pyclass(module = "quadraui", unsendable)]
+struct RenderCtx {
+    /// `Some` for exactly the duration of the render call that constructed
+    /// this -- cleared by [`RenderCtxScope`]'s `Drop` right after the
+    /// callback returns (even if it raised). The shared `Rc<Cell<_>>`
+    /// (rather than a plain field) is what lets that `Drop` reach in and
+    /// invalidate this specific `RenderCtx` even though Python may still
+    /// be holding its own reference to the `Py<RenderCtx>` handed out.
+    ///
+    /// # Safety
+    ///
+    /// While `Some`, the pointer is valid for the lifetime of the
+    /// `&mut dyn Backend` [`PyAppLogic::render`] was called with --
+    /// [`RenderCtxScope::enter`] derives it from exactly that reference
+    /// and nothing but that same scope's `Drop` ever clears it, so no
+    /// access through [`Self::with_backend`] ever happens once the
+    /// reference it came from could have gone out of scope.
+    backend: Rc<Cell<Option<*mut dyn Backend>>>,
+    theme: quadraui::Theme,
+    style: quadraui::Style,
+    cell_grid: bool,
+    scale: f32,
+}
+
+impl RenderCtx {
+    /// Runs `body` against the live backend if [`Self::backend`] is still
+    /// `Some`, else raises [`StaleRenderCtxError`] naming the calling
+    /// method (`what`).
+    fn with_backend<T>(&self, what: &str, body: impl FnOnce(&dyn Backend) -> T) -> PyResult<T> {
+        match self.backend.get() {
+            // SAFETY: see `Self::backend`'s own doc.
+            Some(ptr) => Ok(body(unsafe { &*ptr })),
+            None => Err(StaleRenderCtxError::new_err(format!(
+                "{what}: this RenderCtx is only valid for the duration of the render call \
+                 that created it"
+            ))),
+        }
+    }
+}
+
+#[pymethods]
+impl RenderCtx {
+    /// Real `(width, height)`, in the live backend's native units, of
+    /// `text` rendered in `role`'s font -- [`Backend::measure_text`].
+    /// `role` is `"chrome"` (the default) or `"editor"`; on TUI this
+    /// returns the same cell-count width (height always `1.0`) for either.
+    /// Raises `InvalidFontRoleError` for any other `role` value, or
+    /// `StaleRenderCtxError` if called after the render call that handed
+    /// out this `RenderCtx` has already returned.
+    #[pyo3(signature = (text, role="chrome"))]
+    fn measure_text(&self, text: &str, role: &str) -> PyResult<(f32, f32)> {
+        let role = font_role(role)
+            .map_err(|err| InvalidFontRoleError::new_err(format!("measure_text: {err}")))?;
+        self.with_backend("measure_text", |backend| backend.measure_text(text, role))
+    }
+
+    /// Height of one standard text row, in the live backend's native units
+    /// -- [`Backend::line_height`].
+    fn line_height(&self) -> PyResult<f32> {
+        self.with_backend("line_height", |backend| backend.line_height())
+    }
+
+    /// Approximate monospace character width, in the live backend's native
+    /// units -- [`Backend::char_width`].
+    fn char_width(&self) -> PyResult<f32> {
+        self.with_backend("char_width", |backend| backend.char_width())
+    }
+
+    /// Whether the live backend's native unit is a whole terminal cell
+    /// (`True` on TUI) rather than a sub-cell pixel/DIP (`False` on every
+    /// pixel backend) -- [`Backend::cell_grid`]. A snapshot taken when this
+    /// `RenderCtx` was constructed, not a live backend call -- safe to read
+    /// even after the render call that handed out this `RenderCtx` has
+    /// returned. A plain method, not a `#[getter]` property -- this
+    /// crate's `.pyi`-stub generator (`scripts/gen_wire_types.py`) has no
+    /// case for a PyO3 property, and every other `RenderCtx` method is
+    /// already called, not read, so there's no existing property
+    /// convention here to match either.
+    fn cell_grid(&self) -> bool {
+        self.cell_grid
+    }
+
+    /// The live backend's DPI scale -- [`quadraui::Viewport::scale`]'s
+    /// value as of this `RenderCtx`'s construction. `1.0` on TUI and on an
+    /// unscaled pixel display. A snapshot, like [`Self::cell_grid`].
+    fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Looks up colour role `name` (one of [`quadraui::Theme`]'s own field
+    /// names -- `"background"`, `"accent_fg"`, `"selected_bg"`, ...) on the
+    /// theme active when this `RenderCtx` was constructed, as a
+    /// `{"r":.., "g":.., "b":.., "a":..}` dict, or `None` if `name` isn't a
+    /// real field. A snapshot, like [`Self::cell_grid`] -- reads the same
+    /// value all frame no matter how many times it's called.
+    fn theme_token(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
+        match quadraui_binding_core::theme_token(&self.theme, name) {
+            Some(value) => pythonize::pythonize(py, &value)
+                .map(|v| Some(v.unbind()))
+                .map_err(|err| InternalError::new_err(format!("theme_token: {err}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// Looks up geometry token `name` (one of [`quadraui::Style`]'s own
+    /// field names -- `"focus_ring_width"`, `"padding"`,
+    /// `"corner_radius"`, ...) on the style active when this `RenderCtx`
+    /// was constructed, or `None` if `name` isn't a real field. A
+    /// snapshot, like [`Self::theme_token`].
+    fn style_token(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
+        match quadraui_binding_core::style_token(&self.style, name) {
+            Some(value) => pythonize::pythonize(py, &value)
+                .map(|v| Some(v.unbind()))
+                .map_err(|err| InternalError::new_err(format!("style_token: {err}"))),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Builds a fresh [`RenderCtx`] over `backend` and installs it into
+/// [`CURRENT_RENDER_CTX`] for as long as this guard lives, restoring
+/// whatever was there before (always `None` in practice -- renders never
+/// nest) and invalidating the `RenderCtx`'s own backend pointer on `Drop`,
+/// which runs even if the render callback in between panicked or raised --
+/// so a script that stashes the `RenderCtx` it was handed into a module
+/// global and calls a method on it later gets a clean
+/// `StaleRenderCtxError` instead of a dangling `&mut dyn Backend`
+/// dereference.
+struct RenderCtxScope {
+    backend: Rc<Cell<Option<*mut dyn Backend>>>,
+    previous: Option<Py<RenderCtx>>,
+}
+
+impl RenderCtxScope {
+    fn enter(py: Python<'_>, backend: &mut dyn Backend) -> PyResult<Self> {
+        let theme = backend.theme();
+        let style = backend.style();
+        let cell_grid = backend.cell_grid();
+        let scale = backend.viewport().scale;
+        // SAFETY: `backend`'s real lifetime is this call's own stack frame,
+        // shorter than the `'static` `RenderCtx`'s pyclass field type
+        // requires (`Cell<T>` is invariant, so an ordinary `as`/unsizing
+        // cast of a shorter-lived reference is rejected outright). This
+        // `transmute` erases that lifetime rather than asserting it, which
+        // is exactly why `RenderCtxScope::drop` below must clear this cell
+        // before this function returns and `backend` goes out of scope —
+        // see `RenderCtx::backend`'s own doc for the invariant that keeps
+        // the erasure sound.
+        let backend_ptr: *mut dyn Backend =
+            unsafe { std::mem::transmute::<&mut dyn Backend, *mut dyn Backend>(backend) };
+        let backend_cell: Rc<Cell<Option<*mut dyn Backend>>> =
+            Rc::new(Cell::new(Some(backend_ptr)));
+        let ctx = RenderCtx {
+            backend: backend_cell.clone(),
+            theme,
+            style,
+            cell_grid,
+            scale,
+        };
+        let ctx = Py::new(py, ctx)?;
+        let previous = CURRENT_RENDER_CTX.with(|cell| cell.borrow_mut().replace(ctx));
+        Ok(Self {
+            backend: backend_cell,
+            previous,
+        })
+    }
+}
+
+impl Drop for RenderCtxScope {
+    fn drop(&mut self) {
+        self.backend.set(None);
+        CURRENT_RENDER_CTX.with(|cell| *cell.borrow_mut() = self.previous.take());
     }
 }
 
@@ -777,101 +868,32 @@ fn record_error(pending_error: &Rc<RefCell<Option<PyErr>>>, err: PyErr) {
     record_pending_error(&mut pending_error.borrow_mut(), err);
 }
 
-/// Decodes `QuiApp::show_message_dialog`'s `severity` string into a
-/// [`DialogSeverity`] via [`quadraui_binding_core::dialog_severity`],
-/// mapping its `Err` into this binding's own `InvalidDescriptorError`
-/// (prefixed with `what`, the calling method's own name).
-fn parse_dialog_severity(what: &str, value: &str) -> PyResult<DialogSeverity> {
-    dialog_severity(value).map_err(|err| InvalidDescriptorError::new_err(format!("{what}: {err}")))
-}
-
-/// Decodes `QuiApp::show_toast`'s `corner` string into a [`ToastCorner`]
-/// via [`quadraui_binding_core::toast_corner`], the same
-/// [`parse_dialog_severity`] error-mapping shape.
-fn parse_toast_corner(what: &str, value: &str) -> PyResult<ToastCorner> {
-    toast_corner(value).map_err(|err| InvalidDescriptorError::new_err(format!("{what}: {err}")))
-}
-
 /// Decodes `QuiApp::set_cursor`'s `shape`/`edge` strings into a
-/// [`PointerShape`] via [`quadraui_binding_core::pointer_shape`], the same
-/// [`parse_dialog_severity`] error-mapping shape.
+/// [`PointerShape`] via [`quadraui_binding_core::pointer_shape`], raising
+/// `InvalidDescriptorError` prefixed with `what`.
 fn parse_pointer_shape(what: &str, shape: &str, edge: Option<&str>) -> PyResult<PointerShape> {
     pointer_shape(shape, edge)
         .map_err(|err| InvalidDescriptorError::new_err(format!("{what}: {err}")))
 }
 
-/// Which of [`QuiApp::show_overlay`]'s seven in-canvas overlay kinds a
-/// `kind` string names. The 13 existing `show_*`/`dismiss_*` methods
-/// (`show_context_menu`, `show_message_dialog`/`dismiss_message_dialog`,
-/// `show_toast`/`dismiss_toast`, `show_tooltip`/`hide_tooltip`,
-/// `show_completions`/`dismiss_completions`, `show_float`/`dismiss_float`,
-/// `show_rich_text_popup`/`dismiss_rich_text_popup`) are one-line forwards
-/// onto [`QuiApp::show_overlay`]/[`QuiApp::dismiss_overlay`] built on this
-/// enum; see those two methods' own docs for the shared `descriptor`/
-/// `anchor` shape each variant below expects.
-#[derive(Clone, Copy)]
-enum OverlayKind {
-    ContextMenu,
-    MessageDialog,
-    Toast,
-    Tooltip,
-    Completions,
-    Float,
-    RichTextPopup,
-    /// A float with a layout subtree painted inside it, whose leaves take
-    /// focus and emit events exactly as in the main tree — see
-    /// [`quadraui_binding_core::InteractionEngine::show_popover_layout`].
-    Popover,
-    /// A modal dialog with a layout subtree painted in its body — see
-    /// [`quadraui_binding_core::InteractionEngine::open_layout_dialog`].
-    LayoutDialog,
-}
-
-impl OverlayKind {
-    /// Parses one of `show_overlay`'s seven recognized `kind` strings,
-    /// prefixing an unrecognized one's error with `what` (the calling
-    /// method's own name).
-    fn parse(what: &str, kind: &str) -> PyResult<Self> {
-        match kind {
-            "context_menu" => Ok(Self::ContextMenu),
-            "message_dialog" => Ok(Self::MessageDialog),
-            "toast" => Ok(Self::Toast),
-            "tooltip" => Ok(Self::Tooltip),
-            "completions" => Ok(Self::Completions),
-            "float" => Ok(Self::Float),
-            "rich_text_popup" => Ok(Self::RichTextPopup),
-            "popover" => Ok(Self::Popover),
-            "layout_dialog" => Ok(Self::LayoutDialog),
-            other => Err(InvalidDescriptorError::new_err(format!(
-                "{what}: unknown overlay kind {other:?}; expected one of \"context_menu\", \
-                 \"message_dialog\", \"toast\", \"tooltip\", \"completions\", \"float\", \
-                 \"rich_text_popup\", \"popover\", \"layout_dialog\""
-            ))),
-        }
-    }
-}
-
-/// Looks up `key` in `dict`, raising `InvalidDescriptorError` (prefixed
-/// with `what`) rather than panicking or silently defaulting if it's
-/// missing. `show_overlay`'s own per-kind `descriptor` fields that have no
-/// primitive-level default (`"items"`, `"title"`, `"body"`, `"buttons"`)
-/// all read through this.
-fn dict_item<'py>(what: &str, dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-    dict.get_item(key)?
-        .ok_or_else(|| InvalidDescriptorError::new_err(format!("{what}: missing {key:?} key")))
-}
-
-/// Requires `anchor` to be `Some` for a `show_overlay` `kind` that needs
-/// one (every kind but `"message_dialog"`/`"toast"`), raising
-/// `InvalidDescriptorError` otherwise.
-fn require_anchor(
-    what: &str,
+/// Decodes one `show_overlay(kind, descriptor, anchor)` call through
+/// [`quadraui_binding_core::decode_overlay`] into the action that opens the
+/// overlay and the id it is dismissed by; a malformed call raises
+/// `InvalidDescriptorError`.
+fn decode_show_overlay(
     kind: &str,
+    descriptor: &Bound<'_, PyDict>,
     anchor: Option<(f32, f32, f32, f32)>,
-) -> PyResult<(f32, f32, f32, f32)> {
-    anchor.ok_or_else(|| {
-        InvalidDescriptorError::new_err(format!("{what}: {kind:?} overlay needs an anchor"))
-    })
+) -> PyResult<(DeferredAction, String)> {
+    let value = pyany_to_json(descriptor.as_any())
+        .map_err(|err| InvalidDescriptorError::new_err(format!("show_overlay: {err}")))?;
+    decode_overlay(
+        "show_overlay",
+        kind,
+        &value,
+        anchor.map(|(a, b, c, d)| [a, b, c, d]),
+    )
+    .map_err(InvalidDescriptorError::new_err)
 }
 
 /// Maps a [`ServiceResult`] failure to `InternalError`, prefixed with
@@ -917,10 +939,15 @@ fn service_error_to_py(what: &str, err: ServiceError) -> PyErr {
 /// unchanged (`"<what>: at <path>: <problem>"`), so an author sees exactly
 /// which widget in the tree a nested decode failed on; its *class* and
 /// `code` class attribute (set once at module init, in `_quadraui`) are
-/// what a caller matches on instead of grepping that message.
+/// what a caller matches on instead of grepping that message. The raised
+/// instance also carries a `path` attribute holding [`DecodeError::path`]
+/// verbatim (e.g. `"render › split#body › panel#chrome"`), so a caller can
+/// locate the offending node programmatically instead of parsing it back
+/// out of the message.
 fn decode_error_to_py(err: DecodeError) -> PyErr {
+    let path = err.path().to_string();
     let message = err.to_string();
-    match err {
+    let py_err = match err {
         DecodeError::MissingField { .. } => MissingFieldError::new_err(message),
         DecodeError::UnknownVariant { .. } => UnknownVariantError::new_err(message),
         DecodeError::TypeMismatch { .. } => TypeMismatchError::new_err(message),
@@ -931,7 +958,15 @@ fn decode_error_to_py(err: DecodeError) -> PyErr {
         // leaf doesn't know about yet still raises the common base class
         // rather than failing to compile.
         _ => InvalidDescriptorError::new_err(message),
-    }
+    };
+    Python::attach(|py| {
+        // Best-effort: a descriptor exception always decodes to a concrete
+        // instance here, so `setattr` only fails if Python itself is out of
+        // memory -- not worth turning this already-error path into a
+        // second, unrelated one.
+        let _ = py_err.value(py).setattr("path", path);
+    });
+    py_err
 }
 
 /// Builds a [`ContextMenu`] for [`quadraui::backend::TrayService::set_menu`], which takes a
@@ -966,14 +1001,9 @@ impl AppLogic for PyAppLogic {
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let mut hits = Vec::new();
-        let chrome_interaction = |id: WidgetId| self.engine.chrome_interaction(id);
         let Some(callback) = self.render_callback.as_ref() else {
-            draw_bands(
-                backend,
-                self.host.render_refs(),
-                &mut hits,
-                &chrome_interaction,
-            );
+            self.engine
+                .paint_with_widget_state(|| draw_bands(backend, &self.host.widgets, &mut hits));
             // No render callback: nothing painted through `paint_layout`
             // this frame, so there is no layout-tree leaf tooltip to
             // resolve -- clears out anything a previously registered
@@ -987,31 +1017,43 @@ impl AppLogic for PyAppLogic {
         // every node in the tree resolves against the same palette.
         let theme = backend.theme();
         let styles = StyleContext::new(&self.host.style_sets, &theme);
-        match render_output_from_callback(
+        // Installs a fresh `RenderCtx` over `backend` for the span of the
+        // callback call below, so `quadraui.current_ctx()` (and the
+        // `App` wrapper's `view(ctx)`) can reach real text measurement and
+        // the live theme/style/surface facts -- see the `RenderCtx` module
+        // section's own doc. `&mut *backend` reborrows rather than moves:
+        // `backend` is still needed by `draw_bands`/`paint_layout` below,
+        // once this scope -- and the callback it wraps -- has returned.
+        // Construction failure (Python allocation failure, in practice)
+        // degrades to no ctx for this frame rather than skipping the
+        // render outright.
+        let ctx_scope = Python::attach(|py| RenderCtxScope::enter(py, &mut *backend))
+            .map_err(|err| record_error(&self.pending_error, err))
+            .ok();
+        let render_result = render_output_from_callback(
             callback,
             &self.pending_error,
             styles,
             &self.host.wire_diagnostics,
-        ) {
-            Some(RenderOutput::Flat(mut frame)) => {
-                // Merges the engine's own stored cursor/scroll/active-tab
-                // into whatever the callback's `tree`/`list`/`data_table`/
-                // `tab_bar` slot left uncontrolled, so an arrow key or a
-                // click a prior `handle` call already applied to
-                // `InteractionEngine::widget_state` is what actually
-                // paints this frame -- see `resolve_render_frame_state`'s
-                // own doc.
-                resolve_render_frame_state(&self.engine, &mut frame);
-                draw_bands(backend, frame.as_refs(), &mut hits, &chrome_interaction);
+        );
+        // Dropped before `backend` is touched again below -- see
+        // `RenderCtxScope`'s own doc for why this must happen before, not
+        // after, `draw_bands`/`paint_layout` resume using it directly.
+        drop(ctx_scope);
+        match render_result {
+            Some(RenderOutput::Flat(frame)) => {
+                // Every widget paints from the state its own input
+                // handling walked (a list's cursor, a text input's caret).
+                self.engine
+                    .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
                 self.host.set_leaf_tooltips(HashMap::new());
             }
             Some(RenderOutput::Tree(mut node)) => {
-                // The layout-tree counterpart of the `resolve_render_frame_state`
-                // call above.
-                resolve_layout_node_state(&self.engine, &mut node);
                 let viewport = backend.viewport();
                 let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-                paint_layout(backend, area, &node, &mut hits, &chrome_interaction);
+                resolve_layout_node(&self.engine, backend, area, &mut node);
+                self.engine
+                    .paint_with_widget_state(|| paint_layout(backend, area, &node, &mut hits));
                 // Refreshed every render so a hovered layout-tree button's
                 // tooltip resolves against this frame's tree, keyed by
                 // each leaf's own tree-address id -- see
@@ -1028,7 +1070,7 @@ impl AppLogic for PyAppLogic {
     /// Delegates to [`InteractionEngine::tab_stops`], which derives this
     /// frame's tab stops directly from the hit map `render` just fed it via
     /// [`InteractionEngine::set_hits`].
-    fn tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+    fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
         self.engine.tab_stops()
     }
 
@@ -1039,7 +1081,13 @@ impl AppLogic for PyAppLogic {
     /// [`PyEventSink`] and forwards everything else to the engine, which
     /// owns the full `event -> hit -> semantic` orchestration (menu-bar/
     /// context-menu routing, divider/scrollbar drag, click-to-focus,
-    /// focus-scoped key/paste routing, and semantic event substitution).
+    /// focus-scoped key/paste routing, and semantic event substitution --
+    /// including a region click or a focused key press reaching a
+    /// `ScriptedPrimitive<PyScriptWidget>` leaf's own `on_event`, through
+    /// its `Interactive::handle` on the generic widget routing, with the same modal-stack
+    /// precedence `dispatch_overlays` already gives every built-in modal
+    /// surface). `App.__init__` always calls `set_handler`, so this is
+    /// `None` only for a `PyAppLogic` built outside that wrapper.
     ///
     /// Drains [`QuiAppActions`]'s deferred queue via
     /// [`flush_deferred_actions`] right after dispatch, against this same
@@ -1263,14 +1311,14 @@ struct ShellState {
     on_tick: Option<Py<PyAny>>,
     /// Invoked with no arguments once per frame; its return value, if a
     /// `list[str]`, becomes the lines of a single-line-per-entry
-    /// `TextDisplay` painted into [`crate::AppShellLayout::main_content_bounds`].
+    /// `TextDisplay` painted into [`crate::ShellLayout::main_content_bounds`].
     /// `None` paints nothing into the main content area — the shell chrome
     /// (activity bar, sidebar, bottom-panel tab strip) still renders either
-    /// way, since that is `AppShell`'s own unconditional chrome paint, not
+    /// way, since that is `ShellView`'s own unconditional chrome paint, not
     /// part of [`crate::ShellApp::render_content`].
     render_content: Option<Py<PyAny>>,
-    /// Invoked with one pythonized `AppShellEvent` dict (via
-    /// `pythonize::pythonize`, using `AppShellEvent`'s own `Serialize` impl)
+    /// Invoked with one pythonized `ShellEvent` dict (via
+    /// `pythonize::pythonize`, using `ShellEvent`'s own `Serialize` impl)
     /// whenever [`crate::ShellApp::on_shell_event_ctx`] fires — a panel
     /// switch, the sidebar being hidden/resized, the bottom panel being
     /// resized/hidden, or a bottom-item (no-panel) activity-bar click.
@@ -1298,7 +1346,7 @@ impl ShellState {
     }
 }
 
-/// `WidgetId` string `quadraui::compose::bottom_panel::BottomPanelController::build_tab_bar`
+/// `WidgetId` string `quadraui::compose::bottom_panel::BottomPanel::tab_bar`
 /// gives the `TabBar` it paints — fixed, not per-config, so
 /// [`QuiShellApp::bottom_panel_tab_center`] can name it directly.
 const BOTTOM_PANEL_TABS_WIDGET_ID: &str = "bottom-panel:tabs";
@@ -1327,7 +1375,7 @@ impl PyShellApp {
 }
 
 impl ShellApp for PyShellApp {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         let Some(callback) = self.callback(|s| &s.render_content) else {
             return;
         };
@@ -1336,7 +1384,7 @@ impl ShellApp for PyShellApp {
             Ok(result) => {
                 if let Ok(lines) = result.extract::<Vec<String>>(py) {
                     let td = text_display_from_lines(WidgetId::new("shell:content"), lines);
-                    backend.draw_text_display(bounds, &td);
+                    backend.draw_dyn(bounds, &td, &());
                 }
             }
             Err(err) => self.state.borrow_mut().record_error(err),
@@ -1378,7 +1426,7 @@ impl ShellApp for PyShellApp {
         })
     }
 
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         let Some(callback) = self.callback(|s| &s.on_shell_event) else {
             return;
         };
@@ -1460,7 +1508,7 @@ fn take_pending_shell_error(state: &Rc<RefCell<ShellState>>) -> PyResult<()> {
     core_take_pending_error(&mut state.borrow_mut().pending_error)
 }
 
-/// Headless [`ShellApp`]-backed app: an AppShell (activity bar + sidebar +
+/// Headless [`ShellApp`]-backed app: a ShellView (activity bar + sidebar +
 /// optional bottom-panel tab strip) around Python-registered content and
 /// event handlers. Built by [`QuiApp::run_shell`] — there is no public
 /// constructor on this type itself, mirroring how `QuiApp::run_native`'s
@@ -1504,7 +1552,7 @@ impl QuiShellApp {
     }
 
     /// Registers `callback` as the callable invoked with one pythonized
-    /// `AppShellEvent` dict whenever a panel switch, sidebar show/hide/
+    /// `ShellEvent` dict whenever a panel switch, sidebar show/hide/
     /// resize, or bottom-panel resize/hide occurs.
     fn set_on_shell_event(&mut self, callback: Py<PyAny>) {
         self.state.borrow_mut().on_shell_event = Some(callback);
@@ -1540,7 +1588,7 @@ impl QuiShellApp {
 
     /// Queues a synthetic `MouseDown` + `MouseUp` left-click at `(x, y)`,
     /// in the backend's native (cell) units — the same coordinates
-    /// `AppShellLayout`'s bounds (as pythonized by `set_on_shell_event`'s
+    /// `ShellLayout`'s bounds (as pythonized by `set_on_shell_event`'s
     /// payloads and this binding's own `find`) are expressed in. Use this
     /// to drive sidebar-toggle / panel-switch / bottom-panel-tab clicks
     /// from Python without hand-building two raw `push_event` dicts.
@@ -1675,9 +1723,9 @@ const RENDER_CALLBACK_WHAT: &str = "render";
 /// leaving the caller to skip drawing this frame rather than paint a
 /// half-decoded one.
 ///
-/// Every call site that can trigger a render — `step`/`run`, `screen`,
-/// `screen_contains`, `insert_*`, and `slot_clear` — drains `pending_error`
-/// after rendering and re-raises it, so a render-callback failure surfaces
+/// Every call site that can trigger a render — `step`/`run`, `screen`, and
+/// `screen_contains` — drains `pending_error` after rendering and re-raises
+/// it, so a render-callback failure surfaces
 /// the same way a `handle`/`tick` callback failure does no matter which of
 /// those triggered the repaint. `run_tui`/`run_native` additionally break
 /// their loop as soon as `pending_error` is set, since nothing else is
@@ -1715,7 +1763,10 @@ fn render_output_from_callback(
             styles,
             diagnostics,
         ) {
-            Ok(output) => Some(output),
+            Ok(mut output) => {
+                apply_pending_script_widgets(py, &mut output, pending_error);
+                Some(output)
+            }
             Err(err) => {
                 record_error(pending_error, decode_error_to_py(err));
                 None
@@ -1724,238 +1775,438 @@ fn render_output_from_callback(
     })
 }
 
-/// A leaf's own painted `(rows_or_items, viewport_rows)` from the most
-/// recent frame's hit map, via `viewport_rows_fn`
-/// (`tree_rows_and_viewport`/`list_rows_and_viewport`/
-/// `data_table_rows_and_viewport`) -- the same previous-frame geometry
-/// `InteractionEngine::handle`'s own `apply_tree_nav_key`/
-/// `apply_list_nav_key`/`apply_data_table_nav_key` calls already resolve a
-/// keyboard move against, reused here so a `resolve_tree_cursor`/
-/// `resolve_list_cursor`/`resolve_data_table_cursor` call agrees with
-/// whatever cursor move just landed in the store. Falls back to
-/// `fallback_rows` (the leaf's own row/item count this frame, floored at
-/// `1`) on the very first render -- before any frame has painted this id
-/// at all -- so an uncontrolled scroll offset starts at `0` rather than
-/// panicking or guessing a viewport size out of thin air.
-fn resolved_viewport_rows(
-    engine: &InteractionEngine,
-    id: WidgetId,
-    fallback_rows: usize,
-    viewport_rows_fn: impl FnOnce(&[PaintedHit], WidgetId) -> Option<(usize, usize)>,
-) -> usize {
-    viewport_rows_fn(&engine.hit_map(), id)
-        .map(|(_, viewport_rows)| viewport_rows)
-        .unwrap_or_else(|| fallback_rows.max(1))
+// ─────────────────────────────── Script widgets ────────────────────────
+//
+// `quadraui.app.widget.Widget` (the Python app layer's base class for a
+// script-authored node) can't hand this binding a live callback object
+// through the generic `decode_render_output_with_styles` call above --
+// that decode is a plain data `Deserialize`, and the whole point of a
+// `Widget` is that it is NOT plain data (it has `measure`/`paint`/
+// `on_event`/`a11y` methods a Python object, not a wire dict, carries).
+// `Widget.build()` instead leaves a placeholder (`{"canvas": {"ops": [],
+// "regions": []}}`, decoded above as an ordinary, empty
+// `"canvas"` widget leaf) at its own wire id, and separately stashes
+// itself (plus props/state/focusable) in `quadraui.app.widget._PENDING`,
+// a plain Python dict `_take_pending` drains right here -- see that
+// module's own doc for why this is a side channel rather than a call
+// back into this `QuiApp`.
+//
+// `apply_pending_script_widgets` walks the just-decoded tree and, at
+// every leaf whose id matches a pending registration, replaces that
+// placeholder `Canvas` with a live
+// `quadraui_binding_core::ScriptedPrimitive<PyScriptWidget>` -- the exact
+// seam `quadraui_binding_core::scripted`'s own module doc describes "a
+// real binding implements this once per host language" for -- as a
+// generic `"scripted_widget"` widget leaf. From here on it lays out,
+// paints and receives region clicks and focused keys exactly like any
+// other generic widget leaf, through its own `Interactive` impl.
+
+/// One `Widget` registration drained from `quadraui.app.widget._PENDING`
+/// for this frame.
+struct PendingScriptWidget {
+    widget: Py<PyAny>,
+    props: ScriptedProps,
+    state: ScriptedState,
+    focusable: bool,
 }
 
-/// Resolves a decoded [`RenderFrame`]'s `tree`/`list`/`data_table`/
-/// `tab_bar` slots against [`InteractionEngine::widget_state`] in place --
-/// the flat six-slot counterpart of [`resolve_layout_node_state`], called
-/// right before [`draw_bands`] paints `frame.as_refs()` so an uncontrolled
-/// cursor/scroll/active-tab/expanded-set a key press or click just moved in
-/// the store (via [`InteractionEngine::handle`]'s own `apply_*` calls) is
-/// what actually gets painted this frame, with no app code needed to track
-/// it. A slot the render callback left `None` is untouched; a slot whose
-/// descriptor pins an explicit value keeps winning outright, since every
-/// `resolve_*` call below returns a controlled value unchanged -- see each
-/// one's own "controlled / uncontrolled" doc.
-fn resolve_render_frame_state(engine: &InteractionEngine, frame: &mut RenderFrame) {
-    let widget_state = engine.widget_state();
-    if let Some(tree) = frame.tree.take() {
-        // Expansion first: a collapsed ancestor prunes its descendants from
-        // `rows`, so the cursor's own scroll-to-visible search below walks
-        // the same row list that actually gets painted, not the
-        // not-yet-collapsed one.
-        let tree = resolve_tree_expansion(widget_state, &tree);
-        let viewport_rows = resolved_viewport_rows(
-            engine,
-            tree.id,
-            tree.rows.len(),
-            tree_rows_and_viewport_for_resolve,
+/// Drains `quadraui.app.widget._take_pending()` into a `{id: ...}` map,
+/// swallowing any import/call failure into an empty map rather than
+/// propagating it -- a raw `QuiApp`/non-app-layer render (no `Widget`
+/// ever built, `quadraui.app` possibly never imported at all) must render
+/// exactly as it always has, not fail because this binding went looking
+/// for a sibling pure-Python module that happens not to be loaded yet.
+fn take_pending_script_widgets(py: Python<'_>) -> HashMap<String, PendingScriptWidget> {
+    let Ok(module) = py.import("quadraui.app.widget") else {
+        return HashMap::new();
+    };
+    let Ok(take) = module.getattr("_take_pending") else {
+        return HashMap::new();
+    };
+    let Ok(result) = take.call0() else {
+        return HashMap::new();
+    };
+    let Ok(dict) = result.cast::<PyDict>() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (key, value) in dict.iter() {
+        let (Ok(id), Ok(entry)) = (key.extract::<String>(), value.cast::<PyDict>()) else {
+            continue;
+        };
+        let Some(widget) = entry.get_item("widget").ok().flatten().map(|w| w.unbind()) else {
+            continue;
+        };
+        let props = entry
+            .get_item("props")
+            .ok()
+            .flatten()
+            .and_then(|v| pythonize::depythonize(&v).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let state = entry
+            .get_item("state")
+            .ok()
+            .flatten()
+            .and_then(|v| pythonize::depythonize(&v).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let focusable = entry
+            .get_item("focusable")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract::<bool>().ok())
+            .unwrap_or(false);
+        out.insert(
+            id,
+            PendingScriptWidget {
+                widget,
+                props,
+                state,
+                focusable,
+            },
         );
-        frame.tree = Some(resolve_tree_cursor(widget_state, &tree, viewport_rows));
     }
-    if let Some(list) = frame.list.take() {
-        let viewport_rows = resolved_viewport_rows(
-            engine,
-            list.id,
-            list.items.len(),
-            list_rows_and_viewport_for_resolve,
-        );
-        frame.list = Some(resolve_list_cursor(widget_state, &list, viewport_rows));
+    out
+}
+
+/// Drains the pending `Widget` registrations and splices each one into
+/// `output` in place. A no-op (the `Canvas` placeholder is left as-is)
+/// for `RenderOutput::Flat` -- the flat shape's `widgets` is keyed by
+/// kind name, one per frame (see `RenderFrame::widgets`'s own doc), with
+/// no per-id addressing a `Widget` could use, so only
+/// `RenderOutput::Tree` (every `App`-layer render, since `Column`/`Row`/
+/// any node tree always produces one) is walked.
+fn apply_pending_script_widgets(
+    py: Python<'_>,
+    output: &mut RenderOutput,
+    pending_error: &Rc<RefCell<Option<PyErr>>>,
+) {
+    let mut pending = take_pending_script_widgets(py);
+    if pending.is_empty() {
+        return;
     }
-    if let Some(table) = frame.data_table.take() {
-        let viewport_rows = resolved_viewport_rows(
-            engine,
-            table.id,
-            table.rows.len(),
-            data_table_rows_and_viewport_for_resolve,
-        );
-        frame.data_table = Some(resolve_data_table_cursor(
-            widget_state,
-            &table,
-            viewport_rows,
-        ));
-    }
-    if let Some(tab_bar) = frame.tab_bar.take() {
-        frame.tab_bar = Some(resolve_tab_bar_active(widget_state, &tab_bar));
+    if let RenderOutput::Tree(node) = output {
+        apply_pending_script_widgets_node(node, &mut pending, pending_error);
     }
 }
 
-/// Resolves every `Tree`/`List`/`DataTable`/`Split`/`Tabs` encountered
-/// while walking a decoded layout tree, in place -- the layout-tree
-/// counterpart of [`resolve_render_frame_state`], called right before
-/// [`paint_layout`] paints `node`. See that function's own doc for why
-/// this never needs to special-case a controlled leaf.
-fn resolve_layout_node_state(engine: &InteractionEngine, node: &mut LayoutNode) {
+fn apply_pending_script_widgets_node(
+    node: &mut LayoutNode,
+    pending: &mut HashMap<String, PendingScriptWidget>,
+    pending_error: &Rc<RefCell<Option<PyErr>>>,
+) {
+    if pending.is_empty() {
+        return;
+    }
     match node {
         LayoutNode::Row(container) | LayoutNode::Column(container) => {
             for child in &mut container.children {
-                resolve_layout_node_state(engine, &mut child.node);
+                apply_pending_script_widgets_node(&mut child.node, pending, pending_error);
             }
         }
-        LayoutNode::Leaf(leaf) => resolve_layout_leaf_state(engine, leaf),
+        LayoutNode::Grid(grid_node) => {
+            for child in &mut grid_node.children {
+                apply_pending_script_widgets_node(child, pending, pending_error);
+            }
+        }
+        LayoutNode::Leaf(leaf) => apply_pending_script_widgets_leaf(leaf, pending, pending_error),
         LayoutNode::Split(split_node) => {
-            split_node.split = resolve_split_ratio(engine.widget_state(), &split_node.split);
-            resolve_layout_node_state(engine, &mut split_node.first);
-            resolve_layout_node_state(engine, &mut split_node.second);
+            apply_pending_script_widgets_node(&mut split_node.first, pending, pending_error);
+            apply_pending_script_widgets_node(&mut split_node.second, pending, pending_error);
         }
         LayoutNode::Tabs(tabs_node) => {
-            resolve_layout_tabs_active(engine.widget_state(), tabs_node);
             for entry in &mut tabs_node.entries {
-                resolve_layout_node_state(engine, &mut entry.content);
+                apply_pending_script_widgets_node(&mut entry.content, pending, pending_error);
             }
         }
-        #[allow(deprecated)] // `Panel` is `#[deprecated]`; this arm is its own wire plumbing.
-        LayoutNode::Panel(panel_node) => {
-            resolve_layout_node_state(engine, &mut panel_node.content);
-        }
         LayoutNode::SidebarPanel(sidebar_node) => {
-            resolve_layout_node_state(engine, &mut sidebar_node.content);
+            apply_pending_script_widgets_node(&mut sidebar_node.content, pending, pending_error);
         }
         LayoutNode::SplitTree(split_tree_node) => {
             for leaf in &mut split_tree_node.leaves {
-                resolve_layout_node_state(engine, leaf);
+                apply_pending_script_widgets_node(leaf, pending, pending_error);
             }
         }
-        // Mirrors `resolved_viewport_rows`'s own "read the previous
-        // frame's painted geometry, not this frame's backend/area" shape
-        // (this walker takes neither) -- `scroll_view_at` rebuilds the
-        // exact `quadraui::ScrollView` `crate::render::paint_scroll`
-        // painted for this id last frame, straight off its own
-        // `PaintedHit::Scroll` fields, so `max_offset()` here is the same
-        // clamp paint already applied, not a re-derived one. Without this
-        // resolve, `InteractionEngine::handle`'s own wheel/key/scrollbar-
-        // drag `apply_scroll_offset` write would sit in `WidgetState`
-        // forever unread, since `scroll_node.offset` -- left `None`
-        // (uncontrolled) by every render callback that doesn't pin it
-        // itself -- would otherwise reach `paint_layout` still unresolved
-        // and paint from `0.0` every frame.
-        //
-        // `None` (no hit yet -- the very first render, or any render
-        // where this id fell out of the hit map, e.g. a `Tabs` entry
-        // that wasn't selected last frame) falls back to
-        // `f32::INFINITY` rather than `0.0`: `resolve_scroll_offset`
-        // clamps into `[0, max_offset]` before returning, so a `0.0`
-        // fallback here would clamp away a *controlled* offset
-        // (`scroll_node.offset` decoded as `Some(50.0)` this frame) back
-        // down to `0.0` on exactly the frame there's no prior paint to
-        // measure against. `paint_scroll` re-clamps against the real,
-        // freshly measured content/viewport regardless (its own
-        // `scroll_view.clamp_offset()` call), so deferring the clamp to
-        // it here is safe -- and for the uncontrolled case this fallback
-        // is never seen anyway, since a never-before-seen id's
-        // `WidgetState` entry is itself seeded at `0.0`.
         LayoutNode::Scroll(scroll_node) => {
-            let id = WidgetId::new(scroll_node.id.as_str());
-            let max_offset = scroll_view_at(&engine.hit_map(), id)
-                .map(|view| view.max_offset())
-                .unwrap_or(f32::INFINITY);
-            let offset =
-                resolve_scroll_offset(engine.widget_state(), id, scroll_node.offset, max_offset);
-            scroll_node.offset = Some(offset);
-            resolve_layout_node_state(engine, &mut scroll_node.content);
+            apply_pending_script_widgets_node(&mut scroll_node.content, pending, pending_error);
         }
-        // A `"style"` wrapper carries no cursor/scroll/active-tab state of
-        // its own -- it's purely a paint-time overlay -- so this resolve
-        // pass is a straight passthrough to whatever it wraps.
         LayoutNode::Styled(styled_node) => {
-            resolve_layout_node_state(engine, &mut styled_node.node);
+            apply_pending_script_widgets_node(&mut styled_node.node, pending, pending_error);
         }
     }
 }
 
-/// One [`LayoutLeaf`]'s own resolution -- the per-leaf step
-/// [`resolve_layout_node_state`]'s `LayoutNode::Leaf` arm defers to, mirroring
-/// [`resolve_render_frame_state`]'s per-slot handling for the four leaf
-/// kinds the widget-state store tracks. A `Button`/`TextDisplay`/`Extra`
-/// leaf is untouched -- none of those have cursor/scroll/active-tab/
-/// expanded-set state.
-fn resolve_layout_leaf_state(engine: &InteractionEngine, leaf: &mut LayoutLeaf) {
-    match &mut leaf.descriptor {
-        LeafDescriptor::Tree(tree) => {
-            // Expansion first -- see `resolve_render_frame_state`'s own
-            // `tree` branch for why collapse has to run before scroll-into-
-            // view's row-position search.
-            let expanded = resolve_tree_expansion(engine.widget_state(), tree);
-            let viewport_rows = resolved_viewport_rows(
-                engine,
-                expanded.id,
-                expanded.rows.len(),
-                tree_rows_and_viewport_for_resolve,
-            );
-            *tree = resolve_tree_cursor(engine.widget_state(), &expanded, viewport_rows);
+fn apply_pending_script_widgets_leaf(
+    leaf: &mut LayoutLeaf,
+    pending: &mut HashMap<String, PendingScriptWidget>,
+    pending_error: &Rc<RefCell<Option<PyErr>>>,
+) {
+    let Some(entry) = pending.remove(&leaf.id) else {
+        return;
+    };
+    // Only swaps a `Canvas`-shaped placeholder -- a user id collision
+    // with an unrelated leaf (same id, wrong kind) leaves that leaf
+    // untouched rather than clobbering it.
+    if !matches!(
+        leaf.descriptor,
+        LeafDescriptor::Widget { kind: "canvas", .. }
+    ) {
+        return;
+    }
+    let script_widget = PyScriptWidget {
+        widget: entry.widget,
+        pending_error: pending_error.clone(),
+    };
+    let primitive = ScriptedPrimitive::new(
+        WidgetId::new(leaf.id.as_str()),
+        script_widget,
+        entry.focusable,
+    );
+    primitive.set_props(entry.props);
+    primitive.set_state(entry.state);
+    leaf.descriptor = LeafDescriptor::Widget {
+        kind: quadraui_binding_core::SCRIPTED_WIDGET_KIND,
+        widget: Rc::new(primitive),
+    };
+}
+
+/// The `quadraui_binding_core::ScriptWidget` impl this binding wraps
+/// around a live Python object exposing `measure`/`paint`/`on_event`/
+/// `a11y` methods -- the PyO3 side of the seam
+/// `quadraui_binding_core::scripted`'s own module doc describes "a real
+/// binding implements this once per host language" for. Every method
+/// here re-acquires the GIL itself (`ScriptWidget`'s own methods take no
+/// `Python<'_>` -- this trait is shared with a hand-written Rust test
+/// impl in `quadraui-binding-core` that has no GIL to thread through) and
+/// degrades to an empty/no-op answer on a Python-side failure, recording
+/// it into `pending_error` the same way every other Python callback this
+/// binding invokes does -- `ScriptWidget`'s own methods return plain
+/// values, not `Result`, so there is nowhere else for a script's
+/// exception to go.
+struct PyScriptWidget {
+    widget: Py<PyAny>,
+    pending_error: Rc<RefCell<Option<PyErr>>>,
+}
+
+/// `measure`'s wire answer, decoded from whatever dict a script's
+/// `measure` returns -- `quadraui_binding_core::ScriptedSize` itself has
+/// no `Deserialize` (nothing in that crate reads one off a wire; only
+/// this binding does, from a live script call rather than a descriptor),
+/// so this binding supplies its own mirror and converts.
+#[derive(serde::Deserialize, Default)]
+struct ScriptedSizeWire {
+    #[serde(default)]
+    width: f32,
+    #[serde(default)]
+    height: f32,
+}
+
+/// `paint`'s wire answer -- same "no `Deserialize` on the core type"
+/// reasoning as `ScriptedSizeWire`. `ops`/`regions` reuse
+/// `quadraui::DrawOp`/`quadraui::CanvasRegion`'s own `Deserialize`
+/// unchanged -- the same types a plain `Canvas` descriptor's own `ops`/
+/// `regions` already decode through.
+#[derive(serde::Deserialize, Default)]
+struct ScriptedPaintWire {
+    #[serde(default)]
+    ops: Vec<DrawOp>,
+    #[serde(default)]
+    regions: Vec<CanvasRegion>,
+}
+
+/// `a11y`'s wire answer. `A11yChild` (unlike `A11yInfo`) has no
+/// `Deserialize` of its own -- nothing else in the workspace decodes one
+/// off a wire, since every other `A11yPrimitive` impl is hand-written
+/// Rust, not script-backed -- so this mirrors its four fields and
+/// converts recursively via `From` below, rather than adding a
+/// `Deserialize` derive to the shared `quadraui` crate for a shape only
+/// this binding ever decodes.
+#[derive(serde::Deserialize, Default)]
+struct ScriptedA11yWire {
+    #[serde(default)]
+    info: A11yInfo,
+    #[serde(default)]
+    children: Vec<A11yChildWire>,
+}
+
+#[derive(serde::Deserialize)]
+struct A11yChildWire {
+    key: String,
+    #[serde(default)]
+    info: A11yInfo,
+    #[serde(default)]
+    bounds: Option<Rect>,
+    #[serde(default)]
+    children: Vec<A11yChildWire>,
+}
+
+impl From<A11yChildWire> for A11yChild {
+    fn from(wire: A11yChildWire) -> Self {
+        A11yChild {
+            key: wire.key,
+            info: wire.info,
+            bounds: wire.bounds,
+            children: wire.children.into_iter().map(Into::into).collect(),
         }
-        LeafDescriptor::List(list) => {
-            let viewport_rows = resolved_viewport_rows(
-                engine,
-                list.id,
-                list.items.len(),
-                list_rows_and_viewport_for_resolve,
-            );
-            *list = resolve_list_cursor(engine.widget_state(), list, viewport_rows);
-        }
-        LeafDescriptor::DataTable(table) => {
-            let viewport_rows = resolved_viewport_rows(
-                engine,
-                table.id,
-                table.rows.len(),
-                data_table_rows_and_viewport_for_resolve,
-            );
-            *table = resolve_data_table_cursor(engine.widget_state(), table, viewport_rows);
-        }
-        LeafDescriptor::TabBar(tab_bar) => {
-            *tab_bar = resolve_tab_bar_active(engine.widget_state(), tab_bar);
-        }
-        LeafDescriptor::Button(_) | LeafDescriptor::TextDisplay(_) | LeafDescriptor::Extra(_) => {}
     }
 }
 
-/// Thin by-value wrappers over `quadraui_binding_core::{tree,list,data_table}_rows_and_viewport`
-/// matching [`resolved_viewport_rows`]'s `impl FnOnce` parameter -- the
-/// core functions themselves take `id: WidgetId` positionally after the
-/// hit map, exactly the shape these wrappers already have, but naming them
-/// keeps each `resolved_viewport_rows` call site readable about which
-/// widget kind it's resolving.
-fn tree_rows_and_viewport_for_resolve(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(usize, usize)> {
-    tree_rows_and_viewport(hit_map, id).map(|(rows, viewport_rows)| (rows.len(), viewport_rows))
+/// `ctx` as the plain dict `line_height`/`char_width`/`nerd_fonts_enabled`
+/// fields a script's `measure`/`paint` reads -- built by hand rather than
+/// `pythonize::pythonize` since `quadraui::primitive::LayoutCtx` has no
+/// `Serialize` (nothing else in the workspace sends one across a wire;
+/// every other `Primitive` impl reads it as a plain Rust struct).
+fn layout_ctx_to_py<'py>(py: Python<'py>, ctx: &LayoutCtx) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("line_height", ctx.line_height)?;
+    dict.set_item("char_width", ctx.char_width)?;
+    dict.set_item("nerd_fonts_enabled", ctx.nerd_fonts_enabled)?;
+    Ok(dict)
 }
 
-fn list_rows_and_viewport_for_resolve(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(usize, usize)> {
-    list_rows_and_viewport(hit_map, id)
+fn constraints_to_py<'py>(
+    py: Python<'py>,
+    constraints: ScriptedConstraints,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("max_width", constraints.max_width)?;
+    dict.set_item("max_height", constraints.max_height)?;
+    Ok(dict)
 }
 
-fn data_table_rows_and_viewport_for_resolve(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(usize, usize)> {
-    data_table_rows_and_viewport(hit_map, id)
+impl ScriptWidget for PyScriptWidget {
+    fn measure(&self, ctx: &LayoutCtx, constraints: ScriptedConstraints) -> ScriptedSize {
+        Python::attach(|py| {
+            let outcome: PyResult<ScriptedSize> = (|| {
+                let ctx_dict = layout_ctx_to_py(py, ctx)?;
+                let constraints_dict = constraints_to_py(py, constraints)?;
+                let result =
+                    self.widget
+                        .call_method1(py, "measure", (ctx_dict, constraints_dict))?;
+                let wire: ScriptedSizeWire =
+                    pythonize::depythonize(result.bind(py)).map_err(|err| {
+                        InvalidDescriptorError::new_err(format!("script widget measure(): {err}"))
+                    })?;
+                Ok(ScriptedSize {
+                    width: wire.width,
+                    height: wire.height,
+                })
+            })();
+            match outcome {
+                Ok(size) => size,
+                Err(err) => {
+                    record_error(&self.pending_error, err);
+                    ScriptedSize::default()
+                }
+            }
+        })
+    }
+
+    fn paint(&self, ctx: &LayoutCtx, props: &ScriptedProps, rect: Rect) -> ScriptedPaint {
+        Python::attach(|py| {
+            let outcome: PyResult<ScriptedPaint> = (|| {
+                let ctx_dict = layout_ctx_to_py(py, ctx)?;
+                let props_value = pythonize::pythonize(py, props)
+                    .map_err(|err| InternalError::new_err(format!("script widget props: {err}")))?;
+                let rect_value = pythonize::pythonize(py, &rect)
+                    .map_err(|err| InternalError::new_err(format!("script widget rect: {err}")))?;
+                let result =
+                    self.widget
+                        .call_method1(py, "paint", (ctx_dict, props_value, rect_value))?;
+                let wire: ScriptedPaintWire =
+                    pythonize::depythonize(result.bind(py)).map_err(|err| {
+                        InvalidDescriptorError::new_err(format!("script widget paint(): {err}"))
+                    })?;
+                Ok(ScriptedPaint {
+                    ops: wire.ops,
+                    regions: wire.regions,
+                })
+            })();
+            match outcome {
+                Ok(paint) => paint,
+                Err(err) => {
+                    record_error(&self.pending_error, err);
+                    ScriptedPaint::default()
+                }
+            }
+        })
+    }
+
+    fn on_event(
+        &self,
+        event: &ScriptedInputEvent,
+        props: &ScriptedProps,
+        state: &ScriptedState,
+    ) -> bool {
+        Python::attach(|py| {
+            let outcome: PyResult<bool> = (|| {
+                let dict = PyDict::new(py);
+                match event {
+                    ScriptedInputEvent::Canvas(canvas_event) => {
+                        let value = pythonize::pythonize(py, canvas_event).map_err(|err| {
+                            InternalError::new_err(format!("script widget canvas event: {err}"))
+                        })?;
+                        dict.set_item("Canvas", value)?;
+                    }
+                    ScriptedInputEvent::Key(key) => {
+                        let value = pythonize::pythonize(py, key).map_err(|err| {
+                            InternalError::new_err(format!("script widget key event: {err}"))
+                        })?;
+                        dict.set_item("Key", value)?;
+                    }
+                    // `ScriptedInputEvent` is `#[non_exhaustive]` -- see
+                    // `quadraui_binding_core::scripted::CanvasHit`'s own
+                    // doc for the same posture on its sibling enum. A
+                    // future variant with no dict shape of its own yet
+                    // reports as consumed-nothing rather than failing the
+                    // whole dispatch.
+                    _ => return Ok(false),
+                }
+                let props_value = pythonize::pythonize(py, props)
+                    .map_err(|err| InternalError::new_err(format!("script widget props: {err}")))?;
+                let state_value = pythonize::pythonize(py, state)
+                    .map_err(|err| InternalError::new_err(format!("script widget state: {err}")))?;
+                let result =
+                    self.widget
+                        .call_method1(py, "on_event", (dict, props_value, state_value))?;
+                Ok(result.extract::<bool>(py).unwrap_or(false))
+            })();
+            match outcome {
+                Ok(consumed) => consumed,
+                Err(err) => {
+                    record_error(&self.pending_error, err);
+                    false
+                }
+            }
+        })
+    }
+
+    fn a11y(&self, props: &ScriptedProps) -> Option<ScriptedA11y> {
+        Python::attach(|py| {
+            let outcome: PyResult<Option<ScriptedA11y>> = (|| {
+                let props_value = pythonize::pythonize(py, props)
+                    .map_err(|err| InternalError::new_err(format!("script widget props: {err}")))?;
+                let result = self.widget.call_method1(py, "a11y", (props_value,))?;
+                let bound = result.bind(py);
+                if bound.is_none() {
+                    return Ok(None);
+                }
+                let wire: ScriptedA11yWire = pythonize::depythonize(bound).map_err(|err| {
+                    InvalidDescriptorError::new_err(format!("script widget a11y(): {err}"))
+                })?;
+                Ok(Some(ScriptedA11y {
+                    info: wire.info,
+                    children: wire.children.into_iter().map(Into::into).collect(),
+                }))
+            })();
+            match outcome {
+                Ok(value) => value,
+                Err(err) => {
+                    record_error(&self.pending_error, err);
+                    None
+                }
+            }
+        })
+    }
 }
 
 /// Wraps [`PyAppLogic`] for `run_native`'s native runner loop (`GtkRunner`
@@ -1995,9 +2246,9 @@ type NativeAppLogic = NativeExitPolicy<PyAppLogic>;
 
 /// A headless quadraui app, driven entirely from Python.
 ///
-/// Construct it with a `width`/`height` cell grid, insert descriptors with
-/// the `insert_*` methods, and inspect the rendered frame with `screen()`/
-/// `screen_contains()`.
+/// Construct it with a `width`/`height` cell grid, register a `render`
+/// callback to supply descriptors, and inspect the rendered frame with
+/// `screen()`/`screen_contains()`.
 ///
 /// `unsendable`: the TUI backend's internal terminal handle uses `Rc`/
 /// `RefCell` (shared with its dialog-surface plumbing), so a `QuiApp` is
@@ -2210,8 +2461,8 @@ impl QuiAppWaker {
 
 /// A handle, returned by [`QuiApp::actions`], that queues exactly the
 /// overlay/OS-call/window-control methods `QuiApp` itself restricts to
-/// top-level script code — `show_message_dialog`, `show_context_menu`,
-/// `show_toast`, `show_tooltip`, `hide_tooltip`, `send_notification`,
+/// top-level script code — `show_overlay`, `dismiss_overlay`,
+/// `send_notification`,
 /// `open_path`,
 /// `reveal_in_file_manager`, `move_to_trash`, `restore_from_trash`,
 /// `set_title`, `set_document_edited`, `set_represented_filename`,
@@ -2220,14 +2471,15 @@ impl QuiAppWaker {
 /// `set_login_item`, `set_as_default_protocol_client`,
 /// `remove_as_default_protocol_client`, `begin_drag_out`,
 /// `add_recent_document`, `clear_recent_documents`, `set_dock_menu`,
-/// `set_jump_list` — plus [`Self::apply_tab_activated`], a write into the
-/// engine's own widget-state store with no restricted `QuiApp` method of
-/// its own at all (see its own doc) — so a registered event handler can
-/// request one of them without re-entering `QuiApp`'s own PyO3 cell.
+/// `set_jump_list` — plus [`Self::apply_tab_activated`], a
+/// write into the engine's own widget-state store with no restricted
+/// `QuiApp` method of its own at all (see its own doc) — so a registered
+/// event handler can request one of them without re-entering `QuiApp`'s
+/// own PyO3 cell.
 ///
 /// A handler already holds `QuiApp`'s one mutable borrow for the whole
-/// dispatch that invoked it (the same wall `show_message_dialog`'s own doc
-/// describes), so calling `app.show_message_dialog(...)` straight from
+/// dispatch that invoked it (the same wall `show_overlay`'s own doc
+/// describes), so calling `app.show_overlay(...)` straight from
 /// inside a handler raises [`ReentrantCallError`] — see
 /// [`guard_against_reentrant_call`]'s own doc for how each of those
 /// restricted `QuiApp` methods raises that instead of PyO3's own raw
@@ -2260,93 +2512,43 @@ struct QuiAppActions {
 
 #[pymethods]
 impl QuiAppActions {
-    /// Queues a [`DeferredAction::MessageDialog`] — same arguments, same
-    /// decoding, as `QuiApp::show_message_dialog`.
-    #[pyo3(signature = (title, body, buttons, severity=None))]
-    fn show_message_dialog(
+    /// Queues one of [`DeferredAction::ContextMenu`]/
+    /// [`DeferredAction::MessageDialog`]/[`DeferredAction::Toast`]/
+    /// [`DeferredAction::Tooltip`]/[`DeferredAction::Completions`]/
+    /// [`DeferredAction::Float`]/[`DeferredAction::RichTextPopup`]/
+    /// [`DeferredAction::Popover`]/[`DeferredAction::LayoutDialog`],
+    /// depending on `kind` — same `kind` vocabulary, same `descriptor`/
+    /// `anchor` shapes, as `QuiApp::show_overlay`; see that method's own
+    /// doc for the full per-kind contract.
+    ///
+    /// Returns the same id `QuiApp::show_overlay` would return. For
+    /// `"popover"`/`"layout_dialog"`, that id is read straight off
+    /// `descriptor`'s own `"float"`/`"dialog"` chrome key — the rest of
+    /// the decode `QuiApp::show_overlay` runs eagerly instead waits for
+    /// [`flush_deferred_actions`], the only place a live backend's theme
+    /// (needed to resolve the content subtree's own `"class"` keys)
+    /// exists — see [`DeferredAction::Popover`]'s own doc.
+    #[pyo3(signature = (kind, descriptor, anchor=None))]
+    fn show_overlay(
         &self,
-        title: String,
-        body: String,
-        buttons: &Bound<'_, PyList>,
-        severity: Option<String>,
-    ) -> PyResult<()> {
-        let buttons: Vec<DialogButton> =
-            pythonize::depythonize(buttons.as_any()).map_err(|err| {
-                InvalidDescriptorError::new_err(format!(
-                    "show_message_dialog: invalid buttons: {err}"
-                ))
-            })?;
-        let severity = severity
-            .map(|s| parse_dialog_severity("show_message_dialog", &s))
-            .transpose()?;
-        let opts =
-            message_dialog_options_from_buttons(title, body, buttons, severity).map_err(|err| {
-                InvalidDescriptorError::new_err(format!("show_message_dialog: {err}"))
-            })?;
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::MessageDialog(opts));
-        Ok(())
+        kind: &str,
+        descriptor: &Bound<'_, PyDict>,
+        anchor: Option<(f32, f32, f32, f32)>,
+    ) -> PyResult<String> {
+        let (action, id) = decode_show_overlay(kind, descriptor, anchor)?;
+        self.queue.borrow_mut().push_back(action);
+        Ok(id)
     }
 
-    /// Queues a [`DeferredAction::ContextMenu`] — same arguments, same
-    /// decoding, as `QuiApp::show_context_menu`.
-    fn show_context_menu(&self, items: &Bound<'_, PyList>, position: (f32, f32)) -> PyResult<()> {
-        let items: Vec<ContextMenuItem> =
-            pythonize::depythonize(items.as_any()).map_err(|err| {
-                InvalidDescriptorError::new_err(format!("show_context_menu: invalid items: {err}"))
-            })?;
+    /// Queues a [`DeferredAction::DismissOverlay`] — same `id` vocabulary
+    /// as `QuiApp::dismiss_overlay`. Unlike that method, there is nothing
+    /// open yet to report closing — [`flush_deferred_actions`] applies
+    /// this only after the current dispatch returns — so this returns
+    /// nothing rather than whether something was open to close.
+    fn dismiss_overlay(&self, id: &str) -> PyResult<()> {
         self.queue
             .borrow_mut()
-            .push_back(DeferredAction::ContextMenu(
-                items,
-                Point::new(position.0, position.1),
-            ));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::Toast`] — same arguments, same decoding,
-    /// as `QuiApp::show_toast`.
-    #[pyo3(signature = (toast, corner=None))]
-    fn show_toast(&self, toast: &Bound<'_, PyDict>, corner: Option<String>) -> PyResult<()> {
-        let toast: Toast = decode("show_toast", toast)?;
-        let corner = corner
-            .map(|c| parse_toast_corner("show_toast", &c))
-            .transpose()?;
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::Toast(toast, corner.unwrap_or_default()));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::Tooltip`] — same arguments, same
-    /// decoding, as `QuiApp::show_tooltip`.
-    fn show_tooltip(
-        &self,
-        tooltip: &Bound<'_, PyDict>,
-        anchor: (f32, f32, f32, f32),
-    ) -> PyResult<()> {
-        let tooltip: Tooltip = decode("show_tooltip", tooltip)?;
-        let anchor = Rect::new(anchor.0, anchor.1, anchor.2, anchor.3);
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::Tooltip(tooltip, anchor));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::HideTooltip`] — no arguments, same as
-    /// `QuiApp::hide_tooltip`. For a tooltip source with no `Button` to
-    /// carry it (a toolbar action's own `tooltip`, or a tree/data-table
-    /// row), the handler is the only thing that knows when to dismiss it —
-    /// typically on the hit-tested `MouseLeft` for the widget it showed on
-    /// `MouseEntered`. Calling `app.hide_tooltip()` straight from inside
-    /// that same handler would raise [`ReentrantCallError`] the same way
-    /// [`Self::show_tooltip`]'s own doc describes; this queues the exact
-    /// same engine call instead.
-    fn hide_tooltip(&self) -> PyResult<()> {
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::HideTooltip);
+            .push_back(DeferredAction::DismissOverlay(id.to_string()));
         Ok(())
     }
 
@@ -2629,8 +2831,7 @@ impl QuiAppActions {
     /// tab makes via `InteractionEngine::handle`. For a `render` callback
     /// that leaves its tabs widget uncontrolled (never pins `"selected"`/
     /// marks a tab `is_active` from frame to frame — see
-    /// [`quadraui_binding_core::resolve_tab_bar_active`]'s own doc for why
-    /// that matters), this is how an app drives which tab is active from
+    /// [`quadraui::TabBar::resolved_active`] for why that matters), this is how an app drives which tab is active from
     /// its own business logic (e.g. "open this folder as a new tab and
     /// focus it") without resorting to pinning the active index in the
     /// descriptor itself, which would make every later render controlled
@@ -2661,7 +2862,10 @@ impl QuiAppActions {
         let parsed = decode_style_overrides("define_style", &json).map_err(decode_error_to_py)?;
         self.queue
             .borrow_mut()
-            .push_back(DeferredAction::DefineStyle(name.to_string(), parsed));
+            .push_back(DeferredAction::DefineStyle(
+                name.to_string(),
+                Box::new(parsed),
+            ));
         Ok(())
     }
 }
@@ -2695,222 +2899,29 @@ fn flush_deferred_actions(backend: &mut dyn Backend, app_logic: &mut PyAppLogic)
         let action = app_logic.deferred_actions.borrow_mut().pop_front();
         let Some(action) = action else { break };
         applied = true;
-        match action {
-            DeferredAction::MessageDialog(opts) => {
-                app_logic.engine.open_message_dialog(opts, backend);
-            }
-            DeferredAction::ContextMenu(items, position) => {
-                app_logic.engine.open_context_menu(items, position, backend);
-            }
-            DeferredAction::Toast(toast, corner) => {
-                app_logic.engine.show_toast(toast, corner);
-            }
-            DeferredAction::Tooltip(tooltip, anchor) => {
-                app_logic.engine.show_tooltip(tooltip, anchor);
-            }
-            DeferredAction::HideTooltip => {
-                app_logic.engine.hide_tooltip();
-            }
-            DeferredAction::Notification(notification) => {
-                if let Err(err) = backend.services().send_notification(notification) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("send_notification: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::OpenPath(path) => {
-                if let Err(err) = backend.services().open_path(&path) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("open_path: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::RevealInFileManager(path) => {
-                if let Err(err) = backend.services().reveal_in_file_manager(&path) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("reveal_in_file_manager: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::MoveToTrash(path) => {
-                if let Err(err) = backend.services().move_to_trash(&path) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("move_to_trash: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::RestoreFromTrash(path) => {
-                if let Err(err) = backend.services().restore_from_trash(&path) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("restore_from_trash: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::Title(title) => {
-                if let Err(err) = with_window(backend, |w| w.set_title(&title)) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("set_title: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::DocumentEdited(edited) => {
-                if let Err(err) = with_window(backend, |w| w.set_document_edited(edited)) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("set_document_edited: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::RepresentedFilename(path) => {
-                if let Err(err) =
-                    with_window(backend, |w| w.set_represented_filename(path.as_deref()))
-                {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("set_represented_filename: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::TrayIcon(icon) => {
-                if let Err(err) = with_tray(backend, |t| t.set_icon(icon)) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("set_tray_icon: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::TrayTooltip(tooltip) => {
-                if let Err(err) = with_tray(backend, |t| t.set_tooltip(&tooltip)) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("set_tray_tooltip: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::TrayMenu(items) => {
-                if let Err(err) = with_tray(backend, |t| t.set_menu(&tray_menu(items))) {
-                    record_error(
-                        &app_logic.pending_error,
-                        InternalError::new_err(format!("set_tray_menu: {err:?}")),
-                    );
-                }
-            }
-            DeferredAction::Cursor(shape) => {
-                backend.set_cursor(shape);
-            }
-            DeferredAction::Theme(overrides) => {
-                let mut value = serde_json::to_value(backend.theme())
-                    .expect("Theme serializes to a JSON object");
-                let obj = value
-                    .as_object_mut()
-                    .expect("Theme serializes to a JSON object");
-                for (key, json) in overrides {
-                    obj.insert(key, json);
-                }
-                let theme: Theme = serde_json::from_value(value)
-                    .expect("fields were already validated by QuiAppActions::set_theme");
-                backend.set_theme(theme);
-            }
-            DeferredAction::ApplyUpdateOnQuit(handle) => {
-                if let Err(err) = update_apply_on_quit(backend.services(), handle) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("apply_on_quit", err),
-                    );
-                }
-            }
-            DeferredAction::EndPowerSaveBlock(handle) => {
-                if let Err(err) = end_power_save_block(backend.services(), handle) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("end_power_save_block", err),
-                    );
-                }
-            }
-            DeferredAction::SetLoginItem {
-                enabled,
-                open_hidden,
-                args,
-            } => {
-                if let Err(err) = set_login_item(backend.services(), enabled, open_hidden, args) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("set_login_item", err),
-                    );
-                }
-            }
-            DeferredAction::SetAsDefaultProtocolClient(scheme) => {
-                if let Err(err) = set_as_default_protocol_client(backend.services(), &scheme) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("set_as_default_protocol_client", err),
-                    );
-                }
-            }
-            DeferredAction::RemoveAsDefaultProtocolClient(scheme) => {
-                if let Err(err) = remove_as_default_protocol_client(backend.services(), &scheme) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("remove_as_default_protocol_client", err),
-                    );
-                }
-            }
-            DeferredAction::BeginDragOut { files, text } => {
-                if let Err(err) = begin_drag_out(backend.services(), files, text) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("begin_drag_out", err),
-                    );
-                }
-            }
-            DeferredAction::AddRecentDocument(path) => {
-                if let Err(err) = add_recent_document(backend.services(), &path.to_string_lossy()) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("add_recent_document", err),
-                    );
-                }
-            }
-            DeferredAction::ClearRecentDocuments => {
-                if let Err(err) = clear_recent_documents(backend.services()) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("clear_recent_documents", err),
-                    );
-                }
-            }
-            DeferredAction::SetDockMenu(items) => {
-                if let Err(err) = set_dock_menu(backend.services(), items) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("set_dock_menu", err),
-                    );
-                }
-            }
-            DeferredAction::SetJumpList(items) => {
-                if let Err(err) = set_jump_list(backend.services(), items) {
-                    record_error(
-                        &app_logic.pending_error,
-                        service_error_to_py("set_jump_list", err),
-                    );
-                }
-            }
-            DeferredAction::ActivateTab(id, index) => {
-                apply_tab_activated(app_logic.engine.widget_state(), id, index);
-            }
-            DeferredAction::DefineStyle(name, overrides) => {
-                app_logic.host.style_sets.define(name, overrides);
-                backend.request_frame_in(Duration::ZERO);
-            }
+        if let Err(err) = apply_deferred_action(
+            action,
+            backend,
+            &mut app_logic.engine,
+            &mut app_logic.host,
+            "show_overlay",
+        ) {
+            record_error(&app_logic.pending_error, deferred_error_to_py(err));
         }
     }
     applied
+}
+
+/// Maps a queued action's [`DeferredError`] onto this binding's exception
+/// taxonomy: a descriptor decode error as its `InvalidDescriptorError`
+/// subclass, a backend call as `InternalError`, a service helper through
+/// [`service_error_to_py`].
+fn deferred_error_to_py(err: DeferredError) -> PyErr {
+    match err {
+        DeferredError::Decode(err) => decode_error_to_py(err),
+        DeferredError::Backend { op, error } => InternalError::new_err(format!("{op}: {error:?}")),
+        DeferredError::Service { op, error } => service_error_to_py(op, error),
+    }
 }
 
 /// Wraps a value that is provably safe to move across [`Python::detach`]'s
@@ -3135,12 +3146,50 @@ impl QuiApp {
     /// "text_display", "list", "tree", "data_table", "tab_bar") to a
     /// descriptor `dict` (or `None`/omitted to draw nothing in that slot),
     /// and must not call back into this `QuiApp` — it only returns data.
-    /// Replaces any previously registered render callback, and overrides
-    /// whatever `insert_*` put in the static slots for every frame from
-    /// here on; `slot_clear`/`insert_*` still work but their effect on what
-    /// is drawn is masked while a render callback is registered.
+    /// Replaces any previously registered render callback.
     fn set_render(&mut self, callback: Py<PyAny>) {
         self.driver.app_mut().render_callback = Some(callback);
+    }
+
+    /// Sets this app's unknown-optional-wire-key policy for every
+    /// subsequent render: `True` turns an unrecognised *optional* key on a
+    /// render callback's returned descriptor (a misspelt `"cursr"`,
+    /// `"focussed"`, ...) into an `InvalidDescriptorError` raised out of
+    /// the render that found it, the same way a missing required field
+    /// already does. `False` (the default set by `__init__`'s own
+    /// `strict` argument unless overridden) instead reports it through
+    /// `set_on_unknown_key`'s registered callback, if any, and otherwise
+    /// decodes unaffected. Takes effect immediately, including for a
+    /// `QuiApp` already mid-`run`/`step`.
+    fn set_strict(&mut self, strict: bool) {
+        self.driver
+            .app_mut()
+            .host
+            .wire_diagnostics
+            .set_strict(strict);
+    }
+
+    /// Registers `callback` as this app's unknown-optional-wire-key
+    /// reporting hook: called as `callback(key, path)` at most once per
+    /// distinct `key` for this app's whole lifetime, whenever a render
+    /// callback's returned descriptor carries one and `set_strict` hasn't
+    /// turned that into a raised error instead. Replaces any previously
+    /// registered hook, including the one `__init__`'s `on_unknown_key`
+    /// argument may have registered.
+    fn set_on_unknown_key(&mut self, callback: Py<PyAny>) {
+        let pending_error = self.driver.app().pending_error.clone();
+        self.driver
+            .app_mut()
+            .host
+            .wire_diagnostics
+            .set_hook(move |path: &str, key: &str| {
+                let (key, path) = (key.to_string(), path.to_string());
+                Python::attach(|py| {
+                    if let Err(err) = callback.call1(py, (key, path)) {
+                        record_error(&pending_error, err);
+                    }
+                });
+            });
     }
 
     /// Decodes `descriptor` into a `UiEvent` and queues it for the next
@@ -3227,8 +3276,7 @@ impl QuiApp {
     }
 
     /// Returns a [`QuiAppActions`] handle: an object a registered event
-    /// handler can call `show_message_dialog`/`show_context_menu`/
-    /// `show_toast`/`show_tooltip`/`hide_tooltip`/`send_notification`/
+    /// handler can call `show_overlay`/`dismiss_overlay`/`send_notification`/
     /// `open_path`/
     /// `reveal_in_file_manager`/`move_to_trash`/`restore_from_trash` on
     /// instead of this `QuiApp` itself, since the handler already holds
@@ -4156,204 +4204,7 @@ impl QuiApp {
         })
     }
 
-    /// Inserts a `Button` descriptor from a Python dict, returning its slot
-    /// handle. Raises `RuntimeError` if the button slot is already
-    /// occupied — call `slot_clear` first.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `button` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    fn insert_button(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<i64> {
-        warn_insert_deprecated(descriptor.py(), "insert_button", "button")?;
-        self.insert(
-            SLOT_BUTTON,
-            "insert_button",
-            |app, value| {
-                app.host.button = Some(value);
-            },
-            descriptor,
-        )
-    }
-
-    /// Inserts a `TextDisplay` descriptor from a Python dict, returning its
-    /// slot handle. Raises `RuntimeError` if the text-display slot is
-    /// already occupied — call `slot_clear` first.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `text_display` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    fn insert_text_display(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<i64> {
-        warn_insert_deprecated(descriptor.py(), "insert_text_display", "text_display")?;
-        self.insert(
-            SLOT_TEXT_DISPLAY,
-            "insert_text_display",
-            |app, value| {
-                app.host.text_display = Some(value);
-            },
-            descriptor,
-        )
-    }
-
-    /// Inserts a `ListView` descriptor from a Python dict, returning its
-    /// slot handle. Raises `RuntimeError` if the list slot is already
-    /// occupied — call `slot_clear` first.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `list` layout leaf as the replacement; removal is a later breaking
-    /// release.
-    fn insert_list(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<i64> {
-        warn_insert_deprecated(descriptor.py(), "insert_list", "list")?;
-        self.insert(
-            SLOT_LIST,
-            "insert_list",
-            |app, value| {
-                app.host.list = Some(value);
-            },
-            descriptor,
-        )
-    }
-
-    /// Inserts a `TreeView` descriptor from a Python dict, returning its
-    /// slot handle. Raises `RuntimeError` if the tree slot is already
-    /// occupied — call `slot_clear` first.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `tree` layout leaf as the replacement; removal is a later breaking
-    /// release.
-    fn insert_tree(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<i64> {
-        warn_insert_deprecated(descriptor.py(), "insert_tree", "tree")?;
-        self.insert(
-            SLOT_TREE,
-            "insert_tree",
-            |app, value| {
-                app.host.tree = Some(value);
-            },
-            descriptor,
-        )
-    }
-
-    /// Inserts a `DataTable` descriptor from a Python dict, returning its
-    /// slot handle. Raises `RuntimeError` if the data-table slot is
-    /// already occupied — call `slot_clear` first.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `data_table` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    fn insert_data_table(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<i64> {
-        warn_insert_deprecated(descriptor.py(), "insert_data_table", "data_table")?;
-        self.insert(
-            SLOT_DATA_TABLE,
-            "insert_data_table",
-            |app, value| {
-                app.host.data_table = Some(value);
-            },
-            descriptor,
-        )
-    }
-
-    /// Inserts a `TabBar` descriptor from a Python dict, returning its slot
-    /// handle. Raises `RuntimeError` if the tab-bar slot is already
-    /// occupied — call `slot_clear` first.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `tab_bar` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    fn insert_tab_bar(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<i64> {
-        warn_insert_deprecated(descriptor.py(), "insert_tab_bar", "tab_bar")?;
-        self.insert(
-            SLOT_TAB_BAR,
-            "insert_tab_bar",
-            |app, value| {
-                app.host.tab_bar = Some(value);
-            },
-            descriptor,
-        )
-    }
-
-    /// Inserts a `ProgressBar` descriptor from a Python dict, returning
-    /// `"progress"` back. Raises `RuntimeError` if `"progress"` is already
-    /// occupied — call `clear_extra("progress")` first. A thin,
-    /// typed-descriptor convenience over [`Self::insert_extra`].
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `progress` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    fn insert_progress(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<String> {
-        warn_insert_deprecated(descriptor.py(), "insert_progress", "progress")?;
-        self.store_extra("progress", "insert_progress", descriptor)
-    }
-
-    /// Inserts a `Spinner` descriptor from a Python dict, returning
-    /// `"spinner"` back. Raises `RuntimeError` if `"spinner"` is already
-    /// occupied — call `clear_extra("spinner")` first. A thin,
-    /// typed-descriptor convenience over [`Self::insert_extra`].
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `spinner` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    fn insert_spinner(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<String> {
-        warn_insert_deprecated(descriptor.py(), "insert_spinner", "spinner")?;
-        self.store_extra("spinner", "insert_spinner", descriptor)
-    }
-
-    /// Inserts an `Image` descriptor from a Python dict, returning
-    /// `"image"` back. Raises `RuntimeError` if `"image"` is already
-    /// occupied — call `clear_extra("image")` first. A thin,
-    /// typed-descriptor convenience over [`Self::insert_extra`].
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `image` layout leaf as the replacement; removal is a later breaking
-    /// release.
-    fn insert_image(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<String> {
-        warn_insert_deprecated(descriptor.py(), "insert_image", "image")?;
-        self.store_extra("image", "insert_image", descriptor)
-    }
-
-    /// Inserts a descriptor for any additive primitive `kind` registered in
-    /// `quadraui_binding_core::extra_paint`'s `extra_primitives!` table
-    /// (an `InvalidDescriptorError` raised for an unknown `kind` names
-    /// every registered one), returning `kind` back. Raises `RuntimeError`
-    /// if `kind` is already occupied — call `clear_extra(kind)` first.
-    /// Lets a consumer insert a future additive primitive by name alone,
-    /// with no new pymethod needed on this class.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming the inline
-    /// `kind` layout leaf as the replacement; removal is a later breaking
-    /// release.
-    fn insert_extra(&mut self, kind: &str, descriptor: &Bound<'_, PyDict>) -> PyResult<String> {
-        warn_insert_deprecated(descriptor.py(), "insert_extra", kind)?;
-        self.store_extra(kind, "insert_extra", descriptor)
-    }
-
-    /// Empties an additive primitive slot (one registered in
-    /// `quadraui_binding_core::extra_paint`'s `extra_primitives!` table),
-    /// re-rendering so `screen()` no longer shows it.
-    /// Returns whether the slot held anything; an unrecognized `kind`
-    /// simply has nothing to clear (unlike `slot_clear`, this never raises
-    /// for an unknown key).
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming omitting
-    /// `kind`'s layout leaf from the next `render` callback as the
-    /// replacement; removal is a later breaking release.
-    fn clear_extra(&mut self, py: Python<'_>, kind: &str) -> PyResult<bool> {
-        warn_clear_extra_deprecated(py, kind)?;
-        self.guarded(|app| {
-            let cleared = app.driver.app_mut().clear_extra_slot(kind);
-            if cleared {
-                app.driver.render();
-                take_pending_error(app.driver.app_mut())?;
-            }
-            Ok(cleared)
-        })
-    }
-
-    /// Opens one of this app's seven in-canvas overlay kinds by name — the
-    /// generic counterpart [`Self::show_context_menu`]/
-    /// [`Self::show_message_dialog`]/[`Self::show_toast`]/
-    /// [`Self::show_tooltip`]/[`Self::show_completions`]/
-    /// [`Self::show_float`]/[`Self::show_rich_text_popup`] each forward
-    /// onto (see each one's own doc for the exact user-facing shape and
-    /// event-routing behavior its `kind` carries over unchanged).
+    /// Opens one of this app's nine in-canvas overlay kinds by name.
     ///
     /// `kind` is one of `"context_menu"`, `"message_dialog"`, `"toast"`,
     /// `"tooltip"`, `"completions"`, `"float"`, `"rich_text_popup"`,
@@ -4371,21 +4222,54 @@ impl QuiApp {
     /// may be omitted entirely for a viewport-relative default.
     /// `descriptor` holds that kind's own fields: for `"toast"`,
     /// `"tooltip"`, `"completions"`, `"float"`, `"rich_text_popup"`, the
-    /// same dict shape the matching `show_*` method's own `Deserialize`
-    /// primitive documents (plus an extra `"corner"` key for `"toast"`,
-    /// the named method's own scalar argument); for `"context_menu"`, a
-    /// single `"items"` key wrapping that method's own list argument; for
-    /// `"message_dialog"`, `"title"`/`"body"`/`"buttons"`/`"severity"`
-    /// keys matching that method's own scalar arguments.
+    /// matching `quadraui` primitive's own `Deserialize` shape (plus an
+    /// extra `"corner"` key for `"toast"`, the stacking corner); for
+    /// `"context_menu"`, a single `"items"` key wrapping a list of
+    /// `ContextMenuItem` dicts; for `"message_dialog"`,
+    /// `"title"`/`"body"`/`"buttons"`/`"severity"` keys.
     ///
-    /// `anchor` reshapes each kind's own positional argument into one
+    /// `anchor` reshapes each kind's own position/size into one
     /// `(f32, f32, f32, f32)` tuple: the first two components are the
     /// `(x, y)` pair `"context_menu"`/`"completions"`/`"rich_text_popup"`
-    /// each already take as a 2-tuple, all four are `"tooltip"`'s own
-    /// `(x, y, width, height)` anchor rect, the first two double as
-    /// `"float"`'s own `width`/`height`, and `"message_dialog"`/`"toast"`
-    /// ignore it entirely (`None` is fine for both; every other kind
-    /// raises `InvalidDescriptorError` if `anchor` is `None`).
+    /// each take, all four are `"tooltip"`'s own `(x, y, width, height)`
+    /// anchor rect, the first two double as `"float"`'s own
+    /// `width`/`height`, and `"message_dialog"`/`"toast"` ignore it
+    /// entirely (`None` is fine for both; every other kind raises
+    /// `InvalidDescriptorError` if `anchor` is `None`).
+    ///
+    /// Each kind's own event-routing contract: `"context_menu"` is routed
+    /// through the same `compose::ContextMenuController` every in-window
+    /// backend shares (`TuiBackend::effective_menu_style` always resolves
+    /// `Custom`, so this never opens a native popup under `QuiApp`) —
+    /// selecting an item dispatches `UiEvent::ContextMenuItemActivated` to
+    /// the registered handler, Escape or a click outside dispatches
+    /// `UiEvent::ContextMenuDismissed`. `"message_dialog"` cycles
+    /// keyboard focus among its buttons with Left/Right (seeded on the
+    /// first `is_default` button, or the first button); Enter activates
+    /// the focused one; Escape resolves to the first `is_cancel` button,
+    /// falling back to the first `is_default` one; either way, and a
+    /// click on any button, dispatches `UiEvent::MessageDialogResolved(id)`
+    /// and closes the dialog; a click anywhere else on or outside it is
+    /// swallowed rather than falling through to what's behind it; Tab/
+    /// Shift+Tab don't reach its own focus cycling — both are claimed
+    /// upstream by the generic tab-stop intercept whenever a focusable
+    /// widget sits behind the dialog. `"toast"` is non-modal: a click on
+    /// an action button dispatches `UiEvent::ToastActionClicked(id)` (that
+    /// action's own id), a click on the dismiss `×` closes it directly
+    /// with no event. `"tooltip"` is non-interactive — the next
+    /// `MouseDown`/`KeyPressed` this app handles auto-dismisses it; call
+    /// `dismiss_overlay("tooltip")` to dismiss it sooner. `"completions"`
+    /// dispatches `UiEvent::CompletionItemActivated(id, index)` on an item
+    /// click and closes; Escape or a click outside closes with no event.
+    /// `"float"` is chrome only — this paints its background/border, with
+    /// no content surface to paint into the resolved `content_bounds`;
+    /// Escape closes a focusable float (`focusable`, `true` by default)
+    /// with no event, a non-focusable one never claims Escape.
+    /// `"rich_text_popup"` dispatches `UiEvent::RichTextLinkClicked(id,
+    /// url)` on a link click; Escape or a click outside closes with no
+    /// event. Calling this again for a kind with one already open
+    /// replaces it with the new one silently — no dismissal event fires
+    /// for the one it replaced.
     ///
     /// Returns an id this overlay can later be named by in
     /// [`Self::dismiss_overlay`]: the descriptor's own `"id"` field for
@@ -4394,199 +4278,28 @@ impl QuiApp {
     /// `kind` itself — for the two that don't (`"context_menu"`,
     /// `"message_dialog"`).
     ///
-    /// Same "call from top-level script code only" restriction as
-    /// [`Self::show_message_dialog`] — every kind routes through this
-    /// app's one `(Backend, PyAppLogic)` pair, so a reentrant call from
-    /// inside the registered event handler or render callback hits the
-    /// same PyO3 runtime-borrow wall.
+    /// Call from top-level script code only — every kind routes through
+    /// this app's one `(Backend, PyAppLogic)` pair, so a reentrant call
+    /// from inside the registered event handler or render callback raises
+    /// [`ReentrantCallError`] the same PyO3 runtime-borrow wall every
+    /// other restricted `QuiApp` method hits; from inside a handler, call
+    /// [`QuiAppActions::show_overlay`] (via [`Self::actions`]) instead.
     #[pyo3(signature = (kind, descriptor, anchor=None))]
     fn show_overlay(
-        &mut self,
+        slf: Py<Self>,
+        py: Python<'_>,
         kind: &str,
         descriptor: &Bound<'_, PyDict>,
         anchor: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<String> {
-        let overlay_kind = OverlayKind::parse("show_overlay", kind)?;
-        match overlay_kind {
-            OverlayKind::ContextMenu => {
-                let items: Vec<ContextMenuItem> =
-                    pythonize::depythonize(&dict_item("show_overlay", descriptor, "items")?)
-                        .map_err(|err| {
-                            InvalidDescriptorError::new_err(format!(
-                                "show_overlay: invalid items: {err}"
-                            ))
-                        })?;
-                let (x, y, ..) = require_anchor("show_overlay", kind, anchor)?;
-                self.open_overlay(|backend, app_logic| {
-                    app_logic
-                        .engine
-                        .open_context_menu(items, Point::new(x, y), backend);
-                })?;
-                Ok(kind.to_string())
-            }
-            OverlayKind::MessageDialog => {
-                let title: String = dict_item("show_overlay", descriptor, "title")?.extract()?;
-                let body: String = dict_item("show_overlay", descriptor, "body")?.extract()?;
-                let buttons: Vec<DialogButton> =
-                    pythonize::depythonize(&dict_item("show_overlay", descriptor, "buttons")?)
-                        .map_err(|err| {
-                            InvalidDescriptorError::new_err(format!(
-                                "show_overlay: invalid buttons: {err}"
-                            ))
-                        })?;
-                let severity: Option<String> = descriptor
-                    .get_item("severity")?
-                    .map(|v| v.extract())
-                    .transpose()?;
-                let severity = severity
-                    .map(|s| parse_dialog_severity("show_overlay", &s))
-                    .transpose()?;
-                let opts = message_dialog_options_from_buttons(title, body, buttons, severity)
-                    .map_err(|err| {
-                        InvalidDescriptorError::new_err(format!("show_overlay: {err}"))
-                    })?;
-                self.open_overlay(|backend, app_logic| {
-                    app_logic.engine.open_message_dialog(opts, backend);
-                })?;
-                Ok(kind.to_string())
-            }
-            OverlayKind::Toast => {
-                let toast: Toast = decode("show_overlay", descriptor)?;
-                let corner: Option<String> = descriptor
-                    .get_item("corner")?
-                    .map(|v| v.extract())
-                    .transpose()?;
-                let corner = corner
-                    .map(|c| parse_toast_corner("show_overlay", &c))
-                    .transpose()?;
-                let id = toast.id.to_string();
-                self.open_overlay(|_backend, app_logic| {
-                    app_logic
-                        .engine
-                        .show_toast(toast, corner.unwrap_or_default());
-                })?;
-                Ok(id)
-            }
-            OverlayKind::Tooltip => {
-                let tooltip: Tooltip = decode("show_overlay", descriptor)?;
-                let (x, y, w, h) = require_anchor("show_overlay", kind, anchor)?;
-                let id = tooltip.id.to_string();
-                self.open_overlay(|_backend, app_logic| {
-                    app_logic
-                        .engine
-                        .show_tooltip(tooltip, Rect::new(x, y, w, h));
-                })?;
-                Ok(id)
-            }
-            OverlayKind::Completions => {
-                let completions: Completions = decode("show_overlay", descriptor)?;
-                let (x, y, ..) = require_anchor("show_overlay", kind, anchor)?;
-                let id = completions.id.to_string();
-                self.open_overlay(|_backend, app_logic| {
-                    app_logic
-                        .engine
-                        .show_completions(completions, Point::new(x, y));
-                })?;
-                Ok(id)
-            }
-            OverlayKind::Float => {
-                let float: Float = decode("show_overlay", descriptor)?;
-                let (width, height, ..) = require_anchor("show_overlay", kind, anchor)?;
-                let measure = FloatMeasure::new(width, height);
-                let id = float.id.to_string();
-                self.open_overlay(|backend, app_logic| {
-                    app_logic.engine.show_float(float, measure, backend);
-                })?;
-                Ok(id)
-            }
-            OverlayKind::RichTextPopup => {
-                let popup: RichTextPopup = decode("show_overlay", descriptor)?;
-                let (x, y, ..) = require_anchor("show_overlay", kind, anchor)?;
-                let id = popup.id.to_string();
-                self.open_overlay(|_backend, app_logic| {
-                    app_logic
-                        .engine
-                        .show_rich_text_popup(popup, Point::new(x, y));
-                })?;
-                Ok(id)
-            }
-            OverlayKind::Popover => {
-                let (width, height, ..) = require_anchor("show_overlay", kind, anchor)?;
-                let measure = FloatMeasure::new(width, height);
-                let mut id = String::new();
-                self.open_overlay_try(|backend, app_logic| {
-                    let decoded = {
-                        let theme = backend.theme();
-                        let styles = StyleContext::new(&app_logic.host.style_sets, &theme);
-                        let mut de = pythonize::Depythonizer::from_object(descriptor.as_any());
-                        decode_popover(
-                            "show_overlay",
-                            &mut de,
-                            styles,
-                            &app_logic.host.wire_diagnostics,
-                        )
-                        .map_err(decode_error_to_py)?
-                    };
-                    id = decoded.chrome.id.to_string();
-                    app_logic.engine.show_popover_layout(
-                        decoded.chrome,
-                        measure,
-                        decoded.content,
-                        backend,
-                    );
-                    Ok(())
-                })?;
-                Ok(id)
-            }
-            OverlayKind::LayoutDialog => {
-                // Unlike every other anchored kind, the anchor is
-                // optional here: it sizes the dialog's content slot, and
-                // omitting it takes `DialogContentSize`'s own
-                // viewport-relative defaults.
-                let size = match anchor {
-                    Some((width, height, ..)) => DialogContentSize {
-                        width: Some(width),
-                        height: Some(height),
-                    },
-                    None => DialogContentSize::default(),
-                };
-                let mut id = String::new();
-                self.open_overlay_try(|backend, app_logic| {
-                    let decoded = {
-                        let theme = backend.theme();
-                        let styles = StyleContext::new(&app_logic.host.style_sets, &theme);
-                        let mut de = pythonize::Depythonizer::from_object(descriptor.as_any());
-                        decode_layout_dialog(
-                            "show_overlay",
-                            &mut de,
-                            styles,
-                            &app_logic.host.wire_diagnostics,
-                        )
-                        .map_err(decode_error_to_py)?
-                    };
-                    id = decoded.chrome.id.to_string();
-                    app_logic.engine.open_layout_dialog(
-                        decoded.chrome,
-                        decoded.content,
-                        size,
-                        backend,
-                    );
-                    Ok(())
-                })?;
-                Ok(id)
-            }
-        }
+        guard_against_reentrant_call(&slf, py, "show_overlay")?
+            .show_overlay_impl(kind, descriptor, anchor)
     }
 
-    /// Closes the overlay named by `id` — the generic counterpart
-    /// [`Self::dismiss_message_dialog`]/[`Self::dismiss_toast`]/
-    /// [`Self::hide_tooltip`]/[`Self::dismiss_completions`]/
-    /// [`Self::dismiss_float`]/[`Self::dismiss_rich_text_popup`] each
-    /// forward onto, plus a `"context_menu"` case none of those six had a
-    /// dismiss counterpart for at all. Returns whether an overlay was
-    /// actually open to close; no event is dispatched either way — the
-    /// same "close without resolving" shape every one of those six
-    /// methods already documents.
+    /// Closes the overlay named by `id`. Returns whether an overlay was
+    /// actually open to close; no event is dispatched either way — a
+    /// "close without resolving" shape for every kind, including
+    /// `"context_menu"`.
     ///
     /// `id` is either one of `show_overlay`'s own six singleton
     /// sentinels (`"context_menu"`, `"message_dialog"`, `"tooltip"`,
@@ -4596,353 +4309,14 @@ impl QuiApp {
     /// id (closing the toast with that id, if one is showing). A toast
     /// whose own id happens to collide with one of those six sentinels is
     /// the one case this can't address by id; name toasts something else.
-    fn dismiss_overlay(&mut self, id: &str) -> PyResult<bool> {
-        match id {
-            "context_menu" => self
-                .dismiss_via(|backend, app_logic| app_logic.engine.dismiss_context_menu(backend)),
-            "message_dialog" => self
-                .dismiss_via(|backend, app_logic| app_logic.engine.close_message_dialog(backend)),
-            "tooltip" => self.dismiss_via(|_backend, app_logic| app_logic.engine.hide_tooltip()),
-            "completions" => {
-                self.dismiss_via(|_backend, app_logic| app_logic.engine.dismiss_completions())
-            }
-            // A `"popover"` *is* a float (one this engine paints content
-            // into), so either sentinel closes it.
-            "float" | "popover" => {
-                self.dismiss_via(|backend, app_logic| app_logic.engine.dismiss_float(backend))
-            }
-            "layout_dialog" => {
-                self.dismiss_via(|backend, app_logic| app_logic.engine.close_layout_dialog(backend))
-            }
-            "rich_text_popup" => {
-                self.dismiss_via(|_backend, app_logic| app_logic.engine.dismiss_rich_text_popup())
-            }
-            toast_id => {
-                let toast_id = WidgetId::new(toast_id);
-                self.dismiss_via(move |_backend, app_logic| {
-                    app_logic.engine.dismiss_toast(toast_id)
-                })
-            }
-        }
-    }
-
-    /// Opens a right-click-style popup menu at `position` (view-local
-    /// coordinates) built from `items` — a list of dicts, each matching
-    /// `ContextMenuItem`'s shape (`id`, `label`, `detail`, `disabled`,
-    /// `checked`, `icon`, `key_equivalent`, `submenu`; see
-    /// `quadraui::ContextMenuItem`'s own doc). The
-    /// popup is routed through the same `compose::ContextMenuController`
-    /// every in-window backend shares, so a click on an item, an Up/Down +
-    /// Enter, or Escape/click-outside all resolve the same way regardless
-    /// of platform (`TuiBackend::effective_menu_style` always resolves
-    /// `Custom`, so this never opens a native popup under `QuiApp`).
-    /// Re-renders immediately so `screen()`/`screen_contains()` reflect the
-    /// open popup without a separate step.
     ///
-    /// Selecting an item surfaces as `UiEvent::ContextMenuItemActivated`
-    /// to the registered handler on a later dispatched event; dismissing
-    /// with Escape or a click outside surfaces as
-    /// `UiEvent::ContextMenuDismissed`. Both arrive through the normal
-    /// `handle` pipeline exactly like any other `UiEvent` — there is no
-    /// separate callback for them. Calling this again while a popup from
-    /// an earlier call is still open replaces it with the new one
-    /// silently — `ContextMenuDismissed` does not fire for the one it
-    /// replaced.
-    ///
-    /// Call this from top-level script code (e.g. after `step`/`step_once`
-    /// returns, having seen a raw `MouseDown { button: Right, .. }` land
-    /// where a menu should open), never from inside the registered event
-    /// handler or render callback: both already hold this `QuiApp`'s one
-    /// mutable borrow for the whole dispatch, so a reentrant call here
-    /// raises [`ReentrantCallError`] (unlike `QuiApp.insert_*`/
-    /// `slot_clear`, which have no `actions()` counterpart to point to and
-    /// so still raise PyO3's raw `RuntimeError: Already borrowed` on the
-    /// same reentrant call) — see [`guard_against_reentrant_call`]'s own
-    /// doc. From inside a handler, call [`QuiAppActions::show_context_menu`] (via
-    /// [`QuiApp::actions`]) instead — see that type's doc for why it can
-    /// succeed where this can't. A one-line forward onto
-    /// [`Self::show_overlay`].
-    fn show_context_menu(
-        slf: Py<Self>,
-        py: Python<'_>,
-        items: &Bound<'_, PyList>,
-        position: (f32, f32),
-    ) -> PyResult<()> {
-        guard_against_reentrant_call(&slf, py, "show_context_menu")?
-            .open_context_menu(items, position)
-    }
-
-    /// Opens an in-canvas confirm/alert/prompt dialog built from `title`/
-    /// `body`/`buttons`/`severity`, painting it immediately so
-    /// `screen()`/`screen_contains()` reflect it without a separate render
-    /// step — the "one call" shape `show_context_menu` already has, reusing
-    /// the same `InteractionEngine`-owned anchored-overlay routing the
-    /// context menu uses: `handle` checks the open dialog before the
-    /// menu-bar dropdown and context-menu popup, so it intercepts every
-    /// `KeyPressed`/`MouseDown` while open — opening a dialog also closes
-    /// an already-open dropdown/popup, so there is nothing left underneath
-    /// to contend for those two event kinds. `MouseUp`, `MouseMoved`,
-    /// wheel and `CharTyped` still fall through to the widgets behind the
-    /// dialog, since [`quadraui::compose::MessageDialogController::handle`]
-    /// only looks at `KeyPressed`/`MouseDown`.
-    ///
-    /// `buttons` is a non-empty list of dicts shaped like the in-canvas
-    /// `Dialog` primitive's own `buttons` field: `{"id": str, "label": str,
-    /// "is_default": bool, "is_cancel": bool}` (`is_default`/`is_cancel`
-    /// default to `False`). `tint` is accepted for shape compatibility with
-    /// `Dialog.buttons` but not yet honored by this surface — passing a
-    /// non-`None` `tint` raises `InvalidDescriptorError` rather than
-    /// silently dropping it. `severity` is one of `"info"`, `"question"`,
-    /// `"warning"`, `"error"`, or `None` for no severity tint.
-    ///
-    /// Left/Right cycle keyboard focus among the buttons; Enter activates
-    /// the focused one (seeded on the first `is_default` button, or the
-    /// first button); Escape resolves to the first `is_cancel` button,
-    /// falling back to the first `is_default` one. Either way — and a
-    /// click on any button — dispatches `UiEvent::MessageDialogResolved(id)`
-    /// to the registered handler and closes the dialog, the same round
-    /// trip `show_context_menu_then_clicking_an_item_emits_context_menu_item_activated`
-    /// exercises for a context menu. A click anywhere else on the dialog
-    /// (or outside it) is swallowed rather than falling through to
-    /// whatever is behind it — [`Dialog`][quadraui::Dialog]'s own "modal
-    /// overlay — intercept all clicks" contract. Tab/Shift+Tab do **not**
-    /// reach the dialog's own focus cycling under `QuiApp`: both are
-    /// claimed upstream, before `handle` ever runs, by the generic
-    /// tab-stop intercept whenever any widget behind the dialog is
-    /// focusable (`tab_stops()` reflects those widgets, never the dialog's
-    /// buttons) — use Left/Right instead.
-    ///
-    /// Calling this again while a dialog from an earlier call is still
-    /// open replaces it with the new one silently — `MessageDialogResolved`
-    /// does not fire for the one it replaced. Call `dismiss_message_dialog`
-    /// to close the open dialog without resolving it at all.
-    ///
-    /// Call from top-level script code only, never from inside the
-    /// registered event handler or render callback — see
-    /// `show_context_menu`'s own doc for why (the same `ReentrantCallError`
-    /// applies here). From inside a handler, call
-    /// [`QuiAppActions::show_message_dialog`] (via [`QuiApp::actions`])
-    /// instead.
-    ///
-    /// This is the modal `Dialog` corner of the in-canvas overlay family
-    /// only. Tooltip/Completions/Float/RichTextPopup have no binding
-    /// surface yet, and the non-modal `Toast` overlay (app-owned toast
-    /// list, keyboard-focus cursor rather than a blocking popup) needs a
-    /// differently-shaped surface than this "one call, blocks input
-    /// until resolved" method and isn't wired here either.
-    /// A one-line forward onto [`Self::show_overlay`].
-    #[pyo3(signature = (title, body, buttons, severity=None))]
-    fn show_message_dialog(
-        slf: Py<Self>,
-        py: Python<'_>,
-        title: String,
-        body: String,
-        buttons: &Bound<'_, PyList>,
-        severity: Option<String>,
-    ) -> PyResult<()> {
-        guard_against_reentrant_call(&slf, py, "show_message_dialog")?
-            .open_message_dialog(title, body, buttons, severity)
-    }
-
-    /// Closes the open message dialog (if any) without resolving it —
-    /// `UiEvent::MessageDialogResolved` does not fire. Returns whether a
-    /// dialog was open to close. The only way to clear a dialog from
-    /// top-level script code without driving it through input; mirrors
-    /// `show_message_dialog`'s own "call from top-level script code only"
-    /// restriction and re-renders so `screen()` reflects the dismissal
-    /// immediately. A one-line forward onto [`Self::dismiss_overlay`].
-    fn dismiss_message_dialog(&mut self) -> PyResult<bool> {
-        self.dismiss_overlay("message_dialog")
-    }
-
-    // ── Remaining in-canvas overlays: Toast / Tooltip / Completions /
-    // Float / RichTextPopup ────────────────────────────────────────────
-    //
-    // Every surface below follows `show_message_dialog`'s own shape: a
-    // plain dict decoded straight into the matching `quadraui` primitive
-    // (`decode::<Toast>`, etc. — see each primitive's own `Deserialize`
-    // derive), routed onto `InteractionEngine`'s own anchored-overlay
-    // slot, re-rendered immediately so `screen()`/`screen_contains()`
-    // reflect the open overlay without a separate step. Call each from
-    // top-level script code only, never from inside the registered event
-    // handler or render callback — raises `ReentrantCallError` the same
-    // way `show_message_dialog`'s own doc explains. Each is a one-line
-    // forward onto `show_overlay`/`dismiss_overlay`.
-
-    /// Shows `toast` (a dict matching [`quadraui::Toast`]'s shape — `id`,
-    /// `title`, `body`, `severity`, `actions`, `accent`) stacked in
-    /// `corner` (one of `"bottom_right"` (default), `"bottom_left"`,
-    /// `"top_right"`, `"top_left"`) among whatever toasts are already
-    /// showing. Replaces any existing toast with the same `id`.
-    ///
-    /// A click on an action button dispatches
-    /// `UiEvent::ToastActionClicked(id)` (that action's own id) to the
-    /// registered handler; a click on the dismiss `×` closes the toast
-    /// directly with no event. Toasts are non-modal — unlike
-    /// `show_message_dialog`, they never block input to whatever is
-    /// painted behind them.
-    ///
-    /// Same "top-level script code only" restriction as
-    /// `show_message_dialog`; from inside a handler, call
-    /// [`QuiAppActions::show_toast`] (via [`QuiApp::actions`]) instead.
-    #[pyo3(signature = (toast, corner=None))]
-    fn show_toast(
-        slf: Py<Self>,
-        py: Python<'_>,
-        toast: &Bound<'_, PyDict>,
-        corner: Option<String>,
-    ) -> PyResult<()> {
-        let mut this = guard_against_reentrant_call(&slf, py, "show_toast")?;
-        let descriptor = toast.copy()?;
-        if let Some(corner) = corner {
-            descriptor.set_item("corner", corner)?;
-        }
-        this.show_overlay("toast", &descriptor, None)?;
-        Ok(())
-    }
-
-    /// Closes the toast with this id, if showing. Returns whether one was
-    /// closed. No event is dispatched — mirrors `dismiss_message_dialog`'s
-    /// "close without resolving" shape.
-    fn dismiss_toast(&mut self, id: String) -> PyResult<bool> {
-        self.dismiss_overlay(&id)
-    }
-
-    /// Shows `tooltip` (a dict matching [`quadraui::Tooltip`]'s shape —
-    /// `id`, `text`, `styled_lines`, `placement`, `bg`, `fg`) anchored
-    /// against `anchor`, an `(x, y, width, height)` rect in this app's
-    /// own cell grid. Replaces any tooltip already showing.
-    ///
-    /// Tooltips are non-interactive — see
-    /// [`quadraui::Backend::draw_tooltip`]'s own doc — so there is no
-    /// click/selection event to report. The next `MouseDown` or
-    /// `KeyPressed` this app handles (through `step`/`step_once`/`run`)
-    /// auto-dismisses it; call `hide_tooltip` to dismiss it sooner (e.g.
-    /// the hovered widget itself changed).
-    fn show_tooltip(
-        slf: Py<Self>,
-        py: Python<'_>,
-        tooltip: &Bound<'_, PyDict>,
-        anchor: (f32, f32, f32, f32),
-    ) -> PyResult<()> {
-        let mut this = guard_against_reentrant_call(&slf, py, "show_tooltip")?;
-        this.show_overlay("tooltip", tooltip, Some(anchor))?;
-        Ok(())
-    }
-
-    /// Hides the open tooltip (if any). Returns whether one was open.
-    fn hide_tooltip(slf: Py<Self>, py: Python<'_>) -> PyResult<bool> {
-        let mut this = guard_against_reentrant_call(&slf, py, "hide_tooltip")?;
-        this.dismiss_overlay("tooltip")
-    }
-
-    /// Shows `completions` (a dict matching [`quadraui::Completions`]'s
-    /// shape — `id`, `items`, `selected_idx`, `scroll_offset`,
-    /// `has_focus`) anchored at `cursor`, an `(x, y)` caret position in
-    /// this app's own cell grid. Replaces any popup already open.
-    ///
-    /// A click on an item dispatches
-    /// `UiEvent::CompletionItemActivated(id, index)` (the popup's own id
-    /// + the chosen item's index into `items`) and closes the popup;
-    /// Escape, or a click outside it, closes it with no event.
-    fn show_completions(
-        &mut self,
-        completions: &Bound<'_, PyDict>,
-        cursor: (f32, f32),
-    ) -> PyResult<()> {
-        self.show_overlay(
-            "completions",
-            completions,
-            Some((cursor.0, cursor.1, 0.0, 0.0)),
-        )?;
-        Ok(())
-    }
-
-    /// Closes the open completions popup (if any) without reporting a
-    /// selection. Returns whether one was open.
-    fn dismiss_completions(&mut self) -> PyResult<bool> {
-        self.dismiss_overlay("completions")
-    }
-
-    /// Opens `float` (a dict matching [`quadraui::Float`]'s shape — `id`,
-    /// `anchor`, `focusable`, `border`, `bg`; see that type's own doc for
-    /// `anchor`'s shape) at `width`x`height` cells.
-    ///
-    /// **Chrome only** — same contract as
-    /// [`quadraui::Backend::draw_float`] itself: this paints the float's
-    /// background/border, nothing else. There is no content surface on
-    /// this binding yet for a host to paint into the resolved
-    /// `content_bounds` — a future issue's concern, not this one's; see
-    /// `quadraui::Float`'s own module doc for the primitive's full
-    /// content contract.
-    ///
-    /// Escape closes a focusable float (`float.focusable`, `true` by
-    /// default) with no event; a non-focusable hint float never claims
-    /// Escape, matching [`quadraui::ModalStack::top_focusable`]'s own
-    /// "never steals keys" doc.
-    fn show_float(&mut self, float: &Bound<'_, PyDict>, width: f32, height: f32) -> PyResult<()> {
-        self.show_overlay("float", float, Some((width, height, 0.0, 0.0)))?;
-        Ok(())
-    }
-
-    /// Closes the open float (if any) with no event. Returns whether one
-    /// was open.
-    fn dismiss_float(&mut self) -> PyResult<bool> {
-        self.dismiss_overlay("float")
-    }
-
-    /// Shows `popup` (a dict matching [`quadraui::RichTextPopup`]'s shape
-    /// — `id`, `lines`, `line_text`, `max_visible_rows`, `links`, …)
-    /// anchored at `anchor`, an `(x, y)` position in this app's own cell
-    /// grid — typically the top-left of the cell the popup describes.
-    /// Replaces any popup already open.
-    ///
-    /// A click on a link dispatches
-    /// `UiEvent::RichTextLinkClicked(id, url)` (the popup's own id + the
-    /// clicked [`quadraui::RichTextLink::url`]); Escape, or a click
-    /// outside the popup, closes it with no event.
-    fn show_rich_text_popup(
-        &mut self,
-        popup: &Bound<'_, PyDict>,
-        anchor: (f32, f32),
-    ) -> PyResult<()> {
-        self.show_overlay(
-            "rich_text_popup",
-            popup,
-            Some((anchor.0, anchor.1, 0.0, 0.0)),
-        )?;
-        Ok(())
-    }
-
-    /// Closes the open rich-text popup (if any) without reporting a link
-    /// click. Returns whether one was open.
-    fn dismiss_rich_text_popup(&mut self) -> PyResult<bool> {
-        self.dismiss_overlay("rich_text_popup")
-    }
-
-    /// Empties a slot (one of the integers returned by an `insert_*` call),
-    /// re-rendering so `screen()` no longer shows it. Returns whether the
-    /// slot held anything. Raises `UnknownSlotError` if `slot` doesn't name
-    /// one of this app's six fixed primitive slots.
-    ///
-    /// **Deprecated**: raises a `DeprecationWarning` naming omitting the
-    /// relevant fixed-slot layout leaf from the next `render` callback as
-    /// the replacement; removal is a later breaking release.
-    fn slot_clear(&mut self, py: Python<'_>, slot: i64) -> PyResult<bool> {
-        if !PyAppLogic::is_known_slot(slot) {
-            return Err(UnknownSlotError::new_err(format!(
-                "unknown slot id: {slot}"
-            )));
-        }
-        warn_slot_clear_deprecated(py, slot)?;
-        self.guarded(|app| {
-            let cleared = app.driver.app_mut().clear_slot(slot);
-            if cleared {
-                app.driver.render();
-                take_pending_error(app.driver.app_mut())?;
-            }
-            Ok(cleared)
-        })
+    /// Call from top-level script code only — a reentrant call from inside
+    /// the registered event handler or render callback raises
+    /// [`ReentrantCallError`], the same wall [`Self::show_overlay`]'s own
+    /// doc describes; from inside a handler, call
+    /// [`QuiAppActions::dismiss_overlay`] (via [`Self::actions`]) instead.
+    fn dismiss_overlay(slf: Py<Self>, py: Python<'_>, id: &str) -> PyResult<bool> {
+        guard_against_reentrant_call(&slf, py, "dismiss_overlay")?.dismiss_overlay_impl(id)
     }
 
     /// Renders the current frame and returns it as a plain-text screen
@@ -4972,10 +4346,9 @@ impl QuiApp {
     /// `active_tab`, `expanded`), or `None` if `id` isn't being tracked
     /// under any of those shapes at all.
     ///
-    /// Reads back what the render callback's own `render` resolves every
-    /// frame (see `resolve_render_frame_state`/`resolve_layout_node_state`)
-    /// merged with whatever a key press or click already applied via
-    /// `InteractionEngine::handle` -- an app that leaves a tree's
+    /// Reads back the state each widget keeps for itself (see
+    /// `widget_state_snapshot`) -- what a key press or click already
+    /// applied via `InteractionEngine::handle` -- so an app that leaves a tree's
     /// `selected_path`/`scroll_offset` uncontrolled calls this after an
     /// event to read back where the cursor landed, instead of tracking it
     /// by hand. Renders first (like `screen`/`screen_contains`), so this
@@ -4985,8 +4358,7 @@ impl QuiApp {
         self.guarded(|app| {
             app.driver.render();
             take_pending_error(app.driver.app_mut())?;
-            let snapshot =
-                widget_state_snapshot(app.driver.app().engine.widget_state(), WidgetId::new(id));
+            let snapshot = widget_state_snapshot(&app.driver.app().engine, WidgetId::new(id));
             snapshot
                 .map(|snapshot| {
                     pythonize::pythonize(py, &snapshot)
@@ -5003,11 +4375,10 @@ impl QuiApp {
     // the same one `step`/`run`/`screen` always render against, regardless
     // of whether `run_native` currently has a native window open (see the
     // `driver` field's doc on `run_tui`/`run_native` not sharing a driver).
-    // A layout computation that calls these alongside `insert_*`/the
-    // render callback -- both of which only ever run against this same
-    // headless backend too -- gets numbers that agree with what `screen`/
-    // `screen_contains` actually show, on every platform this binding
-    // builds for.
+    // A layout computation that calls these alongside the render callback
+    // -- which only ever runs against this same headless backend too --
+    // gets numbers that agree with what `screen`/`screen_contains` actually
+    // show, on every platform this binding builds for.
 
     /// This app's current viewport as `(width, height, scale)`, in cells
     /// -- [`Backend::viewport`]. `scale` is always `1.0` on the headless
@@ -5036,15 +4407,6 @@ impl QuiApp {
         self.guarded(|app| Ok(app.driver.backend().char_width()))
     }
 
-    /// The advance `draw_list` actually paints `ListView` row text with --
-    /// [`Backend::list_char_width`]. Not always the same as `char_width`
-    /// on a pixel backend, whose chrome font can differ from its editor
-    /// font; use this instead of `char_width` when budgeting text for a
-    /// list row.
-    fn list_char_width(&mut self) -> PyResult<f32> {
-        self.guarded(|app| Ok(app.driver.backend().list_char_width()))
-    }
-
     /// Line height of the chrome / UI font -- [`Backend::chrome_line_height`].
     /// Equal to `line_height` on the headless backend (one font for the
     /// whole cell grid); use this instead of `line_height` when sizing
@@ -5052,14 +4414,6 @@ impl QuiApp {
     /// a separate chrome font.
     fn chrome_line_height(&mut self) -> PyResult<f32> {
         self.guarded(|app| Ok(app.driver.backend().chrome_line_height()))
-    }
-
-    /// Width this backend reserves for its own native scrollbar overlay
-    /// alongside scrollable content -- [`Backend::scrollbar_reserve`].
-    /// Always `0.0` on the headless backend, which has no overlay
-    /// scrollbar chrome.
-    fn scrollbar_reserve(&mut self) -> PyResult<f32> {
-        self.guarded(|app| Ok(app.driver.backend().scrollbar_reserve()))
     }
 
     /// Whether this backend can render individual text rows at a larger
@@ -5270,7 +4624,7 @@ impl QuiApp {
     // real; call the matching method on [`QuiAppActions`] (via
     // [`Self::actions`]) from inside a registered handler/tick/render
     // callback instead of these, for the same re-entrant-borrow reason
-    // `show_message_dialog`'s own doc describes.
+    // `show_overlay`'s own doc describes.
 
     /// Sets the window title -- [`quadraui::WindowControl::set_title`]. On the
     /// headless `TuiBackend` this emits the OSC 0/2 terminal escape
@@ -5351,7 +4705,7 @@ impl QuiApp {
 
     /// Attaches (or replaces) the tray icon's right-click/click menu --
     /// [`quadraui::backend::TrayService::set_menu`]. `items` decodes the same way
-    /// `show_context_menu`'s own `items` argument does -- a list of
+    /// `show_overlay`'s own `"context_menu"` `items` field does -- a list of
     /// [`ContextMenuItem`] dicts; an activated entry fires
     /// `UiEvent::ContextMenuItemActivated` the same way a right-click
     /// context menu's does. Same tray-less-on-TUI story as
@@ -5477,10 +4831,14 @@ impl QuiApp {
 
     /// Registers a named style set under `name` -- the CSS-class analogue
     /// of [`Self::set_theme`]'s whole-app override. `overrides` takes the
-    /// same keys a layout node's own `"style"` dict does (`"bg"`/`"fg"`/
-    /// `"border"`/`"accent"`/`"surface_bg"`/`"accent_bg"`/`"padding"`/
-    /// `"corner_radius"`/`"border_width"`; an unknown key raises
-    /// `InvalidDescriptorError`). Any node in any later frame's tree then
+    /// same keys a layout node's own `"style"` dict does -- every
+    /// `quadraui::Theme` colour field and every `quadraui::Style` metric
+    /// field, under that field's own name, plus `"bg"`/`"fg"`/`"border"`/
+    /// `"accent"` as the semantic aliases for `Theme::background`/
+    /// `foreground`/`border_fg`/`accent_fg` (an unknown key raises
+    /// `InvalidDescriptorError`; see `quadraui_binding_core::layout::
+    /// StyleOverride`'s own doc for the full token list). Any node in any
+    /// later frame's tree then
     /// names the set through its own `"class"` key -- a single name, a
     /// whitespace-separated string of them, or a list -- instead of
     /// restating the same tokens inline on every node that wants them.
@@ -5506,7 +4864,7 @@ impl QuiApp {
     ///
     /// Call from top-level script code only, never from inside the
     /// registered event handler or render callback -- see
-    /// `show_context_menu`'s own doc for why (the same `ReentrantCallError`
+    /// `show_overlay`'s own doc for why (the same `ReentrantCallError`
     /// applies here). From inside a handler, call
     /// [`QuiAppActions::define_style`] (via [`Self::actions`]) instead --
     /// that path flushes against the real backend a running `run_tui`/
@@ -5719,7 +5077,7 @@ impl QuiApp {
 
     /// Opens a file-open picker -- [`quadraui::PlatformServices::show_file_open_dialog`].
     /// On the headless `TuiBackend` this drives
-    /// [`quadraui::compose::FilePickerController`] through a nested
+    /// [`quadraui::compose::FilePicker`] through a nested
     /// draw-and-read loop fed by [`Self::queue_dialog_events`] (or Escape
     /// immediately, with nothing queued). Returns the confirmed path, or
     /// `None` on cancel. `filters` is a list of `(label, [ext, ...])`
@@ -5778,8 +5136,8 @@ impl QuiApp {
     /// Opens a directory picker -- [`quadraui::PlatformServices::show_folder_open_dialog`].
     /// Same nested-loop/`queue_dialog_events` story as
     /// [`Self::show_file_open_dialog`], but drives
-    /// [`quadraui::compose::FolderPickerController`] instead of
-    /// `FilePickerController`.
+    /// [`quadraui::compose::FolderPicker`] instead of
+    /// `FilePicker`.
     #[pyo3(signature = (title=None, initial_dir=None))]
     fn show_folder_dialog(
         &mut self,
@@ -5862,7 +5220,7 @@ impl QuiApp {
     ///
     /// Like every other method restricted this way, calling this from
     /// inside the registered event handler or render callback raises
-    /// `ReentrantCallError` the same way `show_message_dialog`'s own doc
+    /// `ReentrantCallError` the same way `show_overlay`'s own doc
     /// describes — call [`QuiAppActions::reveal_in_file_manager`] (via
     /// [`QuiApp::actions`]) from a handler instead.
     fn reveal_in_file_manager(slf: Py<Self>, py: Python<'_>, path: &str) -> PyResult<()> {
@@ -6006,7 +5364,7 @@ impl QuiApp {
     // `set_dock_menu`, and `set_jump_list` have no return value a caller
     // needs synchronously, so each has a [`QuiAppActions`] mirror (via
     // [`Self::actions`]) for use from inside a registered handler, the same
-    // handler restriction `show_message_dialog`'s own doc describes.
+    // handler restriction `show_overlay`'s own doc describes.
     // `check_for_update`, `download_and_stage`, `begin_power_save_block`,
     // `login_item_enabled`, and `is_default_protocol_client` each return a
     // value a caller needs right away, so they have no `QuiAppActions`
@@ -6284,73 +5642,11 @@ fn ratatui_rgb(color: quadraui::tui::testing::Color) -> (u8, u8, u8) {
 /// Takes and re-raises any error a render callback recorded during the
 /// `render()` call that just ran, mirroring `step_once`'s handling of a
 /// `handle`/`tick` callback failure. Every `QuiApp` method that can trigger
-/// a render outside of `step`/`run` — `screen`, `screen_contains`,
-/// `insert_*`, `slot_clear` — calls this right after rendering so a render
-/// callback's exception is never silently swallowed.
+/// a render outside of `step`/`run` — `screen`, `screen_contains` — calls
+/// this right after rendering so a render callback's exception is never
+/// silently swallowed.
 fn take_pending_error(app: &mut PyAppLogic) -> PyResult<()> {
     core_take_pending_error(&mut app.pending_error.borrow_mut())
-}
-
-/// Raises a `DeprecationWarning` carrying `message` -- the one call
-/// [`warn_insert_deprecated`]/[`warn_clear_extra_deprecated`]/
-/// [`warn_slot_clear_deprecated`] below make, each having already built
-/// `message` from a `BindingHost::*_deprecation_message` call, unconditionally
-/// on every call -- see [`BindingHost::first_deprecation_report`]'s own doc
-/// for why only `quadraui-node` needs the per-app "have I already reported
-/// this" dedup. Raises only if Python's own warning filters have escalated
-/// `DeprecationWarning` to an error (`-W error::DeprecationWarning` or an
-/// equivalent `simplefilter`), in which case the slot/extra call itself
-/// never runs.
-///
-/// `message` can embed caller-supplied data (`insert_extra`/`clear_extra`'s
-/// own `kind` argument is an arbitrary Python `str`, which may legally
-/// contain a NUL byte), and a C string can't carry an interior NUL. Rather
-/// than asserting that invariant with an `.expect()` a caller can actually
-/// violate, a NUL byte is stripped before building the `CString` -- the
-/// warning still names the kind (minus any NUL) instead of the whole call
-/// panicking on previously-valid input.
-fn emit_deprecation_warning(py: Python<'_>, message: String) -> PyResult<()> {
-    let message = if message.contains('\0') {
-        message.replace('\0', "")
-    } else {
-        message
-    };
-    let message = std::ffi::CString::new(message)
-        .unwrap_or_else(|_| std::ffi::CString::new("deprecation warning").unwrap());
-    PyErr::warn(py, &py.get_type::<PyDeprecationWarning>(), &message, 1)
-}
-
-/// [`emit_deprecation_warning`] for inserting primitive `leaf_kind` via the
-/// deprecated `what` method -- the one call every `insert_*`/`insert_extra`
-/// pymethod makes, naming the inline layout leaf of that same kind as the
-/// replacement. Builds the shared message via
-/// [`BindingHost::insert_deprecation_message`] so the wording lives once,
-/// shared with `quadraui-node`'s own forward.
-fn warn_insert_deprecated(py: Python<'_>, what: &str, leaf_kind: &str) -> PyResult<()> {
-    emit_deprecation_warning(py, BindingHost::insert_deprecation_message(what, leaf_kind))
-}
-
-/// [`emit_deprecation_warning`] for `clear_extra`, naming omitting `kind`'s
-/// layout leaf from the next `render` callback as the replacement. Builds
-/// the shared message via [`BindingHost::clear_extra_deprecation_message`].
-fn warn_clear_extra_deprecated(py: Python<'_>, kind: &str) -> PyResult<()> {
-    emit_deprecation_warning(
-        py,
-        BindingHost::clear_extra_deprecation_message("clear_extra", kind),
-    )
-}
-
-/// [`emit_deprecation_warning`] for `slot_clear`, naming omitting `slot`'s
-/// fixed-primitive layout leaf from the next `render` callback as the
-/// replacement. `slot` is assumed already validated by
-/// [`PyAppLogic::is_known_slot`] -- see [`BindingHost::slot_kind_name`]'s
-/// own doc for why this never actually sees an unrecognized slot. Builds
-/// the shared message via [`BindingHost::slot_clear_deprecation_message`].
-fn warn_slot_clear_deprecated(py: Python<'_>, slot: i64) -> PyResult<()> {
-    emit_deprecation_warning(
-        py,
-        BindingHost::slot_clear_deprecation_message("slot_clear", slot),
-    )
 }
 
 /// Attempts the one mutable borrow `method` needs, converting PyO3's own
@@ -6382,12 +5678,13 @@ fn guard_against_reentrant_call<'py>(
 }
 
 impl QuiApp {
-    /// Builds the `context_menu` overlay descriptor from `items`/`position`
-    /// and opens it — the whole body of [`QuiApp::show_context_menu`], split
-    /// out so it takes an ordinary `&mut self` receiver. That method itself
-    /// takes an owning `Py<Self>` handle instead, so it can run
-    /// [`guard_against_reentrant_call`] before the borrow is attempted; it
-    /// forwards here once the borrow succeeds.
+    /// Test-only: builds the `"context_menu"` overlay descriptor from
+    /// `items`/`position` and opens it via [`Self::show_overlay_impl`] on a
+    /// plain `&mut self` receiver — the in-crate tests below use this
+    /// instead of going through `QuiApp::show_overlay`'s own `Py<Self>` +
+    /// [`guard_against_reentrant_call`] dance, since they already own the
+    /// `QuiApp` outright.
+    #[cfg(test)]
     fn open_context_menu(
         &mut self,
         items: &Bound<'_, PyList>,
@@ -6395,7 +5692,7 @@ impl QuiApp {
     ) -> PyResult<()> {
         let descriptor = PyDict::new(items.py());
         descriptor.set_item("items", items)?;
-        self.show_overlay(
+        self.show_overlay_impl(
             "context_menu",
             &descriptor,
             Some((position.0, position.1, 0.0, 0.0)),
@@ -6403,10 +5700,10 @@ impl QuiApp {
         Ok(())
     }
 
-    /// Builds the `message_dialog` overlay descriptor from `title`/`body`/
-    /// `buttons`/`severity` and opens it — the whole body of
-    /// [`QuiApp::show_message_dialog`], split out the same way (and for the
-    /// same reason) as [`Self::open_context_menu`].
+    /// Test-only: builds the `"message_dialog"` overlay descriptor from
+    /// `title`/`body`/`buttons`/`severity` and opens it the same way
+    /// [`Self::open_context_menu`] does.
+    #[cfg(test)]
     fn open_message_dialog(
         &mut self,
         title: String,
@@ -6421,7 +5718,7 @@ impl QuiApp {
         if let Some(severity) = severity {
             descriptor.set_item("severity", severity)?;
         }
-        self.show_overlay("message_dialog", &descriptor, None)?;
+        self.show_overlay_impl("message_dialog", &descriptor, None)?;
         Ok(())
     }
 
@@ -6456,90 +5753,11 @@ impl QuiApp {
         self.clipboard.get_or_insert_with(TuiBackend::new)
     }
 
-    /// Shared body of every `insert_*` method: reject an occupied slot,
-    /// decode the dict into `T`, store it with `store`, then re-render.
-    fn insert<T: serde::de::DeserializeOwned>(
-        &mut self,
-        slot: i64,
-        what: &str,
-        store: impl FnOnce(&mut PyAppLogic, T),
-        descriptor: &Bound<'_, PyDict>,
-    ) -> PyResult<i64> {
-        if self.driver.app().slot_occupied(slot) {
-            return Err(SlotOccupiedError::new_err(format!(
-                "{what}: slot already occupied; call slot_clear({slot}) first"
-            )));
-        }
-        let value: T = decode(what, descriptor)?;
-        self.guarded(|app| {
-            store(app.driver.app_mut(), value);
-            app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
-            Ok(slot)
-        })
-    }
-
-    /// Shared body of every additive-primitive `insert_*` method (including
-    /// the public `insert_extra` pymethod above): reject an already-occupied
-    /// `kind`, decode the dict through [`decode_extra_primitive`], store it,
-    /// then re-render, returning `kind` back for symmetry with the fixed
-    /// `insert_*` methods' slot-handle return value. The additive
-    /// counterpart to [`Self::insert`] — `kind` is a string (one registered
-    /// in `quadraui_binding_core::extra_paint`'s `extra_primitives!` table)
-    /// rather than a fixed `SLOT_*` integer, so a new additive primitive
-    /// never needs a new slot constant.
-    fn store_extra(
-        &mut self,
-        kind: &str,
-        what: &str,
-        descriptor: &Bound<'_, PyDict>,
-    ) -> PyResult<String> {
-        if self.driver.app().extra_occupied(kind) {
-            return Err(SlotOccupiedError::new_err(format!(
-                "{what}: {kind:?} already occupied; call clear_extra({kind:?}) first"
-            )));
-        }
-        let mut de = pythonize::Depythonizer::from_object(descriptor.as_any());
-        let value = decode_extra_primitive(what, kind, &mut de).map_err(decode_error_to_py)?;
-        self.guarded(|app| {
-            app.driver
-                .app_mut()
-                .host
-                .extra_slots
-                .insert(kind.to_string(), value);
-            app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
-            Ok(kind.to_string())
-        })
-    }
-
-    /// Shared body of every [`QuiApp::show_overlay`] match arm: runs
-    /// `open` against this app's live `(Backend, PyAppLogic)` pair, then
-    /// re-renders so `screen()`/`screen_contains()` reflect the newly
-    /// opened overlay without a separate step — the same immediate-render
-    /// contract each of the 13 kind-specific `show_*` methods already
-    /// documents.
-    fn open_overlay(
-        &mut self,
-        open: impl FnOnce(&mut dyn Backend, &mut PyAppLogic),
-    ) -> PyResult<()> {
-        self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
-            open(backend, app_logic);
-            app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
-            Ok(())
-        })
-    }
-
-    /// [`Self::open_overlay`] for a kind whose descriptor can only be
-    /// decoded once the live `(Backend, PyAppLogic)` pair is in hand —
-    /// `"popover"`/`"layout_dialog"`, whose `"content"` subtree resolves
-    /// its `"class"` keys against the backend's current theme and this
-    /// app's own registered style sets. `open` reports a decode failure
-    /// as the same `InvalidDescriptorError` every other kind raises
-    /// before ever reaching the engine, and nothing is rendered when it
-    /// does.
+    /// Shared body of `show_overlay`: runs `open` against this app's live
+    /// `(Backend, PyAppLogic)` pair, then re-renders so the screen reflects the newly
+    /// opened overlay without a separate step. A failure `open` reports
+    /// (a popover or layout-dialog content subtree that does not decode)
+    /// raises, and nothing is rendered.
     fn open_overlay_try(
         &mut self,
         open: impl FnOnce(&mut dyn Backend, &mut PyAppLogic) -> PyResult<()>,
@@ -6556,8 +5774,7 @@ impl QuiApp {
     /// Shared body of every [`QuiApp::dismiss_overlay`] match arm: runs
     /// `close` against this app's live `(Backend, PyAppLogic)` pair,
     /// re-rendering only when it reports something was actually closed —
-    /// the same "no-op re-render" contract each of the six kind-specific
-    /// `dismiss_*`/`hide_tooltip` methods already documents.
+    /// a no-op re-render when nothing was open to close.
     fn dismiss_via(
         &mut self,
         close: impl FnOnce(&mut dyn Backend, &mut PyAppLogic) -> bool,
@@ -6571,6 +5788,65 @@ impl QuiApp {
             }
             Ok(closed)
         })
+    }
+
+    /// The whole body of [`QuiApp::show_overlay`], on an ordinary `&mut
+    /// self` receiver — that pymethod itself takes an owning `Py<Self>`
+    /// handle instead, so it can run [`guard_against_reentrant_call`]
+    /// before the borrow is attempted; it forwards here once the borrow
+    /// succeeds. See that pymethod's own doc for the full per-kind
+    /// contract.
+    fn show_overlay_impl(
+        &mut self,
+        kind: &str,
+        descriptor: &Bound<'_, PyDict>,
+        anchor: Option<(f32, f32, f32, f32)>,
+    ) -> PyResult<String> {
+        let (action, id) = decode_show_overlay(kind, descriptor, anchor)?;
+        self.open_overlay_try(|backend, app_logic| {
+            apply_deferred_action(
+                action,
+                backend,
+                &mut app_logic.engine,
+                &mut app_logic.host,
+                "show_overlay",
+            )
+            .map_err(deferred_error_to_py)
+        })?;
+        Ok(id)
+    }
+
+    /// The whole body of [`QuiApp::dismiss_overlay`], on an ordinary `&mut
+    /// self` receiver — the same `Py<Self>`-handle-then-forward split
+    /// [`Self::show_overlay_impl`] documents, and for the same reason.
+    fn dismiss_overlay_impl(&mut self, id: &str) -> PyResult<bool> {
+        match id {
+            "context_menu" => self
+                .dismiss_via(|backend, app_logic| app_logic.engine.dismiss_context_menu(backend)),
+            "message_dialog" => self
+                .dismiss_via(|backend, app_logic| app_logic.engine.close_message_dialog(backend)),
+            "tooltip" => self.dismiss_via(|_backend, app_logic| app_logic.engine.hide_tooltip()),
+            "completions" => {
+                self.dismiss_via(|_backend, app_logic| app_logic.engine.dismiss_completions())
+            }
+            // A `"popover"` *is* a float (one this engine paints content
+            // into), so either sentinel closes it.
+            "float" | "popover" => {
+                self.dismiss_via(|backend, app_logic| app_logic.engine.dismiss_float(backend))
+            }
+            "layout_dialog" => {
+                self.dismiss_via(|backend, app_logic| app_logic.engine.close_layout_dialog(backend))
+            }
+            "rich_text_popup" => {
+                self.dismiss_via(|_backend, app_logic| app_logic.engine.dismiss_rich_text_popup())
+            }
+            toast_id => {
+                let toast_id = WidgetId::new(toast_id);
+                self.dismiss_via(move |_backend, app_logic| {
+                    app_logic.engine.dismiss_toast(toast_id)
+                })
+            }
+        }
     }
 
     /// Dispatches the oldest queued event (or, if none is queued, drains
@@ -6635,13 +5911,34 @@ fn install_crash_handler(cfg: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 /// The compiled extension module (`_quadraui`) that `python/quadraui/__init__.py`
-/// imports names from.
+/// imports names from, via `python/quadraui/_ext.py`.
+#[cfg(not(feature = "gtk-ext"))]
 #[pymodule]
 fn _quadraui(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    init_module(m)
+}
+
+/// The GTK-enabled variant of [`_quadraui`], shipped beside it in the Linux
+/// wheel. It links `libgtk-4.so.1` and its stack as `DT_NEEDED` entries, so
+/// importing it fails on a machine without GTK 4; `python/quadraui/_ext.py`
+/// tries this module first and falls back to the GTK-free `_quadraui` on
+/// `ImportError`. Only one of the two is ever loaded in a process, so the
+/// two copies of every `#[pyclass]`/exception type never meet.
+#[cfg(feature = "gtk-ext")]
+#[pymodule]
+fn _quadraui_gtk(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    init_module(m)
+}
+
+/// Registers every class, function and exception type on the extension
+/// module, whichever name it is loaded under.
+fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QuiApp>()?;
     m.add_class::<QuiAppWaker>()?;
     m.add_class::<QuiAppActions>()?;
     m.add_class::<QuiShellApp>()?;
+    m.add_class::<RenderCtx>()?;
+    m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;
@@ -6660,7 +5957,7 @@ fn _quadraui(m: &Bound<'_, PyModule>) -> PyResult<()> {
         (py.get_type::<TypeMismatchError>(), "type_mismatch"),
         (py.get_type::<UnknownKeyError>(), "unknown_key"),
         (py.get_type::<VersionMismatchError>(), "version_mismatch"),
-        (py.get_type::<DecodeFailedError>(), "borrow"),
+        (py.get_type::<DecodeFailedError>(), "decode_failed"),
     ] {
         ty.setattr("code", code)?;
     }
@@ -6673,8 +5970,6 @@ fn _quadraui(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<VersionMismatchError>(),
     )?;
     m.add("DecodeFailedError", py.get_type::<DecodeFailedError>())?;
-    m.add("SlotOccupiedError", py.get_type::<SlotOccupiedError>())?;
-    m.add("UnknownSlotError", py.get_type::<UnknownSlotError>())?;
     m.add(
         "InvalidDimensionsError",
         py.get_type::<InvalidDimensionsError>(),
@@ -6697,6 +5992,7 @@ fn _quadraui(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "InvalidFontRoleError",
         py.get_type::<InvalidFontRoleError>(),
     )?;
+    m.add("StaleRenderCtxError", py.get_type::<StaleRenderCtxError>())?;
     m.add("UnsupportedError", py.get_type::<UnsupportedError>())?;
     m.add("ReentrantCallError", py.get_type::<ReentrantCallError>())?;
     // Which native *feature* (if any) this build was compiled with — `gtk`
@@ -6724,38 +6020,24 @@ fn _quadraui(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quadraui::{ButtonMask, ScrollDelta};
 
-    /// Unwrap one pythonized `UiEvent::Form(id, FormEvent::ButtonClicked
-    /// { id })` payload -- `{"Form": (id, {"ButtonClicked": {"id": id}})}`
-    /// on the wire -- down to the clicked button's own id, asserting the
-    /// whole shape on the way so a drift in any layer names the layer that
-    /// drifted.
-    fn form_button_clicked_id(event: &Bound<'_, PyDict>) -> String {
-        let form = event
-            .get_item("Form")
+    /// Unwrap one pythonized `UiEvent::ButtonActivated { widget }` payload
+    /// -- `{"ButtonActivated": {"widget": id}}` on the wire -- down to the
+    /// activated button's own id, asserting the whole shape on the way so a
+    /// drift in any layer names the layer that drifted.
+    fn button_activated_widget(event: &Bound<'_, PyDict>) -> String {
+        let activated = event
+            .get_item("ButtonActivated")
             .expect("dict lookup")
-            .expect("a semantic button click must carry a Form key")
-            .cast_into::<PyTuple>()
-            .expect("Form must pythonize to a (id, event) tuple");
-        assert_eq!(form.len(), 2, "Form must carry (id, event)");
-        let inner = form
-            .get_item(1)
-            .expect("second element")
+            .expect("a semantic button activation must carry a ButtonActivated key")
             .cast_into::<PyDict>()
-            .expect("the inner FormEvent must pythonize to a dict");
-        let clicked = inner
-            .get_item("ButtonClicked")
+            .expect("ButtonActivated payload must be a dict");
+        activated
+            .get_item("widget")
             .expect("dict lookup")
-            .expect("a button click must carry a ButtonClicked key")
-            .cast_into::<PyDict>()
-            .expect("ButtonClicked payload must be a dict");
-        clicked
-            .get_item("id")
-            .expect("dict lookup")
-            .expect("id key must be present")
+            .expect("widget key must be present")
             .extract()
-            .expect("id must be a string")
+            .expect("widget must be a string")
     }
 
     /// A Rust panic raised from inside `guarded`'s body is caught and
@@ -7211,7 +6493,7 @@ mod tests {
     fn native_backend_attribute_matches_enabled_feature() {
         Python::attach(|py| {
             let module = PyModule::new(py, "_quadraui").expect("module");
-            _quadraui(&module).expect("module init must not fail");
+            init_module(&module).expect("module init must not fail");
             let backend: Option<String> = module
                 .getattr("_NATIVE_BACKEND")
                 .expect("_NATIVE_BACKEND must be set")
@@ -7226,6 +6508,69 @@ mod tests {
             assert_eq!(backend, Some("win".to_string()));
             #[cfg(not(any(feature = "gtk", feature = "macos", feature = "win")))]
             assert_eq!(backend, None);
+        });
+    }
+
+    /// `RenderCtx` answers from whichever live backend `PyAppLogic::render`
+    /// was actually called with, not just the headless `TuiBackend`
+    /// `step`/`run` drive — `run_native`'s `GtkRunner` calls
+    /// `NativeAppLogic::render` (which forwards straight to this) with a
+    /// real `GtkBackend`, so `cell_grid` must report `False` and
+    /// `measure_text` must return the font's real shaped pixel advance
+    /// rather than TUI's cell count, matching [`Backend::cell_grid`]/
+    /// [`Backend::measure_text`]'s own documented GTK behaviour. Builds a
+    /// `GtkBackend` directly rather than opening a real window, the same
+    /// no-window pattern [`handle_flushes_a_deferred_action_against_a_real_gtk_backend`]
+    /// uses.
+    #[cfg(feature = "gtk")]
+    #[test]
+    fn render_ctx_answers_from_a_real_gtk_backend() {
+        Python::attach(|py| {
+            let mut app_logic = PyAppLogic::default();
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            py.run(
+                c"
+captured = {}
+def render():
+    ctx = current_ctx()
+    captured['cell_grid'] = ctx.cell_grid()
+    captured['width'] = ctx.measure_text('abc')[0]
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app_logic.render_callback = Some(render_fn);
+
+            let mut backend = quadraui::gtk::GtkBackend::new();
+            app_logic.render(&mut backend, ());
+
+            let captured = locals
+                .get_item("captured")
+                .expect("dict lookup")
+                .expect("captured must be defined");
+            let cell_grid: bool = captured
+                .get_item("cell_grid")
+                .expect("dict lookup")
+                .extract()
+                .expect("cell_grid must be a bool");
+            assert!(!cell_grid, "a real GtkBackend is not a cell grid");
+            let width: f32 = captured
+                .get_item("width")
+                .expect("dict lookup")
+                .extract()
+                .expect("width must be a float");
+            assert_ne!(
+                width, 3.0,
+                "GTK's real shaped advance for \"abc\" must not coincide with TUI's 3-cell count"
+            );
         });
     }
 
@@ -7253,8 +6598,9 @@ mod tests {
                 .set_item("actions", Py::new(py, actions).expect("wrap QuiAppActions"))
                 .expect("set actions");
             py.run(
-                c"def handle(event):\n    actions.show_message_dialog(\
-                  'Title', 'Body', [{'id': 'ok', 'label': 'OK'}], None)\n",
+                c"def handle(event):\n    actions.show_overlay(\
+                  'message_dialog', {'title': 'Title', 'body': 'Body', \
+                  'buttons': [{'id': 'ok', 'label': 'OK'}]})\n",
                 Some(&locals),
                 Some(&locals),
             )
@@ -7587,6 +6933,224 @@ mod tests {
                 tree_bounds.x + tree_bounds.width <= table_bounds.x,
                 "the tree's columns must be entirely left of the table's: tree={tree_bounds:?} table={table_bounds:?}"
             );
+        });
+    }
+
+    /// Binds the native [`current_ctx`] function under the name
+    /// `"current_ctx"` in `locals` so a `py.run`-defined render callback
+    /// can call it directly, without needing a real `import quadraui` --
+    /// the shared setup every `render_ctx_*` test below starts from.
+    fn bind_current_ctx(py: Python<'_>, locals: &Bound<'_, PyDict>) {
+        locals
+            .set_item(
+                "current_ctx",
+                wrap_pyfunction!(current_ctx, py).expect("wrap current_ctx"),
+            )
+            .expect("set current_ctx in locals");
+    }
+
+    /// `quadraui.current_ctx()` is reachable from inside a render callback
+    /// and answers from the live (headless `TuiBackend`) backend painting
+    /// that frame: `cell_grid` is `True` and `measure_text` returns a
+    /// cell count, matching [`Backend::cell_grid`]/[`Backend::measure_text`]'s
+    /// own TUI contract.
+    #[test]
+    fn render_ctx_is_reachable_from_current_ctx_during_render() {
+        Python::attach(|py| {
+            let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            py.run(
+                c"
+captured = {}
+def render():
+    ctx = current_ctx()
+    captured['cell_grid'] = ctx.cell_grid()
+    captured['scale'] = ctx.scale()
+    captured['width'] = ctx.measure_text('abc')[0]
+    captured['line_height'] = ctx.line_height()
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.set_render(render_fn);
+            app.screen().expect("render must not raise");
+
+            let captured = locals
+                .get_item("captured")
+                .expect("dict lookup")
+                .expect("captured must be defined");
+            let cell_grid: bool = captured
+                .get_item("cell_grid")
+                .expect("dict lookup")
+                .extract()
+                .expect("cell_grid must be a bool");
+            assert!(cell_grid, "the headless TuiBackend is a cell grid");
+            let width: f32 = captured
+                .get_item("width")
+                .expect("dict lookup")
+                .extract()
+                .expect("width must be a float");
+            assert_eq!(width, 3.0, "TUI measure_text returns a cell count");
+            let line_height: f32 = captured
+                .get_item("line_height")
+                .expect("dict lookup")
+                .extract()
+                .expect("line_height must be a float");
+            assert_eq!(line_height, 1.0, "TUI line_height is one cell");
+        });
+    }
+
+    /// `quadraui.current_ctx()` returns `None` outside of a render call --
+    /// before the first render, and from a plain top-level script call.
+    #[test]
+    fn current_ctx_is_none_outside_a_render_call() {
+        Python::attach(|py| {
+            assert!(current_ctx(py).is_none());
+        });
+    }
+
+    /// A `RenderCtx` handed out by one render call raises
+    /// `StaleRenderCtxError` -- not a crash -- if a script stashes it
+    /// somewhere and calls `measure_text`/`line_height`/`char_width` on it
+    /// after that render call has already returned.
+    #[test]
+    fn render_ctx_measure_methods_raise_once_stale() {
+        Python::attach(|py| {
+            let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            py.run(
+                c"
+stashed = {}
+def render():
+    stashed['ctx'] = current_ctx()
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.set_render(render_fn);
+            app.screen().expect("render must not raise");
+
+            let stashed = locals
+                .get_item("stashed")
+                .expect("dict lookup")
+                .expect("stashed must be defined");
+            let ctx = stashed
+                .get_item("ctx")
+                .expect("ctx must have been captured");
+            let err = ctx
+                .call_method1("measure_text", ("abc",))
+                .expect_err("a stale RenderCtx must raise, not return a number");
+            assert!(
+                err.is_instance_of::<StaleRenderCtxError>(py),
+                "wrong exception type: {err}"
+            );
+        });
+    }
+
+    /// `RenderCtx.theme_token`/`style_token` read the live theme/style by
+    /// field name, and track `set_theme`/`set_style` across frames -- the
+    /// "a theme token switches value when the theme switches" acceptance
+    /// scenario.
+    #[test]
+    fn render_ctx_theme_token_switches_when_the_theme_switches() {
+        Python::attach(|py| {
+            // `QuiApp::set_theme` is one of the methods restricted via
+            // `Py<Self>` (see `guard_against_reentrant_call`'s own doc),
+            // so this test needs a `Py<QuiApp>` handle rather than the
+            // plain `QuiApp` value every other test in this module uses.
+            let app = Py::new(
+                py,
+                QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions"),
+            )
+            .expect("wrap QuiApp");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            py.run(
+                c"
+captured = {}
+def render():
+    ctx = current_ctx()
+    captured['accent_fg'] = ctx.theme_token('accent_fg')
+    captured['unknown'] = ctx.theme_token('not_a_real_field')
+    captured['padding'] = ctx.style_token('padding')
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.bind(py).borrow_mut().set_render(render_fn);
+            app.bind(py)
+                .borrow_mut()
+                .screen()
+                .expect("render must not raise");
+
+            let captured = locals
+                .get_item("captured")
+                .expect("dict lookup")
+                .expect("captured must be defined");
+            assert!(
+                captured.get_item("unknown").expect("dict lookup").is_none(),
+                "an unrecognized field name must look up to None"
+            );
+            let before: std::collections::HashMap<String, u8> = captured
+                .get_item("accent_fg")
+                .expect("dict lookup")
+                .extract()
+                .expect("accent_fg must decode as an {r, g, b, a} dict");
+            let padding: f32 = captured
+                .get_item("padding")
+                .expect("dict lookup")
+                .extract()
+                .expect("padding must decode as a float");
+            assert_eq!(padding, quadraui::Style::default().padding);
+
+            let overrides = PyDict::new(py);
+            overrides
+                .set_item("accent_fg", "#010203")
+                .expect("set accent_fg override");
+            QuiApp::set_theme(app.clone_ref(py), py, &overrides).expect("set_theme must not raise");
+            app.bind(py)
+                .borrow_mut()
+                .screen()
+                .expect("render must not raise");
+            let after: std::collections::HashMap<String, u8> = locals
+                .get_item("captured")
+                .expect("dict lookup")
+                .expect("captured must be defined")
+                .get_item("accent_fg")
+                .expect("dict lookup")
+                .extract()
+                .expect("accent_fg must decode as an {r, g, b, a} dict");
+            assert_ne!(
+                before, after,
+                "overriding accent_fg must change what theme_token('accent_fg') reports"
+            );
+            assert_eq!(after["r"], 1);
+            assert_eq!(after["g"], 2);
+            assert_eq!(after["b"], 3);
+            assert_eq!(after["a"], 255);
         });
     }
 
@@ -8073,12 +7637,10 @@ def handle(event):
 
     /// A wheel `Scroll` landing on an uncontrolled `{"scroll": {...}}`
     /// container's own body/scrollbar moves its stored offset in
-    /// `InteractionEngine::widget_state` — `resolve_layout_node_state`'s
-    /// own `LayoutNode::Scroll` arm must read that back (via
-    /// `scroll_view_at`'s rebuilt `ScrollView::max_offset`, the same
-    /// previous-frame-geometry source `resolved_viewport_rows` already
-    /// uses for `Tree`/`List`/`DataTable`) and resolve `scroll_node.offset`
-    /// to it before the next `paint_layout`, or an uncontrolled scroll
+    /// `InteractionEngine::widget_state` — `resolve_layout_node`'s
+    /// own `LayoutNode::Scroll` arm must read that back and resolve
+    /// `scroll_node.offset` to it before the next `paint_layout`, or an
+    /// uncontrolled scroll
     /// would stay pinned at its unresolved `None` -> `0.0` default forever,
     /// no matter how many wheel notches the engine already applied.
     #[test]
@@ -8161,7 +7723,7 @@ def handle(event):
     /// A **controlled** `Scroll` (`offset` set on every render) must
     /// paint pinned on the very first frame, before `scroll_view_at`
     /// has any previous `PaintedHit::Scroll` to measure a real
-    /// `max_offset` from. `resolve_layout_node_state`'s `Scroll` arm
+    /// `max_offset` from. `resolve_layout_node`'s `Scroll` arm
     /// falls back to `f32::INFINITY` (not `0.0`) for that no-hit case,
     /// deferring the clamp to `paint_scroll`'s own measured-this-frame
     /// clamp instead of pre-emptively clamping a controlled 15.0 down
@@ -8449,17 +8011,13 @@ def render():
 
     /// `MouseDown`'s own `widget` field arrives `None` on the wire; once a
     /// frame has painted a `button` leaf, dispatching a `MouseDown` at that
-    /// button's painted position fills `widget` in with the button's id and
-    /// attaches a `"hit"` key naming the sub-region struck -- `button_body`
-    /// for a click anywhere on its body. Located via `find_bounds`, never a
+    /// button's painted position hit-tests to the button and is replaced
+    /// outright by the semantic `UiEvent::ButtonActivated` naming it, so the
+    /// handler sees the click-to-focus `FocusChanged` and that activation --
+    /// no raw `MouseDown` falls through. Located via `find_bounds`, never a
     /// hardcoded coordinate.
-    ///
-    /// The semantic `Form` / `ButtonClicked` dispatch the click also
-    /// produces is additive: it sits between the click-to-focus
-    /// `FocusChanged` and the raw `MouseDown`, and the raw event still
-    /// arrives with its `"hit"` dict intact.
     #[test]
-    fn mouse_down_over_a_painted_button_is_enriched_with_its_widget_id() {
+    fn mouse_down_over_a_painted_button_resolves_to_a_semantic_button_activated() {
         Python::attach(|py| {
             let locals = PyDict::new(py);
             py.run(
@@ -8518,9 +8076,9 @@ def handle(event):
             let received_list = received.cast::<PyList>().expect("received must be a list");
             assert_eq!(
                 received_list.len(),
-                3,
-                "the click must emit a FocusChanged (nothing was focused yet), the \
-                 semantic Form/ButtonClicked, and the MouseDown itself"
+                2,
+                "the click must emit a FocusChanged (nothing was focused yet) and the \
+                 semantic ButtonActivated that replaces the MouseDown"
             );
             let focus_dict = received_list
                 .get_item(0)
@@ -8534,59 +8092,25 @@ def handle(event):
                 .extract()
                 .expect("FocusChanged must carry the newly focused widget's id as a string");
             assert_eq!(focused, "btn:ok", "the clicked button must receive focus");
-            assert_eq!(
-                form_button_clicked_id(
-                    &received_list
-                        .get_item(1)
-                        .expect("second item")
-                        .cast_into::<PyDict>()
-                        .expect("event payload must be a dict")
-                ),
-                "btn:ok",
-                "the semantic Form/ButtonClicked must name the clicked button"
-            );
             let event_dict = received_list
-                .get_item(2)
-                .expect("third item")
+                .get_item(1)
+                .expect("second item")
                 .cast_into::<PyDict>()
                 .expect("event payload must be a dict");
-            let mouse_down = event_dict
-                .get_item("MouseDown")
-                .expect("dict lookup")
-                .expect("payload must carry a MouseDown key")
-                .cast_into::<PyDict>()
-                .expect("MouseDown payload must be a dict");
-            let widget: String = mouse_down
-                .get_item("widget")
-                .expect("dict lookup")
-                .expect("widget key must be present")
-                .extract()
-                .expect("widget must be a string once populated");
             assert_eq!(
-                widget, "btn:ok",
-                "the button's own id must be filled into widget"
+                button_activated_widget(&event_dict),
+                "btn:ok",
+                "the semantic ButtonActivated must name the clicked button"
             );
-            let hit = event_dict
-                .get_item("hit")
-                .expect("dict lookup")
-                .expect("hit key must be attached alongside the MouseDown key")
-                .cast_into::<PyDict>()
-                .expect("hit must be a dict");
-            let kind: String = hit
-                .get_item("kind")
-                .expect("dict lookup")
-                .expect("kind key must be present")
-                .extract()
-                .expect("kind must be a string");
-            assert_eq!(
-                kind, "button_body",
-                "a click on the body must report button_body"
+            assert!(
+                !event_dict.contains("MouseDown").expect("dict lookup"),
+                "the activation replaces the raw MouseDown rather than following it"
             );
         });
     }
 
     /// A `MouseDown` on a painted `button` leaf focuses it (see
-    /// `mouse_down_over_a_painted_button_is_enriched_with_its_widget_id`
+    /// `mouse_down_over_a_painted_button_resolves_to_a_semantic_button_activated`
     /// above), and the TUI host's generic focus-ring convention repaints a
     /// border around that leaf's own cell on every frame after. When the
     /// leaf's cell is taller than its one row of label (this app's bare
@@ -8649,7 +8173,7 @@ def handle(event):
 
     /// A `MouseMoved` landing on a painted button's bounds dispatches a
     /// hit-tested `MouseEntered` ahead of the raw move itself, each key
-    /// the handler sees carrying the button's own id and `button_body`
+    /// the handler sees carrying the button's own id and `widget_body`
     /// `hit` -- the real hover signal a Python-side toolbar/tree/details
     /// hover tooltip needs instead of re-deriving hit-testing from the raw
     /// position. A later move off the button dispatches the matching
@@ -8750,7 +8274,7 @@ def handle(event):
                 .expect("kind key must be present")
                 .extract()
                 .expect("kind must be a string");
-            assert_eq!(entered_hit_kind, "button_body");
+            assert_eq!(entered_hit_kind, "widget_body");
             assert!(
                 received
                     .get_item(1)
@@ -8796,9 +8320,9 @@ def handle(event):
     /// whole pane with no "miss" case, so it is pushed into the hit map
     /// *before* its children are painted, letting the child's own
     /// `PaintedHit` (pushed after, so checked first in reverse paint order)
-    /// win. Without that ordering the handler below would see `widget` set
-    /// to the split's own id and `hit.kind` of `split_first_pane` instead of
-    /// the button's.
+    /// win. Without that ordering the handler below would see a raw
+    /// `MouseDown` carrying the split's own id and a `split_first_pane`
+    /// `hit.kind` instead of the button's own `ButtonActivated`.
     #[test]
     fn mouse_down_over_a_button_nested_in_a_split_pane_resolves_to_the_button_not_the_pane() {
         Python::attach(|py| {
@@ -8868,9 +8392,9 @@ def handle(event):
             let received_list = received.cast::<PyList>().expect("received must be a list");
             assert_eq!(
                 received_list.len(),
-                3,
-                "the click must emit a FocusChanged (nothing was focused yet), the \
-                 semantic Form/ButtonClicked, and the MouseDown itself"
+                2,
+                "the click must emit a FocusChanged (nothing was focused yet) and the \
+                 semantic ButtonActivated that replaces the MouseDown"
             );
             let focus_dict = received_list
                 .get_item(0)
@@ -8884,233 +8408,26 @@ def handle(event):
                 .extract()
                 .expect("FocusChanged must carry the newly focused widget's id as a string");
             assert_eq!(focused, "btn:left", "the clicked button must receive focus");
-            assert_eq!(
-                form_button_clicked_id(
-                    &received_list
-                        .get_item(1)
-                        .expect("second item")
-                        .cast_into::<PyDict>()
-                        .expect("event payload must be a dict")
-                ),
-                "btn:left",
-                "the semantic Form/ButtonClicked must name the nested button"
-            );
-            let event_dict = received_list
-                .get_item(2)
-                .expect("third item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            let mouse_down = event_dict
-                .get_item("MouseDown")
-                .expect("dict lookup")
-                .expect("payload must carry a MouseDown key")
-                .cast_into::<PyDict>()
-                .expect("MouseDown payload must be a dict");
-            let widget: String = mouse_down
-                .get_item("widget")
-                .expect("dict lookup")
-                .expect("widget key must be present")
-                .extract()
-                .expect("widget must be a string once populated");
-            assert_eq!(
-                widget, "btn:left",
-                "the nested button's own id must win over the split's generic pane hit"
-            );
-            let hit = event_dict
-                .get_item("hit")
-                .expect("dict lookup")
-                .expect("hit key must be attached alongside the MouseDown key")
-                .cast_into::<PyDict>()
-                .expect("hit must be a dict");
-            let kind: String = hit
-                .get_item("kind")
-                .expect("dict lookup")
-                .expect("kind key must be present")
-                .extract()
-                .expect("kind must be a string");
-            assert_eq!(
-                kind, "button_body",
-                "the hit detail must resolve to the button, not split_first_pane"
-            );
-        });
-    }
-
-    /// A `tree` leaf nested in a `Split`'s `second` pane paints at a
-    /// non-zero origin, so its `PaintedHit::Tree` entry's `area` is offset
-    /// from `(0, 0)` and `hit_test_painted` must translate the click into
-    /// the tree's own LOCAL frame (`point - area.origin`) before consulting
-    /// `TreeViewLayout::hit_test`. A `MouseDown` landing on a non-first row
-    /// must be replaced outright by the semantic `UiEvent::Tree(RowClicked)`
-    /// it stands for, carrying that row's own `TreePath` — not row 0's, and
-    /// not left as a raw `MouseDown` with a `"hit"` dict.
-    #[test]
-    fn mouse_down_over_a_tree_row_nested_in_a_split_pane_emits_a_semantic_row_clicked_event() {
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            py.run(
-                c"
-received = []
-
-def render():
-    return {'split': {
-        'id': 'main-split',
-        'orientation': 'horizontal',
-        'ratio': 0.3,
-        'first': {'id': 'text:left', 'text_display': {
-            'id': 'text:left',
-            'lines': [{'spans': [{'text': 'LEFT', 'fg': None, 'bg': None}]}],
-        }},
-        'second': {'id': 'tree:main', 'tree': {
-            'id': 'tree:main',
-            'rows': [
-                {
-                    'path': [0],
-                    'indent': 0,
-                    'icon': None,
-                    'text': {'spans': [{'text': 'AlphaRow', 'fg': None, 'bg': None}]},
-                    'badge': None,
-                    'is_expanded': None,
-                },
-                {
-                    'path': [1],
-                    'indent': 0,
-                    'icon': None,
-                    'text': {'spans': [{'text': 'BetaRow', 'fg': None, 'bg': None}]},
-                    'badge': None,
-                    'is_expanded': None,
-                },
-            ],
-            'selection_mode': 'Single',
-            'selected_path': [0],
-            'scroll_offset': 0,
-            'has_focus': True,
-            'style': {
-                'indent': 2,
-                'show_chevrons': True,
-                'chevron_expanded': '▾',
-                'chevron_collapsed': '▸',
-                'row_height': 22,
-            },
-        }},
-    }}
-
-def handle(event):
-    received.append(event)
-",
-                Some(&locals),
-                Some(&locals),
-            )
-            .expect("python source must execute");
-            let render: Py<PyAny> = locals
-                .get_item("render")
-                .expect("dict lookup")
-                .expect("render must be defined")
-                .unbind();
-            let handle: Py<PyAny> = locals
-                .get_item("handle")
-                .expect("dict lookup")
-                .expect("handle must be defined")
-                .unbind();
-
-            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None)
-                .expect("valid dimensions");
-            assert!(
-                app.screen_contains("BetaRow")
-                    .expect("render must not raise"),
-                "the second row must be painted"
-            );
-            let bounds = app
-                .driver
-                .find_bounds("BetaRow")
-                .expect("second row's label must be on screen");
-            assert!(
-                bounds.x > 0.0,
-                "the tree pane must be offset from the screen origin (nested in a split's \
-                 second pane): bounds={bounds:?}"
-            );
-
-            let click = UiEvent::MouseDown {
-                widget: None,
-                button: MouseButton::Left,
-                position: Point::new(bounds.x + 0.5, bounds.y + 0.5),
-                modifiers: Modifiers::default(),
-            };
-            let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
-            let click_dict = click_any
-                .cast::<PyDict>()
-                .expect("MouseDown must pythonize to a dict");
-            app.push_event(click_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined");
-            let received_list = received.cast::<PyList>().expect("received must be a list");
-            assert_eq!(
-                received_list.len(),
-                2,
-                "the click must emit both a FocusChanged (nothing was focused yet) and the \
-                 semantic Tree event"
-            );
-            let focus_dict = received_list
-                .get_item(0)
-                .expect("first item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            let focused: String = focus_dict
-                .get_item("FocusChanged")
-                .expect("dict lookup")
-                .expect("the click must focus the tree before the click event itself")
-                .extract()
-                .expect("FocusChanged must carry the newly focused widget's id as a string");
-            assert_eq!(focused, "tree:main", "the clicked tree must receive focus");
             let event_dict = received_list
                 .get_item(1)
                 .expect("second item")
                 .cast_into::<PyDict>()
                 .expect("event payload must be a dict");
-            let tree_payload = event_dict
-                .get_item("Tree")
-                .expect("dict lookup")
-                .expect("a row click must dispatch a Tree key, not a raw MouseDown")
-                .cast_into::<PyTuple>()
-                .expect("Tree must pythonize to a (id, event) tuple");
-            assert_eq!(tree_payload.len(), 2, "Tree must carry (id, event)");
-            let widget: String = tree_payload
-                .get_item(0)
-                .expect("first element")
-                .extract()
-                .expect("the tree's own id must be a string");
-            assert_eq!(widget, "tree:main", "the widget id must be the tree's own");
-            let inner = tree_payload
-                .get_item(1)
-                .expect("second element")
-                .cast_into::<PyDict>()
-                .expect("the inner TreeEvent must pythonize to a dict");
-            let row_clicked = inner
-                .get_item("RowClicked")
-                .expect("dict lookup")
-                .expect("a row click must carry a RowClicked key")
-                .cast_into::<PyDict>()
-                .expect("RowClicked payload must be a dict");
-            let path: Vec<u16> = row_clicked
-                .get_item("path")
-                .expect("dict lookup")
-                .expect("path key must be present")
-                .extract()
-                .expect("path must be a list of ints");
             assert_eq!(
-                path,
-                vec![1],
-                "the clicked row's own path (the second row) must be reported, not row 0's"
+                button_activated_widget(&event_dict),
+                "btn:left",
+                "the nested button's own id must win over the split's generic pane hit"
+            );
+            assert!(
+                !event_dict.contains("MouseDown").expect("dict lookup"),
+                "the click must not fall through as a raw MouseDown on the split pane"
             );
         });
     }
 
     /// A `tabs` leaf nested in a `Split`'s `second` pane paints its strip at
-    /// a non-zero origin, exercising the same LOCAL-frame translation in
-    /// `hit_test_painted`'s `PaintedHit::TabBar` arm as the tree test above.
+    /// a non-zero origin, exercising the strip's own widget-local
+    /// translation the way the tree test above exercises the tree's.
     /// A `MouseDown` landing on a non-first tab must be replaced by the
     /// semantic `UiEvent::TabBar(TabActivated)` it stands for, carrying that
     /// tab's own index.
@@ -9345,13 +8662,24 @@ def handle(event):
             let received_list = received.cast::<PyList>().expect("received must be a list");
             assert_eq!(
                 received_list.len(),
-                1,
-                "a toolbar button click carries no leading FocusChanged -- only the bar's own \
-                 id (not the clicked button's) is a tab stop"
+                2,
+                "a click on the toolbar focuses the bar, then reports the toolbar event"
             );
-            let event_dict = received_list
+            let focus_dict = received_list
                 .get_item(0)
                 .expect("first item")
+                .cast_into::<PyDict>()
+                .expect("event payload must be a dict");
+            assert!(
+                focus_dict
+                    .get_item("FocusChanged")
+                    .expect("dict lookup")
+                    .is_some(),
+                "the click's first event is the bar taking focus"
+            );
+            let event_dict = received_list
+                .get_item(1)
+                .expect("second item")
                 .cast_into::<PyDict>()
                 .expect("event payload must be a dict");
             let toolbar_payload = event_dict
@@ -9404,13 +8732,13 @@ def handle(event):
         });
     }
 
-    /// Two `tree` leaves side by side in a `Row`: `Tab` cycles focus between
-    /// them (via core's shared `preprocess_event`/`FocusManager` pipeline,
-    /// driven by `PyAppLogic::tab_stops`), and a plain key then routes to
-    /// whichever leaf is focused as that leaf's own semantic
-    /// `Tree(KeyPressed)` event, not a raw global `KeyPressed`.
+    /// A toolbar `Group` with `exclusive: True` (a view-mode segmented
+    /// control): a click on its third child must be replaced by the
+    /// semantic `UiEvent::Toolbar(.., ToolbarEvent::GroupSelected)` it
+    /// stands for, carrying the group's own id and the clicked child's
+    /// id — not a plain `ButtonClicked`, since the group is exclusive.
     #[test]
-    fn tab_cycles_focus_between_two_leaves_and_a_key_routes_to_the_focused_one() {
+    fn mouse_down_over_an_exclusive_toolbar_group_child_emits_group_selected() {
         Python::attach(|py| {
             let locals = PyDict::new(py);
             py.run(
@@ -9418,21 +8746,32 @@ def handle(event):
 received = []
 
 def render():
-    def leaf(id, label):
-        return {'id': id, 'tree': {
-            'id': id,
-            'rows': [{
-                'path': [0], 'indent': 0, 'icon': None,
-                'text': {'spans': [{'text': label, 'fg': None, 'bg': None}]},
-                'badge': None, 'is_expanded': None,
-            }],
-            'selection_mode': 'Single', 'selected_path': None,
-            'style': {
-                'indent': 2, 'show_chevrons': True,
-                'chevron_expanded': 'v', 'chevron_collapsed': '>',
-            },
-        }}
-    return {'row': [leaf('tree:1', 'Alpha'), leaf('tree:2', 'Beta')]}
+    return {'id': 'toolbar:main', 'toolbar': {
+        'id': 'toolbar:main',
+        'buttons': [
+            {'Group': {
+                'id': 'view_switch',
+                'exclusive': True,
+                'items': [
+                    {'Action': {
+                        'id': 'icons', 'label': 'Icons', 'icon': None,
+                        'key_hint': None, 'enabled': True, 'is_active': True,
+                        'tooltip': '',
+                    }},
+                    {'Action': {
+                        'id': 'list', 'label': 'List', 'icon': None,
+                        'key_hint': None, 'enabled': True, 'is_active': False,
+                        'tooltip': '',
+                    }},
+                    {'Action': {
+                        'id': 'columns', 'label': 'Columns', 'icon': None,
+                        'key_hint': None, 'enabled': True, 'is_active': False,
+                        'tooltip': '',
+                    }},
+                ],
+            }},
+        ],
+    }}
 
 def handle(event):
     received.append(event)
@@ -9452,149 +8791,236 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 5, Some(handle), Some(render), false, None)
                 .expect("valid dimensions");
-            // Force the first render so `hit_map`/`tab_stops` are populated
-            // before any key is dispatched.
-            let screen = app.screen().expect("render must not raise");
-            assert!(screen.contains("Alpha"), "first leaf must be painted");
-            assert!(screen.contains("Beta"), "second leaf must be painted");
+            assert!(
+                app.screen_contains("Columns")
+                    .expect("render must not raise"),
+                "the third segment's label must be painted"
+            );
+            let bounds = app
+                .driver
+                .find_bounds("Columns")
+                .expect("the third segment's label must be on screen");
 
-            fn extract_received<'py>(locals: &Bound<'py, PyDict>) -> Bound<'py, PyList> {
-                locals
-                    .get_item("received")
-                    .expect("dict lookup")
-                    .expect("received must be defined")
-                    .cast_into::<PyList>()
-                    .expect("received must be a list")
-            }
-
-            fn focused_id(event_dict: &Bound<'_, PyDict>) -> Option<String> {
-                event_dict
-                    .get_item("FocusChanged")
-                    .expect("dict lookup")
-                    .and_then(|value| value.extract::<String>().ok())
-            }
-
-            fn tree_key_event(event_dict: &Bound<'_, PyDict>) -> (String, String) {
-                let payload = event_dict
-                    .get_item("Tree")
-                    .expect("dict lookup")
-                    .expect("a focused key must dispatch a Tree event, not a raw KeyPressed")
-                    .cast_into::<PyTuple>()
-                    .expect("Tree must pythonize to a (id, event) tuple");
-                let widget: String = payload
-                    .get_item(0)
-                    .expect("first element")
-                    .extract()
-                    .expect("the tree's own id must be a string");
-                let inner = payload
-                    .get_item(1)
-                    .expect("second element")
-                    .cast_into::<PyDict>()
-                    .expect("the inner TreeEvent must pythonize to a dict");
-                let key_payload = inner
-                    .get_item("KeyPressed")
-                    .expect("dict lookup")
-                    .expect("a key on a focused tree must carry a KeyPressed key")
-                    .cast_into::<PyDict>()
-                    .expect("KeyPressed payload must be a dict");
-                let key: String = key_payload
-                    .get_item("key")
-                    .expect("dict lookup")
-                    .expect("key field must be present")
-                    .extract()
-                    .expect("key must be a string");
-                (widget, key)
-            }
-
-            // First Tab: nothing focused yet, so focus lands on the first
-            // tab stop in paint order -- "tree:1".
-            app.driver.dispatch(UiEvent::KeyPressed {
-                key: Key::Named(NamedKey::Tab),
+            let click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(bounds.x + 0.5, bounds.y + 0.5),
                 modifiers: Modifiers::default(),
-                repeat: false,
-            });
-            let received_list = extract_received(&locals);
-            assert_eq!(received_list.len(), 1, "Tab must emit exactly one event");
-            let event_dict = received_list
+            };
+            let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
+            let click_dict = click_any
+                .cast::<PyDict>()
+                .expect("MouseDown must pythonize to a dict");
+            app.push_event(click_dict).expect("valid event shape");
+            app.step().expect("no handler/render error");
+
+            let received = locals
+                .get_item("received")
+                .expect("dict lookup")
+                .expect("received must be defined");
+            let received_list = received.cast::<PyList>().expect("received must be a list");
+            assert_eq!(
+                received_list.len(),
+                2,
+                "a click on the toolbar focuses the bar, then reports the toolbar event"
+            );
+            let focus_dict = received_list
                 .get_item(0)
                 .expect("first item")
                 .cast_into::<PyDict>()
                 .expect("event payload must be a dict");
-            assert_eq!(
-                focused_id(&event_dict),
-                Some("tree:1".to_string()),
-                "the first Tab must focus the first leaf in paint order"
-            );
-
-            // A plain key now routes to "tree:1", the focused leaf.
-            app.driver.dispatch(UiEvent::KeyPressed {
-                key: Key::Char('j'),
-                modifiers: Modifiers::default(),
-                repeat: false,
-            });
-            let received_list = extract_received(&locals);
-            assert_eq!(
-                received_list.len(),
-                2,
-                "the focus-scoped key must emit exactly one more event"
+            assert!(
+                focus_dict
+                    .get_item("FocusChanged")
+                    .expect("dict lookup")
+                    .is_some(),
+                "the click's first event is the bar taking focus"
             );
             let event_dict = received_list
                 .get_item(1)
                 .expect("second item")
                 .cast_into::<PyDict>()
                 .expect("event payload must be a dict");
-            assert_eq!(
-                tree_key_event(&event_dict),
-                ("tree:1".to_string(), "j".to_string()),
-                "the key must dispatch as the focused leaf's own semantic Tree(KeyPressed)"
-            );
-
-            // Second Tab: focus advances to the other leaf, "tree:2".
-            app.driver.dispatch(UiEvent::KeyPressed {
-                key: Key::Named(NamedKey::Tab),
-                modifiers: Modifiers::default(),
-                repeat: false,
-            });
-            let received_list = extract_received(&locals);
-            assert_eq!(
-                received_list.len(),
-                3,
-                "the second Tab must emit one more event"
-            );
-            let event_dict = received_list
-                .get_item(2)
-                .expect("third item")
+            let toolbar_payload = event_dict
+                .get_item("Toolbar")
+                .expect("dict lookup")
+                .expect("a group click must dispatch a Toolbar key, not a raw MouseDown")
+                .cast_into::<PyTuple>()
+                .expect("Toolbar must pythonize to a (id, event) tuple");
+            let inner = toolbar_payload
+                .get_item(1)
+                .expect("second element")
                 .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            assert_eq!(
-                focused_id(&event_dict),
-                Some("tree:2".to_string()),
-                "the second Tab must move focus to the other leaf"
-            );
-
-            // A plain key now routes to "tree:2", the newly focused leaf.
-            app.driver.dispatch(UiEvent::KeyPressed {
-                key: Key::Char('k'),
-                modifiers: Modifiers::default(),
-                repeat: false,
-            });
-            let received_list = extract_received(&locals);
-            assert_eq!(
-                received_list.len(),
-                4,
-                "the focus-scoped key must emit exactly one more event"
-            );
-            let event_dict = received_list
-                .get_item(3)
-                .expect("fourth item")
+                .expect("the inner ToolbarEvent must pythonize to a dict");
+            let selected = inner
+                .get_item("GroupSelected")
+                .expect("dict lookup")
+                .expect(
+                    "an exclusive group's child click must carry a GroupSelected key, \
+                         not ButtonClicked",
+                )
                 .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
+                .expect("GroupSelected payload must be a dict");
+            let group_id: String = selected
+                .get_item("group")
+                .expect("dict lookup")
+                .expect("group key must be present")
+                .extract()
+                .expect("group must be a string");
             assert_eq!(
-                tree_key_event(&event_dict),
-                ("tree:2".to_string(), "k".to_string()),
-                "the key must dispatch as the newly focused leaf's own semantic Tree(KeyPressed)"
+                group_id, "view_switch",
+                "the owning group's own id must be reported"
+            );
+            let child_id: String = selected
+                .get_item("id")
+                .expect("dict lookup")
+                .expect("id key must be present")
+                .extract()
+                .expect("id must be a string");
+            assert_eq!(
+                child_id, "columns",
+                "the clicked child's own id must be reported"
+            );
+        });
+    }
+
+    /// A standalone `toolbar` leaf with `'overflow': 'Wrap'` and two buttons
+    /// too wide to share one row: the second button must flow onto the
+    /// bar's second line (a greater `y`) instead of clipping off-screen —
+    /// proving the dict/object `"overflow"` key set by a Python render
+    /// callback actually reaches the toolbar's painted layout, not just
+    /// the Clip-only default.
+    #[test]
+    fn toolbar_wrap_overflow_flows_the_second_button_onto_a_new_row() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"
+def render():
+    return {'id': 'toolbar:main', 'toolbar': {
+        'id': 'toolbar:main',
+        'overflow': 'Wrap',
+        'buttons': [
+            {'Action': {
+                'id': 'alpha', 'label': 'Alpha', 'icon': None,
+                'key_hint': None, 'enabled': True, 'is_active': False,
+                'tooltip': '',
+            }},
+            {'Action': {
+                'id': 'beta', 'label': 'Beta', 'icon': None,
+                'key_hint': None, 'enabled': True, 'is_active': False,
+                'tooltip': '',
+            }},
+        ],
+    }}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+
+            // `[ Alpha ]` is 9 cells, `[ Beta ]` is 8 -- 10 cells of width
+            // fits exactly one, so Clip would drop `Beta` entirely while
+            // Wrap must place it on row 2.
+            let mut app =
+                QuiApp::new(10, 5, None, Some(render), false, None).expect("valid dimensions");
+            assert!(
+                app.screen_contains("Alpha").expect("render must not raise"),
+                "the first button must stay on row 1"
+            );
+            assert!(
+                app.screen_contains("Beta").expect("render must not raise"),
+                "Wrap must still paint the second button somewhere on screen"
+            );
+            let alpha_bounds = app
+                .driver
+                .find_bounds("Alpha")
+                .expect("Alpha must be on screen");
+            let beta_bounds = app
+                .driver
+                .find_bounds("Beta")
+                .expect("Beta must be on screen");
+            assert_eq!(alpha_bounds.y, 0.0, "the first button stays on row 1");
+            assert!(
+                beta_bounds.y > alpha_bounds.y,
+                "Wrap must flow the second button onto a later row (y={}), not clip it off \
+                 row 1 (y={})",
+                beta_bounds.y,
+                alpha_bounds.y
+            );
+        });
+    }
+
+    /// A standalone `toolbar` leaf with `'overflow': 'Menu'` and an
+    /// `'overflow_priorities'` entry giving the *leading* button the lower
+    /// priority: that button (not the trailing one `ToolbarOverflow::Menu`'s
+    /// own tie-break would otherwise drop) must be the one replaced by the
+    /// trailing `»` affordance -- proving the dict/object
+    /// `"overflow_priorities"` list actually reaches
+    /// `quadraui::ToolbarOverflowPriorities`, not just `"overflow"` alone.
+    #[test]
+    fn toolbar_menu_overflow_priorities_override_the_default_drop_order() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"
+def render():
+    return {'id': 'toolbar:main', 'toolbar': {
+        'id': 'toolbar:main',
+        'overflow': 'Menu',
+        'overflow_priorities': [{'id': 'keep', 'priority': -1}],
+        'buttons': [
+            {'Action': {
+                'id': 'keep', 'label': 'Keep', 'icon': None,
+                'key_hint': None, 'enabled': True, 'is_active': False,
+                'tooltip': '',
+            }},
+            {'Action': {
+                'id': 'drop', 'label': 'Drop', 'icon': None,
+                'key_hint': None, 'enabled': True, 'is_active': False,
+                'tooltip': '',
+            }},
+        ],
+    }}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+
+            // `[ Keep ]` and `[ Drop ]` are both 8 cells; the trailing `[ » ]`
+            // affordance is 5. A 14-wide bar has room for the affordance
+            // plus exactly one of the two buttons (14 - 5 = 9 >= 8). With no
+            // priority override `ToolbarOverflow::Menu`'s own tie-break
+            // drops the trailing-most button ("Drop") first; registering
+            // "keep" at priority -1 (lower than "drop"'s default 0) must
+            // flip that, dropping "Keep" instead.
+            let mut app =
+                QuiApp::new(14, 3, None, Some(render), false, None).expect("valid dimensions");
+            assert!(
+                app.screen_contains("Drop").expect("render must not raise"),
+                "the lower-priority \"keep\" button must be dropped, leaving \"Drop\" painted"
+            );
+            assert!(
+                !app.screen_contains("Keep").expect("render must not raise"),
+                "overflow_priorities must override the default trailing-drops-first order"
+            );
+            assert!(
+                app.screen_contains("\u{bb}")
+                    .expect("render must not raise"),
+                "a dropped item must leave the trailing \u{bb} affordance painted"
             );
         });
     }
@@ -9662,7 +9088,7 @@ def handle(event):
                 "the first (branch) row must be painted"
             );
             // The row's own label starts two cells past the chevron glyph +
-            // gap (`draw_tree` leaves `col == 2` once the chevron block is
+            // gap (`TreeView`'s paint leaves `col == 2` once the chevron block is
             // painted), so a click 1.5 cells to the left of the label lands
             // inside the chevron's own hit region without assuming the
             // tree's `area.x` is any particular value.
@@ -9997,6 +9423,7 @@ def handle(event):
 
             let click = UiEvent::DoubleClick {
                 widget: None,
+                button: quadraui::MouseButton::Left,
                 position: Point::new(bounds.x + 0.5, bounds.y + 0.5),
             };
             let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
@@ -10074,201 +9501,6 @@ def handle(event):
         });
     }
 
-    /// Clicking an item in a `list` leaf must both focus that leaf (emitting
-    /// `FocusChanged`, via `PyAppLogic::handle`'s click-to-focus step) and
-    /// dispatch the semantic `List(SelectionChanged)` the click stands for.
-    /// A plain key dispatched afterwards must then route to that same,
-    /// now-focused leaf as its own `List(KeyPressed)` -- proving
-    /// click-to-focus actually redirects subsequent key routing, not just
-    /// that a `FocusChanged` event fired once.
-    #[test]
-    fn mouse_down_over_a_list_item_focuses_it_and_a_later_key_routes_to_it() {
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            py.run(
-                c"
-received = []
-
-def render():
-    def leaf(id, labels):
-        return {'id': id, 'list': {
-            'id': id,
-            'items': [
-                {'text': {'spans': [{'text': label, 'fg': None, 'bg': None}]}}
-                for label in labels
-            ],
-            'selected_idx': 0,
-        }}
-    return {'row': [leaf('list:1', ['Alpha1', 'Alpha2']), leaf('list:2', ['Beta1', 'Beta2'])]}
-
-def handle(event):
-    received.append(event)
-",
-                Some(&locals),
-                Some(&locals),
-            )
-            .expect("python source must execute");
-            let render: Py<PyAny> = locals
-                .get_item("render")
-                .expect("dict lookup")
-                .expect("render must be defined")
-                .unbind();
-            let handle: Py<PyAny> = locals
-                .get_item("handle")
-                .expect("dict lookup")
-                .expect("handle must be defined")
-                .unbind();
-
-            let mut app = QuiApp::new(40, 20, Some(handle), Some(render), false, None)
-                .expect("valid dimensions");
-            assert!(
-                app.screen_contains("Beta1").expect("render must not raise"),
-                "the second leaf's first item must be painted"
-            );
-            let bounds = app
-                .driver
-                .find_bounds("Beta1")
-                .expect("second leaf's first item must be on screen");
-
-            let click = UiEvent::MouseDown {
-                widget: None,
-                button: MouseButton::Left,
-                position: Point::new(bounds.x + 0.5, bounds.y + 0.5),
-                modifiers: Modifiers::default(),
-            };
-            let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
-            let click_dict = click_any
-                .cast::<PyDict>()
-                .expect("MouseDown must pythonize to a dict");
-            app.push_event(click_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined");
-            let received_list = received.cast::<PyList>().expect("received must be a list");
-            assert_eq!(
-                received_list.len(),
-                2,
-                "the click must emit both a FocusChanged and the semantic List event"
-            );
-
-            let focus_dict = received_list
-                .get_item(0)
-                .expect("first item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            let focused: String = focus_dict
-                .get_item("FocusChanged")
-                .expect("dict lookup")
-                .expect("the click must focus the clicked leaf before the click event itself")
-                .extract()
-                .expect("FocusChanged must carry the newly focused widget's id as a string");
-            assert_eq!(
-                focused, "list:2",
-                "the clicked leaf, not the other one, must receive focus"
-            );
-
-            let click_event_dict = received_list
-                .get_item(1)
-                .expect("second item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            let list_payload = click_event_dict
-                .get_item("List")
-                .expect("dict lookup")
-                .expect("an item click must dispatch a List key, not a raw MouseDown")
-                .cast_into::<PyTuple>()
-                .expect("List must pythonize to a (id, event) tuple");
-            let widget: String = list_payload
-                .get_item(0)
-                .expect("first element")
-                .extract()
-                .expect("the list's own id must be a string");
-            assert_eq!(
-                widget, "list:2",
-                "the widget id must be the clicked leaf's own"
-            );
-            let inner = list_payload
-                .get_item(1)
-                .expect("second element")
-                .cast_into::<PyDict>()
-                .expect("the inner ListViewEvent must pythonize to a dict");
-            let changed = inner
-                .get_item("SelectionChanged")
-                .expect("dict lookup")
-                .expect("an item click must carry a SelectionChanged key")
-                .cast_into::<PyDict>()
-                .expect("SelectionChanged payload must be a dict");
-            let idx: usize = changed
-                .get_item("idx")
-                .expect("dict lookup")
-                .expect("idx key must be present")
-                .extract()
-                .expect("idx must be an int");
-            assert_eq!(idx, 0, "the clicked item's own index must be reported");
-
-            // A plain key now routes to "list:2" -- the leaf the click just
-            // focused -- as that leaf's own semantic List(KeyPressed), not
-            // "list:1" and not a raw global KeyPressed.
-            app.driver.dispatch(UiEvent::KeyPressed {
-                key: Key::Named(NamedKey::Down),
-                modifiers: Modifiers::default(),
-                repeat: false,
-            });
-            let received_list = received
-                .cast::<PyList>()
-                .expect("received must still be a list");
-            assert_eq!(
-                received_list.len(),
-                3,
-                "the focus-scoped key must emit exactly one more event"
-            );
-            let key_event_dict = received_list
-                .get_item(2)
-                .expect("third item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            let key_payload = key_event_dict
-                .get_item("List")
-                .expect("dict lookup")
-                .expect("the key must dispatch as the focused leaf's own semantic List key")
-                .cast_into::<PyTuple>()
-                .expect("List must pythonize to a (id, event) tuple");
-            let key_widget: String = key_payload
-                .get_item(0)
-                .expect("first element")
-                .extract()
-                .expect("the list's own id must be a string");
-            assert_eq!(
-                key_widget, "list:2",
-                "the key must route to the leaf the click focused, not the other leaf"
-            );
-            let key_inner = key_payload
-                .get_item(1)
-                .expect("second element")
-                .cast_into::<PyDict>()
-                .expect("the inner ListViewEvent must pythonize to a dict");
-            let key_pressed = key_inner
-                .get_item("KeyPressed")
-                .expect("dict lookup")
-                .expect("the key must carry a KeyPressed key")
-                .cast_into::<PyDict>()
-                .expect("KeyPressed payload must be a dict");
-            let key: String = key_pressed
-                .get_item("key")
-                .expect("dict lookup")
-                .expect("key field must be present")
-                .extract()
-                .expect("key must be a string");
-            assert_eq!(
-                key, "Down",
-                "the raw key must be mapped to its focus-string name"
-            );
-        });
-    }
-
     /// Double-clicking a list item must emit the distinct
     /// `ListViewEvent::ItemDoubleClicked`, not `SelectionChanged` -- the
     /// "open" event an app should listen for instead of treating every
@@ -10322,6 +9554,7 @@ def handle(event):
 
             let click = UiEvent::DoubleClick {
                 widget: None,
+                button: quadraui::MouseButton::Left,
                 position: Point::new(bounds.x + 0.5, bounds.y + 0.5),
             };
             let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
@@ -10503,15 +9736,13 @@ def handle(event):
         });
     }
 
-    /// A Ctrl-click on a list item is a multi-select gesture
-    /// `ListViewEvent::SelectionChanged` can't represent (it carries no
-    /// modifiers), so `semantic_event_for_hit` leaves it unmapped: the raw
-    /// `MouseDown` reaches Python with its own `modifiers` and its `"hit"`
-    /// dict still attached, letting the handler compute the selection
-    /// itself. Click-to-focus still runs ahead of it, the same as a plain
-    /// click.
+    /// A Ctrl-click on a list item is a multi-select gesture: the shared
+    /// selection core turns it into `ListViewEvent::SelectionSet` with the
+    /// clicked item added to the selection, so Python receives the
+    /// selection rather than a raw `MouseDown` to work it out from.
+    /// Click-to-focus still runs ahead of it, the same as a plain click.
     #[test]
-    fn ctrl_click_over_a_list_item_leaves_the_raw_mouse_down_and_hit_attached() {
+    fn ctrl_click_over_a_list_item_reports_the_grown_selection() {
         Python::attach(|py| {
             let locals = PyDict::new(py);
             py.run(
@@ -10581,534 +9812,44 @@ def handle(event):
             assert_eq!(
                 received_list.len(),
                 2,
-                "the click must still emit a FocusChanged ahead of the raw MouseDown"
+                "the click must still emit a FocusChanged ahead of the List event"
             );
 
-            let click_event_dict = received_list
-                .get_item(1)
-                .expect("second item")
+            let event = received_list.get_item(1).expect("second item");
+            let list: (String, Py<PyAny>) = event
                 .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            let mouse_down = click_event_dict
-                .get_item("MouseDown")
+                .expect("event payload must be a dict")
+                .get_item("List")
                 .expect("dict lookup")
-                .expect("a Ctrl-click must dispatch the raw MouseDown, not a List key")
-                .cast_into::<PyDict>()
-                .expect("MouseDown payload must be a dict");
-            let widget: String = mouse_down
-                .get_item("widget")
-                .expect("dict lookup")
-                .expect("widget key must be present")
+                .unwrap_or_else(|| {
+                    panic!("a Ctrl-click must report a List event, got {received_list:?}")
+                })
                 .extract()
-                .expect("widget must be the clicked list's own id");
-            assert_eq!(widget, "list:main");
-            let modifiers = mouse_down
-                .get_item("modifiers")
+                .expect("List payload must be (id, event)");
+            assert_eq!(list.0, "list:main");
+            let inner = list
+                .1
+                .bind(py)
+                .cast::<PyDict>()
+                .expect("ListViewEvent must be a dict")
+                .clone();
+            let indices: Vec<usize> = inner
+                .get_item("SelectionSet")
                 .expect("dict lookup")
-                .expect("modifiers key must be present")
-                .cast_into::<PyDict>()
-                .expect("modifiers payload must be a dict");
-            let ctrl: bool = modifiers
-                .get_item("ctrl")
-                .expect("dict lookup")
-                .expect("ctrl key must be present")
+                .unwrap_or_else(|| panic!("a Ctrl-click must report SelectionSet, got {inner:?}"))
+                .get_item("indices")
+                .expect("indices key must be present")
                 .extract()
-                .expect("ctrl must be a bool");
-            assert!(
-                ctrl,
-                "the Ctrl modifier must survive onto the raw MouseDown"
-            );
-            let hit = click_event_dict
-                .get_item("hit")
-                .expect("dict lookup")
-                .expect("the hit dict must still be attached since no semantic event replaced it")
-                .cast_into::<PyDict>()
-                .expect("hit payload must be a dict");
-            let index: usize = hit
-                .get_item("index")
-                .expect("dict lookup")
-                .expect("index key must be present")
-                .extract()
-                .expect("index must be an int");
-            assert_eq!(index, 1, "the clicked item's own index must be reported");
+                .expect("indices must be a list of ints");
+            assert_eq!(indices, vec![0, 1], "Ctrl adds Beta to the selected Alpha");
         });
     }
 
-    /// Builds a 30-row tree (`QuiApp::new(40, 10, ...)` can't fit all of
-    /// them in its viewport, so a scrollbar is always painted) whose
-    /// `handle` tracks the live `scroll_offset` in a Python global so a
-    /// later `render()` reflects whatever `ScrollOffsetChanged` the drag
-    /// produced. Returns `(app, received-list accessor via `locals`)`.
-    fn tree_with_scrollbar_app(py: Python<'_>, locals: &Bound<'_, PyDict>) -> QuiApp {
-        py.run(
-            c"
-received = []
-scroll = 0
-
-def render():
-    rows = []
-    for i in range(30):
-        rows.append({
-            'path': [i], 'indent': 0, 'icon': None,
-            'text': {'spans': [{'text': 'Row%02d' % i, 'fg': None, 'bg': None}]},
-            'badge': None, 'is_expanded': None,
-        })
-    return {'tree': {
-        'id': 'tree:main',
-        'rows': rows,
-        'selection_mode': 'Single', 'selected_path': [0],
-        'scroll_offset': scroll, 'has_focus': True,
-        'style': {
-            'indent': 2, 'show_chevrons': True,
-            'chevron_expanded': '▾', 'chevron_collapsed': '▸',
-            'row_height': 22,
-        },
-    }}
-
-def handle(event):
-    global scroll
-    received.append(event)
-    if isinstance(event, dict) and 'ScrollOffsetChanged' in event:
-        scroll = event['ScrollOffsetChanged']['new_offset']
-",
-            Some(locals),
-            Some(locals),
-        )
-        .expect("python source must execute");
-        let render: Py<PyAny> = locals
-            .get_item("render")
-            .expect("dict lookup")
-            .expect("render must be defined")
-            .unbind();
-        let handle: Py<PyAny> = locals
-            .get_item("handle")
-            .expect("dict lookup")
-            .expect("handle must be defined")
-            .unbind();
-        QuiApp::new(40, 10, Some(handle), Some(render), false, None).expect("valid dimensions")
-    }
-
-    /// Reads back the real painted `(Scrollbar, total_rows, viewport_rows,
-    /// scroll_offset)` for `tree:main`, forcing the first render first
-    /// (`QuiApp::new` leaves `hit_map` empty until something actually
-    /// paints) and asserting that 30 rows in a 10-row viewport really did
-    /// paint a scrollbar.
-    fn painted_tree_scrollbar_state(app: &mut QuiApp) -> (Scrollbar, usize, usize, usize) {
-        assert!(
-            app.screen_contains("Row00").expect("render must not raise"),
-            "the top row must be painted before any scroll"
-        );
-        let hit_map = app.driver.app().engine.hit_map();
-        tree_scroll_state(&hit_map, WidgetId::new("tree:main"))
-            .expect("a 30-row tree in a 10-row viewport must paint a scrollbar")
-    }
-
-    /// Dragging a tree's scrollbar thumb must move the painted window by
-    /// translating the drag's absolute motion through
-    /// [`ThumbDrag::offset_at`] into a semantic `ScrollOffsetChanged`,
-    /// mirroring `compose::TreeController`'s own thumb-drag handling. The
-    /// initial press only arms the drag — the raw `MouseDown` still
-    /// reaches Python (the thumb-press arm never replaces `event`, it only
-    /// strips the `"hit"` payload) — and the window only actually moves
-    /// once the drag-translated `MouseMoved` lands.
-    #[test]
-    fn dragging_a_tree_scrollbar_thumb_moves_the_painted_window() {
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            let mut app = tree_with_scrollbar_app(py, &locals);
-            let (scrollbar, total_rows, viewport_rows, scroll_offset) =
-                painted_tree_scrollbar_state(&mut app);
-            assert_eq!(total_rows, 30);
-            assert_eq!(scroll_offset, 0);
-            let max_offset = total_rows.saturating_sub(viewport_rows);
-            assert!(
-                max_offset > 0,
-                "the tree must actually overflow its viewport"
-            );
-
-            let track = scrollbar.track;
-            let thumb_center_y = track.y + scrollbar.thumb_start + scrollbar.thumb_len / 2.0;
-            let press_x = track.x + track.width / 2.0;
-
-            let press = UiEvent::MouseDown {
-                widget: None,
-                button: MouseButton::Left,
-                position: Point::new(press_x, thumb_center_y),
-                modifiers: Modifiers::default(),
-            };
-            let press_any = pythonize::pythonize(py, &press).expect("UiEvent must pythonize");
-            let press_dict = press_any
-                .cast::<PyDict>()
-                .expect("MouseDown must pythonize to a dict");
-            app.push_event(press_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received_list = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined")
-                .cast_into::<PyList>()
-                .expect("received must be a list");
-            assert_eq!(
-                received_list.len(),
-                2,
-                "the first click must emit FocusChanged plus the raw MouseDown — the \
-                 thumb-press arm only arms the drag, it never replaces the event"
-            );
-            let raw_down = received_list
-                .get_item(1)
-                .expect("second item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            assert!(
-                raw_down
-                    .get_item("MouseDown")
-                    .expect("dict lookup")
-                    .is_some(),
-                "a thumb press must still dispatch the raw MouseDown, not a semantic substitute"
-            );
-            assert!(
-                raw_down.get_item("hit").expect("dict lookup").is_none(),
-                "the thumb-press arm strips the hit payload even though it keeps the raw event"
-            );
-
-            let travel = scrollbar.travel();
-            let target_y = thumb_center_y + travel;
-            let drag = ThumbDrag::begin(
-                thumb_center_y,
-                scroll_offset as f32,
-                travel,
-                max_offset as f32,
-            );
-            let expected_offset = drag
-                .offset_at(target_y)
-                .expect("travel and max_offset are both positive")
-                .round() as usize;
-            assert_eq!(
-                expected_offset, max_offset,
-                "dragging the full travel distance must reach the last valid offset"
-            );
-
-            let drag_move = UiEvent::MouseMoved {
-                position: Point::new(press_x, target_y),
-                buttons: ButtonMask::default(),
-            };
-            let move_any = pythonize::pythonize(py, &drag_move).expect("UiEvent must pythonize");
-            let move_dict = move_any
-                .cast::<PyDict>()
-                .expect("MouseMoved must pythonize to a dict");
-            app.push_event(move_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received_list = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined")
-                .cast_into::<PyList>()
-                .expect("received must be a list");
-            assert_eq!(
-                received_list.len(),
-                3,
-                "the drag-translated MouseMoved must emit exactly one new event"
-            );
-            let scroll_event = received_list
-                .get_item(2)
-                .expect("third item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            assert!(
-                scroll_event.get_item("hit").expect("dict lookup").is_none(),
-                "a drag-translated ScrollOffsetChanged never carries a hit payload"
-            );
-            let payload = scroll_event
-                .get_item("ScrollOffsetChanged")
-                .expect("dict lookup")
-                .expect(
-                    "the drag-translated MouseMoved must dispatch a semantic ScrollOffsetChanged",
-                )
-                .cast_into::<PyDict>()
-                .expect("ScrollOffsetChanged payload must be a dict");
-            let new_offset: usize = payload
-                .get_item("new_offset")
-                .expect("dict lookup")
-                .expect("new_offset key must be present")
-                .extract()
-                .expect("new_offset must be an int");
-            assert_eq!(
-                new_offset, expected_offset,
-                "the reported offset must match ThumbDrag's own math"
-            );
-
-            assert!(
-                !app.screen_contains("Row00").expect("render must not raise"),
-                "the drag must have scrolled the top row out of view"
-            );
-            // The drag's own MouseDown focuses the tree, so the focus ring
-            // now overlays the band's top and bottom rows with border
-            // glyphs; check a row strictly inside the new window instead of
-            // `new_offset` itself.
-            let expected_row = format!("Row{:02}", new_offset + 1);
-            assert!(
-                app.screen_contains(&expected_row)
-                    .expect("render must not raise"),
-                "a row from the new scroll offset's window must be painted"
-            );
-        });
-    }
-
-    /// Clicking the scrollbar track below the thumb must page the tree
-    /// forward by one viewport — `click_scrollbar`'s `PressZone::After` arm
-    /// — replacing the raw `MouseDown` outright with a semantic
-    /// `ScrollOffsetChanged` (never dispatching the raw click, never
-    /// attaching a `"hit"` payload), so the painted window actually moves.
-    #[test]
-    fn clicking_the_tree_scrollbar_track_pages_the_painted_window() {
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            let mut app = tree_with_scrollbar_app(py, &locals);
-            let (scrollbar, total_rows, viewport_rows, scroll_offset) =
-                painted_tree_scrollbar_state(&mut app);
-            assert_eq!(scroll_offset, 0);
-            let max_offset = total_rows.saturating_sub(viewport_rows);
-            assert!(
-                max_offset > 0,
-                "the tree must actually overflow its viewport"
-            );
-
-            let track = scrollbar.track;
-            // Just past the thumb's own bottom edge, strictly inside the
-            // track so `Rect::contains`'s half-open bound doesn't miss it.
-            let after_y = (track.y + scrollbar.thumb_start + scrollbar.thumb_len + 0.5)
-                .min(track.y + track.height - 0.5);
-            let press_x = track.x + track.width / 2.0;
-
-            let click = UiEvent::MouseDown {
-                widget: None,
-                button: MouseButton::Left,
-                position: Point::new(press_x, after_y),
-                modifiers: Modifiers::default(),
-            };
-            let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
-            let click_dict = click_any
-                .cast::<PyDict>()
-                .expect("MouseDown must pythonize to a dict");
-            app.push_event(click_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received_list = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined")
-                .cast_into::<PyList>()
-                .expect("received must be a list");
-            assert_eq!(
-                received_list.len(),
-                2,
-                "a track click must emit FocusChanged plus the semantic ScrollOffsetChanged, \
-                 never the raw MouseDown"
-            );
-            let scroll_event = received_list
-                .get_item(1)
-                .expect("second item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            assert!(
-                scroll_event
-                    .get_item("MouseDown")
-                    .expect("dict lookup")
-                    .is_none(),
-                "a track click must never dispatch the raw MouseDown"
-            );
-            assert!(
-                scroll_event.get_item("hit").expect("dict lookup").is_none(),
-                "a track-click ScrollOffsetChanged never carries a hit payload"
-            );
-            let payload = scroll_event
-                .get_item("ScrollOffsetChanged")
-                .expect("dict lookup")
-                .expect("a track click must dispatch a semantic ScrollOffsetChanged")
-                .cast_into::<PyDict>()
-                .expect("ScrollOffsetChanged payload must be a dict");
-            let new_offset: usize = payload
-                .get_item("new_offset")
-                .expect("dict lookup")
-                .expect("new_offset key must be present")
-                .extract()
-                .expect("new_offset must be an int");
-            let expected_offset = scroll_by_clamped(0, viewport_rows as isize, max_offset);
-            assert_eq!(
-                new_offset, expected_offset,
-                "a track-after click must page forward by exactly one viewport"
-            );
-            assert!(
-                expected_offset > 0,
-                "paging forward must actually move the offset"
-            );
-
-            // The click's own MouseDown focuses the tree, so the focus ring
-            // now overlays the band's top and bottom rows with border
-            // glyphs; check a row strictly inside the new window instead of
-            // `new_offset` itself.
-            let expected_row = format!("Row{:02}", new_offset + 1);
-            assert!(
-                app.screen_contains(&expected_row)
-                    .expect("render must not raise"),
-                "a row from the page-click's new scroll offset window must be painted"
-            );
-        });
-    }
-
-    /// A wheel notch landing anywhere over the tree — rows, chevrons, or
-    /// the scrollbar itself — must translate straight into a semantic
-    /// `ScrollOffsetChanged` via `wheel_row_delta` + `scroll_by_clamped`,
-    /// replacing the raw `Scroll` outright rather than dispatching both.
-    #[test]
-    fn wheel_over_the_tree_scrolls_the_painted_window() {
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            let mut app = tree_with_scrollbar_app(py, &locals);
-            let (_, total_rows, viewport_rows, scroll_offset) =
-                painted_tree_scrollbar_state(&mut app);
-            assert_eq!(scroll_offset, 0);
-            let max_offset = total_rows.saturating_sub(viewport_rows);
-            assert!(
-                max_offset > 0,
-                "the tree must actually overflow its viewport"
-            );
-
-            let bounds = app
-                .driver
-                .find_bounds("Row00")
-                .expect("the top row's label must be on screen");
-            let wheel = UiEvent::Scroll {
-                widget: None,
-                delta: ScrollDelta::new(0.0, -3.0),
-                position: Point::new(bounds.x + 0.5, bounds.y + 0.5),
-            };
-            let wheel_any = pythonize::pythonize(py, &wheel).expect("UiEvent must pythonize");
-            let wheel_dict = wheel_any
-                .cast::<PyDict>()
-                .expect("Scroll must pythonize to a dict");
-            app.push_event(wheel_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received_list = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined")
-                .cast_into::<PyList>()
-                .expect("received must be a list");
-            assert_eq!(
-                received_list.len(),
-                1,
-                "a wheel notch over the tree must dispatch exactly one event — no FocusChanged \
-                 (a wheel notch doesn't move focus) and no raw Scroll alongside it"
-            );
-            let scroll_event = received_list
-                .get_item(0)
-                .expect("first item")
-                .cast_into::<PyDict>()
-                .expect("event payload must be a dict");
-            assert!(
-                scroll_event
-                    .get_item("Scroll")
-                    .expect("dict lookup")
-                    .is_none(),
-                "the raw Scroll must never reach Python once it's translated"
-            );
-            let payload = scroll_event
-                .get_item("ScrollOffsetChanged")
-                .expect("dict lookup")
-                .expect("a wheel notch over the tree must dispatch a semantic ScrollOffsetChanged")
-                .cast_into::<PyDict>()
-                .expect("ScrollOffsetChanged payload must be a dict");
-            let new_offset: usize = payload
-                .get_item("new_offset")
-                .expect("dict lookup")
-                .expect("new_offset key must be present")
-                .extract()
-                .expect("new_offset must be an int");
-            let rows = wheel_row_delta(-3.0, 1.0);
-            let expected_offset = scroll_by_clamped(0, rows, max_offset);
-            assert_eq!(
-                new_offset, expected_offset,
-                "the reported offset must match wheel_row_delta + scroll_by_clamped"
-            );
-            assert!(
-                expected_offset > 0,
-                "the wheel notch must actually move the offset"
-            );
-
-            let expected_row = format!("Row{:02}", new_offset);
-            assert!(
-                app.screen_contains(&expected_row)
-                    .expect("render must not raise"),
-                "the wheel notch must scroll the row now at the new offset into view"
-            );
-        });
-    }
-
-    /// A click landing in the scrollbar's own gutter — track or thumb —
-    /// must never fall through to tree-row selection: `hit_test_painted`
-    /// resolves a scrollbar hit to a `TreeScrollbarThumb`/
-    /// `TreeScrollbarTrackBefore`/`TreeScrollbarTrackAfter` detail, and
-    /// `handle` never routes any of those through `semantic_event_for_hit`
-    /// (the row-selection path), so no `Tree` event is ever dispatched for
-    /// a gutter click.
-    #[test]
-    fn a_click_in_the_tree_scrollbar_gutter_does_not_select_a_row() {
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            let mut app = tree_with_scrollbar_app(py, &locals);
-            let (scrollbar, total_rows, viewport_rows, _) = painted_tree_scrollbar_state(&mut app);
-            let max_offset = total_rows.saturating_sub(viewport_rows);
-            assert!(
-                max_offset > 0,
-                "the tree must actually overflow its viewport"
-            );
-
-            let track = scrollbar.track;
-            let thumb_center_y = track.y + scrollbar.thumb_start + scrollbar.thumb_len / 2.0;
-            let press_x = track.x + track.width / 2.0;
-
-            let click = UiEvent::MouseDown {
-                widget: None,
-                button: MouseButton::Left,
-                position: Point::new(press_x, thumb_center_y),
-                modifiers: Modifiers::default(),
-            };
-            let click_any = pythonize::pythonize(py, &click).expect("UiEvent must pythonize");
-            let click_dict = click_any
-                .cast::<PyDict>()
-                .expect("MouseDown must pythonize to a dict");
-            app.push_event(click_dict).expect("valid event shape");
-            app.step().expect("no handler/render error");
-
-            let received_list = locals
-                .get_item("received")
-                .expect("dict lookup")
-                .expect("received must be defined")
-                .cast_into::<PyList>()
-                .expect("received must be a list");
-            for i in 0..received_list.len() {
-                let event_dict = received_list
-                    .get_item(i)
-                    .expect("item must exist")
-                    .cast_into::<PyDict>()
-                    .expect("event payload must be a dict");
-                assert!(
-                    event_dict.get_item("Tree").expect("dict lookup").is_none(),
-                    "a gutter click must never dispatch a Tree (row-selection) event"
-                );
-            }
-        });
-    }
-
-    /// Clicking a `"menu_bar"` extra's top-level item opens its dropdown
-    /// (no event reaches Python — a bare open/close is navigation, not an
-    /// app-level action) and a later click on one of its items closes the
-    /// dropdown and dispatches exactly one `UiEvent::MenuActivated` to the
-    /// registered handler, carrying the activated item's id.
+    /// Clicking a `"menu_bar"` leaf's top-level item reports the opened
+    /// view as `UiEvent::AppMenu(bar, Changed(view))`, which the app
+    /// echoes onto its descriptor so the dropdown paints; a later click on
+    /// one of its items reports the closed view and then exactly one
+    /// `UiEvent::MenuActivated`, carrying the activated item's id.
     #[test]
     fn clicking_a_menu_bar_item_opens_its_dropdown_and_selecting_emits_menu_activated() {
         Python::attach(|py| {
@@ -11116,9 +9857,10 @@ def handle(event):
             py.run(
                 c"
 received = []
+view = {}
 
 def render():
-    return {'menu_bar': {
+    return {'menu_bar': dict({
         'id': 'bar:main',
         'items': [
             {'id': 'menu:file', 'label': '&File', 'disabled': False, 'submenu': [
@@ -11126,12 +9868,14 @@ def render():
                 {'id': 'item:quit', 'label': {'spans': [{'text': 'Quit', 'fg': None, 'bg': None}]}},
             ]},
         ],
-        'open_item': None,
-        'focused_item': None,
-    }}
+    }, **view)}
 
 def handle(event):
-    received.append(event)
+    if 'AppMenu' in event:
+        view.clear()
+        view.update(event['AppMenu'][1]['Changed'])
+    elif 'MenuActivated' in event:
+        received.append(event)
 ",
                 Some(&locals),
                 Some(&locals),
@@ -11185,7 +9929,7 @@ def handle(event):
             assert_eq!(
                 received_list.len(),
                 0,
-                "opening the dropdown is pure navigation: nothing reaches Python yet"
+                "opening the dropdown activates nothing"
             );
 
             let item_bounds = app
@@ -11229,12 +9973,12 @@ def handle(event):
         });
     }
 
-    /// `QuiApp::show_context_menu` opens a painted popup at the given
+    /// A `"context_menu"` overlay opens a painted popup at the given
     /// position; a click on one of its items closes it and dispatches
     /// `UiEvent::ContextMenuItemActivated` to the registered handler —
     /// the same round trip a native right-click context menu produces.
     #[test]
-    fn show_context_menu_then_clicking_an_item_emits_context_menu_item_activated() {
+    fn open_context_menu_then_clicking_an_item_emits_context_menu_item_activated() {
         Python::attach(|py| {
             let (mut app, locals) = app_recording_events(py);
 
@@ -11251,7 +9995,7 @@ def handle(event):
             let items = items_any.cast::<PyList>().expect("literal must be a list");
 
             app.open_context_menu(items, (2.0, 2.0))
-                .expect("show_context_menu must open the popup");
+                .expect("open_context_menu must open the popup");
             assert!(
                 app.screen_contains("Copy").expect("render must not raise"),
                 "the popup's first item must be painted"
@@ -11303,9 +10047,9 @@ def handle(event):
         });
     }
 
-    /// Builds the `(app, locals)` pair a `show_context_menu`/
-    /// `show_message_dialog` test drives: a fresh `QuiApp` with a Python
-    /// handler that appends every event it receives into
+    /// Builds the `(app, locals)` pair a `"context_menu"`/
+    /// `"message_dialog"` overlay test drives: a fresh `QuiApp` with a
+    /// Python handler that appends every event it receives into
     /// `locals["received"]`.
     fn app_recording_events(py: Python<'_>) -> (QuiApp, Bound<'_, PyDict>) {
         let locals = PyDict::new(py);
@@ -11324,13 +10068,13 @@ def handle(event):
         (app, locals)
     }
 
-    /// `QuiApp::show_message_dialog` opens a painted dialog; a click on one
+    /// A `"message_dialog"` overlay opens a painted dialog; a click on one
     /// of its buttons closes it and dispatches
     /// `UiEvent::MessageDialogResolved` to the registered handler — the
-    /// same round trip `show_context_menu`'s own test exercises for a
+    /// same round trip the `"context_menu"` test above exercises for a
     /// context menu.
     #[test]
-    fn show_message_dialog_then_clicking_a_button_emits_message_dialog_resolved() {
+    fn open_message_dialog_then_clicking_a_button_emits_message_dialog_resolved() {
         Python::attach(|py| {
             let (mut app, locals) = app_recording_events(py);
 
@@ -11354,7 +10098,7 @@ def handle(event):
                 buttons,
                 Some("warning".to_string()),
             )
-            .expect("show_message_dialog must open the dialog");
+            .expect("open_message_dialog must open the dialog");
             assert!(
                 app.screen_contains("Save").expect("render must not raise"),
                 "the dialog's buttons must be painted"
@@ -11425,12 +10169,12 @@ def handle(event):
     /// A button dict's `spec` (the `ButtonSpec` override —
     /// variant/icon/tooltip) decodes through to the painted dialog: a
     /// `Danger`-variant "Delete" button reads tinted in `theme.error_fg`,
-    /// proving `spec` survives `show_message_dialog`'s whole
+    /// proving `spec` survives the `"message_dialog"` overlay's whole
     /// decode → `message_dialog_options_from_buttons` → `MessageDialogButton`
-    /// → `MessageDialogController` round trip rather than being silently
+    /// → `MessageDialog` round trip rather than being silently
     /// dropped along the way.
     #[test]
-    fn show_message_dialog_button_spec_variant_paints_the_danger_tint() {
+    fn open_message_dialog_button_spec_variant_paints_the_danger_tint() {
         Python::attach(|py| {
             let (mut app, _locals) = app_recording_events(py);
 
@@ -11458,7 +10202,7 @@ def handle(event):
                 buttons,
                 None,
             )
-            .expect("show_message_dialog must open the dialog");
+            .expect("open_message_dialog must open the dialog");
 
             let button_bounds = app
                 .driver
@@ -11481,7 +10225,7 @@ def handle(event):
     /// `is_default` button — closing the dialog the same way a click on it
     /// does.
     #[test]
-    fn show_message_dialog_then_pressing_enter_resolves_the_default_button() {
+    fn open_message_dialog_then_pressing_enter_resolves_the_default_button() {
         Python::attach(|py| {
             let (mut app, locals) = app_recording_events(py);
 
@@ -11505,7 +10249,7 @@ def handle(event):
                 buttons,
                 None,
             )
-            .expect("show_message_dialog must open the dialog");
+            .expect("open_message_dialog must open the dialog");
 
             let enter = UiEvent::KeyPressed {
                 key: Key::Named(NamedKey::Enter),
@@ -11547,38 +10291,36 @@ def handle(event):
         });
     }
 
-    /// Opening a message dialog while a `"menu_bar"` extra's dropdown is
-    /// open closes the dropdown first: paint order puts the dialog on top
-    /// of the bar (`render_dialog` runs after `sync_menu_bar`), so without
-    /// this, the dropdown would be stuck open but invisible underneath,
-    /// and `handle` would route a click/Enter to it (`MenuActivated`)
-    /// instead of to the dialog it paints on top of, since `handle`
-    /// previously checked the dropdown before the dialog. Pins the fix:
-    /// the dropdown's "Open" item vanishes the moment the dialog opens,
-    /// and Enter resolves the dialog rather than activating the hidden
-    /// menu item.
+    /// Opening a message dialog while a `"menu_bar"` leaf's dropdown is
+    /// open hides the dropdown and takes its input: a modal sits above
+    /// every widget's popups, so the dropdown's "Open" item vanishes the
+    /// moment the dialog opens, and Enter resolves the dialog rather than
+    /// activating the hidden menu item.
     #[test]
-    fn show_message_dialog_closes_an_open_menu_bar_dropdown_and_claims_input() {
+    fn open_message_dialog_hides_an_open_menu_bar_dropdown_and_claims_input() {
         Python::attach(|py| {
             let locals = PyDict::new(py);
             py.run(
                 c"
 received = []
+view = {}
 
 def render():
-    return {'menu_bar': {
+    return {'menu_bar': dict({
         'id': 'bar:main',
         'items': [
             {'id': 'menu:file', 'label': '&File', 'disabled': False, 'submenu': [
                 {'id': 'item:open', 'label': {'spans': [{'text': 'Open', 'fg': None, 'bg': None}]}},
             ]},
         ],
-        'open_item': None,
-        'focused_item': None,
-    }}
+    }, **view)}
 
 def handle(event):
-    received.append(event)
+    if 'AppMenu' in event:
+        view.clear()
+        view.update(event['AppMenu'][1]['Changed'])
+    elif 'FocusChanged' not in event:
+        received.append(event)
 ",
                 Some(&locals),
                 Some(&locals),
@@ -11638,7 +10380,7 @@ def handle(event):
                 buttons,
                 None,
             )
-            .expect("show_message_dialog must open the dialog");
+            .expect("open_message_dialog must open the dialog");
 
             assert!(
                 !app.screen_contains("Open").expect("render must not raise"),
@@ -11688,12 +10430,12 @@ def handle(event):
         });
     }
 
-    /// `show_message_dialog` rejects an empty `buttons` list: a dialog
+    /// The `"message_dialog"` overlay rejects an empty `buttons` list: a dialog
     /// with nothing to activate can never be resolved by Enter or Escape,
     /// and would otherwise swallow every `MouseDown` forever with no way
     /// to dismiss it.
     #[test]
-    fn show_message_dialog_rejects_empty_buttons() {
+    fn open_message_dialog_rejects_empty_buttons() {
         Python::attach(|py| {
             let (mut app, _locals) = app_recording_events(py);
             let empty = PyList::empty(py);
@@ -11704,13 +10446,13 @@ def handle(event):
         });
     }
 
-    /// `show_message_dialog` rejects a button with a non-`None` `tint`
+    /// The `"message_dialog"` overlay rejects a button with a non-`None` `tint`
     /// rather than silently dropping it: this surface shares
     /// `MessageDialogButton`'s id/label/default/cancel shape with native
     /// alerts, which have no tint concept at all, so a caller relying on
     /// tint being honored must find out immediately.
     #[test]
-    fn show_message_dialog_rejects_button_tint() {
+    fn open_message_dialog_rejects_button_tint() {
         Python::attach(|py| {
             let (mut app, _locals) = app_recording_events(py);
             let buttons_any = py
@@ -11731,17 +10473,17 @@ def handle(event):
         });
     }
 
-    /// A handler cannot call `app.open_message_dialog(...)` directly — it
-    /// already holds this `QuiApp`'s one mutable borrow for the whole
-    /// dispatch that invoked it, so a reentrant call there raises — but it
-    /// can queue the same request through the `QuiAppActions` handle
-    /// `QuiApp::actions` returns, which touches no borrow of `QuiApp`
-    /// itself. `step` applies the queued dialog via
+    /// A handler cannot call `app.show_overlay('message_dialog', ...)`
+    /// directly — it already holds this `QuiApp`'s one mutable borrow for
+    /// the whole dispatch that invoked it, so a reentrant call there
+    /// raises — but it can queue the same request through the
+    /// `QuiAppActions` handle `QuiApp::actions` returns, which touches no
+    /// borrow of `QuiApp` itself. `step` applies the queued dialog via
     /// `flush_deferred_actions` right after the dispatch that queued it
     /// finishes, so it is painted by the time `step` returns, with no
     /// exception raised along the way.
     #[test]
-    fn handler_queues_show_message_dialog_via_actions_handle_without_reentrant_borrow() {
+    fn handler_queues_show_overlay_via_actions_handle_without_reentrant_borrow() {
         Python::attach(|py| {
             let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
             let actions = app.actions().expect("app is not poisoned");
@@ -11751,8 +10493,9 @@ def handle(event):
                 .set_item("actions", Py::new(py, actions).expect("wrap QuiAppActions"))
                 .expect("set actions");
             py.run(
-                c"def handle(event):\n    actions.show_message_dialog(\
-                  'Title', 'Body', [{'id': 'ok', 'label': 'OK'}], None)\n",
+                c"def handle(event):\n    actions.show_overlay(\
+                  'message_dialog', {'title': 'Title', 'body': 'Body', \
+                  'buttons': [{'id': 'ok', 'label': 'OK'}]})\n",
                 Some(&locals),
                 Some(&locals),
             )
@@ -11791,16 +10534,17 @@ def handle(event):
         });
     }
 
-    /// `dismiss_message_dialog` closes an open dialog without resolving
-    /// it — no `MessageDialogResolved` is dispatched — and returns `False`
-    /// when nothing was open to close.
+    /// `dismiss_overlay("message_dialog")` closes an open dialog without
+    /// resolving it — no `MessageDialogResolved` is dispatched — and
+    /// returns `False` when nothing was open to close.
     #[test]
-    fn dismiss_message_dialog_closes_without_resolving() {
+    fn dismiss_overlay_closes_a_message_dialog_without_resolving() {
         Python::attach(|py| {
             let (mut app, locals) = app_recording_events(py);
 
             assert!(
-                !app.dismiss_message_dialog().expect("must not raise"),
+                !app.dismiss_overlay_impl("message_dialog")
+                    .expect("must not raise"),
                 "nothing is open yet"
             );
 
@@ -11815,11 +10559,12 @@ def handle(event):
                 .cast::<PyList>()
                 .expect("literal must be a list");
             app.open_message_dialog("Title".to_string(), "Body".to_string(), buttons, None)
-                .expect("show_message_dialog must open the dialog");
+                .expect("show_overlay must open the dialog");
             assert!(app.screen_contains("OK").expect("render must not raise"));
 
             assert!(
-                app.dismiss_message_dialog().expect("must not raise"),
+                app.dismiss_overlay_impl("message_dialog")
+                    .expect("must not raise"),
                 "a dialog was open to close"
             );
             assert!(!app.screen_contains("OK").expect("render must not raise"));
@@ -11833,7 +10578,7 @@ def handle(event):
             assert_eq!(
                 received_list.len(),
                 0,
-                "dismiss_message_dialog must not dispatch MessageDialogResolved"
+                "dismiss_overlay must not dispatch MessageDialogResolved"
             );
         });
     }

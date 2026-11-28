@@ -15,7 +15,7 @@
 //! computes its thumb through it, directly or via a thin per-primitive
 //! adapter (e.g. `multi_section_view::compute_thumb_bounds` converts a
 //! row-indexed scroll position into `fit_thumb`'s continuous units, then
-//! [`quantize_thumb`](crate::primitives::multi_section_view::quantize_thumb)
+//! `multi_section_view::quantize_thumb`
 //! snaps the result to whole cells for TUI).
 //!
 //! A caller may choose its own `min_thumb_len` value (cells vs. pixels,
@@ -80,6 +80,7 @@ pub fn idle_fade_opacity(last_interaction: Instant, now: Instant) -> f32 {
 
 /// Orientation of a scrollbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ScrollAxis {
     Vertical,
     Horizontal,
@@ -113,6 +114,7 @@ pub enum ScrollAxis {
 /// field addition. [`Default`] is implemented regardless — it is
 /// additive and doesn't require the exhaustiveness trade-off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Scrollbar {
     pub id: WidgetId,
     pub axis: ScrollAxis,
@@ -545,6 +547,539 @@ pub fn visible_window(
     (start, end)
 }
 
+// ── Widget contract: `Primitive` + `Interactive` ───────────────────────────
+//
+// `Scrollbar` reaches the frame type-erased as
+// [`crate::frame::Surface::Widget`]: `layout` resolves the painted track
+// and thumb into a [`ScrollbarLayout`], `paint` runs the shared pixel
+// painter in [`native_surface_paint`], `paint_cells` runs the cell
+// painter in [`cell_paint`], and `handle` owns the three gestures a bar
+// answers — thumb drag, track page, wheel.
+//
+// All three resolve to a *fraction of the thumb's travel*
+// ([`UiEvent::ScrollbarMoved`]), not an item index: the descriptor is
+// geometry-only (track, `thumb_start`, `thumb_len`) and deliberately
+// carries no content length or viewport size, so the host that owns that
+// extent maps the fraction onto its own scroll state.
+
+/// Fraction of one viewport a single wheel notch moves the thumb.
+///
+/// A viewport, in track units, *is* the thumb's own length
+/// ([`Scrollbar::thumb_len`] is sized `visible / total` of the track by
+/// [`fit_thumb`]), so a notch is expressible without knowing the content
+/// extent. The quarter-viewport step is the policy knob
+/// [`wheel_delta`]'s `units_per_notch` parameter takes elsewhere, fixed
+/// here because a bar has nothing else to scale it against.
+pub const SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH: f32 = 0.25;
+
+/// Fully-resolved [`Scrollbar`] geometry: the painted track plus the
+/// thumb rect inside it, both absolute.
+///
+/// Built by [`crate::primitive::Primitive::layout`] from the rect the
+/// host painted the bar into, so the thumb a
+/// [`Self::press_zone`] classifies against is exactly the thumb the
+/// painters drew.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarLayout {
+    /// Which coordinate axis the thumb travels along.
+    pub axis: ScrollAxis,
+    /// The whole track's bounds.
+    pub track: Rect,
+    /// The thumb's bounds inside [`Self::track`].
+    pub thumb: Rect,
+}
+
+impl ScrollbarLayout {
+    /// Resolve `sb`'s geometry for a track painted at `track`.
+    ///
+    /// `sb.thumb_start` / `sb.thumb_len` are already in the track's own
+    /// units, measured from its leading edge, so this only has to place
+    /// them along `axis`.
+    pub fn resolve(sb: &Scrollbar, track: Rect) -> Self {
+        let thumb = match sb.axis {
+            ScrollAxis::Vertical => {
+                Rect::new(track.x, track.y + sb.thumb_start, track.width, sb.thumb_len)
+            }
+            ScrollAxis::Horizontal => Rect::new(
+                track.x + sb.thumb_start,
+                track.y,
+                sb.thumb_len,
+                track.height,
+            ),
+        };
+        Self {
+            axis: sb.axis,
+            track,
+            thumb,
+        }
+    }
+
+    /// The track's extent along [`Self::axis`].
+    pub fn track_len(&self) -> f32 {
+        match self.axis {
+            ScrollAxis::Vertical => self.track.height,
+            ScrollAxis::Horizontal => self.track.width,
+        }
+    }
+
+    /// The thumb's extent along [`Self::axis`].
+    pub fn thumb_len(&self) -> f32 {
+        match self.axis {
+            ScrollAxis::Vertical => self.thumb.height,
+            ScrollAxis::Horizontal => self.thumb.width,
+        }
+    }
+
+    /// The thumb's leading edge in **widget-local** units — the same
+    /// space [`crate::interactive::RoutedEvent::Pointer`]'s `local`
+    /// field uses, so [`Self::press_zone`] needs no absolute
+    /// coordinates.
+    pub fn local_thumb_start(&self) -> f32 {
+        match self.axis {
+            ScrollAxis::Vertical => self.thumb.y - self.track.y,
+            ScrollAxis::Horizontal => self.thumb.x - self.track.x,
+        }
+    }
+
+    /// How far the thumb can travel: `track_len - thumb_len`, floored at
+    /// `0.0`.
+    pub fn travel(&self) -> f32 {
+        (self.track_len() - self.thumb_len()).max(0.0)
+    }
+
+    /// The component of a widget-local point that lies along
+    /// [`Self::axis`].
+    pub fn axis_pos(&self, local: crate::Point) -> f32 {
+        match self.axis {
+            ScrollAxis::Vertical => local.y,
+            ScrollAxis::Horizontal => local.x,
+        }
+    }
+
+    /// Classify a widget-local point against the painted thumb — the
+    /// [`Scrollbar::press_zone`] of a resolved layout.
+    ///
+    /// Both the zone and the thumb come from the same resolved layout,
+    /// so a press can never be classified against a thumb other than
+    /// the one the painters drew.
+    pub fn press_zone(&self, local: crate::Point) -> PressZone {
+        let thumb_start = self.local_thumb_start();
+        let pos = self.axis_pos(local);
+        if pos < thumb_start {
+            PressZone::Before
+        } else if pos < thumb_start + self.thumb_len() {
+            PressZone::Thumb
+        } else {
+            PressZone::After
+        }
+    }
+
+    /// Where a thumb leading edge of `thumb_start` (in track units)
+    /// sits as a fraction of [`Self::travel`], clamped to `0.0..=1.0`.
+    /// A bar with no travel is fully scrolled by definition and reports
+    /// `0.0`.
+    pub fn fraction_at(&self, thumb_start: f32) -> f32 {
+        let travel = self.travel();
+        if travel <= 0.0 || !thumb_start.is_finite() {
+            return 0.0;
+        }
+        (thumb_start / travel).clamp(0.0, 1.0)
+    }
+}
+
+/// [`Scrollbar`]'s interaction state — the hover and in-flight-drag
+/// bookkeeping a renderer derives, kept here rather than on the
+/// geometry-only descriptor.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScrollbarState {
+    /// Whether the pointer is inside the track, so a hover transition
+    /// asks for exactly one redraw instead of one per pointer event.
+    pub hovered: bool,
+    /// The live thumb drag, started by a press on
+    /// [`PressZone::Thumb`] and ended on button-up.
+    pub drag: Option<ThumbDrag>,
+}
+
+/// The semantic event a [`Scrollbar`] gesture resolves to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrollbarEvent {
+    /// The thumb's leading edge moved to `fraction` of its travel —
+    /// becomes [`UiEvent::ScrollbarMoved`].
+    Moved { fraction: f32 },
+}
+
+impl crate::interactive::WidgetAction for ScrollbarEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        match self {
+            ScrollbarEvent::Moved { fraction } => crate::UiEvent::ScrollbarMoved {
+                widget: id,
+                fraction,
+            },
+        }
+    }
+}
+
+impl Scrollbar {
+    /// Resolve a requested thumb leading edge (in track units) to a
+    /// [`ScrollbarEvent::Moved`] fraction, clamped to the track's
+    /// travel.
+    ///
+    /// Nothing about the move is remembered: the host owns the scroll
+    /// offset the fraction maps onto, and the next gesture reads the
+    /// thumb position back off the rebuilt descriptor, so a bar driven
+    /// by the keyboard or by its region's own scrolling can never
+    /// disagree with the position it was painted at.
+    fn move_thumb(layout: &ScrollbarLayout, thumb_start: f32) -> crate::Handled<ScrollbarEvent> {
+        let clamped = thumb_start.clamp(0.0, layout.travel());
+        crate::Handled::Event(ScrollbarEvent::Moved {
+            fraction: layout.fraction_at(clamped),
+        })
+    }
+
+    /// Record the pointer entering or leaving the track, asking for a
+    /// redraw only when that actually changed.
+    fn set_hovered(
+        state: &mut ScrollbarState,
+        hovered: bool,
+        cx: &mut crate::interactive::EventCx,
+    ) {
+        if state.hovered != hovered {
+            state.hovered = hovered;
+            cx.request_redraw();
+        }
+    }
+}
+
+impl crate::primitive::Primitive for Scrollbar {
+    type Layout = ScrollbarLayout;
+    type Event = PressZone;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::Scrollbar(self.clone())
+    }
+
+    /// As thin as the track it was given on the cross axis, stretching
+    /// along its own: a scrollbar's length is its container's, and its
+    /// thickness is the gutter the host reserved.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        _avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let thickness = match ctx.units() {
+            crate::primitive::Units::Cells => 1.0,
+            _ => self.track_thickness().max(ctx.char_width),
+        };
+        match self.axis {
+            ScrollAxis::Vertical => crate::NaturalSize::new(Some(thickness), None),
+            ScrollAxis::Horizontal => crate::NaturalSize::new(None, Some(thickness)),
+        }
+    }
+
+    /// `rect` is the track — every host paints a bar into the gutter it
+    /// reserved for it, which is what [`Scrollbar::track`] names.
+    fn layout(&self, _ctx: &crate::primitive::LayoutCtx, rect: Rect) -> ScrollbarLayout {
+        ScrollbarLayout::resolve(self, rect)
+    }
+
+    /// The shared pixel painter, against the track `layout` resolved, at
+    /// the surface's overlay idle-fade opacity
+    /// ([`crate::PaintSurface::surface_overlay_scrollbar_opacity`]): an
+    /// idle bar is hidden until the user scrolls. A bar under the
+    /// pointer or being dragged paints at full opacity.
+    fn paint(
+        &self,
+        layout: &ScrollbarLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            let engaged = self.hovered || self.dragging || env.is_hovered(&self.id);
+            let opacity = if engaged {
+                1.0
+            } else {
+                surface.surface_overlay_scrollbar_opacity()
+            };
+            native_surface_paint::paint_with_opacity(
+                &self.on_track(layout.track),
+                surface,
+                theme,
+                opacity,
+            );
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        let _ = (layout, surface, theme);
+    }
+
+    /// [`cell_paint::paint`] against [`crate::Theme::background`] — the
+    /// cell background a vertical bar in a reserved gutter sits on.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &ScrollbarLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        cell_paint::paint(layout, cells, theme, theme.background);
+    }
+}
+
+impl Scrollbar {
+    /// The gutter thickness this bar paints across — `track.width` for a
+    /// vertical bar, `track.height` for a horizontal one.
+    fn track_thickness(&self) -> f32 {
+        match self.axis {
+            ScrollAxis::Vertical => self.track.width,
+            ScrollAxis::Horizontal => self.track.height,
+        }
+    }
+
+    /// This bar with its track replaced by `track` — what the shared
+    /// pixel painter, which reads geometry off the descriptor rather
+    /// than off a layout, is handed so it paints exactly the track
+    /// [`crate::primitive::Primitive::layout`] resolved.
+    ///
+    /// Gated with [`native_surface_paint`], its only caller: the cell
+    /// painter takes a [`ScrollbarLayout`] directly and needs no such
+    /// rebind.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    fn on_track(&self, track: Rect) -> Self {
+        Self {
+            track,
+            ..self.clone()
+        }
+    }
+}
+
+impl crate::interactive::Interactive for Scrollbar {
+    type State = ScrollbarState;
+    type Action = ScrollbarEvent;
+
+    /// A scrollbar is chrome, reachable with the pointer and the wheel
+    /// but never a keyboard tab stop — the scrollable region it drives
+    /// is the focus stop, and that region's own arrow/page keys scroll
+    /// it.
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::None
+    }
+
+    /// - **Press on the thumb** captures the pointer and opens a
+    ///   [`ThumbDrag`] whose offsets are the thumb's own leading edge in
+    ///   track units, so a following move resolves straight to a
+    ///   fraction of [`ScrollbarLayout::travel`].
+    /// - **Press on the bare track** pages by one viewport — the
+    ///   thumb's own length — toward the press.
+    /// - **Move** while a drag is live resolves the new thumb position;
+    ///   with no drag it only tracks hover.
+    /// - **Up** releases the capture.
+    /// - **Wheel** moves by
+    ///   [`SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH`] of a viewport per
+    ///   notch.
+    ///
+    /// Every gesture that is not a live drag measures from
+    /// [`ScrollbarLayout::local_thumb_start`] — the thumb `layout`
+    /// resolved for *this* event — never from a position a previous
+    /// gesture resolved. The host owns the scroll offset the emitted
+    /// fraction maps onto and rebuilds the descriptor before the next
+    /// event, so measuring off the layout is what keeps a bar in step
+    /// with a region scrolled by the keyboard or by the host itself.
+    fn handle(
+        &self,
+        state: &mut ScrollbarState,
+        event: &crate::interactive::RoutedEvent,
+        layout: &ScrollbarLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<ScrollbarEvent> {
+        use crate::interactive::{PointerKind, RoutedEvent};
+        use crate::Handled;
+
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Enter,
+                ..
+            } => {
+                Self::set_hovered(state, true, cx);
+                Handled::Consumed
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Leave,
+                ..
+            } => {
+                Self::set_hovered(state, false, cx);
+                Handled::Consumed
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                local,
+                ..
+            } => {
+                let pos = layout.axis_pos(*local);
+                let thumb_start = layout.local_thumb_start();
+                match layout.press_zone(*local) {
+                    PressZone::Thumb => {
+                        cx.capture_pointer();
+                        state.drag = Some(ThumbDrag::begin(
+                            pos,
+                            thumb_start,
+                            layout.travel(),
+                            layout.travel(),
+                        ));
+                        Handled::Consumed
+                    }
+                    PressZone::Before => Self::move_thumb(layout, thumb_start - layout.thumb_len()),
+                    PressZone::After => Self::move_thumb(layout, thumb_start + layout.thumb_len()),
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                ..
+            } => match state.drag {
+                Some(drag) => match drag.offset_at(layout.axis_pos(*local)) {
+                    Some(thumb_start) => Self::move_thumb(layout, thumb_start),
+                    None => Handled::Consumed,
+                },
+                None => {
+                    Self::set_hovered(state, true, cx);
+                    Handled::Ignored
+                }
+            },
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(crate::MouseButton::Left),
+                ..
+            } => {
+                if state.drag.take().is_some() {
+                    cx.release_pointer();
+                    Handled::Consumed
+                } else {
+                    Handled::Ignored
+                }
+            }
+            RoutedEvent::Wheel { dy, .. } => {
+                let step = wheel_delta(
+                    *dy,
+                    layout.thumb_len() * SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH,
+                );
+                if step == 0.0 {
+                    return Handled::Ignored;
+                }
+                Self::move_thumb(layout, layout.local_thumb_start() + step)
+            }
+            _ => Handled::Ignored,
+        }
+    }
+}
+
+/// The cell-grid painter for [`Scrollbar`], written against
+/// [`crate::CellSurface`].
+///
+/// A vertical bar fills one column with full-cell glyphs (`█` thumb, `░`
+/// track). A horizontal bar fills one row with half-block glyphs (`▄`
+/// thumb, `▁` track) so it sits at the bottom of its row without
+/// obscuring the content above.
+///
+/// `cell_bg` is the background behind both glyphs: a vertical bar in a
+/// reserved gutter passes [`crate::Theme::background`]; a horizontal bar
+/// at the bottom of a window with a coloured active background passes
+/// that background so the row blends into the area above.
+///
+/// [`Scrollbar::hovered`] / [`Scrollbar::dragging`] are not reflected
+/// here — a terminal has no alpha to brighten the thumb with, and the
+/// active state reads from the surrounding chrome instead.
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{ScrollAxis, ScrollbarLayout};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::theme::Theme;
+    use crate::types::Color;
+
+    /// An opaque single-cell style — every glyph this painter writes
+    /// sets both colours and no modifier.
+    fn solid(fg: Color, bg: Color) -> CellStyle {
+        CellStyle {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..CellStyle::default()
+        }
+    }
+
+    /// Paint the track and thumb `layout` resolved onto `surface`.
+    ///
+    /// Cell coordinates come from `layout.track` (treated as
+    /// cell-precise integers via `.round()`); the thumb's extent is
+    /// floored at one whole cell so a thumb shorter than a cell still
+    /// shows.
+    pub(crate) fn paint(
+        layout: &ScrollbarLayout,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+        cell_bg: Color,
+    ) {
+        let track_style = solid(theme.scrollbar_track, cell_bg);
+        let thumb_style = solid(theme.scrollbar_thumb, cell_bg);
+
+        let track = layout.track;
+        let thumb_start = layout.local_thumb_start().floor() as u16;
+        let thumb_size = layout.thumb_len().ceil().max(1.0) as u16;
+
+        match layout.axis {
+            ScrollAxis::Vertical => {
+                let track_h = track.height.round() as u16;
+                if track_h == 0 || track.width <= 0.0 {
+                    return;
+                }
+                let x = track.x.round() as u16;
+                let y0 = track.y.round() as u16;
+                for dy in 0..track_h {
+                    let in_thumb = dy >= thumb_start && dy < thumb_start.saturating_add(thumb_size);
+                    let (ch, style) = if in_thumb {
+                        ('█', thumb_style)
+                    } else {
+                        ('░', track_style)
+                    };
+                    surface.put_char(x, y0 + dy, ch, style);
+                }
+            }
+            ScrollAxis::Horizontal => {
+                let track_w = track.width.round() as u16;
+                if track_w == 0 || track.height <= 0.0 {
+                    return;
+                }
+                let x0 = track.x.round() as u16;
+                let y = track.y.round() as u16;
+                for dx in 0..track_w {
+                    let in_thumb = dx >= thumb_start && dx < thumb_start.saturating_add(thumb_size);
+                    let (ch, style) = if in_thumb {
+                        ('▄', thumb_style)
+                    } else {
+                        ('▁', track_style)
+                    };
+                    surface.put_char(x0 + dx, y, ch, style);
+                }
+            }
+        }
+    }
+}
+
 // This is the one shared implementation of scrollbar painting, written
 // against [`crate::paint_surface::PaintSurface`] instead of any one
 // backend's drawing API.
@@ -553,8 +1088,7 @@ pub fn visible_window(
 // fully-opaque colour pre-blended against `theme.background`.
 //
 // `#[allow(dead_code)]`: only called when a real pixel backend is
-// compiled in, exercised by each backend's own `Backend::draw_scrollbar`
-// call site plus tests.
+// compiled in, exercised by `Scrollbar`'s `Primitive::paint` plus tests.
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -1307,5 +1841,1329 @@ mod tests {
     fn idle_fade_opacity_clamps_to_full_when_now_precedes_last_interaction() {
         let last = Instant::now() + Duration::from_secs(1);
         assert_eq!(idle_fade_opacity(last, Instant::now()), 1.0);
+    }
+}
+
+/// Direct-`Interactive::handle` coverage for [`Scrollbar`] — the dispatch
+/// shape an out-of-process binding host takes when it calls
+/// `DynWidget::handle` itself, rather than through a backend's routing
+/// engine. The runtime leg of the same behaviour lives in
+/// `tests/widget_contract_scrollbar.rs`; both must resolve the same
+/// gesture to the same [`crate::UiEvent::ScrollbarMoved`] fraction.
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    use crate::event::Point;
+    use crate::interactive::{
+        EventCx, EventHost, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
+    };
+    use crate::primitive::{LayoutCtx, Primitive, Units};
+    use crate::{Handled, MouseButton, PointerShape};
+
+    /// Minimal [`EventHost`] mock — the same shape
+    /// `crate::primitives::tab_bar`'s own module tests use, plus a
+    /// capture log, since a thumb drag's whole contract is "capture on
+    /// press, release on button-up".
+    #[derive(Debug, Default)]
+    struct MockHost {
+        captures: Vec<WidgetId>,
+        releases: usize,
+        emitted: Vec<crate::UiEvent>,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, _sub: Option<SubTarget>) {}
+        fn capture_pointer(&mut self, id: &WidgetId) {
+            self.captures.push(*id);
+        }
+        fn release_pointer(&mut self) {
+            self.releases += 1;
+        }
+        fn set_cursor(&mut self, _cursor: PointerShape) {}
+        fn request_redraw(&mut self) {}
+        fn emit(&mut self, event: crate::UiEvent) {
+            self.emitted.push(event);
+        }
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    /// A vertical bar on a 1×20 cell track showing a quarter of its
+    /// content from the top: `thumb_len` 5, `thumb_start` 0, so travel
+    /// is 15 cells.
+    fn vertical_bar() -> Scrollbar {
+        Scrollbar::vertical(
+            "sb:test",
+            Rect::new(79.0, 3.0, 1.0, 20.0),
+            0.0,
+            80.0,
+            20.0,
+            1.0,
+        )
+    }
+
+    /// [`vertical_bar`] repainted with its thumb `thumb_start` track
+    /// cells down — what a host rebuilds the descriptor as once it has
+    /// applied a [`ScrollbarEvent::Moved`], or scrolled the region by
+    /// any other means.
+    fn vertical_bar_at(thumb_start: f32) -> Scrollbar {
+        Scrollbar {
+            thumb_start,
+            ..vertical_bar()
+        }
+    }
+
+    fn layout_of(sb: &Scrollbar) -> ScrollbarLayout {
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        Primitive::layout(sb, &ctx, sb.track)
+    }
+
+    /// Route one event and report both the resolved action and the
+    /// host's capture bookkeeping.
+    fn route(
+        sb: &Scrollbar,
+        state: &mut ScrollbarState,
+        layout: &ScrollbarLayout,
+        event: RoutedEvent,
+    ) -> (Handled<ScrollbarEvent>, MockHost) {
+        let mut host = MockHost::default();
+        let handled = {
+            let mut cx = EventCx::new(sb.id, &mut host);
+            Interactive::handle(sb, state, &event, layout, &mut cx)
+        };
+        (handled, host)
+    }
+
+    fn down_at(y: f32) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, y),
+            mods: Default::default(),
+        }
+    }
+
+    fn move_to(y: f32) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Move,
+            sub: None,
+            local: Point::new(0.0, y),
+            mods: Default::default(),
+        }
+    }
+
+    fn up_at(y: f32) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Up(MouseButton::Left),
+            sub: None,
+            local: Point::new(0.0, y),
+            mods: Default::default(),
+        }
+    }
+
+    fn fraction(handled: &Handled<ScrollbarEvent>) -> f32 {
+        match handled {
+            Handled::Event(ScrollbarEvent::Moved { fraction }) => *fraction,
+            other => panic!("expected a Moved action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn layout_places_the_thumb_inside_the_track_it_was_given() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        assert_eq!(layout.track, sb.track);
+        assert_eq!(layout.thumb.x, sb.track.x);
+        assert_eq!(layout.thumb.y, sb.track.y + sb.thumb_start);
+        assert_eq!(layout.thumb.height, sb.thumb_len);
+        assert_eq!(layout.travel(), 20.0 - sb.thumb_len);
+    }
+
+    #[test]
+    fn press_zone_classifies_local_coordinates_against_the_painted_thumb() {
+        let layout = layout_of(&vertical_bar());
+        // The thumb sits at the top of the track, so local y below its
+        // length is on it and anything past that is after it.
+        assert_eq!(layout.press_zone(Point::new(0.0, 0.0)), PressZone::Thumb);
+        assert_eq!(layout.press_zone(Point::new(0.0, 19.0)), PressZone::After);
+    }
+
+    #[test]
+    fn pressing_the_thumb_captures_the_pointer_without_moving_it() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let mut state = ScrollbarState::default();
+        let (handled, host) = route(&sb, &mut state, &layout, down_at(1.0));
+        // `Consumed` rather than an `Event`: a press on the thumb opens
+        // the drag without scrolling anything yet.
+        assert!(matches!(handled, Handled::Consumed), "{handled:?}");
+        assert_eq!(host.captures, vec![sb.id]);
+        assert!(state.drag.is_some());
+    }
+
+    #[test]
+    fn dragging_the_thumb_to_the_end_of_the_track_resolves_a_full_fraction() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let mut state = ScrollbarState::default();
+        let _ = route(&sb, &mut state, &layout, down_at(0.0));
+        let (handled, _) = route(&sb, &mut state, &layout, move_to(layout.travel()));
+        assert_eq!(fraction(&handled), 1.0);
+
+        // Dragging back past the start clamps rather than going negative.
+        let (handled, _) = route(&sb, &mut state, &layout, move_to(-40.0));
+        assert_eq!(fraction(&handled), 0.0);
+    }
+
+    #[test]
+    fn releasing_ends_the_drag_and_the_capture() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let mut state = ScrollbarState::default();
+        let _ = route(&sb, &mut state, &layout, down_at(0.0));
+        let (handled, host) = route(&sb, &mut state, &layout, up_at(5.0));
+        assert!(matches!(handled, Handled::Consumed), "{handled:?}");
+        assert_eq!(host.releases, 1);
+        assert!(state.drag.is_none());
+
+        // A second release has no drag to end and is left to the host.
+        let (handled, host) = route(&sb, &mut state, &layout, up_at(5.0));
+        assert!(matches!(handled, Handled::Ignored), "{handled:?}");
+        assert_eq!(host.releases, 0);
+    }
+
+    #[test]
+    fn a_move_with_no_live_drag_only_tracks_hover() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let mut state = ScrollbarState::default();
+        let (handled, _) = route(&sb, &mut state, &layout, move_to(10.0));
+        assert!(matches!(handled, Handled::Ignored), "{handled:?}");
+        assert!(state.hovered);
+    }
+
+    #[test]
+    fn pressing_the_bare_track_pages_by_one_viewport_toward_the_press() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let travel = layout.travel();
+        let page = layout.thumb_len();
+
+        let mut state = ScrollbarState::default();
+        let (handled, host) = route(&sb, &mut state, &layout, down_at(19.0));
+        assert_eq!(fraction(&handled), page / travel);
+        assert!(
+            host.captures.is_empty(),
+            "a track page is not a drag — no capture"
+        );
+
+        // A second page accumulates from the thumb the host repainted
+        // after applying the first.
+        let sb = vertical_bar_at(page);
+        let layout = layout_of(&sb);
+        let (handled, _) = route(&sb, &mut state, &layout, down_at(19.0));
+        assert_eq!(fraction(&handled), 2.0 * page / travel);
+
+        // Paging back from there returns to where the first page left
+        // the thumb.
+        let sb = vertical_bar_at(2.0 * page);
+        let layout = layout_of(&sb);
+        let (handled, _) = route(&sb, &mut state, &layout, down_at(0.0));
+        assert_eq!(fraction(&handled), page / travel);
+    }
+
+    /// The descriptor — not anything the widget remembers — decides
+    /// where the thumb is. A host that scrolls the region by some other
+    /// means (its arrow/page keys, a jump-to-match) rebuilds the bar
+    /// with a new `thumb_start`, and the next gesture must measure from
+    /// *that*, or a press just above the painted thumb pages the wrong
+    /// way and a thumb grab jumps.
+    #[test]
+    fn a_scroll_between_two_gestures_is_measured_from_the_repainted_thumb() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let travel = layout.travel();
+        let page = layout.thumb_len();
+        let mut state = ScrollbarState::default();
+
+        // Gesture one: a wheel notch from the top of the track.
+        let notch = page * SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH;
+        let (handled, _) = route(
+            &sb,
+            &mut state,
+            &layout,
+            RoutedEvent::Wheel {
+                dx: 0.0,
+                dy: -1.0,
+                local: Point::new(0.0, 5.0),
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(fraction(&handled), notch / travel);
+
+        // The host now scrolls the region to the bottom on its own, so
+        // the thumb is repainted at the end of its travel.
+        let sb = vertical_bar_at(travel);
+        let layout = layout_of(&sb);
+        assert_eq!(layout.local_thumb_start(), travel);
+
+        // A press above the painted thumb pages *back*, against the
+        // repainted position — not forward against the wheel notch.
+        let (handled, _) = route(&sb, &mut state, &layout, down_at(0.0));
+        assert_eq!(fraction(&handled), (travel - page) / travel);
+
+        // And a press on the painted thumb grabs it there: dragging one
+        // page back from the grab point lands exactly one page back.
+        let (handled, host) = route(&sb, &mut state, &layout, down_at(travel + 1.0));
+        assert!(matches!(handled, Handled::Consumed), "{handled:?}");
+        assert_eq!(host.captures, vec![sb.id]);
+        let (handled, _) = route(&sb, &mut state, &layout, move_to(travel + 1.0 - page));
+        assert_eq!(fraction(&handled), (travel - page) / travel);
+    }
+
+    #[test]
+    fn a_wheel_notch_moves_a_fraction_of_a_viewport_and_flips_sign() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let travel = layout.travel();
+        let notch = layout.thumb_len() * SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH;
+
+        // Positive dy means "scroll the content up", which at the top of
+        // the track has nowhere to go and clamps to 0.
+        let mut state = ScrollbarState::default();
+        let (handled, _) = route(
+            &sb,
+            &mut state,
+            &layout,
+            RoutedEvent::Wheel {
+                dx: 0.0,
+                dy: 1.0,
+                local: Point::new(0.0, 5.0),
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(fraction(&handled), 0.0);
+
+        let mut state = ScrollbarState::default();
+        let (handled, _) = route(
+            &sb,
+            &mut state,
+            &layout,
+            RoutedEvent::Wheel {
+                dx: 0.0,
+                dy: -1.0,
+                local: Point::new(0.0, 5.0),
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(fraction(&handled), notch / travel);
+    }
+
+    #[test]
+    fn a_zero_delta_wheel_gesture_is_left_to_the_host() {
+        let sb = vertical_bar();
+        let layout = layout_of(&sb);
+        let mut state = ScrollbarState::default();
+        let (handled, _) = route(
+            &sb,
+            &mut state,
+            &layout,
+            RoutedEvent::Wheel {
+                dx: 0.0,
+                dy: 0.0,
+                local: Point::new(0.0, 5.0),
+                mods: Default::default(),
+            },
+        );
+        assert!(matches!(handled, Handled::Ignored), "{handled:?}");
+    }
+
+    #[test]
+    fn a_bar_with_no_travel_reports_no_movement() {
+        // Content shorter than the viewport: `fit_thumb` zeroes both
+        // thumb values, so there is nothing to drag.
+        let sb = Scrollbar::vertical(
+            "sb:short",
+            Rect::new(0.0, 0.0, 1.0, 20.0),
+            0.0,
+            5.0,
+            20.0,
+            1.0,
+        );
+        let layout = layout_of(&sb);
+        assert_eq!(layout.travel(), 20.0);
+        assert_eq!(layout.fraction_at(0.0), 0.0);
+
+        let mut state = ScrollbarState::default();
+        // Every local y is "after" a zero-length thumb, so this pages —
+        // by a zero-length viewport, which resolves to no movement.
+        let (handled, _) = route(&sb, &mut state, &layout, down_at(10.0));
+        assert_eq!(fraction(&handled), 0.0);
+    }
+
+    #[test]
+    fn a_moved_action_becomes_a_scrollbar_moved_ui_event() {
+        let id = WidgetId::new("sb:test");
+        let event = ScrollbarEvent::Moved { fraction: 0.5 }.into_ui_event(id);
+        assert_eq!(
+            event,
+            crate::UiEvent::ScrollbarMoved {
+                widget: id,
+                fraction: 0.5
+            }
+        );
+    }
+
+    /// A horizontal bar classifies and drags along `x`, not `y` — the
+    /// axis is the only thing that differs from the vertical case.
+    #[test]
+    fn a_horizontal_bar_resolves_gestures_along_its_own_axis() {
+        let sb = Scrollbar::horizontal(
+            "sb:h",
+            Rect::new(0.0, 23.0, 40.0, 1.0),
+            0.0,
+            160.0,
+            40.0,
+            1.0,
+        );
+        let layout = layout_of(&sb);
+        assert_eq!(layout.thumb.y, sb.track.y);
+        assert_eq!(layout.thumb.width, sb.thumb_len);
+        assert_eq!(
+            layout.press_zone(Point::new(39.0, 0.0)),
+            PressZone::After,
+            "a press past the thumb's right edge pages forward"
+        );
+
+        let mut state = ScrollbarState::default();
+        let _ = route(
+            &sb,
+            &mut state,
+            &layout,
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                sub: None,
+                local: Point::new(1.0, 0.0),
+                mods: Default::default(),
+            },
+        );
+        let (handled, _) = route(
+            &sb,
+            &mut state,
+            &layout,
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                sub: None,
+                local: Point::new(1.0 + layout.travel(), 0.0),
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(fraction(&handled), 1.0);
+    }
+}
+
+#[cfg(all(test, feature = "gtk"))]
+mod gtk_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::event::Rect as QRect;
+    use crate::gtk::GtkBackend;
+    use crate::primitives::scrollbar::Scrollbar;
+    use crate::types::WidgetId;
+    use pangocairo::cairo::{Context, Format, ImageSurface};
+
+    const W: i32 = 80;
+    const H: i32 = 200;
+
+    fn vertical_bar(scroll: f32, total: f32, visible: f32) -> Scrollbar {
+        Scrollbar::vertical(
+            WidgetId::new("sb"),
+            QRect::new(0.0, 0.0, 8.0, H as f32),
+            scroll,
+            total,
+            visible,
+            20.0,
+        )
+    }
+
+    fn pixel(data: &[u8], stride: usize, x: i32, y: i32) -> (u8, u8, u8) {
+        let off = y as usize * stride + x as usize * 4;
+        (data[off + 2], data[off + 1], data[off])
+    }
+
+    /// Paint `sb` through the real `GtkBackend`'s `draw_dyn`, after
+    /// letting `configure` set up the backend's scroll-fade state. Mirrors
+    /// the macOS tests' `paint_via_backend_raw`.
+    fn paint_via_backend_raw(
+        sb: &Scrollbar,
+        configure: impl FnOnce(&mut GtkBackend),
+    ) -> ImageSurface {
+        let surface = ImageSurface::create(Format::ARgb32, W, H).expect("create ImageSurface");
+        {
+            let cr = Context::new(&surface).expect("Context::new");
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().ok();
+            let pango_layout = pangocairo::functions::create_layout(&cr);
+            let mut backend = GtkBackend::new();
+            configure(&mut backend);
+            backend.enter_frame_scope(&cr, &pango_layout, |b| {
+                let _ = b.draw_dyn(sb.track, sb, &());
+            });
+        }
+        surface
+    }
+
+    /// Paint `sb` right after a fresh `GtkBackend::new()` — full opacity,
+    /// since `new()` seeds the fade clock with its own construction
+    /// instant (see that field's doc). These tests probe paint geometry,
+    /// not the idle fade curve itself — see the "Scroll-driven idle
+    /// fade" tests below for that.
+    fn paint_via_backend(sb: &Scrollbar) -> ImageSurface {
+        paint_via_backend_raw(sb, |_| {})
+    }
+
+    #[test]
+    fn track_paints_inside_bounds() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let mut surface = paint_via_backend(&sb);
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        // Probe mid-track at a y the thumb does NOT cover (thumb is at
+        // top with thumb_len ≈ 50px when scroll=0).
+        let (r, _, _) = pixel(&data, stride, 4, 120);
+        assert!(
+            r < 255,
+            "expected track to darken white background, got r={r}"
+        );
+    }
+
+    #[test]
+    fn thumb_paints_brighter_than_track() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let mut surface = paint_via_backend(&sb);
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        // Thumb at top: probe near (4, 5) — inside thumb_len.
+        let (tr, _, _) = pixel(&data, stride, 4, 5);
+        // Track only: probe well below thumb.
+        let (tk_r, _, _) = pixel(&data, stride, 4, 150);
+        assert!(
+            tr < tk_r,
+            "thumb should be darker (more opaque thumb_fg) than track-only zone, \
+             got thumb_r={tr}, track_r={tk_r}",
+        );
+    }
+
+    #[test]
+    fn dragging_makes_thumb_more_opaque() {
+        let mut sb = vertical_bar(0.0, 200.0, 50.0);
+        let mut normal_surface = paint_via_backend(&sb);
+        let normal_stride = normal_surface.stride() as usize;
+        let (normal_r, _, _) = {
+            let data = normal_surface.data().expect("surface data");
+            pixel(&data, normal_stride, 4, 5)
+        };
+
+        sb.dragging = true;
+        let mut dragging_surface = paint_via_backend(&sb);
+        let dragging_stride = dragging_surface.stride() as usize;
+        let (dragging_r, _, _) = {
+            let data = dragging_surface.data().expect("surface data");
+            pixel(&data, dragging_stride, 4, 5)
+        };
+
+        assert!(
+            dragging_r < normal_r,
+            "dragging thumb should be more opaque, normal_r={normal_r}, dragging_r={dragging_r}",
+        );
+    }
+
+    #[test]
+    fn full_scroll_lands_thumb_at_track_bottom() {
+        // scroll = total - visible should align thumb's bottom edge to
+        // track end.
+        let sb = vertical_bar(150.0, 200.0, 50.0);
+        let mut surface = paint_via_backend(&sb);
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        // Probe near the bottom of the track — should be thumb, not
+        // just track.
+        let (bottom_r, _, _) = pixel(&data, stride, 4, H - 4);
+        // Probe mid-track — should now be track-only (thumb has moved
+        // off the middle).
+        let (mid_r, _, _) = pixel(&data, stride, 4, 80);
+        assert!(
+            bottom_r < mid_r,
+            "full-scroll: thumb should be at bottom, got bottom_r={bottom_r}, mid_r={mid_r}",
+        );
+    }
+
+    #[test]
+    fn horizontal_orientation_uses_width() {
+        let track = QRect::new(0.0, 50.0, W as f32, 8.0);
+        let sb = Scrollbar::horizontal(WidgetId::new("h"), track, 0.0, 200.0, 40.0, 10.0);
+        let mut surface = paint_via_backend(&sb);
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        // Thumb at left: x ∈ [0, thumb_len) should show thumb;
+        // x past thumb should show only track.
+        let (left_r, _, _) = pixel(&data, stride, 2, 54);
+        let (right_r, _, _) = pixel(&data, stride, W - 4, 54);
+        assert!(
+            left_r < right_r,
+            "horizontal: thumb should be at left, got left_r={left_r}, right_r={right_r}",
+        );
+    }
+
+    // ── Scroll-driven idle fade ─────────────────────────────────────
+
+    #[test]
+    fn scrollbar_visible_immediately_after_backend_construction() {
+        // `GtkBackend::new` seeds the fade clock with its own
+        // construction instant, so a scrollbar painted right away — a
+        // live app's first frame, a gallery capture, this test — still
+        // shows, rather than starting pre-faded before anything has had
+        // a chance to interact with it.
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let mut surface = paint_via_backend_raw(&sb, |_| {});
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let (r, _, _) = pixel(&data, stride, 4, 5);
+        assert!(
+            r < 255,
+            "scrollbar should be visible right after construction, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_absent_if_never_scrolled_once_idle_interval_elapses() {
+        use crate::primitives::scrollbar::{SCROLLBAR_FADE_HOLD, SCROLLBAR_FADE_OUT};
+
+        // No real scroll ever arrived, but enough time has passed since
+        // construction that the fade has fully run its course — same
+        // terminal state `scrollbar_fades_back_out_after_the_idle_interval`
+        // below reaches after a real scroll.
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let mut surface = paint_via_backend_raw(&sb, |b| {
+            let last = b
+                .scroll_last_interaction()
+                .expect("new() seeds a timestamp");
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD + SCROLLBAR_FADE_OUT));
+        });
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let (r, _, _) = pixel(&data, stride, 4, 5);
+        assert_eq!(
+            r, 255,
+            "scrollbar should be fully faded once idle, even if never scrolled, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_absent_when_explicitly_marked_never_interacted() {
+        // Test seam: `set_scroll_last_interaction(None)` simulates
+        // "never interacted, already fully faded" directly, without
+        // needing to fast-forward the clock.
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let mut surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(None);
+        });
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let (r, _, _) = pixel(&data, stride, 4, 5);
+        assert_eq!(
+            r, 255,
+            "scrollbar should be fully faded when explicitly marked never-interacted, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_appears_at_full_opacity_right_after_a_scroll_event() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let now = std::time::Instant::now();
+        let mut surface = paint_via_backend_raw(&sb, |b| {
+            // Mirrors what `super::run`'s scroll controller does on a
+            // real wheel/trackpad delta: `note_scroll_activity` stamps
+            // "now". The clock override pins that "now" to a fixed
+            // instant so the probe below is deterministic.
+            b.set_fade_clock_override(Some(now));
+            b.note_scroll_activity();
+        });
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let (r, _, _) = pixel(&data, stride, 4, 5);
+        assert!(
+            r < 255,
+            "scrollbar should be visible right after a scroll event, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_fades_back_out_after_the_idle_interval() {
+        use crate::primitives::scrollbar::{SCROLLBAR_FADE_HOLD, SCROLLBAR_FADE_OUT};
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let last = std::time::Instant::now();
+        let mut surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(Some(last));
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD + SCROLLBAR_FADE_OUT));
+        });
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let (r, _, _) = pixel(&data, stride, 4, 5);
+        assert_eq!(
+            r, 255,
+            "scrollbar should be fully faded after the idle interval, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_still_full_opacity_during_the_hold_window() {
+        use crate::primitives::scrollbar::SCROLLBAR_FADE_HOLD;
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let last = std::time::Instant::now();
+        let mut surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(Some(last));
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD));
+        });
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let (r, _, _) = pixel(&data, stride, 4, 5);
+        assert!(
+            r < 255,
+            "scrollbar should still be visible at the end of the hold window, got r={r}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::event::{Rect as QRect, Viewport};
+    use crate::macos::headless::BitmapSurface;
+    use crate::macos::text::make_font;
+    use crate::macos::MacBackend;
+    use crate::primitives::scrollbar::Scrollbar;
+    use crate::types::WidgetId;
+    use crate::Backend;
+
+    const W: u32 = 80;
+    const H: u32 = 200;
+
+    fn paint_via_backend(scrollbar: &Scrollbar) -> BitmapSurface {
+        let surface = BitmapSurface::new(W, H);
+        // Fill with opaque white so alpha blending of the track lands on
+        // a known background — makes probes deterministic.
+        surface.fill(1.0, 1.0, 1.0, 1.0);
+        let mut backend = MacBackend::new();
+        // These tests probe paint geometry, not the idle fade, so pin
+        // the scrollbar to full opacity (just-interacted) rather than
+        // the default "never scrolled" zero opacity — the fade curve
+        // itself is covered by the "Scroll-driven idle fade" tests below.
+        backend.set_scroll_last_interaction(Some(std::time::Instant::now()));
+        backend.set_current_font(make_font("Menlo", 14.0).expect("Menlo installed"));
+        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
+        backend.enter_frame_scope(surface.context_ptr(), |b| {
+            let _ = b.draw_dyn(scrollbar.track, scrollbar, &());
+        });
+        backend.end_frame();
+        surface
+    }
+
+    fn vertical_bar(scroll: f32, total: f32, visible: f32) -> Scrollbar {
+        Scrollbar::vertical(
+            WidgetId::new("sb"),
+            QRect::new(0.0, 0.0, 8.0, H as f32),
+            scroll,
+            total,
+            visible,
+            20.0,
+        )
+    }
+
+    #[test]
+    fn track_paints_inside_bounds() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint_via_backend(&sb);
+        // Probe mid-track at a y the thumb does NOT cover (thumb is at
+        // top with thumb_len ≈ 50px when scroll=0).
+        let (r, _g, _b, _) = surface.pixel(4, 120);
+        // White (255) blended with scrollbar_track at 0.2 alpha:
+        // result.r < 255 (track has a non-white component).
+        assert!(
+            r < 255,
+            "expected track to darken white background, got r={}",
+            r,
+        );
+    }
+
+    #[test]
+    fn thumb_paints_brighter_than_track() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint_via_backend(&sb);
+        // Thumb at top: probe near (4, 5) — inside thumb_len.
+        let (tr, _, _, _) = surface.pixel(4, 5);
+        // Track only: probe well below thumb.
+        let (tk_r, _, _, _) = surface.pixel(4, 150);
+        assert!(
+            tr < tk_r,
+            "thumb should be darker (more opaque thumb_fg) than track-only zone, got thumb_r={}, track_r={}",
+            tr,
+            tk_r,
+        );
+    }
+
+    #[test]
+    fn dragging_makes_thumb_more_opaque() {
+        let mut sb = vertical_bar(0.0, 200.0, 50.0);
+        let normal = paint_via_backend(&sb).pixel(4, 5);
+        sb.dragging = true;
+        let dragging = paint_via_backend(&sb).pixel(4, 5);
+        // Higher alpha → r drops further from white toward thumb fg.
+        assert!(
+            dragging.0 < normal.0,
+            "dragging thumb should be more opaque, normal_r={}, dragging_r={}",
+            normal.0,
+            dragging.0,
+        );
+    }
+
+    #[test]
+    fn full_scroll_lands_thumb_at_track_bottom() {
+        // scroll = total - visible should align thumb's bottom edge to
+        // track end.
+        let sb = vertical_bar(150.0, 200.0, 50.0);
+        let surface = paint_via_backend(&sb);
+        // Probe near the bottom of the track — should be thumb, not
+        // just track.
+        let (bottom_r, _, _, _) = surface.pixel(4, H - 4);
+        // Probe mid-track — should now be track-only (thumb has moved
+        // off the middle).
+        let (mid_r, _, _, _) = surface.pixel(4, 80);
+        assert!(
+            bottom_r < mid_r,
+            "full-scroll: thumb should be at bottom, got bottom_r={}, mid_r={}",
+            bottom_r,
+            mid_r,
+        );
+    }
+
+    #[test]
+    fn horizontal_orientation_uses_width() {
+        let track = QRect::new(0.0, 50.0, W as f32, 8.0);
+        let sb = Scrollbar::horizontal(WidgetId::new("h"), track, 0.0, 200.0, 40.0, 10.0);
+        let surface = paint_via_backend(&sb);
+        // Thumb at left: x ∈ [0, thumb_len) should show thumb;
+        // x past thumb should show only track.
+        let (left_r, _, _, _) = surface.pixel(2, 54);
+        let (right_r, _, _, _) = surface.pixel(W - 4, 54);
+        assert!(
+            left_r < right_r,
+            "horizontal: thumb should be at left, got left_r={}, right_r={}",
+            left_r,
+            right_r,
+        );
+    }
+
+    // ── Scroll-driven idle fade ─────────────────────────────────────
+
+    /// Builds a fresh backend + white surface, paints `sb` once, and
+    /// returns the surface — doesn't touch `set_scroll_last_interaction`
+    /// so each fade test controls the backend's interaction/clock state
+    /// itself rather than inheriting `paint_via_backend`'s "just
+    /// interacted" default.
+    fn paint_via_backend_raw(
+        sb: &Scrollbar,
+        configure: impl FnOnce(&mut MacBackend),
+    ) -> BitmapSurface {
+        let surface = BitmapSurface::new(W, H);
+        surface.fill(1.0, 1.0, 1.0, 1.0);
+        let mut backend = MacBackend::new();
+        backend.set_current_font(make_font("Menlo", 14.0).expect("Menlo installed"));
+        configure(&mut backend);
+        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
+        backend.enter_frame_scope(surface.context_ptr(), |b| {
+            let _ = b.draw_dyn(sb.track, sb, &());
+        });
+        backend.end_frame();
+        surface
+    }
+
+    #[test]
+    fn scrollbar_visible_immediately_after_backend_construction() {
+        // `MacBackend::new` seeds the fade clock with its own
+        // construction instant, so a scrollbar painted right away — a
+        // live app's first frame, a gallery capture, this test — still
+        // shows, rather than starting pre-faded before anything has had
+        // a chance to interact with it.
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint_via_backend_raw(&sb, |_| {});
+        let (r, _, _, _) = surface.pixel(4, 5);
+        assert!(
+            r < 255,
+            "scrollbar should be visible right after construction, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_absent_if_never_scrolled_once_idle_interval_elapses() {
+        use crate::primitives::scrollbar::{SCROLLBAR_FADE_HOLD, SCROLLBAR_FADE_OUT};
+
+        // No real scroll ever arrived, but enough time has passed since
+        // construction that the fade has fully run its course — same
+        // terminal state `scrollbar_fades_back_out_after_the_idle_interval`
+        // below reaches after a real scroll.
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint_via_backend_raw(&sb, |b| {
+            let last = b
+                .scroll_last_interaction()
+                .expect("new() seeds a timestamp");
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD + SCROLLBAR_FADE_OUT));
+        });
+        let (r, _, _, _) = surface.pixel(4, 5);
+        assert_eq!(
+            r, 255,
+            "scrollbar should be fully faded once idle, even if never scrolled, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_absent_when_explicitly_marked_never_interacted() {
+        // Test seam: `set_scroll_last_interaction(None)` simulates
+        // "never interacted, already fully faded" directly, without
+        // needing to fast-forward the clock.
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(None);
+        });
+        let (r, _, _, _) = surface.pixel(4, 5);
+        assert_eq!(
+            r, 255,
+            "scrollbar should be fully faded when explicitly marked never-interacted, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_appears_at_full_opacity_right_after_a_scroll_event() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let now = std::time::Instant::now();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            // Mirrors what `super::run`'s `scrollWheel:` handler does on
+            // a real trackpad delta: `note_scroll_activity` stamps "now".
+            // The clock override pins that "now" to a fixed instant so
+            // the probe below is deterministic.
+            b.set_fade_clock_override(Some(now));
+            b.note_scroll_activity();
+        });
+        let (r, _, _, _) = surface.pixel(4, 5);
+        assert!(
+            r < 255,
+            "scrollbar should be visible right after a scroll event, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_fades_back_out_after_the_idle_interval() {
+        use crate::primitives::scrollbar::{SCROLLBAR_FADE_HOLD, SCROLLBAR_FADE_OUT};
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let last = std::time::Instant::now();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(Some(last));
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD + SCROLLBAR_FADE_OUT));
+        });
+        let (r, _, _, _) = surface.pixel(4, 5);
+        assert_eq!(
+            r, 255,
+            "scrollbar should be fully faded after the idle interval, got r={r}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_still_full_opacity_during_the_hold_window() {
+        use crate::primitives::scrollbar::SCROLLBAR_FADE_HOLD;
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let last = std::time::Instant::now();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(Some(last));
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD));
+        });
+        let (r, _, _, _) = surface.pixel(4, 5);
+        assert!(
+            r < 255,
+            "scrollbar should still be visible at the end of the hold window, got r={r}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "win", target_os = "windows"))]
+mod win_tests {
+    use crate::event::Rect;
+    use crate::primitives::scrollbar::Scrollbar;
+    use crate::theme::Theme;
+    use crate::types::{Color, WidgetId};
+    use crate::win::testing::HeadlessSurface;
+
+    const W: u32 = 80;
+    const H: u32 = 200;
+
+    /// Paint `scrollbar` via the shared
+    /// [`crate::primitives::scrollbar::native_surface_paint::paint`]
+    /// through a [`crate::win::surface::D2dSurface`] over `surface`'s
+    /// headless target, exercised here directly.
+    fn paint(scrollbar: &Scrollbar) -> HeadlessSurface {
+        let surface = HeadlessSurface::new(W, H).expect("create surface");
+        // Fill with a known background so blended track/thumb colours
+        // are deterministic to probe.
+        surface
+            .fill_rect(
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                Theme::default().background,
+            )
+            .expect("fill bg");
+        surface
+            .paint(|target| {
+                let mut raw = crate::win::surface::D2dSurface {
+                    target,
+                    dwrite: None,
+                };
+                crate::primitives::scrollbar::native_surface_paint::paint(
+                    scrollbar,
+                    &mut raw,
+                    &Theme::default(),
+                );
+            })
+            .expect("paint scrollbar");
+        surface
+    }
+
+    fn vertical_bar(scroll: f32, total: f32, visible: f32) -> Scrollbar {
+        Scrollbar::vertical(
+            WidgetId::new("sb"),
+            Rect::new(0.0, 0.0, 8.0, H as f32),
+            scroll,
+            total,
+            visible,
+            20.0,
+        )
+    }
+
+    /// Reference alpha blend, independent of production code, for
+    /// computing the expected pixel colour in
+    /// [`track_blends_with_real_background_not_theme_background`].
+    fn expected_alpha_blend(base: Color, over: Color, alpha: f32) -> Color {
+        let mix =
+            |b: u8, o: u8| -> u8 { (b as f32 * (1.0 - alpha) + o as f32 * alpha).round() as u8 };
+        Color::rgb(
+            mix(base.r, over.r),
+            mix(base.g, over.g),
+            mix(base.b, over.b),
+        )
+    }
+
+    /// The scrollbar track blends correctly with the actual background
+    /// beneath it, not with the theme background. This ensures the track
+    /// color is alpha-blended with whatever content is actually underneath
+    /// (editor, terminal, panel header, etc.), not with a premixed theme
+    /// background color.
+    #[test]
+    fn track_blends_with_real_background_not_theme_background() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let real_bg = Color::rgb(200, 30, 30);
+        assert_ne!(
+            (real_bg.r, real_bg.g, real_bg.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "test fixture must differ from theme.background to be a meaningful probe",
+        );
+
+        let surface = HeadlessSurface::new(W, H).expect("create surface");
+        surface
+            .fill_rect(Rect::new(0.0, 0.0, W as f32, H as f32), real_bg)
+            .expect("fill bg");
+        surface
+            .paint(|target| {
+                let mut raw = crate::win::surface::D2dSurface {
+                    target,
+                    dwrite: None,
+                };
+                crate::primitives::scrollbar::native_surface_paint::paint(&sb, &mut raw, &theme);
+            })
+            .expect("paint scrollbar");
+
+        // Not hovered/dragging: track_alpha = 0.20 (see the shared `paint`).
+        let track_alpha = 0.20;
+        let expected = expected_alpha_blend(real_bg, theme.scrollbar_track, track_alpha);
+        let old_halo = expected_alpha_blend(theme.background, theme.scrollbar_track, track_alpha);
+
+        // Probe mid-track, below the thumb (thumb_len ≈ 50px at scroll=0).
+        let c = surface.pixel_at(4, 120);
+        assert_eq!(
+            (c.r, c.g, c.b),
+            (expected.r, expected.g, expected.b),
+            "track should alpha-blend with the real background beneath it",
+        );
+        assert_ne!(
+            (c.r, c.g, c.b),
+            (old_halo.r, old_halo.g, old_halo.b),
+            "track must not premix against theme.background regardless of what's painted underneath",
+        );
+    }
+
+    #[test]
+    fn track_paints_over_background() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint(&sb);
+        let theme = Theme::default();
+        // Probe mid-track at a y the thumb does NOT cover (thumb sits
+        // at the top with thumb_len ≈ 50px when scroll=0).
+        let c = surface.pixel_at(4, 120);
+        assert_ne!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "track should paint something other than plain background",
+        );
+    }
+
+    #[test]
+    fn thumb_paints_differently_than_track_only_zone() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let surface = paint(&sb);
+        // Thumb at top: probe inside thumb_len.
+        let thumb_px = surface.pixel_at(4, 5);
+        // Track only: probe well below the thumb.
+        let track_px = surface.pixel_at(4, 150);
+        assert_ne!(
+            (thumb_px.r, thumb_px.g, thumb_px.b),
+            (track_px.r, track_px.g, track_px.b),
+            "thumb zone should differ from a track-only zone",
+        );
+    }
+
+    #[test]
+    fn dragging_makes_thumb_more_opaque() {
+        let mut sb = vertical_bar(0.0, 200.0, 50.0);
+        let normal = paint(&sb).pixel_at(4, 5);
+        sb.dragging = true;
+        let dragging = paint(&sb).pixel_at(4, 5);
+        assert_ne!(
+            (normal.r, normal.g, normal.b),
+            (dragging.r, dragging.g, dragging.b),
+            "dragging should change the thumb's blended colour",
+        );
+    }
+
+    #[test]
+    fn full_scroll_lands_thumb_at_track_bottom() {
+        // scroll = total - visible should align the thumb's bottom edge
+        // to the track end.
+        let sb = vertical_bar(150.0, 200.0, 50.0);
+        let surface = paint(&sb);
+        let bottom = surface.pixel_at(4, H - 4);
+        let mid = surface.pixel_at(4, 80);
+        assert_ne!(
+            (bottom.r, bottom.g, bottom.b),
+            (mid.r, mid.g, mid.b),
+            "full-scroll: the bottom probe (now inside the thumb) should differ from mid-track",
+        );
+    }
+
+    #[test]
+    fn horizontal_orientation_uses_width() {
+        let track = Rect::new(0.0, 50.0, W as f32, 8.0);
+        let sb = Scrollbar::horizontal(WidgetId::new("h"), track, 0.0, 200.0, 40.0, 10.0);
+        let surface = paint(&sb);
+        // Thumb at left: x ∈ [0, thumb_len) should show thumb;
+        // x past thumb should show track only.
+        let left = surface.pixel_at(2, 54);
+        let right = surface.pixel_at(W - 4, 54);
+        assert_ne!(
+            (left.r, left.g, left.b),
+            (right.r, right.g, right.b),
+            "horizontal: thumb zone (left) should differ from track-only zone (right)",
+        );
+    }
+
+    #[test]
+    fn zero_size_track_is_a_no_op() {
+        let sb = Scrollbar::vertical(
+            WidgetId::new("sb"),
+            Rect::new(0.0, 0.0, 0.0, 0.0),
+            0.0,
+            200.0,
+            50.0,
+            20.0,
+        );
+        // Must not panic (a zero-size fill_rect is a no-op D2D call), and
+        // must genuinely paint nothing: probe a few points across the
+        // surface and confirm they're all still the plain background
+        // `paint()` filled before invoking the scrollbar rasteriser.
+        let surface = paint(&sb);
+        let theme = Theme::default();
+        for (x, y) in [(4, 4), (4, H / 2), (4, H - 4)] {
+            let c = surface.pixel_at(x, y);
+            assert_eq!(
+                (c.r, c.g, c.b),
+                (theme.background.r, theme.background.g, theme.background.b),
+                "a zero-size track should paint nothing, leaving the background untouched at ({x}, {y})",
+            );
+        }
+    }
+
+    // ── Scroll-driven idle fade ─────────────────────────────────────
+    //
+    // Unlike `paint` above (which exercises `native_surface_paint::paint`
+    // directly, always at full opacity), these tests go through
+    // `WinBackend`'s `draw_dyn` itself, so they also exercise
+    // `WinBackend::scrollbar_fade_opacity` — the render-side half of the
+    // overlay idle-fade seam `super::run`'s `WM_MOUSEWHEEL`/
+    // `WM_MOUSEHWHEEL` handler drives via `note_scroll_activity`. Mirrors
+    // `macos::scrollbar`'s own "Scroll-driven idle fade" section.
+
+    fn paint_via_backend_raw(
+        sb: &Scrollbar,
+        configure: impl FnOnce(&mut crate::win::backend::WinBackend),
+    ) -> HeadlessSurface {
+        use crate::backend::DrawsPrimitives;
+        use crate::event::Viewport;
+        use crate::win::backend::WinBackend;
+        use crate::Backend;
+
+        let surface = HeadlessSurface::new(W, H).expect("create surface");
+        surface
+            .fill_rect(
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                Theme::default().background,
+            )
+            .expect("fill bg");
+        let mut backend = WinBackend::new();
+        backend
+            .attach_headless(surface.target().clone(), W, H)
+            .expect("attach headless surface");
+        configure(&mut backend);
+        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
+        let _ = backend.draw_dyn(sb.track, sb, &());
+        backend.end_frame();
+        surface
+    }
+
+    /// `WinBackend::new` seeds the fade clock with its own construction
+    /// instant, so a scrollbar painted right away — a live app's first
+    /// frame, a gallery capture, this test — still shows, rather than
+    /// starting pre-faded before anything has had a chance to interact
+    /// with it.
+    #[test]
+    fn scrollbar_visible_immediately_after_backend_construction() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let surface = paint_via_backend_raw(&sb, |_| {});
+        let c = surface.pixel_at(4, 5);
+        assert_ne!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "scrollbar should be visible right after construction"
+        );
+    }
+
+    #[test]
+    fn scrollbar_absent_if_never_scrolled_once_idle_interval_elapses() {
+        use crate::primitives::scrollbar::{SCROLLBAR_FADE_HOLD, SCROLLBAR_FADE_OUT};
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            let last = b
+                .scroll_last_interaction()
+                .expect("new() seeds a timestamp");
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD + SCROLLBAR_FADE_OUT));
+        });
+        let c = surface.pixel_at(4, 5);
+        assert_eq!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "scrollbar should be fully faded once idle, even if never scrolled"
+        );
+    }
+
+    /// Test seam: `set_scroll_last_interaction(None)` simulates "never
+    /// interacted, already fully faded" directly, without needing to
+    /// fast-forward the clock.
+    #[test]
+    fn scrollbar_absent_when_explicitly_marked_never_interacted() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(None);
+        });
+        let c = surface.pixel_at(4, 5);
+        assert_eq!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "scrollbar should be fully faded when explicitly marked never-interacted"
+        );
+    }
+
+    #[test]
+    fn scrollbar_appears_at_full_opacity_right_after_a_scroll_event() {
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let now = std::time::Instant::now();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            // Mirrors what `super::run`'s `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`
+            // handler does on a real wheel delta: `note_scroll_activity`
+            // stamps "now". The clock override pins that "now" to a
+            // fixed instant so the probe below is deterministic.
+            b.set_fade_clock_override(Some(now));
+            b.note_scroll_activity();
+        });
+        let c = surface.pixel_at(4, 5);
+        assert_ne!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "scrollbar should be visible right after a scroll event"
+        );
+    }
+
+    #[test]
+    fn scrollbar_fades_back_out_after_the_idle_interval() {
+        use crate::primitives::scrollbar::{SCROLLBAR_FADE_HOLD, SCROLLBAR_FADE_OUT};
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let last = std::time::Instant::now();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(Some(last));
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD + SCROLLBAR_FADE_OUT));
+        });
+        let c = surface.pixel_at(4, 5);
+        assert_eq!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "scrollbar should be fully faded after the idle interval"
+        );
+    }
+
+    #[test]
+    fn scrollbar_still_full_opacity_during_the_hold_window() {
+        use crate::primitives::scrollbar::SCROLLBAR_FADE_HOLD;
+
+        let sb = vertical_bar(0.0, 200.0, 50.0);
+        let theme = Theme::default();
+        let last = std::time::Instant::now();
+        let surface = paint_via_backend_raw(&sb, |b| {
+            b.set_scroll_last_interaction(Some(last));
+            b.set_fade_clock_override(Some(last + SCROLLBAR_FADE_HOLD));
+        });
+        let c = surface.pixel_at(4, 5);
+        assert_ne!(
+            (c.r, c.g, c.b),
+            (theme.background.r, theme.background.g, theme.background.b),
+            "scrollbar should still be visible at the end of the hold window"
+        );
     }
 }

@@ -45,7 +45,7 @@
 //               and paints no text contributes **nothing** to the frame
 //               inventory, and `zones()` stays empty until a paint site
 //               calls `Backend::register_zone` (quadraui#490 — today only
-//               `AppShell::render` does).
+//               `ShellView::render` does).
 //
 // That is why the chrome-only descriptors below (scrollbar, terminal
 // divider, drop overlay) are the sharp end of contract §5b: on a pixel
@@ -83,12 +83,13 @@ mod ms11_492_c0_paint_smoke {
     use quadraui::gtk::testing::GtkDriver;
     use quadraui::testing::{ConformanceDriver, FrameInventory, LogicalViewport};
     use quadraui::tui::testing::TuiDriver;
+    use quadraui::DrawsPrimitives;
     use quadraui::{
         compute_hunks, AppLogic, Backend, Color, CommandLine, Decoration, DiffEditability,
         DiffMode, DiffPane, DiffView, DropOverlay, ListItem, ListView, MessageList, MessageRow,
         PipelineStage, PipelineView, ProgressBar, Reaction, Rect, ScrollAxis, Scrollbar,
         SelectionMode, Spinner, StageStatus, StatusBar, StatusBarSegment, StyledSpan, StyledText,
-        TabBar, TabItem, TextDisplay, TextDisplayLine, Tooltip, TooltipMeasure, TooltipPlacement,
+        TabBar, TabItem, TerminalDivider, TextDisplay, TextDisplayLine, Tooltip, TooltipMeasure, TooltipPlacement,
         TreeRow, TreeStyle, TreeView, UiEvent, WidgetId,
     };
 
@@ -137,7 +138,7 @@ mod ms11_492_c0_paint_smoke {
     const CASES: &[PrimitiveCase] = &[
         // ── Text-bearing primitives ──────────────────────────────────────
         PrimitiveCase {
-            method: "draw_status_bar",
+            method: "draw_dyn(StatusBar)",
             needle: Some("c0stat"),
             paint: |b, area| {
                 let lh = b.line_height();
@@ -152,11 +153,11 @@ mod ms11_492_c0_paint_smoke {
                     }],
                     right_segments: vec![],
                 };
-                let _ = b.draw_status_bar(Rect::new(0.0, 0.0, area.width, lh), &bar, None, None);
+                let _ = b.draw_dyn(Rect::new(0.0, 0.0, area.width, lh), &bar, &());
             },
         },
         PrimitiveCase {
-            method: "draw_tab_bar",
+            method: "draw_dyn(TabBar)",
             needle: Some("c0tabs"),
             paint: |b, area| {
                 let lh = b.line_height();
@@ -174,12 +175,13 @@ mod ms11_492_c0_paint_smoke {
                     active_accent: None,
                     show_tab_close: false,
                     compact: false,
+                    ..Default::default()
                 };
-                let _ = b.draw_tab_bar(Rect::new(0.0, 0.0, area.width, lh), &bar, None);
+                let _ = b.draw_dyn(Rect::new(0.0, 0.0, area.width, lh), &bar, &());
             },
         },
         PrimitiveCase {
-            method: "draw_command_line",
+            method: "draw_dyn(CommandLine)",
             needle: Some("c0cmd"),
             paint: |b, area| {
                 let lh = b.line_height();
@@ -188,12 +190,13 @@ mod ms11_492_c0_paint_smoke {
                     text: ":c0cmd".to_string(),
                     cursor_offset: None,
                     right_align: false,
+                    selection: None,
                 };
-                b.draw_command_line(Rect::new(0.0, 0.0, area.width, lh), &cmd);
+                let _ = b.draw_dyn(Rect::new(0.0, 0.0, area.width, lh), &cmd, &());
             },
         },
         PrimitiveCase {
-            method: "draw_message_list",
+            method: "draw_dyn(MessageList)",
             needle: Some("c0msg"),
             paint: |b, area| {
                 let list = MessageList {
@@ -201,11 +204,11 @@ mod ms11_492_c0_paint_smoke {
                     rows: vec![MessageRow::new("c0msg", Color::rgb(220, 220, 220), 0.0)],
                     scroll_top: 0,
                 };
-                b.draw_message_list(area, &list);
+                let _ = b.draw_dyn(area, &list, &());
             },
         },
         PrimitiveCase {
-            method: "draw_text_display",
+            method: "draw_dyn(TextDisplay)",
             needle: Some("c0text"),
             paint: |b, area| {
                 let td = TextDisplay {
@@ -216,17 +219,18 @@ mod ms11_492_c0_paint_smoke {
                         timestamp: None,
                     }],
                     scroll_offset: 0,
+                    items_window: None,
                     auto_scroll: true,
                     max_lines: 0,
                     has_focus: false,
                     title: None,
                     show_scrollbar: false,
                 };
-                b.draw_text_display(area, &td);
+                let _ = b.draw_dyn(area, &td, &());
             },
         },
         PrimitiveCase {
-            method: "draw_list",
+            method: "draw_dyn(ListView)",
             needle: Some("c0list"),
             paint: |b, area| {
                 let list = ListView {
@@ -240,17 +244,20 @@ mod ms11_492_c0_paint_smoke {
                     }],
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
                     has_focus: false,
                     bordered: false,
                     h_scroll: 0,
                     max_content_width: None,
                     show_v_scrollbar: false,
+                    striped: false,
                 };
-                b.draw_list(area, &list);
+                let _ = b.draw_dyn(area, &list, &());
             },
         },
         PrimitiveCase {
-            method: "draw_tree",
+            method: "draw_dyn(TreeView)",
             needle: Some("c0tree"),
             paint: |b, area| {
                 let tree = TreeView {
@@ -268,14 +275,16 @@ mod ms11_492_c0_paint_smoke {
                     selection_mode: SelectionMode::Single,
                     selected_path: None,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
                     style: TreeStyle::default(),
                     has_focus: false,
                 };
-                b.draw_tree(area, &tree);
+                let _ = b.draw_dyn(area, &tree, &());
             },
         },
         PrimitiveCase {
-            method: "draw_pipeline_view",
+            method: "draw_dyn(PipelineView)",
             needle: Some("c0pipe"),
             paint: |b, area| {
                 let view = PipelineView {
@@ -287,11 +296,11 @@ mod ms11_492_c0_paint_smoke {
                     }],
                     focused_stage: None,
                 };
-                let _ = b.draw_pipeline_view(area, &view);
+                let _ = b.draw_dyn(area, &view, &());
             },
         },
         PrimitiveCase {
-            method: "draw_diff_view",
+            method: "draw_dyn(DiffView)",
             needle: Some("c0diff"),
             paint: |b, area| {
                 // Named by #492 itself: "including the current macOS
@@ -314,11 +323,11 @@ mod ms11_492_c0_paint_smoke {
                     focused_pane: DiffPane::Left,
                     has_focus: false,
                 };
-                let _ = b.draw_diff_view(area, &view);
+                let _ = b.draw_dyn(area, &view, &());
             },
         },
         PrimitiveCase {
-            method: "draw_tooltip",
+            method: "draw_dyn(Tooltip)",
             needle: Some("c0tip"),
             paint: |b, area| {
                 let cw = b.char_width();
@@ -331,17 +340,18 @@ mod ms11_492_c0_paint_smoke {
                     placement: TooltipPlacement::Bottom,
                     bg: None,
                     fg: None,
+                    chrome: Default::default(),
                 };
                 // Room for a border on all four sides plus the whole label
                 // — a box measured to exactly `border + text + border`
                 // leaves a backend no padding and clips the last glyph.
                 let measure = TooltipMeasure::new(cw * 9.0, lh * 3.0);
                 let layout = tooltip.layout(anchor, area, measure, lh);
-                b.draw_tooltip(&tooltip, &layout);
+                let _ = b.draw_dyn(layout.bounds, &tooltip, &());
             },
         },
         PrimitiveCase {
-            method: "draw_spinner",
+            method: "draw_dyn(Spinner)",
             needle: Some("c0spin"),
             paint: |b, area| {
                 let cw = b.char_width();
@@ -352,12 +362,12 @@ mod ms11_492_c0_paint_smoke {
                     frame_idx: 0,
                     accent: None,
                 };
-                let _ = b.draw_spinner(Rect::new(0.0, 0.0, cw * 20.0, lh), &spinner);
+                let _ = b.draw_dyn(Rect::new(0.0, 0.0, cw * 20.0, lh), &spinner, &());
                 let _ = area;
             },
         },
         PrimitiveCase {
-            method: "draw_progress",
+            method: "draw_dyn(ProgressBar)",
             needle: Some("c0prog"),
             paint: |b, area| {
                 let cw = b.char_width();
@@ -370,7 +380,7 @@ mod ms11_492_c0_paint_smoke {
                     cancellable: false,
                     accent: None,
                 };
-                let _ = b.draw_progress(Rect::new(0.0, 0.0, cw * 30.0, lh * 2.0), &bar);
+                let _ = b.draw_dyn(Rect::new(0.0, 0.0, cw * 30.0, lh * 2.0), &bar, &());
                 let _ = area;
             },
         },
@@ -382,7 +392,7 @@ mod ms11_492_c0_paint_smoke {
         // cannot see them is a C0 tier that cannot tell "drew the
         // scrollbar" from "took the no-op default".
         PrimitiveCase {
-            method: "draw_scrollbar",
+            method: "draw_dyn(Scrollbar)",
             needle: None,
             paint: |b, area| {
                 let cw = b.char_width();
@@ -396,19 +406,23 @@ mod ms11_492_c0_paint_smoke {
                     hovered: false,
                     dragging: false,
                 };
-                b.draw_scrollbar(track, &sb);
+                let _ = b.draw_dyn(track, &sb, &());
+                b.register_zone(id("scrollbar"), track);
             },
         },
         PrimitiveCase {
-            method: "draw_terminal_divider",
+            method: "draw_dyn(TerminalDivider)",
             needle: None,
             paint: |b, area| {
                 let lh = b.line_height();
-                b.draw_terminal_divider(Rect::new(0.0, lh * 2.0, area.width, lh));
+                let rect = Rect::new(0.0, lh * 2.0, area.width, lh);
+                let divider = TerminalDivider::new(id("terminal-divider"));
+                let _ = b.draw_dyn(rect, &divider, &());
+                b.register_zone(id("terminal-divider"), rect);
             },
         },
         PrimitiveCase {
-            method: "draw_drop_overlay",
+            method: "draw_dyn(DropOverlay)",
             needle: None,
             paint: |b, area| {
                 let cw = b.char_width();
@@ -418,7 +432,9 @@ mod ms11_492_c0_paint_smoke {
                     insertion_bar: None,
                     ghost_position: None,
                 };
-                b.draw_drop_overlay(&overlay);
+                let bounds = overlay.bounds();
+                let _ = b.draw_dyn(bounds, &overlay, &());
+                b.register_zone(WidgetId::new(quadraui::DROP_OVERLAY_ZONE_ID), bounds);
                 let _ = area;
             },
         },
@@ -595,7 +611,7 @@ mod ms11_492_c0_paint_smoke {
     //
     // RED TODAY for the chrome-only descriptors on the pixel backend. A
     // GTK scrollbar / terminal divider / drop overlay paints no text, and
-    // no paint site outside `AppShell::render` calls
+    // no paint site outside `ShellView::render` calls
     // `Backend::register_zone` (quadraui#490), so the frame that drew it is
     // byte-identical to the frame that took the trait's no-op default.
     // That indistinguishability is the whole premise of #492.

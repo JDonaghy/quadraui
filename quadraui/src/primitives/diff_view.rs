@@ -46,8 +46,12 @@ use crate::theme::Theme;
 use crate::types::{Color, WidgetId};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "tui")]
+pub(crate) mod paint_cells;
+
 /// The kind of change a [`DiffRow`] represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DiffRowKind {
     /// Line is identical on both sides.
     Same,
@@ -64,6 +68,7 @@ pub enum DiffRowKind {
 /// Either side may be `None` (padding row) when one side has more lines
 /// in a change run than the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiffRow {
     /// Content from the left (original) file, or `None` for padding.
     pub left: Option<String>,
@@ -137,6 +142,7 @@ pub fn unified_row_text(row: &DiffRow) -> &str {
 
 /// A contiguous group of rows to display, bracketed by context lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiffHunk {
     /// 1-based line number of the first row's left content in the original
     /// left text. Used to render `@@ -left_start,N +right_start,M @@` headers
@@ -165,6 +171,7 @@ pub fn unified_hunk_header(hunk: &DiffHunk) -> String {
 
 /// Display mode for the diff widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DiffMode {
     /// Two-column layout: left (original) on the left, right (modified) on
     /// the right, separated by a centre divider.
@@ -184,6 +191,7 @@ pub enum DiffMode {
 /// deletion) ships in a follow-up. On GTK v1 this setting is accepted but
 /// the right pane renders read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DiffEditability {
     /// Both panes are read-only (default).
     #[default]
@@ -197,6 +205,7 @@ pub enum DiffEditability {
 
 /// Which pane has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DiffPane {
     /// Left (original) pane.
     #[default]
@@ -205,7 +214,8 @@ pub enum DiffPane {
     Right,
 }
 
-/// Layout information returned by `draw_diff_view`.
+/// Scroll-clamp summary of a [`DiffView`]'s layout
+/// ([`DiffViewGeometry::as_layout`]).
 ///
 /// Used by `AppLogic` to clamp scroll offsets after a resize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,8 +358,7 @@ pub enum DiffViewHit {
 }
 
 impl DiffViewGeometry {
-    /// The [`DiffViewLayout`] scroll-clamp summary for this geometry —
-    /// every backend's `draw_diff_view` returns this.
+    /// The [`DiffViewLayout`] scroll-clamp summary for this geometry.
     pub fn as_layout(&self) -> DiffViewLayout {
         DiffViewLayout {
             visible_rows: self.visible_rows,
@@ -402,7 +411,7 @@ fn scroll_window(scroll_offset: usize, visible_rows: usize, total: usize) -> (us
 /// The `DiffView` primitive: a two-pane or unified diff viewer.
 ///
 /// Apps build this from pre-computed [`DiffHunk`]s (via
-/// `quadraui::diff::compute_hunks`) and pass it to `backend.draw_diff_view`.
+/// `quadraui::diff::compute_hunks`) and paint it with `draw_primitive`.
 /// The backend never recomputes the diff — it only rasterises.
 ///
 /// # Examples
@@ -439,6 +448,7 @@ fn scroll_window(scroll_offset: usize, visible_rows: usize, total: usize) -> (us
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiffView {
     /// Stable identifier for this widget instance.
     pub id: WidgetId,
@@ -611,9 +621,202 @@ impl DiffView {
     }
 }
 
-// Unified implementation of `draw_diff_view` for all backends (gtk, macos,
-// tui, win), written against [`crate::paint_surface::PaintSurface`] instead
-// of any one backend's drawing API. Uses the layout geometry from
+// ── Widget contract ───────────────────────────────────────────────────────────
+
+/// Rows one wheel notch scrolls a [`DiffView`] by.
+const DIFF_WHEEL_ROWS_PER_NOTCH: f32 = 3.0;
+
+/// What a [`DiffView`] reports. `scroll_offset` and `focused_pane` are the
+/// app's: it writes each back onto the descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum DiffViewEvent {
+    /// A wheel notch or PageUp/PageDown scrolled the view to
+    /// `scroll_offset`, already clamped so the last line stays reachable.
+    Scrolled { scroll_offset: usize },
+    /// Tab or a click moved keyboard focus to `pane` (side-by-side mode).
+    PaneFocused { pane: DiffPane },
+}
+
+impl crate::interactive::WidgetAction for DiffViewEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::DiffView(id, self)
+    }
+}
+
+/// [`DiffView`]'s layout on the widget contract: the geometry plus the
+/// row pitch it was laid out at, which the pixel painter needs again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffViewPrimitiveLayout {
+    /// Rows, panes, header and the visible window.
+    pub geometry: DiffViewGeometry,
+    /// The row pitch the geometry was laid out at: one cell on a cell
+    /// grid, the editor font's line height on pixels.
+    pub line_height: f32,
+}
+
+impl DiffView {
+    /// The offset `delta` rows from the current one, clamped so the last
+    /// display line stays reachable — the event, or `None` when the view
+    /// is already at that edge.
+    fn scrolled_by(&self, layout: &DiffViewPrimitiveLayout, delta: isize) -> Option<DiffViewEvent> {
+        let g = &layout.geometry;
+        let max = g.total_rows.saturating_sub(g.visible_rows);
+        let scroll_offset = crate::primitives::scrollbar::scroll_by_clamped(
+            self.scroll_offset.min(max),
+            delta,
+            max,
+        );
+        (scroll_offset != self.scroll_offset).then_some(DiffViewEvent::Scrolled { scroll_offset })
+    }
+}
+
+impl crate::primitive::Primitive for DiffView {
+    type Layout = DiffViewPrimitiveLayout;
+    type Event = DiffViewEvent;
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::DiffView(self.clone())
+    }
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// A diff is editor-class content, painted in the editor font.
+    fn font_role(&self) -> crate::FontRole {
+        crate::FontRole::Editor
+    }
+
+    /// [`DiffView::layout`] at one cell per row on a cell grid, at the
+    /// editor font's line height on pixels.
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+        let line_height = match ctx.units() {
+            crate::primitive::Units::Cells => 1.0,
+            _ => ctx.editor_line_height(),
+        };
+        DiffViewPrimitiveLayout {
+            geometry: self.layout(rect, line_height),
+            line_height,
+        }
+    }
+
+    fn paint(
+        &self,
+        layout: &Self::Layout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        native_surface_paint::paint(
+            self,
+            surface,
+            env.theme(),
+            layout.geometry.bounds,
+            layout.line_height,
+        );
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        let _ = (layout, surface, env);
+    }
+
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &Self::Layout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        paint_cells::paint(cells, self, &layout.geometry, env.theme());
+    }
+}
+
+impl crate::interactive::Interactive for DiffView {
+    type State = ();
+    type Action = DiffViewEvent;
+
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::Stop
+    }
+
+    /// - A wheel notch scrolls three rows; PageUp/PageDown scroll one
+    ///   visible window. Each reports [`DiffViewEvent::Scrolled`].
+    /// - Tab, side by side, moves focus to the other pane
+    ///   ([`DiffViewEvent::PaneFocused`]).
+    /// - A left press takes focus, and on a pane other than the focused
+    ///   one reports [`DiffViewEvent::PaneFocused`].
+    ///
+    /// Any other key bubbles.
+    fn handle(
+        &self,
+        _state: &mut (),
+        event: &crate::interactive::RoutedEvent,
+        layout: &Self::Layout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DiffViewEvent> {
+        use crate::interactive::{PointerKind, RoutedEvent};
+        use crate::{Handled, Key, NamedKey};
+
+        let scroll = |delta: isize| match self.scrolled_by(layout, delta) {
+            Some(event) => Handled::Event(event),
+            None => Handled::Consumed,
+        };
+        match event {
+            RoutedEvent::Wheel { dy, .. } => {
+                let delta =
+                    crate::primitives::scrollbar::wheel_row_delta(*dy, DIFF_WHEEL_ROWS_PER_NOTCH);
+                if delta == 0 {
+                    return Handled::Ignored;
+                }
+                scroll(delta)
+            }
+            RoutedEvent::Key(key) => {
+                let page = layout.geometry.visible_rows.max(1) as isize;
+                match key.key {
+                    Key::Named(NamedKey::PageDown) => scroll(page),
+                    Key::Named(NamedKey::PageUp) => scroll(-page),
+                    Key::Named(NamedKey::Tab) if self.mode == DiffMode::SideBySide => {
+                        Handled::Event(DiffViewEvent::PaneFocused {
+                            pane: match self.focused_pane {
+                                DiffPane::Left => DiffPane::Right,
+                                DiffPane::Right => DiffPane::Left,
+                            },
+                        })
+                    }
+                    _ => Handled::Ignored,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                local,
+                ..
+            } => {
+                cx.request_focus(None);
+                let b = layout.geometry.bounds;
+                match layout.geometry.hit_test(local.x + b.x, local.y + b.y) {
+                    DiffViewHit::Row {
+                        pane: Some(pane), ..
+                    } if pane != self.focused_pane => {
+                        Handled::Event(DiffViewEvent::PaneFocused { pane })
+                    }
+                    _ => Handled::Consumed,
+                }
+            }
+            _ => Handled::Ignored,
+        }
+    }
+}
+
+// The pixel paint for every pixel backend, written against
+// [`crate::paint_surface::PaintSurface`] instead of any one backend's
+// drawing API. Uses the layout geometry from
 // [`DiffView::layout`] and applies row colouring and text from the
 // [`row_colors`] and [`unified_row_style`] functions.
 //
@@ -650,8 +853,7 @@ pub(crate) mod native_surface_paint {
     const UNIFIED_PAD: f32 = 2.0;
 
     /// Paint a [`DiffView`] into `rect` on `surface`, returning
-    /// [`DiffViewLayout`] for scroll clamping — same contract as every
-    /// deleted per-backend `draw_diff_view`.
+    /// [`DiffViewLayout`] for scroll clamping.
     pub(crate) fn paint(
         view: &DiffView,
         surface: &mut dyn PaintSurface,

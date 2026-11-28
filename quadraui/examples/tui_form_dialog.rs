@@ -1,7 +1,7 @@
 //! `cargo run --example tui_form_dialog --features tui`
 //!
 //! Renders a `Dialog` hosting a multi-field `Form` (Name + Description)
-//! via `DialogInput::Form`, driven through `FormDialogController`.
+//! via `DialogInput::Form`, driven through `FormDialog`.
 //!
 //! Controls:
 //! - `Tab` / `Shift+Tab`  move focus across the fields and buttons
@@ -13,6 +13,6 @@
 #[path = "common/form_dialog_demo.rs"]
 mod form_dialog_demo;
 
-fn main() -> std::io::Result<()> {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::tui::run(form_dialog_demo::FormDialogApp::new())
 }

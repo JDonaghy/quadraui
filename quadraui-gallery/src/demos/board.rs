@@ -6,15 +6,31 @@
 //! cards) — the same [`BoardModel`] shape, showing it handles the
 //! nothing-to-select case gracefully.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
     Backend, BackendCaps, BadgeStatus, BoardAction, BoardCard, BoardColumn, BoardHit, BoardModel,
-    CardBadge, Color, InteractionState, Key, MoveDir, Reaction, Rect, StatusBar, StatusBarSegment,
-    UiEvent, WidgetId,
+    CardBadge, Color, Key, MoveDir, Reaction, Rect, StatusBar, StatusBarSegment, Style, UiEvent,
+    WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("board.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct BoardDemo {
@@ -40,12 +56,12 @@ impl BoardDemo {
     }
 
     fn board_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0))
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 
@@ -191,14 +207,10 @@ impl Demo for BoardDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let board_rect = Self::board_rect(area, backend);
-        let _ = backend.draw_board(board_rect, self.model(variant));
+        let _ = backend.draw_primitive(board_rect, self.model(variant));
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(), &());
     }
 
     fn handle(
@@ -224,7 +236,7 @@ impl Demo for BoardDemo {
             }
             UiEvent::MouseDown { position, .. } => {
                 let board_rect = Self::board_rect(area, backend);
-                let layout = backend.board_layout(board_rect, self.model(variant));
+                let layout = backend.layout_primitive(board_rect, self.model(variant));
                 match layout.hit_test(position.x, position.y) {
                     BoardHit::Card(id) => {
                         let title = self

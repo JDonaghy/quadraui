@@ -8,17 +8,15 @@
 //!
 //! [`QuiApp`] wraps a `quadraui::tui::testing::TuiDriver` running an
 //! in-crate [`NodeAppLogic`] that holds one [`quadraui_binding_core::BindingHost`]
-//! (the six fixed primitive slots, any additive slots, and the
-//! backend-settings replay store) plus a [`quadraui_binding_core::InteractionEngine`],
+//! (the backend-settings replay store) plus a [`quadraui_binding_core::InteractionEngine`],
 //! the registered-callback bridge, and a pending-error slot -- the napi-rs
 //! analog of `quadraui-py`'s `PyAppLogic`. The surface is the headless
 //! driver loop (`new`, `step`, `run`, `screen`, `screen_contains`, `resize`,
-//! `push_key_event`, `slot_clear`), the callback bridge (`setHandler`,
-//! `setTickHandler`, `setRender`, `actions`), and the descriptor decode
-//! adapter below: the six fixed `insert*` methods, `pushEvent`, and the
-//! additive-primitive `insertExtra`/`insertProgress`/`insertSpinner`/
-//! `insertImage`/`clearExtra`. The remaining mechanical method groups each
-//! get their own sibling module, every one a thin leaf over the same
+//! `push_key_event`), the callback bridge (`setHandler`, `setTickHandler`,
+//! `setRender`, `actions`), and the descriptor decode adapter below:
+//! `pushEvent` and the `render` callback's own descriptor decode. The
+//! remaining mechanical method groups each get their own sibling module,
+//! every one a thin leaf over the same
 //! `BindingHost`/`InteractionEngine`/`Backend`/`PlatformServices` surface
 //! `quadraui-py` already wraps: `clipboard` (`Clipboard`), `overlays`
 //! (`InteractionEngine`'s toast/tooltip/completions/float/rich-text-popup
@@ -70,13 +68,13 @@
 //! decode medium a given entry point needs:
 //! - [`decode_direct`] hands napi's own `Env::from_js_value` (gated behind
 //!   this crate's `serde-json` feature on the `napi` dependency) straight to
-//!   a derived `Deserialize` type -- the six fixed primitive slots and every
-//!   overlay's own descriptor shape, none of which carries a byte-string/
+//!   a derived `Deserialize` type -- every overlay's own descriptor shape,
+//!   none of which carries a byte-string/
 //!   float field at risk of the two pre-checks below, or a nested
 //!   newtype-struct identifier (see [`decode_via_json`]).
 //! - [`decode_via_core`] first materializes the JS value into one
 //!   [`serde_json::Value`] via [`to_descriptor_value`], then hands `&value`
-//!   to a kind-dispatched core decoder (`decode_extra_primitive` today;
+//!   to a kind-dispatched core decoder (`decode_overlay` today;
 //!   `decode_layout_node`/`decode_render_output` are exercised directly
 //!   against a hand-built `serde_json::Value` by this module's own tests,
 //!   with no napi-visible method routing JS input through them yet, since
@@ -115,8 +113,7 @@
 //!   custom-exception-class mechanism at the FFI boundary the way PyO3's
 //!   `create_exception!` does, so the tag lives in the message instead of a
 //!   distinct JS class (`assert.throws(fn, /InvalidDescriptorError/)` on the
-//!   JS side). An already-occupied slot/kind raises [`slot_occupied_error`]
-//!   (tagged `SlotOccupiedError`) before any decode is attempted.
+//!   JS side).
 //!
 //! A Rust panic reaching a driver call is caught at the [`QuiApp::guarded`]
 //! boundary, raised as a JS `Error` instead of unwinding into Node, and
@@ -129,7 +126,7 @@
 //!
 //! **ShellApp / `QuiApp.runShell`.** [`QuiShellApp`] wraps a
 //! `quadraui::shell_adapter::ShellAdapter<NodeShellApp>` running headlessly
-//! over a `TuiDriver` (an `AppShell` -- activity bar, sidebar, optional
+//! over a `TuiDriver` (a `ShellView` -- activity bar, sidebar, optional
 //! bottom-panel tab strip -- around JS-registered content and event
 //! handlers), the napi-rs analog of `quadraui-py`'s own `QuiShellApp` /
 //! `PyShellApp`. `driver_with_shell` returns `TuiDriver<impl AppLogic>`: an
@@ -148,7 +145,7 @@
 //! kind-dispatched decoder in this crate uses -- `&serde_json::Value`
 //! implements `serde::Deserializer` directly, so no extra wrapper is
 //! needed) and builds the [`NodeShellApp`]/driver pair around it.
-//! `AppShellEvent`/`BottomPanelEvent` each have their own hand-written
+//! `ShellEvent`/`BottomPanelEvent` each have their own hand-written
 //! `Serialize` impl upstream (not derived -- see that impl's own doc for
 //! why), so this binding converts them through `serde_json::to_value` +
 //! `Env::to_js_value` directly, the same `encode_via_json` shape every
@@ -172,7 +169,7 @@
 //! driver's own `step_driver`, exactly as fit for a JS `setInterval`/
 //! `setImmediate` loop (see `js/index.ts`'s `pump` helper) as the headless
 //! path already was. [`QuiApp::check_not_live`] rejects every configuration
-//! method (`setHandler`, `insertButton`, `actions`, ...) once a live
+//! method (`setHandler`, `setRender`, `actions`, ...) once a live
 //! session is running, the same "configure once, up front, before
 //! starting" discipline `quadraui-py`'s own doc describes for
 //! `run_tui`/`run_native` -- there, Python's blocking call makes that
@@ -258,6 +255,7 @@
 //! called, reusing both rather than building a separate delay mechanism.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
@@ -276,14 +274,17 @@ use serde_json::Value as JsonValue;
 
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::tui::{RunConfig, StepOutcome, TuiRunner};
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, AppShellEvent, AppShellLayout, Backend, BackendCaps, BottomPanelEvent, Button,
-    ContextMenuItem, DataTable, DialogButton, FloatMeasure, ImageSource, ListView, Notification,
-    Point, PointerShape, Reaction, Rect, RgbaImage, ShellApp, ShellConfig, ShellContext, TabBar,
-    TextDisplay, Toast, ToastCorner, Tooltip, TreeView, UiEvent, UserPayload, WidgetId,
+    A11yChild, A11yInfo, AppLogic, Backend, BackendCaps, BottomPanelEvent, CanvasRegion,
+    ContextMenuItem, DrawOp, ImageSource, LayoutCtx, Notification, PointerShape, Reaction, Rect,
+    RgbaImage, ShellApp, ShellConfig, ShellContext, ShellEvent, ShellLayout, UiEvent, UserPayload,
+    WidgetId,
 };
 #[cfg(test)]
 use quadraui_binding_core::callback_reaction;
+use quadraui_binding_core::register_scripted_widget as core_register_scripted_widget;
+use quadraui_binding_core::{apply_deferred_action, DeferredAction, DeferredError};
 // Exactly the three conditions under which `LiveRunner::Gtk`/`Mac`/`Win`
 // below actually constructs a real runner (`not(feature = "gtk")`/
 // `not(feature = "macos")` excludes the higher-priority native backends the
@@ -306,21 +307,21 @@ use quadraui_binding_core::callback_reaction;
 use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
     add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction_for_render,
-    caret_shape, clear_recent_documents, click_down_up_events, color_depth_name,
-    decode_extra_primitive, decode_layout_dialog, decode_popover, decode_render_output_with_styles,
-    decode_shell_config, decode_style_overrides, dialog_severity, draw_bands, end_power_save_block,
-    font_role, guarded as core_guarded, install_crash_handler, is_default_protocol_client,
-    key_pressed_event, login_item_enabled, menu_for_surface, merge_overrides,
-    message_dialog_options_from_buttons, paint_layout, pointer_shape, record_pending_error,
-    remove_as_default_protocol_client, render_overlays, resolve_app_path, resolve_layout_node,
-    resolve_render_refs, set_app_identifier, set_as_default_protocol_client, set_dock_menu,
+    caret_shape, clear_recent_documents, click_down_up_events, collect_leaf_tooltips,
+    color_depth_name, decode_overlay, decode_render_output_with_styles, decode_shell_config,
+    decode_style_overrides, draw_bands, end_power_save_block, font_role, guarded as core_guarded,
+    install_crash_handler, is_default_protocol_client, key_pressed_event, login_item_enabled,
+    menu_for_surface, merge_overrides, overlay_anchor_from_value, paint_layout, pointer_shape,
+    record_pending_error, remove_as_default_protocol_client, render_overlays, resolve_app_path,
+    resolve_layout_node, set_app_identifier, set_as_default_protocol_client, set_dock_menu,
     set_jump_list, set_login_item, step_driver, take_pending_error as core_take_pending_error,
-    text_display_from_lines, theme_color_value, toast_corner, update_apply_on_quit,
-    update_check_for_update, update_download_and_stage, validate_style_set_name,
-    widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
-    DialogContentSize, ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine,
-    OverrideError, RenderOutput, ServiceError, StyleContext, UpdateInfoWire, WindowCloseHandling,
-    SLOT_BUTTON, SLOT_DATA_TABLE, SLOT_LIST, SLOT_TAB_BAR, SLOT_TEXT_DISPLAY, SLOT_TREE,
+    text_display_from_lines, theme_color_value, update_apply_on_quit, update_check_for_update,
+    update_download_and_stage, validate_style_set_name, widget_state_snapshot,
+    window_close_reaction, with_tray, with_window, BindingHost, DecodeError, ErasedShellDriver,
+    EventSink, GuardedFailure, HitDetail, InteractionEngine, OverrideError, RenderOutput,
+    ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedPaint,
+    ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError, StyleContext,
+    UpdateInfoWire, WindowCloseHandling,
 };
 #[cfg(test)]
 use quadraui_binding_core::{decode_layout_node, decode_render_output, LayoutNode};
@@ -604,54 +605,9 @@ fn request_exit_before_drop(live: &mut LiveRunner) {
     }
 }
 
-/// One action a [`QuiAppActions`] method recorded, already decoded and
-/// validated, waiting for [`flush_deferred_actions`] to apply it -- the
-/// napi-rs analog of `quadraui-py`'s own `DeferredAction`. Each variant
-/// carries exactly the already-decoded arguments the matching
-/// [`QuiAppActions`] method passes to the same underlying
-/// `quadraui`/`quadraui_binding_core` call, so applying one in
-/// [`flush_deferred_actions`] is a direct Rust call with no further
-/// decoding or validation left to do -- except [`Self::SetDockMenu`]/
-/// [`Self::SetJumpList`], whose own `quadraui_binding_core::services` call
-/// still does its own items decode at flush time, same as every other
-/// variant's matching `QuiApp` method does synchronously -- see
-/// `quadraui-py`'s `test_deferred_actions.py` module doc for why that one
-/// exception exists. [`Self::HideTooltip`] carries no argument at all --
-/// `QuiApp::hideTooltip` itself takes none -- so [`flush_deferred_actions`]
-/// applies it via the same [`InteractionEngine::hide_tooltip`] call that
-/// method makes directly.
-enum DeferredAction {
-    MessageDialog(quadraui::MessageDialogOptions),
-    ContextMenu(Vec<ContextMenuItem>, Point),
-    Toast(Toast, ToastCorner),
-    Tooltip(Tooltip, Rect),
-    HideTooltip,
-    Notification(Notification),
-    OpenPath(PathBuf),
-    RevealInFileManager(PathBuf),
-    MoveToTrash(PathBuf),
-    RestoreFromTrash(PathBuf),
-    ApplyUpdateOnQuit(u64),
-    EndPowerSaveBlock(u64),
-    SetLoginItem(bool, bool, Vec<String>),
-    SetAsDefaultProtocolClient(String),
-    RemoveAsDefaultProtocolClient(String),
-    BeginDragOut(Vec<String>, Option<String>),
-    AddRecentDocument(PathBuf),
-    ClearRecentDocuments,
-    SetDockMenu(JsonValue),
-    SetJumpList(JsonValue),
-    TrayIcon(ImageSource),
-    TrayTooltip(String),
-    TrayMenu(Vec<ContextMenuItem>),
-    DocumentEdited(bool),
-    RepresentedFilename(Option<PathBuf>),
-    Cursor(PointerShape),
-}
-
 /// The [`AppLogic`] a [`QuiApp`] drives: a thin napi-rs leaf around
-/// [`BindingHost`] (the six fixed primitive slots, any additive slots, and
-/// the backend-settings replay store -- see that type's own doc), the
+/// [`BindingHost`] (its per-kind widget map and the backend-settings replay
+/// store -- see that type's own doc), the
 /// [`InteractionEngine`] every binding's `AppLogic` holds alongside it, and
 /// the registered-callback bridge below -- the napi-rs analog of
 /// `quadraui-py`'s `PyAppLogic`.
@@ -731,32 +687,6 @@ struct NodeAppLogic {
 }
 
 impl NodeAppLogic {
-    /// Whether `slot` names one of this app's six fixed primitive slots.
-    fn is_known_slot(slot: i64) -> bool {
-        BindingHost::is_known_slot(slot)
-    }
-
-    /// Whether `slot` currently holds a descriptor.
-    fn slot_occupied(&self, slot: i64) -> bool {
-        self.host.slot_occupied(slot)
-    }
-
-    /// Empties one slot, returning whether it held anything.
-    fn clear_slot(&mut self, slot: i64) -> bool {
-        self.host.clear_slot(slot)
-    }
-
-    /// Whether `kind` names a currently-occupied additive primitive slot.
-    fn extra_occupied(&self, kind: &str) -> bool {
-        self.host.extra_occupied(kind)
-    }
-
-    /// Empties one additive primitive slot, returning whether it held
-    /// anything.
-    fn clear_extra_slot(&mut self, kind: &str) -> bool {
-        self.host.clear_extra_slot(kind)
-    }
-
     /// Drives [`Self::host`]'s hover-tooltip tracker for this dispatch —
     /// [`BindingHost::drive_hover_tooltip`] fed [`BindingHost::now_ms`]'s
     /// own real wall clock, or a test-pinned value once
@@ -791,6 +721,585 @@ impl WindowCloseHandling for NodeAppLogic {
     }
 }
 
+// ─── Render context for script widgets ──────────────────────────
+//
+// A Rust widget's own `Backend::draw_*`/`*_layout` gets real text
+// measurement, cell-grid-vs-pixel surface facts and the live theme/style
+// straight from its `&mut dyn Backend` parameter. A JS/TS `render`/`view`
+// callback has no such parameter -- `NodeAppLogic::render` invokes it with
+// no meaningful argument (the same zero-argument contract every existing
+// script already relies on). [`RenderCtx`] is the seam that gives a
+// callback the same capabilities anyway, without changing that contract:
+// [`NodeAppLogic::render`] builds one fresh each frame a render callback
+// runs, stashes it in [`CURRENT_RENDER_CTX`] for the span of that one call,
+// and clears it again immediately after -- [`get_current_ctx`] (exposed as
+// `getCurrentCtx()`) is how a callback running on this thread reaches it;
+// `quadraui-node/js/app/runtime.ts`'s `App` forwards the same values to the
+// script's own `view(ctx)` positionally (a plain JS function tolerates an
+// extra argument it never declared, so no arity detection is needed the way
+// `quadraui-py`'s own `App` wrapper needs one), which is the "ctx object
+// passed to render" shape a script-widget render context needs; a script
+// using the native `QuiApp.setRender`/`QuiApp.render` entry point directly
+// (bypassing the `App` wrapper) calls `getCurrentCtx()` itself instead.
+//
+// `measureText`/`lineHeight`/`charWidth` are the one part of this that must
+// stay live for the real duration of the call -- they ask the actual
+// backend painting this frame, not a cached number -- so [`RenderCtx`]
+// holds a raw pointer to it rather than a snapshot, guarded by
+// [`RenderCtx::backend`]'s own `None` sentinel so a script that keeps the
+// object past its one valid frame (stashed in a module-level variable, say)
+// gets `StaleRenderCtxError` instead of a dangling dereference.
+// `themeToken`/`styleToken`/`cellGrid`/`scale` have no such liveness need --
+// `Theme`/`Style` are `Copy`, so [`RenderCtx`] just snapshots them once at
+// construction and answers from that snapshot for as long as the object
+// itself survives. [`RenderCtx`] derives `Clone` so [`get_current_ctx`] can
+// hand out its own independent napi-wrapped JS object on every call rather
+// than needing a `Reference<RenderCtx>` kept alive across calls -- every
+// clone shares the same backing `Rc<Cell<_>>`, so staleness and the live
+// backend answers stay identical across every clone outstanding at once,
+// even though each is its own distinct JS object (unlike `quadraui-py`'s
+// `current_ctx()`, which hands back the exact same `Py<RenderCtx>` --
+// nothing here depends on JS object identity, only on the shared liveness
+// cell and the snapshotted fields).
+
+thread_local! {
+    /// Set by [`RenderCtxScope::enter`] for the duration of one
+    /// [`NodeAppLogic::render`] call, read back by [`get_current_ctx`]. A
+    /// plain `thread_local!` is correct here, not a global: `QuiApp` is
+    /// pinned to the one JS thread that created it, so every render this
+    /// app ever drives -- headless, `startTui`, or `startNative` -- happens
+    /// on that same thread.
+    static CURRENT_RENDER_CTX: RefCell<Option<RenderCtx>> = const { RefCell::new(None) };
+}
+
+/// The [`RenderCtx`] for whichever `render`/`view` callback is currently
+/// executing on this thread, or `None` outside of one -- including from a
+/// tick/event-handler callback, which paints no frame of its own, and from
+/// any call before the first render. See the module section's own doc for
+/// who calls this and why.
+///
+/// `#[cfg_attr(test, allow(dead_code))]`: napi-rs's own module-export
+/// registration for a free `#[napi]` function only exists for a real cdylib
+/// load, not the plain `rlib` `cargo test` compiles, so this function is
+/// genuinely unreferenced from Rust in that configuration -- same story as
+/// [`app_path`]'s own doc.
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "getCurrentCtx")]
+pub fn get_current_ctx() -> Option<RenderCtx> {
+    CURRENT_RENDER_CTX.with(|cell| cell.borrow().clone())
+}
+
+/// Render-time capabilities a script `render`/`view` callback needs from
+/// the live backend painting this frame -- real text measurement,
+/// cell-grid-vs-pixel surface facts, and read-only theme/style token lookup
+/// by name -- mirroring what a Rust widget already gets through its own
+/// `&mut dyn Backend` parameter. See the module section's own doc for the
+/// full contract and why `measureText`/`lineHeight`/`charWidth` alone need
+/// [`Self::backend`]'s liveness guard.
+#[napi]
+#[derive(Clone)]
+pub struct RenderCtx {
+    /// `Some` for exactly the duration of the render call that constructed
+    /// this -- cleared by [`RenderCtxScope`]'s `Drop` right after the
+    /// callback returns (even if it threw). The shared `Rc<Cell<_>>`
+    /// (rather than a plain field) is what lets that `Drop` reach in and
+    /// invalidate every clone of this `RenderCtx` at once, even though JS
+    /// may still be holding its own reference to one or more of the
+    /// JS-wrapped objects [`get_current_ctx`]/[`RenderCtxScope::enter`]
+    /// handed out.
+    ///
+    /// # Safety
+    ///
+    /// While `Some`, the pointer is valid for the lifetime of the
+    /// `&mut dyn Backend` [`NodeAppLogic::render`] was called with --
+    /// [`RenderCtxScope::enter`] derives it from exactly that reference and
+    /// nothing but that same scope's `Drop` ever clears it, so no access
+    /// through [`Self::with_backend`] ever happens once the reference it
+    /// came from could have gone out of scope.
+    backend: Rc<Cell<Option<*mut dyn Backend>>>,
+    theme: quadraui::Theme,
+    style: quadraui::Style,
+    cell_grid: bool,
+    scale: f32,
+}
+
+impl RenderCtx {
+    /// Runs `body` against the live backend if [`Self::backend`] is still
+    /// `Some`, else raises `StaleRenderCtxError` naming the calling method
+    /// (`what`).
+    fn with_backend<T>(&self, what: &str, body: impl FnOnce(&dyn Backend) -> T) -> Result<T> {
+        match self.backend.get() {
+            // SAFETY: see `Self::backend`'s own doc.
+            Some(ptr) => Ok(body(unsafe { &*ptr })),
+            None => Err(stale_render_ctx_error(format!(
+                "{what}: this RenderCtx is only valid for the duration of the render call that \
+                 created it"
+            ))),
+        }
+    }
+}
+
+#[napi]
+impl RenderCtx {
+    /// Real `[width, height]`, in the live backend's native units, of
+    /// `text` rendered in `role`'s font -- [`Backend::measure_text`]. `role`
+    /// is `"chrome"` (the default) or `"editor"`; on TUI this returns the
+    /// same cell-count width (height always `1.0`) for either. Raises
+    /// `InvalidFontRoleError` for any other `role` value, or
+    /// `StaleRenderCtxError` if called after the render call that handed
+    /// out this `RenderCtx` has already returned.
+    #[napi(js_name = "measureText")]
+    pub fn measure_text(&self, text: String, role: Option<String>) -> Result<(f64, f64)> {
+        let role = font_role(role.as_deref().unwrap_or("chrome"))
+            .map_err(|err| invalid_font_role_error(format!("measureText: {err}")))?;
+        self.with_backend("measureText", |backend| {
+            let (w, h) = backend.measure_text(&text, role);
+            (w as f64, h as f64)
+        })
+    }
+
+    /// Height of one standard text row, in the live backend's native units
+    /// -- [`Backend::line_height`].
+    #[napi(js_name = "lineHeight")]
+    pub fn line_height(&self) -> Result<f64> {
+        self.with_backend("lineHeight", |backend| backend.line_height() as f64)
+    }
+
+    /// Approximate monospace character width, in the live backend's native
+    /// units -- [`Backend::char_width`].
+    #[napi(js_name = "charWidth")]
+    pub fn char_width(&self) -> Result<f64> {
+        self.with_backend("charWidth", |backend| backend.char_width() as f64)
+    }
+
+    /// Whether the live backend's native unit is a whole terminal cell
+    /// (`true` on TUI) rather than a sub-cell pixel/DIP (`false` on every
+    /// pixel backend) -- [`Backend::cell_grid`]. A snapshot taken when this
+    /// `RenderCtx` was constructed, not a live backend call -- safe to read
+    /// even after the render call that handed out this `RenderCtx` has
+    /// returned.
+    #[napi(js_name = "cellGrid")]
+    pub fn cell_grid(&self) -> bool {
+        self.cell_grid
+    }
+
+    /// The live backend's DPI scale -- [`quadraui::Viewport::scale`]'s
+    /// value as of this `RenderCtx`'s construction. `1.0` on TUI and on an
+    /// unscaled pixel display. A snapshot, like [`Self::cell_grid`].
+    #[napi]
+    pub fn scale(&self) -> f64 {
+        self.scale as f64
+    }
+
+    /// Looks up colour role `name` (one of [`quadraui::Theme`]'s own field
+    /// names -- `"background"`, `"accent_fg"`, `"selected_bg"`, ...) on the
+    /// theme active when this `RenderCtx` was constructed, as a
+    /// `{"r":.., "g":.., "b":.., "a":..}` object, or `null` if `name` isn't
+    /// a real field. A snapshot, like [`Self::cell_grid`] -- reads the same
+    /// value all frame no matter how many times it's called.
+    #[napi(js_name = "themeToken")]
+    pub fn theme_token(&self, name: String) -> Option<serde_json::Value> {
+        quadraui_binding_core::theme_token(&self.theme, &name)
+    }
+
+    /// Looks up geometry token `name` (one of [`quadraui::Style`]'s own
+    /// field names -- `"focus_ring_width"`, `"padding"`, `"corner_radius"`,
+    /// ...) on the style active when this `RenderCtx` was constructed, or
+    /// `null` if `name` isn't a real field. A snapshot, like
+    /// [`Self::theme_token`].
+    #[napi(js_name = "styleToken")]
+    pub fn style_token(&self, name: String) -> Option<serde_json::Value> {
+        quadraui_binding_core::style_token(&self.style, &name)
+    }
+}
+
+/// Builds a fresh [`RenderCtx`] over `backend` and installs it into
+/// [`CURRENT_RENDER_CTX`] for as long as this guard lives, restoring
+/// whatever was there before (always `None` in practice -- renders never
+/// nest) and invalidating the `RenderCtx`'s own backend pointer on `Drop`,
+/// which runs even if the render callback in between panicked or threw --
+/// so a script that stashes the `RenderCtx` it was handed into a
+/// module-level variable and calls a method on it later gets a clean
+/// `StaleRenderCtxError` instead of a dangling `&mut dyn Backend`
+/// dereference.
+struct RenderCtxScope {
+    backend: Rc<Cell<Option<*mut dyn Backend>>>,
+    previous: Option<RenderCtx>,
+}
+
+impl RenderCtxScope {
+    fn enter(backend: &mut dyn Backend) -> Self {
+        let theme = backend.theme();
+        let style = backend.style();
+        let cell_grid = backend.cell_grid();
+        let scale = backend.viewport().scale;
+        // SAFETY: `backend`'s real lifetime is this call's own stack frame,
+        // shorter than the `'static` `RenderCtx`'s field type requires
+        // (`Cell<T>` is invariant, so an ordinary `as`/unsizing cast of a
+        // shorter-lived reference is rejected outright). This `transmute`
+        // erases that lifetime rather than asserting it, which is exactly
+        // why `RenderCtxScope::drop` below must clear this cell before this
+        // function returns and `backend` goes out of scope -- see
+        // `RenderCtx::backend`'s own doc for the invariant that keeps the
+        // erasure sound.
+        let backend_ptr: *mut dyn Backend =
+            unsafe { std::mem::transmute::<&mut dyn Backend, *mut dyn Backend>(backend) };
+        let backend_cell: Rc<Cell<Option<*mut dyn Backend>>> =
+            Rc::new(Cell::new(Some(backend_ptr)));
+        let ctx = RenderCtx {
+            backend: backend_cell.clone(),
+            theme,
+            style,
+            cell_grid,
+            scale,
+        };
+        let previous = CURRENT_RENDER_CTX.with(|cell| cell.borrow_mut().replace(ctx));
+        Self {
+            backend: backend_cell,
+            previous,
+        }
+    }
+}
+
+impl Drop for RenderCtxScope {
+    fn drop(&mut self) {
+        self.backend.set(None);
+        CURRENT_RENDER_CTX.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
+// ─── Script widgets (`defineWidget`) ────────────────────────────────────
+//
+// `quadraui-node/js/app/widget.ts`'s `defineWidget({measure, paint, onEvent,
+// a11y})` wraps a `ScriptedPrimitive<NodeScriptWidget>` (`quadraui_binding_core::scripted`)
+// around four plain JS callbacks, the same seam `quadraui-py`'s own
+// `quadraui.app.widget.Widget` wraps `PyScriptWidget` around. Unlike that
+// binding, this one leans on the *other* half of the seam
+// `quadraui_binding_core::scripted` offers: `register_scripted_widget`
+// plus a `"scripted_widget"` wire leaf (`{"id": .., "props": ..}`, decoded
+// through core's runtime kind registry), rather than decoding an empty
+// `Canvas` placeholder and splicing a fresh primitive in after the fact.
+// `js/app/widget.ts`'s `build(resolvedId, ...)` calls
+// [`register_scripted_widget`] (this module's own napi export, aliased
+// above as `core_register_scripted_widget` to avoid colliding with the
+// name) synchronously, from inside the very `render`/`handle` callback
+// this module is already running when that `build` call happens -- so the
+// registration is always in place in `quadraui_binding_core::scripted`'s
+// own thread-local registry before `decode_render_output_with_styles`
+// (called right after the callback returns) decodes that leaf.
+//
+// **Why no `props`/`state` marshaling.** `quadraui-py`'s `PyScriptWidget`
+// converts `ScriptedPrimitive`'s own `props`/`state` fields to/from Python
+// on every call, because a *fresh* Python `Widget` instance is built every
+// `view()` call and needs those values handed back in. `NodeScriptWidget`
+// skips that entirely: `js/app/widget.ts`'s four wrapper closures already
+// close over this frame's `props` (and, for `onEvent`, the same state
+// object `App`'s own component-state keying thread back in next render --
+// see that module's own doc) directly, so the `props`/`state` arguments
+// this trait's methods receive go unused. Nothing ever calls
+// [`ScriptedPrimitive::set_props`]/`set_state` for a Node-registered
+// widget as a result -- harmless, since nothing here ever reads them
+// back either.
+//
+// **Env liveness.** [`ScriptWidget`]'s methods take no `Env` -- they are
+// called from deep inside [`paint_layout`]/[`InteractionEngine::handle`],
+// well after the render/handle callback that registered this frame's
+// widget has already returned. [`ScriptEnvScope`] (mirroring
+// [`RenderCtxScope`] just above) stashes the live `Env` plus this app's
+// `pending_error` cell in [`CURRENT_SCRIPT_ENV`] for the whole span of
+// [`NodeAppLogic::render`]/[`NodeAppLogic::handle`] -- not just the
+// callback's own call, the way [`RenderCtxScope`] is scoped -- since
+// `paint_layout`'s own script-widget calls happen after the callback
+// returns but still within the same `render`.
+
+thread_local! {
+    /// Set by [`ScriptEnvScope::enter`] for the span of one
+    /// [`NodeAppLogic::render`]/[`NodeAppLogic::handle`] call. See the
+    /// module section's own doc; a plain `thread_local!` is correct for
+    /// the same reason [`CURRENT_RENDER_CTX`]'s own doc gives.
+    static CURRENT_SCRIPT_ENV: RefCell<Option<ScriptEnvContext>> = const { RefCell::new(None) };
+}
+
+/// What a [`NodeScriptWidget`] call needs that its own [`ScriptWidget`]
+/// trait methods don't receive as an argument: a live `Env` to call back
+/// into JS with, and this app's `pending_error` cell to record a failure
+/// into.
+#[derive(Clone)]
+struct ScriptEnvContext {
+    env: Env,
+    pending_error: Rc<RefCell<Option<Error>>>,
+}
+
+/// Returns the [`ScriptEnvContext`] [`ScriptEnvScope::enter`] installed for
+/// the currently-running `render`/`handle` call on this thread, or `None`
+/// outside of one -- including a [`register_scripted_widget`] call made
+/// anywhere but synchronously inside a render callback, which is always a
+/// caller mistake (see that function's own doc).
+fn current_script_env() -> Option<ScriptEnvContext> {
+    CURRENT_SCRIPT_ENV.with(|cell| cell.borrow().clone())
+}
+
+/// Installs `env`/`pending_error` into [`CURRENT_SCRIPT_ENV`] for as long
+/// as this guard lives, restoring whatever was there before (always `None`
+/// in practice -- a render/handle call never nests another one on the same
+/// thread).
+struct ScriptEnvScope {
+    previous: Option<ScriptEnvContext>,
+}
+
+impl ScriptEnvScope {
+    fn enter(env: Env, pending_error: Rc<RefCell<Option<Error>>>) -> Self {
+        let previous = CURRENT_SCRIPT_ENV.with(|cell| {
+            cell.borrow_mut()
+                .replace(ScriptEnvContext { env, pending_error })
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for ScriptEnvScope {
+    fn drop(&mut self) {
+        CURRENT_SCRIPT_ENV.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
+/// `measure`'s wire answer, decoded from whatever plain object a script's
+/// `measure` returns -- mirrors `quadraui-py`'s own `ScriptedSizeWire`
+/// (neither [`ScriptedSize`] itself has a `Deserialize`; nothing else in
+/// `quadraui_binding_core` reads one off a wire).
+#[derive(serde::Deserialize, Default)]
+struct ScriptedSizeWire {
+    #[serde(default)]
+    width: f32,
+    #[serde(default)]
+    height: f32,
+}
+
+/// `paint`'s wire answer -- same "no `Deserialize` on the core type"
+/// reasoning as [`ScriptedSizeWire`]. `ops`/`regions` reuse
+/// [`DrawOp`]/[`CanvasRegion`]'s own `Deserialize` unchanged.
+#[derive(serde::Deserialize, Default)]
+struct ScriptedPaintWire {
+    #[serde(default)]
+    ops: Vec<DrawOp>,
+    #[serde(default)]
+    regions: Vec<CanvasRegion>,
+}
+
+/// `a11y`'s wire answer -- mirrors `quadraui-py`'s own `ScriptedA11yWire`.
+#[derive(serde::Deserialize, Default)]
+struct ScriptedA11yWire {
+    #[serde(default)]
+    info: A11yInfo,
+    #[serde(default)]
+    children: Vec<A11yChildWire>,
+}
+
+#[derive(serde::Deserialize)]
+struct A11yChildWire {
+    key: String,
+    #[serde(default)]
+    info: A11yInfo,
+    #[serde(default)]
+    bounds: Option<Rect>,
+    #[serde(default)]
+    children: Vec<A11yChildWire>,
+}
+
+impl From<A11yChildWire> for A11yChild {
+    fn from(wire: A11yChildWire) -> Self {
+        A11yChild {
+            key: wire.key,
+            info: wire.info,
+            bounds: wire.bounds,
+            children: wire.children.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// The [`ScriptWidget`] impl [`register_scripted_widget`] wraps a
+/// `defineWidget` spec's four JS callbacks in -- the napi-rs analog of
+/// `quadraui-py`'s `PyScriptWidget`. See the module section's own doc for
+/// why `props`/`state` go unused, and why each method reaches
+/// [`current_script_env`] rather than taking an `Env` directly.
+struct NodeScriptWidget {
+    measure: NodeCallback,
+    paint: NodeCallback,
+    on_event: NodeCallback,
+    a11y: NodeCallback,
+}
+
+impl NodeScriptWidget {
+    /// Runs `body` with the live `Env` [`ScriptEnvScope`] currently has
+    /// installed, recording any failure (missing `Env`, the JS call
+    /// itself raising, or a malformed return value) into that same
+    /// context's `pending_error` and answering `default` instead -- every
+    /// [`ScriptWidget`] method here returns a plain value, not a
+    /// `Result`, so this is the only place a script failure can go.
+    fn with_env<T>(&self, what: &str, default: T, body: impl FnOnce(Env, &str) -> Result<T>) -> T {
+        let Some(ctx) = current_script_env() else {
+            return default;
+        };
+        match body(ctx.env, what) {
+            Ok(value) => value,
+            Err(err) => {
+                record_error(&ctx.pending_error, err);
+                default
+            }
+        }
+    }
+}
+
+impl ScriptWidget for NodeScriptWidget {
+    fn measure(&self, ctx: &LayoutCtx, constraints: ScriptedConstraints) -> ScriptedSize {
+        self.with_env(
+            "script widget measure",
+            ScriptedSize::default(),
+            |env, what| {
+                let payload = serde_json::json!({
+                    "ctx": {
+                        "lineHeight": ctx.line_height,
+                        "charWidth": ctx.char_width,
+                        "nerdFontsEnabled": ctx.nerd_fonts_enabled,
+                    },
+                    "constraints": {
+                        "maxWidth": constraints.max_width,
+                        "maxHeight": constraints.max_height,
+                    },
+                });
+                let arg = encode_via_json(env, what, &payload)?;
+                let func = self.measure.borrow_back(&env)?;
+                let result = func.call(arg)?;
+                let wire: ScriptedSizeWire = decode_via_json(what, result)?;
+                Ok(ScriptedSize {
+                    width: wire.width,
+                    height: wire.height,
+                })
+            },
+        )
+    }
+
+    fn paint(&self, ctx: &LayoutCtx, _props: &ScriptedProps, rect: Rect) -> ScriptedPaint {
+        self.with_env(
+            "script widget paint",
+            ScriptedPaint::default(),
+            |env, what| {
+                let payload = serde_json::json!({
+                    "ctx": {
+                        "lineHeight": ctx.line_height,
+                        "charWidth": ctx.char_width,
+                        "nerdFontsEnabled": ctx.nerd_fonts_enabled,
+                    },
+                    "rect": {
+                        "x": rect.x,
+                        "y": rect.y,
+                        "width": rect.width,
+                        "height": rect.height,
+                    },
+                });
+                let arg = encode_via_json(env, what, &payload)?;
+                let func = self.paint.borrow_back(&env)?;
+                let result = func.call(arg)?;
+                let wire: ScriptedPaintWire = decode_via_json(what, result)?;
+                Ok(ScriptedPaint {
+                    ops: wire.ops,
+                    regions: wire.regions,
+                })
+            },
+        )
+    }
+
+    fn on_event(
+        &self,
+        event: &ScriptedInputEvent,
+        _props: &ScriptedProps,
+        _state: &ScriptedState,
+    ) -> bool {
+        self.with_env("script widget onEvent", false, |env, what| {
+            let payload = match event {
+                ScriptedInputEvent::Canvas(canvas_event) => {
+                    serde_json::json!({ "Canvas": canvas_event })
+                }
+                ScriptedInputEvent::Key(key) => serde_json::json!({ "Key": key }),
+                // `ScriptedInputEvent` is `#[non_exhaustive]` -- a future
+                // variant with no dict shape of its own yet reports as
+                // consumed-nothing rather than failing the whole dispatch,
+                // same posture as `quadraui-py`'s own `PyScriptWidget::on_event`.
+                _ => return Ok(false),
+            };
+            let arg = encode_via_json(env, what, &payload)?;
+            let func = self.on_event.borrow_back(&env)?;
+            let result = func.call(arg)?;
+            // A non-boolean return (including the common "no explicit
+            // `return`" case) narrows to "consumed nothing" rather than
+            // raising -- the napi-rs analog of `quadraui-py`'s
+            // `result.extract::<bool>(py).unwrap_or(false)`.
+            Ok(to_descriptor_value(result)
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false))
+        })
+    }
+
+    fn a11y(&self, _props: &ScriptedProps) -> Option<ScriptedA11y> {
+        self.with_env("script widget a11y", None, |env, what| {
+            let placeholder = env.to_js_value(&JsonValue::Null)?;
+            let func = self.a11y.borrow_back(&env)?;
+            let result = func.call(placeholder)?;
+            if matches!(result.get_type()?, ValueType::Null | ValueType::Undefined) {
+                return Ok(None);
+            }
+            let wire: ScriptedA11yWire = decode_via_json(what, result)?;
+            Ok(Some(ScriptedA11y {
+                info: wire.info,
+                children: wire.children.into_iter().map(Into::into).collect(),
+            }))
+        })
+    }
+}
+
+/// Wraps `measure`/`paint`/`onEvent`/`a11y` (plain JS functions -- see
+/// `quadraui-node/js/app/widget.ts`'s `defineWidget`) in a fresh
+/// [`NodeScriptWidget`]/[`ScriptedPrimitive`] and registers it against
+/// `id` via [`core_register_scripted_widget`], so the very next
+/// `"scripted_widget"` leaf whose payload names `id` that `decode_render_output_with_styles`
+/// decodes (the one `widget.ts`'s own `build(id, ...)` call returns,
+/// always from the same JS call stack right after this one returns) picks
+/// it up. Must be called synchronously from inside a running
+/// `render`/`handle` call -- this function raises `InvalidDescriptorError`
+/// otherwise (when [`current_script_env`] answers `None`), since every
+/// [`ScriptWidget`] method this registers needs that same call's live
+/// `Env` to ever call back into JS at all. See the module section's own
+/// doc for the full seam.
+#[napi(js_name = "registerScriptedWidget")]
+pub fn register_scripted_widget(
+    id: String,
+    measure: Function<'_, Unknown<'static>, Unknown<'static>>,
+    paint: Function<'_, Unknown<'static>, Unknown<'static>>,
+    on_event: Function<'_, Unknown<'static>, Unknown<'static>>,
+    a11y: Function<'_, Unknown<'static>, Unknown<'static>>,
+    focusable: bool,
+) -> Result<()> {
+    if current_script_env().is_none() {
+        return Err(invalid_descriptor_error(
+            "registerScriptedWidget: must be called synchronously from inside a render callback \
+             (quadraui-node/js/app/widget.ts's defineWidget does this for you)",
+        ));
+    }
+    let widget = NodeScriptWidget {
+        measure: measure.create_ref()?,
+        paint: paint.create_ref()?,
+        on_event: on_event.create_ref()?,
+        a11y: a11y.create_ref()?,
+    };
+    core_register_scripted_widget(ScriptedPrimitive::new(
+        WidgetId::new(id.as_str()),
+        widget,
+        focusable,
+    ));
+    Ok(())
+}
+
 impl AppLogic for NodeAppLogic {
     type AreaId = ();
 
@@ -803,24 +1312,24 @@ impl AppLogic for NodeAppLogic {
         self.captured_waker.set(Some(backend.waker()));
     }
 
-    /// With no render callback registered, resolves [`Self::host`]'s six
-    /// fixed slots against [`InteractionEngine::widget_state`] via
-    /// [`resolve_render_refs`] (so an uncontrolled `Tree`/`List`/
-    /// `DataTable`'s cursor/scroll, `TabBar`'s active tab, etc. paint this
-    /// frame's resolved value rather than whatever raw descriptor the app
-    /// set) before painting them plus the anchored overlay pass every
-    /// binding's `render` runs -- see [`render_overlays`]'s own doc. With
-    /// a render callback registered, invokes it instead via
-    /// [`render_output_from_callback`] and resolves+paints whatever flat/
-    /// tree frame it returned the identical way, skipping [`Self::host`]
+    /// With no render callback registered, [`Self::host`]'s
+    /// [`BindingHost::widgets`] is always empty -- `QuiApp` has no way to
+    /// populate it -- so [`draw_bands`] paints nothing this frame; only the anchored
+    /// overlay pass every binding's `render` runs still fires -- see
+    /// [`render_overlays`]'s own doc. With a render callback registered,
+    /// invokes it via [`render_output_from_callback`] and resolves+paints
+    /// whatever flat/tree frame it returned, skipping [`Self::host`]
     /// entirely for this frame -- mirrors `quadraui-py`'s own `render`.
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let mut hits = Vec::new();
-        let chrome_interaction = |id: WidgetId| self.engine.chrome_interaction(id);
         let Some(callback) = self.render_callback.as_ref() else {
-            let resolved =
-                resolve_render_refs(self.engine.widget_state(), backend, self.host.render_refs());
-            draw_bands(backend, resolved.as_refs(), &mut hits, &chrome_interaction);
+            self.engine
+                .paint_with_widget_state(|| draw_bands(backend, &self.host.widgets, &mut hits));
+            // No render callback: nothing painted through `paint_layout`
+            // this frame, so there is no layout-tree leaf tooltip to
+            // resolve -- clears out anything a previously registered
+            // callback's tree may have left behind.
+            self.host.set_leaf_tooltips(HashMap::new());
             render_overlays(&self.engine, backend, hits);
             return;
         };
@@ -839,23 +1348,50 @@ impl AppLogic for NodeAppLogic {
         // every node in the tree resolves against the same palette.
         let theme = backend.theme();
         let styles = StyleContext::new(&self.host.style_sets, &theme);
-        match render_output_from_callback(
+        // Installs `env`/`pending_error` into `CURRENT_SCRIPT_ENV` for the
+        // whole rest of this render, not just the callback call below --
+        // `paint_layout` below calls back into any `defineWidget` this
+        // callback registered, well after it has already returned. See
+        // the "Script widgets" module section's own doc.
+        let _script_scope = ScriptEnvScope::enter(env, self.pending_error.clone());
+        // Installs a fresh `RenderCtx` over `backend` for the span of the
+        // callback call below, so `getCurrentCtx()` (and whatever the
+        // `App` wrapper forwards positionally) answers from the live
+        // backend painting this exact frame -- see the `RenderCtx` module
+        // section's own doc. Dropped (invalidating the `RenderCtx`) right
+        // after the callback returns, before `backend` is used again below
+        // to actually paint this frame -- `RenderCtxScope`'s own doc
+        // explains why this must happen before, not after, that reuse.
+        let ctx_scope = RenderCtxScope::enter(&mut *backend);
+        let render_result = render_output_from_callback(
             env,
             callback,
             &self.pending_error,
             styles,
             &self.host.wire_diagnostics,
-        ) {
+        );
+        drop(ctx_scope);
+        match render_result {
             Some(RenderOutput::Flat(frame)) => {
-                let resolved =
-                    resolve_render_refs(self.engine.widget_state(), backend, frame.as_refs());
-                draw_bands(backend, resolved.as_refs(), &mut hits, &chrome_interaction)
+                // Every widget paints from the state its own input
+                // handling walked (a list's cursor, a text input's caret).
+                self.engine
+                    .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
+                self.host.set_leaf_tooltips(HashMap::new());
             }
             Some(RenderOutput::Tree(mut node)) => {
                 let viewport = backend.viewport();
                 let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-                resolve_layout_node(self.engine.widget_state(), backend, area, &mut node);
-                paint_layout(backend, area, &node, &mut hits, &chrome_interaction);
+                resolve_layout_node(&self.engine, backend, area, &mut node);
+                self.engine
+                    .paint_with_widget_state(|| paint_layout(backend, area, &node, &mut hits));
+                // Refreshed every render so a hovered layout-tree button's
+                // tooltip resolves against this frame's tree, keyed by
+                // each leaf's own tree-address id -- see
+                // `collect_leaf_tooltips`'s own doc.
+                let mut leaf_tooltips = HashMap::new();
+                collect_leaf_tooltips(&node, &mut leaf_tooltips);
+                self.host.set_leaf_tooltips(leaf_tooltips);
             }
             None => {}
         }
@@ -865,7 +1401,7 @@ impl AppLogic for NodeAppLogic {
     /// Delegates to [`InteractionEngine::tab_stops`], which derives this
     /// frame's tab stops directly from the hit map [`Self::render`] just
     /// fed it via [`InteractionEngine::set_hits`].
-    fn tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+    fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
         self.engine.tab_stops()
     }
 
@@ -881,6 +1417,13 @@ impl AppLogic for NodeAppLogic {
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
         let reaction = match (self.handler.as_ref(), self.env.get()) {
             (Some(handler), Some(env)) => {
+                // `InteractionEngine::handle` routes a region click or a
+                // focused key press into a `ScriptedPrimitive` leaf's own
+                // `Interactive::handle`, which calls its `on_event` -- see the
+                // "Script widgets" module section's own doc for why that
+                // needs a live `Env` installed for this whole call, not
+                // just whatever `handler` itself touches.
+                let _script_scope = ScriptEnvScope::enter(env, self.pending_error.clone());
                 let mut sink = NodeEventSink {
                     handler,
                     env,
@@ -1221,189 +1764,29 @@ fn flush_deferred_actions(backend: &mut dyn Backend, app: &mut NodeAppLogic) -> 
         let action = app.deferred_actions.borrow_mut().pop_front();
         let Some(action) = action else { break };
         applied = true;
-        match action {
-            DeferredAction::MessageDialog(opts) => {
-                app.engine.open_message_dialog(opts, backend);
-            }
-            DeferredAction::ContextMenu(items, position) => {
-                app.engine.open_context_menu(items, position, backend);
-            }
-            DeferredAction::Toast(toast, corner) => {
-                app.engine.show_toast(toast, corner);
-            }
-            DeferredAction::Tooltip(tooltip, anchor) => {
-                app.engine.show_tooltip(tooltip, anchor);
-            }
-            DeferredAction::HideTooltip => {
-                app.engine.hide_tooltip();
-            }
-            DeferredAction::Notification(notification) => {
-                if let Err(err) = service_result(
-                    "send_notification",
-                    backend.services().send_notification(notification),
-                ) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::OpenPath(path) => {
-                if let Err(err) = service_result("open_path", backend.services().open_path(&path)) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::RevealInFileManager(path) => {
-                if let Err(err) = service_result(
-                    "reveal_in_file_manager",
-                    backend.services().reveal_in_file_manager(&path),
-                ) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::MoveToTrash(path) => {
-                if let Err(err) =
-                    service_result("move_to_trash", backend.services().move_to_trash(&path))
-                {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::RestoreFromTrash(path) => {
-                if let Err(err) = service_result(
-                    "restore_from_trash",
-                    backend.services().restore_from_trash(&path),
-                ) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::ApplyUpdateOnQuit(handle) => {
-                if let Err(err) = update_apply_on_quit(backend.services(), handle) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("apply_on_quit", err),
-                    );
-                }
-            }
-            DeferredAction::EndPowerSaveBlock(handle) => {
-                if let Err(err) = end_power_save_block(backend.services(), handle) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("end_power_save_block", err),
-                    );
-                }
-            }
-            DeferredAction::SetLoginItem(enabled, open_hidden, args) => {
-                if let Err(err) = set_login_item(backend.services(), enabled, open_hidden, args) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("set_login_item", err),
-                    );
-                }
-            }
-            DeferredAction::SetAsDefaultProtocolClient(scheme) => {
-                if let Err(err) = set_as_default_protocol_client(backend.services(), &scheme) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("set_as_default_protocol_client", err),
-                    );
-                }
-            }
-            DeferredAction::RemoveAsDefaultProtocolClient(scheme) => {
-                if let Err(err) = remove_as_default_protocol_client(backend.services(), &scheme) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("remove_as_default_protocol_client", err),
-                    );
-                }
-            }
-            DeferredAction::BeginDragOut(files, text) => {
-                if let Err(err) = begin_drag_out(backend.services(), files, text) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("begin_drag_out", err),
-                    );
-                }
-            }
-            DeferredAction::AddRecentDocument(path) => {
-                if let Err(err) = add_recent_document(backend.services(), &path.to_string_lossy()) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("add_recent_document", err),
-                    );
-                }
-            }
-            DeferredAction::ClearRecentDocuments => {
-                if let Err(err) = clear_recent_documents(backend.services()) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("clear_recent_documents", err),
-                    );
-                }
-            }
-            DeferredAction::SetDockMenu(items) => {
-                if let Err(err) = set_dock_menu(backend.services(), items) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("set_dock_menu", err),
-                    );
-                }
-            }
-            DeferredAction::SetJumpList(items) => {
-                if let Err(err) = set_jump_list(backend.services(), items) {
-                    record_error(
-                        &app.pending_error,
-                        service_error_to_napi("set_jump_list", err),
-                    );
-                }
-            }
-            DeferredAction::TrayIcon(icon) => {
-                if let Err(err) =
-                    service_result("set_tray_icon", with_tray(backend, |t| t.set_icon(icon)))
-                {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::TrayTooltip(tooltip) => {
-                if let Err(err) = service_result(
-                    "set_tray_tooltip",
-                    with_tray(backend, |t| t.set_tooltip(&tooltip)),
-                ) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::TrayMenu(items) => {
-                let menu = menu_for_surface(WidgetId::new("qui-tray-menu"), items);
-                if let Err(err) =
-                    service_result("set_tray_menu", with_tray(backend, |t| t.set_menu(&menu)))
-                {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::DocumentEdited(edited) => {
-                if let Err(err) = service_result(
-                    "set_document_edited",
-                    with_window(backend, |w| w.set_document_edited(edited)),
-                ) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::RepresentedFilename(path) => {
-                if let Err(err) = service_result(
-                    "set_represented_filename",
-                    with_window(backend, |w| w.set_represented_filename(path.as_deref())),
-                ) {
-                    record_error(&app.pending_error, err);
-                }
-            }
-            DeferredAction::Cursor(shape) => {
-                // Fire-and-forget, the same shape `quadraui-py`'s own
-                // `DeferredAction::Cursor` arm uses: whether the glyph was
-                // actually applied is only observable synchronously via
-                // `QuiApp::set_cursor`'s own return value, and a deferred
-                // action by definition isn't applied until after that
-                // return value would already be gone.
-                let _ = backend.set_cursor(shape);
-            }
+        if let Err(err) = apply_deferred_action(
+            action,
+            backend,
+            &mut app.engine,
+            &mut app.host,
+            "showOverlay",
+        ) {
+            record_error(&app.pending_error, deferred_error_to_napi(err));
         }
     }
     applied
+}
+
+/// Maps a queued action's [`DeferredError`] onto this binding's error
+/// taxonomy: a descriptor decode error through [`decode_error_to_js`], a
+/// backend call as [`service_result`] reports it, a service helper
+/// through [`service_error_to_napi`].
+fn deferred_error_to_napi(err: DeferredError) -> Error {
+    match err {
+        DeferredError::Decode(err) => decode_error_to_js(err),
+        DeferredError::Backend { op, error } => internal_error(format!("{op}: {error:?}")),
+        DeferredError::Service { op, error } => service_error_to_napi(op, error),
+    }
 }
 
 /// Rejects a zero `width`/`height`, otherwise narrows both to the `u16`
@@ -1442,11 +1825,30 @@ fn invalid_descriptor_error(detail: impl std::fmt::Display) -> Error {
 /// `VersionMismatchError`, `DecodeFailedError`), chosen by matching the
 /// enum directly rather than parsing [`DecodeError`]'s own rendered
 /// message. Any future core variant this match doesn't name falls back to
-/// the shared `InvalidDescriptorError` tag. The message itself is
-/// `err.to_string()` unchanged (`"<what>: at <path>: <problem>"`), so an
-/// author sees exactly which widget in the tree a nested decode failed on.
+/// the shared `InvalidDescriptorError` tag. The visible part of the
+/// message is `err.to_string()` unchanged (`"<what>: at <path>:
+/// <problem>"`), so an author sees exactly which widget in the tree a
+/// nested decode failed on.
+///
+/// `napi::Error` itself has no mechanism for a `#[napi]` function to attach
+/// an extra property to the `Error` object it throws -- [`Error`] only
+/// carries a `status`/`reason` pair, and `reason` becomes the thrown
+/// object's whole `message` (see [`crate::Error`]'s own crate docs); none of
+/// this function's call sites have an `Env` in scope either, so there is no
+/// `Env::throw` escape hatch to a hand-built object with a real property.
+/// To still get [`DecodeError::path`] across that boundary as its own
+/// `.path` property (rather than a caller re-parsing it out of the
+/// message), this appends it after a NUL byte. A widget id or object key a
+/// caller supplies could itself contain one, which would shift where the
+/// split lands and garble `.message`/`.path` -- self-inflicted by the
+/// caller's own data, not a decode-adapter bug, but worth knowing about:
+/// `js/index.ts`'s `toQuadrauiError` splits the thrown message on the first
+/// NUL, strips it back off before constructing the typed subclass (so
+/// `.message` carries only the visible text), and sets the remainder as
+/// `.path`.
 fn decode_error_to_js(err: DecodeError) -> Error {
     let message = err.to_string();
+    let path = err.path().to_string();
     let tag = match err {
         DecodeError::MissingField { .. } => "MissingFieldError",
         DecodeError::UnknownVariant { .. } => "UnknownVariantError",
@@ -1459,101 +1861,7 @@ fn decode_error_to_js(err: DecodeError) -> Error {
         // rather than failing to compile.
         _ => "InvalidDescriptorError",
     };
-    Error::from_reason(format!("{tag}: {message}"))
-}
-
-/// Mirrors [`invalid_descriptor_error`] for an already-occupied fixed slot
-/// or additive-primitive kind -- the napi-rs analog of `quadraui-py`'s
-/// `SlotOccupiedError` exception subclass.
-fn slot_occupied_error(detail: impl std::fmt::Display) -> Error {
-    Error::from_reason(format!("SlotOccupiedError: {detail}"))
-}
-
-/// Reports a deprecated slot/extra-API call to Node via
-/// `process.emitWarning(message, "DeprecationWarning")` -- the host
-/// language's own one-time deprecation channel (`util.deprecate`'s own
-/// convention). Called only when `host.first_deprecation_report(what)` says
-/// this is the first time this app has reported `what` -- see
-/// [`BindingHost::first_deprecation_report`]'s own doc for why the dedup is
-/// per-app rather than process-wide.
-///
-/// A missing or replaced `process.emitWarning` (an embedder, an unusual
-/// host, a test stubbing `process`) is swallowed rather than propagated: a
-/// deprecation notice must never turn a previously-working call into a hard
-/// error just because the notice itself couldn't be delivered.
-fn emit_slot_deprecation_warning(env: Env, message: &str) {
-    let report = || -> Result<()> {
-        let global = env.get_global()?;
-        let process: Object = global.get_named_property_unchecked("process")?;
-        let emit_warning: Function<FnArgs<(String, String)>, Unknown> =
-            process.get_named_property_unchecked("emitWarning")?;
-        emit_warning.call(FnArgs {
-            data: (message.to_string(), "DeprecationWarning".to_string()),
-        })?;
-        Ok(())
-    };
-    let _ = report();
-}
-
-/// The shared slot/extra-API deprecation report every `QuiApp` slot/extra
-/// method calls before doing its own work: -- only on the first call for
-/// `what` this app has made, per [`BindingHost::first_deprecation_report`]
-/// -- reports `message` via [`emit_slot_deprecation_warning`]. `message` is
-/// built by the caller from a `BindingHost::*_deprecation_message` call, so
-/// the wording lives once, shared with `quadraui-py`'s own forward.
-fn warn_slot_deprecated(host: &BindingHost, env: Env, what: &str, message: String) {
-    if !host.first_deprecation_report(what) {
-        return;
-    }
-    emit_slot_deprecation_warning(env, &message)
-}
-
-/// [`warn_slot_deprecated`] for inserting primitive `leaf_kind` via the
-/// deprecated `what` method -- the one call every `insert*`/`insertExtra`
-/// method makes, naming the inline layout leaf of that same kind as the
-/// replacement. Builds the shared message via
-/// [`BindingHost::insert_deprecation_message`].
-///
-/// The dedup key passed to [`BindingHost::first_deprecation_report`] is
-/// `what` alone, so for `insertExtra` specifically -- where `leaf_kind` is
-/// a caller-supplied `kind` string, not fixed by `what` -- only the first
-/// `kind` a given app passes is ever named: `insertExtra("progress", ...)`
-/// followed by `insertExtra("spinner", ...)` warns once, naming only
-/// `progress`.
-fn warn_insert_deprecated(host: &BindingHost, env: Env, what: &str, leaf_kind: &str) {
-    warn_slot_deprecated(
-        host,
-        env,
-        what,
-        BindingHost::insert_deprecation_message(what, leaf_kind),
-    )
-}
-
-/// [`warn_slot_deprecated`] for `clearExtra`, naming omitting `kind`'s
-/// layout leaf from the next `render` callback as the replacement. Builds
-/// the shared message via [`BindingHost::clear_extra_deprecation_message`].
-fn warn_clear_extra_deprecated(host: &BindingHost, env: Env, kind: &str) {
-    warn_slot_deprecated(
-        host,
-        env,
-        "clearExtra",
-        BindingHost::clear_extra_deprecation_message("clearExtra", kind),
-    )
-}
-
-/// [`warn_slot_deprecated`] for `slotClear`, naming omitting `slot`'s
-/// fixed-primitive layout leaf from the next `render` callback as the
-/// replacement. `slot` is assumed already validated by
-/// [`NodeAppLogic::is_known_slot`] -- see [`BindingHost::slot_kind_name`]'s
-/// own doc for why this never actually sees an unrecognized slot. Builds
-/// the shared message via [`BindingHost::slot_clear_deprecation_message`].
-fn warn_slot_clear_deprecated(host: &BindingHost, env: Env, slot: i64) {
-    warn_slot_deprecated(
-        host,
-        env,
-        "slotClear",
-        BindingHost::slot_clear_deprecation_message("slotClear", slot),
-    )
+    Error::from_reason(format!("{tag}: {message}\u{0}{path}"))
 }
 
 /// Mirrors [`invalid_descriptor_error`] for a failure internal to this
@@ -1629,6 +1937,14 @@ fn invalid_font_role_error(detail: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("InvalidFontRoleError: {detail}"))
 }
 
+/// Mirrors [`invalid_descriptor_error`] for a [`RenderCtx`] method called
+/// after the render call that handed it out has already returned -- see
+/// [`RenderCtx::backend`]'s own doc -- the napi-rs analog of `quadraui-py`'s
+/// `StaleRenderCtxError` exception subclass.
+fn stale_render_ctx_error(detail: impl std::fmt::Display) -> Error {
+    Error::from_reason(format!("StaleRenderCtxError: {detail}"))
+}
+
 /// Mirrors [`invalid_descriptor_error`] for a `QuiApp` method called
 /// re-entrantly from inside a registered event handler/tick/render
 /// callback's own JS call stack -- see [`QuiApp::check_not_dispatching`]'s
@@ -1685,14 +2001,6 @@ fn invalid_app_id_error(detail: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("InvalidAppIdError: {detail}"))
 }
 
-/// Mirrors [`invalid_descriptor_error`] for a slot id argument that is not
-/// one of the `SLOT_*` constants -- [`QuiApp::slot_clear`]'s own check --
-/// the napi-rs analog of `quadraui-py`'s `UnknownSlotError` exception
-/// subclass.
-fn unknown_slot_error(detail: impl std::fmt::Display) -> Error {
-    Error::from_reason(format!("UnknownSlotError: {detail}"))
-}
-
 /// Mirrors [`invalid_descriptor_error`] for a `u32` code point argument
 /// that is not a valid Unicode scalar value -- `pushKeyEvent`'s own check --
 /// the napi-rs analog of `quadraui-py`'s `InvalidCharError` exception
@@ -1720,8 +2028,8 @@ fn panic_error(detail: impl std::fmt::Display) -> Error {
 /// `Env::from_js_value` -- the napi-rs analog of `quadraui-py`'s
 /// `pythonize::depythonize`, for any descriptor type that derives
 /// `Deserialize` with no byte-string/non-finite-float field, and no
-/// newtype-struct-identifier field (see [`decode_via_json`]), at risk (the
-/// six fixed primitive slots, every overlay's own descriptor shape).
+/// newtype-struct-identifier field (see [`decode_via_json`]), at risk
+/// (every overlay's own descriptor shape).
 fn decode_direct<T: DeserializeOwned>(env: Env, what: &str, descriptor: Unknown) -> Result<T> {
     env.from_js_value(descriptor)
         .map_err(|err| invalid_descriptor_error(format!("{what}: {err}")))
@@ -1737,7 +2045,7 @@ fn decode_direct<T: DeserializeOwned>(env: Env, what: &str, descriptor: Unknown)
 /// then discards it, returning the un-tagged inner value instead --
 /// verified empirically (a multi-field tuple variant or any struct variant,
 /// e.g. [`UiEvent::CompletionItemActivated`] or
-/// `quadraui_binding_core::HitDetail::TreeRow`, reaches a registered
+/// `quadraui_binding_core::HitDetail::SplitTreeDivider`, reaches a registered
 /// handler with its own tag missing entirely). [`serde_json::Value`]'s own
 /// `Serialize` impl never calls those two `Serializer` methods -- by the
 /// time `value` has been folded into a `Value` tree, there is no more
@@ -1758,7 +2066,7 @@ fn encode_via_json<T: Serialize>(env: Env, what: &str, value: &T) -> Result<Unkn
 /// The camelCase JS shape `QuiApp::widget_state` encodes
 /// [`quadraui_binding_core::WidgetStateSnapshot`] into -- every other
 /// field this crate hands to JS already reaches it camelCase (`scrollPx`,
-/// `scrollOffset` on the six fixed descriptors themselves), so this
+/// `scrollOffset` on the row descriptors themselves), so this
 /// mirrors that rather than exposing the snapshot's own Rust
 /// `snake_case` field names verbatim.
 #[derive(Serialize)]
@@ -1779,12 +2087,12 @@ struct WidgetStateJs {
 impl From<quadraui_binding_core::WidgetStateSnapshot> for WidgetStateJs {
     fn from(snapshot: quadraui_binding_core::WidgetStateSnapshot) -> Self {
         Self {
-            selected_path: snapshot.selected_path,
-            selected_index: snapshot.selected_idx,
-            scroll_offset: snapshot.scroll_offset,
+            selected_path: snapshot.summary.selected_path,
+            selected_index: snapshot.summary.selected_idx,
+            scroll_offset: snapshot.summary.scroll_offset,
             split_ratio: snapshot.ratio,
-            active_tab: snapshot.active_tab,
-            expanded: snapshot.expanded,
+            active_tab: snapshot.summary.active_tab,
+            expanded: snapshot.summary.expanded,
         }
     }
 }
@@ -1945,8 +2253,9 @@ fn bytes_to_value(bytes: &[u8]) -> JsonValue {
 /// napi-rs analog of `quadraui-py`'s own `QuiAppActions`, exposing the
 /// subset of its methods [`DeferredAction`]'s own doc names. A registered
 /// event handler already holds this `QuiApp`'s one `&mut self` for the
-/// whole dispatch that invoked it, so calling, say, `app.insertButton(...)`
-/// straight from inside it raises `ReentrantCallError` -- see
+/// whole dispatch that invoked it, so calling, say,
+/// `app.showOverlay("toast", ...)` straight from inside it raises
+/// `ReentrantCallError` -- see
 /// `QuiApp::check_not_dispatching`. Calling the matching method here
 /// instead touches no borrow of `QuiApp` itself: each method below decodes
 /// and validates its arguments immediately (so a malformed descriptor still
@@ -1964,97 +2273,6 @@ pub struct QuiAppActions {
 
 #[napi]
 impl QuiAppActions {
-    /// Queues a [`DeferredAction::MessageDialog`] -- same arguments, same
-    /// decoding, as `quadraui-py`'s `QuiApp.show_message_dialog`/
-    /// `QuiAppActions.show_message_dialog`. `buttons` decodes as a JS array
-    /// of plain objects shaped like [`DialogButton`].
-    #[napi(js_name = "showMessageDialog")]
-    pub fn show_message_dialog(
-        &self,
-        env: Env,
-        title: String,
-        body: String,
-        buttons: Unknown,
-        severity: Option<String>,
-    ) -> Result<()> {
-        let buttons: Vec<DialogButton> = decode_direct(env, "showMessageDialog", buttons)?;
-        let severity = severity
-            .map(|s| {
-                dialog_severity(&s)
-                    .map_err(|err| invalid_descriptor_error(format!("showMessageDialog: {err}")))
-            })
-            .transpose()?;
-        let opts = message_dialog_options_from_buttons(title, body, buttons, severity)
-            .map_err(|err| invalid_descriptor_error(format!("showMessageDialog: {err}")))?;
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::MessageDialog(opts));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::ContextMenu`] -- same arguments, same
-    /// decoding, as `quadraui-py`'s `show_context_menu`. `items` decodes as
-    /// a JS array of plain objects shaped like [`ContextMenuItem`]; `point`
-    /// as a plain `{x, y}` object.
-    #[napi(js_name = "showContextMenu")]
-    pub fn show_context_menu(&self, env: Env, items: Unknown, point: Unknown) -> Result<()> {
-        let items: Vec<ContextMenuItem> = decode_direct(env, "showContextMenu", items)?;
-        let point: Point = decode_direct(env, "showContextMenu", point)?;
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::ContextMenu(items, point));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::Toast`] -- same arguments, same decoding,
-    /// as `quadraui-py`'s `show_toast`. `toast` decodes as a plain object
-    /// shaped like [`Toast`].
-    #[napi(js_name = "showToast")]
-    pub fn show_toast(&self, env: Env, toast: Unknown, corner: Option<String>) -> Result<()> {
-        let toast: Toast = decode_direct(env, "showToast", toast)?;
-        let corner = corner
-            .map(|c| {
-                toast_corner(&c)
-                    .map_err(|err| invalid_descriptor_error(format!("showToast: {err}")))
-            })
-            .transpose()?
-            .unwrap_or_default();
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::Toast(toast, corner));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::Tooltip`] -- same arguments, same
-    /// decoding, as `QuiApp.showTooltip`. `tooltip` decodes as a plain
-    /// object shaped like [`Tooltip`]; `anchor` as a plain
-    /// `{x, y, width, height}` object.
-    #[napi(js_name = "showTooltip")]
-    pub fn show_tooltip(&self, env: Env, tooltip: Unknown, anchor: Unknown) -> Result<()> {
-        let tooltip: Tooltip = decode_direct(env, "showTooltip", tooltip)?;
-        let anchor: Rect = decode_direct(env, "showTooltip", anchor)?;
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::Tooltip(tooltip, anchor));
-        Ok(())
-    }
-
-    /// Queues a [`DeferredAction::HideTooltip`] -- no arguments, same as
-    /// `QuiApp.hideTooltip`. For a tooltip source with no `Button` to carry
-    /// it (a toolbar action's own `tooltip`, or a tree/data-table row), the
-    /// handler is the only thing that knows when to dismiss it -- typically
-    /// on the hit-tested `MouseLeft` for the widget it showed on
-    /// `MouseEntered`. Calling `app.hideTooltip()` straight from inside that
-    /// same handler would raise `ReentrantCallError`; this queues the exact
-    /// same engine call instead.
-    #[napi(js_name = "hideTooltip")]
-    pub fn hide_tooltip(&self) -> Result<()> {
-        self.queue
-            .borrow_mut()
-            .push_back(DeferredAction::HideTooltip);
-        Ok(())
-    }
-
     /// Queues a [`DeferredAction::Notification`] -- same arguments, same
     /// decoding, as `quadraui-py`'s `send_notification`.
     #[napi(js_name = "sendNotification")]
@@ -2153,11 +2371,11 @@ impl QuiAppActions {
     ) -> Result<()> {
         self.queue
             .borrow_mut()
-            .push_back(DeferredAction::SetLoginItem(
+            .push_back(DeferredAction::SetLoginItem {
                 enabled,
-                open_hidden.unwrap_or(false),
-                args.unwrap_or_default(),
-            ));
+                open_hidden: open_hidden.unwrap_or(false),
+                args: args.unwrap_or_default(),
+            });
         Ok(())
     }
 
@@ -2187,10 +2405,10 @@ impl QuiAppActions {
     pub fn begin_drag_out(&self, files: Option<Vec<String>>, text: Option<String>) -> Result<()> {
         self.queue
             .borrow_mut()
-            .push_back(DeferredAction::BeginDragOut(
-                files.unwrap_or_default(),
+            .push_back(DeferredAction::BeginDragOut {
+                files: files.unwrap_or_default(),
                 text,
-            ));
+            });
         Ok(())
     }
 
@@ -2443,17 +2661,14 @@ impl QuiAppWaker {
 
 /// A headless quadraui app, driven entirely from JavaScript/TypeScript.
 ///
-/// Construct it with a `width`/`height` cell grid, insert descriptors with
-/// `insertButton`/`insertTextDisplay`/`insertList`/`insertTree`/
-/// `insertDataTable`/`insertTabBar`/`insertExtra` (and its typed
-/// convenience wrappers `insertProgress`/`insertSpinner`/`insertImage`),
-/// register `setHandler`/`setTickHandler`/`setRender` callbacks, and
-/// inspect the rendered frame with `screen()`/`screenContains()`.
+/// Construct it with a `width`/`height` cell grid, register
+/// `setHandler`/`setTickHandler`/`setRender` callbacks, and inspect the
+/// rendered frame with `screen()`/`screenContains()`.
 ///
 /// A registered handler runs while `step`/`run` holds this app's one `&mut
 /// self` for the whole step. napi-rs's own per-instance native-borrow
 /// tracking (`napi::bindgen_runtime`'s internal `NativeBorrowState`) already
-/// rejects a handler calling straight back into, say, `insertButton` on the
+/// rejects a handler calling straight back into, say, `screen()` on the
 /// same instance mid-dispatch, at the FFI boundary, before any of this
 /// crate's own code runs -- but that rejection carries a generic napi-rs
 /// message ("the same native value cannot be borrowed mutably while another
@@ -2646,33 +2861,6 @@ impl QuiApp {
         })
     }
 
-    /// Empties a slot (one of the six fixed primitive slot ids
-    /// `quadraui_binding_core` defines -- `SLOT_BUTTON` etc.), re-rendering
-    /// so `screen()` no longer shows it. Returns whether the slot held
-    /// anything. Raises if `slot` doesn't name one of the six, or
-    /// `LiveRunnerActiveError` while `startTui` is active.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming
-    /// omitting the relevant fixed-slot layout leaf from the next `render`
-    /// callback as the replacement; removal is a later breaking release.
-    #[napi(js_name = "slotClear")]
-    pub fn slot_clear(&mut self, env: Env, slot: i64) -> Result<bool> {
-        self.check_not_dispatching()?;
-        self.check_not_live()?;
-        if !NodeAppLogic::is_known_slot(slot) {
-            return Err(unknown_slot_error(format!("unknown slot id: {slot}")));
-        }
-        warn_slot_clear_deprecated(&self.driver.app().host, env, slot);
-        self.guarded(env, |app| {
-            let cleared = app.driver.app_mut().clear_slot(slot);
-            if cleared {
-                app.driver.render();
-                take_pending_error(app.driver.app_mut())?;
-            }
-            Ok(cleared)
-        })
-    }
-
     /// Registers `handler` as this app's event handler, called with the
     /// JS-converted payload for every dispatched `UiEvent` -- see
     /// [`NodeEventSink`]'s doc for the payload shape and return-value
@@ -2713,8 +2901,8 @@ impl QuiApp {
     /// frame and expected to return a plain object decodable the same way a
     /// `pushEvent` descriptor is -- a flat map of slot names to descriptors,
     /// or a layout tree (see `quadraui_binding_core::decode_render_output`'s
-    /// doc for the flat-vs-tree sniff). Overrides the six fixed `insert*`
-    /// slots for every subsequent render. Raises if called re-entrantly, or
+    /// doc for the flat-vs-tree sniff). This is the only way to show a
+    /// descriptor. Raises if called re-entrantly, or
     /// `LiveRunnerActiveError` once `startTui` is active -- see
     /// [`Self::set_handler`]'s doc.
     #[napi(js_name = "setRender")]
@@ -2833,241 +3021,20 @@ impl QuiApp {
         })
     }
 
-    /// Reads back `id`'s current resolved widget state from the store --
-    /// a `Tree`/`List`/`DataTable`'s cursor + scroll, a `Split`'s ratio, a
-    /// `TabBar`'s active tab index, or a `Tree`'s expanded row paths,
-    /// whichever apply -- the shape
-    /// [`quadraui_binding_core::widget_state_snapshot`] resolves, camelCased
-    /// via [`WidgetStateJs`]. `id` names exactly one widget kind in
-    /// practice, so the returned object only ever has one group of fields
-    /// populated. Returns `null` when `id` has never been resolved through
-    /// this app's own `render` (the no-callback fixed-slot path via
-    /// [`resolve_render_refs`], or a render-callback's decoded tree via
-    /// [`resolve_layout_node`]) -- `id` names a widget that hasn't
-    /// rendered, or hasn't rendered yet this session.
+    /// Reads back `id`'s current widget state -- a `Tree`/`List`/
+    /// `DataTable`'s cursor + scroll, a `Split`'s ratio, a `TabBar`'s
+    /// active tab index, or a `Tree`'s expanded row paths, whichever apply
+    /// -- the shape [`quadraui_binding_core::widget_state_snapshot`]
+    /// resolves, camelCased via [`WidgetStateJs`]. `id` names exactly one
+    /// widget kind in practice, so the returned object only ever has one
+    /// group of fields populated. Returns `null` when no widget painted
+    /// this frame keeps state under `id` and no split ratio is stored for
+    /// it.
     #[napi(js_name = "widgetState")]
     pub fn widget_state(&self, env: Env, id: String) -> Result<Unknown<'static>> {
-        let snapshot =
-            widget_state_snapshot(self.driver.app().engine.widget_state(), WidgetId::new(id))
-                .map(WidgetStateJs::from);
+        let snapshot = widget_state_snapshot(&self.driver.app().engine, WidgetId::new(id))
+            .map(WidgetStateJs::from);
         encode_via_json(env, "widgetState", &snapshot)
-    }
-
-    /// Inserts a `Button` descriptor from a JS object, returning its slot
-    /// handle. Raises `SlotOccupiedError` if the button slot is already
-    /// occupied -- call `slotClear` first.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `button` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertButton")]
-    pub fn insert_button(&mut self, env: Env, descriptor: Unknown) -> Result<i64> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertButton", "button");
-        self.insert_fixed(
-            env,
-            SLOT_BUTTON,
-            "insertButton",
-            |app, value: Button| app.host.button = Some(value),
-            descriptor,
-        )
-    }
-
-    /// Inserts a `TextDisplay` descriptor from a JS object, returning its
-    /// slot handle. Raises `SlotOccupiedError` if the text-display slot is
-    /// already occupied -- call `slotClear` first.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `text_display` layout leaf as the replacement; removal is a
-    /// later breaking release.
-    #[napi(js_name = "insertTextDisplay")]
-    pub fn insert_text_display(&mut self, env: Env, descriptor: Unknown) -> Result<i64> {
-        self.check_not_live()?;
-        warn_insert_deprecated(
-            &self.driver.app().host,
-            env,
-            "insertTextDisplay",
-            "text_display",
-        );
-        self.insert_fixed(
-            env,
-            SLOT_TEXT_DISPLAY,
-            "insertTextDisplay",
-            |app, value: TextDisplay| app.host.text_display = Some(value),
-            descriptor,
-        )
-    }
-
-    /// Inserts a `ListView` descriptor from a JS object, returning its slot
-    /// handle. Raises `SlotOccupiedError` if the list slot is already
-    /// occupied -- call `slotClear` first.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `list` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertList")]
-    pub fn insert_list(&mut self, env: Env, descriptor: Unknown) -> Result<i64> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertList", "list");
-        self.insert_fixed(
-            env,
-            SLOT_LIST,
-            "insertList",
-            |app, value: ListView| app.host.list = Some(value),
-            descriptor,
-        )
-    }
-
-    /// Inserts a `TreeView` descriptor from a JS object, returning its slot
-    /// handle. Raises `SlotOccupiedError` if the tree slot is already
-    /// occupied -- call `slotClear` first.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `tree` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertTree")]
-    pub fn insert_tree(&mut self, env: Env, descriptor: Unknown) -> Result<i64> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertTree", "tree");
-        self.insert_fixed(
-            env,
-            SLOT_TREE,
-            "insertTree",
-            |app, value: TreeView| app.host.tree = Some(value),
-            descriptor,
-        )
-    }
-
-    /// Inserts a `DataTable` descriptor from a JS object, returning its
-    /// slot handle. Raises `SlotOccupiedError` if the data-table slot is
-    /// already occupied -- call `slotClear` first.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `data_table` layout leaf as the replacement; removal is a
-    /// later breaking release.
-    #[napi(js_name = "insertDataTable")]
-    pub fn insert_data_table(&mut self, env: Env, descriptor: Unknown) -> Result<i64> {
-        self.check_not_live()?;
-        warn_insert_deprecated(
-            &self.driver.app().host,
-            env,
-            "insertDataTable",
-            "data_table",
-        );
-        self.insert_fixed(
-            env,
-            SLOT_DATA_TABLE,
-            "insertDataTable",
-            |app, value: DataTable| app.host.data_table = Some(value),
-            descriptor,
-        )
-    }
-
-    /// Inserts a `TabBar` descriptor from a JS object, returning its slot
-    /// handle. Raises `SlotOccupiedError` if the tab-bar slot is already
-    /// occupied -- call `slotClear` first.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `tab_bar` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertTabBar")]
-    pub fn insert_tab_bar(&mut self, env: Env, descriptor: Unknown) -> Result<i64> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertTabBar", "tab_bar");
-        self.insert_fixed(
-            env,
-            SLOT_TAB_BAR,
-            "insertTabBar",
-            |app, value: TabBar| app.host.tab_bar = Some(value),
-            descriptor,
-        )
-    }
-
-    /// Inserts a `ProgressBar` descriptor from a JS object, returning
-    /// `"progress"` back. Raises `SlotOccupiedError` if `"progress"` is
-    /// already occupied -- call `clearExtra("progress")` first. A thin,
-    /// typed-descriptor convenience over [`Self::insert_extra`].
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `progress` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertProgress")]
-    pub fn insert_progress(&mut self, env: Env, descriptor: Unknown) -> Result<String> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertProgress", "progress");
-        self.store_extra(env, "progress", "insertProgress", descriptor)
-    }
-
-    /// Inserts a `Spinner` descriptor from a JS object, returning
-    /// `"spinner"` back. Raises `SlotOccupiedError` if `"spinner"` is
-    /// already occupied -- call `clearExtra("spinner")` first. A thin,
-    /// typed-descriptor convenience over [`Self::insert_extra`].
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `spinner` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertSpinner")]
-    pub fn insert_spinner(&mut self, env: Env, descriptor: Unknown) -> Result<String> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertSpinner", "spinner");
-        self.store_extra(env, "spinner", "insertSpinner", descriptor)
-    }
-
-    /// Inserts an `Image` descriptor from a JS object, returning `"image"`
-    /// back. Raises `SlotOccupiedError` if `"image"` is already occupied --
-    /// call `clearExtra("image")` first. A thin, typed-descriptor
-    /// convenience over [`Self::insert_extra`].
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `image` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertImage")]
-    pub fn insert_image(&mut self, env: Env, descriptor: Unknown) -> Result<String> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertImage", "image");
-        self.store_extra(env, "image", "insertImage", descriptor)
-    }
-
-    /// Inserts a descriptor for any additive primitive `kind` registered in
-    /// `quadraui_binding_core::extra_paint`'s `extra_primitives!` table (an
-    /// `InvalidDescriptorError` raised for an unknown `kind` names every
-    /// registered one), returning `kind` back. Raises `SlotOccupiedError`
-    /// if `kind` is already occupied -- call `clearExtra(kind)` first. Lets
-    /// a consumer insert a future additive primitive by name alone, with no
-    /// new napi method needed on this class.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming the
-    /// inline `kind` layout leaf as the replacement; removal is a later
-    /// breaking release.
-    #[napi(js_name = "insertExtra")]
-    pub fn insert_extra(&mut self, env: Env, kind: String, descriptor: Unknown) -> Result<String> {
-        self.check_not_live()?;
-        warn_insert_deprecated(&self.driver.app().host, env, "insertExtra", &kind);
-        self.store_extra(env, &kind, "insertExtra", descriptor)
-    }
-
-    /// Empties an additive primitive slot (one registered in
-    /// `quadraui_binding_core::extra_paint`'s `extra_primitives!` table),
-    /// re-rendering so `screen()` no longer shows it. Returns whether the
-    /// slot held anything; an unrecognized `kind` simply has nothing to
-    /// clear (unlike `slotClear`, this never raises for an unknown key).
-    /// Raises `LiveRunnerActiveError` once `startTui` is active.
-    ///
-    /// @deprecated Reports a one-time `process.emitWarning` naming omitting
-    /// `kind`'s layout leaf from the next `render` callback as the
-    /// replacement; removal is a later breaking release.
-    #[napi(js_name = "clearExtra")]
-    pub fn clear_extra(&mut self, env: Env, kind: String) -> Result<bool> {
-        self.check_not_live()?;
-        warn_clear_extra_deprecated(&self.driver.app().host, env, &kind);
-        self.guarded(env, |app| {
-            let cleared = app.driver.app_mut().clear_extra_slot(&kind);
-            if cleared {
-                app.driver.render();
-                take_pending_error(app.driver.app_mut())?;
-            }
-            Ok(cleared)
-        })
     }
 
     /// Queues a [`UiEvent`] decoded from a JS object, drained one per
@@ -3461,8 +3428,7 @@ impl QuiApp {
     /// alternate screen) runs as this app's [`Self::live`] is replaced with
     /// `None`. Returns whether a live session was actually running (`false`
     /// is not an error -- calling this with no live session active is a
-    /// harmless no-op, matching `slotClear`'s own "nothing to do" shape
-    /// rather than `insertButton`'s "state already there" one). This app's
+    /// harmless no-op). This app's
     /// prior configuration (handlers/descriptors `startTui` moved out) does
     /// not come back -- see [`Self::live_exited`]'s own doc, which this
     /// also sets, so a later `step()`/`run()` raises `LiveRunnerExitedError`
@@ -3551,73 +3517,6 @@ impl QuiApp {
 }
 
 impl QuiApp {
-    /// Shared body of every fixed-slot `insert*` method: reject an
-    /// occupied slot, decode `descriptor` into `T` via [`decode_direct`],
-    /// store it with `store`, then re-render -- the napi-rs analog of
-    /// `quadraui-py`'s own `insert` helper. Raises `LiveRunnerActiveError`
-    /// once `startTui` is active -- see this module's doc's "Live run
-    /// loop" section.
-    fn insert_fixed<T: DeserializeOwned>(
-        &mut self,
-        env: Env,
-        slot: i64,
-        what: &str,
-        store: impl FnOnce(&mut NodeAppLogic, T),
-        descriptor: Unknown,
-    ) -> Result<i64> {
-        self.check_not_live()?;
-        if self.driver.app().slot_occupied(slot) {
-            return Err(slot_occupied_error(format!(
-                "{what}: slot already occupied; call slotClear({slot}) first"
-            )));
-        }
-        let value: T = decode_direct(env, what, descriptor)?;
-        self.guarded(env, |app| {
-            store(app.driver.app_mut(), value);
-            app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
-            Ok(slot)
-        })
-    }
-
-    /// Shared body of every additive-primitive `insert*` method (including
-    /// the public `insertExtra` method above): reject an already-occupied
-    /// `kind`, decode the JS object through [`decode_extra_primitive`] via
-    /// [`decode_via_core`], store it, then re-render, returning `kind` back
-    /// for symmetry with the fixed `insert*` methods' slot-handle return
-    /// value -- the napi-rs analog of `quadraui-py`'s own `store_extra`
-    /// helper. Raises `LiveRunnerActiveError` once `startTui` is active --
-    /// see [`Self::insert_fixed`]'s doc.
-    fn store_extra(
-        &mut self,
-        env: Env,
-        kind: &str,
-        what: &str,
-        descriptor: Unknown,
-    ) -> Result<String> {
-        self.check_not_live()?;
-        if self.driver.app().extra_occupied(kind) {
-            return Err(slot_occupied_error(format!(
-                "{what}: {kind:?} already occupied; call clearExtra({kind:?}) first"
-            )));
-        }
-        let value = decode_via_core(what, descriptor, |value| {
-            decode_extra_primitive(what, kind, value)
-        })?;
-        self.guarded(env, |app| {
-            app.driver
-                .app_mut()
-                .host
-                .extra_slots
-                .insert(kind.to_string(), value);
-            app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
-            Ok(kind.to_string())
-        })
-    }
-}
-
-impl QuiApp {
     /// Raises `ReentrantCallError` if called while a step/render triggered
     /// by this app's own `#[napi]` surface is still live (see
     /// [`Self::in_dispatch`] and this struct's own doc) -- the first thing
@@ -3652,7 +3551,14 @@ impl QuiApp {
     /// only exceptions and do not call this. `clipboard.rs`'s methods are
     /// a deliberate, documented exception too: they resolve against
     /// `self.driver.backend()`'s own clipboard regardless of a live
-    /// session, by design -- see that module's own doc.
+    /// session, by design -- see that module's own doc. [`Self::widget_state`]
+    /// (a read-only accessor) and [`Self::set_test_clock_ms`] (a
+    /// test-only hook) also skip this call today; unlike the exceptions
+    /// above, that is an acknowledged gap rather than a documented design
+    /// choice -- each would read or affect the orphaned, default
+    /// [`Self::driver`] rather than the live session during `startTui`/
+    /// `startNative`, the same silent-wrong-answer failure mode this
+    /// guard exists to turn into `LiveRunnerActiveError`.
     fn check_not_live(&self) -> Result<()> {
         if self.live.is_some() {
             return Err(live_runner_active_error(
@@ -3816,7 +3722,7 @@ impl QuiApp {
 // See the module doc's "ShellApp / `QuiApp.runShell`" section for the
 // overall shape; the items below are its pieces.
 
-/// `WidgetId` string `quadraui::compose::bottom_panel::BottomPanelController::build_tab_bar`
+/// `WidgetId` string `quadraui::compose::bottom_panel::BottomPanel::tab_bar`
 /// gives the `TabBar` it paints -- fixed, not per-config, so
 /// [`QuiShellApp::bottom_panel_tab_center`] can name it directly. Mirrors
 /// `quadraui-py`'s own `BOTTOM_PANEL_TABS_WIDGET_ID`.
@@ -3841,12 +3747,12 @@ struct ShellState {
     on_tick: Option<NodeCallback>,
     /// Invoked with no meaningful argument once per frame; its return
     /// value, if a JS array of strings, becomes the lines of a single
-    /// `TextDisplay` painted into `AppShellLayout::main_content_bounds`.
+    /// `TextDisplay` painted into `ShellLayout::main_content_bounds`.
     /// `None` paints nothing into the main content area -- the shell
     /// chrome still renders either way.
     render_content: Option<NodeCallback>,
-    /// Invoked with one JS-converted `AppShellEvent` payload (via
-    /// `Env::to_js_value`, using `AppShellEvent`'s own `Serialize` impl)
+    /// Invoked with one JS-converted `ShellEvent` payload (via
+    /// `Env::to_js_value`, using `ShellEvent`'s own `Serialize` impl)
     /// whenever [`ShellApp::on_shell_event_ctx`] fires -- a panel switch,
     /// the sidebar being hidden/resized, the bottom panel being
     /// resized/hidden, or a bottom-item (no-panel) activity-bar click.
@@ -3920,7 +3826,7 @@ impl NodeShellApp {
 }
 
 impl ShellApp for NodeShellApp {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         let Some(env) = self.state.borrow().env else {
             return;
         };
@@ -3938,7 +3844,7 @@ impl ShellApp for NodeShellApp {
             Ok(result) => {
                 if let Ok(lines) = env.from_js_value::<Vec<String>, _>(result) {
                     let td = text_display_from_lines(WidgetId::new("shell:content"), lines);
-                    backend.draw_text_display(layout.main_content_bounds, &td);
+                    backend.draw_dyn(layout.main_content_bounds, &td, &());
                 }
             }
             Err(err) => self.state.borrow_mut().record_error(err),
@@ -3979,7 +3885,7 @@ impl ShellApp for NodeShellApp {
         }
     }
 
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         let Some(env) = self.state.borrow().env else {
             return;
         };
@@ -4068,7 +3974,7 @@ fn shell_config_from_descriptor(
     })
 }
 
-/// Headless [`ShellApp`]-backed app: an AppShell (activity bar + sidebar +
+/// Headless [`ShellApp`]-backed app: a ShellView (activity bar + sidebar +
 /// optional bottom-panel tab strip) around JS-registered content and event
 /// handlers. Built by [`QuiApp::run_shell`] -- there is no public
 /// constructor on this type itself, mirroring how `quadraui-py`'s own
@@ -4132,7 +4038,7 @@ impl QuiShellApp {
     }
 
     /// Registers `callback` as the callable invoked with one JS-converted
-    /// `AppShellEvent` payload whenever a panel switch, sidebar show/hide/
+    /// `ShellEvent` payload whenever a panel switch, sidebar show/hide/
     /// resize, or bottom-panel resize/hide occurs. Raises if called
     /// re-entrantly.
     #[napi(js_name = "setOnShellEvent")]
@@ -4184,7 +4090,7 @@ impl QuiShellApp {
 
     /// Queues a synthetic `MouseDown` + `MouseUp` left-click at `(x, y)`,
     /// in the backend's native (cell) units -- the same coordinates
-    /// `AppShellLayout`'s bounds (as JS-converted by `setOnShellEvent`'s
+    /// `ShellLayout`'s bounds (as JS-converted by `setOnShellEvent`'s
     /// payloads and this binding's own `find`) are expressed in. Use this
     /// to drive sidebar-toggle / panel-switch / bottom-panel-tab clicks
     /// from JS without hand-building two raw `pushEvent` descriptors.
@@ -4504,23 +4410,6 @@ mod tests {
     fn push_key_event_rejects_invalid_code_point() {
         let mut app = QuiApp::new(5, 5).expect("valid dimensions");
         assert!(app.push_key_event(0xD800).is_err());
-    }
-
-    /// `slotClear` raises on an id outside the six fixed primitive slots.
-    #[test]
-    fn slot_clear_rejects_unknown_slot() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
-        assert!(app.slot_clear(null_env_for_test(), 999).is_err());
-    }
-
-    /// `slotClear` on a never-occupied slot is a no-op that reports
-    /// `false`, not an error.
-    #[test]
-    fn slot_clear_on_empty_slot_reports_false() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
-        assert!(!app
-            .slot_clear(null_env_for_test(), quadraui_binding_core::SLOT_BUTTON)
-            .expect("a known slot id must not raise"));
     }
 
     /// A Rust panic raised from inside `guarded`'s body is caught and
@@ -4846,7 +4735,7 @@ mod tests {
 
     /// A `"row"`'s `"padding"`/`"gap"` spacing keys are siblings of the
     /// `"row"` key in the same node dict, decoded into
-    /// [`quadraui_binding_core::layout::Spacing`] alongside the children —
+    /// [`quadraui::Spacing`] alongside the children —
     /// see [`decode_layout_node_round_trips_a_row_of_leaves`]'s doc for why
     /// this needs no live napi `Env`.
     #[test]
@@ -4877,7 +4766,7 @@ mod tests {
     /// this needs no live napi `Env`.
     #[test]
     fn decode_layout_node_round_trips_row_child_sizing_and_container_justify_align() {
-        use quadraui_binding_core::layout::{Align, Justify};
+        use quadraui::{Align, Justify};
 
         let value = serde_json::json!({
             "row": [
@@ -4930,7 +4819,7 @@ mod tests {
         assert!(matches!(output, RenderOutput::Tree(_)));
     }
 
-    /// [`AppShellEvent`]'s own `Serialize` impl gives every variant the
+    /// [`ShellEvent`]'s own `Serialize` impl gives every variant the
     /// same externally-tagged shape `quadraui-py`'s identical impl does --
     /// a struct-like variant's payload nested under its tag, a unit
     /// variant tagged with `null`. Pure JSON construction, so this needs
@@ -4941,29 +4830,29 @@ mod tests {
     #[test]
     fn app_shell_event_to_json_tags_every_variant() {
         assert_eq!(
-            serde_json::to_value(AppShellEvent::PanelChanged {
+            serde_json::to_value(ShellEvent::PanelChanged {
                 panel_id: WidgetId::new("panel:files")
             })
             .unwrap(),
             serde_json::json!({"PanelChanged": {"panel_id": "panel:files"}})
         );
         assert_eq!(
-            serde_json::to_value(AppShellEvent::SidebarHidden).unwrap(),
+            serde_json::to_value(ShellEvent::SidebarHidden).unwrap(),
             serde_json::json!({"SidebarHidden": null})
         );
         assert_eq!(
-            serde_json::to_value(AppShellEvent::SidebarResized { new_width: 12.5 }).unwrap(),
+            serde_json::to_value(ShellEvent::SidebarResized { new_width: 12.5 }).unwrap(),
             serde_json::json!({"SidebarResized": {"new_width": 12.5}})
         );
         assert_eq!(
-            serde_json::to_value(AppShellEvent::BottomItemClicked {
+            serde_json::to_value(ShellEvent::BottomItemClicked {
                 id: WidgetId::new("bottom:terminal")
             })
             .unwrap(),
             serde_json::json!({"BottomItemClicked": {"id": "bottom:terminal"}})
         );
         assert_eq!(
-            serde_json::to_value(AppShellEvent::Consumed).unwrap(),
+            serde_json::to_value(ShellEvent::Consumed).unwrap(),
             serde_json::json!({"Consumed": null})
         );
     }
@@ -4992,5 +4881,104 @@ mod tests {
             serde_json::to_value(BottomPanelEvent::Resized(8.0)).unwrap(),
             serde_json::json!({"Resized": 8.0})
         );
+    }
+
+    /// [`ScriptedA11yWire`] decodes a `defineWidget` `a11y` return value
+    /// using the exact shape `quadraui-node/examples/rating.ts`'s own
+    /// `ratingWidgetSpec.a11y` emits, pinning `A11yRole`'s
+    /// `#[serde(rename_all = "snake_case")]` contract (`"slider"`, not
+    /// JS/PascalCase `"Slider"`) at the one boundary that actually runs
+    /// this decoder -- [`NodeScriptWidget::a11y`] -- rather than only
+    /// through a JS-side assertion that never crosses it.
+    #[test]
+    fn scripted_a11y_wire_decodes_the_rating_example_shape() {
+        let value = serde_json::json!({
+            "info": {
+                "a11y_role": "slider",
+                "a11y_label": "Rating",
+                "value": "3 of 5 stars",
+                "value_range": { "min": 0.0, "max": 5, "current": 3 },
+            },
+            "children": [],
+        });
+        let wire: ScriptedA11yWire =
+            serde_json::from_value(value).expect("the rating example's own a11y shape must decode");
+        assert_eq!(wire.info.a11y_role, Some(quadraui::A11yRole::Slider));
+        assert_eq!(wire.info.a11y_label, Some("Rating".to_string()));
+
+        let pascal_case = serde_json::json!({
+            "info": { "a11y_role": "Slider" },
+            "children": [],
+        });
+        assert!(
+            serde_json::from_value::<ScriptedA11yWire>(pascal_case).is_err(),
+            "A11yRole is snake_case-only -- a PascalCase token like JS-flavoured \"Slider\" \
+             must fail to decode rather than silently answering no role"
+        );
+    }
+
+    /// Exercises [`RenderCtxScope`]/[`RenderCtx`]/[`CURRENT_RENDER_CTX`]
+    /// directly against a headless `TuiBackend`, with no live Node/V8
+    /// runtime behind it -- unlike a JS callback-driven path (no
+    /// `NodeCallback` is constructible from a plain `#[test]`, see
+    /// [`null_env_for_test`]'s own doc), these three are plain Rust and
+    /// need no `Env` at all. Covers the cell-grid surface fact, the exact
+    /// cell-count `measureText` answer, a `themeToken` lookup, and the
+    /// staleness guard firing once the scope has dropped.
+    #[test]
+    fn render_ctx_answers_from_a_real_tui_backend_and_goes_stale_after_the_scope_drops() {
+        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
+        let (backend, _app_logic) = app.driver.parts_mut();
+
+        let scope = RenderCtxScope::enter(backend);
+        let ctx = CURRENT_RENDER_CTX
+            .with(|cell| cell.borrow().clone())
+            .expect("RenderCtxScope::enter must install a RenderCtx");
+        assert!(ctx.cell_grid(), "a headless TuiBackend is a cell grid");
+        assert_eq!(
+            ctx.measure_text("hello".to_string(), None)
+                .expect("measureText must succeed while the scope is live"),
+            (5.0, 1.0),
+        );
+        assert!(ctx.theme_token("accent_fg".to_string()).is_some());
+        assert!(ctx.theme_token("not_a_real_field".to_string()).is_none());
+        drop(scope);
+
+        assert!(
+            CURRENT_RENDER_CTX.with(|cell| cell.borrow().is_none()),
+            "dropping the scope must clear CURRENT_RENDER_CTX again"
+        );
+        let err = ctx
+            .measure_text("x".to_string(), None)
+            .expect_err("measureText must raise once the owning scope has dropped");
+        assert!(
+            err.reason.starts_with("StaleRenderCtxError:"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// `RenderCtx::cell_grid`/`measure_text` answer from whichever live
+    /// backend a frame actually painted with -- a real `GtkBackend`
+    /// reports `cellGrid() == false` and a pixel-shaped `measureText`
+    /// width, unlike the headless `TuiBackend`'s exact cell count --
+    /// mirrors `quadraui-py`'s own
+    /// `render_ctx_answers_from_a_real_gtk_backend`.
+    #[test]
+    #[cfg(feature = "gtk")]
+    fn render_ctx_answers_from_a_real_gtk_backend() {
+        let mut backend = quadraui::gtk::GtkBackend::new();
+        let scope = RenderCtxScope::enter(&mut backend);
+        let ctx = CURRENT_RENDER_CTX
+            .with(|cell| cell.borrow().clone())
+            .expect("RenderCtxScope::enter must install a RenderCtx");
+        assert!(!ctx.cell_grid(), "a real GtkBackend is not a cell grid");
+        let (width, _height) = ctx
+            .measure_text("abc".to_string(), None)
+            .expect("measureText must succeed while the scope is live");
+        assert!(
+            width > 0.0,
+            "a real GtkBackend must report a positive pixel width, got {width}"
+        );
+        drop(scope);
     }
 }

@@ -1,17 +1,10 @@
-// A small list/detail form app on `js/app/index.ts`: a `ListView` of
-// setting categories on the left, a two-field form (a `text_input` and a
-// `switch`) for whichever category is selected on the right. `text_input`
-// and `switch` have no dedicated `Node` constructor in `./nodes.ts` (only
-// the fixed-slot primitives and a handful of additive ones do) -- this
-// example reaches for the documented escape hatch instead: a raw wire
-// object (`{id, text_input: {...}}`/`{id, switch: {...}}`) passed straight
-// into `Column`'s `items`, same shape `App._render`'s own `walk` already
-// passes through unchanged for anything that isn't a `Node`/`Component`.
-// Their events (`Form`'s `TextInputChanged`/`TextInputCommitted`/
-// `ToggleChanged`) have no `CONTAINER_EVENT_MAP` entry either, so this
-// example reads them off the `onEvent` escape hatch rather than a node
-// callback -- see `./nodes.ts`'s own `Renderable` doc and `./runtime.ts`'s
-// `App` doc for both seams.
+// A small list/detail form app on `js/app/index.ts`: a typed `List` node
+// of setting categories on the left, a two-field `Form` (a `TextInputField`
+// and a `ToggleField`) for whichever category is selected on the right --
+// no raw wire object and no `"Form"` branch in `onEvent`: each field's own
+// `onChange`/`onSubmit` option is registered under that field's own id the
+// same way `List`'s `onSelect`/`onActivate` already are (see `./nodes.ts`'s
+// own `Form` doc for how a field's id is resolved and registered).
 //
 // Run headless (default), `--tui`, or `--native`:
 //
@@ -24,10 +17,23 @@
 // "Reset" button to restore that category's defaults. `q`/Escape quits a
 // live session.
 
-const { App, Button, Column, Row, SidebarPanel, StatusBar, TextDisplay, keyName } = require("../js/app/index.ts");
+const {
+  App,
+  Button,
+  Column,
+  Form,
+  List,
+  Row,
+  SidebarPanel,
+  StatusBar,
+  TextDisplay,
+  TextInputField,
+  ToggleField,
+  keyName,
+} = require("@quadraui/node/app");
 
 import type { Renderable } from "../js/app/index";
-import type { Color, LayoutLeafNode, ListItemDescriptor, StatusBarSegment, StyledText } from "../js/wire";
+import type { Color, ListItem, StatusBarSegment, StyledText } from "../js/wire";
 
 interface Setting {
   label: string;
@@ -103,26 +109,6 @@ class SettingsApp {
     return `settings:${name}:enabled`;
   }
 
-  /** Applies a `TextInputChanged`/`TextInputCommitted` payload if `id` names a known category's label field. */
-  private _applyLabel(id: string, value: string): void {
-    for (const name of CATEGORIES) {
-      if (this._labelFieldId(name) === id) {
-        this.settings[name].label = value;
-        return;
-      }
-    }
-  }
-
-  /** Applies a `ToggleChanged` payload if `id` names a known category's enabled field. */
-  private _applyEnabled(id: string, value: boolean): void {
-    for (const name of CATEGORIES) {
-      if (this._enabledFieldId(name) === id) {
-        this.settings[name].enabled = value;
-        return;
-      }
-    }
-  }
-
   private _reset(name: string): void {
     this.settings[name] = { label: DEFAULTS[name].label, enabled: DEFAULTS[name].enabled };
     this.message = `${name} reset to defaults`;
@@ -130,17 +116,18 @@ class SettingsApp {
 
   // --- view --------------------------------------------------------------
 
-  private _listLeaf(): LayoutLeafNode {
-    const items: ListItemDescriptor[] = CATEGORIES.map((name) => ({ text: styledText(name) }));
-    return {
+  private _listLeaf(): Renderable {
+    const items: ListItem[] = CATEGORIES.map((name) => ({ text: styledText(name) }));
+    return List(items, {
       id: "settings:list",
-      list: {
-        id: "settings:list",
-        items,
-        selected_idx: this.selectedIdx,
-        has_focus: true,
+      selected: this.selectedIdx,
+      hasFocus: true,
+      onSelect: (idx: number) => this._select(idx),
+      onActivate: (idx: number) => {
+        this._select(idx);
+        this.message = `Opened ${this._selectedName}`;
       },
-    };
+    });
   }
 
   private _detailPane(): Renderable {
@@ -149,20 +136,34 @@ class SettingsApp {
     return Column([
       TextDisplay([{ spans: [{ text: name, fg: null, bg: null }] }], { id: "detail:title" }),
       TextDisplay([{ spans: [{ text: DEFAULTS[name].note, fg: null, bg: null }] }], { id: "detail:note" }),
-      Row([
-        TextDisplay([{ spans: [{ text: "Display name", fg: null, bg: null }] }], { id: "detail:label-caption" }),
-        {
-          id: this._labelFieldId(name),
-          text_input: { id: this._labelFieldId(name), lines: [setting.label] },
-        } satisfies LayoutLeafNode,
-      ]),
-      Row([
-        TextDisplay([{ spans: [{ text: "Enabled", fg: null, bg: null }] }], { id: "detail:enabled-caption" }),
-        {
-          id: this._enabledFieldId(name),
-          switch: { id: this._enabledFieldId(name), value: setting.enabled },
-        } satisfies LayoutLeafNode,
-      ]),
+      Form(
+        [
+          TextInputField("Display name", setting.label, {
+            id: this._labelFieldId(name),
+            // Writes through `this.settings[name]` rather than the
+            // closed-over `setting` object: `_reset(name)` replaces that
+            // entry with a fresh object, and a change landing between a
+            // Reset click and the next render must not write a discarded
+            // record.
+            onChange: (value: string) => {
+              this.settings[name].label = value;
+            },
+            onSubmit: (value: string) => {
+              this.settings[name].label = value;
+            },
+          }),
+          ToggleField("Enabled", setting.enabled, {
+            id: this._enabledFieldId(name),
+            onChange: (value: boolean) => {
+              this.settings[name].enabled = value;
+            },
+          }),
+        ],
+        // No `hasFocus` here: `_listLeaf()`'s category `List` already
+        // claims it, and two widgets simultaneously holding focus in the
+        // same frame would leave the focus ring in a confusing state.
+        { id: `settings:${name}:form` },
+      ),
       Button("Reset", { id: "settings:reset", onClick: () => this._reset(name) }),
     ]);
   }
@@ -181,36 +182,15 @@ class SettingsApp {
 
   // --- events --------------------------------------------------------------
 
-  /** Only truly global input, plus `List`/`Form` events (neither has a `CONTAINER_EVENT_MAP`/node-callback path) land here. */
+  /**
+   * Only truly global input lands here now -- the category `List`'s own
+   * `SelectionChanged`/`ItemActivated` and the detail `Form`'s own fields'
+   * `onChange`/`onSubmit` are node callbacks (`List`'s `onSelect`/
+   * `onActivate`, `Form`'s per-field options in `_detailPane`), not a
+   * branch here.
+   */
   onEvent(event: unknown): void {
     if (typeof event !== "object" || event === null) return;
-    const obj = event as Record<string, unknown>;
-
-    if ("List" in obj) {
-      const [, activation] = obj.List as [string, Record<string, unknown>];
-      if ("SelectionChanged" in activation) {
-        this._select((activation.SelectionChanged as { idx: number }).idx);
-      } else if ("ItemActivated" in activation) {
-        this._select((activation.ItemActivated as { idx: number }).idx);
-        this.message = `Opened ${this._selectedName}`;
-      }
-      return;
-    }
-
-    if ("Form" in obj) {
-      const [, formEvent] = obj.Form as [string, Record<string, unknown>];
-      if ("ToggleChanged" in formEvent) {
-        const payload = formEvent.ToggleChanged as { id: string; value: boolean };
-        this._applyEnabled(payload.id, payload.value);
-      } else if ("TextInputChanged" in formEvent) {
-        const payload = formEvent.TextInputChanged as { id: string; value: string };
-        this._applyLabel(payload.id, payload.value);
-      } else if ("TextInputCommitted" in formEvent) {
-        const payload = formEvent.TextInputCommitted as { id: string; value: string };
-        this._applyLabel(payload.id, payload.value);
-      }
-      return;
-    }
 
     // Everything else that reaches `onEvent` (`_dispatch` returned `false`)
     // is a keystroke this app has no node callback for, or a mouse/focus
@@ -248,17 +228,20 @@ function installQuitKey(settings: SettingsApp): void {
 /** Selects "Appearance", edits its display name and enabled switch, then activates "Reset" via a focused Enter -- then prints the final screen. */
 function runHeadless(settings: SettingsApp): void {
   const appearanceIdx = CATEGORIES.indexOf("Appearance");
+  const formId = "settings:Appearance:form";
   const labelId = "settings:Appearance:label";
   const enabledId = "settings:Appearance:enabled";
 
   settings.app.pushEvent({ List: ["settings:list", { SelectionChanged: { idx: appearanceIdx } }] });
   settings.app.step();
+  // The outer tuple id is the `Form`'s own id, never the field's --
+  // `FormEvent`'s own `id` (here `labelId`/`enabledId`) carries the field.
   settings.app.pushEvent({
-    Form: [labelId, { TextInputCommitted: { id: labelId, value: "Nightfall" } }],
+    Form: [formId, { TextInputCommitted: { id: labelId, value: "Nightfall" } }],
   });
   settings.app.step();
   settings.app.pushEvent({
-    Form: [enabledId, { ToggleChanged: { id: enabledId, value: true } }],
+    Form: [formId, { ToggleChanged: { id: enabledId, value: true } }],
   });
   settings.app.step();
   console.log(settings.app.screen());

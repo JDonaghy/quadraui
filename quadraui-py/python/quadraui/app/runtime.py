@@ -14,8 +14,11 @@ id -> {event_name: callable} registry. `App._handle` looks a dispatched
 event's own widget id up in that registry (rebuilt by the render this
 event's own `step()` just triggered) and calls whichever callback matches
 the event's shape -- see `_CONTAINER_EVENT_MAP` for the event-shape ->
-callback-name table, and `Button`'s own doc for why its `on_click` needs
-its own two-path dispatch instead of a table entry. `App._render` swaps
+callback-name table, `_FORM_FIELD_EVENT_MAP` for the `Form`-field/
+standalone-leaf equivalent (looked up by the *payload's* own id rather
+than the event's outer one -- see its own doc for why), and `Button`'s
+own doc for why its `on_click` needs its own two-path dispatch instead of
+a table entry. `App._render` swaps
 in only the component-state keys seen during that same pass, so a
 component that stops being rendered (a closed tab, a removed list row)
 drops its state slot instead of leaving it behind for a future, unrelated
@@ -30,13 +33,31 @@ mutation a callback makes is already visible by the time that same
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional, Tuple, cast
+import asyncio
+import inspect
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, cast
 
 from . import hot_reload as _hr
 from .component import Component
 from .nodes import Node
 
-__all__ = ["App", "key_name"]
+__all__ = ["App", "WIRE_VERSION", "key_name"]
+
+
+# The `User` payload `App.quit()` posts when it is called outside a dispatch,
+# so the next step's handler call sees it and ends the run.
+QUIT_WAKE = "quadraui.app:quit"
+
+
+# Mirrors `quadraui_binding_core::WIRE_VERSION` -- every tree
+# this layer renders carries it as a `"wire_version"` sibling key (see
+# `_render_once`), so the host's own version gate
+# (`quadraui_binding_core::wire::check_wire_version`) applies to a typed-layer
+# tree exactly the way it already does to a hand-built wire dict passed to
+# `QuiApp.set_render` directly. This constant has no runtime link to the Rust
+# one (the Python package can't read a Rust crate constant at import time),
+# so it needs a matching bump by hand if that constant ever changes.
+WIRE_VERSION = 1
 
 
 def _auto_id(path: Tuple[Any, ...]) -> str:
@@ -87,7 +108,8 @@ def _walk(
         }
         if value.callbacks:
             registry[node_id] = value.callbacks
-        return value.build(node_id, children_wire)
+        wire = value.build(node_id, children_wire)
+        return {**wire, **value.layout} if value.layout else wire
     if isinstance(value, dict):
         return value
     raise TypeError(f"not a renderable node: {value!r}")
@@ -132,6 +154,39 @@ def key_name(event: Any) -> Optional[str]:
     return None
 
 
+def _key_pressed(event: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """The `KeyPressed` payload out of a key event in either shape `key_name`
+    accepts, and whether it arrived bare (`True`) or focus-scoped inside a
+    focused widget's own event (`False`). `(None, False)` for anything else."""
+    if not isinstance(event, dict):
+        return None, False
+    if "KeyPressed" in event:
+        return event["KeyPressed"], True
+    for inner in event.values():
+        if isinstance(inner, (list, tuple)) and len(inner) == 2:
+            activation = inner[1]
+            if isinstance(activation, dict) and "KeyPressed" in activation:
+                return activation["KeyPressed"], False
+    return None, False
+
+
+def _is_quit_key(event: Any) -> bool:
+    """Ctrl-C in any key shape that reaches the app (a focused text field
+    consumes it, so it never arrives); `q` or Escape only as a bare `KeyPressed`,
+    which no focused widget claimed (a focused widget's keys arrive wrapped
+    in its own event, and a focused text field turns `q` into an edit)."""
+    payload, bare = _key_pressed(event)
+    if payload is None:
+        return False
+    name = _raw_key_name(payload.get("key"))
+    modifiers = payload.get("modifiers") or {}
+    if modifiers.get("ctrl") and name in ("c", "C"):
+        return True
+    if not bare or any(modifiers.get(m) for m in ("ctrl", "alt", "cmd")):
+        return False
+    return name in ("q", "Escape")
+
+
 _ACTIVATE_KEY_NAMES = ("Enter", " ")
 
 
@@ -139,21 +194,54 @@ def _is_activate_key(name: Optional[str]) -> bool:
     return name in _ACTIVATE_KEY_NAMES
 
 
+def _accepts_positional_ctx(fn: Callable[..., Any]) -> bool:
+    """Whether `fn` -- an app's own `view` callback -- can take a `ctx`
+    argument positionally: `True` for `def view(ctx):`/`def view(ctx=None):`/
+    `def view(*args):`, `False` for the original zero-argument `def view():`
+    shape every pre-#2613 script still uses (and still works unchanged,
+    since `_render_once` below only passes `ctx` when this reports `True`).
+
+    Checked via `inspect.Signature.bind_partial`, not a bare parameter
+    count, so `def view(**kwargs):` (one parameter, but not a positional
+    one) still reports `False` rather than being handed `ctx` it has no
+    slot for. A callable `inspect.signature` can't introspect (some
+    C-implemented callables) also reports `False` -- the same "call with
+    no arguments" default every pre-#2613 script already relies on."""
+    try:
+        inspect.signature(fn).bind_partial(None)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 # Maps a container-event wrapper's own key (`event["Tree"]`, `event["DataTable"]`,
 # ...) to {variant_name: (callback_name, args_from_payload)} -- the shape
 # every typed leaf node constructor's own `on_*` keyword documents.
 _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]]] = {
     "Tree": {
-        "RowClicked": ("on_row_click", lambda p: (p["path"],)),
+        "RowClicked": ("on_click", lambda p: (p["path"], p["button"])),
         "RowToggleExpand": ("on_toggle_expand", lambda p: (p["path"],)),
         "RowDoubleClicked": ("on_activate", lambda p: (p["path"],)),
         "SelectionChanged": ("on_select", lambda p: (p["path"],)),
+        "SelectionSet": ("on_selection", lambda p: (p["paths"],)),
+        "ContextMenuRequested": ("on_context_menu", lambda p: (p["path"], p["position"])),
     },
     "DataTable": {
         "RowDoubleClicked": ("on_activate", lambda p: (p["idx"],)),
         "RowActivated": ("on_activate", lambda p: (p["idx"],)),
         "RowSelected": ("on_select", lambda p: (p["idx"],)),
         "HeaderClicked": ("on_header_click", lambda p: (p["col"],)),
+        "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
+        "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
+        "RowClicked": ("on_click", lambda p: (p["idx"], p["button"])),
+    },
+    "List": {
+        "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
+        "ItemDoubleClicked": ("on_activate", lambda p: (p["idx"],)),
+        "ItemActivated": ("on_activate", lambda p: (p["idx"],)),
+        "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
+        "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
+        "ItemClicked": ("on_click", lambda p: (p["idx"], p["button"])),
     },
     "TabBar": {
         "TabClosed": ("on_close", lambda p: (p["index"],)),
@@ -165,33 +253,99 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
 }
 
 
+# Maps a `FormEvent` variant name (the `{"Form": [widget_id, {<variant>:
+# <payload>}]}` activation's own key) to (callback_name, args_from_payload)
+# -- the shape every typed field builder's own `on_change`/`on_submit`
+# keyword documents, and the one every standalone leaf that reuses this
+# event shape (`Checkbox`, `Slider`, `Select`, `Password`, `TextArea` --
+# see `quadraui_binding_core::extra_paint`'s own doc) shares with it.
+#
+# Unlike `_CONTAINER_EVENT_MAP`, which is keyed by the event's own wrapper
+# id (one widget per event), this is looked up by the *payload's* own
+# `id` -- a `Form`-embedded field's own id, never the wrapping `Form`'s
+# (see `quadraui::primitives::form::FormEvent`'s own doc: the event's
+# `id` is the field's; `UiEvent::Form`'s own outer id is the `Form`'s). A
+# standalone leaf's payload id and its event's outer id are the same
+# value, so this lookup is correct for both shapes without needing to
+# know which one it's looking at.
+_FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]] = {
+    "ToggleChanged": ("on_change", lambda p: (p["value"],)),
+    "TextInputChanged": ("on_change", lambda p: (p["value"],)),
+    "TextInputCommitted": ("on_submit", lambda p: (p["value"],)),
+    "SliderChanged": ("on_change", lambda p: (p["value"],)),
+    "DropdownChanged": ("on_change", lambda p: (p["selected_idx"],)),
+}
+
+
 class App:
     """A `QuiApp` driven by a `view()` callback returning `Node`/`Component`
     trees, with events dispatched to the `on_*` callbacks those trees
     carried on their last render rather than a hand-written `handle`.
+
+    `width`/`height` are the cell grid a headless run (a test, `step()`,
+    `screen()`) renders into, 80x24 by default; `run_tui()` and
+    `run_native()` size to the real terminal or window instead.
 
     `on_event`, if given, is still called for every event this layer's own
     dispatch doesn't claim (a global key, an unrecognized shape, ...) --
     the escape hatch a keyboard-driven app (arrow keys moving a cursor with
     no single widget "owning" them) still needs; see `key_name` for
     pulling a key name out of whatever shape it arrived in.
+
+    `quit()` ends the run from anywhere: a node callback, `on_event`, an
+    `async` task, or top-level code. `q` or Escape quit unless the focused
+    widget takes the key, and Ctrl-C quits unless a focused text field
+    takes it (a list that reports Ctrl-C still quits); `on_event` sees those keys
+    first and keeps the app running by returning `True`. Pass
+    `quit_keys=False` to turn the default quit keys off.
+
+    `strict` and `on_unknown_key` set the underlying `QuiApp`'s
+    unknown-optional-wire-key policy for every `view()` render -- see
+    `QuiApp.set_strict`/`QuiApp.set_on_unknown_key` for the full contract.
+    Both can also be changed later, after construction, by calling
+    `app.qui.set_strict(...)`/`app.qui.set_on_unknown_key(...)` directly.
+
+    `confirm`/`alert` wrap `show_overlay("message_dialog", ...)` +
+    `MessageDialogResolved` into a single call that reports the clicked
+    button's id back to the caller, either through an `on_resolve` callback
+    (sync or `async def`) or, when `on_resolve` is omitted, an awaitable
+    future -- see `confirm`'s own doc for the full contract.
+
+    `view` may declare an optional `ctx` parameter (`def view(ctx):` or
+    `def view(ctx=None):`) to receive this frame's `quadraui.RenderCtx` --
+    real text measurement (`ctx.measure_text`/`ctx.line_height`/
+    `ctx.char_width`), the cell-grid-vs-pixel surface facts
+    (`ctx.cell_grid`/`ctx.scale`), and read-only theme/style token lookup
+    by name (`ctx.theme_token`/`ctx.style_token`), answered by whichever
+    live backend is painting this frame -- the same capabilities a Rust
+    widget gets through its own `Backend` parameter. A `view()` that keeps
+    the original zero-argument shape is called exactly as before; only one
+    that actually declares a slot for it receives `ctx` -- see
+    `_accepts_positional_ctx`'s own doc.
     """
 
     def __init__(
         self,
-        width: int,
-        height: int,
+        width: int = 80,
+        height: int = 24,
         *,
-        view: Callable[[], Any],
-        on_event: Optional[Callable[[Any], None]] = None,
+        view: Callable[..., Any],
+        on_event: Optional[Callable[[Any], Any]] = None,
+        quit_keys: bool = True,
+        strict: bool = False,
+        on_unknown_key: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         from quadraui import QuiApp  # local import: avoids a cycle with quadraui/__init__.py
 
         self._view = view
         self._on_event = on_event
+        self._quit_keys = quit_keys
+        self._quit_requested = False
+        self._dispatching = False
         self._registry: Dict[str, Dict[str, Callable[..., None]]] = {}
         self._component_states: Dict[Any, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
+        self._pending_dialog_resolve: Optional[Callable[[str], None]] = None
         self._watcher: Optional[_hr.ModuleWatcher] = None
         self._poller: Optional[_hr._PollThread] = None
         self._on_reload: Optional[Callable[["App"], None]] = None
@@ -199,16 +353,131 @@ class App:
         self._migrate_next_render = False
         self.reload_error: Optional[BaseException] = None
         self.reload_count = 0
-        self.qui = QuiApp(width, height, render=self._render)
+        self.qui = QuiApp(
+            width,
+            height,
+            render=self._render,
+            strict=strict,
+            on_unknown_key=on_unknown_key,
+        )
         self.qui.set_handler(self._handle)
         self.actions = self.qui.actions()
+        # Hoisted here (not inside `confirm`) because `waker()` is a `&self`
+        # method that borrows the underlying `QuiApp` cell -- calling it from
+        # inside a dispatched callback (where `step()` already holds that
+        # cell mutably) would raise a raw PyO3 `RuntimeError`, not the
+        # friendly `ReentrantCallError` the genuinely-restricted methods
+        # give. A handle taken once here stays valid for the app's lifetime.
+        self._waker = self.qui.waker()
 
-    def set_on_event(self, on_event: Optional[Callable[[Any], None]]) -> None:
+    def quit(self) -> None:
+        """Ends the run: the current `step()` (or the next one, when this is
+        called outside a dispatch) returns `False`, and `run_tui()`/
+        `run_native()` restore the terminal or close the window and return.
+        Safe from any callback, including one running inside `step()`."""
+        self._quit_requested = True
+        if not self._dispatching:
+            self._waker.post(QUIT_WAKE)
+
+    def set_on_event(self, on_event: Optional[Callable[[Any], Any]]) -> None:
         """Replaces the global `on_event` fallback given at construction (or
         clears it, with `None`) -- the public way to compose/swap the
         escape-hatch handler after the fact, instead of assigning the
         private `_on_event` attribute directly."""
         self._on_event = on_event
+
+    # --- confirm / alert -------------------------------------------------------
+
+    def confirm(
+        self,
+        title: str,
+        body: str,
+        buttons: Sequence[Mapping[str, Any]],
+        severity: Optional[str] = None,
+        *,
+        on_resolve: Optional[Callable[[str], Any]] = None,
+    ) -> "Optional[asyncio.Future[str]]":
+        """Opens an in-canvas confirm dialog (`show_overlay("message_dialog",
+        ...)` under the hood) and reports whichever button's `id` the user
+        picked -- a click, or Enter/Escape activating the button marked
+        `is_default`/`is_cancel` respectively.
+
+        With `on_resolve` given, it is called with the clicked button's id
+        once resolved and this returns `None` -- the shape a synchronous
+        `on_click`/`on_event` callback uses. `on_resolve` may itself be an
+        `async def`: it is then scheduled as a fire-and-forget task on the
+        currently running asyncio loop instead of called directly -- see
+        `quadraui.aio.schedule_callback`'s own doc for that shape, the same
+        one `quadraui.aio.async_handler` gives a registered event handler.
+
+        With `on_resolve` omitted, this returns an `asyncio.Future`
+        instead -- needs a running asyncio loop (e.g. under
+        `quadraui.aio.run`/`app.run_async()`) -- so `await app.confirm(...)`
+        from an `async def` handler resolves to the clicked button's id
+        directly.
+
+        Queues through `self.actions` rather than calling
+        `self.qui.show_overlay` directly, so this is safe to call from
+        inside a node callback (a `Button`'s `on_click`, say) as well as
+        from top-level script code -- see `QuiAppActions`'s own doc for
+        why.
+
+        Calling `confirm`/`alert` again while an earlier call's dialog is
+        still open replaces it silently, the same "replaces any dialog
+        already open" behaviour `show_overlay("message_dialog", ...)`
+        itself documents: the earlier call's `on_resolve`/future is then
+        abandoned, never called or resolved. Only one `confirm`/`alert`
+        call should be outstanding at a time.
+        """
+        descriptor: Dict[str, Any] = {"title": title, "body": body, "buttons": list(buttons)}
+        if severity is not None:
+            descriptor["severity"] = severity
+
+        if on_resolve is not None:
+
+            def _resolve(button_id: str) -> None:
+                from quadraui import aio as _aio  # local import: avoids a cycle
+
+                _aio.schedule_callback(self._waker, on_resolve, button_id)
+
+            self._pending_dialog_resolve = _resolve
+            self.actions.show_overlay("message_dialog", descriptor, None)
+            return None
+
+        future: "asyncio.Future[str]" = asyncio.get_running_loop().create_future()
+
+        def _resolve_future(button_id: str) -> None:
+            # The awaiting task may already be cancelled/timed-out by the
+            # time the user clicks -- `set_result` on a done future raises
+            # `InvalidStateError`, which would propagate out of `step()`.
+            if not future.done():
+                future.set_result(button_id)
+
+        self._pending_dialog_resolve = _resolve_future
+        self.actions.show_overlay("message_dialog", descriptor, None)
+        return future
+
+    def alert(
+        self,
+        title: str,
+        body: str,
+        *,
+        id: str = "ok",
+        label: str = "OK",
+        severity: Optional[str] = None,
+        on_resolve: Optional[Callable[[str], Any]] = None,
+    ) -> "Optional[asyncio.Future[str]]":
+        """`confirm` with a single button (`id`, `"ok"` by default), both
+        `is_default` and `is_cancel` -- Enter, Escape, and a click on it
+        all resolve the same returned future/`on_resolve` call. `label`
+        overrides its text (`"OK"` by default)."""
+        return self.confirm(
+            title,
+            body,
+            [{"id": id, "label": label, "is_default": True, "is_cancel": True}],
+            severity,
+            on_resolve=on_resolve,
+        )
 
     # --- hot reload -----------------------------------------------------------
 
@@ -318,19 +587,49 @@ class App:
             return self._render_once()
 
     def _render_once(self) -> Any:
+        # Local import: avoids a cycle with `quadraui/__init__.py`, same
+        # reason `__init__`'s own `from quadraui import QuiApp` is local
+        # rather than module-level.
+        from quadraui import current_ctx
+
         registry: Dict[str, Dict[str, Callable[..., None]]] = {}
         new_states: Dict[Any, Dict[str, Any]] = {}
         migrate, self._migrate_next_render = self._migrate_next_render, False
         try:
-            wire = _walk(self._view(), (), registry, self._component_states, new_states, migrate)
+            # `current_ctx()` is only non-`None` while this call is itself
+            # nested inside `QuiApp`'s own native render callback -- see
+            # `quadraui._quadraui`'s own `RenderCtx` module doc -- which is
+            # exactly the call this method *is*, so it is always real here,
+            # not a leftover from the "outside render" case. Forwarded to
+            # `self._view` only when it can take a positional argument, so
+            # a script's pre-#2613 zero-argument `view()` keeps working
+            # unchanged -- see `_accepts_positional_ctx`'s own doc.
+            ctx = current_ctx()
+            view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
+            wire = _walk(view, (), registry, self._component_states, new_states, migrate)
         except BaseException:
             self._migrate_next_render = migrate
             raise
         self._registry = registry
         self._component_states = new_states
+        if isinstance(wire, dict) and "wire_version" not in wire:
+            wire = {**wire, "wire_version": WIRE_VERSION}
         return wire
 
-    def _handle(self, event: Any) -> None:
+    def _handle(self, event: Any) -> Optional[bool]:
+        """`QuiApp`'s handler: `False` (end the run) once `quit()` was called
+        or a default quit key arrived, `None` (keep running) otherwise."""
+        self._dispatching = True
+        try:
+            self._handle_event(event)
+        finally:
+            self._dispatching = False
+        return False if self._quit_requested else None
+
+    def _handle_event(self, event: Any) -> None:
+        if isinstance(event, dict) and event.get("User") == QUIT_WAKE:
+            self._quit_requested = True
+            return
         if isinstance(event, dict) and event.get("User") == _hr.HOT_RELOAD_WAKE and self._watcher is not None:
             self.reload_if_changed()
             return
@@ -338,28 +637,29 @@ class App:
             self._focused_id = event["FocusChanged"]
         if self._dispatch(event):
             return
-        if self._on_event is not None:
-            self._on_event(event)
+        claimed = self._on_event(event) if self._on_event is not None else None
+        if claimed is not True and self._quit_keys and _is_quit_key(event):
+            self._quit_requested = True
 
     def _dispatch_button_clicked(self, event: Dict[str, Any]) -> bool:
         """The `{"Form": [id, {"ButtonClicked": ...}]}` half of `_dispatch`:
-        the semantic activation a `button` leaf emits for *both* a pointer
-        click on its body and an Enter/Space while it holds keyboard focus.
+        the semantic activation a button *embedded in a `form` leaf* emits,
+        for both a pointer click on its body and an Enter/Space while the
+        form holds keyboard focus. A standalone `button` leaf takes the
+        generic `ButtonActivated` route in `_dispatch` instead.
 
-        Only the keyboard-originated one runs `on_click` here. The
-        pointer-originated one carries the same `"hit"` dict as the raw
-        `MouseDown` that follows it, and that raw event is what `_dispatch`
-        above fires `on_click` from -- keying the callback off the press
-        keeps one `on_click` per press, where claiming every semantic
-        activation would fire twice for a fast double-click (whose second
-        press arrives as `DoubleClick`, carrying its own activation).
-        Either way the semantic event is claimed rather than left to fall
-        through to `on_event`, so a button's own activation never reaches
-        the global escape hatch.
+        Only an activation with no `"hit"` dict of its own runs `on_click`:
+        one that carries a hit is the semantic twin of a raw press the
+        caller also sees, so keying the callback off the press alone keeps
+        one `on_click` per press, where claiming every activation would
+        fire twice for a fast double-click (whose second press arrives as
+        `DoubleClick`, carrying its own activation). Either way the
+        semantic event is claimed rather than left to fall through to
+        `on_event`, so a button's own activation never reaches the global
+        escape hatch.
 
         An id this layer registered no `on_click` for is not one of its
-        `Button` nodes (an embedded `form` field's button, say), so its
-        event falls through untouched."""
+        `Button` nodes, so its event falls through untouched."""
         inner = event["Form"]
         if not (isinstance(inner, (list, tuple)) and len(inner) == 2):
             return False
@@ -371,6 +671,48 @@ class App:
             return False
         if "hit" not in event:
             callback()
+        return True
+
+    def _dispatch_form_field_event(self, event: Dict[str, Any]) -> bool:
+        """The non-`ButtonClicked` half of a `{"Form": [id, activation]}`
+        event: a field (or standalone-leaf) value change, routed to
+        whichever `on_change`/`on_submit` that field's own id was
+        registered under -- see `_FORM_FIELD_EVENT_MAP`'s own doc for why
+        the lookup key is the *payload's* id, not this event's outer one.
+        An id this layer registered no matching callback for falls
+        through untouched, same as `_dispatch_button_clicked`."""
+        inner = event["Form"]
+        if not (isinstance(inner, (list, tuple)) and len(inner) == 2):
+            return False
+        _widget_id, activation = inner
+        if not isinstance(activation, dict):
+            return False
+        for variant_name, (callback_name, extract_args) in _FORM_FIELD_EVENT_MAP.items():
+            payload = activation.get(variant_name)
+            if payload is None:
+                continue
+            field_id = payload.get("id")
+            callback = self._registry.get(field_id, {}).get(callback_name) if field_id is not None else None
+            if callback is None:
+                return False
+            callback(*extract_args(payload))
+            return True
+        return False
+
+    def _dispatch_message_dialog_resolved(self, event: Dict[str, Any]) -> bool:
+        """Resolves a pending `confirm`/`alert` call with the clicked
+        button's id. `False` (so the event falls through to `on_event`
+        like any other unclaimed one, per `_pending_dialog_resolve`'s own
+        assignment sites) when no `confirm`/`alert` call is waiting on
+        this dialog -- a dialog opened some other way (a raw
+        `actions.show_overlay("message_dialog", ...)`/
+        `qui.show_overlay("message_dialog", ...)` call `confirm`/`alert`
+        never wrapped) resolves nothing here."""
+        resolve = self._pending_dialog_resolve
+        if resolve is None:
+            return False
+        self._pending_dialog_resolve = None
+        resolve(event["MessageDialogResolved"])
         return True
 
     def _dispatch(self, event: Any) -> bool:
@@ -390,19 +732,25 @@ class App:
                     return True
             return False
 
-        if "MouseDown" in event:
-            payload = event["MouseDown"]
-            widget = payload.get("widget")
-            hit = event.get("hit")
-            if widget and isinstance(hit, dict) and hit.get("kind") == "button_body":
-                callback = self._registry.get(widget, {}).get("on_click")
-                if callback is not None:
-                    callback()
-                    return True
+        # The semantic activation a standalone `button` leaf's own press
+        # resolves to -- it replaces the raw `MouseDown`/`KeyPressed`
+        # outright, so this is the only signal `on_click` has for a real
+        # pointer click.
+        if "ButtonActivated" in event:
+            widget = event["ButtonActivated"].get("widget")
+            callback = self._registry.get(widget, {}).get("on_click") if widget else None
+            if callback is not None:
+                callback()
+                return True
             return False
 
         if "Form" in event:
-            return self._dispatch_button_clicked(event)
+            if self._dispatch_button_clicked(event):
+                return True
+            return self._dispatch_form_field_event(event)
+
+        if "MessageDialogResolved" in event:
+            return self._dispatch_message_dialog_resolved(event)
 
         for container, variants in _CONTAINER_EVENT_MAP.items():
             if container not in event:
@@ -449,3 +797,14 @@ class App:
 
     def run_native(self, **kwargs: Any) -> None:
         self.qui.run_native(**kwargs)
+
+    async def run_async(self, *, fallback_interval: Optional[float] = None) -> None:
+        """Drives this app's own `step()`/render from the currently running
+        asyncio loop. See `quadraui.aio.run`'s own doc for the full
+        contract."""
+        from quadraui.aio import run as _aio_run  # local import: avoids a cycle
+
+        kwargs: Dict[str, float] = (
+            {} if fallback_interval is None else {"fallback_interval": fallback_interval}
+        )
+        await _aio_run(self.qui, **kwargs)

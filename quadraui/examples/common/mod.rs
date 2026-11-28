@@ -19,29 +19,40 @@
 //!   N collapsible-tree sections, used by `tui_multi_tree` /
 //!   `gtk_multi_tree`. Demonstrates the consumer pattern for
 //!   per-section scroll/selection state.
-//! - [`ChatDemo`] (in [`chat_demo`]) — `ChatController` overlay with
+//! - [`ChatDemo`] (in [`chat_demo`]) — `Chat` overlay with
 //!   scrollable transcript, multi-line input, history, and spinner,
 //!   used by `tui_chat` / `gtk_chat`.
 //! - [`SidebarRevealDemo`] (in [`sidebar_reveal_demo`]) — single Tree
-//!   section exercising `SidebarSystem::reveal`, used by
+//!   section exercising `Sidebar::reveal`, used by
 //!   `tui_sidebar_reveal` / `gtk_sidebar_reveal`.
 //! - [`SidebarPanelBodyDemo`] (in [`sidebar_panel_body_demo`]) —
 //!   `quadraui::compose::sidebar_panel_body::SidebarPanelBody`
 //!   composing a background fill + cyclable header/search chrome + a
 //!   raw `TreeView` body + a hand-built scrollbar. Used by
 //!   `tui_sidebar_panel_body` / `gtk_sidebar_panel_body`.
-//! - [`WorkspaceDemo`] (in [`workspace_demo`]) — `WorkspaceController`
-//!   mounted inside an `AppShell` panel: open-N-view-one document
+//! - [`WorkspaceDemo`] (in [`workspace_demo`]) — a `Workspace` strip
+//!   mounted inside a `ShellView` panel: open-N-view-one document
 //!   tabs in the panel's rect, body painted by the app. Used by
 //!   `tui_workspace` / `gtk_workspace`.
 //! - [`FocusDemo`] (in [`focus_demo`]) — two lists + a status bar whose
 //!   Tab/Shift+Tab order is derived from `ScreenLayout::tab_stops` and
-//!   cycled by the runner-owned `FocusManager`, with the backend
+//!   cycled by the runner-owned `FocusTree`, with the backend
 //!   painting the focus ring. Used by `tui_focus_ring` / `gtk_focus_ring`.
 //! - [`CaretShapeDemo`] (in [`caret_shape_demo`]) — cycles an `Editor`'s
 //!   caret through `EditorCursorShape`'s three modes, calling
 //!   `Backend::set_caret_shape` on each change. Used by
 //!   `tui_caret_shape` / `gtk_caret_shape`.
+//! - [`CellGridDemo`] (in [`cell_grid_demo`]) — a virtual 100,000×200
+//!   quarterly-sales sheet navigated through `quadraui::CellGrid`'s own
+//!   `Interactive` impl: cursor movement, rectangular range selection,
+//!   header/corner "select all" clicks and frozen-pane-aware
+//!   scroll-follow, a `TabBar` of independent sheet tabs, and a
+//!   `TextField` formula bar mirroring the active edit, with the
+//!   cursor/selection extent and (when small enough to be worth summing)
+//!   its numeric total reported in A1 notation on a status bar.
+//!   Everything is pushed through one `ScreenLayout`, so the whole
+//!   screen is agent-visible in the a11y tree. Used by `tui_cell_grid` /
+//!   `gtk_cell_grid`.
 //! - [`key_map`] — **not** an `AppLogic`, unlike everything else in this
 //!   list. `KeyMap`/`KeyContext` are a standalone copy-paste recipe, not
 //!   wired into any runner. See its own module doc.
@@ -57,6 +68,17 @@
 //!   toggles nerd fonts to flip between the bundled codicon glyph and
 //!   each icon's plain-text fallback. Used by `tui_codicon_tree` /
 //!   `gtk_codicon_tree`.
+//! - [`CanvasRegionsDemo`] (in [`canvas_regions_demo`]) — one `Canvas`
+//!   with two named `CanvasRegion`s: click-per-region toggling, a
+//!   hover cursor read back from `CanvasRegion::cursor`, and
+//!   `Canvas::focusable` driving a hand-rolled single-entry
+//!   `AppLogic::extra_tab_stops` so Tab focuses the canvas and a subsequent
+//!   key press reaches it. TUI-only (`tui_canvas_regions`) — see the
+//!   module's own doc for why.
+//! - [`GridApp`] (in [`grid`]) — six `Button` tiles laid out into a
+//!   2-row-by-3-column dashboard via `quadraui::layout::resolve_grid_tracks`,
+//!   with 2-D arrow-key focus movement and click-to-activate. Used by
+//!   `tui_grid` / `gtk_grid`.
 
 // Each example uses a subset of the shared items, so dead-code +
 // unused-import warnings are expected and not actionable here.
@@ -74,15 +96,29 @@ pub mod appshell_demo;
 pub mod board_app;
 pub mod bottom_panel_demo;
 pub mod canvas_app;
+pub mod canvas_regions_demo;
 pub mod canvas_shapes_app;
 pub mod caret_shape_demo;
+pub mod cell_grid_demo;
 pub mod chart_app;
 pub mod chat_demo;
 pub mod clipboard_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod codicon_tree_demo;
 pub mod command_line_selection_demo;
 pub mod context_menu_style_demo;
 pub mod controls;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod data_table_app;
 pub mod demo;
 pub mod dialog_table_demo;
@@ -106,8 +142,8 @@ pub mod form_spacing;
 pub mod form_visibility;
 pub mod frame_demo;
 pub mod full_chrome_demo;
+pub mod grid;
 pub mod help_layer_demo;
-pub mod hit_map_recover_demo;
 pub mod hscroll_editor;
 pub mod image_app;
 pub mod indicators_app;
@@ -120,23 +156,59 @@ pub mod message_dialog_demo;
 pub mod message_list_demo;
 pub mod mini_app;
 pub mod minimap_app;
+pub mod modal_focus_demo;
 pub mod modal_occlusion_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod multi_tree;
 pub mod native_menu;
 pub mod palette_dual_mode_app;
-pub mod panel_app;
 pub mod pipeline_app;
 pub mod platform_seams_demo;
 pub mod right_click_demo;
 #[cfg(any(feature = "gtk", feature = "win"))]
 pub mod scroll_view_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod search_panel;
 pub mod selection_app;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod shell_app;
 pub mod shell_menu_demo;
 pub mod sidebar_panel_app;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod sidebar_panel_body_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod sidebar_reveal_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod sidebar_search;
 pub mod split_app;
 pub mod split_tree_app;
@@ -150,6 +222,7 @@ pub mod text_input_demo;
 pub mod toast_actions_app;
 pub mod toast_app;
 pub mod toolbar_app;
+pub mod toolbar_overflow_demo;
 pub mod tooltip_demo;
 pub mod wide_tab_bar_demo;
 pub mod window_control_demo;
@@ -160,15 +233,29 @@ pub use activity_style_demo::ActivityStyleDemo;
 pub use ai_transcript::AiTranscript;
 pub use board_app::BoardApp;
 pub use canvas_app::CanvasApp;
+pub use canvas_regions_demo::CanvasRegionsDemo;
 pub use canvas_shapes_app::CanvasShapesApp;
 pub use caret_shape_demo::CaretShapeDemo;
+pub use cell_grid_demo::CellGridDemo;
 pub use chart_app::ChartApp;
 pub use chat_demo::ChatDemo;
 pub use clipboard_demo::ClipboardDemo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use codicon_tree_demo::CodiconTreeDemo;
 pub use command_line_selection_demo::CommandLineSelectionDemo;
 pub use context_menu_style_demo::ContextMenuStyleDemo;
 pub use controls::ControlsApp;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use data_table_app::DataTableApp;
 pub use demo::AppState;
 pub use dialog_table_demo::DialogTableDemo;
@@ -191,8 +278,8 @@ pub use form_scroll::FormScrollApp;
 pub use form_spacing::FormSpacingApp;
 pub use form_visibility::FormVisibilityApp;
 pub use frame_demo::FrameDemo;
+pub use grid::GridApp;
 pub use help_layer_demo::HelpLayerDemo;
-pub use hit_map_recover_demo::HitMapRecoverDemo;
 pub use hscroll_editor::HScrollEditor;
 pub use image_app::ImageApp;
 pub use indicators_app::IndicatorsApp;
@@ -204,22 +291,58 @@ pub use message_dialog_demo::MessageDialogDemo;
 pub use message_list_demo::MessageListApp;
 pub use mini_app::MiniApp;
 pub use minimap_app::MinimapApp;
+pub use modal_focus_demo::ModalFocusDemo;
 pub use modal_occlusion_demo::ModalOcclusionDemo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use multi_tree::DebugSidebar;
 pub use native_menu::NativeMenuApp;
 pub use palette_dual_mode_app::PaletteDualModeApp;
-pub use panel_app::PanelApp;
 pub use pipeline_app::PipelineApp;
 pub use right_click_demo::RightClickDemo;
 #[cfg(any(feature = "gtk", feature = "win"))]
 pub use scroll_view_demo::ScrollViewDemo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use search_panel::SearchPanelApp;
 pub use selection_app::SelectionDemo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use shell_app::ShellApp;
 pub use shell_menu_demo::ShellMenuDemo;
 pub use sidebar_panel_app::SidebarPanelApp;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use sidebar_panel_body_demo::SidebarPanelBodyDemo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use sidebar_reveal_demo::SidebarRevealDemo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub use sidebar_search::SidebarSearchApp;
 pub use split_app::SplitApp;
 pub use split_tree_app::SplitTreeApp;
@@ -232,6 +355,7 @@ pub use text_display_wrap_demo::TextDisplayWrapDemo;
 pub use toast_actions_app::ToastActionsApp;
 pub use toast_app::ToastApp;
 pub use toolbar_app::ToolbarApp;
+pub use toolbar_overflow_demo::ToolbarOverflowDemo;
 pub use tooltip_demo::TooltipDemo;
 pub use wide_tab_bar_demo::WideTabBarDemo;
 pub use window_control_demo::WindowControlDemo;

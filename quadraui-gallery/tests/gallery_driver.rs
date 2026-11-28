@@ -83,7 +83,7 @@ fn sidebar_content_center<A: AppLogic>(driver: &mut TuiDriver<A>) -> (f32, f32) 
 /// counting only demos in the currently-active group) by computing its
 /// bounds from the registered `app-shell:sidebar-content` zone — not a
 /// `driver.find(name)` scrape, which a name that's a substring of
-/// another demo's name (e.g. "Panel" inside "Bottom Panel") can resolve
+/// another demo's name (e.g. "Zone" inside "Drop Zone") can resolve
 /// to the wrong row. Mirrors `GalleryApp::render_content`'s own row
 /// layout: one `line_height()`-tall row per demo, top to bottom.
 ///
@@ -195,7 +195,7 @@ fn navigating_group_then_demo_shows_it_and_its_code_region() {
 
 /// Hovering an inactive activity-bar icon — with no click, so
 /// `GalleryApp::handle` never appends to the (hidden) event log — must
-/// still repaint the hover highlight `AppShell` tracks in
+/// still repaint the hover highlight `ShellView` tracks in
 /// `hovered_activity_idx`. A plain `MouseMoved` only reaches the host's
 /// render loop when `ShellApp::handle` returns `Reaction::Redraw`
 /// (`TuiDriver::dispatch` calls `render()` only on `EventOutcome::
@@ -218,7 +218,7 @@ fn hovering_an_inactive_activity_bar_icon_repaints_the_highlight() {
     assert!(
         matches!(reaction, quadraui::Reaction::Redraw),
         "MouseMoved over the activity bar should escalate to Redraw so \
-         AppShell's hover-highlight mutation actually gets painted, got \
+         ShellView's hover-highlight mutation actually gets painted, got \
          {reaction:?}"
     );
 
@@ -234,7 +234,7 @@ fn hovering_an_inactive_activity_bar_icon_repaints_the_highlight() {
 }
 
 /// The other end of the same transition: moving the pointer *off* the
-/// activity bar clears `AppShell::hovered_activity_idx`, and that frame
+/// activity bar clears `ShellView::hovered_activity_idx`, and that frame
 /// has to be painted too or the icon stays visibly highlighted with the
 /// pointer somewhere else entirely. The off-bar target is the sidebar,
 /// where a `MouseMoved` is outside the main pane, so `handle_inner`
@@ -267,7 +267,7 @@ fn moving_off_the_activity_bar_repaints_to_clear_the_highlight() {
     assert!(
         matches!(reaction, quadraui::Reaction::Redraw),
         "MouseMoved leaving the activity bar should escalate to Redraw so the \
-         highlight AppShell just cleared actually gets repainted, got {reaction:?}"
+         highlight ShellView just cleared actually gets repainted, got {reaction:?}"
     );
 
     let cleared = driver
@@ -463,8 +463,8 @@ fn every_registered_demo_renders_and_has_a_non_empty_code_region() {
         // digit-scraping click land on the wrong element. The sidebar
         // row is selected the same way — by its position in the sidebar
         // content area, not a `find(name)` scrape, since one demo's name
-        // can be a substring of another's (e.g. "Panel" inside "Bottom
-        // Panel").
+        // can be a substring of another's (e.g. "Zone" inside "Drop
+        // Zone").
         let config = GalleryApp::config();
         let mut driver = driver_with_shell(GalleryApp::new(), config, 100, 32);
         let group_idx = GROUPS
@@ -478,7 +478,7 @@ fn every_registered_demo_renders_and_has_a_non_empty_code_region() {
                 )
             });
         // `GalleryApp::new()` already starts on `GROUPS[0]` — clicking
-        // that *same* activity-bar icon again would hit `AppShell`'s
+        // that *same* activity-bar icon again would hit `ShellView`'s
         // "click the already-active icon to hide the sidebar" toggle
         // (quadraui's `app_shell.rs`), collapsing the very sidebar the
         // next line needs to click into. Only click the icon when this
@@ -557,7 +557,7 @@ fn select_chrome_demo<A: AppLogic>(driver: &mut TuiDriver<A>, name: &str) {
 /// line reflects the new state.
 #[test]
 fn toolbar_filter_click_updates_the_hint_line() {
-    let mut driver = driver_with_shell(GalleryApp::new(), GalleryApp::config(), 100, 32);
+    let mut driver = driver_with_shell(GalleryApp::new(), GalleryApp::config(), 160, 32);
     select_chrome_demo(&mut driver, "Toolbar");
     assert!(driver.screen_contains("Tab to focus"));
 
@@ -575,6 +575,145 @@ fn toolbar_filter_click_updates_the_hint_line() {
     assert!(
         driver.screen_contains("Filter on"),
         "clicking Filter should flip it on and update the hint line:\n{}",
+        driver.screen()
+    );
+}
+
+/// Clicking the third segment ("Columns") of the Toolbar demo's exclusive
+/// view-mode group reports `ToolbarEvent::GroupSelected` through
+/// `ToolbarDemo::dispatch` (visible as the hint line switching to
+/// "View: Columns") and the next frame paints that segment with the
+/// active fill (`theme.selected_bg`) — the same fill "Icons" (the
+/// default-active segment) starts with, now moved off it.
+///
+/// 220 columns, not the 160 the sibling test above uses: this test looks
+/// for the groups' *label* text ("Icons"/"Columns"), which only paints at
+/// `GroupDegradeTier::Full`. Narrower than this and
+/// the toolbar's cell layout drops to icon-only glyphs instead —
+/// correct behaviour (the whole point of the degrade ladder), just not
+/// what this test is asserting against.
+#[test]
+fn toolbar_group_third_segment_click_emits_group_selected_and_paints_it_active() {
+    let mut driver = driver_with_shell(GalleryApp::new(), GalleryApp::config(), 220, 32);
+    select_chrome_demo(&mut driver, "Toolbar");
+    assert!(driver.screen_contains("Tab to focus"));
+
+    let active_bg = quadraui::tui::ratatui_color(driver.backend().theme().selected_bg);
+    let icons_bounds = driver
+        .find_bounds("Icons")
+        .unwrap_or_else(|| panic!("Icons segment should paint:\n{}", driver.screen()));
+    assert_eq!(
+        driver
+            .style_at(icons_bounds.x as u16, icons_bounds.y as u16)
+            .map(|s| s.bg),
+        Some(active_bg),
+        "the default-active \"Icons\" segment should start filled with the active bg"
+    );
+
+    let (x, y) = driver
+        .find("Columns")
+        .unwrap_or_else(|| panic!("Columns segment should paint:\n{}", driver.screen()));
+    driver.mouse_down(x, y);
+    driver.mouse_up(x, y);
+
+    assert!(
+        driver.screen_contains("View: Columns"),
+        "clicking the third segment should report GroupSelected and update the hint line:\n{}",
+        driver.screen()
+    );
+
+    let columns_bounds = driver
+        .find_bounds("Columns")
+        .unwrap_or_else(|| panic!("Columns segment should still paint:\n{}", driver.screen()));
+    assert_eq!(
+        driver
+            .style_at(columns_bounds.x as u16, columns_bounds.y as u16)
+            .map(|s| s.bg),
+        Some(active_bg),
+        "the now-active \"Columns\" segment should paint with the active bg"
+    );
+    let icons_bounds_after = driver
+        .find_bounds("Icons")
+        .unwrap_or_else(|| panic!("Icons segment should still paint:\n{}", driver.screen()));
+    assert_ne!(
+        driver
+            .style_at(icons_bounds_after.x as u16, icons_bounds_after.y as u16)
+            .map(|s| s.bg),
+        Some(active_bg),
+        "\"Icons\" should lose the active fill once \"Columns\" becomes active"
+    );
+}
+
+/// Variant 4 ("Finder-style")'s embedded `Field` search box: Tab walks
+/// focus off the two non-`Action` groups straight onto the `MenuButton`
+/// and then the `Field`, typing there edits the field in place, Escape
+/// clears it, and a direct click on the `MenuButton` reports its own
+/// painted anchor rect — end to end through `ToolbarDemo::handle`, not
+/// just the primitive's own layout/paint (that's `quadraui`'s own
+/// `primitives::toolbar` test suite's job).
+#[test]
+fn toolbar_finder_style_field_focus_edit_and_menu_button_anchor() {
+    let mut driver = driver_with_shell(GalleryApp::new(), GalleryApp::config(), 160, 32);
+    select_chrome_demo(&mut driver, "Toolbar");
+
+    let (vx, vy) = driver.find("Finder-style").unwrap_or_else(|| {
+        panic!(
+            "\"Finder-style\" variant tab should paint:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(vx, vy);
+    assert!(
+        driver.screen_contains("Search"),
+        "the Field's placeholder should paint once Finder-style is selected:\n{}",
+        driver.screen()
+    );
+
+    // Cold start: Tab past the nav/view `Group`s (neither is a focus
+    // stop) straight onto the `MenuButton`.
+    driver.press_named(quadraui::NamedKey::Tab);
+    assert!(
+        driver.screen_contains("Action"),
+        "the MenuButton's label should paint:\n{}",
+        driver.screen()
+    );
+
+    // Tab again onto the `Field` and type into it.
+    driver.press_named(quadraui::NamedKey::Tab);
+    driver.type_char('h');
+    driver.type_char('i');
+    assert!(
+        driver.screen_contains("hi"),
+        "typing while the Field has focus should edit its value:\n{}",
+        driver.screen()
+    );
+
+    // Escape clears it.
+    driver.press_named(quadraui::NamedKey::Escape);
+    assert!(
+        !driver.screen_contains("hi"),
+        "Escape should clear the Field's value:\n{}",
+        driver.screen()
+    );
+
+    // Tab out, back onto the `MenuButton`.
+    driver.press_named(quadraui::NamedKey::BackTab);
+    assert!(
+        driver.screen_contains("Action"),
+        "Shift-Tab should move focus back onto the MenuButton:\n{}",
+        driver.screen()
+    );
+
+    // A direct click on the MenuButton (not via Tab) reports its own
+    // painted anchor rect in the hint line.
+    let (mx, my) = driver
+        .find("Action")
+        .unwrap_or_else(|| panic!("MenuButton label should paint:\n{}", driver.screen()));
+    driver.mouse_down(mx, my);
+    driver.mouse_up(mx, my);
+    assert!(
+        driver.screen_contains("Action menu anchor:"),
+        "clicking the MenuButton should report its anchor rect in the hint line:\n{}",
         driver.screen()
     );
 }
@@ -709,7 +848,7 @@ fn click_sidebar_row_panics_on_a_row_the_sidebar_never_painted() {
 /// Select the demo named `name` from the sidebar. Unlike
 /// `select_chrome_demo`, this does **not** click the Content group's own
 /// activity-bar icon first: `GalleryApp::new()` already starts on
-/// `GROUPS[0]` ("Content"), and `AppShell` toggles (hides) the sidebar
+/// `GROUPS[0]` ("Content"), and `ShellView` toggles (hides) the sidebar
 /// when the *already-active* icon is clicked again — clicking it here
 /// would collapse the sidebar these tests need to click into, rather
 /// than re-selecting it.
@@ -897,7 +1036,7 @@ fn text_selection_drag_then_ctrl_c_copies() {
 
 /// Clicking the "Aa" (case-sensitive) toggle on the `Form` demo's
 /// "Search & replace" variant flips it off — proves
-/// `backend.form_layout(...).hit_test(...)` routes the click to the
+/// the form's widget-contract layout routes the click to the
 /// toggle it actually landed on, not just that the form paints.
 #[test]
 fn form_toggle_click_updates_the_status_line() {
@@ -923,11 +1062,11 @@ fn form_toggle_click_updates_the_status_line() {
 }
 
 /// Pressing Tab on the `Form` demo's "Search & replace" variant advances
-/// the `FocusRing` from the search field to the toggle group — proves
-/// Tab/Shift+Tab actually drives `FocusRing::advance`, not just that it
+/// the `FocusTree` from the search field to the toggle group — proves
+/// Tab/Shift+Tab actually drives `FocusTree::focus_next`, not just that it
 /// exists on the struct.
 #[test]
-fn form_tab_key_advances_the_focus_ring() {
+fn form_tab_key_advances_the_focus_tree() {
     // Tall enough that the Data tab's full `Form` JSON (4 fields, deeply
     // nested `FieldKind` payloads) fits before `focused_field` — which
     // serialises right after the `fields` array — scrolls out of view.
@@ -945,7 +1084,7 @@ fn form_tab_key_advances_the_focus_ring() {
     driver.click(dx, dy);
     assert!(
         driver.screen_contains("\"focused_field\": \"toggles\""),
-        "Tab should advance the FocusRing from search to toggles:\n{}",
+        "Tab should advance the FocusTree from search to toggles:\n{}",
         driver.screen()
     );
 }
@@ -1096,7 +1235,7 @@ fn chat_interactive_submit_delivers_the_simulated_reply() {
 
 /// Switching the `Chat` demo to its "Markdown transcript" variant, then
 /// typing and submitting (Ctrl+S), pushes the next canned exchange —
-/// reaching `ChatController::push_turn_markdown`.
+/// reaching `Chat::push_turn_markdown`.
 #[test]
 fn chat_transcript_ctrl_s_sends_the_next_canned_exchange() {
     let mut driver = driver_with_shell(GalleryApp::new(), GalleryApp::config(), 100, 40);
@@ -1204,8 +1343,9 @@ fn data_table_header_click_sorts_by_that_column() {
     );
 }
 
-/// Clicking the collapsed "tests/" header on the `Tree` demo's "File
-/// tree" variant expands it, revealing its hidden child.
+/// Clicking the chevron of the collapsed "tests/" row on the `Tree`
+/// demo's "File tree" variant expands it, revealing its hidden child; a
+/// click on the title itself only selects the row.
 #[test]
 fn tree_file_variant_header_click_expands_it() {
     let mut driver = driver_with_shell(GalleryApp::new(), GalleryApp::config(), 100, 32);
@@ -1221,10 +1361,12 @@ fn tree_file_variant_header_click_expands_it() {
         .find("tests/")
         .unwrap_or_else(|| panic!("tests/ row should paint:\n{}", driver.screen()));
     driver.click(x, y);
+    assert!(!driver.screen_contains("smoke.rs"));
+    driver.click(x - 2.0, y);
 
     assert!(
         driver.screen_contains("smoke.rs"),
-        "clicking the collapsed tests/ header should expand it:\n{}",
+        "clicking the collapsed tests/ chevron should expand it:\n{}",
         driver.screen()
     );
 }

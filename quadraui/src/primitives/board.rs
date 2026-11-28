@@ -32,16 +32,18 @@
 //!
 //! ## Portability
 //!
-//! Part of the `Backend` trait: `draw_board` is required (no default
-//! impl — quadraui#600), so every backend implementer supplies a real
-//! rasteriser (or an explicit `todo!()` stub, per convention). Apps
-//! write `backend.draw_board(rect, &model)` once and pick up each
+//! `BoardModel` paints through its own `Primitive` impl on every backend
+//! (a shared pixel painter, and a cell painter on TUI). Apps write
+//! `backend.draw_primitive(rect, &model)` once and pick up each
 //! backend's rasteriser as it lands.
 
 use crate::event::{Point, Rect};
 use crate::theme::Theme;
 use crate::types::{Color, Modifiers, WidgetId};
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "tui")]
+pub(crate) mod paint_cells;
 
 // ── Shared layout constants ─────────────────────────────────────────────────
 // These constants are shared by pixel/DIP-unit backends (gtk, macos, win).
@@ -79,6 +81,7 @@ pub type CardId = WidgetId;
 /// `Warning` and `Blocked`, which don't map cleanly onto a CI pipeline's
 /// pass/fail/skip vocabulary but are common in review/approval workflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum BadgeStatus {
     /// Not yet started — rendered dim (·).
     Pending,
@@ -123,6 +126,7 @@ pub fn badge_fg_color(status: BadgeStatus, theme: &Theme) -> Color {
 /// vocabulary are entirely host-defined; render as many or as few
 /// badges per card as the host's workflow needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CardBadge {
     /// Short display label rendered next to the status icon.
     pub label: String,
@@ -134,6 +138,7 @@ pub struct CardBadge {
 
 /// A single card displayed in a board column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BoardCard {
     /// Unique identifier for this card (used for selection + actions).
     pub id: CardId,
@@ -156,6 +161,7 @@ pub struct BoardCard {
 
 /// A single kanban column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BoardColumn {
     /// Unique identifier for this column (used in [`BoardHit::ColumnHeader`]).
     pub id: WidgetId,
@@ -173,12 +179,15 @@ pub struct BoardColumn {
 /// Top-level model for a [`Board`] widget.
 ///
 /// The host constructs this from its own state each frame and passes it
-/// to `backend.draw_board(rect, &model)`.
+/// to `backend.draw_primitive(rect, &model)`.
 ///
 /// # Examples
 ///
 /// ```
-/// use quadraui::{board_layout, BoardCard, BoardColumn, BoardHit, BoardMeasure, BoardModel, WidgetId};
+/// use quadraui::{
+///     measured_board_layout, BoardCard, BoardColumn, BoardHit, BoardMeasure, BoardModel,
+///     WidgetId,
+/// };
 ///
 /// let model = BoardModel {
 ///     id: WidgetId::new("board:issues"),
@@ -199,11 +208,12 @@ pub struct BoardColumn {
 /// };
 ///
 /// let measure = BoardMeasure::new(20.0, 1.0, 1.0, 3.0, 1.0);
-/// let layout = board_layout(&model, 0.0, 0.0, 80.0, 24.0, measure);
+/// let layout = measured_board_layout(&model, 0.0, 0.0, 80.0, 24.0, measure);
 ///
 /// assert_eq!(layout.hit_test(1.0, 2.0), BoardHit::Card(WidgetId::new("card:1")));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BoardModel {
     /// Unique identifier for this board widget.
     pub id: WidgetId,
@@ -223,6 +233,7 @@ pub struct BoardModel {
 
 /// Semantic direction for keyboard navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum MoveDir {
     Up,
     Down,
@@ -236,6 +247,7 @@ pub enum MoveDir {
 /// mutations. Example: `OpenIssue(id)` might open a detail panel; the
 /// board does not navigate itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum BoardAction {
     /// Selection cursor moved to this card (click or keyboard).
     SelectCard(CardId),
@@ -375,8 +387,8 @@ impl BoardModel {
         None
     }
 
-    /// `key` is the string a backend's `key_to_binding_name`/
-    /// `key_to_focus_string` produces — [`crate::event::NamedKey::name`]'s
+    /// `key` is the string a backend's `key_to_binding_name` produces —
+    /// [`crate::event::NamedKey::name`]'s
     /// spellings (`"Down"`, `"Left"`, …), never the DOM `KeyboardEvent.key`
     /// `"Arrow*"` family no quadraui backend emits.
     pub fn handle_key(&self, key: &str, _modifiers: Modifiers) -> Option<BoardAction> {
@@ -468,7 +480,7 @@ pub struct ColumnLayout {
     pub cards: Vec<CardLayout>,
 }
 
-/// Fully-resolved board layout returned by `draw_board`.
+/// Fully-resolved board layout — `BoardModel`'s `Primitive::Layout`.
 ///
 /// The host holds this between frames. On mouse events, call
 /// [`Self::hit_test`] to route clicks. `visible_cards` drives
@@ -525,7 +537,7 @@ impl BoardLayout {
 /// Per-column vertical scroll is driven by `BoardColumn::scroll_offset`;
 /// `visible_cards` in the returned [`ColumnLayout`] tells the host the
 /// scroll ceiling.
-pub fn board_layout(
+pub fn measured_board_layout(
     model: &BoardModel,
     origin_x: f32,
     origin_y: f32,
@@ -668,8 +680,8 @@ pub(crate) mod native_surface_paint {
     /// The codicon counterpart of [`badge_icon`] — every GUI backend
     /// routes through this module, so a card badge paints as a
     /// VS-Code-style vector glyph here while TUI keeps `badge_icon`'s
-    /// plain Unicode (TUI's own `draw_board` calls `badge_icon` directly
-    /// and never reaches this module). Falls back to `badge_icon` itself
+    /// plain Unicode (the cell painter calls `badge_icon` directly and
+    /// never reaches this module). Falls back to `badge_icon` itself
     /// if the name isn't registered, which cannot happen for any of
     /// these four names — covered by this module's own test.
     fn badge_codicon_glyph(status: BadgeStatus) -> Cow<'static, str> {
@@ -704,8 +716,7 @@ pub(crate) mod native_surface_paint {
     const CARD_BORDER_WIDTH: f32 = 1.0;
 
     /// Paint a [`BoardModel`] into `rect` on `surface`, returning
-    /// [`BoardLayout`] for host click dispatch — same contract as every
-    /// deleted per-backend `draw_board`.
+    /// [`BoardLayout`] for host click dispatch.
     pub(crate) fn paint(
         model: &BoardModel,
         surface: &mut dyn PaintSurface,
@@ -1275,6 +1286,196 @@ pub(crate) mod native_surface_paint {
     }
 }
 
+// ── Cell layout ───────────────────────────────────────────────────────────────
+
+/// Minimum column width on a cell grid.
+pub(crate) const BOARD_COL_MIN_CELLS: f32 = 20.0;
+/// Gap between adjacent columns on a cell grid.
+const BOARD_COL_GAP_CELLS: f32 = 1.0;
+/// Column header height on a cell grid: one title row.
+const BOARD_HEADER_H_CELLS: f32 = 1.0;
+/// Card height on a cell grid: top border, title, badge row, hint,
+/// bottom border.
+pub(crate) const BOARD_CARD_H_CELLS: f32 = 5.0;
+/// Vertical gap between cards on a cell grid.
+const BOARD_CARD_GAP_CELLS: f32 = 0.0;
+
+impl BoardModel {
+    /// [`measured_board_layout`] over `rect` at the cell-grid measure: the layout
+    /// the TUI painter paints from and hit-tests against.
+    pub fn cell_layout(&self, rect: Rect) -> BoardLayout {
+        measured_board_layout(
+            self,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            BoardMeasure::new(
+                BOARD_COL_MIN_CELLS,
+                BOARD_COL_GAP_CELLS,
+                BOARD_HEADER_H_CELLS,
+                BOARD_CARD_H_CELLS,
+                BOARD_CARD_GAP_CELLS,
+            ),
+        )
+    }
+}
+
+// ── Widget contract ───────────────────────────────────────────────────────────
+
+impl crate::interactive::WidgetAction for BoardAction {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::Board(id, self)
+    }
+}
+
+impl crate::primitive::Primitive for BoardModel {
+    type Layout = BoardLayout;
+    type Event = BoardAction;
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::Board(self.clone())
+    }
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// [`BoardModel::cell_layout`] on a cell grid; the shared pixel
+    /// measure everywhere else.
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> BoardLayout {
+        match ctx.units() {
+            crate::primitive::Units::Cells => self.cell_layout(rect),
+            _ => crate::primitives::layout_metrics::pixel_board_layout(
+                self,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+            ),
+        }
+    }
+
+    fn paint(
+        &self,
+        layout: &BoardLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        native_surface_paint::paint(self, surface, env.theme(), layout.bounds);
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        let _ = (layout, surface, env);
+    }
+
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &BoardLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        paint_cells::paint(cells, self, layout, env.theme());
+    }
+}
+
+impl crate::interactive::Interactive for BoardModel {
+    type State = ();
+    type Action = BoardAction;
+
+    fn focus(&self) -> crate::interactive::FocusSpec {
+        crate::interactive::FocusSpec::Stop
+    }
+
+    /// Every card's rect, named by its index in [`BoardLayout::columns`]'
+    /// flattened card order.
+    fn sub_regions(&self, layout: &BoardLayout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        layout
+            .columns
+            .iter()
+            .flat_map(|col| col.cards.iter())
+            .enumerate()
+            .map(|(i, card)| {
+                let b = card.bounds;
+                (
+                    Rect::new(
+                        b.x - layout.bounds.x,
+                        b.y - layout.bounds.y,
+                        b.width,
+                        b.height,
+                    ),
+                    crate::interactive::SubTarget(i as u64),
+                )
+            })
+            .collect()
+    }
+
+    /// - A key is [`BoardModel::handle_key`]'s navigation map; the host
+    ///   answers each request by writing `selected_card_id` and the
+    ///   scroll offsets back. Any other key bubbles.
+    /// - A left press on a card selects it; a double-click opens it; a
+    ///   right press asks for its context menu at the pointer. Every
+    ///   press takes focus.
+    fn handle(
+        &self,
+        _state: &mut (),
+        event: &crate::interactive::RoutedEvent,
+        layout: &BoardLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<BoardAction> {
+        use crate::interactive::{PointerKind, RoutedEvent};
+        use crate::{Handled, MouseButton};
+
+        match event {
+            RoutedEvent::Key(key) => {
+                let name = match &key.key {
+                    crate::Key::Char(c) => c.to_string(),
+                    crate::Key::Named(named) => named.name().into_owned(),
+                };
+                match self.handle_key(&name, key.modifiers) {
+                    Some(action) => Handled::Event(action),
+                    None => Handled::Ignored,
+                }
+            }
+            RoutedEvent::Pointer { kind, local, .. } => {
+                let point = Point::new(local.x + layout.bounds.x, local.y + layout.bounds.y);
+                let card = match layout.hit_test(point.x, point.y) {
+                    BoardHit::Card(id) => Some(id),
+                    _ => None,
+                };
+                match kind {
+                    PointerKind::Down(MouseButton::Left) => {
+                        cx.request_focus(None);
+                        card.map_or(Handled::Consumed, |id| {
+                            Handled::Event(BoardAction::SelectCard(id))
+                        })
+                    }
+                    PointerKind::Down(MouseButton::Right) => {
+                        cx.request_focus(None);
+                        card.map_or(Handled::Consumed, |id| {
+                            Handled::Event(BoardAction::ContextMenu(id, point))
+                        })
+                    }
+                    PointerKind::DoubleClick(MouseButton::Left) => card
+                        .map_or(Handled::Ignored, |id| {
+                            Handled::Event(BoardAction::OpenIssue(id))
+                        }),
+                    _ => Handled::Ignored,
+                }
+            }
+            _ => Handled::Ignored,
+        }
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1401,7 +1602,7 @@ mod tests {
     fn layout_three_columns_fit_in_wide_viewport() {
         let m = make_model();
         // 3 cols × min 20 + 2 gaps = 64; viewport = 100 → all fit
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         assert_eq!(
             layout.columns.len(),
             3,
@@ -1413,7 +1614,7 @@ mod tests {
     fn layout_equal_column_widths() {
         let m = make_model();
         // 3 cols, gap 2 → natural = (100 - 4) / 3 ≈ 32
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         let w0 = layout.columns[0].bounds.width;
         let w1 = layout.columns[1].bounds.width;
         let w2 = layout.columns[2].bounds.width;
@@ -1427,7 +1628,7 @@ mod tests {
     fn layout_horizontal_scroll_hides_first_column() {
         let mut m = make_model();
         m.col_scroll_offset = 1; // skip the first column
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         // Column 0 ("Backlog") must be absent; column 1 ("Ready") first.
         assert_eq!(layout.columns[0].col_id.as_str(), "col:ready");
     }
@@ -1437,7 +1638,7 @@ mod tests {
         let m = make_model();
         // min_width = 50, viewport = 60 → only 1 column fits (50 + 2 > 60 for 2)
         let tight = BoardMeasure::new(50.0, 2.0, 2.0, 5.0, 1.0);
-        let layout = board_layout(&m, 0.0, 0.0, 60.0, 20.0, tight);
+        let layout = measured_board_layout(&m, 0.0, 0.0, 60.0, 20.0, tight);
         assert_eq!(
             layout.columns.len(),
             1,
@@ -1449,7 +1650,7 @@ mod tests {
     fn layout_always_shows_at_least_one_column() {
         let m = make_model();
         // Extremely narrow viewport
-        let layout = board_layout(&m, 0.0, 0.0, 5.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 5.0, 20.0, measure());
         assert!(
             layout.columns.len() >= 1,
             "at least 1 column must be visible regardless of viewport"
@@ -1459,7 +1660,7 @@ mod tests {
     #[test]
     fn layout_origin_offset() {
         let m = make_model();
-        let layout = board_layout(&m, 10.0, 5.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 10.0, 5.0, 100.0, 20.0, measure());
         assert_eq!(layout.bounds.x, 10.0);
         assert_eq!(layout.bounds.y, 5.0);
         assert_eq!(layout.columns[0].bounds.x, 10.0);
@@ -1471,7 +1672,7 @@ mod tests {
         let m = make_model();
         // card_height=5, card_gap=1 → step=6; body_h = 20-2 = 18 → floor(18/6)=3
         // col[0] has 2 cards, so only 2 card layouts (not 3)
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         // visible_cards is the capacity (how many fit), not how many are present
         assert_eq!(layout.columns[0].visible_cards, 3);
         // But only 2 cards in the column data → 2 card layouts
@@ -1485,7 +1686,7 @@ mod tests {
     fn layout_scroll_offset_slices_cards() {
         let mut m = make_model();
         m.columns[0].scroll_offset = 1; // skip card:362
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         let col0 = &layout.columns[0];
         // Only 1 card visible (card:300)
         assert_eq!(col0.cards.len(), 1);
@@ -1501,7 +1702,7 @@ mod tests {
             selected_card_id: None,
             col_scroll_offset: 0,
         };
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 30.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 30.0, measure());
         assert_eq!(layout.columns.len(), 0);
     }
 
@@ -1510,7 +1711,7 @@ mod tests {
     #[test]
     fn hit_test_card_body() {
         let m = make_model();
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         let card0 = &layout.columns[0].cards[0];
         let cx = card0.bounds.x + card0.bounds.width / 2.0;
         let cy = card0.bounds.y + card0.bounds.height / 2.0;
@@ -1523,7 +1724,7 @@ mod tests {
     #[test]
     fn hit_test_column_header() {
         let m = make_model();
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         let hdr = layout.columns[1].header_bounds;
         match layout.hit_test(hdr.x + 1.0, hdr.y + 0.5) {
             BoardHit::ColumnHeader(id) => assert_eq!(id.as_str(), "col:ready"),
@@ -1534,7 +1735,7 @@ mod tests {
     #[test]
     fn hit_test_empty_area_returns_empty() {
         let m = make_model();
-        let layout = board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
+        let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 20.0, measure());
         assert_eq!(layout.hit_test(500.0, 500.0), BoardHit::Empty);
     }
 

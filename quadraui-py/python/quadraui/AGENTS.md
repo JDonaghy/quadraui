@@ -38,15 +38,7 @@ nodes mutate the state. There is no data binding, no "mark dirty", and no
 redraw call. `App` repaints after every event a callback handled.
 
 ```python
-from quadraui.app import App, Button, Column, Component, TextDisplay, key_name
-
-
-class Quit(Exception):
-    pass
-
-
-def line(text):
-    return {"spans": [{"text": text, "fg": None, "bg": None}]}
+from quadraui.app import App, Button, Column, Component, Text
 
 
 class Counter(Component):
@@ -58,28 +50,21 @@ class Counter(Component):
             state["count"] += 1
 
         return Column(
-            TextDisplay([line(f"Count: {state['count']}")], id="count"),
+            Text(f"Count: {state['count']}", id="count"),
             Button("Increment", id="inc", on_click=bump),
         )
 
 
 class CounterApp:
-    def __init__(self, width=60, height=12):
-        self.app = App(width, height, view=self.view, on_event=self.on_key)
+    def __init__(self):
+        self.app = App(view=self.view)
 
     def view(self):
         return Counter(key="main")
 
-    def on_key(self, event):
-        if key_name(event) in ("q", "Escape"):
-            raise Quit
-
 
 if __name__ == "__main__":
-    try:
-        CounterApp().app.run_tui()   # or .run_native(title="Counter")
-    except Quit:
-        pass
+    CounterApp().app.run_tui()   # or .run_native(title="Counter"); q quits
 ```
 
 Rules that follow from the model:
@@ -105,25 +90,71 @@ Rules that follow from the model:
   position. That id changes whenever the tree's shape above it changes, and
   so does the widget state keyed by it.
 - **Callbacks receive the payload, not the event.** For example,
-  `Tree(on_row_click=f)` calls `f(path)` and `Table(on_activate=f)` calls
+  `Tree(on_click=f)` calls `f(path, button)` and `Table(on_activate=f)` calls
   `f(row_index)`. Each constructor's docstring lists its callbacks.
   Bind per-item context with a default argument, as in
   `lambda idx, folder=folder: ...`, not by parsing ids.
 - **Global input goes to `App(on_event=...)`**, the fallback for events no
   node callback claimed. Use `key_name(event)` to get a key name out of
-  whatever shape the event arrived in. Quit `run_tui()`/`run_native()` by
-  raising an exception of your own from a handler and catching it around
-  the run call.
+  whatever shape the event arrived in.
+- **Quitting.** `q` and Escape quit unless the focused widget takes the
+  key (a text field types `q`, a list keeps it), and Ctrl-C quits unless a
+  focused text field takes it. `app.quit()` quits from any callback;
+  `App(quit_keys=False)` turns the keys off, and `on_event` returning
+  `True` keeps one.
+- **Layout.** `Column`/`Row` children share space equally; give a child
+  `size=` (`int` pixels, a TUI cell being 8x16, `"30%"`, `"2fr"` or
+  `"content"`) and `min=`/`max=` to change that. `Text("...")` is a
+  one-line label sized to its content. `App(width, height)` is optional
+  (80x24) and only sizes a headless run.
 
 ### Available nodes
 
 `Split`, `Column`, `Row`, `SidebarPanel`, `Scroll`, `Tabs`/`Tab`, `Tree`,
-`Table`, `StatusBar`, `TextDisplay`, `Button`, plus `Toolbar`. `Toolbar`
-is not a node: it returns a raw descriptor for `SidebarPanel(toolbar=...)`,
-and its buttons do **not** raise events yet. Use `Button` for anything
-clickable.
+`Table`, `List`, `StatusBar`, `Text`, `TextDisplay`, `Button`, `Form` (plus its
+field builders), `Checkbox`/`Slider`/`Select`/`Password`/`TextArea` (the
+standalone leaves), plus `Toolbar`. `Toolbar` is not a node: it returns a
+raw descriptor for `SidebarPanel(toolbar=...)`, and its buttons do
+**not** raise events yet. Use `Button` for anything clickable.
 
-Anything else in the toolkit (progress, spinner, image, list, overlays,
+`Form(fields=[...])` builds a settings-page-style field stack with no raw
+dict. Each field is one of this layer's own builders, passed straight
+into `fields=`: `ToggleField`, `TextInputField`, `SliderField`,
+`PasswordField`, `TextAreaField`, `SelectField` (a `Dropdown` row). Every
+one takes `on_change`, and `TextInputField`/`PasswordField` also take
+`on_submit` (fires once on Enter) -- see each builder's own docstring for
+exactly which `FormEvent` it answers. `Checkbox`, `Slider`, `Select`, `Password`,
+`TextArea` are the same five controls as bare, `Form`-less leaves -- use
+one of those instead of a one-field `Form` for a single standalone
+control.
+
+### Confirm / alert dialogs
+
+Don't build a `show_overlay("message_dialog", ...)` call plus a
+hand-written `MessageDialogResolved` branch in `on_event`. `App.confirm`/
+`.alert` wrap both into one call that reports the clicked button's id back
+directly:
+
+```python
+DELETE_BUTTONS = [
+    {"id": "delete", "label": "Delete", "is_default": True},
+    {"id": "cancel", "label": "Cancel", "is_cancel": True},
+]
+
+def on_delete_clicked():
+    app.confirm("Delete this file?", "This can't be undone.", DELETE_BUTTONS,
+                on_resolve=lambda btn: btn == "delete" and do_delete())
+```
+
+`on_resolve` may be `async def` instead -- it is then scheduled as a task
+on the running asyncio loop rather than called directly. Omit `on_resolve`
+entirely from an `async def` handler to `await app.confirm(...)` and get
+the button id back as the return value instead (needs a running loop, as
+under `quadraui.asyncio.run`/`app.run_async()`). `App.alert(title, body,
+id="ok", label="OK", on_resolve=...)` is `confirm` with one button, both
+`is_default` and `is_cancel`, for a plain acknowledgement dialog.
+
+Anything else in the toolkit (progress, spinner, image, overlays,
 ...) has no typed node yet. A `view()` may return a **raw wire dict**
 anywhere a node goes, mixed freely with nodes. Get the shape from
 `quadraui.wire`:
@@ -131,7 +162,7 @@ anywhere a node goes, mixed freely with nodes. Get the shape from
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from quadraui.wire import TreeRowDescriptor  # stub-only; never import at runtime
+    from quadraui.wire import TreeRow  # stub-only; never import at runtime
 ```
 
 A malformed descriptor fails when the engine decodes it, with
@@ -141,9 +172,12 @@ A malformed descriptor fails when the engine decodes it, with
 
 - `app.run_tui()`: takes over the terminal. Works on every wheel.
 - `app.run_native(...)`: a real native window. It's built into the macOS
-  (AppKit) and Windows (Direct2D) wheels. **The Linux wheel is TUI-only**:
-  check `hasattr(quadraui.QuiApp, "run_native")` and fall back to
-  `run_tui()`.
+  (AppKit) and Windows (Direct2D) wheels. **On Linux it needs the system
+  GTK 4.10+** and the x86_64/aarch64 glibc-2.39 wheel (Ubuntu 24.04+, Fedora 40+);
+  elsewhere `run_native` exists but raises `quadraui.UnsupportedError`
+  naming what is missing. `hasattr(quadraui.QuiApp, "run_native")` is
+  always true, so do not use it as a check: catch `UnsupportedError` and
+  fall back to `run_tui()`.
 - Headless: `app.step()` processes pending events and renders, and
   `app.screen()` returns the frame as text. This is what tests use.
 
@@ -250,9 +284,20 @@ black-box test under
   with `hot_reload/notes_view.py`: hot reload with state carried over.
 - [`file_manager.py`](https://github.com/JDonaghy/quadraui/blob/main/quadraui-py/examples/file_manager.py):
   the same app on raw `QuiApp`, for comparison with the layer below.
-- `appshell_demo.py` (VS Code-style shell via `run_shell`),
-  `native_window_demo.py`, `waker_demo.py` (background threads),
+- [`list_demo.py`](https://github.com/JDonaghy/quadraui/blob/main/quadraui-py/examples/list_demo.py):
+  a selectable file list via `List`. Its test is `test_list_demo.py`.
+- [`settings_form_demo.py`](https://github.com/JDonaghy/quadraui/blob/main/quadraui-py/examples/settings_form_demo.py):
+  a settings page via `Form` and every field builder (`ToggleField`,
+  `TextInputField`, `SliderField`, `SelectField`, `PasswordField`,
+  `TextAreaField`). Its test is `test_settings_form_demo.py`.
+- [`task_list_demo.py`](https://github.com/JDonaghy/quadraui/blob/main/quadraui-py/examples/task_list_demo.py):
+  a task list + detail form + confirm dialog + status bar, combining
+  `List`, `Form`, and `App.confirm` in one app. Its test is
+  `test_task_list_demo.py`.
+- `native_window_demo.py`, `waker_demo.py` (background threads),
   `asyncio_demo.py` (the asyncio runner, as an alternative to a thread +
-  waker).
+  waker). `appshell_demo.py` is on raw `QuiApp`, not this layer: a plain
+  `render` callback rebuilding a `list` leaf from 10,000 rows, to show
+  `QuiApp` scrolling a large list without the app layer in the way.
 
 Report bugs and API gaps at <https://github.com/JDonaghy/quadraui/issues>.

@@ -1,11 +1,11 @@
 // Black-box coverage for the descriptor decode adapter (`quadraui-node/src/
-// lib.rs`'s "Descriptor decode adapter" module doc section): insert each of
-// the six fixed primitive slots and the three built-in additive primitives
-// from a plain JS object, assert `screen()` shows it, and exercise the two
+// lib.rs`'s "Descriptor decode adapter" module doc section): render a
+// range of widget kinds from a plain JS object through a render callback's flat `{"<kind>": {...}}`
+// object, assert `screenContains()` shows it, and exercise the two
 // audit-flagged pre-checks (`Buffer`-sourced `ImageSource::Bytes`, a
-// non-finite float) plus the bad-shape/already-occupied error cases --
-// ports the shape of `quadraui-ffi`'s `bad_json_reports_last_error_for_each_new_primitive`
-// and `quadraui-py/tests/test_descriptors.py` + `test_extra_primitives.py`.
+// non-finite float) via that same path. Ports the shape of `quadraui-ffi`'s
+// `bad_json_reports_last_error_for_each_new_primitive` and
+// `quadraui-py/tests/test_descriptors.py` + `test_extra_primitives.py`.
 //
 // Run against a built addon, e.g.:
 //
@@ -14,236 +14,246 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { DecodeFailedError, InvalidDescriptorError, QuiApp } = require("../js/index.ts");
+const { DecodeFailedError, InvalidDescriptorError, QuiApp } = require("@quadraui/node");
 
-test("insertButton renders its label", () => {
+test("button leaf renders its label", () => {
   const app = new QuiApp(40, 20);
-  const slot = app.insertButton({ id: "demo:ok", label: "OK" });
-  assert.equal(slot, 0);
+  app.setRender(() => ({ button: { id: "demo:ok", label: "OK" } }));
   assert.ok(app.screenContains("OK"));
 });
 
-test("insertButton accepts an optional tooltip", () => {
+test("button leaf accepts an optional tooltip", () => {
   const app = new QuiApp(40, 20);
-  app.insertButton({ id: "demo:ok", label: "OK", tooltip: "Confirm the action" });
+  app.setRender(() => ({
+    button: { id: "demo:ok", label: "OK", tooltip: "Confirm the action" },
+  }));
   assert.ok(app.screenContains("OK"));
 });
 
-test("insertButton rejects a non-string tooltip", () => {
+test("button leaf rejects a non-string tooltip", () => {
   // `Button::tooltip` is typed `Option<String>`, not merely ignored the
   // way an unrecognized key would be -- a non-string value must fail to
   // decode, proving the field is actually wired into `Button`'s own
   // `Deserialize` rather than silently dropped.
   const app = new QuiApp(40, 20);
-  assert.throws(
-    () => app.insertButton({ id: "demo:ok", label: "OK", tooltip: 123 }),
-    /InvalidDescriptorError/,
-  );
+  app.setRender(() => ({ button: { id: "demo:ok", label: "OK", tooltip: 123 } }));
+  // The generic render-callback decode path wraps a serde-level type
+  // mismatch as `DecodeFailedError`, not a plain `InvalidDescriptorError`
+  // -- still a match for `InvalidDescriptorError` callers via the
+  // subclass relationship, same as the missing-required-field case below.
+  assert.throws(() => app.screen(), (err: unknown) => err instanceof InvalidDescriptorError);
 });
 
-test("insertTextDisplay renders its line text", () => {
+test("text display leaf renders its line text", () => {
   const app = new QuiApp(40, 20);
-  app.insertTextDisplay({
-    id: "text:1",
-    lines: [{ spans: [{ text: "Hello", fg: null, bg: null }] }],
-  });
+  app.setRender(() => ({
+    text_display: {
+      id: "text:1",
+      lines: [{ spans: [{ text: "Hello", fg: null, bg: null }] }],
+    },
+  }));
   assert.ok(app.screenContains("Hello"));
 });
 
-test("insertList renders an item's text", () => {
+test("list leaf renders an item's text", () => {
   const app = new QuiApp(40, 20);
-  app.insertList({
-    id: "list:1",
-    items: [{ text: { spans: [{ text: "Row 1", fg: null, bg: null }] } }],
-    selected_idx: 0,
-  });
+  app.setRender(() => ({
+    list: {
+      id: "list:1",
+      items: [{ text: { spans: [{ text: "Row 1", fg: null, bg: null }] } }],
+      selected_idx: 0,
+    },
+  }));
   assert.ok(app.screenContains("Row 1"));
 });
 
-test("insertTree renders a row's text", () => {
+test("tree leaf renders a row's text", () => {
   const app = new QuiApp(40, 20);
-  app.insertTree({
-    id: "tree:1",
-    rows: [
-      {
-        path: [0],
-        indent: 0,
-        icon: null,
-        text: { spans: [{ text: "Alpha", fg: null, bg: null }] },
-        badge: null,
-        is_expanded: null,
+  app.setRender(() => ({
+    tree: {
+      id: "tree:1",
+      rows: [
+        {
+          path: [0],
+          indent: 0,
+          icon: null,
+          text: { spans: [{ text: "Alpha", fg: null, bg: null }] },
+          badge: null,
+          is_expanded: null,
+        },
+      ],
+      selection_mode: "Single",
+      selected_path: null,
+      style: {
+        indent: 2,
+        show_chevrons: true,
+        chevron_expanded: "v",
+        chevron_collapsed: ">",
       },
-    ],
-    selection_mode: "Single",
-    selected_path: null,
-    style: {
-      indent: 2,
-      show_chevrons: true,
-      chevron_expanded: "v",
-      chevron_collapsed: ">",
     },
-  });
+  }));
   assert.ok(app.screenContains("Alpha"));
 });
 
-test("insertTree accepts a codicon icon and renders its fallback text", () => {
+test("tree leaf accepts a codicon icon and renders its fallback text", () => {
   // A tree row's `icon` accepts `{codicon: "...", fallback: "..."}` in
   // place of `{glyph: "...", fallback: "..."}` -- the wire shape `Icon`'s
   // `Deserialize` impl resolves through the bundled codicon name table.
   // The headless driver defaults to nerd fonts off, so the rendered row
   // shows the icon's plain-text fallback.
   const app = new QuiApp(40, 20);
-  app.insertTree({
-    id: "tree:1",
-    rows: [
-      {
-        path: [0],
-        indent: 0,
-        icon: { codicon: "folder", fallback: "DIR" },
-        text: { spans: [{ text: "src", fg: null, bg: null }] },
-        badge: null,
-        is_expanded: null,
+  app.setRender(() => ({
+    tree: {
+      id: "tree:1",
+      rows: [
+        {
+          path: [0],
+          indent: 0,
+          icon: { codicon: "folder", fallback: "DIR" },
+          text: { spans: [{ text: "src", fg: null, bg: null }] },
+          badge: null,
+          is_expanded: null,
+        },
+      ],
+      selection_mode: "Single",
+      selected_path: null,
+      style: {
+        indent: 2,
+        show_chevrons: true,
+        chevron_expanded: "v",
+        chevron_collapsed: ">",
       },
-    ],
-    selection_mode: "Single",
-    selected_path: null,
-    style: {
-      indent: 2,
-      show_chevrons: true,
-      chevron_expanded: "v",
-      chevron_collapsed: ">",
     },
-  });
+  }));
   assert.ok(app.screenContains("DIR"));
   assert.ok(app.screenContains("src"));
 });
 
-test("insertTree with an unknown codicon name raises InvalidDescriptorError", () => {
+test("tree leaf with an unknown codicon name raises InvalidDescriptorError", () => {
   const app = new QuiApp(40, 20);
-  assert.throws(
-    () =>
-      app.insertTree({
-        id: "tree:1",
-        rows: [
-          {
-            path: [0],
-            indent: 0,
-            icon: { codicon: "not-a-real-codicon-name", fallback: "?" },
-            text: { spans: [{ text: "src", fg: null, bg: null }] },
-            badge: null,
-            is_expanded: null,
-          },
-        ],
-        selection_mode: "Single",
-        selected_path: null,
-        style: {
-          indent: 2,
-          show_chevrons: true,
-          chevron_expanded: "v",
-          chevron_collapsed: ">",
+  app.setRender(() => ({
+    tree: {
+      id: "tree:1",
+      rows: [
+        {
+          path: [0],
+          indent: 0,
+          icon: { codicon: "not-a-real-codicon-name", fallback: "?" },
+          text: { spans: [{ text: "src", fg: null, bg: null }] },
+          badge: null,
+          is_expanded: null,
         },
-      }),
-    /InvalidDescriptorError/,
-  );
+      ],
+      selection_mode: "Single",
+      selected_path: null,
+      style: {
+        indent: 2,
+        show_chevrons: true,
+        chevron_expanded: "v",
+        chevron_collapsed: ">",
+      },
+    },
+  }));
+  // See "button leaf rejects a non-string tooltip"'s own comment for why
+  // this checks the subclass relationship rather than a literal
+  // `InvalidDescriptorError` substring match.
+  assert.throws(() => app.screen(), (err: unknown) => err instanceof InvalidDescriptorError);
 });
 
-test("insertDataTable renders a cell's text", () => {
+test("data table leaf renders a cell's text", () => {
   const app = new QuiApp(40, 20);
-  app.insertDataTable({
-    id: "table:1",
-    columns: [{ title: "Name" }],
-    rows: [{ cells: [{ spans: [{ text: "Row1", fg: null, bg: null }] }] }],
-  });
+  app.setRender(() => ({
+    data_table: {
+      id: "table:1",
+      columns: [{ title: "Name" }],
+      rows: [{ cells: [{ spans: [{ text: "Row1", fg: null, bg: null }] }] }],
+    },
+  }));
   assert.ok(app.screenContains("Row1"));
 });
 
-test("insertTabBar renders a tab's label", () => {
+test("tab bar leaf renders a tab's label", () => {
   const app = new QuiApp(40, 20);
-  app.insertTabBar({ id: "tabbar:1", tabs: [{ label: "Tab 1" }] });
+  app.setRender(() => ({ tab_bar: { id: "tabbar:1", tabs: [{ label: "Tab 1" }] } }));
   assert.ok(app.screenContains("Tab 1"));
 });
 
-test("insertButton raises SlotOccupiedError when the slot is already occupied", () => {
+test("button leaf with a bad shape raises InvalidDescriptorError", () => {
   const app = new QuiApp(40, 20);
-  app.insertButton({ id: "demo:ok", label: "OK" });
-  assert.throws(
-    () => app.insertButton({ id: "demo:ok2", label: "OK2" }),
-    /SlotOccupiedError/,
-  );
-
-  assert.equal(app.slotClear(0), true);
-  assert.ok(!app.screenContains("OK"));
-  const slot = app.insertButton({ id: "demo:ok2", label: "OK2" });
-  assert.equal(slot, 0);
-  assert.ok(app.screenContains("OK2"));
+  app.setRender(() => ({ button: { not: "a button" } }));
+  // See "button leaf rejects a non-string tooltip"'s own comment for why
+  // this checks the subclass relationship rather than a literal
+  // `InvalidDescriptorError` substring match.
+  assert.throws(() => app.screen(), (err: unknown) => err instanceof InvalidDescriptorError);
 });
 
-test("insertButton with a bad shape raises InvalidDescriptorError", () => {
+test("progress leaf renders its label", () => {
   const app = new QuiApp(40, 20);
-  assert.throws(
-    () => app.insertButton({ not: "a button" }),
-    /InvalidDescriptorError/,
-  );
-});
-
-test("insertProgress renders its label", () => {
-  const app = new QuiApp(40, 20);
-  app.insertProgress({ id: "progress:download", label: "Downloading", value: 0.5 });
+  app.setRender(() => ({
+    progress: { id: "progress:download", label: "Downloading", value: 0.5 },
+  }));
   assert.ok(app.screenContains("Downloading"));
 });
 
-test("insertSpinner renders its label", () => {
+test("spinner leaf renders its label", () => {
   const app = new QuiApp(40, 20);
-  app.insertSpinner({ id: "spinner:lsp_boot", label: "Indexing" });
+  app.setRender(() => ({ spinner: { id: "spinner:lsp_boot", label: "Indexing" } }));
   assert.ok(app.screenContains("Indexing"));
 });
 
-test("insertImage with a Path source renders its fallback text", () => {
+test("image leaf with a Path source renders its fallback text", () => {
   const app = new QuiApp(40, 20);
-  app.insertImage({
-    id: "image:logo",
-    source: { Path: "assets/logo.png" },
-    intrinsic_size: null,
-    fit: "Contain",
-    fallback_text: "[LOGO]",
-  });
+  app.setRender(() => ({
+    image: {
+      id: "image:logo",
+      source: { Path: "assets/logo.png" },
+      intrinsic_size: null,
+      fit: "Contain",
+      fallback_text: "[LOGO]",
+    },
+  }));
   assert.ok(app.screenContains("[LOGO]"));
 });
 
-test("insertImage with a Buffer-sourced Bytes image renders its fallback text", () => {
+test("image leaf with a Buffer-sourced Bytes image renders its fallback text", () => {
   // The audit-flagged pre-check: a `Buffer` must fold into the same
   // array-of-numbers shape `quadraui::ImageSource::Bytes(Vec<u8>)` decodes
   // from, not the generic-object branch a bare `Array.isArray` check would
   // otherwise route it through (see `to_descriptor_value`'s doc).
   const app = new QuiApp(40, 20);
-  app.insertImage({
-    id: "image:logo",
-    source: { Bytes: Buffer.from([137, 80, 78, 71]) },
-    intrinsic_size: null,
-    fit: "Contain",
-    fallback_text: "[PNG]",
-  });
+  app.setRender(() => ({
+    image: {
+      id: "image:logo",
+      source: { Bytes: Buffer.from([137, 80, 78, 71]) },
+      intrinsic_size: null,
+      fit: "Contain",
+      fallback_text: "[PNG]",
+    },
+  }));
   assert.ok(app.screenContains("[PNG]"));
 });
 
-test("insertImage with a Uint8Array-sourced Bytes image renders its fallback text", () => {
+test("image leaf with a Uint8Array-sourced Bytes image renders its fallback text", () => {
   const app = new QuiApp(40, 20);
-  app.insertImage({
-    id: "image:logo",
-    source: { Bytes: new Uint8Array([137, 80, 78, 71]) },
-    intrinsic_size: null,
-    fit: "Contain",
-    fallback_text: "[PNG2]",
-  });
+  app.setRender(() => ({
+    image: {
+      id: "image:logo",
+      source: { Bytes: new Uint8Array([137, 80, 78, 71]) },
+      intrinsic_size: null,
+      fit: "Contain",
+      fallback_text: "[PNG2]",
+    },
+  }));
   assert.ok(app.screenContains("[PNG2]"));
 });
 
-test("insertImage with a missing required field raises InvalidDescriptorError", () => {
+test("image leaf with a missing required field raises InvalidDescriptorError", () => {
   const app = new QuiApp(40, 20);
   // A serde-level missing field surfaces as `DecodeFailedError`, which is
   // still an `InvalidDescriptorError` for callers catching the base class.
+  app.setRender(() => ({ image: { id: "image:logo" } }));
   assert.throws(
-    () => app.insertImage({ id: "image:logo" }),
+    () => app.screen(),
     (err: unknown) =>
       err instanceof DecodeFailedError &&
       err instanceof InvalidDescriptorError &&
@@ -251,95 +261,78 @@ test("insertImage with a missing required field raises InvalidDescriptorError", 
   );
 });
 
-test("insertExtra rejects a non-finite float with InvalidDescriptorError", () => {
+test("progress leaf rejects a non-finite float with InvalidDescriptorError", () => {
   // The other audit-flagged pre-check: NaN/Infinity must raise rather than
   // silently alias `null` (which `obj_get` treats as "field absent").
   const app = new QuiApp(40, 20);
-  assert.throws(
-    () => app.insertProgress({ id: "progress:download", label: "Downloading", value: NaN }),
-    /InvalidDescriptorError/,
-  );
-  assert.throws(
-    () =>
-      app.insertProgress({
-        id: "progress:download2",
-        label: "Downloading",
-        value: Infinity,
-      }),
-    /InvalidDescriptorError/,
-  );
+  app.setRender(() => ({
+    progress: { id: "progress:download", label: "Downloading", value: NaN },
+  }));
+  assert.throws(() => app.screen(), /InvalidDescriptorError/);
+
+  app.setRender(() => ({
+    progress: { id: "progress:download2", label: "Downloading", value: Infinity },
+  }));
+  assert.throws(() => app.screen(), /InvalidDescriptorError/);
 });
 
-test("insertExtra reaches the screen by kind name with no dedicated method", () => {
-  const app = new QuiApp(40, 20);
-  app.insertExtra("progress", { id: "progress:download", label: "Downloading" });
-  assert.ok(app.screenContains("Downloading"));
-});
-
-test("insertExtra form with control_width and min_control_width renders without raising", () => {
+test("form leaf with control_width and min_control_width renders without raising", () => {
   // `Form`/`FormField`'s `control_width`/`min_control_width` are plain
   // additive `#[serde(default)]` fields, so they decode through the same
-  // generic `insertExtra("form", ...)` path as every other `Form`
+  // generic render-callback `{ form: {...} }` path as every other `Form`
   // descriptor -- no dedicated node binding code needed for this feature.
   // The narrow `Fixed(4.0)` control is too small for "exactwidth" (10
   // chars), so without `min_control_width` it would show truncated; the
   // 14-wide floor on the second field keeps its value intact.
   const app = new QuiApp(40, 20);
-  app.insertExtra("form", {
-    id: "settings",
-    fields: [
-      {
-        id: "clipped",
-        label: { spans: [{ text: "A", fg: null, bg: null }] },
-        kind: { TextInput: { value: "exactwidth" } },
-        control_width: { Fixed: 4.0 },
-      },
-      {
-        id: "floored",
-        label: { spans: [{ text: "B", fg: null, bg: null }] },
-        kind: { TextInput: { value: "exactwidth" } },
-        control_width: { Fixed: 4.0 },
-        min_control_width: 14.0,
-      },
-    ],
-  });
+  app.setRender(() => ({
+    form: {
+      id: "settings",
+      fields: [
+        {
+          id: "clipped",
+          label: { spans: [{ text: "A", fg: null, bg: null }] },
+          kind: { TextInput: { value: "exactwidth" } },
+          control_width: { Fixed: 4.0 },
+        },
+        {
+          id: "floored",
+          label: { spans: [{ text: "B", fg: null, bg: null }] },
+          kind: { TextInput: { value: "exactwidth" } },
+          control_width: { Fixed: 4.0 },
+          min_control_width: 14.0,
+        },
+      ],
+    },
+  }));
   assert.ok(app.screenContains("exactwidth"));
 });
 
-test("insertExtra with an unknown kind raises UnknownVariantError", () => {
+test("text field leaf renders its value inside the bracket row", () => {
   const app = new QuiApp(40, 20);
-  assert.throws(
-    () => app.insertExtra("not_a_real_kind", { id: "x" }),
-    /UnknownVariantError/,
-  );
+  app.setRender(() => ({ text_field: { id: "tf:1", value: "hello" } }));
+  assert.ok(app.screenContains("[hello"));
 });
 
-test("extra primitives coexist with the fixed slots", () => {
+test("extra primitives coexist with the primitive leaves in one render object", () => {
   const app = new QuiApp(40, 20);
-  app.insertButton({ id: "demo:ok", label: "OK" });
-  app.insertProgress({ id: "progress:download", label: "Downloading" });
+  app.setRender(() => ({
+    button: { id: "demo:ok", label: "OK" },
+    progress: { id: "progress:download", label: "Downloading" },
+  }));
   assert.ok(app.screenContains("OK"));
   assert.ok(app.screenContains("Downloading"));
 });
 
-test("clearExtra empties a slot and a later insert can reuse it", () => {
-  const app = new QuiApp(40, 20);
-  app.insertSpinner({ id: "spinner:lsp_boot", label: "Indexing" });
-  assert.equal(app.clearExtra("spinner"), true);
-  assert.ok(!app.screenContains("Indexing"));
-
-  app.insertSpinner({ id: "spinner:lsp_boot", label: "Booting" });
-  assert.ok(app.screenContains("Booting"));
-});
-
-// Table proving every interactive `EXTRA_PRIMITIVE_KINDS` entry that has a
+// Table proving every interactive generic widget kind that has a
 // dedicated `FormEvent` round-trips through a literal inline layout-tree
 // leaf -- a `{ row: [{ id, <kind>: {...} }] }` object, the exact shape a
-// render callback returns -- not just through `insertExtra`'s flat-slot
-// path. Each case dispatches the events a real app would push (a focusing
-// click, then a key/char where the kind needs one) and asserts the final
-// event the handler receives. `progress`/`spinner`/`image` have no event
-// at all, so neither appears here.
+// render callback returns. Each case dispatches the events a real app
+// would push (a focusing click, then a key/char where the kind needs one)
+// and asserts the final event the handler receives. `progress`/`spinner`/
+// `image` have no event at all, so neither appears here. `switch` and
+// `radio_group` emit a bare top-level event instead of a `Form`-wrapped
+// one.
 const INLINE_LEAF_CASES: Array<{
   name: string;
   tree: unknown;
@@ -352,13 +345,15 @@ const INLINE_LEAF_CASES: Array<{
     // `paint_leaf` keys the painted hit by the leaf id specifically
     // because a render callback may reuse the same descriptor id across
     // leaves, so both the click-to-focus `FocusChanged` and the
-    // `ToggleChanged` it emits must agree on "leaf:1".
+    // `SwitchToggled` it emits must agree on "leaf:1". A `switch` click
+    // resolves to a bare `SwitchToggled` event rather than a `Form`-wrapped
+    // one.
     name: "switch",
     tree: { row: [{ id: "leaf:1", switch: { id: "sw:embedded", value: false } }] },
     events: [{ MouseDown: { button: "Left", position: { x: 1.0, y: 1.0 }, modifiers: {} } }],
     expected: [
       { FocusChanged: "leaf:1" },
-      ["leaf:1", { ToggleChanged: { id: "leaf:1", value: true } }],
+      { SwitchToggled: { widget: "leaf:1", value: true } },
     ],
   },
   {
@@ -369,7 +364,7 @@ const INLINE_LEAF_CASES: Array<{
     events: [{ MouseDown: { button: "Left", position: { x: 38.0, y: 0.0 }, modifiers: {} } }],
     expected: [
       { FocusChanged: "ni:1" },
-      ["ni:1", { TextInputChanged: { id: "ni:1", value: "43" } }],
+      ["ni:1", { NumberChanged: { id: "ni:1", value: 43 } }],
     ],
   },
   {
@@ -395,8 +390,16 @@ const INLINE_LEAF_CASES: Array<{
     ],
     expected: [
       { FocusChanged: "rg:1" },
-      null, // the focusing click itself falls through unclaimed
-      ["rg:1", { SegmentedControlChanged: { id: "rg:1", selected_idx: 0 } }],
+      // `RadioGroup::select` resolves a click straight to the clicked
+      // option -- no `Form` wrapper, since `RadioGroup` has its own event.
+      { RadioGroupSelectionChanged: { widget: "rg:1", index: 1 } },
+      // The arrow key routes through `InteractionEngine`'s own
+      // dyn-widget-key dispatch, which attaches a `hit` dict even to a
+      // non-`MouseDown` event.
+      {
+        RadioGroupSelectionChanged: { widget: "rg:1", index: 0 },
+        hit: { kind: "widget_body" },
+      },
     ],
   },
   {
@@ -421,7 +424,12 @@ const INLINE_LEAF_CASES: Array<{
     ],
     expected: [
       { FocusChanged: "dp:1" },
-      null,
+      // The click lands on the grid's first visible cell, so the picker
+      // reports the focus move before Enter confirms a day.
+      [
+        "dp:1",
+        { DateFocusMoved: { id: "dp:1", value: { year: 2024, month: 2, day: 25 } } },
+      ],
       [
         "dp:1",
         { DateChanged: { id: "dp:1", value: { year: 2024, month: 3, day: 15 } } },
@@ -451,6 +459,9 @@ const INLINE_LEAF_CASES: Array<{
     expected: [
       { FocusChanged: "cb:1" },
       null,
+      // Typing filters the options, so the box highlights the first match
+      // before reporting the new text.
+      ["cb:1", { ComboBoxHighlightChanged: { id: "cb:1", index: 0 } }],
       ["cb:1", { ComboBoxTextChanged: { id: "cb:1", value: "a" } }],
     ],
   },
@@ -530,9 +541,9 @@ const INLINE_LEAF_CASES: Array<{
     ],
     expected: [
       { FocusChanged: "se:1" },
-      // Unlike `radio_group`'s click (unclaimed), a click on a standalone
-      // `select` leaf steps the selection itself, so it reaches the
-      // handler as `DropdownChanged` too, not `null`.
+      // Unlike `slider`'s focusing click above, which only focuses, a
+      // click on a standalone `select` leaf steps the selection itself,
+      // so it reaches the handler as `DropdownChanged` too, not `null`.
       ["se:1", { DropdownChanged: { id: "se:1", selected_idx: 1 } }],
       ["se:1", { DropdownChanged: { id: "se:1", selected_idx: 1 } }],
     ],
@@ -560,10 +571,9 @@ const INLINE_LEAF_CASES: Array<{
     expected: [
       { FocusChanged: "ta:1" },
       null,
-      // The focusing click lands at column 0 (the default cursor position
-      // for a textarea with no explicit `cursor`), so Enter's inserted
-      // newline lands before "hi", not after it.
-      ["ta:1", { TextInputChanged: { id: "ta:1", value: "\nhi" } }],
+      // A textarea with no explicit `cursor` edits from the end of its
+      // value, so Enter's inserted newline lands after "hi".
+      ["ta:1", { TextInputChanged: { id: "ta:1", value: "hi\n" } }],
     ],
   },
 ];
@@ -607,14 +617,55 @@ for (const { name, tree, events, expected } of INLINE_LEAF_CASES) {
   });
 }
 
-// The four chrome-bar kinds below each have their own click-routing
-// mechanism (`ExtraPaint::paint_chrome`'s `chrome_hits` for
-// toolbar/status_bar/activity_bar, `render_overlays`'s `sync_menu_bar` for
-// menu_bar) that doesn't fit `INLINE_LEAF_CASES`' generic "one Form event
-// per pushed event" shape above, so each gets its own test here instead of
-// a table row -- proving the same semantic event a flat-slot chrome bar
-// dispatches from an `insertExtra`-based flat slot still reaches the
-// handler when the bar is painted as a literal inline
+// A focused `text_input` edits through the core text state: Ctrl+Backspace
+// and Ctrl+Delete delete a word, Ctrl+Left jumps one, Home/End reach the
+// line's ends, and Ctrl+Z/Ctrl+Shift+Z undo and redo -- with the caret the
+// input's own state walked to, never one the app echoes back.
+test("text_input word, line-end and undo keys edit through the core state", () => {
+  const app = new QuiApp(40, 20);
+  const state = { value: "foo bar" };
+  app.setRender(() => ({ text_input: { id: "ti:1", lines: [state.value] } }));
+  app.screen();
+  app.setHandler((event: any) => {
+    const changed = event.Form?.[1]?.TextInputChanged;
+    if (changed) state.value = changed.value;
+  });
+  // Content starts two cells in (border + padding): x = 9 is column 7, the
+  // end of "foo bar".
+  app.pushEvent({ MouseDown: { button: "Left", position: { x: 9.0, y: 1.0 }, modifiers: {} } });
+  app.run(1);
+  const key = (named: string, modifiers: Record<string, boolean> = {}) => {
+    app.pushEvent({ KeyPressed: { key: { Named: named }, modifiers, repeat: false } });
+    app.run(1);
+  };
+  key("Backspace", { ctrl: true });
+  assert.equal(state.value, "foo ");
+  key("Home");
+  app.pushEvent({ CharTyped: "X" });
+  app.run(1);
+  assert.equal(state.value, "Xfoo ");
+  key("End");
+  key("Left", { ctrl: true });
+  key("Delete", { ctrl: true });
+  assert.equal(state.value, " ");
+  app.pushEvent({ KeyPressed: { key: { Char: "z" }, modifiers: { ctrl: true }, repeat: false } });
+  app.run(1);
+  assert.equal(state.value, "Xfoo ");
+  app.pushEvent({
+    KeyPressed: { key: { Char: "z" }, modifiers: { ctrl: true, shift: true }, repeat: false },
+  });
+  app.run(1);
+  assert.equal(state.value, " ");
+});
+
+// The four chrome-bar kinds below each report events that don't fit
+// `INLINE_LEAF_CASES`' generic "one Form event per pushed event" shape
+// above -- toolbar/status_bar/activity_bar their own click events, and
+// menu_bar the application menu's view changes plus `MenuActivated` -- so
+// each gets its own test here instead of a table row, proving the same
+// semantic event a flat-slot chrome bar dispatches from a render
+// callback's flat `{"<kind>": {...}}` object still reaches the handler
+// when the bar is painted as a literal inline
 // `{ row: [{ id, <kind>: {...} }] }` leaf.
 
 test("inline tree leaf toolbar click emits Toolbar(ButtonClicked)", () => {
@@ -651,8 +702,9 @@ test("inline tree leaf toolbar click emits Toolbar(ButtonClicked)", () => {
   });
   app.run(1);
 
-  assert.equal(received.length, 1, JSON.stringify(received));
-  const [barId, toolbarEvent] = received[0].Toolbar;
+  assert.equal(received.length, 2, JSON.stringify(received));
+  assert.deepStrictEqual(received[0], { FocusChanged: "toolbar:main" });
+  const [barId, toolbarEvent] = received[1].Toolbar;
   assert.equal(barId, "toolbar:main");
   assert.deepStrictEqual(toolbarEvent, {
     ButtonClicked: { id: "toolbar:refresh", is_active: true },
@@ -684,13 +736,20 @@ test("inline tree leaf status_bar click emits StatusBar(SegmentClicked)", () => 
 
   const received: any[] = [];
   app.setHandler((event: unknown) => received.push(event));
+  // A status-bar segment activates on release over the segment it was
+  // pressed on, like every desktop button.
   app.pushEvent({
     MouseDown: { button: "Left", position: { x: 1.0, y: 0.0 }, modifiers: {} },
   });
   app.run(1);
+  app.pushEvent({
+    MouseUp: { widget: null, button: "Left", position: { x: 1.0, y: 0.0 } },
+  });
+  app.run(1);
 
-  assert.equal(received.length, 1, JSON.stringify(received));
-  const [widgetId, statusEvent] = received[0].StatusBar;
+  const statusEvents = received.filter((e) => e.StatusBar !== undefined);
+  assert.equal(statusEvents.length, 1, JSON.stringify(received));
+  const [widgetId, statusEvent] = statusEvents[0].StatusBar;
   assert.equal(widgetId, "status_bar:main");
   assert.deepStrictEqual(statusEvent, { SegmentClicked: { id: "status:branch" } });
 });
@@ -724,18 +783,74 @@ test("inline tree leaf activity_bar click emits ActivityBar(ItemClicked)", () =>
   });
   app.run(1);
 
-  assert.equal(received.length, 1, JSON.stringify(received));
-  const [widgetId, activityEvent] = received[0].ActivityBar;
+  // The rail is a focus stop, so the click may also report focus moving
+  // onto it; only the activation is checked here.
+  const activityEvents = received.filter((e) => e.ActivityBar !== undefined);
+  assert.equal(activityEvents.length, 1, JSON.stringify(received));
+  const [widgetId, activityEvent] = activityEvents[0].ActivityBar;
   assert.equal(widgetId, "activity_bar:main");
   assert.deepStrictEqual(activityEvent, { ItemClicked: { id: "activity:explorer" } });
 });
 
 test("inline tree leaf menu_bar Alt activation then Enter emits MenuActivated", () => {
-  // `render_overlays`'s `sync_menu_bar` call reads the hit map generically
-  // -- it never distinguishes a flat-slot `"menu_bar"` from one painted
-  // through an inline leaf -- so `Alt+F` opens the bar's one top-level menu
-  // and `Enter` activates its sole leaf item exactly as it would for a
-  // slot-painted bar.
+  // The `"menu_bar"` leaf is the application menu, routed like any other
+  // leaf: once it holds focus (Tab, its only stop), `Alt+F` opens the
+  // bar's one top-level menu and `Enter` activates its sole leaf item.
+  // Which menu is open is the app's to keep: it echoes every
+  // `AppMenu(..., { Changed: view })` back onto the descriptor.
+  const app = new QuiApp(40, 20);
+  let view: Record<string, unknown> = {};
+  app.setRender(() => ({
+    row: [
+      {
+        id: "menu_bar:main",
+        menu_bar: {
+          id: "menu_bar:main",
+          items: [
+            {
+              id: "menu:file",
+              label: "&File",
+              submenu: [
+                {
+                  id: "menu:file:save",
+                  label: { spans: [{ text: "Save", fg: null, bg: null }] },
+                },
+              ],
+            },
+          ],
+          ...view,
+        },
+      },
+    ],
+  }));
+  app.screen();
+
+  const received: any[] = [];
+  app.setHandler((event: any) => {
+    received.push(event);
+    if (event.AppMenu) {
+      view = event.AppMenu[1].Changed;
+    }
+  });
+  for (const [key, modifiers] of [
+    [{ Named: "Tab" }, {}],
+    [{ Char: "f" }, { alt: true }],
+    [{ Named: "Enter" }, {}],
+  ] as const) {
+    app.pushEvent({ KeyPressed: { key, modifiers, repeat: false } });
+    app.run(1);
+  }
+
+  assert.ok(
+    received.some((event) => event.MenuActivated === "menu:file:save"),
+    `expected a MenuActivated event, got: ${JSON.stringify(received)}`,
+  );
+});
+
+test("a menu_bar whose app never echoes its view still opens on its Alt mnemonic", () => {
+  // Leaving every view key out makes the menu uncontrolled: it keeps its
+  // own open dropdown, so an app with no `AppMenu` handling still has a
+  // working menu.
   const app = new QuiApp(40, 20);
   app.setRender(() => ({
     row: [
@@ -760,22 +875,55 @@ test("inline tree leaf menu_bar Alt activation then Enter emits MenuActivated", 
     ],
   }));
   app.screen();
-
   const received: any[] = [];
-  app.setHandler((event: unknown) => received.push(event));
-  app.pushEvent({
-    KeyPressed: { key: { Char: "f" }, modifiers: { alt: true }, repeat: false },
+  app.setHandler((event: any) => {
+    received.push(event);
   });
-  app.run(1);
-  app.pushEvent({
-    KeyPressed: { key: { Named: "Enter" }, modifiers: {}, repeat: false },
-  });
-  app.run(1);
+  for (const [key, modifiers] of [
+    [{ Named: "Tab" }, {}],
+    [{ Char: "f" }, { alt: true }],
+  ] as const) {
+    app.pushEvent({ KeyPressed: { key, modifiers, repeat: false } });
+    app.run(1);
+  }
+  assert.ok(app.screenContains("Save"), app.screen());
 
+  app.pushEvent({ KeyPressed: { key: { Named: "Enter" }, modifiers: {}, repeat: false } });
+  app.run(1);
   assert.ok(
     received.some((event) => event.MenuActivated === "menu:file:save"),
     `expected a MenuActivated event, got: ${JSON.stringify(received)}`,
   );
+  assert.ok(!app.screenContains("Save"), app.screen());
+});
+
+test("a focused tab_bar delivers a key it does not use once, as its own KeyPressed", () => {
+  const app = new QuiApp(40, 20);
+  app.setRender(() => ({
+    tab_bar: { id: "tabs", tabs: [{ label: "One" }, { label: "Two" }] },
+  }));
+  const received: any[] = [];
+  app.setHandler((event: any) => {
+    received.push(event);
+  });
+  const lines = app.screen().split("\n");
+  const row = lines.findIndex((line: string) => line.includes("One"));
+  const col = lines[row].indexOf("One");
+  app.pushEvent({
+    MouseDown: { button: "Left", position: { x: col + 0.5, y: row + 0.5 }, modifiers: {} },
+  });
+  app.run(1);
+  received.length = 0;
+
+  app.pushEvent({ KeyPressed: { key: { Named: "Delete" }, modifiers: {}, repeat: false } });
+  app.run(1);
+
+  const keys = received.filter(
+    (event) => event.KeyPressed || (event.TabBar && event.TabBar[1].KeyPressed),
+  );
+  assert.equal(keys.length, 1, JSON.stringify(received));
+  assert.equal(keys[0].TabBar[0], "tabs");
+  assert.equal(keys[0].TabBar[1].KeyPressed.key, "Delete");
 });
 
 test("inline tree leaf markdown renders formatting and link click emits RichTextLinkClicked", () => {
@@ -835,15 +983,14 @@ test("inline tree leaf markdown renders formatting and link click emits RichText
 });
 
 test("inline tree leaf find_replace renders its query text", () => {
-  // `FindReplacePanel` carries no `id` field of its own (see
-  // `ExtraPaint::id`'s fixed-sentinel doc), so this is its first coverage
+  // `FindReplacePanel` carries no `id` field of its own, so this is its first coverage
   // in this file, via an inline leaf. `hit_regions` drives both click
   // routing AND which content the TUI rasteriser paints
-  // (`tui::draw_find_replace` walks it to place the find/replace input
+  // (the cell painter walks it to place the find/replace input
   // text) -- a real host builds it via `compute_find_replace_hit_regions`;
   // this test supplies just the one entry it needs directly. An inline
-  // leaf gets the full 40-column viewport rather than a narrower
-  // `insertExtra` band, so a `width` of 20 keeps the region inside it.
+  // leaf gets the full 40-column viewport rather than a narrower flat-slot
+  // band, so a `width` of 20 keeps the region inside it.
   const app = new QuiApp(40, 20);
   app.setRender(() => ({
     row: [
@@ -893,8 +1040,9 @@ test("inline tree leaf command_center renders its search label", () => {
 
 test("inline tree leaf palette renders its item text", () => {
   // Palette's TUI rasteriser refuses to paint anything below a 4x4 area,
-  // and `insertExtra` only ever gives an additive primitive a fixed 3-row
-  // band, so this one routes through a render-callback `row` leaf instead,
+  // and a render callback's flat `{"<kind>": {...}}` object only ever
+  // gives an additive primitive a fixed 3-row band, so this one routes
+  // through a render-callback `row` leaf instead,
   // which hands the leaf the full viewport -- mirrors
   // `test_palette_renders_item_text` in `quadraui-py/tests/test_extra_primitives.py`.
   const app = new QuiApp(40, 20);
@@ -918,13 +1066,12 @@ test("inline tree leaf palette renders its item text", () => {
 
 // The data-view kinds below (`message_list`, `board`, `diff_view`,
 // `minimap`, `multi_section_view`, `chart`, `pipeline_view`) are pure
-// display -- no `insertExtra` method or dedicated semantic event of their
-// own -- so each gets a paint-only inline leaf proof: a literal
+// display -- no dedicated semantic event of their own -- so each gets a
+// paint-only inline leaf proof: a literal
 // `{ row: [{ id, <kind>: {...} }] }` object, the exact shape a render
 // callback returns, decodes through `layout_leaf_from_value`'s generic
-// `EXTRA_PRIMITIVE_KINDS` loop and paints through the matching
-// `ExtraPaint` impl, same as it already does for the eight chrome-bar
-// kinds just above.
+// widget loop and paints through the widget's own contract, same as it
+// already does for the eight chrome-bar kinds just above.
 test("inline tree leaf message_list renders a row's text", () => {
   const app = new QuiApp(40, 20);
   app.setRender(() => ({
@@ -940,6 +1087,31 @@ test("inline tree leaf message_list renders a row's text", () => {
   }));
 
   assert.ok(app.screenContains("Build succeeded"));
+});
+
+test("inline tree leaf icon_grid renders an item's label", () => {
+  const app = new QuiApp(40, 20);
+  app.setRender(() => ({
+    row: [
+      {
+        id: "icons:1",
+        icon_grid: {
+          id: "icons:1",
+          items: [
+            {
+              id: "file:readme",
+              icon: { glyph: "", fallback: "F" },
+              label: { spans: [{ text: "README.md", fg: null, bg: null }] },
+            },
+          ],
+          selected_idx: 0,
+          has_focus: true,
+        },
+      },
+    ],
+  }));
+
+  assert.ok(app.screenContains("README.md"));
 });
 
 test("inline tree leaf board renders a column title", () => {
@@ -1091,11 +1263,12 @@ test("inline tree leaf chart renders its x_label", () => {
   assert.ok(app.screenContains("Time"));
 });
 
-// `editor`/`terminal`/`canvas` are each a tab stop (the first two) or a
-// bare hit target (`canvas`, which `ExtraPaint::tab_stop` leaves
-// non-focusable) with no dedicated semantic event of their own -- a click
-// reaches the handler as the raw `MouseDown` with `widget` resolved to the
-// leaf's id, same as `insertExtra`'s flat-slot path.
+// `editor`/`canvas` are a tab stop and a bare hit target (`canvas`, which
+// takes no focus) with no dedicated semantic
+// event of their own -- a click reaches the handler as the raw `MouseDown`
+// with `widget` resolved to the leaf's id, same as a render callback's
+// flat-slot path. `terminal` is a widget-contract kind whose own
+// `Interactive` impl turns the click into a selection start.
 test("inline tree leaf editor focuses it and routes the hit", () => {
   const app = new QuiApp(40, 20);
   app.setRender(() => ({
@@ -1129,10 +1302,11 @@ test("inline tree leaf editor focuses it and routes the hit", () => {
 
   assert.equal(received.length, 2, JSON.stringify(received));
   assert.equal(received[0].FocusChanged, "editor:main");
-  assert.equal(received[1].MouseDown.widget, "editor:main");
+  assert.equal(received[1].Editor[0], "editor:main");
+  assert.ok("Pointer" in received[1].Editor[1], JSON.stringify(received));
 });
 
-test("inline tree leaf terminal focuses it and routes the hit", () => {
+test("inline tree leaf terminal focuses it and starts a selection", () => {
   const app = new QuiApp(40, 20);
   app.setRender(() => ({
     row: [
@@ -1156,7 +1330,8 @@ test("inline tree leaf terminal focuses it and routes the hit", () => {
 
   assert.equal(received.length, 2, JSON.stringify(received));
   assert.equal(received[0].FocusChanged, "terminal:shell");
-  assert.equal(received[1].MouseDown.widget, "terminal:shell");
+  assert.equal(received[1].Terminal[0], "terminal:shell");
+  assert.ok("SelectStart" in received[1].Terminal[1], JSON.stringify(received));
 });
 
 test("inline tree leaf canvas routes the hit without focusing", () => {
@@ -1192,15 +1367,125 @@ test("inline tree leaf canvas routes the hit without focusing", () => {
   assert.equal(received[0].MouseDown.widget, "canvas:sparkline");
 });
 
-test("clearExtra on an empty or unknown kind returns false, not an error", () => {
+function canvasWithRegionRender() {
+  // A single `canvas` leaf with one declared region covering the whole
+  // first cell row -- built from a plain object, exercising
+  // `Canvas::regions`'/`CanvasRegion`'s own serde-default decode path the
+  // same way every other inline leaf above is built.
+  return {
+    row: [
+      {
+        id: "canvas:regions",
+        canvas: {
+          id: "canvas:regions",
+          ops: [],
+          regions: [
+            {
+              id: "region:a",
+              rect: { x: 0.0, y: 0.0, width: 10.0, height: 1.0 },
+            },
+          ],
+          focusable: false,
+        },
+      },
+    ],
+  };
+}
+
+test("canvas region click emits a typed RegionClicked event", () => {
   const app = new QuiApp(40, 20);
-  assert.equal(app.clearExtra("progress"), false);
-  assert.equal(app.clearExtra("not_a_real_kind"), false);
+  app.setRender(canvasWithRegionRender);
+  app.screen();
+
+  const received: any[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+  app.pushEvent({
+    MouseDown: { button: "Left", position: { x: 1.0, y: 0.0 }, modifiers: {} },
+  });
+  app.run(1);
+
+  assert.equal(received.length, 1, JSON.stringify(received));
+  const [widgetId, canvasEvent] = received[0].Canvas;
+  assert.equal(widgetId, "canvas:regions");
+  assert.deepEqual(canvasEvent, {
+    RegionClicked: {
+      region: "region:a",
+      button: "Left",
+      modifiers: { shift: false, ctrl: false, alt: false, cmd: false },
+      x: 1.0,
+      y: 0.0,
+    },
+  });
+});
+
+test("canvas region double-click emits a typed RegionDoubleClicked event", () => {
+  const app = new QuiApp(40, 20);
+  app.setRender(canvasWithRegionRender);
+  app.screen();
+
+  const received: any[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+  app.pushEvent({ DoubleClick: { button: "Left", position: { x: 1.0, y: 0.0 } } });
+  app.run(1);
+
+  assert.equal(received.length, 1, JSON.stringify(received));
+  const [widgetId, canvasEvent] = received[0].Canvas;
+  assert.equal(widgetId, "canvas:regions");
+  assert.deepEqual(canvasEvent, {
+    RegionDoubleClicked: { region: "region:a", button: "Left", x: 1.0, y: 0.0 },
+  });
+});
+
+test("canvas region hover emits RegionHovered alongside MouseEntered/MouseLeft", () => {
+  // Entering the canvas reports the generic `MouseEntered` for its body,
+  // and the canvas's own `Interactive` reports the region it entered on
+  // (or `None` on leaving) as `Canvas`/`RegionHovered`.
+  const app = new QuiApp(40, 20);
+  app.setRender(canvasWithRegionRender);
+  app.screen();
+
+  const received: any[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+
+  app.pushEvent({ MouseMoved: { position: { x: 1.0, y: 0.0 }, buttons: {} } });
+  app.run(1);
+  assert.equal(received.length, 3, JSON.stringify(received));
+  assert.deepEqual(received[0], {
+    MouseEntered: { widget: "canvas:regions" },
+    hit: { kind: "widget_body" },
+  });
+  const [widgetId, canvasEvent] = received[1].Canvas;
+  assert.equal(widgetId, "canvas:regions");
+  assert.deepEqual(canvasEvent, { RegionHovered: { region: "region:a" } });
+
+  received.length = 0;
+  // (30, 10) is still inside the canvas but outside the declared region.
+  // The canvas opts into pointer moves while it is hovered, so a move that
+  // stays on the canvas but leaves the region reports the region change
+  // (`null`) ahead of the move itself.
+  app.pushEvent({ MouseMoved: { position: { x: 30.0, y: 10.0 }, buttons: {} } });
+  app.run(1);
+  assert.equal(received.length, 2, JSON.stringify(received));
+  const [movedWidgetId, movedCanvasEvent] = received[0].Canvas;
+  assert.equal(movedWidgetId, "canvas:regions");
+  assert.deepEqual(movedCanvasEvent, { RegionHovered: { region: null } });
+  assert.ok("MouseMoved" in received[1], JSON.stringify(received));
+
+  received.length = 0;
+  // Leaving the canvas reports `MouseLeft`; the hovered region is already
+  // `null`, so no further `RegionHovered` follows.
+  app.pushEvent({ MouseMoved: { position: { x: 60.0, y: 30.0 }, buttons: {} } });
+  app.run(1);
+  assert.deepEqual(received[0], {
+    MouseLeft: { widget: "canvas:regions" },
+    hit: { kind: "widget_body" },
+  });
+  assert.ok(!received.some((event) => "Canvas" in event), JSON.stringify(received));
 });
 
 test("pushEvent queues an event step consumes without raising", () => {
   const app = new QuiApp(40, 20);
-  app.insertButton({ id: "demo:ok", label: "OK" });
+  app.setRender(() => ({ button: { id: "demo:ok", label: "OK" } }));
   app.pushEvent({
     MouseDown: {
       button: "Left",

@@ -1,7 +1,7 @@
 //! macOS port of `tui_sidebar_search.rs` / `gtk_sidebar_search.rs`.
 //! Same `SidebarSearchApp` `AppLogic` impl in
 //! `examples/common/sidebar_search.rs`; only the runner call differs.
-//! SidebarSystem search panel — Form (ToggleGroup) + Tree (Header rows).
+//! Sidebar search panel — Form (ToggleGroup) + Tree (Header rows).
 //!
 //! Click individual toggle items, click file headers to collapse,
 //! click match rows to select. Status bar shows received events.
@@ -13,6 +13,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::macos::run(common::SidebarSearchApp::new())
 }

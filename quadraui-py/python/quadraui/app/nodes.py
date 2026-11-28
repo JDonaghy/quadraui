@@ -8,7 +8,7 @@ children, so `quadraui.app.runtime._walk` only has to resolve children and
 an id before calling it.
 
 A constructor that produces a `TypedDict` your type checker already knows
-(`ButtonDescriptor`, `TreeViewDescriptor`, ...) is deliberately *not*
+(`Button`, `TreeView`, ...) is deliberately *not*
 re-validated here -- passing a malformed `rows`/`columns`/`style` fails the
 same way it always has, at the native extension's own decode step.
 """
@@ -16,24 +16,41 @@ same way it always has, at the native extension's own decode step.
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, Dict, Literal, Optional, Sequence, Union
+
+# `list[...]` (lowercase, PEP 585) rather than `typing.List` throughout this
+# module's own annotations -- `List` is this module's own node constructor
+# (`List(items, ...)`, the typed-widget counterpart of `Table`/`Tree`), so
+# importing `typing.List` under that same name would shadow it the moment
+# the constructor is defined below. `from __future__ import annotations`
+# (above) means every annotation here is a deferred string, never evaluated
+# at import time, so the lowercase builtin generic is safe on this package's
+# minimum-supported interpreter too.
 
 if TYPE_CHECKING:
     # `quadraui.wire` is a stub-only module (no backing `.py`) -- see its own
     # module docstring -- so this import only runs under a type checker.
     from quadraui.wire import (
         Color,
-        ColumnDescriptor,
-        DataRowDescriptor,
+        Column as ColumnDescriptor,
+        ControlWidth,
+        DataRow as DataRowDescriptor,
+        FormSpacing,
         Icon,
+        LabelAlign,
+        LabelPosition,
+        ListItem as ListItemDescriptor,
+        RowAlign,
         StatusBarSegment,
-        TabBarSegmentDescriptor,
-        TextDisplayLineDescriptor,
-        ToolbarButtonDescriptor,
-        ToolbarDescriptor,
-        TreeRowDescriptor,
+        StyledText,
+        TabBarSegment as TabBarSegmentDescriptor,
+        TextDisplayLine as TextDisplayLineDescriptor,
+        ToolbarButton as ToolbarButtonDescriptor,
+        Toolbar as ToolbarDescriptor,
+        TreeRow as TreeRowDescriptor,
         TreeStyle,
+        ValidationState,
     )
 
 __all__ = [
@@ -47,10 +64,24 @@ __all__ = [
     "Tabs",
     "Tree",
     "Table",
+    "List",
     "StatusBar",
     "TextDisplay",
+    "Text",
     "Button",
     "Toolbar",
+    "Form",
+    "ToggleField",
+    "TextInputField",
+    "SliderField",
+    "PasswordField",
+    "TextAreaField",
+    "SelectField",
+    "Checkbox",
+    "Slider",
+    "Select",
+    "Password",
+    "TextArea",
 ]
 
 # A renderable value: a `Node`, a `Component` (duck-typed -- `quadraui.app`
@@ -60,7 +91,7 @@ __all__ = [
 # a list of any of those (a repeated child slot, e.g. `Tabs`' own `tabs`).
 Renderable = Any
 
-# `TreeViewDescriptor.style` is a required field on the wire (unlike every
+# `TreeView.style` is a required field on the wire (unlike every
 # other layout knob this layer leaves optional) -- used whenever `Tree(...)`
 # doesn't pass its own `style=`.
 _DEFAULT_TREE_STYLE = {
@@ -82,6 +113,8 @@ class Node:
     `build(resolved_id, resolved_children)` returns the wire dict: every
     constructor below supplies its own closure, so a `Node` itself never
     needs to know the wire shape of anything but its own children slots.
+    `layout` holds the `size`/`min`/`max` sibling keys this node carries as
+    a `Column`/`Row` child (see `_sized`), merged into the built dict.
     """
 
     kind: str
@@ -89,10 +122,71 @@ class Node:
     callbacks: Dict[str, Callable[..., None]]
     children: Dict[str, Renderable]
     build: Callable[[str, Dict[str, Any]], Dict[str, Any]]
+    layout: Dict[str, Any] = field(default_factory=dict)
+
+
+# How much of its parent `Column`/`Row` a child takes along the stack's main
+# axis: an `int` is a fixed size in portable pixels (a TUI cell is 8 px wide
+# and 16 px tall, so `size=32` is two rows of a `Column` on TUI),
+# `"30%"` a share of the parent, `"2fr"` a weight shared out of what is left,
+# `"content"` the child's natural size, and `None` (the default) an equal share
+# of what is left. A raw wire `SectionSize` (`{"Weight": 2.0}`, `"Content"`)
+# passes through unchanged.
+SizeSpec = Union[int, str, Dict[str, Any], None]
+
+
+def _size_wire(size: SizeSpec) -> Any:
+    """`SizeSpec` -> the wire `SectionSize` the stack solver reads."""
+    if isinstance(size, bool):
+        raise TypeError(f"size must be an int, a str or a dict, not {size!r}")
+    if isinstance(size, int):
+        return {"Fixed": size}
+    if isinstance(size, dict):
+        return size
+    if isinstance(size, str):
+        text = size.strip()
+        if text in ("Content", "EqualShare"):
+            return text
+        if text == "content":
+            return "Content"
+        try:
+            if text.endswith("%"):
+                return {"Percent": float(text[:-1]) / 100.0}
+            if text.endswith("fr"):
+                return {"Weight": float(text[:-2])}
+        except ValueError:
+            pass
+    raise ValueError(f'size must be an int, "N%", "Nfr", "content" or a wire SectionSize, not {size!r}')
+
+
+def _sized(node: Node, size: SizeSpec, min: Optional[float], max: Optional[float]) -> Node:
+    """Records a node's own `size`/`min`/`max` as a `Column`/`Row` child.
+    `min`/`max` clamp the resolved main-axis size, in the same portable
+    pixels as an `int` size."""
+    if size is not None:
+        node.layout["size"] = _size_wire(size)
+    if min is not None:
+        node.layout["min"] = min
+    if max is not None:
+        node.layout["max"] = max
+    return node
 
 
 def _callbacks(**named: Optional[Callable[..., None]]) -> Dict[str, Callable[..., None]]:
     return {name: fn for name, fn in named.items() if fn is not None}
+
+
+def _as_styled_text(value: Any) -> Any:
+    """`Form`/field `label=`/`hint=` take either a plain string (wrapped
+    here into one unstyled span) or an already-built `StyledText`
+    `TypedDict`, so the two text fields every form field has don't force
+    a raw dict just to set a caption -- unlike `rows`/`options`/other
+    structured fields elsewhere in this module, which stay raw per this
+    module's own doc on deliberately not re-validating a `TypedDict`
+    shape your type checker already knows."""
+    if isinstance(value, str):
+        return {"spans": [{"text": value, "fg": None, "bg": None}]}
+    return value
 
 
 # --- composition: split / column / row / sidebar_panel / scroll / tabs -----
@@ -107,6 +201,9 @@ def Split(
     ratio: float = 0.5,
     first_min: Optional[float] = None,
     second_min: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
     """A resizable two-pane divider. `ratio` is read back as *uncontrolled*
     from the second frame on as long as every render resends the same
@@ -128,10 +225,10 @@ def Split(
             payload["second_min"] = second_min
         return {"split": payload}
 
-    return Node("split", id, {}, {"first": first, "second": second}, build)
+    return _sized(Node("split", id, {}, {"first": first, "second": second}, build), size, min, max)
 
 
-def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None) -> Node:
+def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None, size: "SizeSpec" = None, min: Optional[float] = None, max: Optional[float] = None) -> Node:
     """A vertical stack. Unaddressable on the wire (`LayoutColumnNode` has
     no `id` of its own), so it never takes callbacks."""
 
@@ -145,10 +242,10 @@ def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = No
             wire["gap"] = gap
         return wire
 
-    return Node("column", None, {}, {"items": list(items)}, build)
+    return _sized(Node("column", None, {}, {"items": list(items)}, build), size, min, max)
 
 
-def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None) -> Node:
+def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None, size: "SizeSpec" = None, min: Optional[float] = None, max: Optional[float] = None) -> Node:
     """A horizontal stack -- `Column`'s sibling, same unaddressable shape."""
 
     def build(_node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
@@ -161,7 +258,7 @@ def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None,
             wire["gap"] = gap
         return wire
 
-    return Node("row", None, {}, {"items": list(items)}, build)
+    return _sized(Node("row", None, {}, {"items": list(items)}, build), size, min, max)
 
 
 def SidebarPanel(
@@ -170,6 +267,9 @@ def SidebarPanel(
     id: Optional[str] = None,
     toolbar: Optional["ToolbarDescriptor"] = None,
     toolbar_height: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
     """A reserved-top-slot chrome wrapper -- `toolbar` is a raw
     `ToolbarDescriptor` (build one with `Toolbar(...)`), not a child `Node`:
@@ -183,7 +283,7 @@ def SidebarPanel(
             payload["toolbar_height"] = toolbar_height
         return {"sidebar_panel": payload}
 
-    return Node("sidebar_panel", id, {}, {"content": content}, build)
+    return _sized(Node("sidebar_panel", id, {}, {"content": content}, build), size, min, max)
 
 
 def Scroll(
@@ -194,6 +294,9 @@ def Scroll(
     offset: Optional[float] = None,
     padding: Any = None,
     margin: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
     """A scrollable viewport around a single `content` subtree, built on
     `quadraui::ScrollView`. `axis` picks which dimension scrolls
@@ -219,7 +322,7 @@ def Scroll(
             wire["margin"] = margin
         return wire
 
-    return Node("scroll", id, {}, {"content": content}, build)
+    return _sized(Node("scroll", id, {}, {"content": content}, build), size, min, max)
 
 
 @dataclass
@@ -252,11 +355,14 @@ def Tabs(
     *,
     id: Optional[str] = None,
     closable: Optional[bool] = None,
-    right_segments: Optional[List["TabBarSegmentDescriptor"]] = None,
+    right_segments: Optional[list["TabBarSegmentDescriptor"]] = None,
     active_accent: Optional["Color"] = None,
     compact: Optional[bool] = None,
     on_close: Optional[Callable[[int], None]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
     """A closable tab strip. Which tab is *active* is framework-owned
     widget state (a click already applies `TabActivated` before this
@@ -294,87 +400,579 @@ def Tabs(
 
     callbacks = _callbacks(on_close=on_close, on_activate=on_activate)
     children = {"tabs": [spec.content for spec in tabs]}
-    return Node("tabs", id, callbacks, children, build)
+    return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
+
+
+def Form(
+    fields: Sequence[Renderable],
+    *,
+    id: Optional[str] = None,
+    focused_field: Optional[str] = None,
+    scroll_offset: Optional[int] = None,
+    has_focus: bool = False,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    spacing: Optional["FormSpacing"] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Form`: a vertical stack of labeled field rows. `fields`
+    is a list of this module's own field-builder `Node`s --
+    `ToggleField`/`TextInputField`/`SliderField`/`PasswordField`/
+    `TextAreaField`/`SelectField` -- each already carrying its own
+    `on_change`/`on_submit`. Every field goes through the same `_walk`
+    pass as any other child, so each resolves its own stable id (explicit
+    or auto, from its position under `"fields"`) and registers its own
+    callbacks under *that* id -- not `Form`'s own id -- exactly matching
+    where `FormEvent`'s own `id` points (see
+    `quadraui::primitives::form::FormEvent`'s doc: the event's `id` is the
+    field's, the wrapping `UiEvent::Form`'s own id is the `Form`'s).
+
+    `focused_field`/`has_focus` follow the controlled/uncontrolled split
+    `Form::focused_field`'s own doc describes: leave `focused_field`
+    unset (the default) to let the engine own Tab/Shift-Tab/click focus
+    movement between fields itself; pass a field's id on every render
+    only to pin it from app state. Keyboard editing and dropdown
+    navigation inside a field are entirely the form's own -- nothing here
+    needs to decode a raw key itself, the same "just works" contract every
+    field builder's own doc repeats.
+
+    For a single boolean/slider/select/password/text-area control with no
+    surrounding `Form` chrome, use the standalone leaf instead:
+    `Checkbox`/`Slider`/`Select`/`Password`/`TextArea`."""
+
+    def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "fields": children["fields"]}
+        if focused_field is not None:
+            payload["focused_field"] = focused_field
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
+        if has_focus:
+            payload["has_focus"] = has_focus
+        if label_position is not None:
+            payload["label_position"] = label_position
+        if label_align is not None:
+            payload["label_align"] = label_align
+        if label_width is not None:
+            payload["label_width"] = label_width
+        if control_width is not None:
+            payload["control_width"] = control_width
+        if min_control_width is not None:
+            payload["min_control_width"] = min_control_width
+        if spacing is not None:
+            payload["spacing"] = spacing
+        return {"id": node_id, "form": payload}
+
+    return _sized(Node("form", id, {}, {"fields": list(fields)}, build), size, min, max)
+
+
+def _form_field(
+    kind: Any,
+    node_id: str,
+    label: Any,
+    hint: Any,
+    disabled: Optional[bool],
+    validation: Any,
+    label_position: Any,
+    label_align: Any,
+    label_width: Optional[float],
+    tab_index: Optional[int],
+    control_width: Any,
+    min_control_width: Optional[float],
+    row_align: Any,
+) -> Dict[str, Any]:
+    """Shared `FormField` assembly for every field builder below
+    -- the knobs every `FieldKind` row has regardless of its own `kind`
+    payload (already built by the caller)."""
+    payload: Dict[str, Any] = {"id": node_id, "label": _as_styled_text(label), "kind": kind}
+    if hint is not None:
+        payload["hint"] = _as_styled_text(hint)
+    for key, value in (
+        ("disabled", disabled),
+        ("validation", validation),
+        ("label_position", label_position),
+        ("label_align", label_align),
+        ("label_width", label_width),
+        ("tab_index", tab_index),
+        ("control_width", control_width),
+        ("min_control_width", min_control_width),
+        ("row_align", row_align),
+    ):
+        if value is not None:
+            payload[key] = value
+    return payload
+
+
+def ToggleField(
+    value: bool,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[bool], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::Toggle` row. Space/Enter while
+    focused, or a click, flips `value` (handled by the form itself);
+    `on_change(new_value)` fires on the resulting
+    `FormEvent::ToggleChanged`. `FieldKind::Toggle` has no bare
+    standalone-leaf counterpart of its own -- use `Checkbox` outside a
+    `Form` for the same boolean shape."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        return _form_field(
+            {"Toggle": {"value": value}},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_toggle", id, callbacks, {}, build)
+
+
+def TextInputField(
+    value: str,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    placeholder: str = "",
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+    on_submit: Optional[Callable[[str], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::TextInput` row: a single-line text
+    field, same controlled-`value` contract as every other field here.
+    Typing (engine-owned) fires `on_change(new_value)` on every keystroke
+    (`FormEvent::TextInputChanged`); `on_submit(value)` fires once, on
+    Enter (`FormEvent::TextInputCommitted`). Cursor/selection are entirely
+    the form's own -- nothing here needs to track or echo one."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        return _form_field(
+            {"TextInput": {"value": value, "placeholder": placeholder}},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change, on_submit=on_submit)
+    return Node("form_field_text_input", id, callbacks, {}, build)
+
+
+def SliderField(
+    value: float,
+    min: float,
+    max: float,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    step: Optional[float] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[float], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::Slider` row, bounded by `min..=max`
+    with increment `step`. A click or drag on the track, the arrow keys
+    (by `step`) and Home/End (to the bounds) move it while it is focused;
+    `on_change(new_value)` fires on every resulting
+    `FormEvent::SliderChanged`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {"value": value, "min": min, "max": max}
+        if step is not None:
+            kind["step"] = step
+        return _form_field(
+            {"Slider": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_slider", id, callbacks, {}, build)
+
+
+def PasswordField(
+    value: str,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    placeholder: str = "",
+    mask_char: Optional[str] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+    on_submit: Optional[Callable[[str], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::PasswordInput` row: masked on screen
+    (`mask_char`, default `'•'` server-side), plaintext in `value`
+    and in every callback -- only rendering is masked. Same `on_change`/
+    `on_submit` contract as `TextInputField`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {"value": value, "placeholder": placeholder}
+        if mask_char is not None:
+            kind["mask_char"] = mask_char
+        return _form_field(
+            {"PasswordInput": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change, on_submit=on_submit)
+    return Node("form_field_password", id, callbacks, {}, build)
+
+
+def TextAreaField(
+    value: str,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    placeholder: str = "",
+    visible_rows: Optional[int] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::TextArea` row: multi-line, `value`
+    may embed `'\\n'`. `on_change(new_value)` fires on every keystroke
+    that modifies it (`FormEvent::TextInputChanged`, the same variant
+    `TextInputField` uses). Enter inserts a newline here rather than
+    committing -- there is no `on_submit`; a caller wanting an explicit
+    "done editing" action pairs this with its own `Button`/key binding."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {"value": value, "placeholder": placeholder}
+        if visible_rows is not None:
+            kind["visible_rows"] = visible_rows
+        return _form_field(
+            {"TextArea": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_text_area", id, callbacks, {}, build)
+
+
+def SelectField(
+    options: Sequence[Any],
+    selected_idx: int = 0,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[int], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::Dropdown` row (a single choice from a
+    fixed `options` list -- each a plain string or an already-built
+    `StyledText`). While focused, backends show the full option list open
+    below the row; Up/Down move the selection and commit it immediately
+    (engine-owned) -- there's no separate open/confirm step.
+    `on_change(new_selected_idx)` fires on every move
+    (`FormEvent::DropdownChanged`)."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind = {
+            "options": [_as_styled_text(option) for option in options],
+            "selected_idx": selected_idx,
+        }
+        return _form_field(
+            {"Dropdown": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_select", id, callbacks, {}, build)
 
 
 # --- leaves -------------------------------------------------------------
 
 
 def Tree(
-    rows: List["TreeRowDescriptor"],
+    rows: list["TreeRowDescriptor"],
     *,
     id: Optional[str] = None,
     selection_mode: str = "Single",
-    selected_path: Optional[List[int]] = None,
+    selected_path: Optional[list[int]] = None,
     has_focus: bool = False,
     style: Optional["TreeStyle"] = None,
-    on_row_click: Optional[Callable[[List[int]], None]] = None,
-    on_toggle_expand: Optional[Callable[[List[int]], None]] = None,
-    on_activate: Optional[Callable[[List[int]], None]] = None,
-    on_select: Optional[Callable[[List[int]], None]] = None,
+    on_click: Optional[Callable[[list[int], str], None]] = None,
+    on_toggle_expand: Optional[Callable[[list[int]], None]] = None,
+    on_activate: Optional[Callable[[list[int]], None]] = None,
+    on_select: Optional[Callable[[list[int]], None]] = None,
+    on_selection: Optional[Callable[[list[list[int]]], None]] = None,
+    on_context_menu: Optional[Callable[[list[int], Dict[str, float]], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
-    """A `TreeRowDescriptor` list. `on_row_click` fires on `RowClicked`
-    (a row body click -- select it); `on_toggle_expand` on
-    `RowToggleExpand` (the chevron); `on_activate` on `RowDoubleClicked`;
-    `on_select` on `SelectionChanged`. Scroll is framework-owned; nothing
-    here ever needs to read or write it."""
+    """A `TreeRowDescriptor` list. `on_click(path, button)` fires on
+    `RowClicked` (a row body press with any button but the right one;
+    `button` is `"Left"`, `"Middle"`, `"X1"`, ... as for `List` and
+    `Table`); `on_toggle_expand` on `RowToggleExpand`
+    (the chevron); `on_activate` on `RowDoubleClicked`; `on_select` on
+    `SelectionChanged`; `on_selection(paths)` on `SelectionSet` (with
+    `selection_mode="Multi"`, a Ctrl/Cmd or Shift click);
+    `on_context_menu(path, position)` on `ContextMenuRequested` (a
+    right-click). Scroll is framework-owned; nothing here ever needs to
+    read or write it."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "id": node_id,
             "rows": rows,
             "selection_mode": selection_mode,
-            "selected_path": selected_path if selected_path is not None else [],
+            "selected_path": selected_path,
             "has_focus": has_focus,
             "style": style if style is not None else _DEFAULT_TREE_STYLE,
         }
         return {"id": node_id, "tree": payload}
 
     callbacks = _callbacks(
-        on_row_click=on_row_click,
+        on_click=on_click,
         on_toggle_expand=on_toggle_expand,
         on_activate=on_activate,
         on_select=on_select,
+        on_selection=on_selection,
+        on_context_menu=on_context_menu,
     )
-    return Node("tree", id, callbacks, {}, build)
+    return _sized(Node("tree", id, callbacks, {}, build), size, min, max)
 
 
 def Table(
-    columns: List["ColumnDescriptor"],
-    rows: List["DataRowDescriptor"],
+    columns: list["ColumnDescriptor"],
+    rows: list["DataRowDescriptor"],
     *,
     id: Optional[str] = None,
+    selection_mode: str = "Single",
+    selected_indices: Optional[list[int]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
+    on_selection: Optional[Callable[[list[int]], None]] = None,
+    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_click: Optional[Callable[[int, str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
-    """A `DataTableDescriptor`. `on_activate` fires on either
+    """A `DataTable`. `on_activate` fires on either
     `RowDoubleClicked` or `RowActivated` (a mouse double-click and an
     Enter-to-activate both mean "open this row"); `on_select` on
-    `RowSelected`; `on_header_click` on `HeaderClicked`."""
+    `RowSelected`; `on_header_click` on `HeaderClicked`.
+
+    With `selection_mode="Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
+    Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
+    `on_selection(indices)` (`SelectionSet`); pass the set back as
+    `selected_indices` to paint it. `on_context_menu(idx, position)` fires
+    on a right-click (`ContextMenuRequested`), and `on_click(idx, button)`
+    on a middle or back/forward press (`RowClicked`)."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
-        return {
+        table: Dict[str, Any] = {
             "id": node_id,
-            "data_table": {"id": node_id, "columns": columns, "rows": rows},
+            "columns": columns,
+            "rows": rows,
+            "selection_mode": selection_mode,
         }
+        if selected_indices is not None:
+            table["selected_indices"] = selected_indices
+        return {"id": node_id, "data_table": table}
 
     callbacks = _callbacks(
         on_activate=on_activate,
         on_select=on_select,
         on_header_click=on_header_click,
+        on_selection=on_selection,
+        on_context_menu=on_context_menu,
+        on_click=on_click,
     )
-    return Node("data_table", id, callbacks, {}, build)
+    return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
+
+
+def List(
+    items: list["ListItemDescriptor"],
+    *,
+    id: Optional[str] = None,
+    selected: Optional[int] = None,
+    title: Optional["StyledText"] = None,
+    has_focus: bool = False,
+    bordered: Optional[bool] = None,
+    on_select: Optional[Callable[[int], None]] = None,
+    on_activate: Optional[Callable[[int], None]] = None,
+    on_selection: Optional[Callable[[list[int]], None]] = None,
+    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_click: Optional[Callable[[int, str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `ListView`. `on_select` fires on `SelectionChanged` (a
+    plain click, or `j`/`k` moving the keyboard selection); `on_activate`
+    fires on either `ItemDoubleClicked` (a mouse double-click) or
+    `ItemActivated` (Enter while a row holds the selection) -- the same
+    "open this row" pairing `Table`'s own `on_activate` documents.
+    `selected` is the row index to render as selected (defaults to `0`,
+    the same as the underlying `ListView` field it fills). While
+    `selected_idx` stays `0`, the host owns and advances the cursor on its
+    own (clicks, `j`/`k`, arrow keys) -- the same uncontrolled-unless-pinned
+    shape `Tree`'s `selected_path` follows; pass a non-zero `selected` on
+    every render only to pin the cursor from app state, and once sent it
+    latches as controlled for this widget id and does not go back.
+    `on_selection(indices)` fires on `SelectionSet` (a Ctrl/Cmd or Shift
+    click, Ctrl/Cmd+A, Ctrl+Space/Insert), `on_context_menu(idx,
+    position)` on a right-click (`ContextMenuRequested`) and `on_click(idx,
+    button)` on a middle or back/forward press (`ItemClicked`).
+    `KeyPressed` falls through to `on_event`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "items": items,
+            "selected_idx": selected if selected is not None else 0,
+            "has_focus": has_focus,
+        }
+        if title is not None:
+            payload["title"] = title
+        if bordered is not None:
+            payload["bordered"] = bordered
+        return {"id": node_id, "list": payload}
+
+    callbacks = _callbacks(
+        on_select=on_select,
+        on_activate=on_activate,
+        on_selection=on_selection,
+        on_context_menu=on_context_menu,
+        on_click=on_click,
+    )
+    return _sized(Node("list", id, callbacks, {}, build), size, min, max)
 
 
 def StatusBar(
-    left_segments: List["StatusBarSegment"],
-    right_segments: List["StatusBarSegment"],
+    left_segments: list["StatusBarSegment"],
+    right_segments: list["StatusBarSegment"],
     *,
     id: Optional[str] = None,
     on_segment_click: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
-    """A `StatusBarDescriptor`. `on_segment_click` fires on `SegmentClicked`,
+    """A `StatusBar`. `on_segment_click` fires on `SegmentClicked`,
     with that segment's own `id`."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
@@ -388,16 +986,45 @@ def StatusBar(
         }
 
     callbacks = _callbacks(on_segment_click=on_segment_click)
-    return Node("status_bar", id, callbacks, {}, build)
+    return _sized(Node("status_bar", id, callbacks, {}, build), size, min, max)
 
 
-def TextDisplay(lines: List["TextDisplayLineDescriptor"], *, id: Optional[str] = None) -> Node:
-    """A `TextDisplayDescriptor` leaf -- plain read-only text."""
+def TextDisplay(
+    lines: list["TextDisplayLineDescriptor"],
+    *,
+    id: Optional[str] = None,
+    show_scrollbar: bool = False,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `TextDisplay` leaf -- plain read-only text. It is not a Tab stop;
+    `show_scrollbar=True` paints a scrollbar and makes the pane a Tab stop
+    the keyboard can scroll, as in Rust."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
-        return {"id": node_id, "text_display": {"id": node_id, "lines": lines}}
+        payload: Dict[str, Any] = {"id": node_id, "lines": lines}
+        if show_scrollbar:
+            payload["show_scrollbar"] = True
+        return {"id": node_id, "text_display": payload}
 
-    return Node("text_display", id, {}, {}, build)
+    return _sized(Node("text_display", id, {}, {}, build), size, min, max)
+
+
+def Text(
+    text: str,
+    *,
+    id: Optional[str] = None,
+    size: SizeSpec = "content",
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """Plain text: a `TextDisplay` with one unstyled line per `\\n`-separated
+    line of `text`. Sized to its content by default, so a label in a
+    `Column` takes one row rather than an equal share; pass `size=None` for
+    an equal share instead."""
+    lines: list["TextDisplayLineDescriptor"] = [{"spans": [{"text": line}]} for line in text.split("\n")]
+    return TextDisplay(lines, id=id, size=size, min=min, max=max)
 
 
 def Button(
@@ -410,16 +1037,18 @@ def Button(
     tooltip: Optional[str] = None,
     focused: Optional[bool] = None,
     disabled: Optional[bool] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
 ) -> Node:
-    """A `ButtonDescriptor` leaf. `quadraui` never turns a raw `MouseDown`
-    into "this button was clicked" on its own (there is no dedicated
-    `ButtonPressed` `UiEvent`) -- it only hit-tests the click and attaches
-    *which* button it landed on (`widget` plus a `button_body` `hit`). So
-    `on_click` is dispatched by `quadraui.app.runtime.App` itself, from
-    whichever of the two real signals a backend actually sends: that
-    hit-tested `MouseDown`, or an `Enter`/`Space` `KeyPressed` while this
-    button is focused (the same two paths `examples/tui_interactive_demo.py`
-    hand-rolls)."""
+    """A `Button` leaf. `quadraui` hit-tests a press landing on
+    the leaf and replaces it outright with a `ButtonActivated` event naming
+    the button, for both a pointer click on its body and an `Enter`/`Space`
+    while it holds real keyboard focus. `on_click` is dispatched by
+    `quadraui.app.runtime.App` itself, from that activation or -- for a
+    button this layer marked `focused` without the engine's own focus tree
+    agreeing -- from a raw `Enter`/`Space` `KeyPressed` (the same paths
+    `examples/tui_interactive_demo.py` hand-rolls)."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "label": label}
@@ -435,17 +1064,17 @@ def Button(
         return {"id": node_id, "button": payload}
 
     callbacks = _callbacks(on_click=on_click)
-    return Node("button", id, callbacks, {}, build)
+    return _sized(Node("button", id, callbacks, {}, build), size, min, max)
 
 
 _toolbar_auto_ids = itertools.count()
 
 
-def Toolbar(buttons: List["ToolbarButtonDescriptor"], *, id: Optional[str] = None) -> "ToolbarDescriptor":
+def Toolbar(buttons: list["ToolbarButtonDescriptor"], *, id: Optional[str] = None) -> "ToolbarDescriptor":
     """A raw `ToolbarDescriptor` -- not a `Node`: every place a toolbar can
     go (`SidebarPanel`'s own `toolbar=`, a `LayoutLeafNode`'s `"toolbar"`
     key) wants the descriptor dict directly, and the bindings don't yet
-    route toolbar button clicks to an event (see `ButtonDescriptor`'s own
+    route toolbar button clicks to an event (see `Button`'s own
     doc on why `on_click` lives on `Button`, not here).
 
     Because this result never passes through `Node`/`_walk`, omitting
@@ -458,3 +1087,181 @@ def Toolbar(buttons: List["ToolbarButtonDescriptor"], *, id: Optional[str] = Non
     explicit `id=` if constructing a fresh one inside `view()` itself."""
     resolved_id = id if id is not None else f"auto:toolbar:{next(_toolbar_auto_ids)}"
     return {"id": resolved_id, "buttons": buttons}
+
+
+# --- standalone leaves that double as single-`Form`-field widgets --------
+#
+# Each of these is the layout-tree lift of the matching `Field*` builder
+# above, reached through its own `"checkbox"`/`"slider"`/`"select"`/
+# `"password"`/`"textarea"` extra kind instead of a `Form`'s `"form"` kind
+# -- no label column, no surrounding `Form` chrome, just the control
+# itself. Every one reuses the same `FormEvent` shape its `Form`-embedded
+# counterpart emits (`quadraui_binding_core::extra_paint`'s own doc), with
+# both halves of the wrapping `UiEvent::Form(id, FormEvent)` equal to this
+# leaf's own id -- `App._dispatch_form_field_event` doesn't need to know
+# which of the two shapes it's looking at.
+
+
+def Checkbox(
+    value: bool,
+    *,
+    id: Optional[str] = None,
+    disabled: Optional[bool] = None,
+    focused: Optional[bool] = None,
+    on_change: Optional[Callable[[bool], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone `Checkbox` leaf -- the `"checkbox"` extra
+    kind, `FieldKind::Toggle`'s bare-leaf sibling with no `Form` chrome.
+    Space/Enter while focused, or a click, flips `value` (engine-owned);
+    `on_change(new_value)` fires on the resulting `FormEvent::
+    ToggleChanged`. For a labeled row inside a `Form`, use `ToggleField`
+    instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "value": value}
+        if disabled is not None:
+            payload["disabled"] = disabled
+        if focused is not None:
+            payload["focused"] = focused
+        return {"id": node_id, "checkbox": payload}
+
+    callbacks = _callbacks(on_change=on_change)
+    return _sized(Node("checkbox", id, callbacks, {}, build), size, min, max)
+
+
+def Slider(
+    value: float,
+    min: float,
+    max: float,
+    *,
+    id: Optional[str] = None,
+    step: Optional[float] = None,
+    disabled: Optional[bool] = None,
+    focused: Optional[bool] = None,
+    on_change: Optional[Callable[[float], None]] = None,
+) -> Node:
+    """A standalone `Slider` leaf, bounded by `min..=max` with
+    increment `step` -- `FieldKind::Slider`'s bare-leaf sibling with no
+    `Form` chrome. Click-and-drag on the track, arrow keys, or Home/End
+    move `value` (engine-owned); `on_change(new_value)` fires on every
+    adjustment (`FormEvent::SliderChanged`). For a labeled row inside a
+    `Form`, use `SliderField` instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "value": value, "min": min, "max": max}
+        if step is not None:
+            payload["step"] = step
+        if disabled is not None:
+            payload["disabled"] = disabled
+        if focused is not None:
+            payload["focused"] = focused
+        return {"id": node_id, "slider": payload}
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("slider", id, callbacks, {}, build)
+
+
+def Select(
+    options: list[str],
+    *,
+    id: Optional[str] = None,
+    selected_idx: Optional[int] = None,
+    disabled: Optional[bool] = None,
+    focused: Optional[bool] = None,
+    on_change: Optional[Callable[[int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone `Select` leaf -- `FieldKind::Dropdown`'s
+    bare-leaf sibling with no `Form` chrome; unlike `SelectField`,
+    `options` is a plain string list (no `StyledText` wrapping, matching
+    `Select.options`'s own wire shape). Up/Down move the
+    selection and commit it immediately (engine-owned);
+    `on_change(new_selected_idx)` fires on every move (`FormEvent::
+    DropdownChanged`). For a labeled row inside a `Form`, use
+    `SelectField` instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "options": list(options)}
+        if selected_idx is not None:
+            payload["selected_idx"] = selected_idx
+        if disabled is not None:
+            payload["disabled"] = disabled
+        if focused is not None:
+            payload["focused"] = focused
+        return {"id": node_id, "select": payload}
+
+    callbacks = _callbacks(on_change=on_change)
+    return _sized(Node("select", id, callbacks, {}, build), size, min, max)
+
+
+def Password(
+    value: str,
+    *,
+    id: Optional[str] = None,
+    cursor: Optional[int] = None,
+    has_focus: Optional[bool] = None,
+    mask_char: Optional[str] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+    on_submit: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone `PasswordInput` leaf -- `FieldKind::
+    PasswordInput`'s bare-leaf sibling with no `Form` chrome, masked on
+    screen only; `value` and every callback stay plaintext. `on_change`
+    fires per keystroke (`FormEvent::TextInputChanged`), `on_submit` once
+    on Enter (`FormEvent::TextInputCommitted`). For a labeled row inside a
+    `Form`, use `PasswordField` instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "value": value}
+        if cursor is not None:
+            payload["cursor"] = cursor
+        if has_focus is not None:
+            payload["has_focus"] = has_focus
+        if mask_char is not None:
+            payload["mask_char"] = mask_char
+        return {"id": node_id, "password": payload}
+
+    callbacks = _callbacks(on_change=on_change, on_submit=on_submit)
+    return _sized(Node("password", id, callbacks, {}, build), size, min, max)
+
+
+def TextArea(
+    value: str,
+    *,
+    id: Optional[str] = None,
+    placeholder: Optional[str] = None,
+    has_focus: Optional[bool] = None,
+    visible_rows: Optional[int] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone `TextArea` leaf -- `FieldKind::TextArea`'s
+    bare-leaf sibling with no `Form` chrome; `value` may embed `'\\n'`.
+    `on_change(new_value)` fires on every keystroke that modifies it
+    (`FormEvent::TextInputChanged`). Enter inserts a newline here rather
+    than committing -- there is no `on_submit`, the same contract
+    `TextAreaField` documents. For a labeled row inside a `Form`, use
+    `TextAreaField` instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "value": value}
+        if placeholder is not None:
+            payload["placeholder"] = placeholder
+        if has_focus is not None:
+            payload["has_focus"] = has_focus
+        if visible_rows is not None:
+            payload["visible_rows"] = visible_rows
+        return {"id": node_id, "textarea": payload}
+
+    callbacks = _callbacks(on_change=on_change)
+    return _sized(Node("textarea", id, callbacks, {}, build), size, min, max)

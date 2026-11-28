@@ -239,6 +239,22 @@ pub(crate) fn record_text_run(text: &str, bounds: Rect) {
     });
 }
 
+/// A [`crate::Canvas`] that fills its whole rect with `color` — the
+/// widget a test paints through
+/// [`crate::DrawsPrimitives::draw_dyn`] at `rect` when it needs a plain
+/// colour block (a clip probe, a backdrop) rather than a real widget.
+pub fn solid_canvas(rect: Rect, color: crate::Color) -> crate::Canvas {
+    crate::Canvas {
+        id: WidgetId::new("testing:solid"),
+        ops: vec![crate::DrawOp::Rect {
+            rect: Rect::new(0.0, 0.0, rect.width, rect.height),
+            color,
+        }],
+        regions: Vec::new(),
+        focusable: false,
+    }
+}
+
 /// One registered widget zone (a hit-testable region) painted during a
 /// frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,7 +273,7 @@ pub struct ZoneRec {
 /// `zones` is populated from [`crate::Backend::register_zone`] calls made
 /// during the frame, and **coverage is opt-in per paint site**. Exactly
 /// one composer registers zones today —
-/// [`crate::compose::app_shell::AppShell::render`], via its
+/// [`crate::compose::app_shell::ShellView::render`], via its
 /// `register_chrome_zones` helper — and it contributes:
 ///
 /// - one `app-shell:`-prefixed zone per chrome region it lays out:
@@ -607,10 +623,10 @@ pub trait ConformanceDriver: Sized {
 //
 // Before this, an external developer who wanted to unit-test their own
 // `compose`-style controller (something that takes `&mut dyn Backend`,
-// the way `TreeController`/`ChatController`/`AppShell` do) had nothing to
+// the way `ShellView` does) had nothing to
 // test against: the only full `impl Backend` mocks in this crate were
 // three near-identical private `MockBackend` copies, one each in
-// `compose::{tree_controller, chat_controller, app_shell}`'s own
+// `compose`'s own
 // `#[cfg(test)] mod tests`, invisible outside the crate. `RecordingBackend`
 // is that mock, promoted to a public, crate-external-friendly type, and
 // those three private copies delegate to (rather than duplicate) it.
@@ -620,33 +636,6 @@ pub trait ConformanceDriver: Sized {
 // was byte-for-byte identical across all three, so there was only one
 // reasonable choice.
 
-// Crate-internal test switch for `Backend::tree_paints_own_scrollbar`, kept
-// off `RecordingBackend`'s public fields: that struct is exhaustively
-// constructible, so any new field is a semver break (cargo-semver-checks).
-#[cfg(test)]
-thread_local! {
-    static TREE_PAINTS_OWN_SCROLLBAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Makes every `RecordingBackend` on this thread report
-/// `tree_paints_own_scrollbar() == value` until the guard drops.
-#[cfg(test)]
-pub(crate) struct TreePaintsOwnScrollbar(bool);
-
-#[cfg(test)]
-impl TreePaintsOwnScrollbar {
-    pub(crate) fn set(value: bool) -> Self {
-        Self(TREE_PAINTS_OWN_SCROLLBAR.with(|c| c.replace(value)))
-    }
-}
-
-#[cfg(test)]
-impl Drop for TreePaintsOwnScrollbar {
-    fn drop(&mut self) {
-        TREE_PAINTS_OWN_SCROLLBAR.with(|c| c.set(self.0));
-    }
-}
-
 /// A batteries-included, fully-implemented [`Backend`] for unit tests
 /// that need *some* backend to hand a controller — not a specific
 /// backend's real rendering. Reports an 80×24, TUI-cell-shaped viewport
@@ -655,23 +644,21 @@ impl Drop for TreePaintsOwnScrollbar {
 ///
 /// Every `draw_*` call appends its method name to [`Self::calls`] — the
 /// "recording" in the name — so a test can assert *what* got painted
-/// (`backend.calls.contains(&"draw_status_bar")`) without a real
-/// rasteriser. Layout getters (`tree_layout`, `status_bar_layout`, …)
-/// are not recorded: they're queries, not paint events, and controllers
+/// (`backend.calls.contains(&"draw_focus_ring")`) without a real
+/// rasteriser. Layout queries are not recorded: they're queries, not paint events, and controllers
 /// call them freely (sometimes more than once a frame) as part of
 /// ordinary hit-testing.
 ///
 /// Most `draw_*`/`*_layout` pairs return an inert-but-real default
-/// (`StatusBarLayout` with zeroed geometry, `TabBarHits::default()`, …)
+/// (`StatusBarLayout` with zeroed geometry, an empty hit-region list, …)
 /// rather than panicking, so a controller under test can call them
 /// without the test needing to know it did. A handful of primitives this
 /// crate's own controllers never exercise through a bare `Backend` still
-/// `unimplemented!()` — most notably `modal_stack_handle`,
-/// `drag_state_handle`, and `services()`, which real backends back with
-/// actual shared state / platform services that a headless mock cannot
-/// honestly fabricate. If your test needs one of those, `RecordingBackend`
-/// is the wrong tool — drive a real backend (`quadraui::tui::testing::
-/// TuiDriver`) instead.
+/// `unimplemented!()` — most notably `drag_state_handle` and
+/// `services()`, which real backends back with platform services a
+/// headless mock cannot honestly fabricate. If your test needs one of
+/// those, `RecordingBackend` is the wrong tool — drive a real backend
+/// (`quadraui::tui::testing::TuiDriver`) instead.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingBackend {
     /// Method name of every `draw_*` call made against this backend, in
@@ -696,11 +683,17 @@ pub struct RecordingBackend {
     /// field directly, the same two ways a real backend's own
     /// `current_style` field is written.
     pub current_style: crate::Style,
-    /// Backs [`Backend::focus_manager`] — unlike `modal_stack_handle`/
-    /// `drag_state_handle`, this one *is* real state a headless mock can
-    /// honestly fabricate, so it's included rather than
-    /// `unimplemented!()`.
-    pub focus: crate::focus::FocusManager,
+    /// Backs [`Backend::focus_tree`] — unlike `drag_state_handle`, this
+    /// one *is* real state a headless mock can honestly fabricate, so it's
+    /// included rather than `unimplemented!()`.
+    pub focus_tree: crate::focus::FocusTree,
+    /// Backs [`Backend::modal_stack_handle`] — like
+    /// [`Self::focus_tree`], a real `ModalStack` is bookkeeping a
+    /// headless recorder can honestly own, so a controller that pushes a
+    /// modal (or a widget-contract paint that marks one painted) works
+    /// against this backend without a live event loop. Empty on a fresh
+    /// recorder.
+    pub modal_stack: std::rc::Rc<std::cell::RefCell<crate::ModalStack>>,
     /// Backs [`Backend::invalidate_rect`]/[`Backend::invalidation_log`] —
     /// pure bookkeeping, same shape every real backend's `BackendCore`
     /// delegates to.
@@ -725,6 +718,16 @@ pub struct RecordingBackend {
     ///
     /// [`notify_or_toast`]: crate::compose::notification::notify_or_toast
     pub notification_send_result: Result<(), crate::backend::BackendError>,
+    /// Font family names [`Backend::has_font_family`] reports as present.
+    /// Empty by default, matching the trait's `None`-for-anything default
+    /// (every real backend answers `None` for a family it hasn't checked,
+    /// not `Some(false)`). Add `"codicon"` via [`Self::with_font_family`]
+    /// to fake a GUI backend's self-registered icon font for a `compose/`
+    /// helper that probes `has_font_family("codicon")` to choose a codicon
+    /// glyph over a plain-text fallback — the pattern
+    /// `compose::app_menu`'s `dropdown_width` and
+    /// `compose::sidebar`'s paint both use.
+    pub font_families: std::collections::HashSet<&'static str>,
 }
 
 impl Default for RecordingBackend {
@@ -740,11 +743,13 @@ impl Default for RecordingBackend {
             char_width: 1.0,
             chrome_line_height: None,
             current_style: crate::Style::default(),
-            focus: crate::focus::FocusManager::new(),
+            focus_tree: crate::focus::FocusTree::new(),
+            modal_stack: std::rc::Rc::new(std::cell::RefCell::new(crate::ModalStack::new())),
             invalidation_log: crate::backend::InvalidationLog::new(),
             cursor_calls: Vec::new(),
             notifications_capable: false,
             notification_send_result: Ok(()),
+            font_families: std::collections::HashSet::new(),
         }
     }
 }
@@ -788,6 +793,14 @@ impl RecordingBackend {
             notification_send_result: result,
             ..Self::default()
         }
+    }
+
+    /// A recorder reporting `family` as a present font via
+    /// [`Backend::has_font_family`] — e.g. `"codicon"` to fake a GUI
+    /// backend's self-registered icon font.
+    pub fn with_font_family(mut self, family: &'static str) -> Self {
+        self.font_families.insert(family);
+        self
     }
 
     fn record(&mut self, name: &'static str) {
@@ -867,30 +880,13 @@ impl crate::backend::PlatformServices for RecordingBackend {
     }
 }
 
-/// An empty [`crate::TabBarLayout`] — no tabs, no segments, no hit
-/// regions. `TabBarLayout` has no `Default` impl of its own (unlike
-/// `TabBarHits`), so the inert-but-real stub every other `*_layout`
-/// getter on this mock returns needs a literal instead.
-fn empty_tab_bar_layout() -> crate::TabBarLayout {
-    crate::TabBarLayout {
-        bar_width: 0.0,
-        bar_height: 0.0,
-        visible_tabs: Vec::new(),
-        visible_segments: Vec::new(),
-        scroll_left: None,
-        scroll_right: None,
-        hit_regions: Vec::new(),
-        resolved_scroll_offset: 0,
-    }
-}
-
 // ── NullPlatformServices ────────────────────────────────────────────────
 //
 // Three near-identical private doubles repeated this same "something to
 // hand `Backend::services()`, nothing real behind it" shape:
 // `FakePlatformServices` in `backend.rs`'s own test module,
 // `MockServices` backing `tui::backend`'s test-only `MockBackend`, and
-// `compose::menu_system`'s test-only `MockBackend::services`, which
+// `compose::app_menu`'s test-only `MockBackend::services`, which
 // didn't even have a double and `unimplemented!()`ed instead. This is
 // that double, promoted once — the same "named, not duplicated" move
 // [`RecordingBackend`]'s own module comment above describes for
@@ -1038,16 +1034,13 @@ impl crate::Backend for RecordingBackend {
         &self.invalidation_log
     }
     fn modal_stack_handle(&self) -> std::rc::Rc<std::cell::RefCell<crate::ModalStack>> {
-        unimplemented!(
-            "RecordingBackend has no shared ModalStack — drive a real backend \
-             (quadraui::tui::testing::TuiDriver) if your test needs one"
-        )
+        self.modal_stack.clone()
     }
-    fn focus_manager(&self) -> &crate::focus::FocusManager {
-        &self.focus
+    fn focus_tree(&self) -> &crate::focus::FocusTree {
+        &self.focus_tree
     }
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
-        self.focus.set_focus(id)
+        self.focus_tree.set_focus(id.map(|id| (id, None)))
     }
     fn draw_focus_ring(&mut self, _r: Rect) {
         self.record("draw_focus_ring");
@@ -1086,26 +1079,24 @@ impl crate::Backend for RecordingBackend {
     fn set_style(&mut self, style: crate::Style) {
         self.current_style = style;
     }
-    fn list_char_width(&self) -> f32 {
-        // `RecordingBackend` only records call shape, not real font
-        // metrics (see `char_width`/`line_height` above) — no separate
-        // chrome-font notion to model, so this just aliases `char_width`
-        // like TUI's real backend does.
-        self.char_width
-    }
     fn measure_text(&self, text: &str, _role: crate::FontRole) -> (f32, f32) {
-        // Same rationale as `list_char_width` above: no real font to
-        // measure against, just the same char-cell arithmetic every
+        // No real font to measure against, just the same char-cell arithmetic every
         // caller used before `Backend::measure_text` existed.
         (
             text.chars().count() as f32 * self.char_width,
             self.line_height,
         )
     }
+    fn has_font_family(&self, family: &str) -> Option<bool> {
+        if self.font_families.contains(family) {
+            Some(true)
+        } else {
+            None
+        }
+    }
     fn default_fonts(&self) -> crate::backend::PlatformFontDefaults {
         // `RecordingBackend` only records call shape, not real font
-        // metrics — same rationale as `list_char_width` above. No
-        // platform to default fonts against, so this is the same
+        // metrics. No platform to default fonts against, so this is the same
         // all-sentinel value TUI's real backend returns.
         crate::backend::PlatformFontDefaults {
             editor_family: String::new(),
@@ -1113,576 +1104,6 @@ impl crate::Backend for RecordingBackend {
             ui_family: String::new(),
             ui_size_pt: 0.0,
         }
-    }
-    fn draw_tree(&mut self, _r: Rect, _t: &crate::TreeView) {
-        self.record("draw_tree");
-    }
-    fn draw_list(&mut self, _r: Rect, _l: &crate::ListView) {
-        self.record("draw_list");
-    }
-    fn draw_data_table(
-        &mut self,
-        _r: Rect,
-        _t: &crate::DataTable,
-        _h: Option<usize>,
-    ) -> crate::DataTableLayout {
-        self.record("draw_data_table");
-        unimplemented!("RecordingBackend has no DataTable layout algorithm")
-    }
-    fn data_table_layout(&self, _r: Rect, _t: &crate::DataTable) -> crate::DataTableLayout {
-        unimplemented!("RecordingBackend has no DataTable layout algorithm")
-    }
-    fn list_hscrollbar(&self, _r: Rect, _l: &crate::ListView) -> Option<crate::Scrollbar> {
-        None
-    }
-    fn list_vscrollbar(&self, _r: Rect, _l: &crate::ListView) -> Option<crate::Scrollbar> {
-        None
-    }
-    fn list_layout(&self, r: Rect, l: &crate::ListView) -> crate::ListViewLayout {
-        l.layout(r.width, r.height, 0.0, |_| {
-            crate::primitives::list::ListItemMeasure::new(1.0)
-        })
-    }
-    fn draw_form(&mut self, _r: Rect, _f: &crate::Form) {
-        self.record("draw_form");
-    }
-    fn draw_palette(&mut self, _r: Rect, _p: &crate::Palette) {
-        self.record("draw_palette");
-    }
-    fn palette_layout(&self, r: Rect, p: &crate::Palette) -> crate::PaletteLayout {
-        let lh = self.line_height;
-        let title_h = lh;
-        let query_h = if p.show_query { lh } else { 0.0 };
-        p.layout(r.width, r.height, title_h, query_h, 0.0, 1.0, |_| {
-            crate::PaletteItemMeasure::new(lh)
-        })
-    }
-    fn draw_settings_chrome(
-        &mut self,
-        _r: Rect,
-        _header_text: &str,
-        _query: &str,
-        _placeholder: &str,
-        _active: bool,
-    ) {
-        self.record("draw_settings_chrome");
-    }
-    /// Computes a real [`crate::StatusBarLayout`] via [`crate::StatusBar::layout`]
-    /// with a char-cell measurer (`self.char_width` per character,
-    /// mirroring `TuiBackend`'s own measurer) rather than a hardcoded
-    /// empty layout — `SidebarPanelBody`'s `StatusBars` chrome surfaces real
-    /// hit regions from it, and a recorder that always returns empty can
-    /// never exercise that translation.
-    fn draw_status_bar_interactive(
-        &mut self,
-        r: Rect,
-        b: &crate::primitives::status_bar::StatusBar,
-        _interaction: &crate::interaction::InteractionState,
-    ) -> crate::StatusBarLayout {
-        self.record("draw_status_bar");
-        let cw = self.char_width.max(0.0);
-        b.layout(r.width, r.height, 2.0 * cw, |seg| {
-            crate::StatusSegmentMeasure::new(seg.text.chars().count() as f32 * cw)
-        })
-    }
-    /// Union note: see `draw_status_bar` above — `app_shell::MockBackend`'s
-    /// real body wins for the same reason.
-    ///
-    /// `TabBarHits` is `#[deprecated]`; this mock still
-    /// implements the trait method as declared.
-    #[allow(deprecated)]
-    fn draw_tab_bar(
-        &mut self,
-        _r: Rect,
-        _b: &crate::TabBar,
-        _h: Option<usize>,
-    ) -> crate::TabBarHits {
-        self.record("draw_tab_bar");
-        crate::TabBarHits::default()
-    }
-    #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-    fn draw_tab_bar_icons(
-        &mut self,
-        _r: Rect,
-        _b: &crate::TabBar,
-        _icons: &[Option<crate::TabIcon>],
-        _h: Option<usize>,
-    ) -> crate::TabBarHits {
-        self.record("draw_tab_bar_icons");
-        crate::TabBarHits::default()
-    }
-    /// `TabBarLayout`-returning counterpart to `draw_tab_bar` above.
-    fn draw_tab_bar_layout(
-        &mut self,
-        _r: Rect,
-        _b: &crate::TabBar,
-        _h: Option<usize>,
-    ) -> crate::TabBarLayout {
-        self.record("draw_tab_bar_layout");
-        empty_tab_bar_layout()
-    }
-    /// `TabBarLayout`-returning counterpart to `draw_tab_bar_icons` above.
-    fn draw_tab_bar_icons_layout(
-        &mut self,
-        _r: Rect,
-        _b: &crate::TabBar,
-        _icons: &[Option<crate::TabIcon>],
-        _h: Option<usize>,
-    ) -> crate::TabBarLayout {
-        self.record("draw_tab_bar_icons_layout");
-        empty_tab_bar_layout()
-    }
-    /// Union note: see `draw_status_bar` above — `app_shell::MockBackend`'s
-    /// real body (`Vec::new()`) wins for the same reason;
-    /// `AppShell::render` calls this for real.
-    fn draw_activity_bar(
-        &mut self,
-        _r: Rect,
-        _b: &crate::primitives::activity_bar::ActivityBar,
-        _h: Option<usize>,
-    ) -> Vec<crate::primitives::activity_bar::ActivityBarRowHit> {
-        self.record("draw_activity_bar");
-        Vec::new()
-    }
-    fn draw_terminal(&mut self, _r: Rect, _t: &crate::Terminal) {
-        self.record("draw_terminal");
-    }
-    fn draw_terminal_divider(&mut self, _r: Rect) {
-        self.record("draw_terminal_divider");
-    }
-    fn draw_solid_fill(&mut self, _r: Rect, _c: crate::Color) {
-        self.record("draw_solid_fill");
-    }
-    fn draw_text_display(&mut self, _r: Rect, _t: &crate::TextDisplay) {
-        self.record("draw_text_display");
-    }
-    fn draw_command_line(&mut self, _r: Rect, _c: &crate::CommandLine) {
-        self.record("draw_command_line");
-    }
-    fn draw_command_line_selection(
-        &mut self,
-        _r: Rect,
-        _c: &crate::CommandLine,
-        _s: Option<(usize, usize)>,
-    ) {
-        self.record("draw_command_line_selection");
-    }
-    fn command_line_layout(
-        &self,
-        _r: Rect,
-        _c: &crate::CommandLine,
-    ) -> crate::primitives::command_line::CommandLineLayout {
-        Default::default()
-    }
-    fn status_bar_layout(&self, _r: Rect, _b: &crate::StatusBar) -> crate::StatusBarLayout {
-        crate::StatusBarLayout {
-            bar_width: 0.0,
-            bar_height: 0.0,
-            visible_segments: Vec::new(),
-            hit_regions: Vec::new(),
-            resolved_right_start: 0,
-        }
-    }
-    #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-    fn tab_bar_layout(&self, _r: Rect, _b: &crate::TabBar) -> crate::TabBarHits {
-        crate::TabBarHits::default()
-    }
-    #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-    fn tab_bar_layout_icons(
-        &self,
-        _r: Rect,
-        _b: &crate::TabBar,
-        _icons: &[Option<crate::TabIcon>],
-    ) -> crate::TabBarHits {
-        crate::TabBarHits::default()
-    }
-    /// `TabBarLayout`-returning counterpart to `tab_bar_layout` above.
-    fn resolve_tab_bar_layout(&self, _r: Rect, _b: &crate::TabBar) -> crate::TabBarLayout {
-        empty_tab_bar_layout()
-    }
-    /// `TabBarLayout`-returning counterpart to `tab_bar_layout_icons` above.
-    fn resolve_tab_bar_layout_icons(
-        &self,
-        _r: Rect,
-        _b: &crate::TabBar,
-        _icons: &[Option<crate::TabIcon>],
-    ) -> crate::TabBarLayout {
-        empty_tab_bar_layout()
-    }
-    fn activity_bar_layout(
-        &self,
-        _r: Rect,
-        _b: &crate::primitives::activity_bar::ActivityBar,
-    ) -> Vec<crate::ActivityBarRowHit> {
-        Vec::new()
-    }
-    fn text_display_layout(&self, _r: Rect, _t: &crate::TextDisplay) -> crate::TextDisplayLayout {
-        unimplemented!("RecordingBackend has no TextDisplay layout algorithm")
-    }
-    /// Union note: `chat_controller::MockBackend` was the only one with a
-    /// real body (the other two `unimplemented!()`d, safe only because
-    /// neither `TreeController` nor `AppShell` ever calls
-    /// `draw_text_input`) — `ChatController`'s click-routing tests need a
-    /// real layout, so its behaviour wins.
-    fn draw_text_input(&mut self, r: Rect, ti: &crate::TextInput) -> crate::TextInputLayout {
-        self.record("draw_text_input");
-        ti.layout(r, crate::TextInputMeasure::from_metrics(&self.measure()))
-    }
-    /// Union note: see `draw_text_input` above.
-    fn text_input_layout(&self, r: Rect, ti: &crate::TextInput) -> crate::TextInputLayout {
-        ti.layout(r, crate::TextInputMeasure::from_metrics(&self.measure()))
-    }
-    fn draw_number_input(&mut self, _n: &crate::NumberInput, _l: &crate::NumberInputLayout) {
-        self.record("draw_number_input");
-    }
-    fn draw_combo_box(&mut self, _c: &crate::ComboBox, _l: &crate::ComboBoxLayout) {
-        self.record("draw_combo_box");
-    }
-    fn draw_date_picker(&mut self, _d: &crate::DatePicker, _l: &crate::DatePickerLayout) {
-        self.record("draw_date_picker");
-    }
-    fn draw_tooltip(&mut self, _t: &crate::Tooltip, _l: &crate::TooltipLayout) {
-        self.record("draw_tooltip");
-    }
-    /// Union note: `app_shell::MockBackend` was the only one with a real
-    /// body (`Vec::new()`); the other two `unimplemented!()`d.
-    fn draw_context_menu(
-        &mut self,
-        _m: &crate::ContextMenu,
-        _l: &crate::ContextMenuLayout,
-    ) -> Vec<(Rect, WidgetId)> {
-        self.record("draw_context_menu");
-        Vec::new()
-    }
-    /// Union note: see `draw_context_menu` above.
-    fn draw_dialog(&mut self, _d: &crate::Dialog, _l: &crate::DialogLayout) -> Vec<Rect> {
-        self.record("draw_dialog");
-        Vec::new()
-    }
-    fn draw_float(&mut self, _f: &crate::Float, _l: &crate::FloatLayout) {
-        self.record("draw_float");
-    }
-    fn draw_multi_section_view(&mut self, _r: Rect, _v: &crate::MultiSectionView) {
-        self.record("draw_multi_section_view");
-    }
-    fn msv_layout(&self, _r: Rect, _v: &crate::MultiSectionView) -> crate::MultiSectionViewLayout {
-        unimplemented!("RecordingBackend has no MultiSectionView layout algorithm")
-    }
-    fn msv_metrics(&self) -> crate::primitives::multi_section_view::MsvLayoutMetrics {
-        unimplemented!("RecordingBackend has no MultiSectionView metrics")
-    }
-    /// Union note: `tree_controller::MockBackend`'s body wins —
-    /// `chat_controller::MockBackend` also had a real (but simpler,
-    /// hit-region-free) body, but `ChatController` never calls
-    /// `tree_layout`, so the more complete chevron-aware algorithm
-    /// `TreeController`'s own click-routing tests depend on is safe to
-    /// use everywhere. Delegates to [`crate::TreeView::layout`] so
-    /// chevron hit regions come out identical to a real backend's.
-    fn tree_layout(
-        &self,
-        rect: Rect,
-        tree: &crate::TreeView,
-    ) -> crate::primitives::tree::TreeViewLayout {
-        let lh = self.line_height();
-        let indent_cells = tree.style.indent as f32;
-        let chevron_w = if tree.style.show_chevrons {
-            tree.style.chevron_expanded.chars().count() as f32 + 1.0
-        } else {
-            0.0
-        };
-        tree.layout(rect.width, rect.height, |i| {
-            let row = &tree.rows[i];
-            let chevron_end_x = if row.is_expanded.is_some() && chevron_w > 0.0 {
-                Some(row.indent as f32 * indent_cells + chevron_w)
-            } else {
-                None
-            };
-            crate::primitives::tree::TreeRowMeasure {
-                height: lh,
-                chevron_end_x,
-            }
-        })
-    }
-    fn tree_vscrollbar(&self, rect: Rect, tree: &crate::TreeView) -> Option<crate::Scrollbar> {
-        // Reached only when `tree_paints_own_scrollbar()` is true (see
-        // `TreeController::split_rect`), i.e. only when a test is
-        // simulating a pixel backend — so the track width matches the
-        // real pixel backends' fixed column, not `line_height`.
-        tree.vscrollbar_with_track_width(
-            rect,
-            self.line_height(),
-            crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH,
-        )
-    }
-    fn tree_paints_own_scrollbar(&self) -> bool {
-        #[cfg(test)]
-        {
-            TREE_PAINTS_OWN_SCROLLBAR.with(std::cell::Cell::get)
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-    fn form_layout(&self, _r: Rect, _f: &crate::Form) -> crate::primitives::form::FormLayout {
-        unimplemented!("RecordingBackend has no Form layout algorithm")
-    }
-    fn draw_editor(
-        &mut self,
-        _r: Rect,
-        _e: &crate::primitives::editor::Editor,
-    ) -> crate::backend::EditorPaintResult {
-        self.record("draw_editor");
-        Default::default()
-    }
-    fn draw_message_list(&mut self, _r: Rect, _l: &crate::primitives::message_list::MessageList) {
-        self.record("draw_message_list");
-    }
-    fn draw_rich_text_popup(
-        &mut self,
-        _p: &crate::RichTextPopup,
-        _l: &crate::primitives::rich_text_popup::RichTextPopupLayout,
-    ) {
-        self.record("draw_rich_text_popup");
-    }
-    fn draw_find_replace(
-        &mut self,
-        _r: Rect,
-        _p: &crate::primitives::find_replace::FindReplacePanel,
-    ) {
-        self.record("draw_find_replace");
-    }
-    fn draw_completions(
-        &mut self,
-        _c: &crate::Completions,
-        _l: &crate::primitives::completions::CompletionsLayout,
-    ) {
-        self.record("draw_completions");
-    }
-    fn draw_scrollbar(&mut self, _r: Rect, _s: &crate::Scrollbar) {
-        self.record("draw_scrollbar");
-    }
-    fn draw_drop_overlay(&mut self, _o: &crate::primitives::drop_zone::DropOverlay) {
-        self.record("draw_drop_overlay");
-    }
-    fn draw_menu_bar(&mut self, _r: Rect, _b: &crate::MenuBar) -> crate::MenuBarLayout {
-        self.record("draw_menu_bar");
-        unimplemented!("RecordingBackend has no MenuBar layout algorithm")
-    }
-    fn menu_bar_layout(&self, _r: Rect, _b: &crate::MenuBar) -> crate::MenuBarLayout {
-        unimplemented!("RecordingBackend has no MenuBar layout algorithm")
-    }
-    fn draw_split(&mut self, _r: Rect, _s: &crate::Split) -> crate::SplitLayout {
-        self.record("draw_split");
-        unimplemented!("RecordingBackend has no Split layout algorithm")
-    }
-    fn split_layout(&self, _r: Rect, _s: &crate::Split) -> crate::SplitLayout {
-        unimplemented!("RecordingBackend has no Split layout algorithm")
-    }
-    fn draw_split_tree(&mut self, _r: Rect, _t: &crate::SplitTree) -> crate::SplitTreeLayout {
-        self.record("draw_split_tree");
-        unimplemented!("RecordingBackend has no SplitTree layout algorithm")
-    }
-    fn split_tree_layout(&self, _r: Rect, _t: &crate::SplitTree) -> crate::SplitTreeLayout {
-        unimplemented!("RecordingBackend has no SplitTree layout algorithm")
-    }
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this test double is its own plumbing.
-    fn draw_panel(&mut self, _r: Rect, _p: &crate::Panel) -> crate::PanelLayout {
-        self.record("draw_panel");
-        unimplemented!("RecordingBackend has no Panel layout algorithm")
-    }
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this test double is its own plumbing.
-    fn panel_layout(&self, _r: Rect, _p: &crate::Panel) -> crate::PanelLayout {
-        unimplemented!("RecordingBackend has no Panel layout algorithm")
-    }
-    fn draw_canvas(&mut self, _r: Rect, _c: &crate::Canvas) -> crate::CanvasLayout {
-        self.record("draw_canvas");
-        unimplemented!("RecordingBackend has no Canvas paint algorithm")
-    }
-    fn draw_toast_overlay(
-        &mut self,
-        _r: Rect,
-        _s: &crate::ToastOverlay,
-    ) -> crate::ToastStackLayout {
-        self.record("draw_toast_stack");
-        unimplemented!("RecordingBackend has no ToastOverlay layout algorithm")
-    }
-    fn toast_stack_layout(&self, _r: Rect, _s: &crate::ToastOverlay) -> crate::ToastStackLayout {
-        unimplemented!("RecordingBackend has no ToastOverlay layout algorithm")
-    }
-    fn draw_pipeline_view(
-        &mut self,
-        _r: Rect,
-        _v: &crate::PipelineView,
-    ) -> crate::PipelineViewLayout {
-        self.record("draw_pipeline_view");
-        unimplemented!("RecordingBackend has no PipelineView layout algorithm")
-    }
-    fn pipeline_view_layout(
-        &self,
-        _r: Rect,
-        _v: &crate::PipelineView,
-    ) -> crate::PipelineViewLayout {
-        unimplemented!("RecordingBackend has no PipelineView layout algorithm")
-    }
-    fn draw_progress(&mut self, _r: Rect, _b: &crate::ProgressBar) -> crate::ProgressBarLayout {
-        self.record("draw_progress");
-        unimplemented!("RecordingBackend has no ProgressBar layout algorithm")
-    }
-    fn progress_layout(&self, _r: Rect, _b: &crate::ProgressBar) -> crate::ProgressBarLayout {
-        unimplemented!("RecordingBackend has no ProgressBar layout algorithm")
-    }
-    /// Union note: `chat_controller::MockBackend` was the only one with a
-    /// real body (trivial `SpinnerLayout { bounds: r }`, needed so its
-    /// render tests don't panic); the other two `unimplemented!()`d.
-    fn draw_spinner(&mut self, r: Rect, _s: &crate::Spinner) -> crate::SpinnerLayout {
-        self.record("draw_spinner");
-        crate::SpinnerLayout { bounds: r }
-    }
-    /// Union note: see `draw_spinner` above.
-    fn spinner_layout(&self, r: Rect, _s: &crate::Spinner) -> crate::SpinnerLayout {
-        crate::SpinnerLayout { bounds: r }
-    }
-    fn draw_button(&mut self, _r: Rect, _b: &crate::Button) -> crate::ButtonLayout {
-        self.record("draw_button");
-        unimplemented!("RecordingBackend has no Button layout algorithm")
-    }
-    fn button_layout(&self, _r: Rect, _b: &crate::Button) -> crate::ButtonLayout {
-        unimplemented!("RecordingBackend has no Button layout algorithm")
-    }
-    fn draw_radio_group(&mut self, _r: Rect, _g: &crate::RadioGroup) -> crate::RadioGroupLayout {
-        self.record("draw_radio_group");
-        unimplemented!("RecordingBackend has no RadioGroup layout algorithm")
-    }
-    fn radio_group_layout(&self, _r: Rect, _g: &crate::RadioGroup) -> crate::RadioGroupLayout {
-        unimplemented!("RecordingBackend has no RadioGroup layout algorithm")
-    }
-    fn draw_switch(&mut self, _r: Rect, _s: &crate::Switch) -> crate::SwitchLayout {
-        self.record("draw_switch");
-        unimplemented!("RecordingBackend has no Switch layout algorithm")
-    }
-    fn switch_layout(&self, _r: Rect, _s: &crate::Switch) -> crate::SwitchLayout {
-        unimplemented!("RecordingBackend has no Switch layout algorithm")
-    }
-    fn draw_command_center(
-        &mut self,
-        _r: Rect,
-        _c: &crate::CommandCenter,
-    ) -> crate::CommandCenterLayout {
-        self.record("draw_command_center");
-        unimplemented!("RecordingBackend has no CommandCenter layout algorithm")
-    }
-    fn command_center_layout(
-        &self,
-        _r: Rect,
-        _c: &crate::CommandCenter,
-    ) -> crate::CommandCenterLayout {
-        unimplemented!("RecordingBackend has no CommandCenter layout algorithm")
-    }
-    fn draw_chart(
-        &mut self,
-        _r: Rect,
-        _c: &crate::primitives::chart::Chart,
-        _h: Option<(usize, usize)>,
-        _x: Option<f64>,
-    ) -> crate::primitives::chart::ChartLayout {
-        self.record("draw_chart");
-        unimplemented!("RecordingBackend has no Chart layout algorithm")
-    }
-    fn chart_layout(
-        &self,
-        _r: Rect,
-        _c: &crate::primitives::chart::Chart,
-    ) -> crate::primitives::chart::ChartLayout {
-        unimplemented!("RecordingBackend has no Chart layout algorithm")
-    }
-    fn draw_toolbar_with_options(
-        &mut self,
-        _r: Rect,
-        _b: &crate::primitives::toolbar::Toolbar,
-        _interaction: &crate::interaction::InteractionState,
-        _options: crate::primitives::toolbar::ToolbarPaintOptions,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        self.record("draw_toolbar");
-        unimplemented!("RecordingBackend has no Toolbar layout algorithm")
-    }
-    fn toolbar_layout(
-        &self,
-        _r: Rect,
-        _b: &crate::primitives::toolbar::Toolbar,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        unimplemented!("RecordingBackend has no Toolbar layout algorithm")
-    }
-    fn draw_sidebar_panel_interactive(
-        &mut self,
-        _r: Rect,
-        _p: &crate::primitives::sidebar_panel::SidebarPanel,
-        _interaction: &crate::interaction::InteractionState,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        self.record("draw_sidebar_panel");
-        unimplemented!("RecordingBackend has no SidebarPanel layout algorithm")
-    }
-    fn sidebar_panel_layout(
-        &self,
-        _r: Rect,
-        _p: &crate::primitives::sidebar_panel::SidebarPanel,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        unimplemented!("RecordingBackend has no SidebarPanel layout algorithm")
-    }
-    fn draw_diff_view(
-        &mut self,
-        _r: Rect,
-        view: &crate::primitives::diff_view::DiffView,
-    ) -> crate::primitives::diff_view::DiffViewLayout {
-        self.record("draw_diff_view");
-        crate::primitives::diff_view::DiffViewLayout {
-            visible_rows: 0,
-            total_rows: view.total_rows(),
-        }
-    }
-    fn draw_board(
-        &mut self,
-        _r: Rect,
-        _m: &crate::primitives::board::BoardModel,
-    ) -> crate::primitives::board::BoardLayout {
-        self.record("draw_board");
-        crate::primitives::board::BoardLayout {
-            bounds: crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height),
-            columns: vec![],
-        }
-    }
-    fn board_layout(
-        &self,
-        _r: Rect,
-        _m: &crate::primitives::board::BoardModel,
-    ) -> crate::primitives::board::BoardLayout {
-        crate::primitives::board::BoardLayout {
-            bounds: crate::event::Rect::new(_r.x, _r.y, _r.width, _r.height),
-            columns: vec![],
-        }
-    }
-    fn draw_minimap(
-        &mut self,
-        _r: Rect,
-        _m: &crate::primitives::minimap::Minimap,
-    ) -> crate::backend::MinimapPaintResult {
-        self.record("draw_minimap");
-        crate::backend::MinimapPaintResult::default()
-    }
-    fn minimap_layout(
-        &self,
-        _r: Rect,
-        _m: &crate::primitives::minimap::Minimap,
-    ) -> crate::primitives::minimap::MinimapLayout {
-        crate::primitives::minimap::MinimapLayout::default()
-    }
-    fn draw_image(
-        &mut self,
-        _r: Rect,
-        _i: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        self.record("draw_image");
-        crate::backend::ImagePaintResult::Unsupported
     }
 }
 

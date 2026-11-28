@@ -121,8 +121,9 @@ use crate::backend::SystemTheme;
 use crate::power::PowerEventKind;
 use crate::types::{Modifiers, WidgetId};
 use crate::{
-    ActivityBarEvent, ChartEvent, DataTableEvent, FormEvent, ListViewEvent, PaletteEvent,
-    StatusBarEvent, TabBarEvent, TerminalEvent, TextDisplayEvent, ToolbarEvent, TreeEvent,
+    ActivityBarEvent, CellGridEvent, ChartEvent, DataTableEvent, FormEvent, ListViewEvent,
+    PaletteEvent, StatusBarEvent, TabBarEvent, TerminalEvent, TextDisplayEvent, ToolbarEvent,
+    TreeEvent, TreeTableEvent,
 };
 
 // ─── Supporting types ───────────────────────────────────────────────────────
@@ -133,7 +134,14 @@ use crate::{
 /// on `Key`; apps that only want keybindings prefer [`UiEvent::Accelerator`]
 /// which already resolves the key + modifiers to a declared
 /// [`AcceleratorId`][crate::AcceleratorId].
+///
+/// `#[non_exhaustive]`: a downstream `match` on `Key` needs a wildcard arm.
+/// Construction (`Key::Char('x')`, `Key::Named(NamedKey::Enter)`) and
+/// single-variant destructuring (`if let Key::Char(c) = key`) are
+/// unaffected — only an exhaustive match with no catch-all breaks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum Key {
     /// Printable character (after keyboard layout resolution).
     Char(char),
@@ -143,6 +151,7 @@ pub enum Key {
 
 /// Non-printable keyboard keys that have a stable cross-platform name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum NamedKey {
     Escape,
     Tab,
@@ -177,9 +186,8 @@ impl NamedKey {
     ///
     /// This is the **single** source of truth for stringifying a
     /// `NamedKey`: [`crate::accelerator::key_to_binding_name`],
-    /// `primitives::activity_bar::key_to_activity_bar_string`,
-    /// `quadraui-binding-core`'s `key_to_focus_string`, and
-    /// `compose::form_controller::date_picker_key_name` all defer to it so
+    /// `primitives::list::key_to_event_string` and the form's
+    /// `date_picker_key_name` all defer to it so
     /// a `Ctrl+F13` accelerator and a `KeyPressed { key: "F13", .. }` event
     /// agree on the same spelling.
     pub fn name(&self) -> std::borrow::Cow<'static, str> {
@@ -211,7 +219,16 @@ impl NamedKey {
 }
 
 /// Mouse button identity.
+///
+/// `#[non_exhaustive]`: a downstream `match` on `MouseButton` needs a
+/// wildcard arm. Construction (`MouseButton::Left`, `MouseButton::Other(3)`)
+/// and single-variant destructuring (`if let MouseButton::Left = button`)
+/// are unaffected — only an exhaustive match with no catch-all breaks. This
+/// closes off a future button identity (e.g. a sixth mouse button) from
+/// being a breaking change on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum MouseButton {
     #[default]
     Left,
@@ -226,6 +243,7 @@ pub enum MouseButton {
 
 /// Bitmask of mouse buttons currently held down during a `MouseMoved` event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ButtonMask {
     #[serde(default)]
     pub left: bool,
@@ -246,6 +264,7 @@ pub struct ButtonMask {
 /// units" means precisely and why [`Viewport::scale`] does **not** help
 /// convert a `Point` from one backend's unit to another's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -261,6 +280,7 @@ impl Point {
 /// Backends that report scroll in lines/cells/pixels normalise to their
 /// native unit before emitting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScrollDelta {
     pub x: f32,
     pub y: f32,
@@ -279,6 +299,7 @@ impl ScrollDelta {
 /// section. A `Rect` produced by one backend is not meaningful passed
 /// to another; there is no implicit conversion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -312,6 +333,7 @@ impl Rect {
 /// from one backend's unit into another's" — see this module's "Unit
 /// contract" doc section.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Viewport {
     pub width: f32,
     pub height: f32,
@@ -325,6 +347,13 @@ impl Viewport {
             height,
             scale,
         }
+    }
+
+    /// The viewport as a rect at the origin — what a modal that centres
+    /// itself in the whole window (a [`crate::compose::MessageDialog`], a
+    /// [`crate::compose::FormDialog`]) is painted and laid out in.
+    pub fn rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width, self.height)
     }
 }
 
@@ -340,6 +369,7 @@ impl Default for Viewport {
 /// ignore this variant by default; only special-case it when a specific
 /// platform feature is required.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BackendNativeEvent {
     /// Backend identifier — matches [`Backend::platform_name`][crate::PlatformServices::platform_name].
     pub backend: String,
@@ -448,6 +478,11 @@ impl PartialEq for UserPayload {
     }
 }
 
+// A binding delivers a `User` event's payload as whatever value its own
+// waker posted, so the wire schema leaves it unconstrained.
+#[cfg(feature = "schema")]
+crate::schema_as!(UserPayload, "UserPayload", serde_json::Value);
+
 impl Serialize for UserPayload {
     fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -471,13 +506,79 @@ impl<'de> Deserialize<'de> for UserPayload {
     }
 }
 
+/// Events a [`crate::Canvas`] with declared [`crate::CanvasRegion`]s emits,
+/// carried by [`UiEvent::Canvas`]. A plain `Canvas` with an empty
+/// [`crate::Canvas::regions`] list never produces one of these — a click or
+/// hover against it resolves to a bare [`crate::CanvasHit::Inside`]/
+/// [`Outside`][crate::CanvasHit::Outside], which a binding threads through
+/// as the generic extra-body hit it already reports for any other additive
+/// primitive with no typed click event of its own.
+///
+/// `region` on [`Self::RegionClicked`]/[`Self::RegionDoubleClicked`] is the
+/// matched [`crate::CanvasRegion::id`] — resolved by
+/// [`crate::CanvasLayout::region_hit_test`], never built directly against a
+/// raw click. `x`/`y` are in the canvas's own LOCAL frame (same as every
+/// [`crate::DrawOp`] coordinate — see [`crate::Canvas`]'s own module doc,
+/// "Coordinate frame"), not the backend's absolute frame a `MouseDown`'s own
+/// `position` carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum CanvasEvent {
+    /// A declared region was clicked (any mouse button — see `button`).
+    RegionClicked {
+        region: WidgetId,
+        button: MouseButton,
+        modifiers: Modifiers,
+        x: f32,
+        y: f32,
+    },
+    /// A declared region was double-clicked with `button` — the button
+    /// [`UiEvent::DoubleClick`] carries. No `modifiers` field: a
+    /// double-click carries none.
+    RegionDoubleClicked {
+        region: WidgetId,
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    },
+    /// The hovered region changed, including to/from no region at all.
+    /// `None` means the pointer is over the canvas's own body but outside
+    /// every declared region, or has left the canvas entirely — the same
+    /// "stopped hovering" signal [`UiEvent::MouseLeft`] already carries at
+    /// whole-widget granularity, one level finer here.
+    RegionHovered { region: Option<String> },
+}
+
 // ─── The main event enum ────────────────────────────────────────────────────
 
 /// Everything a user (or platform) can do that an app might care about.
 ///
 /// Produced by [`Backend::poll_events`][crate::Backend::poll_events] every
 /// frame; consumed by app dispatch code.
+///
+/// `#[non_exhaustive]`: a new variant (`Backend::poll_events` growing a new
+/// event kind) is additive, not breaking — every exhaustive `match` outside
+/// this crate must already carry a wildcard arm to compile at all. Variant
+/// construction and per-variant destructuring (`if let UiEvent::MouseDown
+/// { .. } = event`) are unaffected; only a `match` that tries to enumerate
+/// every variant with no `_` arm is rejected:
+///
+/// ```compile_fail
+/// // Rejected: `UiEvent` is `#[non_exhaustive]`, so a downstream `match`
+/// // needs a wildcard arm even when every variant known today is listed.
+/// fn handle(event: quadraui::UiEvent) {
+///     match event {
+///         quadraui::UiEvent::WindowClose => {}
+///         quadraui::UiEvent::DisplaysChanged => {}
+///         quadraui::UiEvent::ContextMenuDismissed => {}
+///         // ... every other variant would still need its own arm, and
+///         // the compiler would still reject this match without `_ => {}`.
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum UiEvent {
     // ── Input ───────────────────────────────────────────────────────────
     /// A declared accelerator fired. The backend matched a
@@ -507,38 +608,6 @@ pub enum UiEvent {
     ///
     /// Routing: broadcast, like [`Self::PowerStateChanged`] — the OS
     /// delivered it outside the normal focus/hit-test path entirely.
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is **not** `#[non_exhaustive]`, so a consumer that
-    /// exhaustively `match`es every variant with no wildcard arm would
-    /// fail to compile the moment this variant landed. Blast-radius grep,
-    /// per CLAUDE.md's mandatory rule 1 (this covers the new
-    /// `PlatformServices::register_global_shortcut`/
-    /// `unregister_global_shortcut`/`unregister_all_global_shortcuts`
-    /// methods and the `GlobalShortcutId`/`GlobalShortcutRegistry` types
-    /// as well as this variant — all landed together):
-    ///
-    /// ```text
-    /// $ grep -rn 'GlobalShortcut\|register_global_shortcut\|unregister_global_shortcut\|unregister_all_global_shortcuts' \
-    ///     ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both)
-    /// ```
-    ///
-    /// Zero hits means neither consumer references any of the new items
-    /// yet, but the real question for a *new enum variant* is whether
-    /// either consumer's existing `match`es over `UiEvent` are exhaustive
-    /// (no wildcard arm) — same two dispatch sites checked for
-    /// [`Self::PowerStateChanged`]:
-    ///
-    /// - `vimcode`'s `src/app/dispatch.rs` top-level `UiEvent` dispatch
-    ///   ends in a wildcard `_ => {}` arm (`dispatch.rs:1067`).
-    /// - `coord-tui`'s `src/app/events.rs` has two top-level `UiEvent`
-    ///   dispatches, both wildcard-terminated (`events.rs:6326` and
-    ///   `events.rs:6386`, each `_ => false`).
-    ///
-    /// Adding `GlobalShortcut` compiles clean against both `develop`-tip
-    /// checkouts with no consumer changes required.
     GlobalShortcut(crate::GlobalShortcutId),
 
     /// A raw key was pressed. Routes to the focused widget. Apps that only
@@ -596,8 +665,20 @@ pub enum UiEvent {
     MouseLeft {
         widget: WidgetId,
     },
+    /// The second press of a quick primary-button pair at one spot.
+    /// [`crate::dispatch::DoubleClickDetector`] folds only
+    /// [`MouseButton::Left`] presses, so two quick right-clicks stay two
+    /// `MouseDown`s (two context-menu requests) rather than becoming a
+    /// double-click. `button` names the button that was double-clicked,
+    /// so a consumer matches on it rather than assuming one.
+    ///
+    /// A widget with no double-click meaning of its own receives this as
+    /// a plain press of `button` (see
+    /// [`crate::primitive::DynWidget::handle`]): two quick clicks on a
+    /// `Button` activate it twice.
     DoubleClick {
         widget: Option<WidgetId>,
+        button: MouseButton,
         position: Point,
     },
     /// Scroll-wheel event. **Routes to the widget under the cursor, not
@@ -753,18 +834,18 @@ pub enum UiEvent {
     ///
     /// Emitted by the shared runner pipeline
     /// ([`crate::runtime::preprocess_event`]) whenever
-    /// [`crate::focus::FocusManager::focus_next`]/`focus_prev` (driven
-    /// by Tab/Shift+Tab) or [`crate::focus::FocusManager::set_focus`]
-    /// actually changes [`crate::Backend::focus_manager`]'s
-    /// [`crate::focus::FocusManager::focused`] value. `None` means focus
+    /// [`crate::focus::FocusTree::focus_next`]/`focus_prev` (driven
+    /// by Tab/Shift+Tab) or [`crate::Backend::set_focus`]
+    /// actually changes [`crate::Backend::focus_tree`]'s
+    /// [`crate::focus::FocusTree::focused`] value. `None` means focus
     /// was cleared — no widget focused. A no-op cycle (e.g. Tab in a
     /// single-widget tab order) does not re-fire this event.
     ///
     /// Routing: broadcast — apps read the new value directly off the
-    /// payload (or off [`crate::Backend::focus_manager`] at any later
+    /// payload (or off [`crate::Backend::focus_tree`] at any later
     /// point) rather than this being routed to a specific widget's
     /// handler. Only fires for apps that opt in by returning a
-    /// non-empty [`crate::runner::AppLogic::tab_stops`].
+    /// non-empty [`crate::runner::AppLogic::extra_tab_stops`].
     FocusChanged(Option<WidgetId>),
 
     // ── System theme change ─────────────────────────────────────────────
@@ -788,36 +869,6 @@ pub enum UiEvent {
     /// push, only answer a query — so it will never emit this variant.
     ///
     /// Routing: broadcast, like [`Self::TextCopied`]/[`Self::FocusChanged`].
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is **not** `#[non_exhaustive]`, so a consumer that
-    /// exhaustively `match`es every variant with no wildcard arm would
-    /// fail to compile the moment this variant landed. Blast-radius grep,
-    /// per CLAUDE.md's mandatory rule 1 (this covers the new
-    /// `PlatformServices::system_theme` method and `SystemTheme` struct
-    /// as well as this variant — all three landed together):
-    ///
-    /// ```text
-    /// $ grep -rn 'SystemThemeChanged\|SystemTheme\|system_theme' ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both)
-    /// ```
-    ///
-    /// Zero hits means neither consumer references any of the three new
-    /// items yet, but the real question for a *new enum variant* is
-    /// whether either consumer's existing `match`es over `UiEvent` are
-    /// exhaustive (no wildcard arm), since those would need to add one:
-    ///
-    /// - `vimcode`'s `tui_main/shell_app.rs` top-level `UiEvent` dispatch
-    ///   (`shell_app.rs:2403,2689`) already ends in a wildcard `_ =>` arm.
-    /// - `coord-tui`'s `app/events.rs` top-level `UiEvent` dispatch
-    ///   (`events.rs:1390,3973`) likewise already ends in a wildcard
-    ///   `_ =>` arm.
-    ///
-    /// Every other `UiEvent` match in both consumers is either an `if
-    /// let` on one specific variant or itself wildcard-terminated. Adding
-    /// `SystemThemeChanged` compiles clean against both `develop`-tip
-    /// checkouts with no consumer changes required.
     SystemThemeChanged(SystemTheme),
 
     // ── Display topology change ─────────────────────────────────────────
@@ -848,28 +899,6 @@ pub enum UiEvent {
     /// never emit this variant.
     ///
     /// Routing: broadcast, like [`Self::TextCopied`]/[`Self::FocusChanged`].
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is **not** `#[non_exhaustive]`, so a consumer that
-    /// exhaustively `match`es every variant with no wildcard arm would
-    /// fail to compile the moment this variant landed. Blast-radius grep,
-    /// per CLAUDE.md's mandatory rule 1 (this covers the new
-    /// `PlatformServices::displays`/`cursor_screen_point` methods and the
-    /// `Display` struct as well as this variant — all landed together):
-    ///
-    /// ```text
-    /// $ grep -rn 'DisplaysChanged\|PlatformServices::displays\|cursor_screen_point\|backend::Display\b' \
-    ///     ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both)
-    /// ```
-    /// Zero hits means neither consumer references this variant yet, but
-    /// the real question for a *new enum variant* is whether either
-    /// consumer's existing `match`es over `UiEvent` are exhaustive
-    /// (no wildcard arm). Both top-level `UiEvent` dispatches are large
-    /// multi-hundred-line matches that already end in a wildcard `_ =>`
-    /// arm. Adding `DisplaysChanged` compiles clean with no consumer
-    /// changes required.
     DisplaysChanged,
 
     // ── Power state change ──────────────────────────────────────────────
@@ -895,42 +924,6 @@ pub enum UiEvent {
     /// it will never emit this variant; see [`crate::power`]'s module doc.
     ///
     /// Routing: broadcast, like [`Self::TextCopied`]/[`Self::FocusChanged`].
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is **not** `#[non_exhaustive]`, so a consumer that
-    /// exhaustively `match`es every variant with no wildcard arm would
-    /// fail to compile the moment this variant landed. Blast-radius grep,
-    /// per CLAUDE.md's mandatory rule 1 (this covers the new
-    /// `PlatformServices::on_battery`/`thermal_state`/
-    /// `begin_power_save_block`/`end_power_save_block` methods and the
-    /// `PowerSaveKind`/`BlockerId`/`ThermalState`/`PowerEventKind` types as
-    /// well as this variant — all landed together):
-    ///
-    /// ```text
-    /// $ grep -rn 'PowerStateChanged\|PowerSaveKind\|PowerEventKind\|BlockerId\|ThermalState\|on_battery\|power_save_block\|thermal_state' \
-    ///     ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both)
-    /// ```
-    ///
-    /// Zero hits means neither consumer references any of the new items
-    /// yet, but the real question for a *new enum variant* is whether
-    /// either consumer's existing `match`es over `UiEvent` are exhaustive
-    /// (no wildcard arm):
-    ///
-    /// - `vimcode`'s `src/app/dispatch.rs` top-level `UiEvent` dispatch
-    ///   (`dispatch.rs:630`–`1067`) already ends in a wildcard `_ => {}`
-    ///   arm (`dispatch.rs:1067`).
-    /// - `coord-tui`'s `src/app/events.rs` has two top-level `UiEvent`
-    ///   dispatches: the keyboard/window one (`events.rs:1391`–`4007`)
-    ///   ends in a wildcard `_ => {}` arm (`events.rs:4007`), and
-    ///   `handle_mouse`'s (`events.rs:4031`–`5003`) ends in a wildcard
-    ///   `_ => false` arm (`events.rs:5003`).
-    ///
-    /// Every other `UiEvent` match in both consumers is either an `if
-    /// let` on one specific variant or itself wildcard-terminated. Adding
-    /// `PowerStateChanged` compiles clean against both `develop`-tip
-    /// checkouts with no consumer changes required.
     PowerStateChanged {
         kind: PowerEventKind,
     },
@@ -947,6 +940,83 @@ pub enum UiEvent {
     ScrollOffsetChanged {
         widget: WidgetId,
         new_offset: usize,
+    },
+
+    /// A windowed list, tree, table or text display (one whose descriptor
+    /// sets `items_window`) scrolled or moved its cursor outside the rows
+    /// it has loaded: re-render widget `id` with `items_window.start =
+    /// start` and the `count` rows from there. `count` is bounded by a
+    /// few viewports, never by the collection's total.
+    ///
+    /// Routing: emitted by the widget, after the input that moved it —
+    /// never at paint time, so a first frame or a grown viewport over
+    /// unloaded rows shows placeholders until the app sends them or the
+    /// next input asks. A [`crate::CellGrid`] asks for its cells through
+    /// its own `CellGridEvent::CellsRequested` instead; see
+    /// [`crate::behaviour::row_window`] for how the two map.
+    RowsRequested {
+        /// The windowed widget asking for rows.
+        id: WidgetId,
+        /// The absolute index of the first row to send, the next
+        /// `items_window.start`.
+        start: usize,
+        /// How many rows to send from `start`.
+        count: usize,
+    },
+
+    /// A standalone [`crate::Scrollbar`] widget resolved a gesture —
+    /// thumb drag, track page, or wheel — to a new thumb position,
+    /// expressed as `fraction` of the thumb's available travel
+    /// (`0.0` = start of the track, `1.0` = end).
+    ///
+    /// A fraction rather than an item index because the `Scrollbar`
+    /// descriptor is geometry-only: it carries the track and thumb it
+    /// paints, never the content length or viewport size the offset in
+    /// [`Self::ScrollOffsetChanged`] counts in. The host owns that
+    /// content extent, so it maps `fraction` onto its own scroll state
+    /// (`fraction * (total - visible)` for a row-indexed list,
+    /// `fraction * max_scroll_px` for a pixel viewport).
+    ///
+    /// Routing: emitted by the widget that was hit, so `widget` is
+    /// always the scrollbar's own id.
+    ScrollbarMoved {
+        widget: WidgetId,
+        fraction: f32,
+    },
+
+    /// A standalone [`crate::Switch`] flipped, via
+    /// [`crate::Switch::handle_key`] (`Enter`/`Space` while focused) or
+    /// [`crate::Switch::click`] (a left click, regardless of focus).
+    /// `value` is the *new* value, so a host doesn't need to re-read the
+    /// descriptor after applying the event.
+    SwitchToggled {
+        widget: WidgetId,
+        value: bool,
+    },
+
+    /// A standalone [`crate::RadioGroup`]'s selection changed, via
+    /// [`crate::RadioGroup::handle_key`] (arrow-key cursor movement) or
+    /// [`crate::RadioGroup::select`] (a click on a specific option).
+    /// `index` is into [`crate::RadioGroup::options`].
+    RadioGroupSelectionChanged {
+        widget: WidgetId,
+        index: usize,
+    },
+
+    /// A standalone [`crate::Button`] activated, via
+    /// [`crate::Button::handle_key`] (`Enter`/`Space` while focused) or
+    /// [`crate::Button::click`] (a left click, regardless of focus).
+    ButtonActivated {
+        widget: WidgetId,
+    },
+
+    /// A [`crate::CommandCenter`]'s back arrow, forward arrow or search
+    /// box was activated — a left press on that part, or an
+    /// assistive-technology `Click` (which activates the search box).
+    /// `target` names which part.
+    CommandCenterActivated {
+        widget: WidgetId,
+        target: crate::CommandCenterTarget,
     },
 
     // ── Text selection ────────────────────────────────────────────────
@@ -1029,7 +1099,7 @@ pub enum UiEvent {
 
     // ── In-canvas modal overlays ─────────────────────────────────────────
     /// An in-canvas message/alert/confirm [`crate::Dialog`] opened via
-    /// [`crate::compose::MessageDialogController`] was resolved — the user
+    /// [`crate::compose::MessageDialog`] was resolved — the user
     /// activated one of its buttons by click, Enter, or Escape resolving to
     /// the cancel/default button. Carries that button's own `WidgetId`
     /// ([`crate::backend::MessageDialogChoice`]) — the same shape
@@ -1065,21 +1135,6 @@ pub enum UiEvent {
     /// [`crate::RichTextLink::url`]. Escape, or a click outside the
     /// popup, dismisses it without dispatching any event, same as
     /// [`Self::CompletionItemActivated`]'s dismissal shape.
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is **not** `#[non_exhaustive]`; [`Self::ToastActionClicked`],
-    /// [`Self::CompletionItemActivated`] and this variant are new, so an
-    /// exhaustively-matched consumer fails to compile until it adds an
-    /// arm (or a wildcard). Blast-radius grep:
-    ///
-    /// ```text
-    /// $ grep -rn 'ToastActionClicked\|CompletionItemActivated\|RichTextLinkClicked' \
-    ///     ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both; neither consumer names any of
-    /// these three variants, so this lands as a non-breaking addition in
-    /// practice)
-    /// ```
     RichTextLinkClicked(WidgetId, String),
 
     // ── Tray / status-bar icon ──────────────────────────────────────────
@@ -1149,29 +1204,6 @@ pub enum UiEvent {
     /// Routing: broadcast, like [`Self::TrayClicked`] — a notification
     /// has no `WidgetId` of its own to route through (its *action*
     /// does, carried in the payload instead).
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is **not** `#[non_exhaustive]`, so a consumer that
-    /// exhaustively `match`es every variant with no wildcard arm would
-    /// fail to compile the moment this variant landed. Blast-radius grep,
-    /// per CLAUDE.md's mandatory rule 1 (this covers the new
-    /// `Notification` builder methods and `notify_or_toast` helper as
-    /// well as this variant):
-    ///
-    /// ```text
-    /// $ grep -rn 'NotificationActivated\|send_notification\|backend::Notification' \
-    ///     ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both; neither consumer calls
-    /// PlatformServices::send_notification or constructs Notification today)
-    /// ```
-    /// Zero hits means neither consumer references this variant yet, but
-    /// the real question for a *new enum variant* is whether either
-    /// consumer's existing `match`es over `UiEvent` are exhaustive
-    /// (no wildcard arm). Both top-level `UiEvent` dispatches are large
-    /// multi-hundred-line matches that already end in a wildcard `_ =>`
-    /// arm. Adding `NotificationActivated` compiles clean with no
-    /// consumer changes required.
     NotificationActivated {
         tag: Option<String>,
         action: Option<WidgetId>,
@@ -1189,28 +1221,112 @@ pub enum UiEvent {
     TextDisplay(WidgetId, TextDisplayEvent),
     Chart(WidgetId, ChartEvent),
     DataTable(WidgetId, DataTableEvent),
+    /// A [`crate::TreeTable`] chevron/row/header/column interaction — see
+    /// [`TreeTableEvent`]'s own variants, in particular
+    /// [`TreeTableEvent::ToggleExpanded`] for the branch-expand chevron
+    /// click [`DataTableEvent`] has no counterpart for. Built by
+    /// [`crate::TreeTableLayout::hit_test`] +
+    /// [`crate::TreeTableLayout::chevron_toggle`], the same pure
+    /// layout/hit-test API every pixel backend's `TreeTable` layout
+    /// already returns — so a binding resolves this without duplicating
+    /// chevron-bounds math.
+    TreeTable(WidgetId, TreeTableEvent),
+    /// A `TreeTableModel` (wire kind
+    /// `"tree_table_controller"`) row, chevron or header interaction,
+    /// naming rows by the app's node ids. Serialized as
+    /// `{"TreeTableController": [id, event]}`.
+    #[serde(rename = "TreeTableController")]
+    TreeTableModel(WidgetId, crate::TreeTableModelEvent),
+    /// A [`crate::CellGrid`] cell was clicked, moving the cursor to its
+    /// absolute `(row, col)` — see [`CellGridEvent::CursorMoved`]. Built
+    /// by [`crate::a11y::route_action`] for an assistive-technology
+    /// `Click` against a `cell.{row}.{col}` node; a mouse-driven click
+    /// produces the identical event through a host's own
+    /// `CellGridPrimitiveLayout::hit_test`. Also carries
+    /// [`CellGridEvent::CellsRequested`], which a host builds directly
+    /// from [`crate::CellGrid::cells_requested`] once per frame rather
+    /// than from any particular `UiEvent` — see that method's doc.
+    CellGrid(WidgetId, CellGridEvent),
+    /// A [`crate::MultiSectionView`] header, divider, scrollbar or aux
+    /// input was used, or one of its section bodies reported an event —
+    /// see [`crate::MultiSectionViewEvent`].
+    MultiSectionView(
+        WidgetId,
+        crate::primitives::multi_section_view::MultiSectionViewEvent,
+    ),
+    /// A [`crate::Chat`] was submitted, cancelled or clicked, or one of
+    /// its controlled fields changed — see [`crate::ChatEvent`].
+    Chat(WidgetId, crate::compose::chat::ChatEvent),
+    /// A [`crate::Sidebar`] section, row or form field was used, or one of
+    /// its controlled fields changed — see [`crate::SidebarAction`].
+    Sidebar(WidgetId, crate::compose::sidebar::SidebarAction),
+    /// A [`crate::TabGroup`] tab, divider or pane was used — see
+    /// [`crate::TabGroupEvent`].
+    TabGroup(WidgetId, crate::compose::tab_group::TabGroupEvent),
+    /// A [`crate::ScrollView`] resolved a wheel, key or scrollbar gesture
+    /// to a new offset — see [`crate::ScrollViewEvent`].
+    ScrollView(WidgetId, crate::primitives::scroll_view::ScrollViewEvent),
+    /// A pointer or wheel gesture on a [`crate::Editor`], resolved against
+    /// its layout — see [`crate::EditorEvent`].
+    Editor(WidgetId, crate::primitives::editor::EditorEvent),
+    /// A click or drag on a [`crate::Minimap`] — see
+    /// [`crate::MinimapEvent`].
+    Minimap(WidgetId, crate::primitives::minimap::MinimapEvent),
+    /// A key, click or context-menu request on a [`crate::BoardModel`] —
+    /// see [`crate::BoardAction`].
+    Board(WidgetId, crate::primitives::board::BoardAction),
+    /// A stage of a [`crate::PipelineView`] was focused, selected or
+    /// activated — see [`crate::PipelineEvent`].
+    PipelineView(WidgetId, crate::primitives::pipeline_view::PipelineEvent),
+    /// A [`crate::DiffView`] scrolled or moved focus between its panes —
+    /// see [`crate::DiffViewEvent`].
+    DiffView(WidgetId, crate::primitives::diff_view::DiffViewEvent),
+    /// A [`crate::MessageList`] scrolled — see
+    /// [`crate::MessageListEvent`].
+    MessageList(WidgetId, crate::primitives::message_list::MessageListEvent),
+    /// A [`crate::FindReplacePanel`] field was edited, a switch flipped, or
+    /// a match/replace/close action requested — see
+    /// [`crate::FindReplaceEvent`].
+    FindReplace(WidgetId, crate::primitives::find_replace::FindReplaceEvent),
+    /// A [`crate::compose::HelpOverlay`] cheatsheet asked to open or
+    /// close; the host writes it onto the overlay's `open`.
+    HelpOverlay(WidgetId, crate::compose::HelpOverlayAction),
+    /// A [`crate::compose::FilePicker`] or [`crate::compose::FolderPicker`]
+    /// confirmed a path, was dismissed, or asked the host to apply a
+    /// browsing change.
+    PathPicker(WidgetId, crate::compose::PathPickerAction),
+    /// A [`crate::compose::DualModePalette`] confirmed an item or text,
+    /// was dismissed, or asked the host to apply a query, mode or
+    /// highlight change.
+    DualModePalette(WidgetId, crate::compose::DualModePaletteAction),
+    /// A [`crate::compose::AppMenu`] opened, closed or moved within its
+    /// cascade; the host applies the new view onto the menu.
+    AppMenu(WidgetId, crate::compose::AppMenuEvent),
+    /// An app shell ([`crate::ShellView`]) resolved a gesture on its own
+    /// chrome — a panel switch, a sidebar or bottom-panel resize or hide,
+    /// a bottom activity item click. The id is the shell's own.
+    ShellView(WidgetId, crate::compose::app_shell::ShellEvent),
+    /// A [`crate::BottomPanel`]'s tab strip activated or closed a tab, or
+    /// toggled the panel maximised. The id is the panel's own.
+    BottomPanel(WidgetId, crate::compose::bottom_panel::BottomPanelEvent),
+    /// A [`crate::Workspace`] strip asked to activate, close or promote a
+    /// document. The id is the workspace's own.
+    Workspace(WidgetId, crate::compose::workspace::WorkspaceEvent),
     /// A [`crate::Toolbar`] button was clicked (mouse) or activated via
     /// Enter/Space while keyboard-focused — the id is the toolbar's own,
     /// matching every other chrome-bar variant above (`StatusBar`,
     /// `ActivityBar`); the clicked/activated button's own id and new
     /// `is_active` state are carried in the [`ToolbarEvent`] payload. Built
     /// by [`crate::Toolbar::click`]/[`crate::Toolbar::activate_focused`].
-    ///
-    /// ## Downstream impact (CLAUDE.md rule 8)
-    ///
-    /// `UiEvent` is not `#[non_exhaustive]`, so this is a new variant any
-    /// exhaustive consumer match would need a wildcard arm to survive.
-    /// Blast-radius grep:
-    ///
-    /// ```text
-    /// $ grep -rn 'UiEvent::Toolbar\b' ~/src/coord-tui/src ~/src/vimcode/src
-    /// (no output — zero hits in both)
-    /// ```
-    /// Both consumers' top-level `UiEvent` dispatch is a large match ending
-    /// in a wildcard `_ =>` arm (same precedent `NotificationActivated`'s
-    /// own doc above records), so this compiles clean with no consumer
-    /// changes required.
     Toolbar(WidgetId, ToolbarEvent),
+    /// A [`crate::Canvas`]'s declared [`crate::CanvasRegion`] was clicked,
+    /// double-clicked, or gained/lost pointer hover — the id is the
+    /// canvas's own, matching every other primitive-specific variant above;
+    /// which region (if any) is carried in the [`CanvasEvent`] payload. Only
+    /// ever built against a hit resolved through
+    /// [`crate::CanvasLayout::region_hit_test`] — see [`CanvasEvent`]'s own
+    /// doc for when a `Canvas` click produces none of these at all.
+    Canvas(WidgetId, CanvasEvent),
 
     // ── Escape hatch ───────────────────────────────────────────────────
     /// Backend-specific event the crate couldn't normalise. Apps ignore

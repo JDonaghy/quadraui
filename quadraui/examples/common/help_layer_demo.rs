@@ -4,16 +4,16 @@
 //! own [`quadraui::HelpRegistry`] entry — different notes, different
 //! actions. Demonstrates context-sensitive help:
 //!
-//! - `?` opens a cheatsheet overlay ([`quadraui::HelpOverlayController`])
+//! - `?` opens a cheatsheet overlay ([`quadraui::HelpOverlay`])
 //!   showing the **active panel's** registered notes + actions — switch
 //!   panels, reopen `?`, and the content changes.
-//! - `p` opens a command palette ([`quadraui::DualModePaletteController`])
+//! - `p` opens a command palette ([`quadraui::DualModePalette`])
 //!   populated from the active panel's registered actions via
 //!   [`quadraui::help_actions_to_palette_items`]; typing filters by label
 //!   **and** description via [`quadraui::filter_help_actions`].
 //!
 //! A third panel ("Settings") intentionally has **no** registered help.
-//! [`quadraui::HelpOverlayController::render`] shows a visible
+//! An open [`quadraui::HelpOverlay`] with no help shows a visible
 //! "no help available" cheatsheet rather than silently rendering nothing.
 //!
 //! Controls:
@@ -22,13 +22,14 @@
 //! - `Tab`                focus the activity bar (j/k/Enter/Esc to navigate panels)
 //! - `q` / `Esc`          quit (when no overlay is open)
 
-use quadraui::compose::app_shell::{AppShellEvent, AppShellLayout, PanelDefinition};
-use quadraui::compose::{DualModePaletteAction, Handled};
+use quadraui::compose::app_shell::{PanelDefinition, ShellEvent, ShellLayout};
+use quadraui::compose::Handled;
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    filter_help_actions, help_actions_to_palette_items, Backend, Color, DualModePaletteController,
-    HelpAction, HelpNote, HelpOverlayAction, HelpOverlayController, HelpRegistry, InteractionState,
-    Key, NamedKey, Reaction, Rect, ShellApp, ShellConfig, ShellContext, StatusBar,
-    StatusBarSegment, UiEvent, ViewHelp, WidgetId,
+    drive_ui_event, filter_help_actions, help_actions_to_palette_items, Backend, Color,
+    DualModePalette, DualModePaletteAction, DualModePaletteState, HelpAction, HelpNote,
+    HelpOverlay, HelpOverlayAction, HelpRegistry, Key, NamedKey, Reaction, Rect, ShellApp,
+    ShellConfig, ShellContext, StatusBar, StatusBarSegment, UiEvent, ViewHelp, WidgetId,
 };
 
 const EXPLORER_PANEL: &str = "panel:explorer";
@@ -37,8 +38,9 @@ const SETTINGS_PANEL: &str = "panel:settings";
 
 pub struct HelpLayerDemo {
     registry: HelpRegistry,
-    help_overlay: HelpOverlayController,
-    palette: Option<DualModePaletteController>,
+    help_overlay: HelpOverlay,
+    /// The command palette and the state it routes through, while open.
+    palette: Option<(DualModePalette, DualModePaletteState)>,
     active_panel: WidgetId,
     last_message: String,
 }
@@ -85,7 +87,7 @@ impl HelpLayerDemo {
 
         Self {
             registry,
-            help_overlay: HelpOverlayController::new(),
+            help_overlay: HelpOverlay::new(WidgetId::new("help-cheatsheet")),
             palette: None,
             active_panel: WidgetId::new(EXPLORER_PANEL),
             last_message: "?=help  p=commands  Tab=focus bar  q=quit".into(),
@@ -132,7 +134,8 @@ impl HelpLayerDemo {
 
     fn open_palette(&mut self) {
         let items = help_actions_to_palette_items(self.filtered_actions(""), "");
-        self.palette = Some(DualModePaletteController::new("Commands", None, items));
+        let palette = DualModePalette::new(WidgetId::new("commands"), "Commands", None, items);
+        self.palette = Some((palette, DualModePaletteState::default()));
         self.last_message =
             "Command palette open — type to search, Enter to run, Esc to cancel".into();
     }
@@ -145,7 +148,7 @@ impl Default for HelpLayerDemo {
 }
 
 impl ShellApp for HelpLayerDemo {
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         let lh = backend.line_height();
 
         let hint = StatusBar {
@@ -171,17 +174,25 @@ impl ShellApp for HelpLayerDemo {
             layout.main_content_bounds.width,
             lh,
         );
-        backend.draw_status_bar_interactive(rect, &hint, &InteractionState::new());
+        backend.draw_dyn(rect, &hint, &());
 
-        if let Some(palette) = &self.palette {
+        if let Some((palette, state)) = &self.palette {
+            // The palette's state lives on this demo, not in the runtime's
+            // store, so it is lent to the store for the paint, which draws
+            // the caret from it.
             let popup = popup_rect(layout.window_bounds, backend);
-            palette.render(popup, backend);
+            quadraui::lend_widget_state(palette.id, state.clone(), || {
+                backend.draw_dyn(popup, palette, &());
+            });
         } else {
             // `active_view_help()` is `None` for the Settings panel — the
             // overlay's own fallback (a visible "no help available"
-            // panel) handles that; see `HelpOverlayController::render`.
-            self.help_overlay
-                .render(layout.window_bounds, backend, self.active_view_help());
+            // panel) handles that.
+            let overlay = HelpOverlay {
+                help: self.active_view_help().cloned(),
+                ..self.help_overlay.clone()
+            };
+            let _ = backend.draw_dyn(layout.window_bounds, &overlay, &());
         }
     }
 
@@ -194,7 +205,7 @@ impl ShellApp for HelpLayerDemo {
         // Palette open → it owns every key until it closes. `.take()` so
         // `self.filtered_actions()` below can borrow `self` immutably
         // without conflicting with an outstanding `&mut self.palette`.
-        if let Some(mut palette) = self.palette.take() {
+        if let Some((mut palette, mut state)) = self.palette.take() {
             let popup = popup_rect(ctx.window_bounds(), backend);
             let lh = backend.line_height();
             let visible_rows = if lh > 0.0 {
@@ -202,43 +213,58 @@ impl ShellApp for HelpLayerDemo {
             } else {
                 10
             };
-            let reaction = match palette.handle_event(&event, visible_rows) {
+            // Keys always reach the palette, a paste only while it takes
+            // free text; pointer events stay the shell's.
+            let routed = match &event {
+                UiEvent::KeyPressed { .. } => true,
+                UiEvent::ClipboardPaste(_) => palette.mode == quadraui::PaletteMode::Input,
+                _ => false,
+            };
+            let handled = if routed {
+                drive_ui_event(&palette, &mut state, &event, backend, popup)
+                    .map_or(Handled::Ignored, |driven| driven.handled)
+            } else {
+                Handled::Ignored
+            };
+            if let Handled::Event(action) = &handled {
+                palette.apply(action, visible_rows);
+            }
+            match handled {
                 Handled::Event(DualModePaletteAction::ItemConfirmed { idx }) => {
-                    let query = palette.query().to_string();
-                    let matched = self.filtered_actions(&query);
+                    let matched = self.filtered_actions(&palette.query);
                     if let Some(action) = matched.get(idx) {
                         self.last_message = format!("Ran: {}", action.label);
                     }
-                    Reaction::Redraw
-                }
-                Handled::Event(DualModePaletteAction::QueryChanged { value }) => {
-                    let matched = self.filtered_actions(&value);
-                    palette.set_items(help_actions_to_palette_items(matched, &value));
-                    self.palette = Some(palette);
                     return Reaction::Redraw;
                 }
                 Handled::Event(DualModePaletteAction::Cancelled) => {
                     self.last_message = "Command palette closed".into();
-                    Reaction::Redraw
+                    return Reaction::Redraw;
                 }
-                Handled::Event(DualModePaletteAction::TextConfirmed { .. })
-                | Handled::Event(DualModePaletteAction::ModeToggled { .. })
-                | Handled::Consumed => {
-                    self.palette = Some(palette);
+                Handled::Event(DualModePaletteAction::QueryChanged { value }) => {
+                    let matched = self.filtered_actions(&value);
+                    palette.set_items(help_actions_to_palette_items(matched, &value));
+                    self.palette = Some((palette, state));
+                    return Reaction::Redraw;
+                }
+                Handled::Event(_) | Handled::Consumed => {
+                    self.palette = Some((palette, state));
                     return Reaction::Redraw;
                 }
                 Handled::Ignored => {
-                    self.palette = Some(palette);
+                    self.palette = Some((palette, state));
                     return Reaction::Continue;
                 }
-            };
-            // Reached only for ItemConfirmed / Cancelled — palette closes.
-            return reaction;
+            }
         }
 
         // Help overlay: `?` opens/closes when relevant, swallows keys
         // while open, `Ignored` when closed and the key isn't `?`.
-        match self.help_overlay.handle_event(&event) {
+        let handled = self.help_overlay.handle_event(&event);
+        if let Handled::Event(action) = handled {
+            self.help_overlay.apply(action);
+        }
+        match handled {
             Handled::Event(HelpOverlayAction::Opened) => {
                 self.last_message = format!("Help — {}", self.active_panel.as_str());
                 return Reaction::Redraw;
@@ -275,8 +301,8 @@ impl ShellApp for HelpLayerDemo {
         }
     }
 
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
-        if let AppShellEvent::PanelChanged { panel_id } = event {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
+        if let ShellEvent::PanelChanged { panel_id } = event {
             self.active_panel = *panel_id;
             self.last_message = format!("Panel: {}", panel_id.as_str());
         }

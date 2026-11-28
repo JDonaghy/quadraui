@@ -148,6 +148,14 @@ fn canvas_rs() -> String {
     read(crate_root().join("src/primitives/canvas.rs"))
 }
 
+fn guide_md() -> String {
+    read(crate_root().join("docs/GUIDE.md"))
+}
+
+fn install_md() -> String {
+    read(crate_root().join("docs/INSTALL.md"))
+}
+
 /// Number of primitive modules declared in `src/primitives/mod.rs`. This is
 /// the crate's own definition of "how many primitives exist" — the same
 /// thing a `pub mod` grep would show a human, just automated so the docs
@@ -259,6 +267,55 @@ fn readme_leads_with_a_resolvable_published_version() {
          features = [...] }}` dependency snippet, not a git-rev pin.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[test]
+fn guide_leads_with_a_resolvable_published_version() {
+    // GUIDE.md's "Step 1: project setup" Cargo.toml snippet is a reader's
+    // first `cargo add`-able dependency line — same shape as the root
+    // README's Getting started snippet, same drift risk: it must track
+    // the real published minor version, not a stale literal.
+    let want = major_minor();
+    let guide = guide_md();
+    let needle = format!("quadraui = {{ version = \"{want}\"");
+    assert!(
+        guide.contains(&needle),
+        "quadraui/docs/GUIDE.md's Step 1 Cargo.toml snippet doesn't contain \
+         \"{needle}\" (derived from CARGO_PKG_VERSION = {}). Update the \
+         snippet to the real minor version.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
+fn install_leads_with_a_resolvable_published_version() {
+    // INSTALL.md's "Add the dependency" section has several
+    // `quadraui = { version = "...", features = [...] }` snippets (the bare
+    // example plus one per target-cfg block). Every one of them must name
+    // the real resolvable minor version, not a stale one a reader's
+    // `cargo build` cannot resolve against this crate's actual history.
+    let want = major_minor();
+    let install = install_md();
+    let needle = format!("version = \"{want}\"");
+    assert!(
+        install.contains(&needle),
+        "quadraui/docs/INSTALL.md doesn't contain \"{needle}\" anywhere \
+         (derived from CARGO_PKG_VERSION = {}). Update its dependency \
+         snippets to the real minor version.",
+        env!("CARGO_PKG_VERSION")
+    );
+    let stale_needle = "version = \"0.1\"";
+    if want != "0.1" {
+        assert!(
+            !install.contains(stale_needle),
+            "quadraui/docs/INSTALL.md still contains a literal \
+             \"{stale_needle}\" dependency snippet, but CARGO_PKG_VERSION = \
+             {} resolves to minor version \"{want}\" — this is the exact \
+             drift #2806 fixed (six snippets still said `version = \"0.1\"` \
+             against a 0.11.0 crate). Update every snippet to \"{want}\".",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }
 
 // ── Consumer pin shape ─────────────────────────────────────────────────
@@ -525,13 +582,13 @@ fn macos_backend_is_described_as_shipped_not_planned() {
 
 #[test]
 fn shipped_primitives_and_backend_trait_are_not_called_roadmapped() {
-    // Panel, MenuBar, and the Backend trait are shipped; verify they exist
-    // and the documentation no longer claims they are roadmapped.
+    // SidebarPanel, MenuBar, and the Backend trait are shipped; verify they
+    // exist and the documentation no longer claims they are roadmapped.
     let primitives = primitives_mod_rs();
     assert!(
-        primitives.contains("pub mod panel;"),
-        "expected `panel` primitive module — if it was renamed/removed, \
-         re-verify docs/APP_ARCHITECTURE.md's Panel claim independently."
+        primitives.contains("pub mod sidebar_panel;"),
+        "expected `sidebar_panel` primitive module — if it was renamed/removed, \
+         re-verify docs/APP_ARCHITECTURE.md's SidebarPanel claim independently."
     );
     assert!(
         primitives.contains("pub mod menu_bar;"),
@@ -550,11 +607,10 @@ fn shipped_primitives_and_backend_trait_are_not_called_roadmapped() {
     assert!(
         !app_arch.contains("roadmapped but not yet shipped"),
         "docs/APP_ARCHITECTURE.md still says something is \"roadmapped but \
-         not yet shipped\" — #798 corrected this for Panel/MenuBar/Backend \
-         trait, which all exist in src/ today. If new text reintroduced \
-         this exact phrase for something genuinely unshipped, reword to \
-         avoid tripping this guard, or extend it to name-check the new \
-         claim specifically."
+         not yet shipped\" — SidebarPanel/MenuBar/Backend trait all exist in \
+         src/ today. If new text reintroduced this exact phrase for \
+         something genuinely unshipped, reword to avoid tripping this \
+         guard, or extend it to name-check the new claim specifically."
     );
 }
 
@@ -752,11 +808,13 @@ fn readme_compose_section() -> String {
 
 /// For a `src/compose/<stem>.rs` module, the public type name(s) it is
 /// expected to expose, by the convention nearly every compose module
-/// follows: `PascalCase(stem)` directly (`app_shell` -> `AppShell`) or
-/// `PascalCase(stem) + "Controller"` (`workspace` -> `WorkspaceController`,
-/// `tab_group` -> `TabGroupController`). A handful of modules don't fit
-/// either shape — because they expose more than one primary type
-/// (`help_layer` -> `HelpRegistry` + `HelpOverlayController`) or because
+/// follows: `PascalCase(stem)` directly (`bottom_panel` -> `BottomPanel`) or
+/// `PascalCase(stem) + "Controller"` (`toast_stack` ->
+/// `ToastStackController`). A handful of modules don't fit
+/// either shape — because their primary type is named for what it is
+/// rather than its file (`app_shell` -> `ShellView`), because they expose
+/// more than one primary type
+/// (`help_layer` -> `HelpRegistry` + `HelpOverlay`), or because
 /// they're a utility rather than a stateful controller (`markdown`,
 /// `notification`) — and are listed here explicitly instead of guessed at.
 /// Adding a *conventionally-named* module needs no change here: the
@@ -775,10 +833,8 @@ fn expected_compose_type_names(stem: &str) -> Vec<String> {
     }
 
     match stem {
-        "help_layer" => vec![
-            "HelpRegistry".to_string(),
-            "HelpOverlayController".to_string(),
-        ],
+        "app_shell" => vec!["ShellView".to_string()],
+        "help_layer" => vec!["HelpRegistry".to_string(), "HelpOverlay".to_string()],
         // Utility modules, not stateful controllers — the README's prose
         // after the table names them without wrapping a type name in
         // backticks, so these two are matched as plain substrings by

@@ -42,11 +42,11 @@
 //!   their own docs for the exact rounding rule.
 //! - **Pre-blend** — a token whose pixel-backend refinement is alpha
 //!   compositing, which ratatui's `Buffer` has no primitive for.
-//!   [`Self::backdrop_opacity`] is this: `crate::tui::draw_palette`
-//!   (`#[doc(hidden)]`, so not linked here) pre-mixes the backdrop
+//!   [`Self::backdrop_opacity`] is this: the palette's cell painter
+//!   pre-mixes the backdrop
 //!   colour on the CPU via [`crate::Color::blend`]
 //!   before writing opaque cells, the same technique
-//!   [`crate::tui::draw_minimap`] already uses to simulate a translucent
+//!   the minimap's cell painter already uses to simulate a translucent
 //!   highlight tint.
 //!
 //! No [`Style`] token is physically absent on TUI the way a tray icon
@@ -81,7 +81,7 @@
 //! A second group of five tokens — [`Self::tab_height`],
 //! [`Self::status_bar_height`], [`Self::activity_bar_width`],
 //! [`Self::row_height`] and [`Self::toolbar_height`] — sizes shell
-//! *chrome* (`AppShell`'s tab strip/status bar/activity bar/sidebar
+//! *chrome* (`ShellView`'s tab strip/status bar/activity bar/sidebar
 //! header, `SidebarPanel`'s own header, and `List`/`TreeView`/
 //! `DataTable` row pitch) rather than overlay padding/radius/border; no
 //! overlay primitive reads them. They follow the same cell-grid-no-op
@@ -116,6 +116,24 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How a cell-grid painter cuts text wider than the cells its layout
+/// left it. Set per widget family on [`Style`]:
+/// [`Style::status_bar_cell_overflow`] for a [`crate::StatusBar`]
+/// segment, [`Style::list_cell_overflow`] for a [`crate::ListView`] row.
+///
+/// `#[non_exhaustive]`: a future overflow style is additive.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CellOverflow {
+    /// End the visible text in `…`, so the cut reads as deliberate.
+    #[default]
+    Ellipsis,
+    /// Cut the text at the last cell with no marker.
+    Clip,
+}
+
 /// Non-colour visual tokens shared by every pixel backend. See the
 /// module doc for why this is a separate type from [`crate::Theme`],
 /// which rasterisers that want styling read alongside it the same way
@@ -136,6 +154,7 @@ use serde::{Deserialize, Serialize};
 /// while `coord-tui` builds it with exhaustive literals — `Style`
 /// avoids that trap only because it is new.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Style {
     /// Stroke width, in surface-native pixels, of the focus ring
@@ -271,7 +290,7 @@ pub struct Style {
     ///
     /// **TUI story: pre-blend.** See the module doc's *Where each token
     /// maps on TUI* section. Concretely,
-    /// [`crate::tui::palette::draw_palette_with_style`] blends
+    /// the palette's cell painter blends
     /// [`crate::Theme::background`] with [`crate::Theme::surface_bg`] at
     /// this opacity — a static theme token, not whatever content the
     /// ratatui `Buffer` already holds at those cells — since `Buffer` has
@@ -354,17 +373,11 @@ pub struct Style {
     /// [`crate::primitives::tree::TreeView::vscrollbar_with_track_width`]
     /// / [`crate::primitives::list::ListView::vscrollbar_with_track_width`]
     /// — so wiring either widget to this token is one change to its
-    /// shared painter, not one per backend. Each backend's own
-    /// `Backend::list_vscrollbar` hit-testing impl passes this same live
-    /// field (`self.current_style.scrollbar_width`), so `List`'s paint and
-    /// hit-test can't drift apart at a non-default style. Win's
-    /// `Backend::tree_vscrollbar` passes this same live field too. GTK's
-    /// and macOS's `Backend::tree_vscrollbar` still pass the fixed
-    /// [`crate::primitives::layout_metrics::pixel::TREE_VSCROLLBAR_WIDTH`]
-    /// constant (`10.0`, matching this field's default) literally — a
-    /// per-backend follow-up threads a live `Style` through those too,
-    /// which is a no-op today since the constant equals this field's
-    /// default.
+    /// shared painter, not one per backend. `ListView`'s `Primitive::layout`
+    /// reads this same live field for the vertical scrollbar it reports,
+    /// so `List`'s paint and hit-test can't drift apart at a non-default
+    /// style. `TreeView`'s
+    /// own pixel layout sizes its scrollbar from this field's default.
     ///
     /// **`DataTable` keeps its own fixed
     /// [`crate::primitives::layout_metrics::pixel::DATA_TABLE_SCROLLBAR_WIDTH`]
@@ -479,6 +492,42 @@ pub struct Style {
     /// auto-dismiss timeout.
     #[serde(default = "default_tooltip_auto_dismiss_ms")]
     pub tooltip_auto_dismiss_ms: u64,
+
+    /// Minimum gap, in cells, a cell-grid [`crate::StatusBar`] keeps
+    /// between its left and right groups. The gap still gives way before
+    /// left text is cut; `0.0` lets the left group run right up to the
+    /// right group.
+    ///
+    /// **Pixel story: no-op.** Pixel backends keep their own pixel gap,
+    /// [`crate::primitives::status_bar::PIXEL_MIN_GAP`].
+    ///
+    /// Default [`crate::primitives::status_bar::MIN_GAP_CELLS`] (`2.0`).
+    #[serde(default = "default_status_bar_cell_gap")]
+    pub status_bar_cell_gap: f32,
+
+    /// How a cell-grid [`crate::StatusBar`] cuts a segment whose text is
+    /// wider than the cells its layout left it:
+    /// [`CellOverflow::Ellipsis`] ends it in `…`,
+    /// [`CellOverflow::Clip`] cuts it with no marker.
+    ///
+    /// **Pixel story: no-op.** Pixel backends always end overlong text
+    /// in an ellipsis.
+    ///
+    /// Default [`CellOverflow::Ellipsis`].
+    #[serde(default)]
+    pub status_bar_cell_overflow: CellOverflow,
+
+    /// How a cell-grid [`crate::ListView`] cuts a row whose text is wider
+    /// than the row: [`CellOverflow::Ellipsis`] ends it in `…`,
+    /// [`CellOverflow::Clip`] cuts it at the row's last cell with no
+    /// marker.
+    ///
+    /// **Pixel story: no-op.** Pixel backends always end overlong text
+    /// in an ellipsis.
+    ///
+    /// Default [`CellOverflow::Ellipsis`].
+    #[serde(default)]
+    pub list_cell_overflow: CellOverflow,
 }
 
 /// `#[serde(default)]` value for [`Style::button_radius`] — a struct
@@ -551,6 +600,12 @@ fn default_tooltip_delay_ms() -> u64 {
     500
 }
 
+/// `#[serde(default)]` value for [`Style::status_bar_cell_gap`] — see
+/// [`default_tab_height`].
+fn default_status_bar_cell_gap() -> f32 {
+    crate::primitives::status_bar::MIN_GAP_CELLS
+}
+
 /// `#[serde(default)]` value for [`Style::tooltip_auto_dismiss_ms`] — a
 /// struct serialized before this field existed deserializes with
 /// auto-dismiss disabled, matching [`Style::default`].
@@ -579,6 +634,9 @@ impl Default for Style {
             tab_padding_x: 10.0,
             tooltip_delay_ms: 500,
             tooltip_auto_dismiss_ms: 0,
+            status_bar_cell_gap: crate::primitives::status_bar::MIN_GAP_CELLS,
+            status_bar_cell_overflow: CellOverflow::Ellipsis,
+            list_cell_overflow: CellOverflow::Ellipsis,
         }
     }
 }
@@ -718,6 +776,27 @@ impl Style {
     #[must_use]
     pub fn with_tooltip_auto_dismiss_ms(mut self, tooltip_auto_dismiss_ms: u64) -> Self {
         self.tooltip_auto_dismiss_ms = tooltip_auto_dismiss_ms;
+        self
+    }
+
+    /// Set [`Self::status_bar_cell_gap`].
+    #[must_use]
+    pub fn with_status_bar_cell_gap(mut self, status_bar_cell_gap: f32) -> Self {
+        self.status_bar_cell_gap = status_bar_cell_gap;
+        self
+    }
+
+    /// Set [`Self::status_bar_cell_overflow`].
+    #[must_use]
+    pub fn with_status_bar_cell_overflow(mut self, overflow: CellOverflow) -> Self {
+        self.status_bar_cell_overflow = overflow;
+        self
+    }
+
+    /// Set [`Self::list_cell_overflow`].
+    #[must_use]
+    pub fn with_list_cell_overflow(mut self, overflow: CellOverflow) -> Self {
+        self.list_cell_overflow = overflow;
         self
     }
 }

@@ -5,14 +5,30 @@
 //! with a Retry action) and one where every stage already failed —
 //! `Enter` fires the focused stage's action, `←`/`→` move focus.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, Color, InteractionState, Key, PipelineEvent, PipelineHit, PipelineStage,
-    PipelineView, Reaction, Rect, StageStatus, StatusBar, StatusBarSegment, UiEvent, WidgetId,
+    Backend, BackendCaps, Color, Key, PipelineEvent, PipelineHit, PipelineStage, PipelineView,
+    Reaction, Rect, StageStatus, StatusBar, StatusBarSegment, Style, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("pipeline.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct PipelineDemo {
@@ -105,8 +121,9 @@ impl PipelineDemo {
 
     fn pipeline_rect(area: Rect, backend: &dyn Backend) -> Rect {
         let lh = backend.line_height();
-        let pv_h = (lh * 5.0).min((area.height - lh).max(0.0));
-        let pv_y = area.y + ((area.height - lh - pv_h) / 2.0).max(0.0);
+        let status_h = chrome_strip_height(backend, |s| s.status_bar_height);
+        let pv_h = (lh * 5.0).min((area.height - status_h).max(0.0));
+        let pv_y = area.y + ((area.height - status_h - pv_h) / 2.0).max(0.0);
         let margin = (lh * 2.0).min(area.width / 2.0);
         Rect::new(
             area.x + margin,
@@ -117,7 +134,7 @@ impl PipelineDemo {
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 
@@ -156,6 +173,9 @@ impl PipelineDemo {
             PipelineEvent::KeyPressed { key, .. } => {
                 self.last_message = format!("Key: {key}");
             }
+            PipelineEvent::StageFocused { index } => {
+                self.focused_stage[variant] = Some(index);
+            }
         }
     }
 }
@@ -181,14 +201,10 @@ impl Demo for PipelineDemo {
 
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let pv_rect = Self::pipeline_rect(area, backend);
-        let _ = backend.draw_pipeline_view(pv_rect, &self.view(variant));
+        let _ = backend.draw_primitive(pv_rect, &self.view(variant));
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(), &());
     }
 
     fn handle(
@@ -241,7 +257,7 @@ impl Demo for PipelineDemo {
             UiEvent::MouseDown { position, .. } => {
                 let pv_rect = Self::pipeline_rect(area, backend);
                 let view = self.view(variant);
-                let layout = backend.pipeline_view_layout(pv_rect, &view);
+                let layout = backend.layout_primitive(pv_rect, &view).layout;
                 match layout.hit_test(position.x, position.y) {
                     PipelineHit::Action(idx) => {
                         self.last_message =

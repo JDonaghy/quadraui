@@ -19,13 +19,13 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { QuiApp } = require("../js/index.ts");
+const { QuiApp } = require("@quadraui/node");
 
-// Two `Fixed(8.0)` columns keep every coordinate below exact: the header
+// Two `Native(8.0)` columns keep every coordinate below exact: the header
 // occupies row 0 (TUI header height is one cell); body rows start at row 1.
 const COLUMNS = [
-  { title: "Name", width: { Fixed: 8.0 } },
-  { title: "Age", width: { Fixed: 8.0 } },
+  { title: "Name", width: { Native: 8.0 } },
+  { title: "Age", width: { Native: 8.0 } },
 ];
 
 function cell(text: string) {
@@ -83,7 +83,7 @@ test("double click on a data table row emits the distinct RowDoubleClicked", () 
 
   const received: any[] = [];
   app.setHandler((event: unknown) => received.push(event));
-  app.pushEvent({ DoubleClick: { position: { x: 2.0, y: 1.0 } } });
+  app.pushEvent({ DoubleClick: { button: "Left", position: { x: 2.0, y: 1.0 } } });
   app.run(1);
 
   assert.ok(
@@ -165,7 +165,7 @@ test("double click on a list item emits ItemDoubleClicked, not ItemActivated", (
 
   const received: any[] = [];
   app.setHandler((event: unknown) => received.push(event));
-  app.pushEvent({ DoubleClick: { position: { x: 0.0, y: 1.0 } } });
+  app.pushEvent({ DoubleClick: { button: "Left", position: { x: 0.0, y: 1.0 } } });
   app.run(1);
 
   assert.ok(
@@ -215,4 +215,64 @@ test("enter on a focused list item emits the semantic ItemActivated, not ItemDou
     ),
     `expected a List ItemActivated{idx: 0}, got: ${JSON.stringify(received)}`,
   );
+});
+
+function stripedRowBackgrounds(striped: boolean): string[] {
+  const app = new QuiApp(24, 8);
+  app.setRender(() => ({
+    data_table: {
+      id: "table",
+      columns: COLUMNS,
+      rows: [row("Alice", "30"), row("Bob", "40"), row("Cleo", "50")],
+      striped,
+    },
+  }));
+  app.screen();
+  return [1, 2, 3].map((y) => {
+    const [, bg] = app.cellColors(2, y) as [number[], number[]];
+    return JSON.stringify(bg);
+  });
+}
+
+test("a striped data table tints every other row", () => {
+  const [first, second, third] = stripedRowBackgrounds(true);
+  assert.equal(first, third);
+  assert.notEqual(second, first);
+});
+
+test("an unstriped data table paints every row on one background", () => {
+  const [first, second, third] = stripedRowBackgrounds(false);
+  assert.equal(first, second);
+  assert.equal(second, third);
+});
+
+function stripedListBackgrounds(striped: boolean): string[] {
+  const app = new QuiApp(24, 8);
+  app.setRender(() => ({
+    list: {
+      id: "list:striped",
+      items: ["Alice", "Bob", "Cleo"].map((name) => ({
+        text: { spans: [{ text: name, fg: null, bg: null }] },
+      })),
+      selected_idx: 0,
+      striped,
+    },
+  }));
+  app.screen();
+  return [0, 1, 2].map((y) => {
+    const [, bg] = app.cellColors(4, y) as [number[], number[]];
+    return JSON.stringify(bg);
+  });
+}
+
+test("a striped list tints every other item", () => {
+  const [first, second, third] = stripedListBackgrounds(true);
+  assert.equal(first, third);
+  assert.notEqual(second, first);
+});
+
+test("an unstriped list paints every item on one background", () => {
+  const [first, second, third] = stripedListBackgrounds(false);
+  assert.equal(first, second);
+  assert.equal(second, third);
 });

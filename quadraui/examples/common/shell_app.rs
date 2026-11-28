@@ -1,11 +1,11 @@
-//! Backend-agnostic app code for the AppShell example
+//! Backend-agnostic app code for the ShellView example
 //! ([`tui_shell`] / [`gtk_shell`]).
 //!
 //! Demonstrates a VS Code-style app shell with:
 //! - 3 sidebar panels (Explorer, Search, Source Control) each backed
-//!   by a [`SidebarSystem`] with real tree rows
+//!   by a [`Sidebar`] with real tree rows
 //! - 1 bottom activity bar item (Settings)
-//! - Toggle/switch/resize behaviour driven by [`AppShell`]
+//! - Toggle/switch/resize behaviour driven by [`ShellView`]
 //! - Status bar showing last action
 //!
 //! Controls:
@@ -17,18 +17,20 @@
 //! - `↑` / `↓`                  scroll / select in sidebar
 //! - `q` / `Esc`                quit
 
-use quadraui::compose::app_shell::{AppShell, AppShellEvent, PanelDefinition};
+use quadraui::compose::app_shell::{PanelDefinition, ShellEvent, ShellView, ShellViewState};
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    ActivityBarEvent, AppLogic, Backend, Color, Decoration, InteractionState, Key, NamedKey,
-    NavigationMode, Reaction, Rect, SectionSize, SidebarEvent, SidebarSectionDef, SidebarSystem,
+    ActivityBarEvent, AppLogic, Backend, Color, Decoration, Handled, Key, NamedKey, NavigationMode,
+    Reaction, Rect, SectionSize, Sidebar, SidebarAction, SidebarSectionDef, SidebarState,
     StatusBar, StatusBarSegment, StyledText, TreeRow, UiEvent, WidgetId,
 };
 
 pub struct ShellApp {
-    shell: AppShell,
-    explorer: SidebarSystem,
-    search: SidebarSystem,
-    git: SidebarSystem,
+    shell: ShellView,
+    shell_state: ShellViewState,
+    explorer: Panel,
+    search: Panel,
+    git: Panel,
     last_message: String,
 }
 
@@ -63,7 +65,7 @@ impl ShellApp {
 
         // All widths are in line_height multiples — portable across
         // TUI (1 lh = 1 cell) and GTK (1 lh ≈ 16px).
-        let shell = AppShell::new(panels, 20.0)
+        let shell = ShellView::new(panels, 20.0)
             .with_bottom_items(bottom)
             .with_min_width(8.0)
             .with_max_width(50.0)
@@ -75,6 +77,7 @@ impl ShellApp {
 
         Self {
             shell,
+            shell_state: ShellViewState::default(),
             explorer,
             search,
             git,
@@ -82,7 +85,7 @@ impl ShellApp {
         }
     }
 
-    fn active_sidebar_mut(&mut self) -> Option<&mut SidebarSystem> {
+    fn active_sidebar_mut(&mut self) -> Option<&mut Panel> {
         let id = self.shell.active_panel_id()?;
         match id.as_str() {
             "panel:explorer" => Some(&mut self.explorer),
@@ -92,7 +95,7 @@ impl ShellApp {
         }
     }
 
-    fn active_sidebar(&self) -> Option<&SidebarSystem> {
+    fn active_sidebar(&self) -> Option<&Panel> {
         let id = self.shell.active_panel_id()?;
         match id.as_str() {
             "panel:explorer" => Some(&self.explorer),
@@ -151,12 +154,12 @@ impl AppLogic for ShellApp {
         let shell_area = Rect::new(0.0, 0.0, viewport.width, viewport.height - status_h);
         let status_area = Rect::new(0.0, viewport.height - status_h, viewport.width, status_h);
 
-        let layout = self.shell.render(backend, shell_area);
+        let layout = self.shell.render(&self.shell_state, backend, shell_area);
 
         if let Some(sidebar_bounds) = layout.sidebar_content_bounds {
             if self.shell.sidebar_visible() {
-                if let Some(sidebar) = self.active_sidebar() {
-                    sidebar.render(backend, sidebar_bounds);
+                if let Some(panel) = self.active_sidebar() {
+                    let _ = backend.draw_dyn(sidebar_bounds, &panel.sidebar, &());
                 }
             }
         }
@@ -164,9 +167,9 @@ impl AppLogic for ShellApp {
         // Main content: show a label in the content area.
         let selected_info = self
             .active_sidebar()
-            .and_then(|s| {
-                let section = s.active_section()?;
-                let path = s.selected_path(section)?;
+            .and_then(|p| {
+                let section = p.sidebar.active_section?;
+                let path = p.sidebar.tree(section)?.selected_path.as_ref()?;
                 Some(format!("section {section}, row {:?}", path))
             })
             .unwrap_or_else(|| "nothing selected".into());
@@ -187,14 +190,9 @@ impl AppLogic for ShellApp {
             layout.main_content_bounds.width,
             lh,
         );
-        let _ =
-            backend.draw_status_bar_interactive(label_rect, &main_label, &InteractionState::new());
+        let _ = backend.draw_dyn(label_rect, &main_label, &());
 
-        let _ = backend.draw_status_bar_interactive(
-            status_area,
-            &self.status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_area, &self.status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -203,39 +201,43 @@ impl AppLogic for ShellApp {
         let status_h = lh;
         let shell_area = Rect::new(0.0, 0.0, viewport.width, viewport.height - status_h);
 
-        match self.shell.handle(&event, backend, shell_area) {
-            AppShellEvent::PanelChanged { panel_id } => {
+        match self
+            .shell
+            .handle_event(&mut self.shell_state, &event, backend, shell_area)
+        {
+            ShellEvent::PanelChanged { panel_id } => {
                 self.last_message = format!("Panel: {}", panel_id.as_str());
                 return Reaction::Redraw;
             }
-            AppShellEvent::SidebarHidden => {
+            ShellEvent::SidebarHidden => {
                 self.last_message = "Sidebar hidden".into();
                 return Reaction::Redraw;
             }
-            AppShellEvent::SidebarResized { new_width } => {
+            ShellEvent::SidebarResized { new_width } => {
                 self.last_message = format!("Sidebar width: {:.0}", new_width);
                 return Reaction::Redraw;
             }
-            AppShellEvent::BottomPanelResized { new_height } => {
+            ShellEvent::BottomPanelResized { new_height } => {
                 self.last_message = format!("Bottom panel: {new_height:.0}px");
                 return Reaction::Redraw;
             }
-            AppShellEvent::BottomPanelHidden => {
+            ShellEvent::BottomPanelHidden => {
                 self.last_message = "Bottom panel hidden".into();
                 return Reaction::Redraw;
             }
-            AppShellEvent::BottomItemClicked { id } => {
+            ShellEvent::BottomItemClicked { id } => {
                 self.last_message = format!("Settings clicked ({})", id.as_str());
                 return Reaction::Redraw;
             }
-            AppShellEvent::Consumed => return Reaction::Redraw,
-            AppShellEvent::Ignored => {}
+            ShellEvent::Consumed => return Reaction::Redraw,
+            ShellEvent::Ignored => {}
+            _ => {}
         }
 
         // ── Activity-bar keyboard navigation ─────────────────────────────
         // When the bar is focused the backend emits ActivityBar events
         // instead of raw KeyPressed; the consumer maps key strings to the
-        // AppShell navigation methods.
+        // ShellView navigation methods.
         if let UiEvent::ActivityBar(_, ActivityBarEvent::KeyPressed { ref key, .. }) = event {
             match key.as_str() {
                 "j" | "Down" => {
@@ -264,13 +266,13 @@ impl AppLogic for ShellApp {
                     if let Some(ev) = self.shell.activity_activate_selected() {
                         self.shell.set_activity_keyboard_focused(false);
                         match ev {
-                            AppShellEvent::PanelChanged { ref panel_id } => {
+                            ShellEvent::PanelChanged { ref panel_id } => {
                                 self.last_message = format!("Panel: {}", panel_id.as_str());
                             }
-                            AppShellEvent::SidebarHidden => {
+                            ShellEvent::SidebarHidden => {
                                 self.last_message = "Sidebar hidden".into();
                             }
-                            AppShellEvent::BottomItemClicked { ref id } => {
+                            ShellEvent::BottomItemClicked { ref id } => {
                                 self.last_message = format!("Settings clicked ({})", id.as_str());
                             }
                             _ => {}
@@ -313,24 +315,36 @@ impl AppLogic for ShellApp {
 
         // Forward events to the active sidebar panel.
         if self.shell.sidebar_visible() {
-            let layout = self.shell.layout(shell_area, lh);
+            let layout = self.shell.shell_layout(shell_area, lh);
             if let Some(sidebar_bounds) = layout.sidebar_content_bounds {
-                if let Some(sidebar) = self.active_sidebar_mut() {
-                    match sidebar.handle(&event, backend, sidebar_bounds) {
-                        SidebarEvent::RowSelected { section, path } => {
-                            self.last_message =
-                                format!("Selected: section {section}, row {path:?}");
-                            return Reaction::Redraw;
+                if let Some(panel) = self.active_sidebar_mut() {
+                    let handled = panel.sidebar.handle_event(
+                        &mut panel.state,
+                        &event,
+                        backend,
+                        sidebar_bounds,
+                    );
+                    let mut message = None;
+                    if let Handled::Event(actions) = &handled {
+                        for action in actions {
+                            panel.sidebar.apply(action);
+                            match action {
+                                SidebarAction::RowSelected { section, path } => {
+                                    message =
+                                        Some(format!("Selected: section {section}, row {path:?}"));
+                                }
+                                SidebarAction::HeaderActivated { section } => {
+                                    message = Some(format!("Header: section {section}"));
+                                }
+                                _ => {}
+                            }
                         }
-                        SidebarEvent::HeaderActivated { section } => {
-                            self.last_message = format!("Header: section {section}");
-                            return Reaction::Redraw;
-                        }
-                        SidebarEvent::StateChanged | SidebarEvent::Consumed => {
-                            return Reaction::Redraw;
-                        }
-                        SidebarEvent::ScrollChanged { .. } => return Reaction::Redraw,
-                        _ => {}
+                    }
+                    if let Some(message) = message {
+                        self.last_message = message;
+                    }
+                    if !matches!(handled, Handled::Ignored) {
+                        return Reaction::Redraw;
                     }
                 }
             }
@@ -353,11 +367,30 @@ impl AppLogic for ShellApp {
 
 // ── Sidebar builders ─────────────────────────────────────────────────
 
-fn build_explorer_sidebar() -> SidebarSystem {
-    let mut sidebar = SidebarSystem::new(vec![
-        SidebarSectionDef::new("open-editors", "OPEN EDITORS"),
-        SidebarSectionDef::new("project", "PROJECT"),
-    ]);
+/// A sidebar panel and its gesture state.
+struct Panel {
+    sidebar: Sidebar,
+    state: SidebarState,
+}
+
+impl Panel {
+    fn new(id: &str, defs: &[SidebarSectionDef]) -> Self {
+        Self {
+            sidebar: Sidebar::from_defs(WidgetId::new(id), defs),
+            state: SidebarState::default(),
+        }
+    }
+}
+
+fn build_explorer_sidebar() -> Panel {
+    let mut panel = Panel::new(
+        "explorer-sidebar",
+        &[
+            SidebarSectionDef::new("open-editors", "OPEN EDITORS"),
+            SidebarSectionDef::new("project", "PROJECT"),
+        ],
+    );
+    let sidebar = &mut panel.sidebar;
     sidebar.set_rows(
         0,
         vec![
@@ -384,28 +417,32 @@ fn build_explorer_sidebar() -> SidebarSystem {
             file_row(&[4], 0, "README.md"),
         ],
     );
-    sidebar.set_navigation_mode(NavigationMode::Selection);
-    sidebar.set_active_section(Some(1));
-    sidebar
+    sidebar.navigation_mode = NavigationMode::Selection;
+    sidebar.active_section = Some(1);
+    panel
 }
 
-fn build_search_sidebar() -> SidebarSystem {
-    let mut sidebar = SidebarSystem::new(vec![
-        SidebarSectionDef {
-            id: "results".into(),
-            title: "RESULTS".into(),
-            show_chevron: false,
-            size: SectionSize::EqualShare,
-            kind: quadraui::SectionKind::Tree,
-        },
-        SidebarSectionDef {
-            id: "recent".into(),
-            title: "RECENT SEARCHES".into(),
-            show_chevron: false,
-            size: SectionSize::EqualShare,
-            kind: quadraui::SectionKind::Tree,
-        },
-    ]);
+fn build_search_sidebar() -> Panel {
+    let mut panel = Panel::new(
+        "search-sidebar",
+        &[
+            SidebarSectionDef {
+                id: "results".into(),
+                title: "RESULTS".into(),
+                show_chevron: false,
+                size: SectionSize::EqualShare,
+                kind: quadraui::SectionKind::Tree,
+            },
+            SidebarSectionDef {
+                id: "recent".into(),
+                title: "RECENT SEARCHES".into(),
+                show_chevron: false,
+                size: SectionSize::EqualShare,
+                kind: quadraui::SectionKind::Tree,
+            },
+        ],
+    );
+    let sidebar = &mut panel.sidebar;
     sidebar.set_rows(
         0,
         vec![
@@ -417,21 +454,25 @@ fn build_search_sidebar() -> SidebarSystem {
     sidebar.set_rows(
         1,
         vec![
-            file_row(&[0], 0, "\"AppShell\""),
+            file_row(&[0], 0, "\"ShellView\""),
             file_row(&[1], 0, "\"draw_activity_bar\""),
-            file_row(&[2], 0, "\"SidebarSystem\""),
+            file_row(&[2], 0, "\"Sidebar\""),
         ],
     );
-    sidebar.set_navigation_mode(NavigationMode::Selection);
-    sidebar.set_active_section(Some(0));
-    sidebar
+    sidebar.navigation_mode = NavigationMode::Selection;
+    sidebar.active_section = Some(0);
+    panel
 }
 
-fn build_git_sidebar() -> SidebarSystem {
-    let mut sidebar = SidebarSystem::new(vec![
-        SidebarSectionDef::new("staged", "STAGED CHANGES"),
-        SidebarSectionDef::new("changes", "CHANGES"),
-    ]);
+fn build_git_sidebar() -> Panel {
+    let mut panel = Panel::new(
+        "git-sidebar",
+        &[
+            SidebarSectionDef::new("staged", "STAGED CHANGES"),
+            SidebarSectionDef::new("changes", "CHANGES"),
+        ],
+    );
+    let sidebar = &mut panel.sidebar;
     sidebar.set_rows(
         0,
         vec![
@@ -449,9 +490,9 @@ fn build_git_sidebar() -> SidebarSystem {
             file_row(&[4], 0, "A examples/shell_app.rs"),
         ],
     );
-    sidebar.set_navigation_mode(NavigationMode::Selection);
-    sidebar.set_active_section(Some(1));
-    sidebar
+    sidebar.navigation_mode = NavigationMode::Selection;
+    sidebar.active_section = Some(1);
+    panel
 }
 
 fn file_row(path: &[u16], indent: u16, text: &str) -> TreeRow {

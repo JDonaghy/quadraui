@@ -1,61 +1,47 @@
-# Getting Started
+# Getting started
 
-## Add the dependency
+quadraui has one renderer, written in Rust, and three ways to drive it. Pick
+the language you write apps in; each quick start takes about five minutes
+and ends with the same counter app running in your terminal, and in a
+native window wherever the table below has a native backend for you.
 
-quadraui is published on [crates.io](https://crates.io/crates/quadraui)
-(latest `0.2.2`) — add it with the backend feature(s) your app needs:
+| | Install | Quick start |
+|---|---|---|
+| **Rust** | `cargo add quadraui --features tui` (0.12; until it ships, from git) | [Rust](quick-start/rust.md) |
+| **Python** 3.8+ | `pip install quadraui` | [Python](quick-start/python.md) |
+| **Node.js** 22+ / TypeScript | from a clone until 0.12; then `npm install @quadraui/node` | [Node and TypeScript](quick-start/node.md) |
 
-```toml
-[dependencies]
-quadraui = { version = "0.2", features = ["tui"] }
-```
+## Which backends you get
 
-To track unreleased work instead, depend on the `develop` branch:
+The terminal backend works everywhere. A native window needs that
+platform's backend compiled in:
 
-```toml
-[dependencies]
-quadraui = { git = "https://github.com/JDonaghy/quadraui", branch = "develop", features = ["tui"] }
-```
+| | Terminal | macOS window | Windows window | Linux (GTK4) window |
+|---|---|---|---|---|
+| Rust | `tui` feature | `macos` feature | `win` feature | `gtk` feature (needs `libgtk-4-dev`) |
+| Python wheel from PyPI | yes | yes | yes | yes on x86_64 and aarch64 with glibc 2.39+ and GTK 4.10+; build from source elsewhere |
+| Node package from npm | yes | build from source | build from source | build from source |
 
-The backend features:
+The Linux Python wheels (0.12 and later) carry a GTK backend that uses the
+system's GTK 4, so `run_native()` opens a window on Ubuntu 24.04+,
+Fedora 40+ and Debian 13+ once GTK 4.10 or newer is installed. On an older
+glibc (Ubuntu 22.04, Debian 12) pip picks a terminal-only wheel, and
+`run_native()` raises `UnsupportedError` saying why.
 
-| Feature | Backend |
-|---|---|
-| `tui` | Terminal, via ratatui |
-| `gtk` | GTK4, via Cairo + Pango (needs `libgtk-4-dev` / `pkg-config` to build) |
-| `macos` | Core Graphics + Core Text (only compiles on `target_os = "macos"`) |
-| `win` | Direct2D + DirectWrite |
+The prebuilt Node addons that `npm install @quadraui/node` downloads are
+terminal-only on every platform: `runNative()` raises
+`NoNativeBackendError`. A native Node window needs the addon built from
+source with `--features macos`, `--features gtk` or `--features win`.
+Each quick start shows the source build.
 
-## Run the example
+## Try it without writing code
+
+The gallery shows every widget, on whichever backend you build it for:
 
 ```sh
 git clone https://github.com/JDonaghy/quadraui
 cd quadraui
-cargo run -p quadraui --example hello --features tui
+cargo run -p quadraui-gallery --features tui      # or gtk, macos, win
 ```
 
-Press any key to bump the counter; `q` to quit. Swap `--features tui` for
-`--features gtk` (needs GTK4 installed) to run the exact same `Hello` app
-as a native window instead.
-
-## Explore the gallery
-
-```sh
-cargo run -p quadraui-gallery --features tui
-```
-
-Every primitive this site's [Gallery](gallery/index.md) documents lives in
-`quadraui-gallery/src/demos/` — one `Demo` implementation per primitive,
-with a Code tab showing its own source and a Data tab showing the plain
-JSON it renders.
-
-## Where to go next
-
-- [Gallery](gallery/index.md) — every primitive, with its code sample and
-  a backend-support grid.
-- [docs.rs](https://docs.rs/quadraui) — API reference for the published
-  release (or `cargo doc -p quadraui --features tui,gtk --open` from a
-  checkout for unreleased work).
-- [crates.io](https://crates.io/crates/quadraui) — the published crate.
-- [GitHub repository](https://github.com/JDonaghy/quadraui) — source,
-  issues, and `CLAUDE.md`/`CONTRIBUTING.md` for contributing.
+Or browse the generated [Widget gallery](gallery/index.md) on this site.

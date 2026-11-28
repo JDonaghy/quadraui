@@ -1,4 +1,4 @@
-//! AppShell `AppLogic` + `quadraui::gtk::run` example.
+//! ShellView `AppLogic` + `quadraui::gtk::run` example.
 //!
 //! Activity bar + sidebar panel container with toggle/switch/resize.
 //! Click icons, drag divider, press `q` to quit.
@@ -10,6 +10,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-fn main() -> std::process::ExitCode {
+fn main() -> Result<(), quadraui::RunError> {
     quadraui::gtk::run(common::ShellApp::new())
 }

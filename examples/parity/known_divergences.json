@@ -1,0 +1,4 @@
+{
+  "about": "Recorded places where the Rust version renders differently from Python/Node. scripts/parity_check.py allows a difference only inside an entry's region (and in the fired updates only when `events` is true), only at the listed steps, and fails if a listed step stops differing there, so a fix forces the entry to be removed. Steps count from 0 (the first paint); step N is the frame after script.json's Nth input.",
+  "divergences": []
+}

@@ -4,12 +4,10 @@
 //! of the per-backend hand-rolled row-slicing the issue's `panels.rs`
 //! audit found in `vimcode`.
 //!
-//! `TreeView`'s own `draw_tree` doesn't paint a scrollbar (see
-//! `SidebarPanelBody`'s module doc) — this demo deliberately uses a raw
-//! `TreeView`, not `TreeController`, so the composer's
+//! This demo paints a raw `TreeView` with its own scrollbar turned off
+//! (see `SidebarPanelBody`'s module doc), so the composer's
 //! `scrollbar_gutter` reservation + `scrollbar_rect` output are the
-//! thing actually exercised, not hidden behind a controller that
-//! already manages its own gutter.
+//! thing actually exercised.
 //!
 //! Controls:
 //! - `↑` / `↓`     scroll the list
@@ -19,10 +17,10 @@
 //! - `q` / `Esc`   quit
 
 use quadraui::compose::sidebar_panel_body::{SidebarPanelBody, SidebarPanelChrome};
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, Backend, BackendWidget, Color, Decoration, InteractionState, Key, NamedKey, Reaction,
-    Rect, Scrollbar, StatusBar, StatusBarSegment, StyledText, TreeRow, TreeStyle, TreeView,
-    UiEvent, WidgetId,
+    AppLogic, Backend, BackendWidget, Color, Decoration, Key, NamedKey, Reaction, Rect, Scrollbar,
+    StatusBar, StatusBarSegment, StyledText, TreeRow, TreeStyle, TreeView, UiEvent, WidgetId,
 };
 
 const STATUS_BAR_LINES: f32 = 1.0;
@@ -62,7 +60,7 @@ struct TreeBody(TreeView);
 
 impl BackendWidget for TreeBody {
     fn render(&self, backend: &mut dyn Backend, rect: Rect) {
-        backend.draw_tree(rect, &self.0);
+        let _ = backend.draw_dyn(rect, &self.0, &());
     }
 }
 
@@ -193,7 +191,12 @@ impl AppLogic for SidebarPanelBodyDemo {
             selection_mode: quadraui::SelectionMode::Single,
             selected_path: None,
             scroll_offset: self.scroll_offset,
-            style: TreeStyle::default(),
+            items_window: None,
+            scroll_px: None,
+            style: TreeStyle {
+                show_scrollbar: false,
+                ..TreeStyle::default()
+            },
             has_focus: true,
         };
         let layout = panel.render(backend, panel_rect, &TreeBody(tree));
@@ -209,14 +212,11 @@ impl AppLogic for SidebarPanelBodyDemo {
                 visible,
                 line_h,
             );
-            backend.draw_scrollbar(sb_rect, &sb);
+            let _ = backend.draw_dyn(sb.track, &sb, &());
+            backend.register_zone(sb.id, sb.track);
         }
 
-        let _ = backend.draw_status_bar_interactive(
-            status,
-            &self.build_status_bar(),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status, &self.build_status_bar(), &());
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {

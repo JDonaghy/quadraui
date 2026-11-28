@@ -1,4 +1,4 @@
-//! `BottomPanel` — a tabbed dockable panel for the bottom of an [`AppShell`].
+//! `BottomPanel` — a tabbed dockable panel for the bottom of a [`ShellView`].
 //!
 //! Modelled on VS Code's terminal panel. Attach a [`BottomPanelConfig`] to
 //! [`crate::ShellConfig::bottom_panel`] to add a tab strip + switchable
@@ -38,11 +38,11 @@
 //!
 //! # Adoption status
 //!
-//! Folded into [`AppShell`]: `ShellConfig::bottom_panel` /
-//! `ShellConfig::with_bottom_panel` (`shell.rs`) is what constructs a
-//! `BottomPanelController` (`shell_adapter.rs`), so a host app opts in
-//! by setting that config field rather than constructing this type
-//! directly. Demoed via `examples/tui_bottom_panel.rs`,
+//! Folded into the shell: `ShellConfig::bottom_panel` /
+//! `ShellConfig::with_bottom_panel` (`shell.rs`) is what docks a
+//! [`BottomPanel`] under the main column (`shell_adapter.rs`), so a host
+//! app opts in by setting that config field rather than mounting the
+//! descriptor itself. Demoed via `examples/tui_bottom_panel.rs`,
 //! `examples/gtk_bottom_panel.rs`, and
 //! `examples/common/full_chrome_demo.rs`.
 //!
@@ -50,32 +50,45 @@
 //!
 //! The shell runner calls [`ShellApp::on_bottom_panel_event`] whenever
 //! the user interacts with the tab strip. Tab activation and close are
-//! handled automatically (the controller mutates its own state); the
-//! app is notified for re-render and any higher-level bookkeeping.
+//! applied to the panel automatically ([`BottomPanel::apply`]); the app
+//! is notified for re-render and any higher-level bookkeeping.
 //!
 //! # Maximised mode
 //!
-//! When [`BottomPanelController::maximised`] is `true`, the panel
+//! When [`BottomPanel::maximised`] is `true`, the panel
 //! expands to fill the full content area. The tab strip remains visible
 //! at the top; main content is hidden. Click the `^`/`v` button or
 //! emit [`BottomPanelEvent::MaximiseToggled`] to toggle.
 //!
 //! # Resize
 //!
-//! The resize grip (top edge of the panel) is managed by [`AppShell`]
-//! — dragging it emits `AppShellEvent::BottomPanelResized`, which the
+//! The resize grip (top edge of the panel) is managed by [`ShellView`]
+//! — dragging it emits `ShellEvent::BottomPanelResized`, which the
 //! shell runner maps to [`BottomPanelEvent::Resized`] for the app.
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
+use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive};
 pub use crate::backend::BackendWidget;
+use crate::compose::widget_host::drive;
 use crate::compose::Handled;
-// This controller caches exactly what `Backend::draw_tab_bar` returns for
-// click dispatch — see `TabBarHits`'s own doc for its stability contract.
-use crate::primitives::tab_bar::{TabBar, TabBarHits, TabBarSegment, TabItem};
-use crate::types::WidgetId;
-use crate::{Backend, Rect};
+use crate::event::{MouseButton, Point};
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
+};
+use crate::paint_surface::PaintSurface;
+use crate::primitive::{LayoutCtx, PaintEnv, Primitive, Units};
+use crate::primitives::tab_bar::{
+    tab_bar_sub_regions, TabBar, TabBarEvent, TabBarPrimitiveLayout, TabBarSegment, TabBarState,
+    TabItem,
+};
+use crate::types::{Modifiers, WidgetId};
+#[cfg(test)]
+use crate::Backend;
+#[cfg(feature = "tui")]
+use crate::CellSurface;
+use crate::Rect;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -113,7 +126,7 @@ pub struct BottomPanelConfig {
     /// Initial panel height as a fraction of total viewport height.
     /// Defaults to `0.3` (30 %). The fraction is only used on first setup
     /// (and on viewport resize); subsequent heights come from the resize
-    /// drag managed by [`AppShell`].
+    /// drag managed by [`ShellView`].
     pub height_fraction: f32,
 }
 
@@ -131,28 +144,28 @@ impl Default for BottomPanelConfig {
 /// Semantic events emitted by the bottom panel controller.
 ///
 /// The shell runner delivers these to [`crate::ShellApp::on_bottom_panel_event`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum BottomPanelEvent {
     /// User switched to a different tab. Payload is the new active tab `id`.
     ///
-    /// The controller updates [`BottomPanelController::active_tab_id`]
-    /// automatically before emitting this event.
+    /// [`BottomPanel::apply`] makes it [`BottomPanel::active_tab_id`].
     TabActivated(String),
     /// User clicked the `×` close button on a closable tab. Payload is the
-    /// closed tab's `id`. The controller removes the tab automatically.
+    /// closed tab's `id`. [`BottomPanel::apply`] removes the tab.
     TabClosed(String),
-    /// User clicked the `^`/`v` maximise toggle. The controller flips
-    /// [`BottomPanelController::maximised`] automatically.
+    /// User clicked the `^`/`v` maximise toggle. [`BottomPanel::apply`]
+    /// flips [`BottomPanel::maximised`].
     MaximiseToggled,
     /// User dragged the resize grip (forwarded from
-    /// `AppShellEvent::BottomPanelResized`). Payload is the new panel
+    /// `ShellEvent::BottomPanelResized`). Payload is the new panel
     /// height in the backend's native units (cells for TUI, pixels for GTK).
     Resized(f32),
 }
 
 /// Externally-tagged, one-entry-map shape: `{"TabActivated": "bp:terminal"}`,
 /// `{"MaximiseToggled": null}`, etc. Hand-written rather than derived for
-/// the same reason [`crate::compose::app_shell::AppShellEvent`]'s own impl
+/// the same reason [`crate::compose::app_shell::ShellEvent`]'s own impl
 /// is: `serde`'s default external tagging would serialize the unit variant
 /// [`BottomPanelEvent::MaximiseToggled`] as a bare string, not the
 /// dict-with-`null` shape a binding's own `on_bottom_panel_event` callback
@@ -175,269 +188,106 @@ impl Serialize for BottomPanelEvent {
     }
 }
 
-/// Resolved panel regions for one rendered frame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BottomPanelLayout {
-    /// Strip at the top of the panel containing tab labels + controls —
-    /// `Style::tab_height` tall on a pixel backend, one row tall on a
-    /// cell grid (TUI).
-    pub tab_strip_bounds: Rect,
-    /// Content area below the strip where the active tab's widget renders.
-    pub content_bounds: Rect,
+// ── BottomPanel: the widget-contract descriptor ─────────────────────────────
+
+/// One tab of a [`BottomPanel`]: what its strip shows. The tab's content
+/// is the host's — a [`BottomPanelTab`] pairs each of these with a
+/// [`BackendWidget`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BottomPanelItem {
+    /// Identifies the tab in [`BottomPanel::active_tab_id`] and in events.
+    pub id: String,
+    /// The tab's label.
+    pub label: String,
+    /// Whether the tab shows a close button.
+    pub closable: bool,
+    /// Optional badge shown after the label in parentheses.
+    pub badge: Option<String>,
 }
 
-// ── Controller ────────────────────────────────────────────────────────────────
-
-/// Stateful controller that renders a bottom panel tab strip and handles
-/// user interactions (tab activation, close, maximise).
-///
-/// Created by the shell runner from a [`BottomPanelConfig`]; apps interact
-/// through [`BottomPanelEvent`]s and by querying accessors.
-///
-/// # Interior-mutability note
-///
-/// The controller must be mutated during `render()`, which the runner
-/// calls from `AppLogic::render(&self, …)`. Wrap in a `RefCell` when
-/// storing in a `&self`-render context (the runner does this for you).
-pub struct BottomPanelController {
-    // ── Live mutable state ──────────────────────────────────────────
-    /// The currently-active tab's `id`.
-    pub active_tab_id: String,
-    /// Whether the panel is currently maximised (takes the full content area).
-    pub maximised: bool,
-    /// The ordered tab list. Closed tabs are removed here.
-    tabs: Vec<BottomPanelTab>,
-    /// Panel height fraction stored for viewport-resize recalculation.
-    pub height_fraction: f32,
-    // ── Internal hit-test cache ─────────────────────────────────────
-    tab_scroll_offset: usize,
-    /// Hit map from the last `render()` — the authoritative regions the
-    /// backend's `draw_tab_bar` actually painted against, so paint and click
-    /// agree on tab / close-button / maximise positions. Positions are in
-    /// target-surface (viewport-absolute) coordinates, matching the click.
-    last_hits: Option<TabBarHits>,
-    last_strip_bounds: Option<Rect>,
-}
-
-impl BottomPanelController {
-    /// Create from an initial configuration. The config is consumed; its
-    /// mutable parts (active tab, maximised flag, tabs) live in the
-    /// controller from here on.
-    ///
-    /// If `config.active_tab_id` does not match any tab in `config.tabs`,
-    /// the first tab's `id` is used instead (or an empty string when there
-    /// are no tabs). This implements the documented fallback.
-    pub fn new(config: BottomPanelConfig) -> Self {
-        // Implement the active_tab_id fallback: if the provided id doesn't
-        // exist in the tab list, fall back to the first tab.
-        let active_tab_id = if config.tabs.iter().any(|t| t.id == config.active_tab_id) {
-            config.active_tab_id
-        } else {
-            config
-                .tabs
-                .first()
-                .map(|t| t.id.clone())
-                .unwrap_or_default()
-        };
+impl BottomPanelItem {
+    /// A tab with no close button and no badge.
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
         Self {
-            active_tab_id,
-            maximised: config.maximised,
-            tabs: config.tabs,
-            height_fraction: config.height_fraction,
-            tab_scroll_offset: 0,
-            last_hits: None,
-            last_strip_bounds: None,
+            id: id.into(),
+            label: label.into(),
+            closable: false,
+            badge: None,
         }
     }
 
-    // ── Accessors ──────────────────────────────────────────────────
-
-    /// Ordered slice of all tabs currently in the panel.
-    pub fn tabs(&self) -> &[BottomPanelTab] {
-        &self.tabs
+    /// Set whether the tab shows a close button.
+    #[must_use]
+    pub fn with_closable(mut self, closable: bool) -> Self {
+        self.closable = closable;
+        self
     }
 
-    // ── Mutations (called automatically from handle_click) ─────────
-
-    /// Toggle between docked and maximised mode.
-    pub fn toggle_maximised(&mut self) {
-        self.maximised = !self.maximised;
+    /// Set the tab's badge.
+    #[must_use]
+    pub fn with_badge(mut self, badge: Option<String>) -> Self {
+        self.badge = badge;
+        self
     }
+}
 
-    /// Make `id` the active tab and reset the strip scroll offset.
-    pub fn activate_tab(&mut self, id: String) {
-        self.active_tab_id = id;
-        self.tab_scroll_offset = 0;
-    }
+/// The [`WidgetId`] a bottom panel's tab strip paints under, which the
+/// bindings and drivers address it by.
+pub const BOTTOM_PANEL_TABS_ID: &str = "bottom-panel:tabs";
 
-    /// Remove the tab with the given `id`. If it was the active tab,
-    /// the first remaining tab becomes active; returns `false` when
-    /// no tab with that `id` exists.
-    pub fn close_tab(&mut self, id: impl Into<WidgetId>) -> bool {
-        let id = id.into();
-        let Some(idx) = self.tabs.iter().position(|t| t.id == id.as_str()) else {
-            return false;
-        };
-        self.tabs.remove(idx);
-        if self.active_tab_id == id.as_str() {
-            self.active_tab_id = self.tabs.first().map(|t| t.id.clone()).unwrap_or_default();
-        }
-        true
-    }
+/// The [`WidgetId`] of a bottom panel's maximise toggle — the strip's one
+/// right segment.
+pub const BOTTOM_PANEL_MAXIMISE_ID: &str = "bp:maximise";
 
-    // ── Render ─────────────────────────────────────────────────────
+/// A tabbed bottom panel as a widget-contract descriptor: the tabs, the
+/// active one and whether the panel is maximised. The app owns all of it
+/// (controlled mode) and applies the [`BottomPanelEvent`]s
+/// [`Interactive::handle`] reports, through [`Self::apply`].
+///
+/// The strip paints and routes through a [`TabBar`] child that shares
+/// this panel's [`Self::id`]; the content area below it is the host's.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BottomPanel {
+    /// The panel's id — also its tab strip's id. Defaults to
+    /// [`BOTTOM_PANEL_TABS_ID`].
+    pub id: WidgetId,
+    /// The tabs, in strip order.
+    pub tabs: Vec<BottomPanelItem>,
+    /// The active tab's id.
+    pub active_tab_id: String,
+    /// Whether the panel is maximised; flips the toggle's glyph.
+    pub maximised: bool,
+}
 
-    /// Render the tab strip into the top row of `panel_bounds`, then call
-    /// the active tab's [`BackendWidget::render`] for the content area.
-    ///
-    /// Returns the resolved [`BottomPanelLayout`] so the caller can use
-    /// the bounds for hit-region documentation or overlays.
-    ///
-    /// # Coordinate units
-    ///
-    /// `panel_bounds` must be in the backend's native units (cells for
-    /// TUI, pixels for GTK). All returned rects use the same unit.
-    pub fn render(&mut self, backend: &mut dyn Backend, panel_bounds: Rect) -> BottomPanelLayout {
-        let lh = backend.chrome_line_height();
-
-        // On a pixel backend (GUI), the bottom panel's tab row is sized
-        // off `Style::tab_height` rather than the raw chrome line height;
-        // TUI's cell grid (`lh <= 1.0`) keeps the one-row strip.
-        let strip_h = if lh > 1.0 {
-            lh.max(backend.style().tab_height)
-        } else {
-            lh
-        };
-        let strip = Rect::new(panel_bounds.x, panel_bounds.y, panel_bounds.width, strip_h);
-        let content_h = (panel_bounds.height - strip_h).max(0.0);
-        let content = Rect::new(
-            panel_bounds.x,
-            panel_bounds.y + strip_h,
-            panel_bounds.width,
-            content_h,
-        );
-
-        // Build the TabBar primitive for this frame.
-        let tab_bar = self.build_tab_bar();
-
-        // Paint the tab strip and capture the authoritative hit map the
-        // rasteriser actually used. Hit-testing against this (rather than a
-        // re-derived layout with a guessed measurer) guarantees the close-button
-        // and maximise regions line up with the painted glyphs on every backend.
-        let hits = backend.draw_tab_bar(strip, &tab_bar, None);
-        self.tab_scroll_offset = hits.correct_scroll_offset;
-        self.last_hits = Some(hits);
-        self.last_strip_bounds = Some(strip);
-
-        // Render active tab content.
-        if content.width > 0.0 && content.height > 0.0 {
-            if let Some(idx) = self.tabs.iter().position(|t| t.id == self.active_tab_id) {
-                self.tabs[idx].content.render(backend, content);
-            }
-        }
-
-        BottomPanelLayout {
-            tab_strip_bounds: strip,
-            content_bounds: content,
+impl BottomPanel {
+    /// A docked panel with `tabs`, `active_tab_id` active.
+    pub fn new(tabs: Vec<BottomPanelItem>, active_tab_id: impl Into<String>) -> Self {
+        Self {
+            id: WidgetId::new(BOTTOM_PANEL_TABS_ID),
+            tabs,
+            active_tab_id: active_tab_id.into(),
+            maximised: false,
         }
     }
 
-    // ── Click dispatch ─────────────────────────────────────────────
-
-    /// Resolve a mouse click at `(x, y)` in viewport coordinates.
-    ///
-    /// Applies any resulting state change (tab activation, close, maximise
-    /// toggle) to the controller and returns [`Handled::Event`] with the
-    /// event for the app. Returns [`Handled::Consumed`] when the click
-    /// landed inside the tab strip but on dead space (a non-closable tab's
-    /// × region, or the already-active tab's body) — nothing to route, but
-    /// the click was this controller's to handle. Returns
-    /// [`Handled::Ignored`] when the click was outside the tab strip
-    /// entirely.
-    ///
-    /// Call this from the shell runner's mouse-down handler after
-    /// [`AppShell::handle`] returns [`AppShellEvent::Ignored`].
-    pub fn handle_click_event(&mut self, x: f32, y: f32) -> Handled<BottomPanelEvent> {
-        let Some(strip) = self.last_strip_bounds else {
-            return Handled::Ignored;
-        };
-        // Check vertical and horizontal bounds — the strip spans only the
-        // panel's own column (`AppShell` docks the bottom panel under the
-        // main column, not the full viewport width), so a click at the
-        // strip's `y` but outside its `x` range (e.g. the activity bar or
-        // sidebar) is not this controller's to claim.
-        if y < strip.y || y >= strip.y + strip.height {
-            return Handled::Ignored;
-        }
-        if x < strip.x || x >= strip.x + strip.width {
-            return Handled::Ignored;
-        }
-        let Some(hits) = self.last_hits.as_ref() else {
-            return Handled::Ignored;
-        };
-
-        // `TabBarHits` positions are in target-surface (viewport-absolute)
-        // coordinates — the same space as the incoming click — so compare
-        // the click `x` directly without re-subtracting the strip origin.
-        let click_x = x as f64;
-        let in_range = |range: (f64, f64)| click_x >= range.0 && click_x < range.1;
-
-        // Close buttons take precedence over tab bodies — the × sits at the
-        // tab's right edge, inside the body region.
-        for (idx, cb) in hits.close_bounds.iter().enumerate() {
-            if let Some(range) = cb {
-                if in_range(*range) {
-                    if let Some(tab) = self.tabs.get(idx) {
-                        if tab.closable {
-                            let id = tab.id.clone();
-                            self.close_tab(&id);
-                            return Handled::Event(BottomPanelEvent::TabClosed(id));
-                        }
-                    }
-                    return Handled::Consumed;
-                }
-            }
-        }
-
-        // Right segments — the only one we emit is the maximise toggle.
-        if hits.right_segment_bounds.iter().copied().any(in_range) {
-            self.toggle_maximised();
-            return Handled::Event(BottomPanelEvent::MaximiseToggled);
-        }
-
-        // Tab bodies.
-        for (idx, range) in hits.slot_positions.iter().enumerate() {
-            if in_range(*range) {
-                if let Some(tab) = self.tabs.get(idx) {
-                    let id = tab.id.clone();
-                    if id != self.active_tab_id {
-                        self.activate_tab(id.clone());
-                        return Handled::Event(BottomPanelEvent::TabActivated(id));
-                    }
-                }
-                return Handled::Consumed;
-            }
-        }
-        Handled::Consumed
+    /// Set the panel's id.
+    #[must_use]
+    pub fn with_id(mut self, id: WidgetId) -> Self {
+        self.id = id;
+        self
     }
 
-    /// Resolve a mouse click at `(x, y)` in viewport coordinates.
-    ///
-    /// Applies any resulting state change (tab activation, close, maximise
-    /// toggle) to the controller and returns the event for the app. Returns
-    /// `None` when the click is outside the tab strip or on dead space.
-    #[deprecated(
-        since = "0.9.0",
-        note = "use `handle_click_event`, which returns `Handled<BottomPanelEvent>` and distinguishes dead-space clicks (`Handled::Consumed`) from clicks outside the panel (`Handled::Ignored`)"
-    )]
-    pub fn handle_click(&mut self, x: f32, y: f32) -> Option<BottomPanelEvent> {
-        self.handle_click_event(x, y).into_event()
+    /// Set whether the panel is maximised.
+    #[must_use]
+    pub fn with_maximised(mut self, maximised: bool) -> Self {
+        self.maximised = maximised;
+        self
     }
 
-    // ── Helpers ────────────────────────────────────────────────────
-
-    /// Build the [`TabBar`] primitive from current state.
-    fn build_tab_bar(&self) -> TabBar {
+    /// The [`TabBar`] child this panel paints, scrolled to `scroll_offset`.
+    pub fn tab_bar(&self, scroll_offset: usize) -> TabBar {
         let tabs: Vec<TabItem> = self
             .tabs
             .iter()
@@ -451,9 +301,8 @@ impl BottomPanelController {
                     is_active: t.id == self.active_tab_id,
                     is_dirty: false,
                     is_preview: false,
-                    // Propagate per-tab closability so rasterisers can suppress
-                    // the × glyph and close-button hit region for non-closable
-                    // tabs even when `show_tab_close` is set on the bar.
+                    // Per-tab closability suppresses the × glyph and its
+                    // hit region even when `show_tab_close` is set.
                     is_closable: t.closable,
                 }
             })
@@ -464,22 +313,311 @@ impl BottomPanelController {
         let right_segments = vec![TabBarSegment {
             text: max_text.to_string(),
             width_cells: 3,
-            id: Some(WidgetId::new("bp:maximise")),
+            id: Some(WidgetId::new(BOTTOM_PANEL_MAXIMISE_ID)),
             is_active: self.maximised,
         }];
 
         TabBar {
-            id: WidgetId::new("bottom-panel:tabs"),
+            id: self.id,
             tabs,
-            scroll_offset: self.tab_scroll_offset,
+            scroll_offset,
             right_segments,
             active_accent: None,
-            // show_tab_close drives close-button rendering for ALL tabs;
-            // the per-tab `closable` flag gates the close_width in our
-            // measurement function so non-closable tabs get no close region.
+            // `show_tab_close` drives close-button rendering for every tab;
+            // each tab's own `is_closable` then narrows it.
             show_tab_close: self.tabs.iter().any(|t| t.closable),
             compact: true,
+            ..Default::default()
         }
+    }
+
+    /// The intent a tab-bar event on this panel's strip stands for.
+    fn map_tab_event(&self, event: TabBarEvent) -> Handled<BottomPanelEvent> {
+        match event {
+            TabBarEvent::TabActivated { index } => match self.tabs.get(index) {
+                Some(tab) if tab.id != self.active_tab_id => {
+                    Handled::Event(BottomPanelEvent::TabActivated(tab.id.clone()))
+                }
+                _ => Handled::Consumed,
+            },
+            TabBarEvent::TabClosed { index } => match self.tabs.get(index) {
+                Some(tab) if tab.closable => {
+                    Handled::Event(BottomPanelEvent::TabClosed(tab.id.clone()))
+                }
+                _ => Handled::Consumed,
+            },
+            TabBarEvent::ButtonClicked { id } if id.as_str() == BOTTOM_PANEL_MAXIMISE_ID => {
+                Handled::Event(BottomPanelEvent::MaximiseToggled)
+            }
+            _ => Handled::Consumed,
+        }
+    }
+}
+
+/// [`Primitive::Layout`] for [`BottomPanel`]: the strip and content split
+/// and the [`TabBar`] child laid out on the strip.
+///
+/// `#[non_exhaustive]`: produced by [`Primitive::layout`], never built by
+/// a consumer.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BottomPanelPrimitiveLayout {
+    /// The rect the panel was laid out into.
+    pub area: Rect,
+    /// The tab strip, flush with the top of [`Self::area`].
+    pub tab_strip_bounds: Rect,
+    /// Everything below the strip, where the active tab's content goes.
+    pub content_bounds: Rect,
+    /// The offset that keeps the active tab visible under this frame's
+    /// measurements.
+    pub scroll_offset: usize,
+    /// The child strip, scrolled to [`Self::scroll_offset`].
+    pub bar: TabBar,
+    /// The child strip's own layout.
+    pub tabs: TabBarPrimitiveLayout,
+}
+
+impl A11yPrimitive for BottomPanel {
+    fn a11y_info(&self) -> A11yInfo {
+        self.tab_bar(0).a11y_info()
+    }
+
+    fn a11y_children(&self) -> Vec<A11yChild> {
+        self.tab_bar(0).a11y_children()
+    }
+}
+
+impl Primitive for BottomPanel {
+    type Layout = BottomPanelPrimitiveLayout;
+    type Event = BottomPanelEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// Splits the strip off the top of `rect` — [`crate::Style::tab_height`]
+    /// tall (or the chrome line height, when taller) on a pixel backend,
+    /// one row on a cell grid — and lays the [`TabBar`] child out on it,
+    /// a second time at the corrected offset when the active tab would
+    /// otherwise be scrolled out of view.
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> Self::Layout {
+        let lh = ctx.chrome_line_height();
+        let strip_h = if lh > 1.0 {
+            lh.max(ctx.style().tab_height)
+        } else {
+            lh
+        };
+        let tab_strip_bounds = Rect::new(rect.x, rect.y, rect.width, strip_h);
+        let content_bounds = Rect::new(
+            rect.x,
+            rect.y + strip_h,
+            rect.width,
+            (rect.height - strip_h).max(0.0),
+        );
+        let mut scroll_offset = 0;
+        let mut bar = self.tab_bar(scroll_offset);
+        let mut tabs = Primitive::layout(&bar, ctx, tab_strip_bounds);
+        if tabs.corrected_scroll_offset != scroll_offset {
+            scroll_offset = tabs.corrected_scroll_offset;
+            bar = self.tab_bar(scroll_offset);
+            tabs = Primitive::layout(&bar, ctx, tab_strip_bounds);
+        }
+        BottomPanelPrimitiveLayout {
+            area: rect,
+            tab_strip_bounds,
+            content_bounds,
+            scroll_offset,
+            bar,
+            tabs,
+        }
+    }
+
+    /// The strip, through the [`TabBar`] child's own paint.
+    fn paint(&self, layout: &Self::Layout, surface: &mut dyn PaintSurface, env: &PaintEnv) {
+        Primitive::paint(&layout.bar, &layout.tabs, surface, env);
+    }
+
+    /// The strip, through the [`TabBar`] child's own cell paint.
+    #[cfg(feature = "tui")]
+    fn paint_cells(&self, layout: &Self::Layout, cells: &mut dyn CellSurface, env: &PaintEnv) {
+        Primitive::paint_cells(&layout.bar, &layout.tabs, cells, env);
+    }
+}
+
+/// [`Interactive::State`] for [`BottomPanel`]: the [`TabBar`] child's own
+/// state (its keyboard-focused tab).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BottomPanelState {
+    /// The tab strip's interaction state.
+    pub tab_bar: TabBarState,
+}
+
+impl WidgetAction for BottomPanelEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::BottomPanel(id, self)
+    }
+}
+
+impl Interactive for BottomPanel {
+    type State = BottomPanelState;
+    type Action = BottomPanelEvent;
+
+    /// The [`TabBar`] child's own focus.
+    fn focus(&self) -> FocusSpec {
+        Interactive::focus(&self.tab_bar(0))
+    }
+
+    /// The strip's tabs, close buttons and maximise toggle; the strip
+    /// shares the panel's origin.
+    fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, SubTarget)> {
+        tab_bar_sub_regions(&layout.tabs.layout)
+    }
+
+    /// Routes strip gestures and tab keys through the [`TabBar`] child:
+    /// activating another tab, closing a closable one, or toggling
+    /// maximised. A press on the strip's dead space is consumed; one on
+    /// the content area is the host's.
+    fn handle(
+        &self,
+        state: &mut BottomPanelState,
+        event: &RoutedEvent,
+        layout: &Self::Layout,
+        cx: &mut EventCx,
+    ) -> Handled<BottomPanelEvent> {
+        let strip_press = match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(_) | PointerKind::DoubleClick(_),
+                local,
+                ..
+            } => {
+                let strip = layout.tab_strip_bounds;
+                if local.x < 0.0
+                    || local.y < 0.0
+                    || local.x >= strip.width
+                    || local.y >= strip.height
+                {
+                    return Handled::Ignored;
+                }
+                true
+            }
+            _ => false,
+        };
+        // The child shares this panel's id, so it runs against the same
+        // `cx`.
+        match Interactive::handle(&layout.bar, &mut state.tab_bar, event, &layout.tabs, cx) {
+            Handled::Event(tab_event) => self.map_tab_event(tab_event),
+            Handled::Consumed => Handled::Consumed,
+            Handled::Ignored if strip_press => Handled::Consumed,
+            Handled::Ignored => Handled::Ignored,
+        }
+    }
+}
+
+// ── Owning the panel ──────────────────────────────────────────────────────────
+
+impl BottomPanel {
+    /// The panel a [`BottomPanelConfig`] describes: its tabs' strip data,
+    /// its active tab and whether it starts maximised. The tabs' content
+    /// stays with the config's [`BottomPanelTab`]s.
+    ///
+    /// If `config.active_tab_id` names no tab in `config.tabs`, the first
+    /// tab is active instead (or none, with an empty id, when there are no
+    /// tabs).
+    pub fn from_config(config: &BottomPanelConfig) -> Self {
+        let active_tab_id = if config.tabs.iter().any(|t| t.id == config.active_tab_id) {
+            config.active_tab_id.clone()
+        } else {
+            config
+                .tabs
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_default()
+        };
+        Self::new(
+            config
+                .tabs
+                .iter()
+                .map(|t| {
+                    BottomPanelItem::new(t.id.clone(), t.label.clone())
+                        .with_closable(t.closable)
+                        .with_badge(t.badge.clone())
+                })
+                .collect(),
+            active_tab_id,
+        )
+        .with_maximised(config.maximised)
+    }
+
+    /// Toggle between docked and maximised mode.
+    pub fn toggle_maximised(&mut self) {
+        self.maximised = !self.maximised;
+    }
+
+    /// Make `id` the active tab.
+    pub fn activate_tab(&mut self, id: impl Into<String>) {
+        self.active_tab_id = id.into();
+    }
+
+    /// Remove the tab with the given `id`. If it was the active tab, the
+    /// first remaining tab becomes active; returns `false` when no tab
+    /// with that `id` exists.
+    pub fn close_tab(&mut self, id: impl Into<WidgetId>) -> bool {
+        let id = id.into();
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id.as_str()) else {
+            return false;
+        };
+        self.tabs.remove(idx);
+        if self.active_tab_id == id.as_str() {
+            self.active_tab_id = self.tabs.first().map(|t| t.id.clone()).unwrap_or_default();
+        }
+        true
+    }
+
+    /// Apply one intent [`Interactive::handle`] reported: activate or close
+    /// a tab, or toggle maximised. A resize is the shell's to apply.
+    pub fn apply(&mut self, event: &BottomPanelEvent) {
+        match event {
+            BottomPanelEvent::TabActivated(id) => self.activate_tab(id.clone()),
+            BottomPanelEvent::TabClosed(id) => {
+                self.close_tab(id.as_str());
+            }
+            BottomPanelEvent::MaximiseToggled => self.toggle_maximised(),
+            BottomPanelEvent::Resized(_) => {}
+        }
+    }
+
+    /// Resolve a left click at `position` (absolute) against `layout`, the
+    /// layout this panel was painted with, through the panel's own
+    /// [`Interactive::handle`].
+    ///
+    /// Returns [`Handled::Event`] with the intent for the host to
+    /// [`Self::apply`], [`Handled::Consumed`] when the click landed on the
+    /// strip's dead space (a non-closable tab's close region, or the
+    /// already-active tab's body), and [`Handled::Ignored`] when it landed
+    /// outside the strip — including beside it, since the strip spans only
+    /// the panel's own column.
+    pub fn click(
+        &self,
+        state: &mut BottomPanelState,
+        layout: &BottomPanelPrimitiveLayout,
+        position: Point,
+    ) -> Handled<BottomPanelEvent> {
+        if !layout.tab_strip_bounds.contains(position) {
+            return Handled::Ignored;
+        }
+        let routed = RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(position.x - layout.area.x, position.y - layout.area.y),
+            mods: Modifiers::default(),
+        };
+        let units = if layout.tab_strip_bounds.height > 1.0 {
+            Units::Pixels
+        } else {
+            Units::Cells
+        };
+        drive(self, self.id, state, &routed, layout, units).handled
     }
 }
 
@@ -518,14 +656,74 @@ mod tests {
         }
     }
 
+    // ── Host harness: a panel, its state and its last painted layout ─────────
+
+    /// What a host keeps for one panel: the descriptor, its interaction
+    /// state and the layout it last painted, which clicks resolve against.
+    struct Host {
+        panel: BottomPanel,
+        state: BottomPanelState,
+        last_layout: Option<BottomPanelPrimitiveLayout>,
+    }
+
+    impl Host {
+        fn new(config: BottomPanelConfig) -> Self {
+            Self {
+                panel: BottomPanel::from_config(&config),
+                state: BottomPanelState::default(),
+                last_layout: None,
+            }
+        }
+
+        fn build_tab_bar(&self) -> TabBar {
+            self.panel.tab_bar(0)
+        }
+
+        fn render(&mut self, backend: &mut dyn Backend, rect: Rect) -> BottomPanelPrimitiveLayout {
+            let layout = crate::DrawsPrimitives::draw_dyn(backend, rect, &self.panel, &())
+                .downcast_ref::<BottomPanelPrimitiveLayout>()
+                .cloned()
+                .expect("a bottom panel lays out as its own layout");
+            self.last_layout = Some(layout.clone());
+            layout
+        }
+
+        fn handle_click_event(&mut self, x: f32, y: f32) -> Handled<BottomPanelEvent> {
+            let Some(layout) = self.last_layout.as_ref() else {
+                return Handled::Ignored;
+            };
+            let outcome = self.panel.click(&mut self.state, layout, Point::new(x, y));
+            if let Handled::Event(event) = &outcome {
+                self.panel.apply(event);
+            }
+            outcome
+        }
+
+        fn handle_click(&mut self, x: f32, y: f32) -> Option<BottomPanelEvent> {
+            self.handle_click_event(x, y).into_event()
+        }
+    }
+
+    impl std::ops::Deref for Host {
+        type Target = BottomPanel;
+        fn deref(&self) -> &BottomPanel {
+            &self.panel
+        }
+    }
+
+    impl std::ops::DerefMut for Host {
+        fn deref_mut(&mut self) -> &mut BottomPanel {
+            &mut self.panel
+        }
+    }
+
     // ── Layout pre-loading helper ─────────────────────────────────────────────
 
-    /// Prime a controller's hit map + strip bounds so handle_click works
+    /// Prime a host's strip layout + bounds so handle_click works
     /// without a real backend render. Measurement: each tab = 6 cells total
-    /// (4 label + 2 padding/close), maximise segment = 3 cells. Converted to
-    /// `TabBarHits` exactly as a backend's `draw_tab_bar` would return them.
-    fn prime_layout(ctrl: &mut BottomPanelController, strip_x: f32, strip_y: f32, bar_w: f32) {
-        use crate::backend::tab_bar_hits_from_layout;
+    /// (4 label + 2 padding/close), maximise segment = 3 cells — the same
+    /// strip-relative `TabBarLayout` a painted `TabBar` primitive resolves.
+    fn prime_layout(ctrl: &mut Host, strip_x: f32, strip_y: f32, bar_w: f32) {
         use crate::primitives::tab_bar::{SegmentMeasure, TabMeasure};
 
         let tab_bar = ctrl.build_tab_bar();
@@ -543,37 +741,31 @@ mod tests {
             },
             |_| SegmentMeasure::new(3.0),
         );
-        // Mirror the backends: `TabBarHits` are returned in target-surface
-        // (absolute) coordinates, i.e. offset by the strip's x origin.
-        let mut hits = tab_bar_hits_from_layout(&layout, &tab_bar);
-        let ox = strip_x as f64;
-        for sp in &mut hits.slot_positions {
-            if *sp != (0.0, 0.0) {
-                sp.0 += ox;
-                sp.1 += ox;
-            }
-        }
-        for cb in hits.close_bounds.iter_mut().flatten() {
-            cb.0 += ox;
-            cb.1 += ox;
-        }
-        for rb in &mut hits.right_segment_bounds {
-            rb.0 += ox;
-            rb.1 += ox;
-        }
-        ctrl.last_hits = Some(hits);
-        ctrl.last_strip_bounds = Some(Rect::new(strip_x, strip_y, bar_w, 1.0));
+        let strip = Rect::new(strip_x, strip_y, bar_w, 1.0);
+        ctrl.last_layout = Some(BottomPanelPrimitiveLayout {
+            area: strip,
+            tab_strip_bounds: strip,
+            content_bounds: Rect::new(strip_x, strip_y + 1.0, bar_w, 0.0),
+            scroll_offset: 0,
+            bar: tab_bar,
+            tabs: TabBarPrimitiveLayout {
+                area: strip,
+                nerd_fonts_enabled: false,
+                layout,
+                corrected_scroll_offset: 0,
+            },
+        });
     }
 
     // ── Construction ─────────────────────────────────────────────────────────
 
     #[test]
-    fn new_controller_reflects_initial_state() {
+    fn from_config_reflects_initial_state() {
         let cfg = make_config(vec![tab("t0", "TERM", false)], "t0");
-        let ctrl = BottomPanelController::new(cfg);
+        let ctrl = Host::new(cfg);
         assert_eq!(ctrl.active_tab_id, "t0");
         assert!(!ctrl.maximised);
-        assert_eq!(ctrl.tabs().len(), 1);
+        assert_eq!(ctrl.tabs.len(), 1);
     }
 
     // ── Toggle maximised ─────────────────────────────────────────────────────
@@ -581,7 +773,7 @@ mod tests {
     #[test]
     fn toggle_maximised_flips_state_twice() {
         let cfg = make_config(vec![], "");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         ctrl.toggle_maximised();
         assert!(ctrl.maximised);
         ctrl.toggle_maximised();
@@ -591,13 +783,11 @@ mod tests {
     // ── Activate tab ─────────────────────────────────────────────────────────
 
     #[test]
-    fn activate_tab_changes_active_and_resets_scroll() {
+    fn activate_tab_changes_active() {
         let cfg = make_config(vec![tab("t0", "A", false), tab("t1", "B", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
-        ctrl.tab_scroll_offset = 2; // dirty state
-        ctrl.activate_tab("t1".to_string());
+        let mut ctrl = Host::new(cfg);
+        ctrl.activate_tab("t1");
         assert_eq!(ctrl.active_tab_id, "t1");
-        assert_eq!(ctrl.tab_scroll_offset, 0);
     }
 
     // ── Close tab ─────────────────────────────────────────────────────────────
@@ -612,63 +802,60 @@ mod tests {
             ],
             "t0",
         );
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         let removed = ctrl.close_tab("t0");
         assert!(removed);
-        assert_eq!(ctrl.tabs().len(), 2);
+        assert_eq!(ctrl.tabs.len(), 2);
         assert_eq!(ctrl.active_tab_id, "t1"); // fallback to first
     }
 
     #[test]
     fn close_inactive_tab_preserves_active() {
         let cfg = make_config(vec![tab("t0", "A", false), tab("t1", "B", true)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         ctrl.close_tab("t1");
         assert_eq!(ctrl.active_tab_id, "t0"); // not changed
-        assert_eq!(ctrl.tabs().len(), 1);
+        assert_eq!(ctrl.tabs.len(), 1);
     }
 
     #[test]
     fn close_unknown_tab_returns_false() {
         let cfg = make_config(vec![tab("t0", "A", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         assert!(!ctrl.close_tab("no-such-id"));
     }
 
     #[test]
     fn close_tab_also_accepts_a_widget_id_directly() {
         let cfg = make_config(vec![tab("t0", "A", true), tab("t1", "B", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         assert!(ctrl.close_tab(WidgetId::new("t0")));
-        assert_eq!(ctrl.tabs().len(), 1);
+        assert_eq!(ctrl.tabs.len(), 1);
     }
 
     // ── handle_click: no layout primed ────────────────────────────────────────
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn handle_click_without_render_returns_none() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         assert!(ctrl.handle_click(0.0, 0.0).is_none());
     }
 
     // ── handle_click: outside strip ──────────────────────────────────────────
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn handle_click_above_strip_is_none() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 10.0, 80.0);
         assert!(ctrl.handle_click(5.0, 5.0).is_none()); // y=5 < strip.y=10
     }
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn handle_click_below_strip_is_none() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 10.0, 80.0);
         assert!(ctrl.handle_click(5.0, 12.0).is_none()); // y=12 >= strip.y+h=11
     }
@@ -676,14 +863,13 @@ mod tests {
     // ── handle_click: tab body ────────────────────────────────────────────────
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn click_on_inactive_tab_emits_tab_activated() {
         // t0 = [0..6], t1 = [6..12], maximise = [77..80]
         let cfg = make_config(
             vec![tab("t0", "AAAA", false), tab("t1", "BBBB", false)],
             "t0",
         );
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let ev = ctrl.handle_click(9.0, 0.5); // x=9 → local=9 → tab1
         assert_eq!(ev, Some(BottomPanelEvent::TabActivated("t1".to_string())));
@@ -691,10 +877,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn click_on_already_active_tab_returns_none() {
         let cfg = make_config(vec![tab("t0", "AAAA", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let ev = ctrl.handle_click(2.0, 0.5); // x=2 → tab0 (already active)
         assert_eq!(ev, None);
@@ -703,23 +888,21 @@ mod tests {
     // ── handle_click: close button ────────────────────────────────────────────
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn click_on_close_button_emits_tab_closed_and_removes_tab() {
         // tab0 closable: total=6, close=2 → close region [4..6]
         let cfg = make_config(vec![tab("t0", "AAAA", true)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let ev = ctrl.handle_click(5.0, 0.5); // x=5 → close region of tab0
         assert_eq!(ev, Some(BottomPanelEvent::TabClosed("t0".to_string())));
-        assert_eq!(ctrl.tabs().len(), 0);
+        assert_eq!(ctrl.tabs.len(), 0);
     }
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn click_on_non_closable_tab_close_area_returns_none() {
         // tab0 NOT closable but measurement still gives it 6 cells total/0 close
         let cfg = make_config(vec![tab("t0", "AAAA", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         // With close_width=0, there is no TabBarHit::TabClose for tab0
         // so clicking anywhere in [0..6] → Tab(0) → already active → None
@@ -730,7 +913,6 @@ mod tests {
     // ── handle_click: non-zero strip origin (panel docked in main column) ─────
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn click_switches_and_closes_when_strip_offset_from_origin() {
         // Regression: the bottom panel docks in the main column, so the strip's
         // x origin is non-zero. Hits are in absolute coords, so clicks must be
@@ -740,7 +922,7 @@ mod tests {
             vec![tab("t0", "AAAA", true), tab("t1", "BBBB", false)],
             "t0",
         );
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 20.0, 0.0, 100.0);
 
         // Click body of the inactive tab t1 → activates it.
@@ -752,17 +934,16 @@ mod tests {
         prime_layout(&mut ctrl, 20.0, 0.0, 100.0);
         let ev = ctrl.handle_click(25.0, 0.5);
         assert_eq!(ev, Some(BottomPanelEvent::TabClosed("t0".to_string())));
-        assert_eq!(ctrl.tabs().len(), 1);
+        assert_eq!(ctrl.tabs.len(), 1);
     }
 
     // ── handle_click: maximise button ────────────────────────────────────────
 
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn click_on_maximise_toggles_and_emits_event() {
         // Maximise segment at [77..80] in 80-cell bar
         let cfg = make_config(vec![tab("t0", "AAAA", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let ev = ctrl.handle_click(78.0, 0.5);
         assert_eq!(ev, Some(BottomPanelEvent::MaximiseToggled));
@@ -779,7 +960,7 @@ mod tests {
     #[test]
     fn build_tab_bar_shows_caret_when_docked() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let ctrl = BottomPanelController::new(cfg);
+        let ctrl = Host::new(cfg);
         let bar = ctrl.build_tab_bar();
         assert_eq!(bar.right_segments[0].text, " ^ ");
     }
@@ -787,7 +968,7 @@ mod tests {
     #[test]
     fn build_tab_bar_shows_down_arrow_when_maximised() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         ctrl.maximised = true;
         let bar = ctrl.build_tab_bar();
         assert_eq!(bar.right_segments[0].text, " v ");
@@ -804,7 +985,7 @@ mod tests {
             vec![tab("t0", "TERM", false), tab("t1", "LOGS", true)],
             "t0",
         );
-        let ctrl = BottomPanelController::new(cfg);
+        let ctrl = Host::new(cfg);
         let bar = ctrl.build_tab_bar();
         assert!(
             !bar.tabs[0].is_closable,
@@ -820,7 +1001,6 @@ mod tests {
     /// (which has no close bounds) falls through to tab-body click → returns None
     /// (already active). A closable tab's close region still emits TabClosed.
     #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
     fn mixed_closable_tabs_only_closable_tab_emits_close_event() {
         // t0: non-closable (close_w=0 → no close bounds)
         // t1: closable (close_w=2 → close region [10..12] in strip [0..80])
@@ -829,7 +1009,7 @@ mod tests {
             vec![tab("t0", "AAAA", false), tab("t1", "BBBB", true)],
             "t0",
         );
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
 
         // Click anywhere in t0's region — body click on already-active tab → None.
@@ -848,7 +1028,7 @@ mod tests {
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let ev = ctrl.handle_click(11.0, 0.5); // x=11 → close region of t1 [10..12]
         assert_eq!(ev, Some(BottomPanelEvent::TabClosed("t1".to_string())));
-        assert_eq!(ctrl.tabs().len(), 1, "t1 removed; only t0 remains");
+        assert_eq!(ctrl.tabs.len(), 1, "t1 removed; only t0 remains");
     }
 
     // ── active_tab_id fallback ────────────────────────────────────────────────
@@ -861,7 +1041,7 @@ mod tests {
             vec![tab("t0", "A", false), tab("t1", "B", false)],
             "no-such-id",
         );
-        let ctrl = BottomPanelController::new(cfg);
+        let ctrl = Host::new(cfg);
         assert_eq!(ctrl.active_tab_id, "t0", "should fall back to first tab");
     }
 
@@ -870,7 +1050,7 @@ mod tests {
     #[test]
     fn new_uses_empty_string_when_no_tabs_and_unknown_id() {
         let cfg = make_config(vec![], "no-such-id");
-        let ctrl = BottomPanelController::new(cfg);
+        let ctrl = Host::new(cfg);
         assert_eq!(ctrl.active_tab_id, "", "no tabs → empty active_tab_id");
     }
 
@@ -895,7 +1075,7 @@ mod tests {
     /// line height.
     #[test]
     fn render_tab_strip_height_uses_style_tab_height_on_gui() {
-        let mut ctrl = BottomPanelController::new(make_config(vec![tab("t0", "A", false)], "t0"));
+        let mut ctrl = Host::new(make_config(vec![tab("t0", "A", false)], "t0"));
         let mut backend = gui_backend();
         let layout = ctrl.render(&mut backend, Rect::new(0.0, 0.0, 800.0, 300.0));
         assert_eq!(layout.tab_strip_bounds.height, 35.0);
@@ -905,7 +1085,7 @@ mod tests {
     /// row height.
     #[test]
     fn render_tab_strip_height_follows_a_set_style_override() {
-        let mut ctrl = BottomPanelController::new(make_config(vec![tab("t0", "A", false)], "t0"));
+        let mut ctrl = Host::new(make_config(vec![tab("t0", "A", false)], "t0"));
         let mut backend = gui_backend();
         backend.set_style(crate::Style::default().with_tab_height(50.0));
         let layout = ctrl.render(&mut backend, Rect::new(0.0, 0.0, 800.0, 300.0));
@@ -915,18 +1095,95 @@ mod tests {
     /// On a cell grid (TUI), the row stays exactly one line tall.
     #[test]
     fn render_tab_strip_height_ignores_style_tab_height_on_a_cell_grid() {
-        let mut ctrl = BottomPanelController::new(make_config(vec![tab("t0", "A", false)], "t0"));
+        let mut ctrl = Host::new(make_config(vec![tab("t0", "A", false)], "t0"));
         let mut backend = crate::testing::RecordingBackend::new();
         backend.set_style(crate::Style::default().with_tab_height(50.0));
         let layout = ctrl.render(&mut backend, Rect::new(0.0, 0.0, 80.0, 24.0));
         assert_eq!(layout.tab_strip_bounds.height, 1.0);
     }
 
+    /// A real paint returns the strip-relative layout the painted
+    /// `TabBar` primitive resolved, so a click on tab 1's own close glyph
+    /// closes *that* tab even when the panel is docked away from the
+    /// viewport origin.
+    #[test]
+    fn a_close_glyph_click_after_a_real_render_closes_that_tab() {
+        let mut ctrl = Host::new(make_config(
+            vec![
+                tab("t0", "TERMINAL", true),
+                tab("t1", "OUTPUT", true),
+                tab("t2", "PROBLEMS", true),
+            ],
+            "t0",
+        ));
+        let mut backend = crate::testing::RecordingBackend::new();
+        let strip = ctrl
+            .render(&mut backend, Rect::new(5.0, 18.0, 60.0, 6.0))
+            .tab_strip_bounds;
+
+        let (cx, cy) = ctrl
+            .last_layout
+            .as_ref()
+            .expect("render cached a layout")
+            .tabs
+            .layout
+            .tab_close_center(1)
+            .expect("tab 1 painted a close glyph");
+
+        assert_eq!(
+            ctrl.handle_click_event(strip.x + cx, strip.y + cy),
+            Handled::Event(BottomPanelEvent::TabClosed("t1".to_string()))
+        );
+        assert_eq!(
+            ctrl.tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t0", "t2"]
+        );
+    }
+
+    /// Same real-paint path on a tab body: the click activates that tab.
+    #[test]
+    fn a_tab_body_click_after_a_real_render_activates_that_tab() {
+        let mut ctrl = Host::new(make_config(
+            vec![
+                tab("t0", "TERMINAL", true),
+                tab("t1", "OUTPUT", true),
+                tab("t2", "PROBLEMS", true),
+            ],
+            "t0",
+        ));
+        let mut backend = crate::testing::RecordingBackend::new();
+        let strip = ctrl
+            .render(&mut backend, Rect::new(5.0, 18.0, 60.0, 6.0))
+            .tab_strip_bounds;
+
+        let (body_x, body_y) = {
+            let layout = &ctrl
+                .last_layout
+                .as_ref()
+                .expect("render cached a layout")
+                .tabs
+                .layout;
+            let bounds = layout
+                .visible_tabs
+                .iter()
+                .find(|vt| vt.tab_idx == 2)
+                .expect("tab 2 is visible")
+                .bounds;
+            (bounds.x + 0.5, bounds.y + bounds.height / 2.0)
+        };
+
+        assert_eq!(
+            ctrl.handle_click_event(strip.x + body_x, strip.y + body_y),
+            Handled::Event(BottomPanelEvent::TabActivated("t2".to_string()))
+        );
+        assert_eq!(ctrl.active_tab_id, "t2");
+    }
+
     /// Golden shape for every [`BottomPanelEvent`] variant's [`Serialize`]
     /// impl — pins the externally-tagged, one-entry-map JSON a binding's
     /// own `on_bottom_panel_event` dict/JSON payload must keep matching
     /// byte-for-byte, the same pinning `app_shell`'s own golden test gives
-    /// [`crate::compose::app_shell::AppShellEvent`].
+    /// [`crate::compose::app_shell::ShellEvent`].
     #[test]
     fn bottom_panel_event_serializes_to_the_externally_tagged_dict_shape() {
         let cases = [
@@ -958,14 +1215,14 @@ mod tests {
     #[test]
     fn handle_click_event_without_render_is_ignored() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         assert_eq!(ctrl.handle_click_event(0.0, 0.0), Handled::Ignored);
     }
 
     #[test]
     fn handle_click_event_outside_strip_is_ignored() {
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 10.0, 80.0);
         assert_eq!(ctrl.handle_click_event(5.0, 5.0), Handled::Ignored); // above strip
         assert_eq!(ctrl.handle_click_event(5.0, 12.0), Handled::Ignored); // below strip
@@ -973,11 +1230,11 @@ mod tests {
 
     #[test]
     fn handle_click_event_outside_strip_horizontally_is_ignored() {
-        // Strip starts at x=20 (docked under the main column, as `AppShell`
+        // Strip starts at x=20 (docked under the main column, as `ShellView`
         // does), so a click at the strip's `y` but left or right of its `x`
         // range (the activity bar / sidebar columns) must not be claimed.
         let cfg = make_config(vec![tab("t0", "T", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 20.0, 0.0, 40.0);
         assert_eq!(ctrl.handle_click_event(5.0, 0.5), Handled::Ignored); // left of strip
         assert_eq!(ctrl.handle_click_event(70.0, 0.5), Handled::Ignored); // right of strip
@@ -989,7 +1246,7 @@ mod tests {
             vec![tab("t0", "AAAA", false), tab("t1", "BBBB", false)],
             "t0",
         );
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let outcome = ctrl.handle_click_event(9.0, 0.5); // x=9 → tab1
         assert_eq!(
@@ -1001,7 +1258,7 @@ mod tests {
     #[test]
     fn handle_click_event_on_already_active_tab_is_consumed() {
         let cfg = make_config(vec![tab("t0", "AAAA", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         // Inside the panel's tab strip, but dead space — the already-active
         // tab's own body — so this is `Consumed`, not `Ignored`.
@@ -1011,7 +1268,7 @@ mod tests {
     #[test]
     fn handle_click_event_on_non_closable_close_area_is_consumed() {
         let cfg = make_config(vec![tab("t0", "AAAA", false)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         assert_eq!(ctrl.handle_click_event(5.0, 0.5), Handled::Consumed);
     }
@@ -1019,30 +1276,13 @@ mod tests {
     #[test]
     fn handle_click_event_on_close_button_is_event() {
         let cfg = make_config(vec![tab("t0", "AAAA", true)], "t0");
-        let mut ctrl = BottomPanelController::new(cfg);
+        let mut ctrl = Host::new(cfg);
         prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
         let outcome = ctrl.handle_click_event(5.0, 0.5); // close region of tab0
         assert_eq!(
             outcome,
             Handled::Event(BottomPanelEvent::TabClosed("t0".to_string()))
         );
-        assert_eq!(ctrl.tabs().len(), 0);
-    }
-
-    #[test]
-    #[allow(deprecated)] // exercises the `handle_click` shim directly.
-    fn deprecated_handle_click_still_adapts_to_option() {
-        let cfg = make_config(
-            vec![tab("t0", "AAAA", false), tab("t1", "BBBB", false)],
-            "t0",
-        );
-        let mut ctrl = BottomPanelController::new(cfg);
-        prime_layout(&mut ctrl, 0.0, 0.0, 80.0);
-        assert_eq!(
-            ctrl.handle_click(9.0, 0.5),
-            Some(BottomPanelEvent::TabActivated("t1".to_string()))
-        );
-        assert_eq!(ctrl.handle_click(9.0, 0.5), None); // already active now — consumed, no event
-        assert_eq!(ctrl.handle_click(5.0, 5.0), None); // ignored, outside strip
+        assert_eq!(ctrl.tabs.len(), 0);
     }
 }

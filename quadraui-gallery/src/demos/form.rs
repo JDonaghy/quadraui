@@ -4,25 +4,56 @@
 //! Four variants cover the `Form` primitive's range: every `FieldKind`
 //! laid out statically, a small interactive search/replace panel
 //! (toggle group, button row, an embedded toolbar field, and
-//! [`FocusRing`]-driven Tab/Shift+Tab cycling), a 20-field settings panel
-//! long enough to need [`FormController`]'s built-in scrollbar, and a
+//! [`FocusTree`]-driven Tab/Shift+Tab cycling), a 20-field settings panel
+//! long enough to need [`ScrolledForm`]'s scrollbar, and a
 //! label-placement reference sheet exercising `label_position` /
 //! `label_align` / `label_width` (an aligned `Left` label column shared by
 //! two fields, plus `Top`, `Inline` and `Hidden` variants on the rest).
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Backend, BackendCaps, ButtonRowItem, CalendarDate, Color, DatePicker, FieldKind, FocusRing,
-    Form, FormController, FormControllerAction, FormEvent, FormField, FormHit, Handled,
-    InteractionState, Key, LabelAlign, LabelPosition, MouseButton, NamedKey, Reaction, Rect,
-    StatusBar, StatusBarSegment, StyledText, ToggleGroupItem, Toolbar, ToolbarButton, UiEvent,
-    WidgetId,
+    Backend, BackendCaps, ButtonRowItem, CalendarDate, Color, DatePicker, FieldKind, FocusTree,
+    Form, FormEvent, FormField, FormHit, FormState, Handled, Key, LabelAlign, LabelPosition,
+    MouseButton, NamedKey, Reaction, Rect, ScrolledForm, StatusBar, StatusBarSegment, Style,
+    StyledText, ToggleGroupItem, Toolbar, ToolbarButton, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("form.rs");
 
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
+
 // gallery:begin
+/// Builds a [`FocusTree`] whose tab order is a fixed list of ids, each
+/// addressing the whole field (no `SubTarget`, no real on-screen rect —
+/// this demo drives Tab/Shift+Tab itself rather than through the
+/// runner's `AppLogic::extra_tab_stops`), already landed on the first
+/// stop so the panel opens with a visible focus target.
+fn focus_ring(ids: &[&str]) -> FocusTree {
+    let mut tree = FocusTree::new();
+    let stops: Vec<(WidgetId, Rect)> = ids
+        .iter()
+        .map(|id| (WidgetId::new(*id), Rect::new(0.0, 0.0, 0.0, 0.0)))
+        .collect();
+    tree.sync_tab_order(&stops);
+    tree.focus_next();
+    tree
+}
+
 /// Variant 1 ("Search & replace") state: a mini find/replace panel.
 struct SearchReplaceState {
     search_query: String,
@@ -30,7 +61,7 @@ struct SearchReplaceState {
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
-    focus: FocusRing,
+    focus: FocusTree,
     last_action: String,
 }
 
@@ -42,7 +73,7 @@ impl SearchReplaceState {
             case_sensitive: true,
             whole_word: false,
             regex: false,
-            focus: FocusRing::new(vec!["search", "toggles", "replace", "buttons"]),
+            focus: focus_ring(&["search", "toggles", "replace", "buttons"]),
             last_action: "—".into(),
         }
     }
@@ -164,7 +195,7 @@ impl SearchReplaceState {
                     row_align: None,
                 },
             ],
-            focused_field: self.focus.current().cloned(),
+            focused_field: self.focus.focused_id().copied(),
             scroll_offset: 0,
             has_focus: true,
             label_position: Default::default(),
@@ -198,7 +229,10 @@ impl SearchReplaceState {
                 }
             }
             other => {
-                self.focus.set(id);
+                // Every id reaching here is one of this form's declared
+                // fields (the arms above cover every other id), so it is
+                // always present in `self.focus`'s tab order.
+                self.focus.set_focus(Some((*id, None)));
                 self.last_action = format!("focus → {other}");
             }
         }
@@ -206,9 +240,9 @@ impl SearchReplaceState {
 }
 
 /// Variant 2 ("Scrolling") state: 20 toggles, enough to overflow a
-/// typical gallery viewport and exercise `FormController`'s scrollbar.
+/// typical gallery viewport and exercise [`ScrolledForm`]'s scrollbar.
 struct ScrollState {
-    fc: FormController,
+    form_state: FormState,
     toggles: Vec<bool>,
     last_action: String,
 }
@@ -251,14 +285,8 @@ fn scroll_form_from_toggles(toggles: &[bool]) -> Form {
 impl ScrollState {
     fn new() -> Self {
         let toggles = vec![false; 20];
-        let mut fc = FormController::new("gallery:form:settings".to_string());
-        // Seed the form immediately so the very first render (before any
-        // `handle()` event reaches `FormController`) isn't blank —
-        // `FormController::render` reads back whatever `set_form` last
-        // stored, it never builds from scratch.
-        fc.set_form(scroll_form_from_toggles(&toggles));
         Self {
-            fc,
+            form_state: FormState::default(),
             toggles,
             last_action: "—".into(),
         }
@@ -266,6 +294,11 @@ impl ScrollState {
 
     fn build_form(&self) -> Form {
         scroll_form_from_toggles(&self.toggles)
+    }
+
+    /// Rows the settings form is scrolled by.
+    fn scroll_offset(&self) -> usize {
+        self.form_state.live_scroll_offset(&self.build_form())
     }
 }
 
@@ -684,12 +717,12 @@ impl FormDemo {
     }
 
     fn form_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0))
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -721,41 +754,49 @@ impl Demo for FormDemo {
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let form_rect = Self::form_rect(area, backend);
         match variant {
-            0 => backend.draw_form(area, &build_all_fields_form()),
+            0 => {
+                quadraui::DrawsPrimitives::draw_primitive(backend, area, &build_all_fields_form());
+            }
             1 => {
-                backend.draw_form(form_rect, &self.search_replace.build_form());
+                quadraui::DrawsPrimitives::draw_primitive(
+                    backend,
+                    form_rect,
+                    &self.search_replace.build_form(),
+                );
                 let bar = Self::status_bar(
                     &format!("last: {}", self.search_replace.last_action),
                     "click / Tab / Shift+Tab",
                 );
-                let _ = backend.draw_status_bar_interactive(
-                    Self::status_rect(area, backend),
-                    &bar,
-                    &InteractionState::new(),
-                );
+                let _ = backend.draw_dyn(Self::status_rect(area, backend), &bar, &());
             }
             2 => {
-                self.scroll.fc.render(backend, form_rect);
+                ScrolledForm::new(self.scroll.build_form()).draw(
+                    &self.scroll.form_state,
+                    backend,
+                    form_rect,
+                );
                 let bar = Self::status_bar(
                     &format!(
                         "scroll={} | {}",
-                        self.scroll.fc.scroll_offset(),
+                        self.scroll.scroll_offset(),
                         self.scroll.last_action
                     ),
                     "scroll / click / drag scrollbar",
                 );
-                let _ = backend.draw_status_bar_interactive(
-                    Self::status_rect(area, backend),
-                    &bar,
-                    &InteractionState::new(),
-                );
+                let _ = backend.draw_dyn(Self::status_rect(area, backend), &bar, &());
             }
             // `variants()` has exactly four entries, so this wildcard is
             // reached only by variant 3 ("Label placement") — `handle`'s
             // matching wildcard below is reached only by variant 2
             // ("Scrolling"); each comment names its own variant so the
             // two stay in sync.
-            _ => backend.draw_form(area, &build_label_placement_form()),
+            _ => {
+                quadraui::DrawsPrimitives::draw_primitive(
+                    backend,
+                    area,
+                    &build_label_placement_form(),
+                );
+            }
         }
     }
 
@@ -775,11 +816,15 @@ impl Demo for FormDemo {
                     ..
                 } => {
                     let form_rect = Self::form_rect(area, backend);
-                    let layout = backend.form_layout(form_rect, &self.search_replace.build_form());
+                    let layout = quadraui::DrawsPrimitives::layout_primitive(
+                        &*backend,
+                        form_rect,
+                        &self.search_replace.build_form(),
+                    )
+                    .layout;
                     // `FormLayout`'s hit regions are relative to
                     // `form_rect`'s own top-left corner, not the
-                    // surface origin (`compose::FormController::click_inner`
-                    // does the same subtraction) — `position` is an
+                    // surface origin — `position` is an
                     // absolute surface coordinate, which only happens to
                     // equal the local one when `form_rect` starts at
                     // `(0, 0)`, which it never does once this demo is
@@ -794,11 +839,11 @@ impl Demo for FormDemo {
                 }
                 UiEvent::KeyPressed { key, .. } => match key {
                     Key::Named(NamedKey::Tab) => {
-                        self.search_replace.focus.advance();
+                        self.search_replace.focus.focus_next();
                         Reaction::Redraw
                     }
                     Key::Named(NamedKey::BackTab) => {
-                        self.search_replace.focus.retreat();
+                        self.search_replace.focus.focus_prev();
                         Reaction::Redraw
                     }
                     _ => Reaction::Continue,
@@ -811,13 +856,10 @@ impl Demo for FormDemo {
             // wildcard is reached only by variant 3 ("Label placement");
             // each comment names its own variant so the two stay in sync.
             _ => {
-                self.scroll.fc.set_form(self.scroll.build_form());
-                self.scroll.fc.set_backend_info(backend.line_height());
                 let rect = Self::form_rect(area, backend);
-                match self.scroll.fc.handle_cached_event(event, rect) {
-                    Handled::Event(FormControllerAction::FormAction(
-                        FormEvent::ToggleChanged { id, value },
-                    )) => {
+                let form = ScrolledForm::new(self.scroll.build_form());
+                match form.handle_event(&mut self.scroll.form_state, event, backend, rect) {
+                    Handled::Event(FormEvent::ToggleChanged { id, value }) => {
                         if let Ok(idx) = id
                             .as_str()
                             .strip_prefix("toggle-")
@@ -831,13 +873,11 @@ impl Demo for FormDemo {
                         self.scroll.last_action = format!("{} = {value}", id.as_str());
                         Reaction::Redraw
                     }
-                    Handled::Event(FormControllerAction::FormAction(other)) => {
+                    Handled::Event(other) => {
                         self.scroll.last_action = format!("{other:?}");
                         Reaction::Redraw
                     }
-                    Handled::Event(FormControllerAction::ScrollChanged) | Handled::Consumed => {
-                        Reaction::Redraw
-                    }
+                    Handled::Consumed => Reaction::Redraw,
                     Handled::Ignored => Reaction::Continue,
                 }
             }
@@ -856,7 +896,7 @@ impl Demo for FormDemo {
                 "last_action": self.search_replace.last_action,
             }),
             2 => serde_json::json!({
-                "scroll_offset": self.scroll.fc.scroll_offset(),
+                "scroll_offset": self.scroll.scroll_offset(),
                 "toggles_on": self.scroll.toggles.iter().filter(|&&v| v).count(),
                 "last_action": self.scroll.last_action,
             }),
@@ -887,7 +927,7 @@ mod tests {
     fn search_replace_click_on_a_field_id_moves_focus() {
         let mut state = SearchReplaceState::new();
         state.click(&WidgetId::new("replace"));
-        assert_eq!(state.focus.current(), Some(&WidgetId::new("replace")));
+        assert_eq!(state.focus.focused_id(), Some(&WidgetId::new("replace")));
     }
 
     #[test]

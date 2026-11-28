@@ -6,10 +6,11 @@
 //! positioning, line wrap on Enter, scroll auto-clamp, placeholder rendering,
 //! Shift+arrow selection, and Ctrl+Z/Ctrl+Shift+Z undo/redo.
 
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, EditOp,
-    InteractionState, Key, KeyBinding, MouseButton, NamedKey, Reaction, Rect, StatusBar,
-    StatusBarSegment, TextEditor, TextInput, TextInputHit, UiEvent, WidgetId,
+    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, Backend, Color, EditOp, Key,
+    KeyBinding, MouseButton, NamedKey, Reaction, Rect, StatusBar, StatusBarSegment, TextEditor,
+    TextInput, TextInputHit, UiEvent, WidgetId,
 };
 
 const UNDO_ACCEL: &str = "text_input_demo.undo";
@@ -107,10 +108,10 @@ impl AppLogic for TextInputDemo {
         let status_h = backend.line_height();
 
         let status_rect = Rect::new(0.0, viewport.height - status_h, viewport.width, status_h);
-        backend.draw_status_bar_interactive(status_rect, &self.status(), &InteractionState::new());
+        backend.draw_dyn(status_rect, &self.status(), &());
 
         let input_rect = Self::input_rect(backend);
-        backend.draw_text_input(input_rect, &self.input);
+        backend.draw_dyn(input_rect, &self.input.input, &());
     }
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
@@ -140,7 +141,7 @@ impl AppLogic for TextInputDemo {
                 ..
             } => {
                 let rect = Self::input_rect(backend);
-                let layout = backend.text_input_layout(rect, &self.input);
+                let layout = backend.layout_primitive(rect, &self.input.input);
                 let op = match layout.hit_test(position.x, position.y) {
                     TextInputHit::Line { line_idx } => EditOp::SetCursor {
                         line: line_idx,

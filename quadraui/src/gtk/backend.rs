@@ -48,7 +48,7 @@ use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 
-use crate::backend::{activity_bar_hits, tab_bar_hits_from_layout, BackendError};
+use crate::backend::BackendError;
 use crate::desktop::WindowDragArm;
 use crate::dispatch::{DoubleClickDetector, TextRegion};
 use crate::event::{Point, Rect};
@@ -56,17 +56,17 @@ use crate::paint_surface::PaintSurface;
 use crate::testing::ZoneRec;
 use crate::types::{Color, WidgetId};
 use crate::{
-    Accelerator, AcceleratorId, ActivityBar, Backend, CommandLine, DragState, FieldKind, Form,
-    GenericFamily, ListView, MenuBar, ModalStack, Palette, PlatformServices, PointerShape,
-    Rect as QRect, ResizeEdge, Split, StatusBar, TabBar, TabBarLayout, TabChrome,
-    Terminal as TerminalPrim, TextDisplay, TreeView, UiEvent, UserPayload, Viewport,
+    Accelerator, AcceleratorId, Backend, DragState, FontRole, GenericFamily, ModalStack,
+    PlatformServices, PointerShape, Rect as QRect, ResizeEdge, SystemTheme, UiEvent, UserPayload,
+    Viewport,
 };
-// `AcceleratorScope`/`KeyBinding` are only used by `#[cfg(test)]`
-// code below — they're gated to avoid unused import warnings.
-// `register_accelerator`/`match_keypress` moved their bodies
-// into `crate::backend_core::BackendCore`.
+// `AcceleratorScope`/`KeyBinding`/`TabBar` are only used by
+// `#[cfg(test)]` code below — they're gated to avoid unused import
+// warnings. `register_accelerator`/`match_keypress` keep their bodies in
+// `crate::backend_core::BackendCore`, and a tab strip paints through the
+// `TabBar` widget contract rather than a method on this backend.
 #[cfg(test)]
-use crate::{AcceleratorScope, KeyBinding};
+use crate::{AcceleratorScope, KeyBinding, TabBar};
 
 use super::services::GtkPlatformServices;
 
@@ -107,9 +107,8 @@ pub(crate) fn default_ui_font_desc() -> String {
 
 /// One piece of text painted this frame, with its on-surface bounds in
 /// backend (pixel) coordinates. Recorded via
-/// [`GtkBackend::record_painted_text`] into [`GtkBackend::painted_text`].
-/// Either a whole logical label by the trait method that painted it,
-/// or per painted glyph run by [`super::painted_text`].
+/// [`GtkBackend::record_painted_text`] into [`GtkBackend::painted_text`],
+/// one per painted glyph run by [`super::painted_text`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PaintedText {
     pub(crate) text: String,
@@ -240,26 +239,12 @@ pub struct GtkBackend {
     /// [`crate::Style`]'s module doc for why this is a separate field
     /// rather than folded into `Theme`.
     current_style: crate::Style,
-    /// Decoded/scaled-`Pixbuf` cache for [`Backend::draw_image`]
+    /// Decoded/scaled-`Pixbuf` cache for [`PaintSurface::surface_draw_image`]
     /// — see [`crate::image_cache`]'s module doc. Keyed on
     /// `(image.source, target size, dpi_scale)`; survives across frames
     /// (unlike `zones`), since the whole point is skipping a re-decode on
     /// a later paint of the same source.
     image_cache: crate::image_cache::ImageCache<gtk4::gdk_pixbuf::Pixbuf>,
-    /// Cached glyph atlas for [`Backend::draw_minimap`]'s real-character
-    /// rendering — see [`crate::primitives::minimap::MinimapAtlasCache`]'s
-    /// module doc. Keyed on `(editor font family, dpi_scale)`; survives
-    /// across frames, same lifecycle as `image_cache` above and for the
-    /// same reason: the whole point is never re-shaping-and-downsampling
-    /// the atlas on a later paint at the same family/scale.
-    minimap_atlas_cache: crate::primitives::minimap::MinimapAtlasCache,
-    /// [`crate::backend::Backend::minimap_scale`]'s backing field
-    /// — read by [`Backend::draw_minimap`]/[`Backend::minimap_layout`]
-    /// to resolve the row pitch (and, for the atlas, per-column width) a
-    /// paint or layout call uses. Defaults to [`crate::primitives::minimap::MinimapScale::One`],
-    /// the fixed pitch, so a host that never calls
-    /// [`Backend::set_minimap_scale`] sees no behaviour change.
-    minimap_scale: crate::primitives::minimap::MinimapScale,
     /// Per-frame Pango line height in DIPs. Set by the App in its
     /// draw closure (from font metrics) before any trait `draw_*`
     /// invocation. Every primitive that uses text metrics passes
@@ -267,12 +252,8 @@ pub struct GtkBackend {
     current_line_height: f64,
     /// Per-frame Pango approximate-char-width in DIPs. Set by the
     /// App alongside `current_line_height`. Required by primitives
-    /// that map cells to pixels (e.g. `draw_terminal`).
+    /// that map cells to pixels (e.g. the terminal's cell grid).
     current_char_width: f64,
-    /// Editor vertical scrollbar column width set through
-    /// [`Backend::set_editor_v_scrollbar_width`]; `None` = one
-    /// `current_char_width` wide.
-    editor_v_scrollbar_w: Option<f32>,
     /// Timestamp of the most recent scroll-wheel delta, fed in by
     /// `super::run`'s scroll controller via
     /// [`Self::note_scroll_activity`]. [`Self::new`] seeds this with its
@@ -296,11 +277,11 @@ pub struct GtkBackend {
     /// [`idle_fade_opacity`]: crate::primitives::scrollbar::idle_fade_opacity
     scroll_fade_clock_override: Option<std::time::Instant>,
     /// Per-frame Pango advance for `ui_font` (the chrome twin of
-    /// `current_char_width`), in DIPs — backs [`Backend::list_char_width`].
-    /// `draw_list` paints row text in `ui_font`, not the editor font
-    /// `current_char_width` measures, so a consumer sizing
-    /// list content from `current_char_width` under-fills the row
-    /// whenever the two fonts' advances differ. Refreshed once
+    /// `current_char_width`), in DIPs — backs `measure_text`'s chrome-role
+    /// fallback. Chrome rows paint in `ui_font`, not the editor font
+    /// `current_char_width` measures, so sizing chrome content from
+    /// `current_char_width` under-fills the row whenever the two fonts'
+    /// advances differ. Refreshed once
     /// per frame by `gtk::run::render_frame` via
     /// [`Self::refresh_chrome_char_width`], the same way
     /// `current_char_width` is refreshed from the editor font.
@@ -310,6 +291,8 @@ pub struct GtkBackend {
     /// `form_layout()` and other `_layout()` methods that need exact
     /// Pango measurement rather than the `current_char_width` approximation.
     pango_ctx: Option<pango::Context>,
+    /// The Pango context of the frame being (or last) painted.
+    frame_pango_ctx: Option<pango::Context>,
     /// Whether nerd-font glyphs should be used by primitives that
     /// have icon variants. Apps wire this from their own setting
     /// (vimcode reads `engine.settings.use_nerd_fonts`); kubeui has
@@ -362,21 +345,15 @@ pub struct GtkBackend {
     /// an overlay drawn earlier in the same frame — tooltip/toast must stay
     /// topmost (see that method's own doc for the regression this guards).
     overlay_bounds_this_frame: Vec<QRect>,
-    /// The `(text, bounds)` map painted this frame — recorded by trait
-    /// methods that compute a label's on-surface rect so
+    /// The `(text, bounds)` map painted this frame, so
     /// [`super::testing::GtkDriver::find`] can locate a control without
     /// hardcoded coordinates. Cleared at the start of each frame by
-    /// [`Self::begin_frame`]; mirrors `text_regions`' lifecycle. Coverage
-    /// is incremental — only widgets whose trait method has been updated
-    /// to call [`Self::record_painted_text`] appear here; see that method's docs.
+    /// [`Self::begin_frame`]; mirrors `text_regions`' lifecycle.
     ///
-    /// Also fed, per painted glyph run, by [`super::painted_text::show_layout`]
-    /// — the choke point every GTK rasteriser routes its Pango painting through
-    /// — so every text-bearing primitive reports in, not just those whose trait
-    /// methods hand-roll a `record_painted_text` call. Hand-rolled (logical,
-    /// hit-test-aligned) records land here first, ahead of the frame's glyph runs,
-    /// so `find_bounds` keeps resolving them to the label rect a click needs.
-    /// Requires [`Self::set_painted_text_recording`].
+    /// Fed, per painted glyph run, by [`super::painted_text::show_layout`]
+    /// — the choke point every GTK rasteriser routes its Pango painting
+    /// through — so every text-bearing primitive reports in. Requires
+    /// [`Self::set_painted_text_recording`].
     pub(crate) painted_text: Vec<PaintedText>,
     /// Whether the per-glyph-run recording described on
     /// [`Self::painted_text`] is active. Off by default: a live app never
@@ -386,7 +363,7 @@ pub struct GtkBackend {
     painted_text_recording: bool,
     /// `WidgetId` of the `ActivityBar` that declared `is_keyboard_focused`
     /// during the most recent render pass. Cleared by `begin_frame` and
-    /// re-set by `draw_activity_bar`. The GTK runner reads this in the
+    /// re-set by `end_frame` from the painted-widget record. The GTK runner reads this in the
     /// window-level key handler to convert `KeyPressed` events into
     /// `UiEvent::ActivityBar(id, ActivityBarEvent::KeyPressed { … })` so
     /// consumers receive typed key events without fighting GTK widget focus.
@@ -421,60 +398,6 @@ pub struct GtkBackend {
     /// `gtk4::WindowHandle` behaviour. See [`WindowDragArm`]'s doc
     /// for the generalised rationale.
     armed_window_drag: WindowDragArm<(gdk::Device, i32, f64, f64, u32)>,
-    /// Clone of the Pango layout `draw_menu_bar` actually painted with,
-    /// stashed at the end of the frame's `enter_frame_scope` call.
-    /// `menu_bar_layout` is invoked from click-time hit-testing
-    /// (e.g. `MenuSystem::handle`), which runs *outside* any frame
-    /// scope — `current_frame_refs()` is always `None` there. Without
-    /// this cache the click-time measurement fell all the way back to
-    /// `pango_ctx`, which carries a different font (the default UI font,
-    /// set once at widget-init in `gtk::run::activate`) than the frame's
-    /// live layout (`"Monospace 11"`, set fresh every `set_draw_func`
-    /// call) — the two fonts have different glyph widths, so hit
-    /// regions silently drifted off the painted labels. Caching the
-    /// *exact* `pango::Layout` GObject used by the most recent paint
-    /// (refcounted clone — cheap, and always reflects the current
-    /// font/size) closes that gap: "cache at paint, hit-test at
-    /// click" (see `quadraui/docs/LESSONS.md`).
-    last_menu_bar_pango_layout: Option<pango::Layout>,
-    /// Clone of the Pango layout `draw_editor` actually painted with,
-    /// stashed at the end of the frame's `draw_editor` call. Mirrors
-    /// [`Self::last_menu_bar_pango_layout`] for the same reason:
-    /// `editor_col_at_x` is invoked from click-time hit-testing,
-    /// which runs *outside* any frame scope — `current_frame_refs()` is
-    /// `None` there, so falling back to `pango_ctx` would resolve
-    /// against the wrong (UI, not editor) font and silently mis-place
-    /// every click. Caching the exact layout GObject the most recent
-    /// paint used (refcounted clone — cheap, always reflects the
-    /// current editor font) closes that gap.
-    last_editor_pango_layout: Option<pango::Layout>,
-    /// `(bar rect, resolved layout)` from the most recent `draw_tab_bar`
-    /// call, per tab-bar `WidgetId`. Cleared at the start of every frame
-    /// by [`Self::begin_frame`] (same lifecycle as `zones`) so a tab bar
-    /// that stops painting doesn't leave a stale entry that would resolve
-    /// a tab no longer on screen.
-    ///
-    /// `TabBarLayout`'s own `visible_tabs`/`close_bounds` rects are
-    /// bar-relative (origin at the bar's own top-left) — the same
-    /// convention `crate::gtk::draw_tab_bar`'s `x_offset`/`y_offset`
-    /// params paint against. [`Self::cached_tab_bar_layout`] hands back
-    /// the paired rect so callers can shift into absolute screen-space
-    /// coordinates. Read by [`super::testing::GtkDriver::tab_center`] /
-    /// [`super::testing::GtkDriver::tab_close_center`].
-    tab_bar_layouts: HashMap<WidgetId, (QRect, TabBarLayout)>,
-    /// Monotonically increasing counter bumped once per [`Self::begin_frame`]
-    /// call. Backs a dirty-row repaint fast path: a `TermPaintCache`
-    /// entry is only reused when it was written during the *immediately
-    /// preceding* frame (`painted_frame + 1 == frame_counter`). Any gap
-    /// (the terminal pane went unpainted for a frame — e.g. a tab switch
-    /// away and back) means some other primitive may have painted over
-    /// those pixels in the meantime, so the cache is discarded and the
-    /// next paint falls back to a full repaint.
-    frame_counter: u64,
-    /// Per-terminal-id cache of the most recently painted `Terminal`
-    /// snapshot and the pixel geometry it was painted at — see
-    /// [`Self::draw_terminal`] and `TermPaintCache`'s own docs.
-    term_paint_cache: HashMap<WidgetId, TermPaintCache>,
     /// Folds a `MouseDown` into `DoubleClick` when it lands within
     /// [`GTK_DOUBLE_CLICK_RADIUS`]/400ms of the previous click at the
     /// same button — the shared mechanism every backend's
@@ -491,12 +414,13 @@ pub struct GtkBackend {
     /// two `MouseDown`s, not a coin-flip on `DoubleClickDetector`'s
     /// 400ms window. Mirrors `TuiBackend::double_click_folding` exactly.
     double_click_folding: bool,
-    /// Single owner of keyboard focus — see
-    /// [`crate::focus`]'s module doc. Mutated only by the shared
-    /// Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]
-    /// via [`crate::runtime::PreprocessBackend::focus_manager_mut`];
-    /// read elsewhere via [`Backend::focus_manager`].
-    focus: crate::focus::FocusManager,
+    /// Single owner of keyboard focus — see [`crate::focus`]'s module
+    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
+    /// and by the shared Tab/Shift+Tab intercept in
+    /// [`crate::runtime::preprocess_event`] via
+    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
+    /// elsewhere via [`Backend::focus_tree`].
+    focus_tree: crate::focus::FocusTree,
     /// Backend-neutral caret-blink phase for `MultiSectionView` aux-row
     /// text inputs (`SectionAux::Input`/`Search`) — see
     /// [`crate::caret_blink`]'s module doc for the state machine and the
@@ -529,6 +453,14 @@ pub struct GtkBackend {
     /// no-op in that case, mirroring `RecordingBackend::waker`. Cleared
     /// again by this type's [`Drop`].
     wake_id: WakeId,
+    /// Opt-in retention of the frame this backend last painted, handed
+    /// out by [`Backend::frame_capture`] and read by
+    /// [`Backend::last_frame`]. Disabled and empty by default, so a live
+    /// runner that never opts in never pays for the clone
+    /// [`crate::frame::ScreenLayout::draw`] would otherwise build. Mirrors
+    /// `TuiBackend::frame_capture` exactly — see `crate::frame`'s module
+    /// doc, "Live-frame capture for accessibility".
+    frame_capture: crate::frame::FrameCapture,
 }
 
 /// Releases this backend's [`WAKE_CALLBACKS`] slot, so the
@@ -547,70 +479,6 @@ impl Drop for GtkBackend {
         // be destroyed if a `GtkBackend` is itself parked in a
         // thread-local. Nothing to clean up in that case.
         let _ = WAKE_CALLBACKS.try_with(|slots| slots.borrow_mut().remove(&self.wake_id));
-    }
-}
-
-/// Cached state from the most recent successful [`GtkBackend::draw_terminal`]
-/// paint for one terminal id.
-///
-/// GTK retains the previous frame's pixels for anything a draw call
-/// doesn't touch (see the ghosting note on [`GtkBackend::draw_terminal`]
-/// and the resize-damage discussion in `gtk/run.rs`'s `connect_resize`
-/// handler) — so as long as nothing else could have painted over a
-/// terminal's rect since this snapshot was taken, rows whose cell content
-/// hasn't changed can be skipped entirely rather than re-rasterised. The
-/// `rect` / `line_height` / `char_width` / `cell_area_w` fields detect any
-/// resize/reflow/scrollbar-toggle (which invalidates row alignment, not
-/// just content); `painted_frame` / `modal_was_empty` detect anything else
-/// that might have painted on top of this terminal's pixels between two
-/// `draw_terminal` calls for the same id (a tab switch away and back, or a
-/// dialog/palette/context-menu opening then closing); `theme` detects a
-/// live theme swap (`Backend::set_theme`) between two paints, since
-/// `dirty_rows` only diffs `TerminalCell` content and is blind to the
-/// theme-derived colours `draw_terminal_cells` applies on top of unchanged
-/// cells (`selected` / `is_cursor` / `is_find_match` overlays — see
-/// `primitives/terminal.rs`'s module doc). Without this, selecting text
-/// then toggling light/dark would leave the old theme's selection colour
-/// on screen until some unrelated event forced a full repaint.
-#[derive(Debug, Clone)]
-struct TermPaintCache {
-    term: TerminalPrim,
-    rect: QRect,
-    line_height: f64,
-    char_width: f64,
-    cell_area_w: f64,
-    /// [`GtkBackend::frame_counter`] value when this snapshot was painted.
-    painted_frame: u64,
-    /// Whether `modal_stack` was empty at the time of that paint.
-    modal_was_empty: bool,
-    /// The theme in effect at the time of that paint. Compared by value
-    /// (`Theme` is `Copy + PartialEq`) so *any* field change — not just the
-    /// ones the terminal rasteriser currently reads — invalidates the fast
-    /// path.
-    theme: crate::Theme,
-}
-
-/// Adapts a live `pango::Layout` (falling back to `char_w` when no
-/// Pango context is available, e.g. in headless tests) to the shared
-/// [`crate::primitives::layout_metrics::TextMeasure`] trait so
-/// `form_field_measure` never has to name a Pango type — mirrors
-/// `macos::form::CtFontMeasure` / `win::form::DWriteMeasure`, which
-/// exist for exactly this reason. Same width formula as
-/// `GtkBackend::pango_str_width`.
-struct PangoTextMeasure<'a> {
-    layout: &'a Option<pango::Layout>,
-    char_w: f32,
-}
-
-impl crate::primitives::layout_metrics::TextMeasure for PangoTextMeasure<'_> {
-    fn width_of(&self, text: &str) -> f32 {
-        if let Some(pl) = self.layout {
-            pl.set_text(text);
-            let (w, _) = pl.pixel_size();
-            w as f32
-        } else {
-            (text.chars().count() as f32 * self.char_w).ceil() + 2.0
-        }
     }
 }
 
@@ -654,11 +522,8 @@ impl GtkBackend {
             current_theme: crate::Theme::default(),
             current_style: crate::Style::default(),
             image_cache: crate::image_cache::ImageCache::default(),
-            minimap_atlas_cache: crate::primitives::minimap::MinimapAtlasCache::default(),
-            minimap_scale: crate::primitives::minimap::MinimapScale::default(),
             current_line_height: 16.0,
             current_char_width: 8.0,
-            editor_v_scrollbar_w: None,
             // See the field's own doc: seeding "now" rather than `None`
             // means a scrollbar painted right after construction starts
             // visible, fading out only after a real idle period.
@@ -668,10 +533,11 @@ impl GtkBackend {
             // above) — a real value is only established once
             // `refresh_chrome_char_width` runs inside a live frame; a
             // `GtkBackend` built directly by a test and never entered
-            // into a frame scope just gets this placeholder back from
-            // `list_char_width()`, same posture as `current_char_width`.
+            // into a frame scope just gets this placeholder back, same
+            // posture as `current_char_width`.
             current_chrome_char_width: 8.0,
             pango_ctx: None,
+            frame_pango_ctx: None,
             nerd_fonts_enabled: true,
             ui_font: default_ui_font_desc(),
             editor_font_family: "Monospace".to_string(),
@@ -684,18 +550,14 @@ impl GtkBackend {
             window: None,
             pending_window_press: None,
             armed_window_drag: WindowDragArm::new(),
-            last_menu_bar_pango_layout: None,
-            last_editor_pango_layout: None,
-            tab_bar_layouts: HashMap::new(),
-            frame_counter: 0,
-            term_paint_cache: HashMap::new(),
             double_click: DoubleClickDetector::with_radius(GTK_DOUBLE_CLICK_RADIUS),
             double_click_folding: true,
-            focus: crate::focus::FocusManager::new(),
+            focus_tree: crate::focus::FocusTree::new(),
             caret_blink: crate::caret_blink::CaretBlinkState::default(),
             user_events: crate::runtime::UserEventQueue::new(),
             tray: super::tray::GtkTrayState::default(),
             wake_id: WakeId::next(),
+            frame_capture: crate::frame::FrameCapture::default(),
         }
     }
 
@@ -796,8 +658,7 @@ impl GtkBackend {
             .unwrap_or_else(std::time::Instant::now)
     }
 
-    /// Opacity multiplier [`Backend::draw_scrollbar`] (and the
-    /// `DataTable` rasteriser's own scrollbars) paint the track and
+    /// Opacity multiplier the overlay scrollbars paint the track and
     /// thumb at: `0.0` if [`Self::scroll_last_interaction`] has been
     /// explicitly cleared to `None`, otherwise
     /// [`idle_fade_opacity`](crate::primitives::scrollbar::idle_fade_opacity)
@@ -949,46 +810,10 @@ impl GtkBackend {
     /// `pango::Layout`.
     ///
     /// Public since consumers may paint editor content themselves (bespoke
-    /// Cairo, not [`Backend::draw_editor`]) and need this to build their own
-    /// paint-time layout from the exact same family/size [`Self::editor_pango_layout`]
-    /// resolves for click-time measurement.
+    /// Cairo, not the `Editor` widget) and need this to build their own
+    /// paint-time layout from the exact same family/size.
     pub fn editor_font_pango_string(&self) -> String {
         format!("{} {}", self.editor_font_family, self.editor_font_size_pt)
-    }
-
-    /// Build a `pango::Layout` carrying the *live* editor font — the
-    /// same `editor_font_family` / `editor_font_size_pt` [`Self::set_editor_font`]
-    /// stores and `gtk/run.rs`'s per-frame draw closure reads via
-    /// [`Self::editor_font_pango_string`] — from the stable widget Pango
-    /// context ([`Self::set_pango_context`]).
-    ///
-    /// This is the entry point a GTK consumer needs to map a click
-    /// x-coordinate to an editor column (via [`crate::gtk::editor_col_at_x`])
-    /// without constructing a second, private `GtkBackend` purely to
-    /// mimic the real one's font — pass the *same* `GtkBackend` the
-    /// consumer already owns (or set the editor font on a bare one built
-    /// just for this) and this always reflects the current
-    /// [`Backend::set_editor_font`] call, at any size. It does not
-    /// require an in-progress frame (unlike [`Self::create_stable_pango_layout`]
-    /// composed with the raw `pango_ctx`, which carries whatever font the
-    /// context was initialized with — historically the UI chrome font,
-    /// not the editor font) and does not require having painted an
-    /// editor this frame (unlike the `Backend::editor_col_at_x` trait
-    /// method's `last_editor_pango_layout` cache, which is `None` until
-    /// the first `draw_editor` call).
-    ///
-    /// Single-line, no-wrap (`set_width(-1)`), matching the recipe
-    /// `gtk/run.rs::render_frame` uses to build the frame's shared editor
-    /// layout — [`crate::gtk::editor_col_at_x`] resolves one line at a
-    /// time and expects that shape. Returns `None` if no Pango context
-    /// has been stored (mirrors [`Self::create_stable_pango_layout`]).
-    pub fn editor_pango_layout(&self) -> Option<pango::Layout> {
-        let ctx = self.pango_ctx.as_ref()?;
-        let layout = pango::Layout::new(ctx);
-        let font_desc = pango::FontDescription::from_string(&self.editor_font_pango_string());
-        layout.set_font_description(Some(&font_desc));
-        layout.set_width(-1);
-        Some(layout)
     }
 
     /// Shared handle to the modal stack. The App and widget callbacks
@@ -1064,30 +889,6 @@ impl GtkBackend {
         &self.current_style
     }
 
-    /// Resolve the row pitch `draw_list`/`draw_tree`/`draw_data_table`
-    /// lay their rows out at: `Style::row_height` on a pixel backend
-    /// (`candidate_line_height > 1.0`), floored at the font's own line
-    /// height so a chrome font taller than the token isn't clipped — see
-    /// `MacBackend::resolved_row_height`'s identical rationale.
-    fn resolved_row_height(&self, candidate_line_height: f64) -> f64 {
-        if candidate_line_height > 1.0 {
-            candidate_line_height.max(self.current_style.row_height as f64)
-        } else {
-            candidate_line_height
-        }
-    }
-
-    /// Resolve a `SidebarPanel`'s default toolbar-header slot height —
-    /// same shape as [`Self::resolved_row_height`], for `Style::toolbar_height`
-    /// instead of `Style::row_height`.
-    fn resolved_toolbar_height(&self, candidate_line_height: f64) -> f64 {
-        if candidate_line_height > 1.0 {
-            candidate_line_height.max(self.current_style.toolbar_height as f64)
-        } else {
-            candidate_line_height
-        }
-    }
-
     /// Push the app's chosen theme into GTK's own
     /// `gtk-application-prefer-dark-theme` setting, so native GTK chrome
     /// that this crate doesn't rasterise itself (the file dialog, as of
@@ -1152,21 +953,19 @@ impl GtkBackend {
     }
 
     /// Re-measure and cache `ui_font`'s real Pango advance into
-    /// `current_chrome_char_width`, backing [`Backend::list_char_width`]
-    /// — the chrome twin of [`Self::set_current_char_width`].
+    /// `current_chrome_char_width` — the chrome twin of
+    /// [`Self::set_current_char_width`].
     ///
     /// Takes a live `layout` (the same shared per-frame layout every
     /// `draw_*` method borrows via `current_frame_refs`) because Pango
     /// text measurement needs a `pango::Context`-backed layout to read
     /// real hinted advances from, not just a font description. Saves and
-    /// restores `layout`'s font description around the measurement, the
-    /// same save/swap/restore shape [`Backend::draw_list`]'s own
-    /// [`crate::gtk::GtkBackend`] impl uses to paint in `ui_font` without
-    /// leaving it stuck on the shared layout afterward — so calling this
-    /// mid-frame never disturbs whatever the caller had `layout` set to.
+    /// restores `layout`'s font description around the measurement, so
+    /// calling this mid-frame never disturbs whatever the caller had
+    /// `layout` set to.
     ///
     /// Called once per frame by `gtk::run::render_frame`, right alongside
-    /// [`Self::set_current_char_width`], so `list_char_width()` can never
+    /// [`Self::set_current_char_width`], so the chrome advance can never
     /// go stale after a runtime [`Backend::set_ui_font`] call the way a
     /// value cached only at `set_ui_font` time would (GTK's `ui_font` is
     /// a plain string, not a live `pango::FontDescription` with metrics
@@ -1193,36 +992,9 @@ impl GtkBackend {
     /// occurs when creating a context from a transient Cairo surface.
     /// Returns `None` if no Pango context has been stored.
     pub fn create_stable_pango_layout(&self) -> Option<pango::Layout> {
+        #[cfg(test)]
+        let _test_render_guard = super::test_render_guard();
         self.pango_ctx.as_ref().map(pango::Layout::new)
-    }
-
-    /// A fresh layout on the stored Pango context carrying the chrome
-    /// font (`chrome_font_description(&self.ui_font)`), for the no-paint
-    /// `*_layout` twins of chrome rasterisers that paint in `ui_font`.
-    /// Measuring with the context's own font instead lets the layout's
-    /// column/label widths diverge from what the painter resolves on
-    /// platforms where the two descriptions shape differently.
-    fn chrome_measure_layout(&self) -> Option<pango::Layout> {
-        let pl = self.pango_ctx.as_ref().map(pango::Layout::new)?;
-        pl.set_font_description(Some(&crate::gtk::chrome_font_description(&self.ui_font)));
-        Some(pl)
-    }
-
-    /// Measure a plain string width in pixels using Pango if
-    /// available, falling back to `chars().count() * char_w`.
-    fn pango_str_width(
-        &self,
-        pango_layout: &Option<pango::Layout>,
-        text: &str,
-        char_w: f32,
-    ) -> f32 {
-        if let Some(pl) = pango_layout {
-            pl.set_text(text);
-            let (w, _) = pl.pixel_size();
-            w as f32
-        } else {
-            (text.chars().count() as f32 * char_w).ceil() + 2.0
-        }
     }
 
     /// Enter the frame-scope: stash the cairo context + pango layout
@@ -1266,6 +1038,7 @@ impl GtkBackend {
         let layout_ptr = layout as *const pango::Layout as *const ();
         let prev_cr = self.current_cr_ptr.replace(cr_ptr);
         let prev_layout = self.current_layout_ptr.replace(layout_ptr);
+        self.frame_pango_ctx = Some(layout.context());
         // Paint-time text recording is scoped to exactly
         // this paint pass: install the sink before the rasterisers run,
         // drain it after. See `painted_text`'s docs for why the drain
@@ -1299,70 +1072,6 @@ impl GtkBackend {
     #[cfg(test)]
     pub(crate) fn painted_text_for_test(&self) -> &[PaintedText] {
         &self.painted_text
-    }
-
-    /// The `(bar rect, resolved layout)` cached from the most recent
-    /// `draw_tab_bar` call for tab bar `id` this frame, or `None` if that
-    /// bar didn't paint this frame. See [`Self::tab_bar_layouts`]'s docs
-    /// for the coordinate-space contract. Read by
-    /// [`super::testing::GtkDriver::tab_center`] /
-    /// [`super::testing::GtkDriver::tab_close_center`].
-    pub(crate) fn cached_tab_bar_layout(&self, id: &WidgetId) -> Option<(QRect, &TabBarLayout)> {
-        self.tab_bar_layouts
-            .get(id)
-            .map(|(rect, layout)| (*rect, layout))
-    }
-
-    /// [`crate::TabBarHits`] derived from the layout `bar` was most
-    /// recently *painted* with, in the same target-surface coordinates
-    /// [`Backend::tab_bar_layout`] reports — or `None` when this frame
-    /// painted no such bar, painted it at a different rect, or painted
-    /// fewer tabs than `bar` now carries (a stale entry must never index
-    /// past `bar.tabs`).
-    ///
-    /// Used by the no-paint `tab_bar_layout` twin when there is no Pango
-    /// handle to measure with, so click routing follows painted pixels
-    /// instead of a char-cell estimate that drifts with the host's UI
-    /// font. Same "cache at paint, hit-test at click" pattern the rest of
-    /// the backend uses.
-    #[allow(deprecated)] // `TabBarHits` is `#[deprecated]`
-    fn cached_tab_bar_hits(&self, rect: QRect, bar: &TabBar) -> Option<crate::TabBarHits> {
-        let (cached_rect, layout) = self.tab_bar_layouts.get(&bar.id)?;
-        if *cached_rect != rect {
-            return None;
-        }
-        if layout
-            .visible_tabs
-            .iter()
-            .any(|vt| vt.tab_idx >= bar.tabs.len())
-        {
-            return None;
-        }
-        let mut hits = crate::backend::tab_bar_hits_from_layout(layout, bar);
-        // `TabBarLayout` is bar-relative; `TabBarHits` are target-surface
-        // coordinates, exactly as the measured path below.
-        crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-        Some(hits)
-    }
-
-    /// [`TabBarLayout`] most recently *painted* for `bar` at `rect`, or
-    /// `None` on the same staleness conditions as [`Self::cached_tab_bar_hits`]
-    /// — see that method's doc for the "no Pango handle" fallback this backs.
-    /// `TabBarLayout` is already bar-relative, so unlike `cached_tab_bar_hits`
-    /// there is no `TabBarHits` conversion or `rect.x` shift to apply.
-    fn cached_tab_bar_layout_matching(&self, rect: QRect, bar: &TabBar) -> Option<TabBarLayout> {
-        let (cached_rect, layout) = self.tab_bar_layouts.get(&bar.id)?;
-        if *cached_rect != rect {
-            return None;
-        }
-        if layout
-            .visible_tabs
-            .iter()
-            .any(|vt| vt.tab_idx >= bar.tabs.len())
-        {
-            return None;
-        }
-        Some(layout.clone())
     }
 
     /// Get the current cairo context + pango layout inside the
@@ -1471,17 +1180,8 @@ impl GtkBackend {
     /// `bounds` is in backend (pixel) coordinates, matching what
     /// [`super::testing::GtkDriver::click`] expects.
     ///
-    /// Two kinds of caller:
-    /// 1. Trait methods that already compute a label's rect for
-    ///    hit-testing ([`Backend::draw_status_bar`],
-    ///    [`Backend::draw_data_table`], [`Backend::draw_pipeline_view`]).
-    ///    These record the *logical* label — whole segment, whole cell —
-    ///    at the rect the primitive's own `hit_test` uses, which is what
-    ///    a `find`-driven click wants.
-    /// 2. [`Self::enter_frame_scope`], draining the per-glyph-run sink
-    ///    [`super::painted_text`] fills for *every* text-bearing
-    ///    rasteriser. This is the coverage path; the
-    ///    logical records above stay ahead of it in the map.
+    /// Called by [`Self::enter_frame_scope`], draining the per-glyph-run
+    /// sink [`super::painted_text`] fills for every text-bearing paint.
     ///
     /// Skips blank `text` so alignment pads and placeholder segments
     /// don't pollute `find` matches.
@@ -1493,107 +1193,6 @@ impl GtkBackend {
             text: text.to_string(),
             bounds,
         });
-    }
-
-    /// Record header + visible body + footer cell text into the
-    /// painted-text map that `GtkDriver::find` scans, for
-    /// [`Backend::draw_data_table_with_glyphs`] / [`Backend::draw_data_table_with_state`].
-    /// Bounds are derived from `table_layout` + the declarative `table`,
-    /// not by re-deriving Cairo/Pango geometry, so they can't drift from
-    /// what was actually drawn. `scroll_offset`/`sub_row_px` are the
-    /// resolved (possibly `scroll_px`-aware) body-row starting index and
-    /// sub-row pixel shift the caller painted at — `0.0` from
-    /// `draw_data_table_with_glyphs` reproduces the pre-existing
-    /// whole-row bookkeeping exactly.
-    fn record_data_table_painted_text(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        table_layout: &crate::DataTableLayout,
-        scroll_offset: usize,
-        sub_row_px: f32,
-    ) {
-        let h_off = table.h_scroll as f64;
-        let header_height = table_layout.header_height as f64;
-        for (col_idx, rc) in table_layout.columns.iter().enumerate() {
-            if rc.width <= 0.0 {
-                continue;
-            }
-            if let Some(col) = table.columns.get(col_idx) {
-                let bounds = QRect::new(
-                    (rect.x as f64 + rc.x as f64 - h_off) as f32,
-                    rect.y,
-                    rc.width,
-                    header_height as f32,
-                );
-                self.record_painted_text(&col.title, bounds);
-            }
-        }
-
-        let row_height = table_layout.row_height as f64;
-        let body_y = rect.y as f64 + header_height - sub_row_px as f64;
-        // Mirrors `draw_data_table_with_opacity`'s own `extra_row`: a
-        // positive `sub_row_px` paints one more, partially clipped body
-        // row at the bottom, so it must be recorded too or `find` can't
-        // see it.
-        let extra_row = usize::from(sub_row_px > 0.0);
-        let visible = (table_layout.visible_rows + extra_row)
-            .min(table.rows.len().saturating_sub(scroll_offset));
-        for row_idx in 0..visible {
-            let abs_idx = scroll_offset + row_idx;
-            let row = &table.rows[abs_idx];
-            let row_y = body_y + row_idx as f64 * row_height;
-            for (col_idx, rc) in table_layout.columns.iter().enumerate() {
-                if rc.width <= 0.0 {
-                    continue;
-                }
-                let Some(cell) = row.cells.get(col_idx) else {
-                    continue;
-                };
-                if cell.spans.is_empty() {
-                    continue;
-                }
-                let text: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
-                if text.is_empty() {
-                    continue;
-                }
-                let bounds = QRect::new(
-                    (rect.x as f64 + rc.x as f64 - h_off) as f32,
-                    row_y as f32,
-                    rc.width,
-                    row_height as f32,
-                );
-                self.record_painted_text(&text, bounds);
-            }
-        }
-
-        if let Some(footer) = &table.footer {
-            if table_layout.footer_height > 0.0 {
-                let footer_y = rect.y as f64 + rect.height as f64 - row_height;
-                for (col_idx, rc) in table_layout.columns.iter().enumerate() {
-                    if rc.width <= 0.0 {
-                        continue;
-                    }
-                    let Some(cell) = footer.cells.get(col_idx) else {
-                        continue;
-                    };
-                    if cell.spans.is_empty() {
-                        continue;
-                    }
-                    let text: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let bounds = QRect::new(
-                        (rect.x as f64 + rc.x as f64 - h_off) as f32,
-                        footer_y as f32,
-                        rc.width,
-                        row_height as f32,
-                    );
-                    self.record_painted_text(&text, bounds);
-                }
-            }
-        }
     }
 
     /// Paint the active text selection highlight onto `cr`. Must be called
@@ -1697,10 +1296,9 @@ impl GtkBackend {
 
     // ── Caret blink ──────────────────────────────────────────────────────
 
-    /// Current blink phase for `MultiSectionView` aux-row text inputs —
-    /// threaded into [`crate::primitives::multi_section_view::native_surface_paint::paint_aux`]
-    /// by [`Backend::draw_multi_section_view`]. See
-    /// [`Self::caret_blink`]'s field doc for the wiring.
+    /// Current blink phase. See [`Self::caret_blink`]'s field doc for the
+    /// wiring.
+    #[cfg(test)]
     pub(crate) fn caret_visible(&self) -> bool {
         self.caret_blink.visible()
     }
@@ -1772,96 +1370,6 @@ impl GtkBackend {
     ) -> Option<AcceleratorId> {
         self.core.match_keypress(key, modifiers)
     }
-
-    /// Shared body of [`Backend::draw_status_bar_interactive`] /
-    /// [`Backend::draw_status_bar_interactive_scaled`]. `font_scale` multiplies
-    /// the chrome font's point size for this paint only — `1.0` is the unscaled case.
-    fn status_bar_paint_scaled(
-        &mut self,
-        rect: QRect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-        font_scale: f32,
-    ) -> crate::StatusBarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-        // Status bar segments are chrome, painted in `ui_font` —
-        // `GtkBackend`'s own `PaintSurface` impl now resolves that font
-        // straight from `self.ui_font` on every text verb (see the
-        // cross-reference comment just above `impl PaintSurface for
-        // GtkBackend` below), so there is no shared-layout font to swap
-        // onto for the plain `font_scale == 1.0` case any more. A real
-        // `font_scale` still needs a scoped override: save `self.ui_font`,
-        // replace it with a size-scaled copy for the paint below, then
-        // restore it so later draws in this frame aren't left painting
-        // chrome text at the scaled size.
-        let saved_ui_font = if font_scale != 1.0 {
-            let mut scaled_desc = pango::FontDescription::from_string(&self.ui_font);
-            // Pango sizes are in `PANGO_SCALE`-ths of a point — scale the
-            // raw integer so a caller-friendly `f32` multiplier (e.g.
-            // `0.85`) survives the round-trip without losing precision to
-            // an intermediate point-size conversion. `.max(1)` guards
-            // against a degenerate `font_scale` (e.g. `0.0`) collapsing
-            // the description to Pango's own "unset" sentinel (`0`),
-            // which would fall back to some other ambient size instead of
-            // painting (nearly) nothing, the honest behaviour a caller
-            // asking for size `~0` should get.
-            let scaled = ((scaled_desc.size() as f32) * font_scale).round() as i32;
-            scaled_desc.set_size(scaled.max(1));
-            Some(std::mem::replace(
-                &mut self.ui_font,
-                scaled_desc.to_str().to_string(),
-            ))
-        } else {
-            None
-        };
-        let theme = self.current_theme;
-        // Use the rect's height for the background fill, matching other backends.
-        // This ensures the fill exactly matches the provided rect.
-        let line_height = rect.height;
-        let bar_layout = crate::primitives::status_bar::native_surface_paint::paint(
-            bar,
-            self,
-            &theme,
-            rect.x,
-            rect.y,
-            rect.width,
-            line_height,
-            hovered_id,
-            pressed_id,
-        );
-        if let Some(saved) = saved_ui_font {
-            self.ui_font = saved;
-        }
-        // Record each visible segment's label into the painted-text map
-        // that GtkDriver::find scans — resolve the text from `bar` via the
-        // segment's side + index, since `VisibleStatusSegment` carries the
-        // resolved bounds but not the label itself.
-        //
-        // `seg.bounds` (from `StatusBar::layout`) is bar-local:
-        // `x` relative to this bar's own left edge, `y` always `0` relative to
-        // its own top. Translate by `rect`'s origin to get absolute surface
-        // coordinates, matching `Self::draw_data_table`'s convention.
-        for seg in &bar_layout.visible_segments {
-            let text = match seg.side {
-                crate::primitives::status_bar::StatusSegmentSide::Left => {
-                    bar.left_segments.get(seg.segment_idx).map(|s| &s.text)
-                }
-                crate::primitives::status_bar::StatusSegmentSide::Right => {
-                    bar.right_segments.get(seg.segment_idx).map(|s| &s.text)
-                }
-            };
-            if let Some(text) = text {
-                let bounds = QRect::new(
-                    rect.x + seg.bounds.x,
-                    rect.y + seg.bounds.y,
-                    seg.bounds.width,
-                    seg.bounds.height,
-                );
-                self.record_painted_text(text, bounds);
-            }
-        }
-        bar_layout
-    }
 }
 
 /// Measure the true (fractional) monospace advance width for `layout`'s
@@ -1924,10 +1432,6 @@ impl crate::runtime::PreprocessBackend for GtkBackend {
         self.focused_activity_bar_id()
     }
 
-    fn focus_manager_mut(&mut self) -> &mut crate::focus::FocusManager {
-        &mut self.focus
-    }
-
     fn match_keypress(
         &self,
         key: &crate::Key,
@@ -1938,6 +1442,18 @@ impl crate::runtime::PreprocessBackend for GtkBackend {
 
     fn fold_double_click(&mut self, ev: UiEvent) -> UiEvent {
         self.fold_double_click(ev)
+    }
+
+    /// Forwards to the [`crate::widget_state::WidgetRoutingState`] in
+    /// this backend's [`crate::backend_core::BackendCore`] — see
+    /// [`crate::runtime::PreprocessBackend::widget_routing_mut`]'s doc
+    /// for what a backend keeping the trait's `None` default opts out of.
+    fn widget_routing_mut(&mut self) -> Option<&mut crate::widget_state::WidgetRoutingState> {
+        Some(self.core.widget_routing_mut())
+    }
+
+    fn focus_tree_mut(&mut self) -> &mut crate::focus::FocusTree {
+        &mut self.focus_tree
     }
 }
 
@@ -1992,6 +1508,39 @@ fn theme_prefers_dark(theme: crate::Theme) -> bool {
     let bg = theme.background;
     let luma = (bg.r as u32 * 299 + bg.g as u32 * 587 + bg.b as u32 * 114) / 1000;
     luma < 128
+}
+
+/// Decide whether a freshly-read [`SystemTheme`] differs from the last one
+/// actually dispatched, returning the [`UiEvent::SystemThemeChanged`] to
+/// emit (or `None` when nothing actually changed).
+///
+/// Split out from `run.rs`'s GTK signal wiring so the dedup rule — compare
+/// against the *last dispatched* value, not the GTK default — is
+/// unit-testable without a live display connection. Shared by both of
+/// `setup_system_theme_controller`'s producers; see that function's doc
+/// for why two producers exist and why this dedup matters.
+pub(crate) fn system_theme_change_event(
+    last_dispatched: Option<SystemTheme>,
+    current: SystemTheme,
+) -> Option<UiEvent> {
+    if last_dispatched == Some(current) {
+        None
+    } else {
+        Some(UiEvent::SystemThemeChanged(current))
+    }
+}
+
+/// Map the `org.freedesktop.portal.Settings` `"color-scheme"` key's raw
+/// `u32` payload (portal spec: `0` = no preference, `1` = prefer dark,
+/// `2` = prefer light) to the dark/light bool [`SystemTheme::dark`] wants.
+/// `None` for any other value — the portal spec reserves no meaning for
+/// it, and a backend that doesn't recognise the value shouldn't guess.
+pub(crate) fn portal_color_scheme_dark(value: u32) -> Option<bool> {
+    match value {
+        0 | 2 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 /// Whether rects `a` and `b` share any area — used by
@@ -2087,17 +1636,77 @@ fn resolve_generic_families_gtk(desc: &str) -> String {
 
 impl crate::backend::sealed::Sealed for GtkBackend {}
 
+/// The Pango font a `role` paints and measures in on this backend.
+fn role_font_description(b: &GtkBackend, role: FontRole) -> pango::FontDescription {
+    let chrome = crate::gtk::chrome_font_description(&b.ui_font);
+    match role {
+        FontRole::Chrome => chrome,
+        FontRole::ChromeBold => {
+            let mut bold = chrome;
+            bold.set_weight(pango::Weight::Bold);
+            bold
+        }
+        FontRole::Icon => crate::gtk::tab_icon_font(&chrome),
+        FontRole::Editor => pango::FontDescription::from_string(&b.editor_font_pango_string()),
+    }
+}
+
+/// Run `f` on the frame's Cairo context and Pango layout with the layout
+/// set to `role`'s font, restoring the layout's own font afterwards.
+fn with_role_layout<R>(
+    b: &GtkBackend,
+    role: FontRole,
+    f: impl FnOnce(&Context, &pango::Layout) -> R,
+) -> R {
+    let (cr, layout) = b
+        .current_frame_refs()
+        .expect("GtkBackend text-line verb called outside enter_frame_scope");
+    let saved = layout.font_description();
+    layout.set_font_description(Some(&role_font_description(b, role)));
+    let out = f(cr, layout);
+    layout.set_font_description(saved.as_ref());
+    out
+}
+
+/// [`crate::PaintSurface::surface_text_x_at_index`] for `b` in `role`, on
+/// the Pango context of the frame being (or last) painted, else the widget's
+/// own; monospace before either exists.
+fn role_text_x_at_index(
+    b: &GtkBackend,
+    role: FontRole,
+    text: &str,
+    runs: &[crate::TextRunStyle],
+    byte_idx: usize,
+) -> f32 {
+    #[cfg(test)]
+    let _test_render_guard = super::test_render_guard();
+    let Some(ctx) = b.frame_pango_ctx.as_ref().or(b.pango_ctx.as_ref()) else {
+        return crate::paint_surface::monospace_text_x(
+            text,
+            runs,
+            byte_idx,
+            Backend::char_width(b),
+        );
+    };
+    let layout = pango::Layout::new(ctx);
+    layout.set_font_description(Some(&role_font_description(b, role)));
+    super::surface::text_x_at_index(&layout, text, runs, byte_idx)
+}
+
 impl Backend for GtkBackend {
     fn viewport(&self) -> Viewport {
         self.viewport
     }
 
+    fn cell_grid(&self) -> bool {
+        // Cairo draws on a continuous device-independent-pixel surface:
+        // `viewport` is in DIPs, scaled by the display's DPI ratio, not in
+        // whole terminal cells.
+        false
+    }
+
     fn begin_frame(&mut self, viewport: Viewport) {
         self.viewport = viewport;
-        // Bump once per frame so `TermPaintCache::painted_frame`
-        // can detect a terminal that went unpainted for a frame (see its
-        // docs) — must happen before any `draw_terminal` call this frame.
-        self.frame_counter = self.frame_counter.wrapping_add(1);
         // Clear per-frame text regions so stale registrations from the
         // previous frame don't linger. Mirrors TuiBackend::begin_frame.
         self.core.begin_frame();
@@ -2110,16 +1719,12 @@ impl Backend for GtkBackend {
         self.overlay_bounds_this_frame.clear();
         // Clear last frame's painted-text map — see `painted_text`'s docs.
         self.painted_text.clear();
-        // Clear the focused activity bar — re-set by draw_activity_bar
+        // Clear the focused activity bar — re-set by end_frame
         // during the render pass if still focused. Same lifecycle as
         // text_regions.
         self.focused_activity_bar = None;
-        // Clear per-frame tab-bar layout cache for the same reason as
-        // `zones` — a bar that stops painting must stop resolving
-        // `tab_center`/`tab_close_center` too.
-        self.tab_bar_layouts.clear();
         // Clear last frame's modal paint marks so this frame has
-        // to earn them again (via draw_dialog/draw_palette/draw_context_menu).
+        // to earn them again (via draw_primitive/draw_dyn).
         self.modal_stack.borrow_mut().reset_frame_paint();
     }
 
@@ -2136,6 +1741,9 @@ impl Backend for GtkBackend {
     }
 
     fn end_frame(&mut self) {
+        // The rail that holds keyboard focus is whichever activity bar this
+        // frame painted with `is_keyboard_focused` set.
+        self.focused_activity_bar = crate::primitives::activity_bar::painted_keyboard_focused_bar();
         // No-op flush-wise. GTK's `set_draw_func` closure flushes when it
         // returns; this method exists for parity with backends that need
         // an explicit flush.
@@ -2213,7 +1821,7 @@ impl Backend for GtkBackend {
 
     /// Overrides [`crate::gtk::NERD_FONT_FALLBACK_FAMILY`] for every
     /// subsequent `with_nerd_font_fallback`/`chrome_font_description`/
-    /// `tab_bar::tab_icon_font` call in this process. Process-
+    /// `tab_icon_font` call in this process. Process-
     /// wide rather than a field on `self` — see
     /// `crate::gtk::current_nerd_font_fallback_family`'s doc for why.
     fn set_nerd_font_fallback(&mut self, family: &str) {
@@ -2329,7 +1937,28 @@ impl Backend for GtkBackend {
     /// occasional extra, harmless early wake is an accepted tradeoff for
     /// not needing to track "is there already a sooner one pending" state
     /// here.
+    ///
+    /// # Foreign main-context ownership
+    ///
+    /// `glib::source::timeout_add_local_once` panics outright ("default
+    /// main context already acquired by another thread") when the default
+    /// `glib::MainContext` is owned by a *different* thread than the
+    /// caller, so this acquires it first and arms nothing when ownership
+    /// is foreign. Live apps never see that state — GTK's loop owns the
+    /// context from the one thread this method is called on, and a nested
+    /// acquire by the owner always succeeds — but a test process can:
+    /// anything that runs `gtk4::init()` from a harness-spawned thread
+    /// leaves the default context owned by a thread that then exits, and
+    /// every later `request_frame_in` on any other thread would panic.
+    /// Headless [`crate::gtk::testing::GtkDriver`] tests are exactly that
+    /// case, and they have no main loop for the source to fire against
+    /// anyway (they drive `tick()` themselves), so skipping the timer
+    /// costs them nothing a panic did not already cost them.
     fn request_frame_in(&self, delay: Duration) {
+        let context = glib::MainContext::default();
+        let Ok(_owner) = context.acquire() else {
+            return;
+        };
         let wake_id = self.wake_id;
         glib::source::timeout_add_local_once(delay, move || {
             if let Some(callback) = wake_callback_for(wake_id) {
@@ -2375,12 +2004,20 @@ impl Backend for GtkBackend {
         self.drag_state.clone()
     }
 
-    fn focus_manager(&self) -> &crate::focus::FocusManager {
-        &self.focus
+    fn focus_tree(&self) -> &crate::focus::FocusTree {
+        &self.focus_tree
     }
 
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
-        self.focus.set_focus(id)
+        self.focus_tree.set_focus(id.map(|id| (id, None)))
+    }
+
+    fn frame_capture(&mut self) -> Option<&mut crate::frame::FrameCapture> {
+        Some(&mut self.frame_capture)
+    }
+
+    fn last_frame(&self) -> Option<&crate::frame::OwnedFrame> {
+        self.frame_capture.last_frame()
     }
 
     /// Strokes the generic tab-stop focus-ring convention around `rect`.
@@ -2650,16 +2287,6 @@ impl Backend for GtkBackend {
         GtkBackend::set_current_char_width(self, char_width as f64);
     }
 
-    /// `current_chrome_char_width`, not `current_char_width` —
-    /// [`Self::draw_list`] paints row text with `ui_font`,
-    /// and `current_chrome_char_width` is that font's real Pango
-    /// advance, refreshed every frame by [`Self::refresh_chrome_char_width`]
-    /// the same way `current_char_width` is refreshed from the editor
-    /// font. See the field's doc for why the two can disagree.
-    fn list_char_width(&self) -> f32 {
-        self.current_chrome_char_width as f32
-    }
-
     /// Real Pango measurement against a fresh `pango::Layout` built from
     /// `role`'s `FontDescription` — `crate::gtk::
     /// chrome_font_description(&self.ui_font)` for [`crate::FontRole::Chrome`],
@@ -2668,19 +2295,26 @@ impl Backend for GtkBackend {
     /// already resolves per role. Built against the stable
     /// widget-realized `pango_ctx`, not the per-frame `cr`/`layout` pair
     /// from [`Self::current_frame_refs`] — same "works outside a frame
-    /// too" posture as [`Self::data_table_layout`]'s own `pango_ctx` use,
-    /// since an app computing a `Dialog`/`ContextMenu` measure has no
+    /// too" posture as `measure_text`'s own `pango_ctx` use, since an app computing a `Dialog`/`ContextMenu` measure has no
     /// live frame to borrow from.
     ///
-    /// Falls back to a `char_width`-scaled estimate (mirroring
-    /// `PangoTextMeasure`'s own pre-realization fallback) when no
-    /// `pango_ctx` has been set yet — e.g. a `GtkBackend` queried before
-    /// its widget realizes.
+    /// With no `pango_ctx` set, a call inside a frame measures against
+    /// the live frame layout's context instead, so a frame painted on a
+    /// bare Cairo surface still measures each role in its real font.
+    /// Outside both, falls back to a `char_width`-scaled estimate
+    /// (mirroring `PangoTextMeasure`'s own pre-realization fallback) —
+    /// e.g. a `GtkBackend` queried before its widget realizes.
     fn measure_text(&self, text: &str, role: crate::FontRole) -> (f32, f32) {
-        let Some(ctx) = self.pango_ctx.as_ref() else {
+        #[cfg(test)]
+        let _test_render_guard = super::test_render_guard();
+        let ctx = self.pango_ctx.clone().or_else(|| {
+            self.current_frame_refs()
+                .map(|(_, layout)| layout.context())
+        });
+        let Some(ctx) = ctx.as_ref() else {
             let char_w = match role {
-                crate::FontRole::Chrome => self.current_chrome_char_width as f32,
                 crate::FontRole::Editor => self.current_char_width as f32,
+                _ => self.current_chrome_char_width as f32,
             };
             return (
                 (text.chars().count() as f32 * char_w).ceil() + 2.0,
@@ -2688,23 +2322,11 @@ impl Backend for GtkBackend {
             );
         };
         let layout = pango::Layout::new(ctx);
-        let desc = match role {
-            crate::FontRole::Chrome => crate::gtk::chrome_font_description(&self.ui_font),
-            crate::FontRole::Editor => {
-                pango::FontDescription::from_string(&self.editor_font_pango_string())
-            }
-        };
+        let desc = role_font_description(self, role);
         layout.set_font_description(Some(&desc));
         layout.set_text(text);
         let (w, h) = layout.pixel_size();
         (w as f32, h as f32)
-    }
-
-    /// GTK's `ScrolledWindow` overlay scrollbar draws on top of the
-    /// content edge. CSS requests 4px but GTK may allocate slightly
-    /// more; 8px is a safe reserve so text never renders behind it.
-    fn scrollbar_reserve(&self) -> f32 {
-        8.0
     }
 
     /// GTK applies per-line font scale via a Pango scale attr, so scaled
@@ -2712,3113 +2334,6 @@ impl Backend for GtkBackend {
     /// reserve the extra height.
     fn scales_text_rows(&self) -> bool {
         true
-    }
-
-    fn draw_tree(&mut self, rect: QRect, tree: &TreeView) {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tree called outside enter_frame_scope");
-        // Row labels, badges and chevrons are chrome, not editor
-        // content — save the editor font on the shared layout, paint the
-        // tree in `ui_font`, then restore so later draws in this frame
-        // aren't left painting chrome-sized text. `gtk::draw_tree` itself
-        // does all its own text measurement inline against `layout`, so
-        // swapping the font here covers paint and measurement alike.
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_tree(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            tree,
-            &self.current_theme,
-            &self.current_style,
-            self.resolved_row_height(self.current_line_height),
-            self.nerd_fonts_enabled,
-        );
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn draw_tree_with_state(
-        &mut self,
-        rect: QRect,
-        tree: &TreeView,
-        state: &crate::primitives::tree::TreePaintState,
-        focus_ring_visible: bool,
-    ) {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tree_with_state called outside enter_frame_scope");
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_tree_with_state(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            tree,
-            &self.current_theme,
-            &self.current_style,
-            self.resolved_row_height(self.current_line_height),
-            self.nerd_fonts_enabled,
-            state.hovered_idx,
-            state.pressed_idx,
-            focus_ring_visible,
-            state.scroll_px,
-        );
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    /// The tree's real painted row pitch: [`Self::resolved_row_height`]
-    /// of the editor font metric, run through the same
-    /// [`crate::primitives::layout_metrics::tree_row_pitch`] formula
-    /// [`Self::draw_tree`]/[`Self::draw_tree_with_state`] paint rows
-    /// at — not the trait default ([`Backend::line_height`] alone),
-    /// which disagrees with that painted pitch by the leaf/branch
-    /// `1.4×` multiplier `tree_row_pitch` applies (unless
-    /// `tree.style.row_height` overrides it). Matches `MacBackend`'s
-    /// override of the same method.
-    fn tree_scroll_row_height(&self, tree: &TreeView) -> f32 {
-        crate::primitives::layout_metrics::tree_row_pitch(
-            tree,
-            self.resolved_row_height(self.current_line_height),
-        ) as f32
-    }
-
-    fn draw_list(&mut self, rect: QRect, list: &ListView) {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_list called outside enter_frame_scope");
-        // Row labels and icon glyphs (`Icon::glyph`) are chrome, not
-        // editor content — mirrors `Self::draw_tree`'s save/swap/restore
-        // above. Before this, `draw_list` painted with whatever font the
-        // shared layout happened to carry into the frame (typically the
-        // editor font), which has no Nerd-Font fallback family, so an
-        // icon glyph could render as tofu/blank depending on what else is
-        // installed.
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_list(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            list,
-            &self.current_theme,
-            &self.current_style,
-            self.resolved_row_height(self.current_line_height),
-            self.nerd_fonts_enabled,
-        );
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn draw_list_with_state(
-        &mut self,
-        rect: QRect,
-        list: &ListView,
-        state: &crate::primitives::list::ListPaintState,
-        focus_ring_visible: bool,
-    ) {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_list_with_state called outside enter_frame_scope");
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_list_with_state(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            list,
-            &self.current_theme,
-            &self.current_style,
-            self.resolved_row_height(self.current_line_height),
-            self.nerd_fonts_enabled,
-            state.hovered_idx,
-            state.pressed_idx,
-            focus_ring_visible,
-            state.scroll_px,
-        );
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn draw_data_table(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        hovered_idx: Option<usize>,
-    ) -> crate::DataTableLayout {
-        self.draw_data_table_with_glyphs(rect, table, hovered_idx, None)
-    }
-
-    /// [`Self::draw_data_table`] plus an optional
-    /// [`crate::primitives::data_table::DataTableGlyphs`] override for the
-    /// header's sort-direction glyph, honoured in full here (unlike the
-    /// trait default, which ignores `glyphs`).
-    fn draw_data_table_with_glyphs(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        hovered_idx: Option<usize>,
-        glyphs: Option<&crate::primitives::data_table::DataTableGlyphs>,
-    ) -> crate::DataTableLayout {
-        let lh = self.resolved_row_height(self.current_line_height);
-        let theme = self.current_theme;
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_data_table_with_glyphs called outside enter_frame_scope");
-        // `DataTable` is chrome, not editor content — save the editor
-        // font on the shared layout, paint the table in `ui_font`, then
-        // restore, matching `Self::draw_tree`'s save/swap/restore.
-        // `crate::gtk::draw_data_table_with_glyphs` derives its bold/icon
-        // font variants from whatever base font `layout` carries in, so
-        // without this swap it painted with whatever the ambient
-        // per-frame font happened to be (the editor font by default).
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        // `draw_data_table_with_opacity` (not the public
-        // `draw_data_table_with_glyphs`, which always paints at full
-        // opacity) so the table's vertical/horizontal scrollbars follow
-        // the same overlay idle-fade as `Self::draw_scrollbar`.
-        let opacity = self.scrollbar_fade_opacity();
-        let table_layout = crate::gtk::data_table::draw_data_table_with_opacity(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            table,
-            &theme,
-            lh,
-            hovered_idx,
-            glyphs,
-            nerd_fonts_enabled,
-            opacity,
-            None,
-        );
-        layout.set_font_description(saved_font.as_ref());
-        self.record_data_table_painted_text(rect, table, &table_layout, table.scroll_offset, 0.0);
-        table_layout
-    }
-
-    /// [`Self::draw_data_table_with_glyphs`], plus — when
-    /// `state.scroll_px` is `Some` — a pixel-precise scroll position
-    /// instead of only [`crate::DataTable::scroll_offset`]'s whole-row
-    /// value, via [`crate::gtk::data_table::draw_data_table_with_opacity`]
-    /// (same free function [`Self::draw_data_table_with_glyphs`] uses,
-    /// so both paths apply [`Self::scrollbar_fade_opacity`] to the
-    /// scrollbars). `state.scroll_px: None` paints pixel-identically to
-    /// [`Self::draw_data_table_with_glyphs`].
-    fn draw_data_table_with_state(
-        &mut self,
-        rect: QRect,
-        table: &crate::DataTable,
-        state: &crate::primitives::data_table::DataTablePaintState,
-    ) -> crate::DataTableLayout {
-        let lh = self.resolved_row_height(self.current_line_height);
-        let theme = self.current_theme;
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_data_table_with_state called outside enter_frame_scope");
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        // `draw_data_table_with_opacity` directly (not the
-        // `draw_data_table_with_state` free function, which always
-        // paints its scrollbars at full opacity) so the table's
-        // vertical/horizontal scrollbars keep following the same
-        // overlay idle-fade as `Self::draw_data_table_with_glyphs` and
-        // `Self::draw_scrollbar`, even when `state.scroll_px` is `Some`.
-        let opacity = self.scrollbar_fade_opacity();
-        let table_layout = crate::gtk::data_table::draw_data_table_with_opacity(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            table,
-            &theme,
-            lh,
-            state.hovered_idx,
-            None,
-            nerd_fonts_enabled,
-            opacity,
-            state.scroll_px,
-        );
-        layout.set_font_description(saved_font.as_ref());
-
-        let scroll_offset = table.effective_scroll_offset(lh as f32, state.scroll_px);
-        let sub_px = table.scroll_sub_row_px(lh as f32, state.scroll_px);
-        self.record_data_table_painted_text(rect, table, &table_layout, scroll_offset, sub_px);
-        table_layout
-    }
-
-    /// Column headers are now measured via `pango::Layout` instead of
-    /// byte length (which counted UTF-8 bytes rather than characters).
-    /// Routes through [`crate::primitives::layout_metrics::pixel_data_table_layout`]
-    /// with a real Pango measurer built from the widget-realized `pango_ctx`
-    /// (falling back to a character estimate only when no context exists yet).
-    fn data_table_layout(&self, rect: QRect, table: &crate::DataTable) -> crate::DataTableLayout {
-        let char_w = self.current_char_width as f32;
-        let pango_layout = self.chrome_measure_layout();
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-        crate::primitives::layout_metrics::pixel_data_table_layout(
-            table,
-            rect.width,
-            rect.height,
-            self.resolved_row_height(self.current_line_height) as f32,
-            &measure,
-        )
-    }
-
-    fn list_hscrollbar(&self, rect: QRect, list: &ListView) -> Option<crate::Scrollbar> {
-        // `ListView::h_scroll` and `max_content_width` are in character columns,
-        // but GTK works in pixels.  Convert with `current_char_width` so the
-        // returned `Scrollbar` track/thumb are in pixel units — matching what
-        // `gtk::draw_list` paints and what mouse-event coords use.
-        let char_w = self.current_char_width as f32;
-        let max_w_chars = list.max_content_width? as f32;
-        let content_px = max_w_chars * char_w;
-        let border_inset = if list.bordered { char_w } else { 0.0 };
-        let visible_px = (rect.width - 2.0 * border_inset).max(0.0);
-        if content_px <= visible_px {
-            return None;
-        }
-        // Row pitch must match `draw_list`'s own (`resolved_row_height`),
-        // or the thumb geometry drifts from the rows it tracks.
-        let row_h = self.resolved_row_height(self.line_height() as f64) as f32;
-        let track = crate::primitives::list::hscrollbar_track(rect, list.bordered, char_w, row_h);
-        Some(crate::Scrollbar::horizontal(
-            list.id,
-            track,
-            list.h_scroll as f32 * char_w,
-            content_px,
-            visible_px,
-            row_h,
-        ))
-    }
-
-    fn list_vscrollbar(&self, rect: QRect, list: &ListView) -> Option<crate::Scrollbar> {
-        // GTK ListView vertical-scrollbar rasteriser not yet implemented.
-        // Delegate to the primitive's geometry method using pixel units:
-        // each "row" is `resolved_row_height` tall, matching `draw_list`'s
-        // own row pitch. `scrollbar_width` sets the track's column width so
-        // this hit-test agrees exactly with what `draw_list` paints.
-        list.vscrollbar_with_track_width(
-            rect,
-            self.resolved_row_height(self.line_height() as f64) as f32,
-            self.current_style.scrollbar_width,
-        )
-    }
-
-    fn list_layout(&self, rect: QRect, list: &ListView) -> crate::ListViewLayout {
-        crate::gtk::gtk_list_layout(
-            rect.width as f64,
-            rect.height as f64,
-            list,
-            self.resolved_row_height(self.current_line_height),
-            self.current_char_width,
-        )
-    }
-
-    /// Shared field-kind painting lives in
-    /// [`crate::primitives::form::paint`] now — see that fn's doc for why
-    /// `FieldKind::Toolbar` is the one variant painted here instead,
-    /// after `paint` releases its exclusive borrow of `self`.
-    fn draw_form(&mut self, rect: QRect, form: &Form) {
-        let theme = self.current_theme;
-        let flayout = self.form_layout(rect, form);
-        let origin = Point::new(rect.x, rect.y);
-        crate::primitives::form::paint(form, &flayout, self, &theme, origin);
-
-        for vf in &flayout.visible_fields {
-            let Some(field) = form.fields.get(vf.field_idx) else {
-                continue;
-            };
-            let FieldKind::Toolbar(toolbar) = &field.kind else {
-                continue;
-            };
-            let row_x = (origin.x + vf.bounds.x) as f64;
-            let row_y = (origin.y + vf.bounds.y) as f64;
-            let row_w = vf.bounds.width as f64;
-            let row_h = vf.bounds.height as f64;
-
-            let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-            let (cr, layout) = self
-                .current_frame_refs()
-                .expect("GtkBackend::draw_form called outside enter_frame_scope");
-            // A `Toolbar` field's label and embedded toolbar are
-            // chrome, like every other form field label `paint` above
-            // already paints in `ui_font` via `GtkBackend`'s own
-            // (chrome-defaulting) `PaintSurface` impl — save/swap/restore
-            // around this raw `(cr, layout)` measurement + paint too, the
-            // same shape `Self::draw_tree` uses, since neither this
-            // method nor `crate::gtk::toolbar::draw_toolbar` goes through
-            // `PaintSurface`.
-            let saved_font = layout.font_description();
-            layout.set_font_description(Some(&ui_font_desc));
-            let label_text: String = field.label.spans.iter().map(|s| s.text.as_str()).collect();
-            let no_label = label_text.is_empty();
-            layout.set_text(&label_text);
-            let (label_w, _) = layout.pixel_size();
-            let toolbar_x = if no_label {
-                row_x + 6.0
-            } else {
-                row_x + 6.0 + label_w as f64 + 12.0
-            };
-            let toolbar_w = row_x + row_w - toolbar_x;
-            if toolbar_w > 0.0 {
-                crate::gtk::toolbar::draw_toolbar(
-                    cr, layout, toolbar_x, row_y, toolbar_w, row_h, toolbar, &theme, None, None,
-                );
-                layout.set_attributes(None);
-            }
-            layout.set_font_description(saved_font.as_ref());
-        }
-    }
-
-    fn draw_palette(&mut self, rect: QRect, palette: &Palette) {
-        // See `modal_stack.rs`'s "Paint-consistency detection" docs —
-        // records that this palette's surface was actually painted this frame.
-        self.modal_stack.borrow_mut().mark_painted(&palette.id);
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_palette called outside enter_frame_scope");
-        // The command palette is chrome, not editor content — same
-        // save/swap/restore as `Self::draw_tree`, since
-        // `crate::gtk::draw_palette` paints directly against whatever
-        // font `layout` carries in rather than going through
-        // `PaintSurface`.
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        // Calls the shared paint directly (rather than through
-        // `crate::gtk::draw_palette`, whose public signature stays
-        // additive-only and so cannot take a live `&Style`) so this live
-        // backend path honours `Self::set_style` overrides.
-        if rect.width >= 20.0 && rect.height >= self.current_line_height as f32 * 4.0 {
-            let (palette_layout, rows_h) = crate::gtk::gtk_palette_layout(
-                rect.width as f64,
-                rect.height as f64,
-                palette,
-                self.current_line_height,
-            );
-            let area = crate::event::Rect::new(rect.x, rect.y, rect.width, rect.height);
-            let style = self.style();
-            let nerd_fonts_enabled = self.nerd_fonts_enabled;
-            let mut surface = crate::gtk::surface::CairoSurface {
-                cr,
-                layout: Some(layout),
-                translucent_fill: true,
-            };
-            crate::primitives::palette::native_surface_paint::paint(
-                palette,
-                area,
-                &palette_layout,
-                rows_h as f32,
-                self.current_line_height as f32,
-                nerd_fonts_enabled,
-                &mut surface,
-                &self.current_theme,
-                &style,
-            );
-            layout.set_attributes(None);
-        }
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn palette_layout(&self, rect: QRect, palette: &Palette) -> crate::PaletteLayout {
-        crate::gtk::gtk_palette_layout(
-            rect.width as f64,
-            rect.height as f64,
-            palette,
-            self.current_line_height,
-        )
-        .0
-    }
-
-    fn draw_settings_chrome(
-        &mut self,
-        rect: QRect,
-        header_text: &str,
-        query: &str,
-        placeholder: &str,
-        active: bool,
-    ) {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_settings_chrome called outside enter_frame_scope");
-        // The settings panel header/search box is chrome, not editor
-        // content — save the editor font on the shared layout, paint in
-        // `ui_font`, then restore, matching `Self::draw_tree`'s
-        // save/swap/restore.
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_settings_chrome(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.current_line_height,
-            header_text,
-            query,
-            placeholder,
-            active,
-            &self.current_theme,
-        );
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    // ─── Layout-passthrough primitives ─────────────────────────────────────
-    //
-    // Phase B.5b Stage 9: trait extended with `&Layout` parameter per
-    // `docs/decisions/BACKEND_TRAIT_PROPOSAL.md` §6.2. The current GTK rasterisers
-    // (`quadraui_gtk::draw_status_bar` etc.) recompute their own
-    // layout internally, so the `_layout` parameter is currently
-    // ignored — kept for forward compatibility when the GTK
-    // rasterisers are updated to consume it. Behaviour is unchanged.
-
-    // Trait extended with `&Layout` parameter. Three of the five
-    // primitives (status_bar, tab_bar, text_display) have quadraui-side
-    // rasterisers that accept `crate::Theme`; the trait impls route through
-    // them. The remaining two (activity_bar, terminal) have only in-tree
-    // `quadraui_gtk::*` shims that take the legacy `render::Theme`; until
-    // those are lifted into quadraui itself, the trait impls stay as stubs.
-    // The GTK call sites continue to use the legacy shims directly.
-
-    fn draw_status_bar_interactive(
-        &mut self,
-        rect: QRect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-    ) -> crate::StatusBarLayout {
-        self.status_bar_paint_scaled(rect, bar, interaction, 1.0)
-    }
-
-    /// Same paint as [`Self::draw_status_bar_interactive`],
-    /// scaling only this call's chrome font size. Both methods funnel
-    /// through [`Self::status_bar_paint_scaled`] so a fix to one applies to
-    /// both; `1.0` there is exactly this call with no scaling applied.
-    fn draw_status_bar_interactive_scaled(
-        &mut self,
-        rect: QRect,
-        bar: &StatusBar,
-        interaction: &crate::interaction::InteractionState,
-        font_scale: f32,
-    ) -> crate::StatusBarLayout {
-        self.status_bar_paint_scaled(rect, bar, interaction, font_scale)
-    }
-
-    // `status_bar_paint_scaled` — the shared body both methods above
-    // funnel through — is defined in the inherent `impl GtkBackend` block.
-    // A trait impl block may only contain that trait's own items.
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> crate::TabBarHits {
-        // Icon-less bars are the empty-sidecar case of the icon path, so
-        // there is exactly one measurer + one paint loop to keep in sync.
-        self.draw_tab_bar_icons(rect, bar, &[], hovered_close_tab)
-    }
-
-    /// Counterpart to [`Self::draw_tab_bar`] that returns [`TabBarLayout`] instead.
-    fn draw_tab_bar_layout(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        self.draw_tab_bar_icons_layout(rect, bar, &[], hovered_close_tab)
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_icons(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        hovered_close_tab: Option<usize>,
-    ) -> crate::TabBarHits {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tab_bar called outside enter_frame_scope");
-        // Tab labels/segments are chrome, not editor content —
-        // `gtk::draw_tab_bar_icons`'s own doc contract is "caller sets the
-        // desired UI font on `layout` before calling", so set `ui_font`
-        // here and restore the editor font afterward so later draws in
-        // this same frame aren't left painting chrome-sized text.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let (hits, resolved_layout) = crate::gtk::draw_tab_bar_icons(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            icons,
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        // Cache the resolved layout for this bar's WidgetId —
-        // `GtkDriver::tab_center`/`tab_close_center`
-        // resolve against this, since a driver sitting outside the app
-        // has no other way to reach a specific tab's geometry (every tab
-        // paints the same close glyph, so `find` can't disambiguate tab
-        // N's target).
-        self.tab_bar_layouts.insert(bar.id, (rect, resolved_layout));
-        hits
-    }
-
-    /// Counterpart to [`Self::draw_tab_bar_icons`] that returns [`TabBarLayout`] instead.
-    fn draw_tab_bar_icons_layout(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-        hovered_close_tab: Option<usize>,
-    ) -> TabBarLayout {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tab_bar_icons_layout called outside enter_frame_scope");
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        #[allow(deprecated)] // discarded `TabBarHits` half of the pair — issue #823
-        let (_hits, resolved_layout) = crate::gtk::draw_tab_bar_icons(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            icons,
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        self.tab_bar_layouts
-            .insert(bar.id, (rect, resolved_layout.clone()));
-        resolved_layout
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_chrome(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-    ) -> crate::TabBarHits {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tab_bar_with_chrome called outside enter_frame_scope");
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let (hits, resolved_layout) = crate::gtk::draw_tab_bar_icons_with_chrome(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            chrome,
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        self.tab_bar_layouts.insert(bar.id, (rect, resolved_layout));
-        hits
-    }
-
-    /// [`Self::draw_tab_bar_with_chrome`] plus an optional
-    /// [`crate::primitives::tab_bar::TabBarGlyphs`] override for the
-    /// close/dirty glyph, honoured in full here (unlike the trait default,
-    /// which ignores `glyphs`).
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_chrome_and_glyphs(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-        glyphs: Option<&crate::primitives::tab_bar::TabBarGlyphs>,
-    ) -> crate::TabBarHits {
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self.current_frame_refs().expect(
-            "GtkBackend::draw_tab_bar_with_chrome_and_glyphs called outside enter_frame_scope",
-        );
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let (hits, resolved_layout) = crate::gtk::draw_tab_bar_icons_with_chrome_and_glyphs(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            chrome,
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-            glyphs,
-            nerd_fonts_enabled,
-            None,
-            None,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        self.tab_bar_layouts.insert(bar.id, (rect, resolved_layout));
-        hits
-    }
-
-    /// [`Self::draw_tab_bar_with_chrome_and_glyphs`], plus `hovered_tab`/
-    /// `pressed_tab` indices naming the whole tab (not its close glyph)
-    /// the mouse is over/held down on. Paints a tinted background behind
-    /// the hovered or pressed tab — `Theme::list_hover_bg`/`list_pressed_bg`,
-    /// the same derivation `crate::gtk::draw_tab_bar_icons_with_chrome_and_glyphs`'s
-    /// (`#[doc(hidden)]`, so not linked here) own doc explains — rather
-    /// than only tinting the close glyph the
-    /// way [`Self::draw_tab_bar`] already does.
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn draw_tab_bar_with_state(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> crate::TabBarHits {
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tab_bar_with_state called outside enter_frame_scope");
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let (hits, resolved_layout) = crate::gtk::draw_tab_bar_icons_with_chrome_and_glyphs(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            &TabChrome::default(),
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-            None,
-            nerd_fonts_enabled,
-            hovered_tab,
-            pressed_tab,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        self.tab_bar_layouts.insert(bar.id, (rect, resolved_layout));
-        hits
-    }
-
-    /// `TabBarLayout`-returning counterpart to [`Self::draw_tab_bar_with_state`]
-    /// — the twin the `quadraui-binding-core` paint path can actually
-    /// reach, since it calls `draw_tab_bar_layout`, never the deprecated
-    /// `draw_tab_bar`. Same hover/pressed tint as
-    /// [`Self::draw_tab_bar_with_state`]; only the returned type differs.
-    fn draw_tab_bar_layout_with_state(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        hovered_tab: Option<usize>,
-        pressed_tab: Option<usize>,
-    ) -> TabBarLayout {
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tab_bar_layout_with_state called outside enter_frame_scope");
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        #[allow(deprecated)] // discarded `TabBarHits` half of the pair — issue #823
-        let (_hits, resolved_layout) = crate::gtk::draw_tab_bar_icons_with_chrome_and_glyphs(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            &TabChrome::default(),
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-            None,
-            nerd_fonts_enabled,
-            hovered_tab,
-            pressed_tab,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        self.tab_bar_layouts
-            .insert(bar.id, (rect, resolved_layout.clone()));
-        resolved_layout
-    }
-
-    /// Counterpart to [`Self::draw_tab_bar_with_chrome`] that returns [`TabBarLayout`] instead.
-    fn draw_tab_bar_with_chrome_layout(
-        &mut self,
-        rect: QRect,
-        bar: &TabBar,
-        hovered_close_tab: Option<usize>,
-        chrome: &TabChrome,
-    ) -> TabBarLayout {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tab_bar_with_chrome_layout called outside enter_frame_scope");
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        #[allow(deprecated)] // discarded `TabBarHits` half of the pair — issue #823
-        let (_hits, resolved_layout) = crate::gtk::draw_tab_bar_icons_with_chrome(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.width as f64,
-            self.current_line_height,
-            rect.y as f64,
-            rect.height as f64,
-            bar,
-            &[],
-            chrome,
-            &self.current_theme,
-            &self.current_style,
-            hovered_close_tab,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        self.tab_bar_layouts
-            .insert(bar.id, (rect, resolved_layout.clone()));
-        resolved_layout
-    }
-
-    fn draw_activity_bar(
-        &mut self,
-        rect: QRect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-    ) -> Vec<crate::ActivityBarRowHit> {
-        // Track keyboard focus so the GTK runner's key handler can
-        // redirect KeyPressed events to this bar.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_activity_bar called outside enter_frame_scope");
-        cr.save().ok();
-        cr.translate(rect.x as f64, rect.y as f64);
-        let hits = crate::gtk::draw_activity_bar(
-            cr,
-            layout,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            &self.current_theme,
-            hovered_idx,
-            self.nerd_fonts_enabled,
-        );
-        cr.restore().ok();
-        hits
-    }
-
-    fn draw_activity_bar_with_style(
-        &mut self,
-        rect: QRect,
-        bar: &ActivityBar,
-        hovered_idx: Option<usize>,
-        style: &crate::ActivityBarStyle,
-    ) -> Vec<crate::ActivityBarRowHit> {
-        // Track keyboard focus so the GTK runner's key handler can
-        // redirect KeyPressed events to this bar.
-        if bar.is_keyboard_focused {
-            self.focused_activity_bar = Some(bar.id);
-        }
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_activity_bar_with_style called outside enter_frame_scope");
-        cr.save().ok();
-        cr.translate(rect.x as f64, rect.y as f64);
-        let hits = crate::gtk::draw_activity_bar_with_style(
-            cr,
-            layout,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            style,
-            &self.current_theme,
-            hovered_idx,
-            self.nerd_fonts_enabled,
-        );
-        cr.restore().ok();
-        hits
-    }
-
-    fn status_bar_layout(&self, rect: QRect, bar: &StatusBar) -> crate::StatusBarLayout {
-        let char_w = self.current_char_width as f32;
-        let lh = self.current_line_height as f32;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-        // Measure with `ui_font`, matching `draw_status_bar`'s paint
-        // font — a no-paint caller (hit-testing without repainting) must
-        // resolve the same segment widths the paint path produced.
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-        // `layout_padded` (not plain `layout`) so this no-paint
-        // twin agrees with the shared `native_surface_paint::paint`'s
-        // outer edge inset + per-segment padding — see that fn's doc.
-        let result = bar.layout_padded(
-            rect.width,
-            lh,
-            crate::gtk::MIN_GAP_PX,
-            crate::primitives::status_bar::PIXEL_EDGE_INSET,
-            crate::primitives::status_bar::PIXEL_SEGMENT_PADDING,
-            |seg| {
-                let text_w = self.pango_str_width(&pango_layout, &seg.text, char_w);
-                crate::StatusSegmentMeasure::new(text_w)
-            },
-        );
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-        result
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout(&self, rect: QRect, bar: &TabBar) -> crate::TabBarHits {
-        self.tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    /// Issue #919's `TabBarLayout`-returning counterpart to
-    /// [`Self::tab_bar_layout`] above.
-    fn resolve_tab_bar_layout(&self, rect: QRect, bar: &TabBar) -> TabBarLayout {
-        self.resolve_tab_bar_layout_icons(rect, bar, &[])
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_icons(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> crate::TabBarHits {
-        let char_w = self.current_char_width as f32;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-
-        // No Pango handle at all — headless (`GtkDriver`) or a widget
-        // that hasn't realised yet. The char-cell estimate further down
-        // is the only measurement left, and it does *not* agree with the
-        // Pango widths the paint path used, so every click lands left or
-        // right of the glyph the user sees. Prefer the geometry the most
-        // recent `draw_tab_bar` for this bar actually resolved — the same
-        // per-frame cache `GtkDriver::tab_close_center` reads, so the
-        // driver's reported close-button centre and this twin's close
-        // region are the *same numbers* instead of two independent
-        // guesses that only happen to overlap when the host's UI font is
-        // close enough to the 8px nominal cell.
-        if pango_layout.is_none() {
-            if let Some(hits) = self.cached_tab_bar_hits(rect, bar) {
-                return hits;
-            }
-        }
-
-        // Tab labels/segments are chrome, painted with `ui_font` by
-        // `gtk::draw_tab_bar_icons` (via `GtkBackend::draw_tab_bar_icons`,
-        // which sets `ui_font` on the shared layout before calling in).
-        // This no-paint twin must measure with the same font the paint
-        // path uses, or its reported widths (and the icon-font it derives
-        // from `base` below) drift from what's actually on screen —
-        // restored to whatever was set before returning.
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-
-        // Icon reservation, measured with the same Nerd-Font swap
-        // `gtk::draw_tab_bar_icons` paints with — the no-paint twin has to
-        // reserve exactly what the paint does, or every click lands left
-        // of the glyph the user sees. Measuring leaves the shared pango
-        // layout on the icon font, so restore the caller's font before
-        // the label / right-segment measurements below.
-        let icon_extras: Vec<f32> = match &pango_layout {
-            Some(pl) => {
-                let base = pl.font_description().unwrap_or_default();
-                let icon_font = crate::gtk::tab_bar::tab_icon_font(&base);
-                let extras =
-                    crate::gtk::tab_bar::tab_icon_extras(pl, &icon_font, bar.tabs.len(), icons);
-                pl.set_font_description(Some(&base));
-                extras.into_iter().map(|w| w as f32).collect()
-            }
-            // No pango handle (headless / pre-realise): mirror
-            // `pango_str_width`'s own char-cell fallback so the two
-            // estimates stay in the same units.
-            None => (0..bar.tabs.len())
-                .map(|i| match crate::tab_icon_at(icons, i) {
-                    Some(icon) => {
-                        (icon.glyph.chars().count() as f32 * char_w).ceil()
-                            + 2.0
-                            + crate::gtk::tab_bar::TAB_ICON_GAP as f32
-                    }
-                    None => 0.0,
-                })
-                .collect(),
-        };
-
-        let tab_pad: f32 = if bar.compact {
-            2.0
-        } else {
-            self.current_style.tab_padding_x
-        };
-        let tab_inner_gap: f32 = if bar.compact { 4.0 } else { 10.0 };
-        let tab_outer_gap: f32 = if bar.compact { 0.0 } else { 1.0 };
-
-        let tab_name_widths: Vec<f32> = bar
-            .tabs
-            .iter()
-            .map(|t| self.pango_str_width(&pango_layout, &t.label, char_w))
-            .collect();
-
-        // Single shared composition with `resolve_tab_bar_layout_icons` for close-button
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-        // Calls the same `pixel_tab_bar_layout_fitting_boundary` the paint
-        // path (`gtk::tab_bar::draw_tab_bar_icons_with_chrome_and_glyphs`)
-        // calls, so this no-paint twin agrees with what a narrow strip
-        // actually painted instead of reporting the ellipsis-fitted
-        // boundary tab as scrolled out of view.
-        let (layout, corrected_scroll_offset, available_cols, _fitted) =
-            crate::gtk::tab_bar::pixel_tab_bar_layout_fitting_boundary(
-                bar,
-                rect.width,
-                rect.height,
-                tab_pad,
-                tab_inner_gap,
-                tab_outer_gap,
-                &tab_name_widths,
-                &icon_extras,
-                &TabChrome::default(),
-                &measure,
-                pango_layout.as_ref(),
-                char_w,
-                &ui_font_desc,
-                &ui_font_desc,
-            );
-
-        let mut hits = tab_bar_hits_from_layout(&layout, bar);
-        // `TabBarHits` are target-surface coordinates; shift by rect.x to match.
-        crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-        hits.correct_scroll_offset = corrected_scroll_offset;
-        hits.available_cols = available_cols;
-
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-
-        hits
-    }
-
-    /// Counterpart to [`Self::tab_bar_layout_icons`] that returns [`TabBarLayout`] instead.
-    fn resolve_tab_bar_layout_icons(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        icons: &[Option<crate::TabIcon>],
-    ) -> TabBarLayout {
-        let char_w = self.current_char_width as f32;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-
-        if pango_layout.is_none() {
-            if let Some(layout) = self.cached_tab_bar_layout_matching(rect, bar) {
-                return layout;
-            }
-        }
-
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-
-        let icon_extras: Vec<f32> = match &pango_layout {
-            Some(pl) => {
-                let base = pl.font_description().unwrap_or_default();
-                let icon_font = crate::gtk::tab_bar::tab_icon_font(&base);
-                let extras =
-                    crate::gtk::tab_bar::tab_icon_extras(pl, &icon_font, bar.tabs.len(), icons);
-                pl.set_font_description(Some(&base));
-                extras.into_iter().map(|w| w as f32).collect()
-            }
-            None => (0..bar.tabs.len())
-                .map(|i| match crate::tab_icon_at(icons, i) {
-                    Some(icon) => {
-                        (icon.glyph.chars().count() as f32 * char_w).ceil()
-                            + 2.0
-                            + crate::gtk::tab_bar::TAB_ICON_GAP as f32
-                    }
-                    None => 0.0,
-                })
-                .collect(),
-        };
-
-        let tab_pad: f32 = if bar.compact {
-            2.0
-        } else {
-            self.current_style.tab_padding_x
-        };
-        let tab_inner_gap: f32 = if bar.compact { 4.0 } else { 10.0 };
-        let tab_outer_gap: f32 = if bar.compact { 0.0 } else { 1.0 };
-
-        let tab_name_widths: Vec<f32> = bar
-            .tabs
-            .iter()
-            .map(|t| self.pango_str_width(&pango_layout, &t.label, char_w))
-            .collect();
-
-        // Single shared composition with `tab_bar_layout_icons` for close-button
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-        // See `tab_bar_layout_icons` for why this goes through
-        // `pixel_tab_bar_layout_fitting_boundary` rather than
-        // `pixel_tab_bar_layout` directly.
-        let (layout, _corrected_scroll_offset, _available_cols, _fitted) =
-            crate::gtk::tab_bar::pixel_tab_bar_layout_fitting_boundary(
-                bar,
-                rect.width,
-                rect.height,
-                tab_pad,
-                tab_inner_gap,
-                tab_outer_gap,
-                &tab_name_widths,
-                &icon_extras,
-                &TabChrome::default(),
-                &measure,
-                pango_layout.as_ref(),
-                char_w,
-                &ui_font_desc,
-                &ui_font_desc,
-            );
-
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-
-        layout
-    }
-
-    #[allow(deprecated)] // returns the deprecated `TabBarHits` — issue #823
-    fn tab_bar_layout_with_chrome(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        chrome: &TabChrome,
-    ) -> crate::TabBarHits {
-        let char_w = self.current_char_width as f32;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-
-        // See `tab_bar_layout_icons` for why a missing Pango handle falls
-        // back to the most recent paint's cached geometry rather than a
-        // char-cell guess that would disagree with the bracket glyphs'
-        // actual measured width.
-        if pango_layout.is_none() {
-            if let Some(hits) = self.cached_tab_bar_hits(rect, bar) {
-                return hits;
-            }
-        }
-
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-
-        let tab_pad: f32 = if bar.compact {
-            2.0
-        } else {
-            self.current_style.tab_padding_x
-        };
-        let tab_inner_gap: f32 = if bar.compact { 4.0 } else { 10.0 };
-        let tab_outer_gap: f32 = if bar.compact { 0.0 } else { 1.0 };
-
-        let tab_name_widths: Vec<f32> = bar
-            .tabs
-            .iter()
-            .map(|t| self.pango_str_width(&pango_layout, &t.label, char_w))
-            .collect();
-        // No icon sidecar on this path: zero-width icon reservation per tab.
-        let icon_extras = vec![0.0_f32; bar.tabs.len()];
-
-        // Single shared composition with `resolve_tab_bar_layout_with_chrome`.
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-        // See `tab_bar_layout_icons` for why this goes through
-        // `pixel_tab_bar_layout_fitting_boundary` rather than
-        // `pixel_tab_bar_layout` directly.
-        let (layout, corrected_scroll_offset, available_cols, _fitted) =
-            crate::gtk::tab_bar::pixel_tab_bar_layout_fitting_boundary(
-                bar,
-                rect.width,
-                rect.height,
-                tab_pad,
-                tab_inner_gap,
-                tab_outer_gap,
-                &tab_name_widths,
-                &icon_extras,
-                chrome,
-                &measure,
-                pango_layout.as_ref(),
-                char_w,
-                &ui_font_desc,
-                &ui_font_desc,
-            );
-
-        let mut hits = tab_bar_hits_from_layout(&layout, bar);
-        crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64);
-        hits.correct_scroll_offset = corrected_scroll_offset;
-        hits.available_cols = available_cols;
-
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-
-        hits
-    }
-
-    /// Counterpart to [`Self::tab_bar_layout_with_chrome`] that returns [`TabBarLayout`] instead.
-    fn resolve_tab_bar_layout_with_chrome(
-        &self,
-        rect: QRect,
-        bar: &TabBar,
-        chrome: &TabChrome,
-    ) -> TabBarLayout {
-        let char_w = self.current_char_width as f32;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-
-        if pango_layout.is_none() {
-            if let Some(layout) = self.cached_tab_bar_layout_matching(rect, bar) {
-                return layout;
-            }
-        }
-
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-
-        let tab_pad: f32 = if bar.compact {
-            2.0
-        } else {
-            self.current_style.tab_padding_x
-        };
-        let tab_inner_gap: f32 = if bar.compact { 4.0 } else { 10.0 };
-        let tab_outer_gap: f32 = if bar.compact { 0.0 } else { 1.0 };
-
-        let tab_name_widths: Vec<f32> = bar
-            .tabs
-            .iter()
-            .map(|t| self.pango_str_width(&pango_layout, &t.label, char_w))
-            .collect();
-        let icon_extras = vec![0.0_f32; bar.tabs.len()];
-
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-        // See `tab_bar_layout_icons` for why this goes through
-        // `pixel_tab_bar_layout_fitting_boundary` rather than
-        // `pixel_tab_bar_layout` directly.
-        let (layout, _corrected_scroll_offset, _available_cols, _fitted) =
-            crate::gtk::tab_bar::pixel_tab_bar_layout_fitting_boundary(
-                bar,
-                rect.width,
-                rect.height,
-                tab_pad,
-                tab_inner_gap,
-                tab_outer_gap,
-                &tab_name_widths,
-                &icon_extras,
-                chrome,
-                &measure,
-                pango_layout.as_ref(),
-                char_w,
-                &ui_font_desc,
-                &ui_font_desc,
-            );
-
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-
-        layout
-    }
-
-    fn activity_bar_layout(&self, rect: QRect, bar: &ActivityBar) -> Vec<crate::ActivityBarRowHit> {
-        activity_bar_hits(rect, bar, crate::gtk::ACTIVITY_ROW_PX as f32)
-    }
-
-    fn draw_terminal(&mut self, rect: QRect, term: &TerminalPrim) {
-        let lh = self.current_line_height;
-        let cw = self.current_char_width;
-        let theme = self.current_theme;
-
-        let sb_width = match &term.scrollbar {
-            Some(sb) => sb.width.map(|w| w as f64).unwrap_or(8.0),
-            None => 0.0,
-        };
-        let cell_area_w = (rect.width as f64 - sb_width).max(0.0);
-
-        // Dirty-row fast path. Reuse the previous frame's cache
-        // entry for this terminal id only when every geometry input that
-        // affects row alignment is unchanged, the theme hasn't changed
-        // (a same-content row can still need repainting if a
-        // `selected`/`is_cursor`/`is_find_match` overlay's colour moved),
-        // *and* nothing else could have painted over these pixels since —
-        // see `TermPaintCache`'s docs for what each guard rules out.
-        // `dirty_rows` then comes back `Some(rows)` (paint only `rows`,
-        // possibly empty) or `None` (row counts differ — full repaint).
-        let modal_empty_now = self.modal_stack.borrow().is_empty();
-        let frame_now = self.frame_counter;
-        // Direct `==` on the `f64`/`Theme` fields below is safe only
-        // because each is deterministically *recomputed* every frame
-        // (from layout/font metrics or `set_theme`'s argument), never
-        // accumulated. A future refactor that turns any of them into a
-        // running sum would silently defeat the fast path (forcing extra
-        // full repaints) rather than corrupt output — but it would no
-        // longer be safe to compare this way.
-        let dirty_rows: Option<Vec<usize>> =
-            self.term_paint_cache.get(&term.id).and_then(|cached| {
-                if cached.rect == rect
-                    && cached.line_height == lh
-                    && cached.char_width == cw
-                    && cached.cell_area_w == cell_area_w
-                    && cached.painted_frame.wrapping_add(1) == frame_now
-                    && cached.modal_was_empty
-                    && modal_empty_now
-                    && cached.theme == theme
-                {
-                    term.dirty_rows(&cached.term)
-                } else {
-                    None
-                }
-            });
-
-        match &dirty_rows {
-            Some(rows) => {
-                // Fast path: geometry is unchanged (checked above), so
-                // there's no newly-exposed area needing the full-pane
-                // clear below, and rows outside `rows` are assumed
-                // already correct on GTK's persistent render surface —
-                // skip them (and, when `rows` is empty, skip painting
-                // entirely — e.g. a cursor-blink tick with no new PTY
-                // output).
-                if !rows.is_empty() {
-                    // The terminal is editor-class — paint through
-                    // `EditorSurface` so its cell glyphs keep painting
-                    // in the editor font even though `GtkBackend`'s own
-                    // `PaintSurface` impl now defaults to `ui_font` (see
-                    // that impl's doc).
-                    let mut surface = EditorSurface { backend: self };
-                    crate::primitives::terminal::paint(
-                        term,
-                        &mut surface,
-                        &theme,
-                        rect.x,
-                        rect.y,
-                        cell_area_w as f32,
-                        rect.height,
-                        lh as f32,
-                        cw as f32,
-                        Some(rows),
-                    );
-                }
-            }
-            None => {
-                // Clear the entire terminal pane to the terminal background before
-                // painting cells. `primitives::terminal::paint` only
-                // fills each *live* cell's own background, so without this any pixel
-                // the current grid doesn't cover — a sub-cell sliver, the strip below
-                // the last row, or (critically) a region GTK didn't re-clear on an
-                // interactive-resize frame where the widget's cached render node is
-                // partially reused — keeps showing glyphs from the pre-resize frame.
-                // That was the "stale ~ / > prompt fragments stuck on rows that
-                // should be blank after a shrink-then-expand" ghosting. vimcode's
-                // bespoke renderer does the same full-pane fill first; the trait doc
-                // on `primitives::terminal::paint` delegates this to the caller, and
-                // the GTK backend is that caller. Filling with `theme.background`
-                // rather than a hardcoded `rgb(30, 30, 30)` keeps
-                // this blank-area fill consistent with whatever palette the app
-                // built — a light theme no longer shows a dark terminal pane
-                // through every uncovered pixel.
-                self.surface_fill_rect(rect, theme.background);
-
-                // See the matching comment on the fast-path call above
-                // — the terminal needs `EditorSurface`, not bare
-                // `self`.
-                let mut surface = EditorSurface { backend: self };
-                crate::primitives::terminal::paint(
-                    term,
-                    &mut surface,
-                    &theme,
-                    rect.x,
-                    rect.y,
-                    cell_area_w as f32,
-                    rect.height,
-                    lh as f32,
-                    cw as f32,
-                    None,
-                );
-            }
-        }
-
-        if let Some(ref sb_state) = term.scrollbar {
-            let sb = crate::primitives::scrollbar::Scrollbar::vertical(
-                term.id,
-                crate::event::Rect::new(
-                    rect.x + cell_area_w as f32,
-                    rect.y,
-                    sb_width as f32,
-                    rect.height,
-                ),
-                sb_state.effective_scroll_offset() as f32,
-                sb_state.total_lines as f32,
-                sb_state.visible_lines as f32,
-                lh as f32,
-            );
-            crate::primitives::scrollbar::native_surface_paint::paint(&sb, self, &theme);
-        }
-
-        // Terminal cell glyphs now reach painted-text tracking via
-        // `surface_draw_text_run_styled`, closing the gap that existed before
-        // `primitives::terminal::paint` unified all backend implementations.
-        self.register_zone(term.id, rect);
-
-        // Remember this frame's snapshot and geometry so the next
-        // `draw_terminal` call for this id can attempt the fast path.
-        self.term_paint_cache.insert(
-            term.id,
-            TermPaintCache {
-                term: term.clone(),
-                rect,
-                line_height: lh,
-                char_width: cw,
-                cell_area_w,
-                painted_frame: frame_now,
-                modal_was_empty: modal_empty_now,
-                theme,
-            },
-        );
-    }
-
-    /// Shared divider painting lives in
-    /// [`crate::primitives::terminal::paint_divider`] now.
-    fn draw_terminal_divider(&mut self, rect: QRect) {
-        let theme = self.current_theme;
-        crate::primitives::terminal::paint_divider(self, rect.x, rect.y, rect.height, &theme);
-        // The primitive takes no `WidgetId` of its own (there is at
-        // most one divider on screen at a time), so register a fixed
-        // chrome id — on a pixel backend this paints strokes only, so
-        // without a zone the frame is indistinguishable from one where
-        // the no-op trait default silently dropped the call (C0 paint
-        // smoke, contract §5b).
-        self.register_zone(WidgetId::new("chrome:terminal-divider"), rect);
-    }
-
-    /// A pixel backend can honor `rect` exactly, unlike the old
-    /// per-row `StatusBar` hack this replaces — see
-    /// `Backend::draw_solid_fill`'s doc for why that hack produced a
-    /// dashed divider here specifically.
-    fn draw_solid_fill(&mut self, rect: QRect, color: Color) {
-        self.surface_fill_rect(rect, color);
-        // Chrome-only paint (no text of its own) — see
-        // `TuiBackend::draw_solid_fill`'s identical registration for why.
-        self.register_zone(WidgetId::new("chrome:solid-fill"), rect);
-    }
-
-    /// Shared text-display painting lives in
-    /// [`crate::primitives::text_display::paint`] now — see that fn's
-    /// doc for the divergence (Windows's bold-span support) resolved
-    /// while unifying `gtk::text_display::draw_text_display`,
-    /// `macos::text_display::draw_text_display` and
-    /// `win::text_display::draw_text_display` into one implementation.
-    fn draw_text_display(&mut self, rect: QRect, td: &TextDisplay) {
-        let theme = self.current_theme;
-        let line_height = self.current_line_height as f32;
-        let char_width = self.current_char_width as f32;
-        // The text display is editor-class — see the matching comment
-        // on `Self::draw_terminal` / `EditorSurface`'s own doc.
-        let mut surface = EditorSurface { backend: self };
-        crate::primitives::text_display::paint(
-            td,
-            rect,
-            &mut surface,
-            &theme,
-            line_height,
-            char_width,
-        );
-    }
-
-    fn draw_command_line(&mut self, rect: QRect, cmd: &CommandLine) {
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_command_line called outside enter_frame_scope");
-        crate::gtk::command_line::draw_command_line(
-            cr,
-            layout,
-            cmd,
-            &self.current_theme,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            self.current_line_height,
-            self.current_char_width as f32,
-        );
-    }
-
-    fn draw_command_line_selection(
-        &mut self,
-        rect: QRect,
-        cmd: &CommandLine,
-        selection: Option<(usize, usize)>,
-    ) {
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_command_line_selection called outside enter_frame_scope");
-        crate::gtk::command_line::draw_command_line_selection(
-            cr,
-            layout,
-            cmd,
-            &self.current_theme,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            self.current_line_height,
-            self.current_char_width as f32,
-            selection,
-        );
-    }
-
-    fn command_line_layout(
-        &self,
-        rect: QRect,
-        cmd: &CommandLine,
-    ) -> crate::primitives::command_line::CommandLineLayout {
-        crate::gtk::command_line::gtk_command_line_layout(
-            cmd,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            self.current_line_height,
-            self.current_char_width as f32,
-        )
-    }
-
-    fn text_display_layout(
-        &self,
-        rect: QRect,
-        td: &TextDisplay,
-    ) -> crate::primitives::text_display::TextDisplayLayout {
-        crate::gtk::gtk_text_display_layout(
-            td,
-            rect,
-            self.current_line_height,
-            self.current_char_width,
-        )
-    }
-
-    /// Routes through the shared
-    /// [`crate::primitives::text_input::paint`] via `self`'s own
-    /// [`PaintSurface`] impl — same unwrapped-`self` shape as
-    /// [`Self::draw_number_input`]/[`Self::draw_combo_box`]. `self`'s
-    /// `PaintSurface::surface_draw_text_run` already forces `ui_font`
-    /// (see that method's doc), so no explicit font save/swap/restore is
-    /// needed here.
-    fn draw_text_input(
-        &mut self,
-        rect: QRect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        let theme = self.current_theme;
-        let style = self.style();
-        let lh = self.current_line_height as f32;
-        let cw = self.current_char_width as f32;
-        let layout = crate::gtk::gtk_text_input_layout(ti, rect, lh, cw);
-        crate::primitives::text_input::paint(ti, &layout, self, &theme, &style);
-        layout
-    }
-
-    fn text_input_layout(
-        &self,
-        rect: QRect,
-        ti: &crate::primitives::text_input::TextInput,
-    ) -> crate::primitives::text_input::TextInputLayout {
-        crate::gtk::gtk_text_input_layout(
-            ti,
-            rect,
-            self.current_line_height as f32,
-            self.current_char_width as f32,
-        )
-    }
-
-    fn draw_number_input(
-        &mut self,
-        number_input: &crate::primitives::number_input::NumberInput,
-        layout: &crate::primitives::number_input::NumberInputLayout,
-    ) {
-        // `NumberInput`'s stepper glyphs and field text are chrome, not
-        // editor content — `self`'s own `PaintSurface::surface_draw_text_run`
-        // already forces `ui_font`, same as `Self::draw_panel` /
-        // `Self::draw_scrollbar`'s unwrapped-`self` shape, so no explicit
-        // font save/swap/restore is needed here.
-        let theme = self.current_theme;
-        crate::primitives::number_input::native_surface_paint::paint(
-            number_input,
-            layout,
-            self,
-            &theme,
-        );
-        self.register_zone(number_input.id, layout.bounds);
-    }
-
-    fn draw_combo_box(
-        &mut self,
-        combo_box: &crate::primitives::combo_box::ComboBox,
-        layout: &crate::primitives::combo_box::ComboBoxLayout,
-    ) {
-        // Same unwrapped-`self` shape as `Self::draw_number_input` above —
-        // field and dropdown-row labels are chrome text.
-        let theme = self.current_theme;
-        crate::primitives::combo_box::native_surface_paint::paint(combo_box, layout, self, &theme);
-        self.register_zone(combo_box.id, layout.field_bounds);
-    }
-
-    fn draw_date_picker(
-        &mut self,
-        date_picker: &crate::primitives::date_picker::DatePicker,
-        layout: &crate::primitives::date_picker::DatePickerLayout,
-    ) {
-        let theme = self.current_theme;
-        crate::primitives::date_picker::native_surface_paint::paint(
-            date_picker,
-            layout,
-            self,
-            &theme,
-        );
-        self.register_zone(date_picker.id, layout.bounds());
-    }
-
-    fn draw_tooltip(&mut self, tooltip: &crate::Tooltip, layout_arg: &crate::TooltipLayout) {
-        self.draw_tooltip_with_chrome(tooltip, layout_arg, &crate::TooltipChrome::default());
-    }
-
-    fn draw_tooltip_with_chrome(
-        &mut self,
-        tooltip: &crate::Tooltip,
-        layout_arg: &crate::TooltipLayout,
-        chrome: &crate::TooltipChrome,
-    ) {
-        let style = self.style();
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_tooltip called outside enter_frame_scope");
-        // Tooltip text is chrome, not editor content — save the editor
-        // font on the shared layout, paint in `ui_font`, then restore,
-        // matching `Self::draw_tree`'s save/swap/restore.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        // Calls the shared paint directly (rather than through
-        // `crate::gtk::draw_tooltip_with_chrome`, whose public signature
-        // stays additive-only and so cannot take a live `&Style`) so
-        // this live backend path honours `Self::set_style` overrides —
-        // see `crate::gtk::draw_tooltip_with_chrome`'s own doc.
-        let mut surface = crate::gtk::surface::CairoSurface {
-            cr,
-            layout: Some(pango_layout),
-            translucent_fill: true,
-        };
-        crate::primitives::tooltip::native_surface_paint::paint(
-            tooltip,
-            layout_arg,
-            chrome,
-            self.current_line_height as f32,
-            self.current_char_width as f32,
-            &mut surface,
-            &self.current_theme,
-            &style,
-        );
-        pango_layout.set_attributes(None);
-        pango_layout.set_font_description(saved_font.as_ref());
-        // Register the tooltip's own surface — see the matching
-        // comment on `TuiBackend::draw_tooltip`. GTK already painted a
-        // full 4-sided box here before TUI did; this just makes
-        // that box observable to a structural-parity assertion.
-        self.register_zone(tooltip.id, layout_arg.bounds);
-        // See `overlay_bounds_this_frame`'s own doc: a later
-        // `draw_focus_ring` call this same frame must not stroke over
-        // this tooltip.
-        self.overlay_bounds_this_frame.push(layout_arg.bounds);
-    }
-
-    fn draw_context_menu(
-        &mut self,
-        menu: &crate::ContextMenu,
-        layout_arg: &crate::ContextMenuLayout,
-    ) -> Vec<(QRect, crate::WidgetId)> {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&menu.id);
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_context_menu called outside enter_frame_scope");
-        // Dropdown items are chrome, not editor content — save/swap/restore like
-        // `Self::draw_menu_bar`, so the bar and dropdown agree within a single frame.
-        // Calls the shared paint directly so this live backend path honours
-        // `Self::set_style` overrides.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        // Calls the shared paint directly (rather than through
-        // `crate::gtk::draw_context_menu`, whose public signature stays
-        // additive-only and so cannot take a live `&Style`) so this live
-        // backend path honours `Self::set_style` overrides.
-        let style = self.style();
-        // `None` keeps `paint_with_glyphs`'s check/arrow defaults; the
-        // flag resolves an item's own `ContextMenuItem::icon`.
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let mut surface = crate::gtk::surface::CairoSurface {
-            cr,
-            layout: Some(pango_layout),
-            translucent_fill: true,
-        };
-        let hits = crate::primitives::context_menu::native_surface_paint::paint_with_glyphs(
-            menu,
-            layout_arg,
-            crate::accelerator::Platform::Linux,
-            &mut surface,
-            &self.current_theme,
-            &style,
-            None,
-            nerd_fonts_enabled,
-        );
-        pango_layout.set_attributes(None);
-        pango_layout.set_font_description(saved_font.as_ref());
-        hits
-    }
-
-    /// [`Self::draw_context_menu`] plus an optional
-    /// [`crate::primitives::context_menu::ContextMenuGlyphs`] override for
-    /// the checked-item check mark and submenu pull-right arrow, honoured
-    /// in full here (unlike the trait default, which ignores `glyphs`).
-    fn draw_context_menu_with_glyphs(
-        &mut self,
-        menu: &crate::ContextMenu,
-        layout_arg: &crate::ContextMenuLayout,
-        glyphs: Option<&crate::primitives::context_menu::ContextMenuGlyphs>,
-    ) -> Vec<(QRect, crate::WidgetId)> {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&menu.id);
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_context_menu_with_glyphs called outside enter_frame_scope");
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        // Calls the shared paint directly (rather than through
-        // `crate::gtk::draw_context_menu`, whose public signature stays
-        // additive-only and so cannot take a live `&Style`) so this live
-        // backend path honours `Self::set_style` overrides.
-        let style = self.style();
-        let nerd_fonts_enabled = self.nerd_fonts_enabled;
-        let mut surface = crate::gtk::surface::CairoSurface {
-            cr,
-            layout: Some(pango_layout),
-            translucent_fill: true,
-        };
-        let hits = crate::primitives::context_menu::native_surface_paint::paint_with_glyphs(
-            menu,
-            layout_arg,
-            crate::accelerator::Platform::Linux,
-            &mut surface,
-            &self.current_theme,
-            &style,
-            glyphs,
-            nerd_fonts_enabled,
-        );
-        pango_layout.set_attributes(None);
-        pango_layout.set_font_description(saved_font.as_ref());
-        hits
-    }
-
-    fn draw_dialog(
-        &mut self,
-        dialog: &crate::Dialog,
-        dialog_layout: &crate::DialogLayout,
-    ) -> Vec<QRect> {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&dialog.id);
-        let line_height = self.current_line_height;
-        let theme = self.current_theme;
-        let style = self.style();
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_dialog called outside enter_frame_scope");
-        // Calls the shared paint directly (rather than through
-        // `crate::gtk::draw_dialog`, whose public signature stays
-        // additive-only and so cannot take a live `&Style`) so this live
-        // backend path honours `Self::set_style` overrides — the
-        // font-swap/toolbar-sub-paint/restore steps below mirror that
-        // free function's own body exactly.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let mut surface = crate::gtk::surface::CairoSurface {
-            cr,
-            layout: Some(pango_layout),
-            translucent_fill: true,
-        };
-        let rects = crate::primitives::dialog::native_surface_paint::paint(
-            dialog,
-            dialog_layout,
-            line_height as f32,
-            &mut surface,
-            &theme,
-            &style,
-        );
-        if let (Some(input_b), Some(crate::primitives::dialog::DialogInput::Toolbar(toolbar))) =
-            (dialog_layout.input_bounds, dialog.input.as_ref())
-        {
-            crate::gtk::toolbar::draw_toolbar(
-                cr,
-                pango_layout,
-                input_b.x as f64,
-                input_b.y as f64,
-                input_b.width as f64,
-                input_b.height as f64,
-                toolbar,
-                &theme,
-                None,
-                None,
-            );
-        }
-        pango_layout.set_attributes(None);
-        pango_layout.set_font_description(saved_font.as_ref());
-        rects
-    }
-
-    fn draw_float(
-        &mut self,
-        float: &crate::primitives::float::Float,
-        layout: &crate::primitives::float::FloatLayout,
-    ) {
-        // See draw_palette for why this happens before the frame borrow.
-        self.modal_stack.borrow_mut().mark_painted(&float.id);
-        let theme = self.current_theme;
-        crate::primitives::float::native_surface_paint::paint(float, layout, self, &theme);
-        // Same convention `draw_scrollbar` uses for a chrome-only
-        // primitive with no painted text of its own: register the
-        // float's own bounds under its id so it's inventory-observable.
-        self.register_zone(float.id, layout.bounds);
-    }
-
-    // ─── #13: trait coverage for the rest of the rasterised primitives ──
-
-    fn draw_multi_section_view(
-        &mut self,
-        rect: QRect,
-        view: &crate::primitives::multi_section_view::MultiSectionView,
-    ) {
-        let line_height = self.current_line_height;
-        let theme = self.current_theme;
-        let nerd_fonts = self.nerd_fonts_enabled;
-        let caret_visible = self.caret_visible();
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_multi_section_view called outside enter_frame_scope");
-        // Section headers and `Tree`/`List` body rows (icon glyphs
-        // included) are sidebar chrome, not editor content — same
-        // save/swap/restore `Self::draw_tree`/`Self::draw_list` use.
-        // `SectionBody::Terminal`/`Custom` are host-painted no-ops here
-        // (see `gtk::draw_multi_section_view`'s own body dispatch), so
-        // they're unaffected by the swap.
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_multi_section_view(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            view,
-            &theme,
-            &self.current_style,
-            line_height,
-            nerd_fonts,
-            caret_visible,
-        );
-        layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn msv_layout(
-        &self,
-        rect: QRect,
-        view: &crate::primitives::multi_section_view::MultiSectionView,
-    ) -> crate::primitives::multi_section_view::MultiSectionViewLayout {
-        crate::gtk::gtk_msv_layout(view, rect, self.current_line_height)
-    }
-
-    fn msv_metrics(&self) -> crate::primitives::multi_section_view::MsvLayoutMetrics {
-        crate::gtk::multi_section_view::metrics_for(self.current_line_height, false)
-    }
-
-    /// Mirrors [`Self::form_layout`]'s pattern: measures the chevron
-    /// glyph actually configured on `tree.style` through a real Pango
-    /// layout (via [`Self::chrome_measure_layout`]) instead of
-    /// `gtk_tree_layout`'s `line_height * 0.65` estimate, so a caller
-    /// hit-testing outside a paint frame agrees with what
-    /// `Self::draw_tree` paints.
-    fn tree_layout(&self, rect: QRect, tree: &TreeView) -> crate::primitives::tree::TreeViewLayout {
-        let char_w = self.current_char_width;
-        let pango_layout = self.chrome_measure_layout();
-        crate::gtk::gtk_tree_layout_measured(
-            tree,
-            rect,
-            self.resolved_row_height(self.current_line_height),
-            pango_layout.as_ref(),
-            char_w,
-            self.current_style.row_padding_x,
-        )
-    }
-
-    fn tree_vscrollbar(&self, rect: QRect, tree: &TreeView) -> Option<crate::Scrollbar> {
-        // Delegate to the primitive's geometry method, using the same
-        // per-row pitch `Self::tree_layout` (via `layout_metrics::tree_layout`)
-        // actually paints — not the raw `line_height`. Unlike `ListView`
-        // (whose items really are `line_height` tall, see
-        // `GtkBackend::list_vscrollbar`), `TreeView` rows pitch at
-        // `line_height * 1.4` (or `TreeStyle::row_height`); see
-        // `layout_metrics::tree_row_pitch`'s doc.
-        //
-        // Track width is the live `self.current_style.scrollbar_width`
-        // token, not the fixed `TREE_VSCROLLBAR_WIDTH` literal — same
-        // live field `Self::list_vscrollbar` already passes, so a
-        // host-set override can't make this hit-test geometry disagree
-        // with what `crate::primitives::tree::native_surface_paint::paint`
-        // (reached through `Self::draw_tree`) actually painted.
-        let row_h = crate::primitives::layout_metrics::tree_row_pitch(
-            tree,
-            self.resolved_row_height(self.current_line_height),
-        );
-        tree.vscrollbar_with_track_width(rect, row_h as f32, self.current_style.scrollbar_width)
-    }
-
-    fn tree_paints_own_scrollbar(&self) -> bool {
-        true
-    }
-
-    /// Delegates to [`crate::primitives::layout_metrics::form_field_measure`]
-    /// — the shared measurer that `macos::form::mac_form_layout` and
-    /// `win::form::win_form_layout` already use. Measures one row per field,
-    /// matching what GTK paints.
-    fn form_layout(&self, rect: QRect, form: &Form) -> crate::primitives::form::FormLayout {
-        let row_h = crate::primitives::layout_metrics::form_row_height(self.current_line_height);
-        let char_w = self.current_char_width as f32;
-        let pango_layout = self.chrome_measure_layout();
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-
-        form.layout(rect.width, rect.height, |i| {
-            crate::primitives::layout_metrics::form_field_measure(&form.fields[i], row_h, &measure)
-        })
-    }
-
-    fn draw_editor(
-        &mut self,
-        rect: QRect,
-        editor: &crate::primitives::editor::Editor,
-    ) -> crate::backend::EditorPaintResult {
-        let line_height = self.current_line_height;
-        let char_width = self.current_char_width;
-        let theme = self.current_theme;
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_editor called outside enter_frame_scope");
-        // GTK draw_editor needs FontMetrics; resolve from the layout's
-        // font description. The TUI return type carries a TUI-specific
-        // cursor cell — GTK paints its own caret, so we return the
-        // default. Future GTK refinement can populate fields if hosts
-        // need GTK-side cursor pixel coordinates.
-        let pango_ctx = pango_layout.context();
-        let font_desc = pango_layout
-            .font_description()
-            .or_else(|| pango_ctx.font_description());
-        let metrics = pango_ctx.metrics(font_desc.as_ref(), None);
-        super::editor::draw_editor_with_options_and_v_scrollbar_w(
-            cr,
-            pango_layout,
-            &metrics,
-            editor,
-            &theme,
-            char_width,
-            line_height,
-            crate::primitives::editor::EditorPaintOptions::default(),
-            self.editor_v_scrollbar_w,
-        );
-        // Stash the exact layout just painted with — see the field doc
-        // on `last_editor_pango_layout` for why this is necessary
-        // rather than relying on `current_frame_refs()` alone.
-        self.last_editor_pango_layout = Some(pango_layout.clone());
-        let _ = rect;
-        crate::backend::EditorPaintResult::default()
-    }
-
-    fn set_editor_v_scrollbar_width(&mut self, px: Option<f32>) {
-        self.editor_v_scrollbar_w = px;
-    }
-
-    fn editor_v_scrollbar_width(&self) -> Option<f32> {
-        self.editor_v_scrollbar_w
-    }
-
-    fn editor_col_at_x(
-        &self,
-        layout: &crate::primitives::editor::EditorLayout,
-        editor: &crate::primitives::editor::Editor,
-        view_row: usize,
-        x: f32,
-    ) -> usize {
-        let Some(line) = editor.lines.get(view_row) else {
-            return layout.col_at_x(editor, view_row, x);
-        };
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout
-            .or_else(|| self.last_editor_pango_layout.clone())
-            // Applies the live editor font, so clicks resolve against the correct
-            // glyph widths even when no editor frame has been painted yet.
-            .or_else(|| self.editor_pango_layout());
-        let Some(pango_layout) = pango_layout else {
-            return layout.col_at_x(editor, view_row, x);
-        };
-        crate::gtk::editor_col_at_x(&pango_layout, line, layout, x)
-    }
-
-    fn draw_message_list(
-        &mut self,
-        rect: QRect,
-        list: &crate::primitives::message_list::MessageList,
-    ) {
-        let line_height = self.current_line_height;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_message_list called outside enter_frame_scope");
-        // MessageList rows are chrome, not editor content — save the
-        // editor font on the shared layout, paint in `ui_font`, then
-        // restore, matching `Self::draw_tree`'s save/swap/restore.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_message_list(
-            cr,
-            pango_layout,
-            list,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            (rect.y + rect.height) as f64,
-            line_height,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn draw_rich_text_popup(
-        &mut self,
-        popup: &crate::primitives::rich_text_popup::RichTextPopup,
-        layout_arg: &crate::primitives::rich_text_popup::RichTextPopupLayout,
-    ) {
-        let theme = self.current_theme;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_rich_text_popup called outside enter_frame_scope");
-        // GTK rasteriser returns link bounds; for trait parity we
-        // discard them. Hosts that need link hit-testing query the
-        // primitive's own `popup.layout(...).hit_test(...)` API.
-        let _ = crate::gtk::draw_rich_text_popup(
-            cr,
-            pango_layout,
-            &ui_font_desc,
-            popup,
-            layout_arg,
-            &theme,
-        );
-    }
-
-    fn draw_rich_text_popup_with_font_role(
-        &mut self,
-        popup: &crate::primitives::rich_text_popup::RichTextPopup,
-        layout_arg: &crate::primitives::rich_text_popup::RichTextPopupLayout,
-        role: crate::FontRole,
-    ) {
-        // `role` picks which live font this call paints
-        // the popup's content in — `FontRole::Chrome` keeps `ui_font`
-        // (same as plain `draw_rich_text_popup`); `FontRole::Editor`
-        // swaps in the editor's own Pango description, the same
-        // resolution `Self::measure_text`/
-        // `Self::surface_draw_text_run_with_role` already use per role.
-        if role == crate::FontRole::Chrome {
-            self.draw_rich_text_popup(popup, layout_arg);
-            return;
-        }
-        let theme = self.current_theme;
-        let font_desc = pango::FontDescription::from_string(&self.editor_font_pango_string());
-        let (cr, pango_layout) = self.current_frame_refs().expect(
-            "GtkBackend::draw_rich_text_popup_with_font_role called outside enter_frame_scope",
-        );
-        let _ = crate::gtk::draw_rich_text_popup(
-            cr,
-            pango_layout,
-            &font_desc,
-            popup,
-            layout_arg,
-            &theme,
-        );
-    }
-
-    fn draw_find_replace(
-        &mut self,
-        rect: QRect,
-        panel: &crate::primitives::find_replace::FindReplacePanel,
-    ) {
-        let theme = self.current_theme;
-        debug_assert!(
-            self.current_frame_refs().is_some(),
-            "GtkBackend::draw_find_replace called outside enter_frame_scope",
-        );
-        // The panel positions itself via its own anchor logic (see
-        // `primitives::find_replace::paint`); `rect` is currently
-        // unused (forward-compat for a host-resolved layout per
-        // BACKEND_TRAIT_PROPOSAL §6.2).
-        let _ = rect;
-        crate::primitives::find_replace::paint(panel, self, &theme);
-    }
-
-    fn draw_completions(
-        &mut self,
-        completions: &crate::primitives::completions::Completions,
-        layout_arg: &crate::primitives::completions::CompletionsLayout,
-    ) {
-        let theme = self.current_theme;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_completions called outside enter_frame_scope");
-        // The completions popup is chrome, not editor content — same
-        // save/swap/restore as `Self::draw_tree`, since
-        // `crate::gtk::draw_completions` paints directly against
-        // whatever font `pango_layout` carries in rather than going
-        // through `PaintSurface`.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        crate::gtk::draw_completions(cr, pango_layout, completions, layout_arg, &theme);
-        pango_layout.set_font_description(saved_font.as_ref());
-    }
-
-    fn draw_scrollbar(
-        &mut self,
-        _rect: QRect,
-        scrollbar: &crate::primitives::scrollbar::Scrollbar,
-    ) {
-        let theme = self.current_theme;
-        let opacity = self.scrollbar_fade_opacity();
-        crate::primitives::scrollbar::native_surface_paint::paint_with_opacity(
-            scrollbar, self, &theme, opacity,
-        );
-        // A scrollbar strokes/fills only — no text — so on this
-        // pixel backend it would otherwise be indistinguishable from the
-        // no-op default. Register the primitive's own id at its own
-        // track bounds (not `_rect`, which the primitive ignores).
-        self.register_zone(scrollbar.id, scrollbar.track);
-    }
-
-    fn draw_drop_overlay(&mut self, overlay: &crate::primitives::drop_zone::DropOverlay) {
-        let theme = self.current_theme;
-        crate::primitives::drop_zone::native_surface_paint::paint(overlay, self, &theme);
-        // `DropOverlay` carries no `WidgetId` (there is at most one
-        // overlay active at a time), so register a fixed chrome id at
-        // whichever sub-rect it actually drew — otherwise this frame is
-        // indistinguishable from one where the no-op default silently
-        // dropped the call (C0 paint smoke, contract §5b).
-        if let Some(bounds) = overlay.highlight.or(overlay.insertion_bar) {
-            self.register_zone(WidgetId::new("chrome:drop-overlay"), bounds);
-        }
-    }
-
-    fn draw_menu_bar(
-        &mut self,
-        rect: QRect,
-        bar: &MenuBar,
-    ) -> crate::primitives::menu_bar::MenuBarLayout {
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_menu_bar called outside enter_frame_scope");
-        // Menu bar item labels are chrome — save the editor font on the shared
-        // layout, paint in `ui_font`, then restore. The `layout.clone()` stashed
-        // below no longer carries `ui_font` by the time it's read back out.
-        let saved_font = layout.font_description();
-        layout.set_font_description(Some(&ui_font_desc));
-        let result = crate::gtk::draw_menu_bar(
-            cr,
-            layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            &self.current_theme,
-        );
-        layout.set_font_description(saved_font.as_ref());
-        // Stash the exact layout just painted with — see the field doc
-        // on `last_menu_bar_pango_layout` for why this is necessary
-        // rather than relying on `current_frame_refs()` alone.
-        let painted_layout = layout.clone();
-        self.last_menu_bar_pango_layout = Some(painted_layout);
-        result
-    }
-
-    fn menu_bar_layout(
-        &self,
-        rect: QRect,
-        bar: &MenuBar,
-    ) -> crate::primitives::menu_bar::MenuBarLayout {
-        let bounds = crate::event::Rect::new(rect.x, rect.y, rect.width, rect.height);
-        let char_w = self.current_char_width as f32;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        // Click-time hit-testing (e.g. `MenuSystem::handle`) calls this
-        // outside any `enter_frame_scope`, so `frame_layout` is always
-        // `None` then. Prefer the layout `draw_menu_bar` last painted
-        // with (same font/size as what's on screen) over the
-        // widget-init `pango_ctx`, which can carry a different font —
-        // see `last_menu_bar_pango_layout`'s doc comment.
-        let pango_layout = frame_layout
-            .or_else(|| self.last_menu_bar_pango_layout.clone())
-            .or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-        // Menu items are chrome, measured in `ui_font` to match
-        // `draw_menu_bar`'s paint font. Forced explicitly rather than
-        // trusted from whichever layout object was resolved above —
-        // `last_menu_bar_pango_layout` is a GObject alias of the shared
-        // frame layout, so by the time this runs (possibly a later frame,
-        // click-time-only) its *current* font state, not a snapshot from
-        // when it was cached, is whatever the most recent draw call left
-        // it as.
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-        let result = bar.layout(bounds, |i| {
-            let text: String = bar.items[i].label.chars().filter(|&c| c != '&').collect();
-            let text_w = self.pango_str_width(&pango_layout, &text, char_w);
-            crate::primitives::menu_bar::MenuBarItemMeasure::new(text_w + 16.0)
-        });
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-        result
-    }
-
-    fn draw_split(&mut self, rect: QRect, split: &Split) -> crate::primitives::split::SplitLayout {
-        let theme = self.current_theme;
-        let layout = crate::gtk::gtk_split_layout(
-            split,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        crate::primitives::split::native_surface_paint::paint(&layout, self, &theme);
-        // `Split` paints a divider only — no text of its own — so a
-        // registered zone is the only way this frame is attributable to
-        // the primitive rather than indistinguishable from the trait's
-        // no-op default (C0 paint smoke, contract §5b).
-        self.register_zone(split.id, rect);
-        layout
-    }
-
-    fn split_layout(&self, rect: QRect, split: &Split) -> crate::primitives::split::SplitLayout {
-        crate::gtk::gtk_split_layout(
-            split,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    fn draw_split_tree(
-        &mut self,
-        rect: QRect,
-        tree: &crate::primitives::split_tree::SplitTree,
-    ) -> crate::primitives::split_tree::SplitTreeLayout {
-        let theme = self.current_theme;
-        let layout = crate::gtk::gtk_split_tree_layout(
-            tree,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        crate::primitives::split_tree::native_surface_paint::paint(&layout, self, &theme);
-        // Dividers only, and `SplitTree` (unlike `Split`) carries no
-        // id of its own — register a fixed chrome id, same pattern as
-        // `draw_terminal_divider` / `draw_drop_overlay`.
-        self.register_zone(WidgetId::new("chrome:split-tree"), rect);
-        layout
-    }
-
-    fn split_tree_layout(
-        &self,
-        rect: QRect,
-        tree: &crate::primitives::split_tree::SplitTree,
-    ) -> crate::primitives::split_tree::SplitTreeLayout {
-        crate::gtk::gtk_split_tree_layout(
-            tree,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn draw_panel(
-        &mut self,
-        rect: QRect,
-        panel: &crate::primitives::panel::Panel,
-    ) -> crate::primitives::panel::PanelLayout {
-        let line_height = self.current_line_height;
-        let theme = self.current_theme;
-        let layout = crate::gtk::gtk_panel_layout(
-            panel,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            line_height,
-        );
-
-        // Paint the title bar's background + title label through the mapped
-        // `SidebarPanel` + `Toolbar` header instead of
-        // `panel::native_surface_paint::paint`'s own title-bar painter.
-        // `header_toolbar`'s own `Action` buttons are dropped before the
-        // header reaches the delegate (see the `truncate` below) and
-        // painted directly against `layout.visible_actions` instead —
-        // `header_toolbar`'s actions are measured by `Toolbar`'s
-        // text-width-based `measure_button`, not
-        // `PanelMeasure::action_button_width`, so letting the delegate
-        // paint them too would land each glyph at a different rect than
-        // this method's own hit-test bounds for anything wider than a
-        // single narrow glyph. `layout` itself (this method's hit-test
-        // contract) stays `gtk_panel_layout(...)`, unaffected either way.
-        if let Some(tb) = layout.title_bar_bounds {
-            let measure = crate::primitives::panel::PanelMeasure {
-                title_bar_height: tb.height,
-                action_button_width: crate::primitives::layout_metrics::pixel::PANEL_ACTION_BUTTON,
-                content_padding: 0.0,
-            };
-            if let Some(mut header) = panel.header_toolbar(tb, measure) {
-                // Keep only the title `Label` + its trailing `Spacer` —
-                // `header_toolbar` always appends `Action` buttons after
-                // those two (see its own doc), and this method paints
-                // actions itself below.
-                header.buttons.truncate(2);
-
-                // `header_toolbar` leaves `Label::fg` as `None` (painted
-                // as `theme.muted_fg` by the delegate) and maps `bg` from
-                // `panel.accent` alone (painted as `theme.header_bg` by
-                // the delegate when `None`) — resolve both explicitly so
-                // the title text colour and title-bar background keep
-                // matching `panel::native_surface_paint::paint`'s
-                // `theme.foreground` / `panel.accent.unwrap_or(theme.separator)`
-                // contract exactly.
-                let bar_bg = panel.accent.unwrap_or(theme.separator);
-                header.bg = Some(bar_bg);
-                if let Some(crate::primitives::toolbar::ToolbarButton::Label { fg, .. }) =
-                    header.buttons.first_mut()
-                {
-                    *fg = Some(theme.foreground);
-                }
-
-                let sidebar = crate::primitives::sidebar_panel::SidebarPanel {
-                    id: panel.id,
-                    toolbar: Some(header),
-                    toolbar_height: Some(tb.height),
-                };
-                // `Self`'s own `PaintSurface::surface_draw_text_run` /
-                // `surface_measure_text` already force `ui_font` themselves
-                // (see those methods' own docs), so no explicit font
-                // save/swap/restore is needed around this call.
-                crate::primitives::sidebar_panel::native_surface_paint::paint(
-                    &sidebar, self, &theme, tb, tb.height, None, None,
-                );
-
-                // Paint every action button directly against this
-                // method's own hit-test rects (`layout.visible_actions`),
-                // filled with `theme.accent_bg` when `is_active` else the
-                // title bar's own colour, glyph top-aligned at
-                // `va.bounds.y` and centred horizontally — left-aligned
-                // instead when the measured text is wider than the
-                // button, and clipped to `va.bounds`, so an oversized
-                // icon never bleeds into the title or a neighbouring
-                // action. Drawn through `surface_draw_icon_glyph` so an
-                // app-chosen codicon/nerd-font `PanelAction::icon`
-                // resolves through the same icon-font fallback this
-                // crate's other chrome glyphs use.
-                for va in &layout.visible_actions {
-                    let Some(action) = panel.actions.get(va.action_idx) else {
-                        continue;
-                    };
-                    let action_bg = if action.is_active {
-                        theme.accent_bg
-                    } else {
-                        bar_bg
-                    };
-                    self.surface_fill_rect(va.bounds, action_bg);
-                    let (gw, gh) = self.surface_measure_text(&action.icon);
-                    let glyph_x = va.bounds.x + ((va.bounds.width - gw) / 2.0).max(0.0);
-                    self.surface_push_clip(va.bounds);
-                    self.surface_draw_icon_glyph(
-                        crate::event::Rect::new(glyph_x, va.bounds.y, gw, gh),
-                        &action.icon,
-                        theme.foreground,
-                    );
-                    self.surface_pop_clip();
-                }
-            }
-        }
-
-        layout
-    }
-
-    #[allow(deprecated)] // `Panel` is `#[deprecated]`; this backend impl is its own plumbing.
-    fn panel_layout(
-        &self,
-        rect: QRect,
-        panel: &crate::primitives::panel::Panel,
-    ) -> crate::primitives::panel::PanelLayout {
-        crate::gtk::gtk_panel_layout(
-            panel,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.current_line_height,
-        )
-    }
-
-    fn draw_canvas(
-        &mut self,
-        rect: QRect,
-        canvas: &crate::primitives::canvas::Canvas,
-    ) -> crate::primitives::canvas::CanvasLayout {
-        let layout = canvas.layout(rect);
-        crate::primitives::canvas::native_surface_paint::paint(canvas, &layout, self);
-        layout
-    }
-
-    fn draw_toast_overlay(
-        &mut self,
-        rect: QRect,
-        stack: &crate::primitives::toast::ToastOverlay,
-    ) -> crate::primitives::toast::ToastStackLayout {
-        // `PaintSurface::surface_fill_rect`/`surface_draw_text_run` (etc) each require
-        // an active frame internally, so this method needs no separate cr/pango fetch.
-        let theme = self.current_theme;
-        let style = self.style();
-        let line_height = self.current_line_height as f32;
-        let layout = crate::primitives::toast::native_surface_paint::paint(
-            stack,
-            self,
-            &theme,
-            &style,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            line_height,
-        );
-        // See `overlay_bounds_this_frame`'s own doc: a later
-        // `draw_focus_ring` call this same frame must not stroke over
-        // any of these.
-        self.overlay_bounds_this_frame
-            .extend(layout.visible_toasts.iter().map(|t| t.bounds));
-        layout
-    }
-
-    /// Paint via the shared [`crate::primitives::pipeline_view::native_surface_paint::paint`].
-    /// Every text run goes through [`Self::surface_draw_text_run`], which is already
-    /// recorded into the painted-text map for testing.
-    fn draw_pipeline_view(
-        &mut self,
-        rect: QRect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        let theme = self.current_theme;
-        crate::primitives::pipeline_view::native_surface_paint::paint(view, self, &theme, rect)
-    }
-
-    fn pipeline_view_layout(
-        &self,
-        rect: QRect,
-        view: &crate::primitives::pipeline_view::PipelineView,
-    ) -> crate::primitives::pipeline_view::PipelineViewLayout {
-        crate::gtk::gtk_pipeline_view_layout(
-            view,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    /// Paint via the shared [`crate::primitives::progress::native_surface_paint::paint`].
-    fn draw_progress(
-        &mut self,
-        rect: QRect,
-        bar: &crate::primitives::progress::ProgressBar,
-    ) -> crate::primitives::progress::ProgressBarLayout {
-        let theme = self.current_theme;
-        let style = self.style();
-        crate::primitives::progress::native_surface_paint::paint(bar, self, &theme, rect, &style)
-    }
-
-    fn progress_layout(
-        &self,
-        rect: QRect,
-        bar: &crate::primitives::progress::ProgressBar,
-    ) -> crate::primitives::progress::ProgressBarLayout {
-        crate::gtk::gtk_progress_layout(
-            bar,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    fn draw_spinner(
-        &mut self,
-        rect: QRect,
-        spinner: &crate::primitives::spinner::Spinner,
-    ) -> crate::primitives::spinner::SpinnerLayout {
-        let theme = self.current_theme;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_spinner called outside enter_frame_scope");
-        // Spinner's label (e.g. "Indexing…") is chrome, not editor
-        // content — save the editor font on the shared layout, paint in
-        // `ui_font`, then restore, matching `Self::draw_tree`'s
-        // save/swap/restore.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let spinner_layout = crate::gtk::draw_spinner(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.y as f64,
-            spinner,
-            &theme,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        spinner_layout
-    }
-
-    fn spinner_layout(
-        &self,
-        rect: QRect,
-        spinner: &crate::primitives::spinner::Spinner,
-    ) -> crate::primitives::spinner::SpinnerLayout {
-        spinner.layout(
-            rect.x,
-            rect.y,
-            crate::primitives::spinner::SpinnerMeasure::new(
-                rect.width,
-                self.current_line_height as f32,
-            ),
-        )
-    }
-
-    /// Paint via the shared [`crate::primitives::button::native_surface_paint::paint`].
-    fn draw_button(
-        &mut self,
-        rect: QRect,
-        button: &crate::primitives::button::Button,
-    ) -> crate::primitives::button::ButtonLayout {
-        self.draw_button_with_state(rect, button, &crate::InteractionState::new())
-    }
-
-    /// Paint via the shared [`crate::primitives::button::native_surface_paint::paint`],
-    /// passing through `interaction`'s resolved hover/pressed state for
-    /// `button.id`.
-    fn draw_button_with_state(
-        &mut self,
-        rect: QRect,
-        button: &crate::primitives::button::Button,
-        interaction: &crate::InteractionState,
-    ) -> crate::primitives::button::ButtonLayout {
-        let theme = self.current_theme;
-        let style = self.style();
-        let layout = crate::primitives::button::native_surface_paint::paint(
-            button,
-            self,
-            &theme,
-            rect,
-            &style,
-            interaction.is_hovered(&button.id),
-            interaction.is_pressed(&button.id),
-        );
-        self.register_zone(button.id, rect);
-        layout
-    }
-
-    fn button_layout(
-        &self,
-        rect: QRect,
-        button: &crate::primitives::button::Button,
-    ) -> crate::primitives::button::ButtonLayout {
-        button.layout(rect)
-    }
-
-    /// Paint via the shared [`crate::primitives::radio_group::native_surface_paint::paint`].
-    /// The per-option measure is nominal (`rect.width` × the chrome
-    /// line height) since there is no native text-metrics surface to
-    /// measure against yet.
-    fn draw_radio_group(
-        &mut self,
-        rect: QRect,
-        group: &crate::primitives::radio_group::RadioGroup,
-    ) -> crate::primitives::radio_group::RadioGroupLayout {
-        let theme = self.current_theme;
-        let row_height = self.current_line_height as f32;
-        let layout = crate::primitives::radio_group::native_surface_paint::paint(
-            group, self, &theme, rect, row_height,
-        );
-        for (option, item) in group.options.iter().zip(layout.items.iter()) {
-            self.register_zone(option.id, *item);
-        }
-        layout
-    }
-
-    fn radio_group_layout(
-        &self,
-        rect: QRect,
-        group: &crate::primitives::radio_group::RadioGroup,
-    ) -> crate::primitives::radio_group::RadioGroupLayout {
-        let row_height = self.current_line_height as f32;
-        group.layout(
-            rect,
-            |_option: &crate::primitives::radio_group::RadioOption| {
-                crate::primitives::radio_group::RadioOptionMeasure {
-                    width: rect.width,
-                    height: row_height,
-                }
-            },
-        )
-    }
-
-    /// Paint via the shared [`crate::primitives::switch::native_surface_paint::paint`].
-    /// Chrome-only (no label of its own), so this also registers a
-    /// click zone — same "paint + register" pairing as
-    /// [`Self::draw_focus_ring`].
-    fn draw_switch(
-        &mut self,
-        rect: QRect,
-        switch: &crate::primitives::switch::Switch,
-    ) -> crate::primitives::switch::SwitchLayout {
-        let theme = self.current_theme;
-        let layout =
-            crate::primitives::switch::native_surface_paint::paint(switch, self, &theme, rect);
-        self.register_zone(switch.id, rect);
-        layout
-    }
-
-    fn switch_layout(
-        &self,
-        rect: QRect,
-        switch: &crate::primitives::switch::Switch,
-    ) -> crate::primitives::switch::SwitchLayout {
-        switch.layout(rect)
-    }
-
-    fn toast_stack_layout(
-        &self,
-        rect: QRect,
-        stack: &crate::primitives::toast::ToastOverlay,
-    ) -> crate::primitives::toast::ToastStackLayout {
-        // Layout-only path measures via a real `pango::Layout` when available,
-        // falling back to `PangoTextMeasure`'s character count estimate otherwise.
-        let char_w = self.current_char_width as f32;
-        let pango_layout = self.chrome_measure_layout();
-        let measure = PangoTextMeasure {
-            layout: &pango_layout,
-            char_w,
-        };
-        crate::primitives::layout_metrics::pixel_toast_stack_layout(
-            stack,
-            &measure,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            self.current_line_height as f32,
-        )
-    }
-
-    fn draw_command_center(
-        &mut self,
-        rect: QRect,
-        cc: &crate::primitives::command_center::CommandCenter,
-    ) -> crate::primitives::command_center::CommandCenterLayout {
-        let line_height = self.current_line_height;
-        let theme = self.current_theme;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_command_center called outside enter_frame_scope");
-        // The back/forward arrows and search label are chrome, not editor content.
-        // Save/swap/restore the font like other chrome primitives for consistency.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let layout = crate::gtk::draw_command_center(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            cc,
-            &theme,
-            line_height,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        layout
-    }
-
-    fn command_center_layout(
-        &self,
-        rect: QRect,
-        cc: &crate::primitives::command_center::CommandCenter,
-    ) -> crate::primitives::command_center::CommandCenterLayout {
-        // Search-box width comes from the shared char-width formula
-        // (`CommandCenterMeasure::from_char_width`) rather than an inline
-        // copy — this no-paint query has no live Pango layout on hand
-        // (unlike `draw_command_center`'s `gtk_command_center_layout`,
-        // which measures the label's real pixel width), so it estimates
-        // from `current_char_width` exactly like `win::command_center`
-        // does from its own DirectWrite char width.
-        let char_w = self.current_char_width as f32;
-        let bounds = crate::event::Rect::new(rect.x, rect.y, rect.width, rect.height);
-        cc.layout(
-            bounds,
-            crate::primitives::command_center::CommandCenterMeasure::from_char_width(
-                &cc.search_label,
-                char_w,
-                rect.height,
-            ),
-        )
-    }
-
-    /// Shared chart painting lives in [`crate::primitives::chart::paint`] now.
-    fn draw_chart(
-        &mut self,
-        rect: QRect,
-        chart: &crate::primitives::chart::Chart,
-        hovered_point: Option<(usize, usize)>,
-        crosshair_x: Option<f64>,
-    ) -> crate::primitives::chart::ChartLayout {
-        let theme = self.current_theme;
-        let layout = self.chart_layout(rect, chart);
-        crate::primitives::chart::paint(chart, &layout, self, &theme, hovered_point, crosshair_x);
-        layout
-    }
-
-    fn chart_layout(
-        &self,
-        rect: QRect,
-        chart: &crate::primitives::chart::Chart,
-    ) -> crate::primitives::chart::ChartLayout {
-        crate::gtk::gtk_chart_layout(
-            chart,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.current_line_height,
-            self.current_char_width,
-        )
-    }
-
-    fn draw_toolbar_with_options(
-        &mut self,
-        rect: QRect,
-        bar: &crate::primitives::toolbar::Toolbar,
-        interaction: &crate::interaction::InteractionState,
-        options: crate::primitives::toolbar::ToolbarPaintOptions,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        let (hovered_id, pressed_id) = (interaction.hovered(), interaction.pressed());
-        let theme = self.current_theme;
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let (cr, pango_layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::draw_toolbar_with_options called outside enter_frame_scope");
-        // Action labels and `Toolbar::Action` icon glyphs are chrome,
-        // not editor content — mirrors `Self::draw_list`/`Self::draw_tree`'s
-        // save/swap/restore. Before this, the toolbar painted with
-        // whatever font the shared layout happened to carry into the frame
-        // (typically the editor font, set once at frame start in
-        // `gtk/run.rs`), which has no Nerd-Font fallback family, so an
-        // icon glyph in `ToolbarButton::Action.icon` could render as
-        // tofu/blank depending on what else is installed.
-        let saved_font = pango_layout.font_description();
-        pango_layout.set_font_description(Some(&ui_font_desc));
-        let layout = crate::gtk::draw_toolbar_with_options(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            bar,
-            &theme,
-            hovered_id,
-            pressed_id,
-            options,
-        );
-        pango_layout.set_font_description(saved_font.as_ref());
-        layout
-    }
-
-    fn toolbar_layout(
-        &self,
-        rect: QRect,
-        bar: &crate::primitives::toolbar::Toolbar,
-    ) -> crate::primitives::toolbar::ToolbarLayout {
-        let char_w = self.current_char_width;
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-        // Measure with `ui_font`, matching `Self::draw_toolbar`'s paint font.
-        // Hit-testing without repainting must resolve the same button widths the
-        // paint path produced.
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-        let result = crate::gtk::gtk_toolbar_layout(
-            bar,
-            pango_layout.as_ref(),
-            char_w,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-        result
-    }
-
-    fn draw_sidebar_panel_interactive(
-        &mut self,
-        rect: QRect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-        interaction: &crate::interaction::InteractionState,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let (hovered_toolbar_id, pressed_toolbar_id) =
-            (interaction.hovered(), interaction.pressed());
-        let theme = self.current_theme;
-        let line_height = self.resolved_toolbar_height(self.current_line_height);
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        // `SidebarPanel` composes a `Toolbar` header — its
-        // icon glyphs are chrome, not editor content — so the same
-        // save/swap/restore `Self::draw_toolbar` does has to happen here
-        // too (the shared `native_surface_paint::paint` below measures
-        // and draws text via `Self::surface_measure_text`/
-        // `surface_draw_text_run`, which just use whatever font is live
-        // on this shared `pango_layout`).
-        let saved_font = {
-            let (_cr, pango_layout) = self
-                .current_frame_refs()
-                .expect("GtkBackend::draw_sidebar_panel called outside enter_frame_scope");
-            let saved = pango_layout.font_description();
-            pango_layout.set_font_description(Some(&ui_font_desc));
-            saved
-        };
-        let layout = crate::primitives::sidebar_panel::native_surface_paint::paint(
-            panel,
-            self,
-            &theme,
-            rect,
-            line_height as f32,
-            hovered_toolbar_id,
-            pressed_toolbar_id,
-        );
-        {
-            let (_cr, pango_layout) = self
-                .current_frame_refs()
-                .expect("GtkBackend::draw_sidebar_panel called outside enter_frame_scope");
-            pango_layout.set_font_description(saved_font.as_ref());
-        }
-        layout
-    }
-
-    fn sidebar_panel_layout(
-        &self,
-        rect: QRect,
-        panel: &crate::primitives::sidebar_panel::SidebarPanel,
-    ) -> crate::primitives::sidebar_panel::SidebarPanelLayout {
-        let char_w = self.current_char_width;
-        let line_h = self.resolved_toolbar_height(self.current_line_height);
-        let frame_layout = self.current_frame_refs().map(|(_, l)| l.clone());
-        let pango_layout = frame_layout.or_else(|| self.pango_ctx.as_ref().map(pango::Layout::new));
-        // The panel's header is a `Toolbar`, so its measured button
-        // widths must come from the same `ui_font`
-        // `Self::draw_sidebar_panel` now paints with — see
-        // `Self::toolbar_layout` above.
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        let saved_font = pango_layout.as_ref().and_then(|pl| pl.font_description());
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(Some(&ui_font_desc));
-        }
-        let result = crate::gtk::gtk_sidebar_panel_layout(
-            panel,
-            pango_layout.as_ref(),
-            char_w,
-            line_h,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        if let Some(pl) = &pango_layout {
-            pl.set_font_description(saved_font.as_ref());
-        }
-        result
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::diff_view::native_surface_paint::paint`] —
-    /// see that fn's doc for the two named divergences (row/header text
-    /// vertical alignment; header-label ellipsize vs. hard-clip) found
-    /// while unifying `gtk::diff_view::draw_diff_view`,
-    /// `macos::diff_view::draw_diff_view` and
-    /// `win::diff_view::draw_diff_view` into one implementation.
-    fn draw_diff_view(
-        &mut self,
-        rect: QRect,
-        view: &crate::primitives::diff_view::DiffView,
-    ) -> crate::primitives::diff_view::DiffViewLayout {
-        let theme = self.current_theme;
-        let line_height = self.current_line_height as f32;
-        // The diff view is editor-class — see the matching comment on
-        // `Self::draw_terminal` / `EditorSurface`'s own doc.
-        let mut surface = EditorSurface { backend: self };
-        crate::primitives::diff_view::native_surface_paint::paint(
-            view,
-            &mut surface,
-            &theme,
-            rect,
-            line_height,
-        )
-    }
-
-    /// Paint via the shared
-    /// [`crate::primitives::board::native_surface_paint::paint`] — see
-    /// that fn's doc for the four named divergences (column-header
-    /// overflow; card-title wrapping; rounded vs. straight card borders;
-    /// per-element font size) found while unifying
-    /// `gtk::board::draw_board`, `macos::board::draw_board` and
-    /// `win::board::draw_board` into one implementation.
-    fn draw_board(
-        &mut self,
-        rect: QRect,
-        model: &crate::primitives::board::BoardModel,
-    ) -> crate::primitives::board::BoardLayout {
-        let theme = self.current_theme;
-        crate::primitives::board::native_surface_paint::paint(model, self, &theme, rect)
-    }
-
-    fn board_layout(
-        &self,
-        rect: QRect,
-        model: &crate::primitives::board::BoardModel,
-    ) -> crate::primitives::board::BoardLayout {
-        crate::gtk::gtk_board_layout(
-            model,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        )
-    }
-
-    fn draw_minimap(
-        &mut self,
-        rect: QRect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::backend::MinimapPaintResult {
-        let theme = self.current_theme;
-        let dpi_scale = self.dpi_scale as f64;
-        // Uses `super::minimap::draw_minimap_cached` for the glyph atlas cache.
-        // Reads raw pointers directly so `cr`/`pango_layout` don't collide with
-        // the `&mut self.minimap_atlas_cache` borrow this method also needs.
-        let cr_ptr = self.current_cr_ptr.get();
-        let layout_ptr = self.current_layout_ptr.get();
-        assert!(
-            !cr_ptr.is_null() && !layout_ptr.is_null(),
-            "GtkBackend::draw_minimap called outside enter_frame_scope"
-        );
-        // SAFETY: `enter_frame_scope` set both pointers from real, live
-        // `&Context`/`&pango::Layout` borrows and won't return until the
-        // scope ends -- the same invariant `current_frame_refs` relies
-        // on.
-        let cr = unsafe { &*(cr_ptr as *const Context) };
-        let pango_layout = unsafe { &*(layout_ptr as *const pango::Layout) };
-        let layout = crate::gtk::minimap::draw_minimap_cached(
-            cr,
-            pango_layout,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            minimap,
-            &theme,
-            &mut self.minimap_atlas_cache,
-            dpi_scale,
-            self.minimap_scale,
-        );
-        self.register_zone(minimap.id, rect);
-        crate::backend::MinimapPaintResult {
-            layout,
-            painted: true,
-        }
-    }
-
-    fn draw_image(
-        &mut self,
-        rect: QRect,
-        image: &crate::primitives::image::Image,
-    ) -> crate::backend::ImagePaintResult {
-        let cr_ptr = self.current_cr_ptr.get();
-        assert!(
-            !cr_ptr.is_null(),
-            "GtkBackend::draw_image called outside enter_frame_scope"
-        );
-        // SAFETY: `enter_frame_scope` set `current_cr_ptr` from a real, live `&Context`
-        // and won't return until the scope ends. Read the raw pointer directly to avoid
-        // colliding with the `&mut self.image_cache` borrow this method also needs.
-        let cr = unsafe { &*(cr_ptr as *const Context) };
-        let dpi_scale = self.dpi_scale;
-        // Uses `super::image::draw_image_cached` for the decode cache.
-        let result =
-            super::image::draw_image_cached(cr, rect, image, &mut self.image_cache, dpi_scale);
-        self.register_zone(image.id, rect);
-        result
-    }
-
-    fn minimap_layout(
-        &self,
-        rect: QRect,
-        minimap: &crate::primitives::minimap::Minimap,
-    ) -> crate::primitives::minimap::MinimapLayout {
-        crate::gtk::minimap::gtk_minimap_layout_scaled(
-            minimap,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-            self.minimap_scale,
-        )
-    }
-
-    fn minimap_scale(&self) -> crate::primitives::minimap::MinimapScale {
-        self.minimap_scale
-    }
-
-    fn set_minimap_scale(&mut self, scale: crate::primitives::minimap::MinimapScale) {
-        self.minimap_scale = scale;
     }
 }
 
@@ -6001,9 +2516,8 @@ impl crate::backend::WindowControl for GtkBackend {
 /// chrome font — see `crate::font_role`'s module doc). The terminal, the
 /// plain text display and the diff view are the three
 /// `crate::font_role::EditorClassPrimitive`s that paint through this
-/// trait on this backend (`draw_editor`, `draw_minimap` and
-/// `draw_command_line` paint through the raw `(cr, layout)` pair
-/// directly instead — see those methods — so they never pick up
+/// trait on this backend (`draw_command_line` paints through the raw
+/// `(cr, layout)` pair directly instead — see that method — so it never picks up
 /// `GtkBackend`'s own `PaintSurface` impl in the first place and need no
 /// adapter here), so each wraps `self` in this type before calling into
 /// its shared `primitives::*::paint`/`native_surface_paint::paint`
@@ -6175,6 +2689,28 @@ impl PaintSurface for EditorSurface<'_> {
         layout.set_font_description(saved.as_ref());
     }
 
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        _role: crate::FontRole,
+    ) {
+        with_role_layout(self.backend, FontRole::Editor, |cr, layout| {
+            super::surface::draw_text_line(cr, layout, origin, text, runs)
+        });
+    }
+
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        _role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        role_text_x_at_index(self.backend, FontRole::Editor, text, runs, byte_idx)
+    }
+
     fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
         self.backend
             .surface_draw_line(from, to, color, stroke_width)
@@ -6188,6 +2724,36 @@ impl PaintSurface for EditorSurface<'_> {
         self.backend.surface_pop_clip()
     }
 
+    fn surface_push_rounded_clip(&mut self, rect: QRect, radius: f32) {
+        self.backend.surface_push_rounded_clip(rect, radius)
+    }
+
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        self.backend.surface_overlay_scrollbar_opacity()
+    }
+
+    fn surface_blit_alpha(
+        &mut self,
+        dest: QRect,
+        alpha: &[u8],
+        width: u32,
+        height: u32,
+        color: Color,
+    ) {
+        self.backend
+            .surface_blit_alpha(dest, alpha, width, height, color)
+    }
+
+    fn surface_glyph_alpha_sheet(
+        &mut self,
+        chars: &str,
+        _role: crate::FontRole,
+        cell: crate::primitive::Size,
+    ) -> Option<crate::AlphaSheet> {
+        self.backend
+            .surface_glyph_alpha_sheet(chars, FontRole::Editor, cell)
+    }
+
     fn surface_draw_image(
         &mut self,
         rect: QRect,
@@ -6199,11 +2765,61 @@ impl PaintSurface for EditorSurface<'_> {
 
 // PaintSurface implementation: extracted from private helpers.
 // Every text verb forces `ui_font` (chrome) explicitly rather than trusting
-// the ambient per-frame layout font. `Self::status_bar_paint_scaled` relies
-// on this: every text verb resolves `self.ui_font` fresh on every call.
+// the ambient per-frame layout font: every text verb resolves `self.ui_font`
+// fresh on every call.
+/// The Pango description an icon glyph paints in at `size_px`
+/// device-independent pixels: the Nerd Font fallback family, then the
+/// bundled codicon family, then monospace. Pango sizes are points at the
+/// legacy 96/72 dpi ratio, so `size_px` is converted by `72 / 96`.
+fn icon_font_description(size_px: f32) -> pango::FontDescription {
+    let pt = size_px * 72.0 / 96.0;
+    let mut f = pango::FontDescription::from_string(&format!("monospace {pt}"));
+    f.set_family(&format!(
+        "{}, {}, monospace",
+        crate::gtk::current_nerd_font_fallback_family(),
+        crate::codicon::FONT_FAMILY
+    ));
+    f
+}
+
 impl PaintSurface for GtkBackend {
+    /// Remembers the box so a later [`Backend::draw_focus_ring`] this
+    /// frame keeps clear of it — see `overlay_bounds_this_frame`.
+    fn surface_note_overlay(&mut self, rect: QRect) {
+        self.overlay_bounds_this_frame.push(rect);
+    }
+
     fn surface_begin_frame(&mut self, viewport: Viewport) {
         Backend::begin_frame(self, viewport);
+    }
+
+    /// Paints through [`EditorSurface`], this backend's editor-font twin.
+    fn surface_with_editor_font(&mut self, paint: &mut dyn FnMut(&mut dyn PaintSurface)) -> bool {
+        paint(&mut EditorSurface { backend: self });
+        true
+    }
+
+    /// Paints through a [`super::surface::CairoSurface`] whose frame
+    /// layout carries [`icon_font_description`] at `size_px` for the
+    /// duration of `paint`, restoring the layout's own font afterwards.
+    fn surface_with_icon_font(
+        &mut self,
+        size_px: f32,
+        paint: &mut dyn FnMut(&mut dyn PaintSurface),
+    ) -> bool {
+        let Some((cr, layout)) = self.current_frame_refs() else {
+            return false;
+        };
+        let saved = layout.font_description();
+        layout.set_font_description(Some(&icon_font_description(size_px)));
+        layout.set_attributes(None);
+        paint(&mut super::surface::CairoSurface {
+            cr,
+            layout: Some(layout),
+            translucent_fill: true,
+        });
+        layout.set_font_description(saved.as_ref());
+        true
     }
 
     fn surface_end_frame(&mut self) {
@@ -6223,8 +2839,8 @@ impl PaintSurface for GtkBackend {
     }
 
     /// `self` is the surface every non-editor-class
-    /// primitive measures/paints through unwrapped (`draw_panel`,
-    /// `draw_toast_overlay`, `draw_split`, …), so this forces `ui_font`
+    /// primitive measures/paints through unwrapped (`draw_toast_overlay`,
+    /// a data table, …), so this forces `ui_font`
     /// (the chrome font) explicitly rather than trusting whatever font
     /// the shared per-frame layout happens to carry in — that ambient
     /// font is the *editor* font by default (`gtk/run.rs::render_frame`
@@ -6232,7 +2848,7 @@ impl PaintSurface for GtkBackend {
     /// measuring without forcing chrome here silently measured chrome
     /// text against editor metrics. Saves and restores the layout's font
     /// description around the measurement, the same save/swap/restore
-    /// shape [`Self::draw_tree`] already uses for painting, so a caller
+    /// shape [`Self::with_chrome_surface`] uses for painting, so a caller
     /// mid-frame never finds the shared layout left on `ui_font` after
     /// this returns. See [`EditorSurface`]'s doc for the three
     /// editor-class primitives that opt back into the editor font via a
@@ -6254,9 +2870,9 @@ impl PaintSurface for GtkBackend {
     }
 
     /// Overrides the default (which drops `bold`) — a bold Pango
-    /// `AttrList` weight, matching what `gtk::status_bar::draw_status_bar`
-    /// measured before its paint moved to
-    /// `primitives::status_bar::native_surface_paint::paint`. Also
+    /// `AttrList` weight — the bold-aware width
+    /// `primitives::status_bar::native_surface_paint::paint` measures
+    /// segments with. Also
     /// forces `ui_font` now, matching [`Self::surface_measure_text`]'s
     /// doc above.
     fn surface_measure_text_styled(&self, text: &str, bold: bool) -> (f32, f32) {
@@ -6370,9 +2986,10 @@ impl PaintSurface for GtkBackend {
 
     /// Forces `ui_font` explicitly — see
     /// [`Self::surface_measure_text`]'s doc for why, and [`EditorSurface`]
-    /// for the adapter the three editor-class primitives (`draw_terminal`,
-    /// `draw_text_display`, `draw_diff_view`) wrap `self` in instead so
-    /// their glyphs keep painting in the editor font.
+    /// for the adapter the editor-class primitives (the terminal through
+    /// [`PaintSurface::surface_with_editor_font`], `draw_text_display`,
+    /// a diff view) paint through instead so their glyphs keep
+    /// painting in the editor font.
     fn surface_draw_text_run(&mut self, rect: QRect, text: &str, color: Color) {
         let (cr, layout) = self
             .current_frame_refs()
@@ -6389,13 +3006,10 @@ impl PaintSurface for GtkBackend {
     }
 
     /// Overrides the default (which drops styling) — Pango's
-    /// `AttrList` can apply all three, matching what
-    /// `gtk::terminal::draw_terminal_cells` did per-cell before its
-    /// paint moved to `primitives::terminal::paint`. Also forces
-    /// `ui_font` now, matching [`Self::surface_draw_text_run`]'s doc
-    /// above — the one caller that needs this *not* to happen
-    /// (`draw_terminal`'s per-cell glyphs) goes through [`EditorSurface`]
-    /// instead of bare `self`.
+    /// `AttrList` applies all three. Forces `ui_font`, matching
+    /// [`Self::surface_draw_text_run`]'s doc above — the one caller that
+    /// needs this *not* to happen (the terminal's per-cell glyphs) paints
+    /// through [`EditorSurface`] instead of bare `self`.
     #[allow(clippy::too_many_arguments)]
     fn surface_draw_text_run_styled(
         &mut self,
@@ -6450,7 +3064,7 @@ impl PaintSurface for GtkBackend {
     /// chrome one. Saves and restores the layout's font description
     /// around the call, mirroring the save/restore recipe every
     /// `chrome_font_desc`-swapping `draw_*` method in this file already
-    /// repeats by hand (e.g. `draw_tree`).
+    /// repeats by hand.
     fn surface_draw_text_run_with_role(
         &mut self,
         rect: QRect,
@@ -6463,12 +3077,7 @@ impl PaintSurface for GtkBackend {
             .current_frame_refs()
             .expect("GtkBackend::surface_draw_text_run_with_role called outside enter_frame_scope");
         let saved = layout.font_description();
-        let desc = match role {
-            crate::FontRole::Chrome => crate::gtk::chrome_font_description(&self.ui_font),
-            crate::FontRole::Editor => {
-                pango::FontDescription::from_string(&self.editor_font_pango_string())
-            }
-        };
+        let desc = role_font_description(self, role);
         layout.set_font_description(Some(&desc));
         layout.set_text(text);
         if italic {
@@ -6515,6 +3124,28 @@ impl PaintSurface for GtkBackend {
         layout.set_font_description(saved.as_ref());
     }
 
+    fn surface_draw_text_line(
+        &mut self,
+        origin: Point,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+    ) {
+        with_role_layout(self, role, |cr, layout| {
+            super::surface::draw_text_line(cr, layout, origin, text, runs)
+        });
+    }
+
+    fn surface_text_x_at_index(
+        &mut self,
+        text: &str,
+        runs: &[crate::TextRunStyle],
+        role: crate::FontRole,
+        byte_idx: usize,
+    ) -> f32 {
+        role_text_x_at_index(self, role, text, runs, byte_idx)
+    }
+
     fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
         let (cr, _layout) = self
             .current_frame_refs()
@@ -6547,12 +3178,66 @@ impl PaintSurface for GtkBackend {
         cr.restore().ok();
     }
 
+    fn surface_push_rounded_clip(&mut self, rect: QRect, radius: f32) {
+        let (cr, _layout) = self
+            .current_frame_refs()
+            .expect("GtkBackend::surface_push_rounded_clip called outside enter_frame_scope");
+        cr.save().ok();
+        crate::gtk::rounded_rect_path(
+            cr,
+            rect.x as f64,
+            rect.y as f64,
+            rect.width as f64,
+            rect.height as f64,
+            radius as f64,
+        );
+        cr.clip();
+    }
+
+    fn surface_overlay_scrollbar_opacity(&self) -> f32 {
+        self.scrollbar_fade_opacity()
+    }
+
+    fn surface_blit_alpha(
+        &mut self,
+        dest: QRect,
+        alpha: &[u8],
+        width: u32,
+        height: u32,
+        color: Color,
+    ) {
+        let (cr, _) = self
+            .current_frame_refs()
+            .expect("GtkBackend::surface_blit_alpha called outside enter_frame_scope");
+        super::surface::blit_alpha(cr, dest, alpha, width, height, color);
+    }
+
+    fn surface_glyph_alpha_sheet(
+        &mut self,
+        chars: &str,
+        role: crate::FontRole,
+        cell: crate::primitive::Size,
+    ) -> Option<crate::AlphaSheet> {
+        let family = role_font_description(self, role).family()?;
+        super::surface::glyph_alpha_sheet(&family, chars, cell)
+    }
+
     fn surface_draw_image(
         &mut self,
         rect: QRect,
         image: &crate::primitives::image::Image,
     ) -> crate::backend::ImagePaintResult {
-        Backend::draw_image(self, rect, image)
+        let cr_ptr = self.current_cr_ptr.get();
+        assert!(
+            !cr_ptr.is_null(),
+            "GtkBackend::surface_draw_image called outside enter_frame_scope"
+        );
+        // SAFETY: `enter_frame_scope` set `current_cr_ptr` from a real, live `&Context`
+        // and won't return until the scope ends. Read the raw pointer directly to avoid
+        // colliding with the `&mut self.image_cache` borrow this method also needs.
+        let cr = unsafe { &*(cr_ptr as *const Context) };
+        let dpi_scale = self.dpi_scale;
+        super::surface::image::draw_image_cached(cr, rect, image, &mut self.image_cache, dpi_scale)
     }
 }
 
@@ -6567,34 +3252,40 @@ impl PaintSurface for GtkBackend {
 
 #[cfg(test)]
 mod tests {
+    // Tests exercise the deprecated row-family `Backend::draw_*`/`*_layout`
+    // methods directly, alongside their `DrawsPrimitives::draw_primitive`
+    // replacements — this deprecation targets callers, not
+    // this file's own coverage of the methods it deprecates.
+    #![allow(deprecated)]
     use super::*;
+    use crate::backend::DrawsPrimitives;
+    use crate::primitives::status_bar::{StatusBar, StatusBarPrimitiveLayout};
+    use crate::ListView;
     use crate::{MenuBarItem, TerminalCell, TerminalCursorShape, WidgetId};
 
     /// Generic helper — minimal "app render code" that consumes
     /// `Backend` through `<B>`. Same shape as the one in
     /// `tui_main::backend::tests::paint_overlays`.
-    fn paint_overlays<B: Backend>(backend: &mut B, palette: &Palette, list: &ListView) {
-        backend.draw_palette(QRect::new(10.0, 5.0, 60.0, 14.0), palette);
-        backend.draw_list(QRect::new(0.0, 20.0, 80.0, 4.0), list);
+    fn paint_overlays<B: Backend>(backend: &mut B, palette: &crate::Palette, list: &ListView) {
+        crate::DrawsPrimitives::draw_dyn(backend, QRect::new(10.0, 5.0, 60.0, 14.0), palette, &());
+        crate::DrawsPrimitives::draw_dyn(backend, QRect::new(0.0, 20.0, 80.0, 4.0), list, &());
     }
 
     #[test]
     fn paint_overlays_compiles_against_gtk_backend() {
-        let _: fn(&mut GtkBackend, &Palette, &ListView) = paint_overlays::<GtkBackend>;
+        let _: fn(&mut GtkBackend, &crate::Palette, &ListView) = paint_overlays::<GtkBackend>;
     }
 
     // ── issue #1143: MinimapScale ────────────────────────────────────────
 
-    /// `set_minimap_scale`/`minimap_scale` must actually change the row
-    /// pitch `Backend::minimap_layout` resolves — no live cairo frame
-    /// needed, since `minimap_layout` is pure geometry (mirrors
-    /// `WinBackend`'s own `set_minimap_scale_changes_the_resolved_row_pitch`).
+    /// A minimap's `scale` changes the row pitch its pixel layout resolves —
+    /// no live cairo frame needed, since the layout is pure geometry.
     #[test]
-    fn set_minimap_scale_changes_the_resolved_row_pitch() {
+    fn minimap_scale_changes_the_resolved_row_pitch() {
         use crate::primitives::minimap::{Minimap, MinimapLine, MinimapScale};
 
-        let mut backend = GtkBackend::new();
-        let minimap = Minimap {
+        let backend = GtkBackend::new();
+        let mut minimap = Minimap {
             id: WidgetId::new("mm"),
             lines: vec![MinimapLine {
                 text: "fn main() {}".to_string(),
@@ -6604,19 +3295,20 @@ mod tests {
             visible_row_start: 0,
             visible_row_count: 1,
             total_buffer_lines: 1,
+            scale: Default::default(),
+            sizing: None,
         };
         let rect = QRect::new(0.0, 0.0, 20.0, 100.0);
 
-        assert_eq!(backend.minimap_scale(), MinimapScale::One);
-        let default_layout = backend.minimap_layout(rect, &minimap);
+        assert_eq!(minimap.scale, MinimapScale::One);
+        let default_layout = backend.layout_primitive(rect, &minimap);
         assert_eq!(
             default_layout.visible_lines[0].bounds.height,
             MinimapScale::One.row_pitch_px() as f32
         );
 
-        backend.set_minimap_scale(MinimapScale::Two);
-        assert_eq!(backend.minimap_scale(), MinimapScale::Two);
-        let scaled_layout = backend.minimap_layout(rect, &minimap);
+        minimap.scale = MinimapScale::Two;
+        let scaled_layout = backend.layout_primitive(rect, &minimap);
         assert_eq!(
             scaled_layout.visible_lines[0].bounds.height,
             MinimapScale::Two.row_pitch_px() as f32
@@ -6749,96 +3441,6 @@ mod tests {
         assert_eq!(h2.borrow().len(), 1);
     }
 
-    /// Pins the GTK column of the shared `hscrollbar_track` helper
-    /// as the reference behaviour the macOS `list_hscrollbar` copy had
-    /// silently dropped — a `bordered` list insets the track by one char
-    /// width on each side (and moves it up one row) so the thumb sits
-    /// inside the border rather than overpainting it.
-    #[test]
-    fn gtk_backend_list_hscrollbar_insets_track_for_bordered_list() {
-        let mut b = GtkBackend::new();
-        b.set_current_char_width(8.0);
-        b.set_current_line_height(16.0);
-        // The hscrollbar's row pitch now follows `draw_list`'s own
-        // (`resolved_row_height`, which defaults to `Style::row_height`
-        // on a pixel backend) — not the raw `current_line_height` set
-        // above, which this test keeps only for the char-width-based
-        // inset math on `track.x`/`track.width`.
-        let row_h = b.current_style().row_height;
-        let rect = QRect::new(0.0, 0.0, 200.0, 100.0);
-        let list = |bordered: bool| -> ListView {
-            ListView {
-                id: WidgetId::new("l"),
-                title: None,
-                items: vec![crate::ListItem {
-                    text: crate::types::StyledText::plain(&"x".repeat(40)),
-                    detail: None,
-                    icon: None,
-                    decoration: crate::types::Decoration::default(),
-                }],
-                selected_idx: 0,
-                scroll_offset: 0,
-                has_focus: true,
-                bordered,
-                h_scroll: 0,
-                max_content_width: Some(40),
-                show_v_scrollbar: false,
-            }
-        };
-
-        let flat_sb = b
-            .list_hscrollbar(rect, &list(false))
-            .expect("overflowing content should yield a scrollbar");
-        assert_eq!(flat_sb.track.x, 0.0);
-        assert_eq!(flat_sb.track.width, 200.0);
-
-        let bordered_sb = b
-            .list_hscrollbar(rect, &list(true))
-            .expect("overflowing content should yield a scrollbar");
-        assert_eq!(bordered_sb.track.x, 8.0);
-        assert_eq!(bordered_sb.track.width, 184.0);
-        assert_eq!(bordered_sb.track.y, 100.0 - 2.0 * row_h);
-        assert!(bordered_sb.track.x >= rect.x + 8.0);
-        assert!(bordered_sb.track.x + bordered_sb.track.width <= rect.x + rect.width - 8.0);
-    }
-
-    /// `Backend::set_style` overriding `row_height` changes the row
-    /// pitch `list_layout` resolves — the acceptance bar for this chrome
-    /// metric, mirrored from `MacBackend`'s equivalent test.
-    #[test]
-    fn gtk_backend_list_layout_row_pitch_follows_a_set_style_override() {
-        let mut b = GtkBackend::new();
-        b.set_current_line_height(10.0);
-        let list = ListView {
-            id: WidgetId::new("l"),
-            title: None,
-            items: vec![crate::ListItem {
-                text: crate::types::StyledText::plain("row"),
-                detail: None,
-                icon: None,
-                decoration: crate::types::Decoration::default(),
-            }],
-            selected_idx: 0,
-            scroll_offset: 0,
-            has_focus: true,
-            bordered: false,
-            h_scroll: 0,
-            max_content_width: None,
-            show_v_scrollbar: false,
-        };
-        let rect = QRect::new(0.0, 0.0, 200.0, 100.0);
-
-        let default_layout = Backend::list_layout(&b, rect, &list);
-        assert_eq!(
-            default_layout.visible_items[0].bounds.height,
-            b.current_style().row_height
-        );
-
-        b.set_style(crate::Style::default().with_row_height(30.0));
-        let overridden_layout = Backend::list_layout(&b, rect, &list);
-        assert_eq!(overridden_layout.visible_items[0].bounds.height, 30.0);
-    }
-
     #[test]
     fn gtk_backend_is_modal_open_tracks_stack() {
         let backend = GtkBackend::new();
@@ -6861,6 +3463,28 @@ mod tests {
         backend.push_event(crate::UiEvent::WindowFocused(true));
         let q = backend.events_handle();
         assert_eq!(q.borrow().len(), 1);
+    }
+
+    // ── Widget-contract routing engine ───────────────────────────────
+
+    /// `PreprocessBackend::widget_routing_mut` returns `Some`, wiring
+    /// `GtkBackend` onto `runtime::preprocess_event`'s widget-contract
+    /// routing step — and the returned state is the same `BackendCore`
+    /// instance across calls, not a fresh one each time.
+    #[test]
+    fn widget_routing_mut_is_wired_and_stable_across_calls() {
+        use crate::runtime::PreprocessBackend;
+
+        let mut b = GtkBackend::new();
+        let routing = b
+            .widget_routing_mut()
+            .expect("GtkBackend must opt into widget-contract routing");
+        routing.hovered = Some(WidgetId::new("hovered"));
+
+        assert_eq!(
+            b.widget_routing_mut().unwrap().hovered,
+            Some(WidgetId::new("hovered"))
+        );
     }
 
     // ── Background-thread wake ──────────────────────────────────────────
@@ -6975,10 +3599,12 @@ mod tests {
     /// `cargo test --lib` unit test contending for the global context.
     #[test]
     fn request_frame_in_does_not_panic_with_or_without_a_wake_callback_installed() {
-        // `timeout_add_local_once` panics ("default main context already
-        // acquired by another thread") if a parallel test happens to own
-        // the default context at that instant — the same race
-        // `with_owned_main_context` documents. Own it for the call.
+        // Owning the default context for the call pins the path under
+        // test to the one that really arms the timer: without it, a
+        // parallel test owning the context at that instant sends
+        // `request_frame_in` down its "ownership is foreign, arm
+        // nothing" branch instead (covered by
+        // `request_frame_in_is_a_no_op_while_another_thread_owns_the_main_context`).
         let backend = GtkBackend::new();
         with_owned_main_context(|| Backend::request_frame_in(&backend, Duration::from_millis(50)));
 
@@ -6986,6 +3612,50 @@ mod tests {
         let fired_from_callback = Rc::clone(&fired);
         backend.set_wake_callback(Rc::new(move || fired_from_callback.set(true)));
         with_owned_main_context(|| Backend::request_frame_in(&backend, Duration::from_millis(50)));
+    }
+
+    /// A caller on a thread that does *not* own the default GLib main
+    /// context must still get a plain no-op out of `request_frame_in`,
+    /// not the `timeout_add_local_once` panic. Any test process where
+    /// something ran `gtk4::init()` from a harness-spawned thread lands
+    /// in exactly this state permanently — that thread owns the context
+    /// and then exits — which is how a headless
+    /// `gtk::testing::GtkDriver` test whose app returns
+    /// `Reaction::RedrawAfter` reaches this path.
+    #[test]
+    fn request_frame_in_is_a_no_op_while_another_thread_owns_the_main_context() {
+        use std::sync::mpsc;
+
+        let (owned_tx, owned_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        // Hold the context from a second thread for the duration of the
+        // call under test. Acquiring can lose a race against a parallel
+        // test holding it (see `with_owned_main_context`), so retry.
+        let owner = std::thread::spawn(move || {
+            let ctx = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Ok(_guard) = ctx.acquire() {
+                    owned_tx.send(()).expect("test thread still waiting");
+                    let _ = release_rx.recv();
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "another thread held the default GLib main context for 10s"
+                );
+                std::thread::yield_now();
+            }
+        });
+        owned_rx
+            .recv()
+            .expect("owner thread must report ownership before the call under test");
+
+        let backend = GtkBackend::new();
+        Backend::request_frame_in(&backend, Duration::from_millis(50));
+
+        let _ = release_tx.send(());
+        owner.join().expect("owner thread must not panic");
     }
 
     /// A `waker()` handle is `Send + Sync`, so the last handle can
@@ -7058,17 +3728,6 @@ mod tests {
             "the thread-local's clone must be released with the backend"
         );
         assert!(super::wake_callback_for(wake_id).is_none());
-    }
-
-    /// GTK reserves room for its `ScrolledWindow` overlay
-    /// scrollbar so a caller's content viewport width
-    /// (`rect.width - backend.scrollbar_reserve()`) never renders text
-    /// behind the overlay — see the trait default (0.0) that TUI relies
-    /// on instead.
-    #[test]
-    fn gtk_backend_scrollbar_reserve_is_nonzero() {
-        let backend = GtkBackend::new();
-        assert_eq!(Backend::scrollbar_reserve(&backend), 8.0);
     }
 
     /// With no window set (the state of every unit test and every
@@ -7397,12 +4056,12 @@ mod tests {
     }
 
     /// A `FieldKind::TextArea` must measure exactly one row — matching
-    /// what `gtk::form::draw_form` actually paints — so a click on the
+    /// what the shared `Form` painter actually paints — so a click on the
     /// field painted immediately below it hits that field, not the
     /// `TextArea`'s hit region. The layout measurer and painter must
-    /// track each other: before the fix, `GtkBackend::form_layout` sized
-    /// `TextArea` as `row_h * visible_rows`, while the painter only ever
-    /// advanced one `row_h` per field, causing a mismatch.
+    /// track each other: a layout that sized `TextArea` as
+    /// `row_h * visible_rows`, while the painter advances one `row_h` per
+    /// field, would misroute those clicks.
     #[test]
     fn gtk_form_layout_textarea_does_not_swallow_the_next_fields_row() {
         use crate::primitives::form::{FieldKind, Form, FormField, FormHit};
@@ -7464,7 +4123,7 @@ mod tests {
         };
 
         let rect = QRect::new(0.0, 0.0, 400.0, 200.0);
-        let layout = backend.form_layout(rect, &form);
+        let layout = crate::DrawsPrimitives::layout_primitive(&backend, rect, &form).layout;
 
         assert_eq!(
             layout.visible_fields.len(),
@@ -7477,7 +4136,7 @@ mod tests {
         let row_h = crate::primitives::layout_metrics::form_row_height(backend.current_line_height);
         assert_eq!(
             notes.bounds.height, row_h,
-            "TextArea must measure one row_h, matching gtk::form::draw_form's single-row paint"
+            "TextArea must measure one row_h, matching the form's single-row paint"
         );
 
         // A click at the centre of the field painted right below the
@@ -7538,6 +4197,7 @@ mod tests {
                     ],
                     bg: None,
                     focused_index: None,
+                    ..Default::default()
                 }),
                 hint: StyledText::default(),
                 disabled: false,
@@ -7562,7 +4222,7 @@ mod tests {
         };
 
         let rect = QRect::new(0.0, 0.0, 400.0, 80.0);
-        let layout = backend.form_layout(rect, &form);
+        let layout = crate::DrawsPrimitives::layout_primitive(&backend, rect, &form).layout;
 
         // Must have exactly one visible field.
         assert_eq!(layout.visible_fields.len(), 1, "expected one visible field");
@@ -7968,9 +4628,9 @@ mod tests {
         (data[off + 2], data[off + 1], data[off])
     }
 
-    /// `menu_bar_layout` must force `ui_font` onto whichever layout it
-    /// resolves, so the resolved object's own font no longer reaches the
-    /// measurement. Outside vs. inside a frame scope with a
+    /// The menu bar's layout measures in `ui_font` whichever Pango layout
+    /// the backend resolves, so the resolved object's own font never
+    /// reaches the measurement. Outside vs. inside a frame scope with a
     /// wildly-different editor font (`"Sans 8"` vs. `"Sans 40"`) must
     /// measure *identically*, because both paths measure `ui_font`
     /// ([`DEFAULT_UI_FONT_SIZE_PT`] by default), not whatever the
@@ -7997,7 +4657,7 @@ mod tests {
         let mut backend = GtkBackend::new();
         backend.set_pango_context(small_ctx);
 
-        let bar = MenuBar {
+        let bar = crate::MenuBar {
             id: WidgetId::new("test:menu-bar"),
             items: vec![MenuBarItem {
                 id: WidgetId::new("test:menu-bar:file"),
@@ -8012,19 +4672,25 @@ mod tests {
 
         // Outside any frame scope: resolves to the small `pango_ctx`
         // object, but its font must be ignored in favour of `ui_font`.
-        let small_ctx_width = backend.menu_bar_layout(rect, &bar).visible_items[0]
+        let small_ctx_width = crate::DrawsPrimitives::layout_primitive(&backend, rect, &bar)
+            .layout
+            .visible_items[0]
             .bounds
             .width;
 
         // Inside a frame scope with a much larger live layout: its own
         // "Sans 40" font must likewise be ignored in favour of `ui_font`.
         let large_layout_width = backend.enter_frame_scope(&cr, &large_layout, |b| {
-            b.menu_bar_layout(rect, &bar).visible_items[0].bounds.width
+            crate::DrawsPrimitives::layout_primitive(b, rect, &bar)
+                .layout
+                .visible_items[0]
+                .bounds
+                .width
         });
 
         assert!(
             (large_layout_width - small_ctx_width).abs() < 0.5,
-            "menu_bar_layout must measure with `ui_font` regardless of \
+            "the menu bar's layout must measure with `ui_font` regardless of \
              which layout object it resolves to: small_ctx_width={small_ctx_width}, \
              large_layout_width={large_layout_width}"
         );
@@ -8172,10 +4838,10 @@ mod tests {
         }
     }
 
-    /// `menu_bar_layout` is called from `MenuSystem::handle` outside any
-    /// `enter_frame_scope`, so `current_frame_refs()` is always `None`
-    /// at click time. The invariant is: whatever `draw_menu_bar` actually
-    /// painted with, `menu_bar_layout` must measure identically at click
+    /// The menu bar's layout is resolved from `AppMenu::handle_ui_event` outside
+    /// any `enter_frame_scope`, so `current_frame_refs()` is always `None`
+    /// at click time. The invariant is: whatever the paint laid the strip
+    /// out with, the click-time layout must measure identically at click
     /// time, even with a wildly different *editor* font live in between
     /// (proving click-time measurement tracks `ui_font`, not the editor
     /// font at click time).
@@ -8193,7 +4859,7 @@ mod tests {
         let mut backend = GtkBackend::new();
         backend.set_pango_context(pangocairo::functions::create_context(&cr));
 
-        let bar = MenuBar {
+        let bar = crate::MenuBar {
             id: WidgetId::new("test:menu-bar"),
             items: vec![MenuBarItem {
                 id: WidgetId::new("test:menu-bar:file"),
@@ -8210,7 +4876,11 @@ mod tests {
         // like `gtk::run::activate`'s draw callback does — `ui_font`
         // stays at the default throughout.
         let painted_width = backend.enter_frame_scope(&cr, &large_layout, |b| {
-            b.draw_menu_bar(rect, &bar).visible_items[0].bounds.width
+            crate::DrawsPrimitives::draw_primitive(b, rect, &bar)
+                .layout
+                .visible_items[0]
+                .bounds
+                .width
         });
 
         // Click-time dispatch happens from `AppLogic::handle`, which runs
@@ -8219,21 +4889,25 @@ mod tests {
         // Simulate that here: no frame scope is active, and the live
         // editor font (had one been resolvable here) would still be the
         // huge one above — `ui_font` must be what's measured regardless.
-        let click_time_width = backend.menu_bar_layout(rect, &bar).visible_items[0]
+        let click_time_width = crate::DrawsPrimitives::layout_primitive(&backend, rect, &bar)
+            .layout
+            .visible_items[0]
             .bounds
             .width;
 
         assert!(
             (click_time_width - painted_width).abs() < 0.5,
-            "menu_bar_layout at click time must match what draw_menu_bar \
-             actually painted: painted={painted_width}, click_time={click_time_width}"
+            "the menu bar's layout at click time must match what its paint \
+             actually laid out: painted={painted_width}, click_time={click_time_width}"
         );
 
         // Positive control: `ui_font` is not inert — changing it alone must
         // visibly change the measured width, even though the giant editor
         // font above did not.
         Backend::set_ui_font(&mut backend, "Sans 40");
-        let ui_font_changed_width = backend.menu_bar_layout(rect, &bar).visible_items[0]
+        let ui_font_changed_width = crate::DrawsPrimitives::layout_primitive(&backend, rect, &bar)
+            .layout
+            .visible_items[0]
             .bounds
             .width;
         assert!(
@@ -8348,8 +5022,8 @@ mod tests {
     }
 
     /// `TreeStyle`/`ListView` row pitch is a fixed [`crate::Style::row_height`]
-    /// token (22px), resolved via [`GtkBackend::resolved_row_height`] from
-    /// the *editor* font's line height — independent of `ui_font`'s size,
+    /// token (22px), resolved via [`crate::primitive::LayoutCtx::resolve_row_height`]
+    /// from the *editor* font's line height — independent of `ui_font`'s size,
     /// so moving the chrome font's install point from `11` to
     /// [`DEFAULT_UI_FONT_SIZE_PT`] (`9.75`, smaller in points, but larger
     /// in rendered pixels) cannot perturb it. Pinned here via the real
@@ -8360,7 +5034,10 @@ mod tests {
         assert_eq!(backend.current_style.row_height, 22.0);
         // A plausible chrome/editor line height (comfortably under 22px)
         // must resolve up to the style token, not be clipped down to it.
-        assert_eq!(backend.resolved_row_height(16.0), 22.0);
+        assert_eq!(
+            crate::primitive::LayoutCtx::resolve_row_height(16.0, &backend.current_style),
+            22.0
+        );
     }
 
     /// `monospace`/`sans-serif` (and Pango's own `Monospace`/`Sans`
@@ -8410,103 +5087,6 @@ mod tests {
         assert_eq!(backend.ui_font, "Cantarell,Sans,Sans 12");
     }
 
-    /// A GTK consumer that paints its editor content itself (bespoke
-    /// Cairo, not [`Backend::draw_editor`]) must be able to resolve
-    /// `Backend::editor_col_at_x` off a single `GtkBackend` it owns —
-    /// no `enter_frame_scope`, no prior `draw_editor` call to populate
-    /// `last_editor_pango_layout`. The fallback builds a bare
-    /// `pango::Layout` straight off `pango_ctx`, so the result must track
-    /// `Backend::set_editor_font` at two different sizes, not a font
-    /// baked in once at setup.
-    #[test]
-    fn gtk_backend_editor_col_at_x_tracks_set_editor_font_without_a_frame() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let surface = ImageSurface::create(Format::ARgb32, 400, 40).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        // The only click-time setup a consumer needs: the stable widget
-        // Pango context, exactly as `gtk::run::activate` seeds it on
-        // `DrawingArea` realize via `set_pango_context`.
-        let stable_ctx = pangocairo::functions::create_context(&cr);
-        let mut backend = GtkBackend::new();
-        backend.set_pango_context(stable_ctx);
-
-        let line = crate::EditorLine {
-            raw_text: "abcdefghijklmnopqrstuvwxyz".to_string(),
-            gutter_text: String::new(),
-            spans: Vec::new(),
-            line_idx: 0,
-            is_current_line: false,
-            is_fold_header: false,
-            folded_line_count: 0,
-            git_diff: None,
-            diff_status: None,
-            diagnostics: Vec::new(),
-            spell_errors: Vec::new(),
-            is_breakpoint: false,
-            is_conditional_bp: false,
-            is_dap_current: false,
-            is_wrap_continuation: false,
-            segment_col_offset: 0,
-            annotation: None,
-            ghost_suffix: None,
-            is_ghost_continuation: false,
-            indent_guides: Vec::new(),
-            colorcolumns: Vec::new(),
-        };
-        let editor = crate::Editor {
-            id: WidgetId::new("ed"),
-            rect: Rect::new(0.0, 0.0, 400.0, 40.0),
-            lines: vec![line],
-            cursor: None,
-            extra_cursors: Vec::new(),
-            selection: None,
-            extra_selections: Vec::new(),
-            yank_highlight: None,
-            scroll_top: 0,
-            scroll_left: 0,
-            total_lines: 1,
-            max_col: 26,
-            gutter_char_width: 0,
-            is_active: true,
-            show_active_bg: false,
-            has_git_diff: false,
-            has_breakpoints: false,
-            diagnostic_gutter: std::collections::HashMap::new(),
-            code_action_lines: std::collections::HashSet::new(),
-            bracket_match_positions: Vec::new(),
-            active_indent_col: None,
-            tabstop: 4,
-            cursorline: false,
-            lightbulb_glyph: '!',
-        };
-        // No gutter, no scroll: `EditorLayout::text_bounds.x` is 0 and
-        // `col_at_x`'s scroll term drops out, so `editor_layout` needn't
-        // be recomputed per font size below — the glyph-level resolution
-        // (`pango::Layout::xy_to_index`) is where the live font actually
-        // matters, not this geometry.
-        let editor_layout = Backend::editor_layout(&backend, editor.rect, &editor);
-        let click_x = 80.0_f32;
-
-        Backend::set_editor_font(&mut backend, "Monospace", 8.0);
-        let small_font_col =
-            Backend::editor_col_at_x(&backend, &editor_layout, &editor, 0, click_x);
-
-        Backend::set_editor_font(&mut backend, "Monospace", 32.0);
-        let large_font_col =
-            Backend::editor_col_at_x(&backend, &editor_layout, &editor, 0, click_x);
-
-        assert!(
-            small_font_col > 0 && small_font_col < 26,
-            "a small font must fit several but not all 26 chars before x=80: got {small_font_col}"
-        );
-        assert!(
-            large_font_col < small_font_col,
-            "a 4x larger editor font must fit strictly fewer characters before the same \
-             x=80 click: small_font(8pt)={small_font_col}, large_font(32pt)={large_font_col}"
-        );
-    }
-
     // --- #624: chrome primitives must paint/measure with `ui_font`, not
     // whatever font the frame's editor-content layout happens to carry.
     // Each test below paints the same bar/tree twice, inside frame scopes
@@ -8516,6 +5096,18 @@ mod tests {
     // both. A third measurement then changes `ui_font` alone as a positive
     // control: the extent must visibly change, proving `ui_font` is
     // actually read, not just insulated from the editor font by accident.
+
+    /// Paint `bar` through the widget contract and return its first
+    /// visible segment's resolved width.
+    fn status_segment_width(b: &mut GtkBackend, rect: QRect, bar: &StatusBar) -> f32 {
+        crate::DrawsPrimitives::draw_dyn(b, rect, bar, &())
+            .downcast_ref::<StatusBarPrimitiveLayout>()
+            .expect("a StatusBar lays out as StatusBarPrimitiveLayout")
+            .layout
+            .visible_segments[0]
+            .bounds
+            .width
+    }
 
     fn ui_font_test_surface_and_contexts() -> (
         pangocairo::cairo::ImageSurface,
@@ -8553,12 +5145,11 @@ mod tests {
             pango_ctx.set_font_description(editor_font);
             let layout = pango::Layout::new(&pango_ctx);
             let mut backend = GtkBackend::new();
-            backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_status_bar_interactive(rect, &bar, &crate::InteractionState::new())
-                    .visible_segments[0]
-                    .bounds
-                    .width
-            })
+            // The widget contract measures through `Backend::measure_text`,
+            // which resolves real Pango advances only against the stable
+            // context `gtk::run` installs at `DrawingArea` realize time.
+            backend.set_pango_context(pango_ctx.clone());
+            backend.enter_frame_scope(&cr, &layout, |b| status_segment_width(b, rect, &bar))
         };
 
         let small_editor_width = width_at(&small_editor_font);
@@ -8574,13 +5165,9 @@ mod tests {
             pango_ctx.set_font_description(&small_editor_font);
             let layout = pango::Layout::new(&pango_ctx);
             let mut backend = GtkBackend::new();
+            backend.set_pango_context(pango_ctx.clone());
             Backend::set_ui_font(&mut backend, "Sans 40");
-            backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_status_bar_interactive(rect, &bar, &crate::InteractionState::new())
-                    .visible_segments[0]
-                    .bounds
-                    .width
-            })
+            backend.enter_frame_scope(&cr, &layout, |b| status_segment_width(b, rect, &bar))
         };
         assert!(
             ui_font_width > small_editor_width * 1.5,
@@ -8589,77 +5176,12 @@ mod tests {
         );
     }
 
-    /// `draw_status_bar_interactive_scaled` paints narrower text at a
-    /// smaller `font_scale`, and an unscaled paint immediately after a
-    /// scaled one must come back to exactly its own pre-scaled width —
-    /// proving the per-call scale doesn't leak into the backend's ambient
-    /// `ui_font` for later paints this frame.
-    #[test]
-    fn gtk_backend_draw_status_bar_interactive_scaled_shrinks_without_perturbing_later_unscaled_paints(
-    ) {
-        let (surface, font, _) = ui_font_test_surface_and_contexts();
-        let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-        let pango_ctx = pangocairo::functions::create_context(&cr);
-        pango_ctx.set_font_description(&font);
-        let layout = pango::Layout::new(&pango_ctx);
-
-        let bar = StatusBar {
-            id: WidgetId::new("test:status-bar"),
-            left_segments: vec![crate::primitives::status_bar::StatusBarSegment {
-                text: "READY".to_string(),
-                fg: crate::types::Color::rgb(255, 255, 255),
-                bg: crate::types::Color::rgb(0, 0, 0),
-                bold: false,
-                action_id: None,
-            }],
-            right_segments: vec![],
-        };
-        let rect = QRect::new(0.0, 0.0, 400.0, 20.0);
-
-        let mut backend = GtkBackend::new();
-        Backend::set_ui_font(&mut backend, "Sans 40");
-        let (unscaled_w, scaled_w, unscaled_w_again) =
-            backend.enter_frame_scope(&cr, &layout, |b| {
-                let unscaled_w = b
-                    .draw_status_bar_interactive(rect, &bar, &crate::InteractionState::new())
-                    .visible_segments[0]
-                    .bounds
-                    .width;
-                let scaled_w = b
-                    .draw_status_bar_interactive_scaled(
-                        rect,
-                        &bar,
-                        &crate::InteractionState::new(),
-                        0.5,
-                    )
-                    .visible_segments[0]
-                    .bounds
-                    .width;
-                let unscaled_w_again = b
-                    .draw_status_bar_interactive(rect, &bar, &crate::InteractionState::new())
-                    .visible_segments[0]
-                    .bounds
-                    .width;
-                (unscaled_w, scaled_w, unscaled_w_again)
-            });
-
-        assert!(
-            scaled_w < unscaled_w * 0.75,
-            "font_scale=0.5 should paint noticeably narrower: {scaled_w} vs {unscaled_w}",
-        );
-        assert!(
-            (unscaled_w_again - unscaled_w).abs() < 0.5,
-            "an unscaled paint after a scaled one must match the original unscaled width \
-             — ui_font state must be restored, not left scaled: \
-             {unscaled_w_again} vs {unscaled_w}",
-        );
-    }
-
     /// Driver-tier proof that `GtkBackend::surface_measure_text_styled`'s
     /// bold override actually does something against a real `pango::Layout`.
-    /// Paints the same text through the real `Backend::draw_status_bar`
-    /// path once bold, once not, and asserts the bold segment's resolved
-    /// (painted) width is strictly wider. The chrome font is pinned to a
+    /// Paints the same text through the shared status-bar pixel painter
+    /// (which measures each segment with `surface_measure_text_styled`)
+    /// once bold, once not, and asserts the bold segment's painted width
+    /// is strictly wider. The chrome font is pinned to a
     /// large explicit size rather than the backend default: at the default
     /// 13px chrome size, macOS's Pango/CoreText rounds regular and bold
     /// "READY" to the same pixel width, which would test glyph hinting
@@ -8687,9 +5209,20 @@ mod tests {
                 }],
                 right_segments: vec![],
             };
+            let theme = crate::Theme::default();
             backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_status_bar_interactive(rect, &bar, &crate::InteractionState::new())
-                    .visible_segments[0]
+                crate::primitives::status_bar::native_surface_paint::paint(
+                    &bar,
+                    b,
+                    &theme,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    None,
+                    None,
+                )
+                .visible_segments[0]
                     .bounds
                     .width
             })
@@ -8756,11 +5289,7 @@ mod tests {
                 // Negative width: `rect.x = 20` mirrors to a real
                 // [5, 20) x [10, 25) area on a positive-width backend, but
                 // must paint nothing at all once the guard short-circuits.
-                b.draw_status_bar_interactive(
-                    QRect::new(20.0, 10.0, -15.0, 15.0),
-                    &bar,
-                    &crate::InteractionState::new(),
-                );
+                crate::DrawsPrimitives::draw_dyn(b, QRect::new(20.0, 10.0, -15.0, 15.0), &bar, &());
             });
         }
         surface.flush();
@@ -8825,10 +5354,11 @@ mod tests {
             };
             let pango_layout = pangocairo::functions::create_layout(&cr);
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_status_bar_interactive(
+                crate::DrawsPrimitives::draw_dyn(
+                    b,
                     QRect::new(0.0, 0.0, canvas_w as f32, canvas_h as f32),
                     &bar,
-                    &crate::InteractionState::new(),
+                    &(),
                 );
             });
         }
@@ -8849,8 +5379,104 @@ mod tests {
         }
     }
 
+    /// The activity-bar icon font's default size (24px, the crate's
+    /// `DEFAULT_ACTIVITY_ICON_SIZE_PX`) is Pango's 18pt at the 96/72 dpi
+    /// ratio.
     #[test]
-    fn gtk_backend_draw_tab_bar_uses_ui_font_not_editor_font() {
+    fn icon_font_description_converts_pixels_to_points() {
+        let desc =
+            icon_font_description(crate::primitives::activity_bar::DEFAULT_ACTIVITY_ICON_SIZE_PX);
+        assert_eq!(desc.size(), 18 * pango::SCALE);
+    }
+
+    /// An activity bar's icon glyph ink height follows
+    /// `ActivityBarStyle::icon_size_px`, not the frame layout's font or
+    /// the backend's `ui_font` — `surface_with_icon_font` paints the
+    /// glyphs in their own icon font.
+    #[test]
+    fn gtk_backend_activity_bar_icon_ink_height_follows_style_not_the_frame_font() {
+        const ROW_W: i32 = 48;
+        let row_h = crate::primitives::activity_bar::PIXEL_ROW_HEIGHT as i32;
+        let bar = |style: crate::ActivityBarStyle| crate::ActivityBar {
+            id: WidgetId::new("test:activity"),
+            top_items: vec![crate::ActivityItem {
+                id: WidgetId::new("test:activity:explorer"),
+                icon: crate::types::Icon::new("E", "E"),
+                tooltip: String::new(),
+                is_active: false,
+                is_keyboard_selected: false,
+            }],
+            bottom_items: vec![],
+            active_accent: None,
+            selection_bg: None,
+            is_keyboard_focused: false,
+            style,
+        };
+
+        let ink_height = |style: crate::ActivityBarStyle, frame_font_pt: f64| -> i32 {
+            let mut surface = pangocairo::cairo::ImageSurface::create(
+                pangocairo::cairo::Format::ARgb32,
+                ROW_W,
+                row_h,
+            )
+            .expect("create ImageSurface");
+            {
+                let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
+                let layout = pangocairo::functions::create_layout(&cr);
+                layout.set_font_description(Some(&pango::FontDescription::from_string(&format!(
+                    "monospace {frame_font_pt}"
+                ))));
+                let mut backend = GtkBackend::new();
+                Backend::set_ui_font(&mut backend, &format!("Sans {frame_font_pt}"));
+                let bar = bar(style);
+                backend.enter_frame_scope(&cr, &layout, |b| {
+                    crate::DrawsPrimitives::draw_dyn(
+                        b,
+                        QRect::new(0.0, 0.0, ROW_W as f32, row_h as f32),
+                        &bar,
+                        &(),
+                    );
+                });
+            }
+            surface.flush();
+            let stride = surface.stride() as usize;
+            let data = surface.data().expect("surface data");
+            let theme = crate::Theme::default();
+            let bg = (theme.tab_bar_bg.r, theme.tab_bar_bg.g, theme.tab_bar_bg.b);
+            let (mut min_y, mut max_y) = (i32::MAX, i32::MIN);
+            for y in 0..row_h {
+                // The last column is the rail's own 1px separator.
+                for x in 0..ROW_W - 1 {
+                    if chart_pixel(&data, stride, x, y) != bg {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            if min_y > max_y {
+                0
+            } else {
+                max_y - min_y + 1
+            }
+        };
+
+        let default_small = ink_height(crate::ActivityBarStyle::default(), 6.0);
+        let default_huge = ink_height(crate::ActivityBarStyle::default(), 60.0);
+        assert!(default_small > 0, "sanity: the glyph paints some ink");
+        assert_eq!(
+            default_small, default_huge,
+            "default icon ink height must not track the frame font's size"
+        );
+        let small_icon = ink_height(crate::ActivityBarStyle::new().with_icon_size_px(10.0), 14.0);
+        assert!(
+            small_icon < default_huge,
+            "icon_size_px(10.0) ({small_icon}px ink) should paint smaller than \
+             the 24px default ({default_huge}px ink)"
+        );
+    }
+
+    #[test]
+    fn gtk_backend_tab_bar_uses_ui_font_not_editor_font() {
         let (surface, small_editor_font, large_editor_font) = ui_font_test_surface_and_contexts();
         let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
 
@@ -8868,6 +5494,7 @@ mod tests {
             active_accent: None,
             show_tab_close: false,
             compact: false,
+            ..Default::default()
         };
         let rect = QRect::new(0.0, 0.0, 400.0, 24.0);
 
@@ -8876,14 +5503,18 @@ mod tests {
             pango_ctx.set_font_description(editor_font);
             let layout = pango::Layout::new(&pango_ctx);
             let mut backend = GtkBackend::new();
+            // The widget contract measures through `Backend::measure_text`,
+            // which resolves real Pango advances only against the stable
+            // context `gtk::run` installs at `DrawingArea` realize time.
+            backend.set_pango_context(pango_ctx.clone());
             if let Some(f) = ui_font {
                 Backend::set_ui_font(&mut backend, f);
             }
             backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_tab_bar(rect, &bar, None);
-                b.cached_tab_bar_layout(&bar.id)
-                    .expect("draw_tab_bar caches its layout")
-                    .1
+                crate::DrawsPrimitives::draw_dyn(b, rect, &bar, &())
+                    .downcast_ref::<crate::primitives::tab_bar::TabBarPrimitiveLayout>()
+                    .expect("draw_dyn resolves a TabBarPrimitiveLayout for a TabBar")
+                    .layout
                     .visible_tabs[0]
                     .bounds
                     .width
@@ -8906,13 +5537,12 @@ mod tests {
         );
     }
 
-    /// `draw_tab_bar_with_chrome_and_glyphs`'s `TabBarGlyphs` override
-    /// replaces the close-button glyph; `None` and an empty override (no
-    /// fields set) must paint byte-identical to each other, and a
-    /// populated `with_close_glyph` override must visibly change the
-    /// painted ink.
+    /// `TabBar::glyphs` replaces the close-button glyph; an empty
+    /// override (no fields set) must paint byte-identical to the
+    /// default, and a populated `with_close_glyph` override must visibly
+    /// change the painted ink.
     #[test]
-    fn gtk_backend_draw_tab_bar_honors_close_glyph_override() {
+    fn gtk_backend_tab_bar_honors_close_glyph_override() {
         const W: i32 = 300;
         const H: i32 = 40;
 
@@ -8930,12 +5560,18 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         };
         let chrome =
             crate::primitives::tab_bar::TabChrome::new(crate::primitives::tab_bar::TabFrame::None);
         let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
 
-        let render = |glyphs: Option<&crate::TabBarGlyphs>| {
+        let render = |glyphs: crate::TabBarGlyphs| {
+            let bar = TabBar {
+                chrome: chrome.clone(),
+                glyphs,
+                ..bar.clone()
+            };
             let mut surface =
                 pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
                     .expect("create ImageSurface");
@@ -8949,7 +5585,7 @@ mod tests {
                 let mut backend = GtkBackend::new();
                 Backend::set_current_line_height(&mut backend, 20.0);
                 backend.enter_frame_scope(&cr, &layout, |b| {
-                    b.draw_tab_bar_with_chrome_and_glyphs(rect, &bar, None, &chrome, glyphs);
+                    crate::DrawsPrimitives::draw_dyn(b, rect, &bar, &());
                 });
             }
             surface.flush();
@@ -8958,15 +5594,14 @@ mod tests {
             data[..(H as usize) * stride].to_vec()
         };
 
-        let default_pixels = render(None);
-        let empty_override_pixels = render(Some(&crate::TabBarGlyphs::new()));
+        let default_pixels = render(crate::TabBarGlyphs::default());
+        let empty_override_pixels = render(crate::TabBarGlyphs::new());
         assert_eq!(
             default_pixels, empty_override_pixels,
-            "an empty TabBarGlyphs override must paint byte-identical to None"
+            "an empty TabBarGlyphs override must paint byte-identical to the default"
         );
 
-        let overridden = crate::TabBarGlyphs::new().with_close_glyph("X");
-        let override_pixels = render(Some(&overridden));
+        let override_pixels = render(crate::TabBarGlyphs::new().with_close_glyph("X"));
         assert_ne!(
             default_pixels, override_pixels,
             "a close_glyph override must change the painted close-button glyph"
@@ -8984,7 +5619,7 @@ mod tests {
             let mut surface =
                 pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
                     .expect("create ImageSurface");
-            let tree = TreeView {
+            let tree = crate::TreeView {
                 id: WidgetId::new("test:tree"),
                 rows: vec![crate::primitives::tree::TreeRow {
                     path: vec![0],
@@ -8999,6 +5634,8 @@ mod tests {
                 selection_mode: crate::types::SelectionMode::Single,
                 selected_path: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 style: crate::types::TreeStyle::default(),
                 has_focus: false,
             };
@@ -9024,7 +5661,7 @@ mod tests {
                     Backend::set_ui_font(&mut backend, f);
                 }
                 backend.enter_frame_scope(&cr, &layout, |b| {
-                    b.draw_tree(rect, &tree);
+                    b.draw_dyn(rect, &tree, &());
                 });
             }
             surface.flush();
@@ -9061,263 +5698,13 @@ mod tests {
         );
     }
 
-    /// Same shape as `gtk_backend_draw_tree_uses_ui_font_not_editor_font`
-    /// above, for `DataTable`. `DataTableLayout`'s own `find_bounds`
-    /// equivalent (the bounds `draw_data_table`'s caller records into
-    /// `painted_text`) is derived from the declarative layout, not
-    /// re-measured Pango geometry (see `Self::draw_data_table`'s own
-    /// doc comment on that recording), so it can't be used as a
-    /// font-size oracle the way a `GtkDriver::find_bounds` probe can for
-    /// most other chrome primitives — a pixel scan of the actually
-    /// painted ink is the only oracle that answers "which font shaped
-    /// this glyph" here.
-    ///
-    /// Pins `current_line_height` to a generous 60px (`draw_data_table`'s
-    /// per-cell clip rect is exactly one `line_height` tall) so a large
-    /// chrome glyph's ink isn't clipped away before the scan below ever
-    /// sees it, and scans the whole row band (not one fixed `y`) since a
-    /// much taller glyph's visible ink sits at a different vertical
-    /// offset than a small one's.
-    /// The no-paint `data_table_layout` twin must resolve the same
-    /// content-sized column geometry `draw_data_table` paints with, even
-    /// when the stored Pango context carries a font unlike `ui_font` —
-    /// otherwise click hit-testing and separator positions drift off the
-    /// painted columns.
-    #[test]
-    fn gtk_backend_data_table_layout_matches_painted_columns() {
-        const W: i32 = 1200;
-        const H: i32 = 200;
-        let surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                .expect("create ImageSurface");
-        let table = crate::DataTable {
-            id: WidgetId::new("test:data-table-parity"),
-            columns: vec![
-                crate::Column {
-                    title: "Name".to_string(),
-                    width: crate::ColumnWidth::Content {
-                        min: 0.0,
-                        max: 1000.0,
-                    },
-                    align: crate::ColumnAlign::Left,
-                },
-                crate::Column {
-                    title: "Status".to_string(),
-                    width: crate::ColumnWidth::Flex(1.0),
-                    align: crate::ColumnAlign::Left,
-                },
-            ],
-            rows: vec![crate::DataRow {
-                cells: vec![
-                    crate::types::StyledText::plain("a-fairly-long-pod-name-xyz".to_string()),
-                    crate::types::StyledText::plain("Running".to_string()),
-                ],
-                decoration: crate::types::Decoration::Normal,
-            }],
-            selected_idx: None,
-            scroll_offset: 0,
-            sort: None,
-            has_focus: false,
-            show_scrollbar: false,
-            min_total_width: None,
-            h_scroll: 0.0,
-            column_overrides: vec![],
-            footer: None,
-            bordered: false,
-        };
-        let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
-        let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-        let stored_ctx = pangocairo::functions::create_context(&cr);
-        stored_ctx.set_font_description(&pango::FontDescription::from_string("Monospace 8"));
-        let frame_ctx = pangocairo::functions::create_context(&cr);
-        frame_ctx.set_font_description(&pango::FontDescription::from_string("Monospace 8"));
-        let frame_layout = pango::Layout::new(&frame_ctx);
-
-        let mut backend = GtkBackend::new();
-        backend.set_pango_context(stored_ctx);
-        Backend::set_current_line_height(&mut backend, 20.0);
-        Backend::set_ui_font(&mut backend, "Sans 20");
-
-        let measured = backend.data_table_layout(rect, &table);
-        let mut painted = None;
-        backend.enter_frame_scope(&cr, &frame_layout, |b| {
-            painted = Some(b.draw_data_table(rect, &table, None));
-        });
-        let painted = painted.expect("draw_data_table ran");
-        let xs = |l: &crate::DataTableLayout| {
-            l.columns.iter().map(|c| (c.x, c.width)).collect::<Vec<_>>()
-        };
-        assert_eq!(
-            xs(&measured),
-            xs(&painted),
-            "data_table_layout must measure with the same chrome font draw_data_table paints with"
-        );
-    }
-
-    /// Regression for `draw_data_table_with_state` hardcoding the
-    /// scrollbar to full opacity: both `draw_data_table` and
-    /// `draw_data_table_with_state` (with `scroll_px: None`) must apply
-    /// the same idle-fade, so once `set_scroll_last_interaction(None)`
-    /// pins the fade to fully faded (mirrors `gtk::scrollbar`'s own
-    /// `scrollbar_absent_when_explicitly_marked_never_interacted`), the
-    /// scrollbar column paints as plain background on *both* paths —
-    /// not full opacity on one and faded on the other.
-    #[test]
-    fn gtk_backend_draw_data_table_with_state_applies_idle_fade_like_draw_data_table() {
-        const W: i32 = 300;
-        const H: i32 = 150;
-        let table = crate::DataTable {
-            id: WidgetId::new("test:data-table-fade"),
-            columns: vec![crate::Column {
-                title: "Name".to_string(),
-                width: crate::ColumnWidth::Flex(1.0),
-                align: crate::ColumnAlign::Left,
-            }],
-            rows: (0..30)
-                .map(|i| crate::DataRow {
-                    cells: vec![crate::types::StyledText::plain(format!("row {i}"))],
-                    decoration: crate::types::Decoration::Normal,
-                })
-                .collect(),
-            selected_idx: None,
-            scroll_offset: 0,
-            sort: None,
-            has_focus: false,
-            show_scrollbar: true,
-            min_total_width: None,
-            h_scroll: 0.0,
-            column_overrides: vec![],
-            footer: None,
-            bordered: false,
-        };
-        let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
-
-        let paint = |with_state: bool| {
-            let mut surface =
-                pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                    .expect("create ImageSurface");
-            let layout;
-            {
-                let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-                let theme = crate::Theme::default();
-                let (br, bgc, bb) = (
-                    theme.background.r as f64 / 255.0,
-                    theme.background.g as f64 / 255.0,
-                    theme.background.b as f64 / 255.0,
-                );
-                cr.set_source_rgb(br, bgc, bb);
-                cr.paint().ok();
-                let pango_ctx = pangocairo::functions::create_context(&cr);
-                pango_ctx.set_font_description(&pango::FontDescription::from_string("Monospace 8"));
-                let frame_layout = pango::Layout::new(&pango_ctx);
-                let mut backend = GtkBackend::new();
-                Backend::set_current_line_height(&mut backend, 16.0);
-                // Fully faded, deterministically — no real scroll ever
-                // happened and no clock to fast-forward.
-                backend.set_scroll_last_interaction(None);
-                let mut out = None;
-                backend.enter_frame_scope(&cr, &frame_layout, |b| {
-                    out = Some(if with_state {
-                        b.draw_data_table_with_state(
-                            rect,
-                            &table,
-                            &crate::primitives::data_table::DataTablePaintState::default(),
-                        )
-                    } else {
-                        b.draw_data_table(rect, &table, None)
-                    });
-                });
-                layout = out.expect("draw ran");
-            }
-            surface.flush();
-            let stride = surface.stride() as usize;
-            let data = surface.data().expect("surface data").to_vec();
-            (data, stride, layout)
-        };
-
-        let (data_table_px, stride1, layout1) = paint(false);
-        let (with_state_px, stride2, layout2) = paint(true);
-        assert!(
-            layout1.visible_rows < table.rows.len(),
-            "fixture must actually overflow to exercise the v-scrollbar"
-        );
-
-        let pixel = |data: &[u8], stride: usize, x: usize, y: usize| {
-            let off = y * stride + x * 4;
-            (data[off + 2], data[off + 1], data[off])
-        };
-        let sb_x = (W as f64 - layout1.scrollbar_width as f64 + 2.0) as usize;
-        let sb_y = layout1.header_height as usize + 2;
-        let bg = {
-            let theme = crate::Theme::default();
-            (theme.background.r, theme.background.g, theme.background.b)
-        };
-
-        assert_eq!(
-            pixel(&data_table_px, stride1, sb_x, sb_y),
-            bg,
-            "draw_data_table must leave the scrollbar column as plain background once fully faded"
-        );
-        assert_eq!(
-            pixel(&with_state_px, stride2, sb_x, sb_y),
-            bg,
-            "draw_data_table_with_state must apply the same idle-fade as draw_data_table, \
-             not paint the scrollbar at full opacity regardless of fade state"
-        );
-        assert_eq!(
-            layout1.scrollbar_width, layout2.scrollbar_width,
-            "both paths must resolve the same layout"
-        );
-    }
-
-    /// `GtkBackend::tree_scroll_row_height` is the real painted pitch —
-    /// [`crate::primitives::layout_metrics::tree_row_pitch`]'s 1.4x
-    /// leaf/branch formula over [`GtkBackend::resolved_row_height`] —
-    /// not the trait default ([`Backend::line_height`] alone). Mirrors
-    /// `MacBackend`'s identically named test.
-    #[test]
-    fn gtk_backend_tree_scroll_row_height_is_the_real_painted_pitch_not_the_editor_line_height() {
-        let b = GtkBackend::new();
-        assert_eq!(b.line_height(), 16.0);
-        let tree = TreeView {
-            id: WidgetId::new("tree"),
-            rows: vec![crate::primitives::tree::TreeRow {
-                path: vec![0],
-                indent: 0,
-                icon: None,
-                text: crate::types::StyledText::plain("a"),
-                badge: None,
-                is_expanded: None,
-                decoration: crate::Decoration::Normal,
-                edit: None,
-            }],
-            selection_mode: crate::SelectionMode::Single,
-            selected_path: None,
-            scroll_offset: 0,
-            style: crate::TreeStyle::default(),
-            has_focus: true,
-        };
-        let row_height = b.tree_scroll_row_height(&tree);
-        // The real painted pitch is floored at `Style::row_height` and
-        // run through the tree's own 1.4x row-pitch formula, so it must
-        // not equal the raw editor `line_height()`.
-        assert_ne!(row_height, b.line_height());
-        assert_eq!(
-            row_height as f64,
-            crate::primitives::layout_metrics::tree_row_pitch(
-                &tree,
-                b.resolved_row_height(b.line_height() as f64)
-            )
-        );
-    }
-
-    /// `draw_data_table_with_glyphs`'s `DataTableGlyphs` override replaces
-    /// the header's sort-direction glyph; `None` and an empty override
+    /// A [`crate::DataTable::glyphs`] override replaces the header's
+    /// sort-direction glyph; `None` and an empty override
     /// (no fields set) must paint byte-identical to each other, and a
     /// populated `sort_ascending_glyph` override must visibly change the
     /// painted header ink.
     #[test]
-    fn gtk_backend_draw_data_table_honors_sort_glyph_override() {
+    fn gtk_data_table_honors_sort_glyph_override() {
         const W: i32 = 400;
         const H: i32 = 100;
 
@@ -9326,6 +5713,8 @@ mod tests {
                 pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
                     .expect("create ImageSurface");
             let table = crate::DataTable {
+                selection_mode: Default::default(),
+                selected_indices: Vec::new(),
                 id: WidgetId::new("test:data-table-glyphs"),
                 columns: vec![crate::Column {
                     title: String::new(),
@@ -9335,6 +5724,8 @@ mod tests {
                 rows: vec![],
                 selected_idx: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 sort: Some((0, crate::SortDirection::Ascending)),
                 has_focus: false,
                 show_scrollbar: false,
@@ -9343,6 +5734,8 @@ mod tests {
                 column_overrides: vec![],
                 footer: None,
                 bordered: false,
+                striped: false,
+                glyphs: None,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             let header_height;
@@ -9356,12 +5749,16 @@ mod tests {
                 let mut backend = GtkBackend::new();
                 Backend::set_current_line_height(&mut backend, 20.0);
                 let mut painted = None;
+                let table = crate::DataTable {
+                    glyphs: glyphs.cloned(),
+                    ..table
+                };
                 backend.enter_frame_scope(&cr, &layout, |b| {
-                    painted = Some(b.draw_data_table_with_glyphs(rect, &table, None, glyphs));
+                    painted = Some(crate::backend::DrawsPrimitives::draw_primitive(
+                        b, rect, &table,
+                    ));
                 });
-                header_height = painted
-                    .expect("draw_data_table_with_glyphs ran")
-                    .header_height;
+                header_height = painted.expect("the table painted").layout.header_height;
             }
             surface.flush();
             let stride = surface.stride() as usize;
@@ -9386,7 +5783,7 @@ mod tests {
     }
 
     #[test]
-    fn gtk_backend_draw_data_table_uses_ui_font_not_editor_font() {
+    fn gtk_data_table_uses_ui_font_not_editor_font() {
         let small_editor_font = pango::FontDescription::from_string("Sans 8");
         let large_editor_font = pango::FontDescription::from_string("Sans 40");
         const W: i32 = 1600;
@@ -9398,6 +5795,8 @@ mod tests {
                 pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
                     .expect("create ImageSurface");
             let table = crate::DataTable {
+                selection_mode: Default::default(),
+                selected_indices: Vec::new(),
                 id: WidgetId::new("test:data-table"),
                 columns: vec![crate::Column {
                     title: "col".to_string(),
@@ -9410,6 +5809,8 @@ mod tests {
                 }],
                 selected_idx: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 sort: None,
                 has_focus: false,
                 show_scrollbar: false,
@@ -9418,6 +5819,8 @@ mod tests {
                 column_overrides: vec![],
                 footer: None,
                 bordered: false,
+                striped: false,
+                glyphs: None,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             {
@@ -9427,7 +5830,7 @@ mod tests {
                 // "non-white" and confuse the body-row ink scan below —
                 // the body row (unlike the header) paints no background
                 // fill of its own when neither selected nor hovered (see
-                // `crate::gtk::draw_data_table`'s body-row loop).
+                // `crate::primitives::data_table::native_surface_paint::paint_row`).
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 cr.paint().ok();
                 let pango_ctx = pangocairo::functions::create_context(&cr);
@@ -9445,7 +5848,7 @@ mod tests {
                     Backend::set_ui_font(&mut backend, f);
                 }
                 backend.enter_frame_scope(&cr, &layout, |b| {
-                    b.draw_data_table(rect, &table, None);
+                    crate::backend::DrawsPrimitives::draw_primitive(b, rect, &table);
                 });
             }
             surface.flush();
@@ -9486,110 +5889,7 @@ mod tests {
         );
     }
 
-    /// Build a flat tree of `n_rows` leaf rows for `tree_vscrollbar`
-    /// integration tests.
-    fn flat_tree(n_rows: usize) -> TreeView {
-        TreeView {
-            id: WidgetId::new("test:tree:vscrollbar"),
-            rows: (0..n_rows)
-                .map(|i| crate::primitives::tree::TreeRow {
-                    path: vec![i as u16],
-                    indent: 0,
-                    icon: None,
-                    text: crate::types::StyledText::plain(format!("row{i}")),
-                    badge: None,
-                    is_expanded: None,
-                    decoration: crate::types::Decoration::Normal,
-                    edit: None,
-                })
-                .collect(),
-            selection_mode: crate::types::SelectionMode::Single,
-            selected_path: None,
-            scroll_offset: 0,
-            style: crate::types::TreeStyle::default(),
-            has_focus: false,
-        }
-    }
-
-    /// `tree_vscrollbar` passes `line_height * 1.4` pitch (the actual row
-    /// height `tree_layout` paints) as `TreeView::vscrollbar`'s
-    /// `row_height`, not the raw `line_height`. With `current_line_height`
-    /// at 16px default, 15 rows painted at the real 22.4px→22px pitch fit
-    /// 13 into a 300px-tall viewport (300/22 = 13), so an overflow
-    /// scrollbar must appear. The row pitch governs the minimum thumb
-    /// length, not the track's width (the live `Style::scrollbar_width`
-    /// token, `10.0` at the default style used here).
-    #[test]
-    fn gtk_backend_tree_vscrollbar_uses_tree_layout_row_pitch_not_raw_line_height() {
-        let backend = GtkBackend::new();
-        let tree = flat_tree(15);
-        let rect = QRect::new(0.0, 0.0, 20.0, 300.0);
-
-        let sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at the real 22px row pitch overflow a 300px viewport");
-
-        let expected_row_h = ((backend.current_line_height * 1.4).round()) as f32;
-        assert_eq!(
-            sb.track.width,
-            backend.current_style().scrollbar_width,
-            "track width must follow the live Style::scrollbar_width token"
-        );
-        assert!(
-            sb.thumb_len >= expected_row_h,
-            "minimum thumb length (and row pitch) must match tree_layout's \
-             non-header item_height, not the raw line_height"
-        );
-    }
-
-    /// A host-set `TreeStyle::row_height` must be honored
-    /// by `tree_vscrollbar`, exactly as `tree_layout`/`draw_tree` honor
-    /// it — not silently ignored in favor of `line_height`. It governs the
-    /// minimum thumb length, not the track's width (the live
-    /// `Style::scrollbar_width` token).
-    #[test]
-    fn gtk_backend_tree_vscrollbar_honors_tree_style_row_height_override() {
-        let backend = GtkBackend::new();
-        let mut tree = flat_tree(15);
-        tree.style.row_height = Some(50);
-        let rect = QRect::new(0.0, 0.0, 20.0, 300.0);
-
-        let sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows at a 50px override overflow a 300px viewport (6 visible)");
-        assert_eq!(sb.track.width, backend.current_style().scrollbar_width);
-        assert!(sb.thumb_len >= 50.0);
-    }
-
-    /// `tree_vscrollbar`'s track width must follow a host-set
-    /// `Style::scrollbar_width`, the same live field
-    /// `crate::primitives::tree::native_surface_paint::paint` reads (via
-    /// `Self::draw_tree`) — so the painted track and the hit-tested
-    /// track can never drift apart at a non-default width. Mirrors
-    /// `gtk_backend_list_vscrollbar_track_width_follows_style_token`.
-    #[test]
-    fn gtk_backend_tree_vscrollbar_track_width_follows_style_token() {
-        let mut backend = GtkBackend::new();
-        let tree = flat_tree(15);
-        let rect = QRect::new(0.0, 0.0, 200.0, 300.0);
-
-        let default_sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows must overflow a 300px viewport");
-        assert_eq!(
-            default_sb.track.width,
-            backend.current_style().scrollbar_width
-        );
-
-        backend.set_style(crate::Style::default().with_scrollbar_width(24.0));
-        let overridden_sb = Backend::tree_vscrollbar(&backend, rect, &tree)
-            .expect("15 rows must still overflow with a wider track reserved");
-        assert_eq!(overridden_sb.track.width, 24.0);
-        assert_eq!(
-            overridden_sb.track.x,
-            rect.x + rect.width - 24.0,
-            "widened track must still hug the tree's right edge"
-        );
-    }
-
-    /// `list_vscrollbar`'s track width must follow a host-set
+    /// A list's reported vertical scrollbar track width must follow a host-set
     /// `Style::scrollbar_width`, the same live field
     /// `native_surface_paint::paint` reads — so the painted track and
     /// the hit-tested track can never drift apart, at the default width
@@ -9610,15 +5910,20 @@ mod tests {
                 .collect(),
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: true,
+            striped: false,
         };
         let rect = QRect::new(0.0, 0.0, 200.0, 100.0);
 
-        let default_sb = Backend::list_vscrollbar(&backend, rect, &list)
+        let default_sb = backend
+            .layout_primitive(rect, &list)
+            .vscrollbar
             .expect("30 rows must overflow a 100px viewport");
         assert_eq!(
             default_sb.track.width,
@@ -9626,12 +5931,14 @@ mod tests {
         );
 
         backend.set_style(crate::Style::default().with_scrollbar_width(24.0));
-        let overridden_sb = Backend::list_vscrollbar(&backend, rect, &list)
+        let overridden_sb = backend
+            .layout_primitive(rect, &list)
+            .vscrollbar
             .expect("30 rows must overflow a 100px viewport");
         assert_eq!(overridden_sb.track.width, 24.0);
     }
 
-    /// `draw_list` paints item labels and icon glyphs with `ui_font`, not
+    /// A list paints item labels and icon glyphs with `ui_font`, not
     /// the editor-content layout's font. Paint the same single-item list
     /// under two wildly different "editor" font sizes with `ui_font` left
     /// at its default — the painted extent must be identical — then change
@@ -9658,11 +5965,14 @@ mod tests {
                 }],
                 selected_idx: 0,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 has_focus: false,
                 bordered: false,
                 h_scroll: 0,
                 max_content_width: None,
                 show_v_scrollbar: false,
+                striped: false,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             {
@@ -9684,7 +5994,7 @@ mod tests {
                     Backend::set_ui_font(&mut backend, f);
                 }
                 backend.enter_frame_scope(&cr, &layout, |b| {
-                    b.draw_list(rect, &list);
+                    let _ = b.draw_dyn(rect, &list, &());
                 });
             }
             surface.flush();
@@ -9720,122 +6030,7 @@ mod tests {
         );
     }
 
-    /// A consumer that budgets `ListView` row text from
-    /// [`Backend::char_width`] under-fills the row, because `draw_list`
-    /// paints in `ui_font`, not the editor font `char_width` measures.
-    /// [`Backend::list_char_width`] exists so a consumer has a metric that
-    /// agrees with what got painted. This test ties the two together
-    /// mechanically, through the real per-frame `gtk::run::render_frame`
-    /// path, so they can never silently diverge. Renders a real
-    /// English-prose row label (proportional fonts don't wrap a synthetic
-    /// `"MMMM…"` run the same way they wrap prose) with the editor font
-    /// forced to a size wildly different from the [`DEFAULT_UI_FONT_SIZE_PT`]
-    /// chrome default, then compares the label's actual painted width against
-    /// both `list_char_width() * chars` and `char_width() * chars`.
-    #[test]
-    fn list_char_width_matches_what_draw_list_actually_paints() {
-        use crate::runner::{AppLogic, Reaction};
-
-        const ROW_TEXT: &str = "the quick brown fox jumps over";
-
-        struct Fixture;
-        impl AppLogic for Fixture {
-            type AreaId = ();
-            fn render(&self, backend: &mut dyn Backend, _area: ()) {
-                let vp = backend.viewport();
-                let list = ListView {
-                    id: WidgetId::new("test:912:list-char-width"),
-                    title: None,
-                    items: vec![crate::primitives::list::ListItem {
-                        text: crate::types::StyledText::plain(ROW_TEXT.to_string()),
-                        icon: None,
-                        detail: None,
-                        decoration: crate::types::Decoration::Normal,
-                    }],
-                    selected_idx: 0,
-                    scroll_offset: 0,
-                    has_focus: false,
-                    bordered: false,
-                    h_scroll: 0,
-                    max_content_width: None,
-                    show_v_scrollbar: false,
-                };
-                let rect = QRect::new(0.0, 0.0, vp.width, vp.height);
-                backend.draw_list(rect, &list);
-            }
-            fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
-                Reaction::Continue
-            }
-        }
-
-        const W: i32 = 800;
-        const H: i32 = 60;
-        let surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                .expect("create ImageSurface");
-        let mut backend = GtkBackend::new();
-        backend.set_painted_text_recording(true);
-        // Force the editor font to a wildly different size than the
-        // default chrome size — a bare "Monospace 11" vs. "Sans 9.75"
-        // pairing isn't guaranteed to differ on every host (a
-        // minimal fontconfig setup can resolve both generic aliases to
-        // the same fallback face), which would make both assertions
-        // below vacuously true. A 40pt/9.75pt size gap is guaranteed to
-        // produce different advances regardless of which family either
-        // alias resolves to, while `draw_list`'s painted width — which
-        // paints in `ui_font`, not the editor font — must stay
-        // exactly where it was.
-        Backend::set_editor_font(&mut backend, "Monospace", 40.0);
-        let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-        crate::gtk::run::render_frame(&mut backend, &Fixture, &cr, W, H);
-
-        let bounds = backend
-            .painted_text_for_test()
-            .iter()
-            .find(|p| p.text == ROW_TEXT)
-            .unwrap_or_else(|| {
-                panic!("expected {ROW_TEXT:?} to have been recorded as painted text")
-            })
-            .bounds;
-
-        let list_cw = Backend::list_char_width(&backend);
-        let editor_cw = Backend::char_width(&backend);
-        let chars = ROW_TEXT.chars().count() as f32;
-
-        // Fixture assumption: the (forced-huge) editor font and the
-        // default chrome font must actually have visibly different
-        // advances, or neither assertion below proves anything (they'd
-        // both look "right" by accident).
-        assert!(
-            (editor_cw - list_cw).abs() > 0.5,
-            "test fixture assumption broken: the editor font (forced to \
-             \"Monospace 40\" above) and chrome font (default) must \
-             have visibly different advances for this test to prove \
-             anything — editor_cw={editor_cw}, list_cw={list_cw}"
-        );
-
-        // `list_char_width()` — the font `draw_list` really painted with —
-        // must predict the row's painted width at least as well as the
-        // *editor* font's `char_width()` does. This is what regresses if
-        // `draw_list`'s font ever changes without `list_char_width()`
-        // following it (or vice versa): the naive `char_width()` budget would
-        // silently start winning again.
-        let list_predicted = list_cw * chars;
-        let editor_predicted = editor_cw * chars;
-        let list_err = (bounds.width - list_predicted).abs();
-        let editor_err = (bounds.width - editor_predicted).abs();
-        assert!(
-            list_err < editor_err,
-            "list_char_width() must predict draw_list's painted row width \
-             better than char_width() does (quadraui#912) for {ROW_TEXT:?}: \
-             painted_width={}, list_char_width()*{chars}={list_predicted} \
-             (err={list_err}), char_width()*{chars}={editor_predicted} \
-             (err={editor_err})",
-            bounds.width,
-        );
-    }
-
-    /// `draw_context_menu` paints dropdown item labels with `ui_font`, not
+    /// A painted context menu draws its item labels with `ui_font`, not
     /// the editor-content layout's font, so the bar and the dropdown under
     /// it visibly agree in the same frame. Paint a single-item dropdown
     /// under two wildly different "editor" font sizes with `ui_font` left
@@ -9843,7 +6038,7 @@ mod tests {
     /// change `ui_font` alone as a positive control and see the extent
     /// move.
     #[test]
-    fn gtk_backend_draw_context_menu_uses_ui_font_not_editor_font() {
+    fn gtk_backend_context_menu_uses_ui_font_not_editor_font() {
         let small_editor_font = pango::FontDescription::from_string("Sans 8");
         let large_editor_font = pango::FontDescription::from_string("Sans 40");
         const W: i32 = 1600;
@@ -9851,6 +6046,7 @@ mod tests {
         const ITEM_H: f32 = 40.0;
 
         let row_text_extent = |editor_font: &pango::FontDescription, ui_font: Option<&str>| {
+            let row;
             let mut surface =
                 pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
                     .expect("create ImageSurface");
@@ -9866,6 +6062,7 @@ mod tests {
                 selected_idx: 1,
                 bg: None,
                 placement: crate::primitives::context_menu::ContextMenuPlacement::AnchorPoint,
+                glyphs: Default::default(),
             };
             let viewport = crate::event::Rect::new(0.0, 0.0, W as f32, H as f32);
             let menu_layout = menu.layout_at(
@@ -9893,18 +6090,19 @@ mod tests {
                 if let Some(f) = ui_font {
                     Backend::set_ui_font(&mut backend, f);
                 }
-                backend.enter_frame_scope(&cr, &layout, |b| {
-                    b.draw_context_menu(&menu, &menu_layout);
+                let painted = backend.enter_frame_scope(&cr, &layout, |b| {
+                    crate::DrawsPrimitives::draw_primitive(b, menu_layout.bounds, &menu).layout
                 });
+                row = painted.visible_items[0].bounds;
             }
             surface.flush();
             let stride = surface.stride() as usize;
             let data = surface.data().expect("surface data");
-            // Rightmost non-white pixel within the first (only) item
-            // row's vertical span — proxy for the painted label's glyph
-            // extent. The row spans `[0, ITEM_H)` regardless of font.
-            let y = (ITEM_H / 2.0) as usize;
-            (0..W as usize)
+            // Rightmost non-white pixel on the first (only) item row's
+            // centre line, inside the popup's border — proxy for the
+            // painted label's glyph extent.
+            let y = (row.y + row.height / 2.0) as usize;
+            (0..(row.x + row.width - 3.0) as usize)
                 .rev()
                 .find(|&x| {
                     let off = y * stride + x * 4;
@@ -9929,13 +6127,13 @@ mod tests {
         );
     }
 
-    /// `draw_context_menu_with_glyphs`'s `ContextMenuGlyphs` override
-    /// replaces the checked-item check-mark glyph; `None` and an empty
-    /// override (no fields set) must paint byte-identical to each other,
-    /// and a populated `with_checked_glyph` override must visibly change
-    /// the painted ink.
+    /// The descriptor's `ContextMenuGlyphs` override replaces the
+    /// checked-item check-mark glyph; the default and an empty override
+    /// (no fields set) must paint byte-identical to each other, and a
+    /// populated `with_checked_glyph` override must visibly change the
+    /// painted ink.
     #[test]
-    fn gtk_backend_draw_context_menu_honors_checked_glyph_override() {
+    fn gtk_backend_context_menu_honors_checked_glyph_override() {
         const W: i32 = 300;
         const H: i32 = 40;
         const ITEM_H: f32 = 40.0;
@@ -9951,6 +6149,7 @@ mod tests {
             selected_idx: 1,
             bg: None,
             placement: crate::primitives::context_menu::ContextMenuPlacement::AnchorPoint,
+            glyphs: Default::default(),
         };
         let viewport = crate::event::Rect::new(0.0, 0.0, W as f32, H as f32);
         let menu_layout = menu.layout_at(
@@ -9972,8 +6171,12 @@ mod tests {
                 pango_ctx.set_font_description(&pango::FontDescription::from_string("Sans 8"));
                 let layout = pango::Layout::new(&pango_ctx);
                 let mut backend = GtkBackend::new();
+                let menu = crate::ContextMenu {
+                    glyphs: glyphs.cloned().unwrap_or_default(),
+                    ..menu.clone()
+                };
                 backend.enter_frame_scope(&cr, &layout, |b| {
-                    b.draw_context_menu_with_glyphs(&menu, &menu_layout, glyphs);
+                    crate::DrawsPrimitives::draw_dyn(b, menu_layout.bounds, &menu, &());
                 });
             }
             surface.flush();
@@ -10000,40 +6203,42 @@ mod tests {
         );
     }
 
-    /// `draw_command_center` painted its arrows/search label with
-    /// whatever font the frame's editor-content layout happened to
-    /// carry, same gap as `draw_context_menu` above. Unlike the pixel-scan
-    /// tests above, `gtk_command_center_layout` measures the search
-    /// label's width against the same shared Pango layout it paints
-    /// with, so the returned `search_bounds.width` is itself a direct
-    /// font-size probe — no pixel scan needed.
+    /// A `CommandCenter` painted through the widget contract measures its
+    /// search label through `Backend::measure_text` in the chrome role,
+    /// so the reserved search box tracks `ui_font` and ignores whatever
+    /// font the frame's editor-content layout carries.
     #[test]
-    fn gtk_backend_draw_command_center_uses_ui_font_not_editor_font() {
+    fn command_center_search_box_is_measured_in_the_ui_font() {
+        use crate::backend::DrawsPrimitives;
+
         let small_editor_font = pango::FontDescription::from_string("Sans 8");
         let large_editor_font = pango::FontDescription::from_string("Sans 40");
         let surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, 400, 40)
+            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, 2000, 40)
                 .expect("create ImageSurface");
         let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
         let cc = crate::primitives::command_center::CommandCenter {
             id: WidgetId::new("test:command-center"),
             back_enabled: true,
             forward_enabled: true,
-            search_label: "mmmmmmmmmm".to_string(),
+            search_label: "m".repeat(20),
         };
-        let rect = QRect::new(0.0, 0.0, 400.0, 24.0);
+        let rect = QRect::new(0.0, 0.0, 2000.0, 24.0);
 
         let search_width_at = |editor_font: &pango::FontDescription, ui_font: Option<&str>| {
             let pango_ctx = pangocairo::functions::create_context(&cr);
             pango_ctx.set_font_description(editor_font);
             let layout = pango::Layout::new(&pango_ctx);
             let mut backend = GtkBackend::new();
+            backend.set_pango_context(pango_ctx.clone());
             if let Some(f) = ui_font {
                 Backend::set_ui_font(&mut backend, f);
             }
             backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_command_center(rect, &cc)
-                    .search_bounds
+                let painted = b.draw_dyn(rect, &cc, &());
+                painted
+                    .downcast_ref::<crate::primitives::command_center::CommandCenterLayout>()
+                    .and_then(|l| l.search_bounds)
                     .expect("non-empty search_label produces search_bounds")
                     .width
             })
@@ -10050,41 +6255,9 @@ mod tests {
         let ui_font_width = search_width_at(&small_editor_font, Some("Sans 40"));
         assert!(
             ui_font_width > small_editor_width * 1.5,
-            "changing ui_font alone must visibly widen the painted search box: \
+            "changing ui_font alone must visibly widen the search box: \
              default_ui_font={small_editor_width}, ui_font_Sans_40={ui_font_width}"
         );
-    }
-
-    /// `GtkBackend::command_center_layout` (the no-paint query path) must
-    /// delegate straight to `CommandCenterMeasure::from_char_width` rather
-    /// than keeping a private reimplementation of its formula. This test
-    /// verifies the two agree, and asserts the same for
-    /// `win::command_center::win_command_center_layout` against the
-    /// identical shared constructor, so gtk and win compute the same
-    /// command-center layout for the same char width.
-    #[test]
-    fn command_center_layout_delegates_to_shared_char_width_formula() {
-        let mut backend = GtkBackend::new();
-        backend.set_current_char_width(9.0);
-        let cc = crate::primitives::command_center::CommandCenter {
-            id: WidgetId::new("test:command-center"),
-            back_enabled: true,
-            forward_enabled: true,
-            search_label: "project-name".to_string(),
-        };
-        let rect = QRect::new(3.0, 5.0, 400.0, 24.0);
-
-        let layout = Backend::command_center_layout(&backend, rect, &cc);
-
-        let expected = crate::primitives::command_center::CommandCenterMeasure::from_char_width(
-            &cc.search_label,
-            9.0,
-            rect.height,
-        );
-        let search = layout
-            .search_bounds
-            .expect("non-empty search_label produces search_bounds");
-        assert_eq!(search.width, expected.search_box_width);
     }
 
     fn ui_font_test_toolbar() -> crate::primitives::toolbar::Toolbar {
@@ -10102,10 +6275,11 @@ mod tests {
             }],
             bg: None,
             focused_index: None,
+            ..Default::default()
         }
     }
 
-    /// `draw_toolbar` paints `ToolbarButton::Action` text with the UI font,
+    /// A painted toolbar draws `ToolbarButton::Action` text with the UI font,
     /// not the editor font that may be live on the shared layout. Painted
     /// width must be independent of the editor font size, then move when
     /// `ui_font` itself changes. Same shape as
@@ -10122,11 +6296,15 @@ mod tests {
             pango_ctx.set_font_description(editor_font);
             let layout = pango::Layout::new(&pango_ctx);
             let mut backend = GtkBackend::new();
+            // The widget contract measures through the backend's stable
+            // Pango context, which `gtk::run::activate` seeds on realize.
+            backend.set_pango_context(pangocairo::functions::create_context(&cr));
             if let Some(f) = ui_font {
                 Backend::set_ui_font(&mut backend, f);
             }
             backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_toolbar_interactive(rect, &bar, &crate::InteractionState::new())
+                crate::DrawsPrimitives::draw_primitive(b, rect, &bar)
+                    .layout
                     .visible_items[0]
                     .bounds
                     .width
@@ -10149,15 +6327,14 @@ mod tests {
         );
     }
 
-    /// Regression test: `draw_toolbar` paints with `ui_font` but
-    /// `toolbar_layout` measures with the editor font outside frame scope.
-    /// These must resolve identical button bounds, since hit-testing calls
-    /// `Backend::toolbar_layout` between frames outside any
-    /// `enter_frame_scope`. Deliberately measured with the editor font on
+    /// A toolbar's paint measures in `ui_font`, and so must its layout
+    /// resolved outside any frame scope: hit-testing resolves the layout
+    /// between frames outside any `enter_frame_scope`, so the two must
+    /// produce identical button bounds. Deliberately measured with the editor font on
     /// both the frame layout and the stable `pango_ctx` so a regression
     /// that drops either swap shows up as a width mismatch.
     #[test]
-    fn gtk_backend_toolbar_layout_matches_draw_toolbar_bounds_outside_frame() {
+    fn gtk_backend_toolbar_layout_matches_painted_bounds_outside_frame() {
         let (surface, editor_font, _) = ui_font_test_surface_and_contexts();
         let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
         let bar = ui_font_test_toolbar();
@@ -10177,138 +6354,22 @@ mod tests {
         Backend::set_ui_font(&mut backend, "Sans 40");
 
         let painted = backend.enter_frame_scope(&cr, &layout, |b| {
-            b.draw_toolbar_interactive(rect, &bar, &crate::InteractionState::new())
+            crate::DrawsPrimitives::draw_primitive(b, rect, &bar)
+                .layout
                 .visible_items[0]
                 .bounds
         });
         // Outside the frame scope — the click-time path.
-        let hit_tested = Backend::toolbar_layout(&backend, rect, &bar).visible_items[0].bounds;
+        let hit_tested = crate::DrawsPrimitives::layout_primitive(&backend, rect, &bar)
+            .layout
+            .visible_items[0]
+            .bounds;
 
         assert!(
             (painted.width - hit_tested.width).abs() <= 1.0
                 && (painted.x - hit_tested.x).abs() <= 1.0,
-            "click-time toolbar_layout must resolve the same button bounds \
-             draw_toolbar painted: painted={painted:?}, hit_tested={hit_tested:?}"
-        );
-    }
-
-    /// `data_table_layout` is documented **LOCAL**:
-    /// `GtkBackend`'s impl never reads `rect.x`/`rect.y` at all — it
-    /// only forwards `rect.width`/`rect.height` to `DataTable::layout`
-    /// — so a non-zero origin must produce byte-identical column/row
-    /// geometry to the zero-origin case. This guards against a future
-    /// edit that starts folding `rect.x`/`rect.y` in (an accidental
-    /// switch to ABSOLUTE, the exact bug class `LESSONS.md`'s
-    /// `mac_tree_layout` postmortem describes).
-    #[test]
-    fn gtk_backend_data_table_layout_ignores_rect_origin() {
-        use crate::primitives::data_table::{Column, ColumnWidth, DataRow};
-        use crate::types::StyledText;
-
-        let table = crate::DataTable {
-            id: WidgetId::new("dt"),
-            columns: vec![Column {
-                title: "Name".into(),
-                width: ColumnWidth::FixedPx(40.0),
-                align: Default::default(),
-            }],
-            rows: vec![DataRow {
-                cells: vec![StyledText::plain("a")],
-                decoration: Default::default(),
-            }],
-            selected_idx: None,
-            scroll_offset: 0,
-            sort: None,
-            has_focus: false,
-            show_scrollbar: false,
-            min_total_width: None,
-            h_scroll: 0.0,
-            column_overrides: vec![],
-            footer: None,
-            bordered: false,
-        };
-
-        let backend = GtkBackend::new();
-        let at_origin =
-            Backend::data_table_layout(&backend, QRect::new(0.0, 0.0, 100.0, 50.0), &table);
-        let shifted =
-            Backend::data_table_layout(&backend, QRect::new(7.0, 13.0, 100.0, 50.0), &table);
-
-        assert_eq!(
-            at_origin.columns, shifted.columns,
-            "LOCAL data_table_layout must not shift column bounds by rect.x/rect.y"
-        );
-    }
-
-    /// Regression test: a multi-byte column header must measure by
-    /// **character count**, not UTF-8 byte length, on the click-routing
-    /// path's no-live-Pango-context fallback measurer. `"日付"` is 2
-    /// characters but 6 UTF-8 bytes; the measurer must match
-    /// `PangoTextMeasure`'s `chars().count()`-based no-context estimate.
-    #[test]
-    fn gtk_backend_data_table_layout_measures_multibyte_header_by_char_count() {
-        use crate::primitives::data_table::{Column, ColumnWidth, DataRow};
-        use crate::types::StyledText;
-
-        let title = "日付"; // 2 chars, 6 UTF-8 bytes
-        let table = crate::DataTable {
-            id: WidgetId::new("dt"),
-            // A trailing `FixedPx` column so `resolve_columns`'s pass 4
-            // (#521 defect 2: stretch the *last* column to fill any
-            // viewport leftover) grows that one instead of masking
-            // the `Content` column's own measured width under test.
-            columns: vec![
-                Column {
-                    title: title.into(),
-                    width: ColumnWidth::Content {
-                        min: 0.0,
-                        max: 1000.0,
-                    },
-                    align: Default::default(),
-                },
-                Column {
-                    title: "filler".into(),
-                    width: ColumnWidth::FixedPx(50.0),
-                    align: Default::default(),
-                },
-            ],
-            rows: vec![DataRow {
-                cells: vec![StyledText::plain("x"), StyledText::plain("y")],
-                decoration: Default::default(),
-            }],
-            selected_idx: None,
-            scroll_offset: 0,
-            sort: None,
-            has_focus: false,
-            show_scrollbar: false,
-            min_total_width: None,
-            h_scroll: 0.0,
-            column_overrides: vec![],
-            footer: None,
-            bordered: false,
-        };
-
-        // Fresh backend: no `pango_ctx` set, so `data_table_layout` falls
-        // back to the char-count estimate — exactly the path #1079's bug
-        // lived in.
-        let backend = GtkBackend::new();
-        let layout =
-            Backend::data_table_layout(&backend, QRect::new(0.0, 0.0, 500.0, 50.0), &table);
-
-        let char_w = 8.0_f32; // `GtkBackend::new()`'s default `current_char_width`
-        let byte_length_width = title.len() as f32 * char_w; // pre-#1079 bug's value
-        let char_count_width = (title.chars().count() as f32 * char_w).ceil() + 2.0;
-
-        assert_ne!(
-            byte_length_width, char_count_width,
-            "sanity: the two formulas must disagree for a multi-byte header"
-        );
-        assert_eq!(
-            layout.columns[0].width, char_count_width,
-            "multi-byte column header must measure by character count, not \
-             UTF-8 byte length: got {}, expected the char-count estimate \
-             {char_count_width} (byte-length bug would have produced {byte_length_width})",
-            layout.columns[0].width,
+            "the click-time toolbar layout must resolve the same button bounds \
+             the paint laid out: painted={painted:?}, hit_tested={hit_tested:?}"
         );
     }
 
@@ -10316,7 +6377,7 @@ mod tests {
     /// *role*-appropriate cached advance (`current_chrome_char_width` for
     /// [`crate::FontRole::Chrome`], `current_char_width` for
     /// [`crate::FontRole::Editor`]) rather than the same one for both.
-    /// The same mismatch hazard [`Backend::list_char_width`]'s doc describes.
+    /// The same mismatch hazard `current_chrome_char_width`'s doc describes.
     #[test]
     fn measure_text_fallback_picks_the_role_appropriate_char_width() {
         use crate::{Backend, FontRole};
@@ -10373,8 +6434,18 @@ mod tests {
         };
 
         let backend = GtkBackend::new();
-        let at_origin = Backend::form_layout(&backend, QRect::new(0.0, 0.0, 100.0, 50.0), &form);
-        let shifted = Backend::form_layout(&backend, QRect::new(7.0, 13.0, 100.0, 50.0), &form);
+        let at_origin = crate::DrawsPrimitives::layout_primitive(
+            &backend,
+            QRect::new(0.0, 0.0, 100.0, 50.0),
+            &form,
+        )
+        .layout;
+        let shifted = crate::DrawsPrimitives::layout_primitive(
+            &backend,
+            QRect::new(7.0, 13.0, 100.0, 50.0),
+            &form,
+        )
+        .layout;
 
         assert_eq!(
             at_origin.hit_regions, shifted.hit_regions,
@@ -10382,165 +6453,13 @@ mod tests {
         );
     }
 
-    /// `list_layout` is documented **LOCAL** — `GtkBackend`'s impl ignores
-    /// `rect.x`/`rect.y` and calls `gtk_list_layout(rect.width, rect.height, ..)`.
-    /// A non-zero origin must produce byte-identical geometry to the zero-origin
-    /// case and match the exact `gtk_list_layout` helper `draw_list` uses.
-    #[test]
-    fn gtk_backend_list_layout_ignores_rect_origin_and_matches_helper() {
-        let list = ListView {
-            id: WidgetId::new("test:list"),
-            title: None,
-            items: vec![crate::primitives::list::ListItem {
-                text: crate::types::StyledText::plain("only"),
-                icon: None,
-                detail: None,
-                decoration: crate::types::Decoration::Normal,
-            }],
-            selected_idx: 0,
-            scroll_offset: 0,
-            has_focus: true,
-            bordered: false,
-            h_scroll: 0,
-            max_content_width: None,
-            show_v_scrollbar: false,
-        };
-        let backend = GtkBackend::new();
-
-        let at_origin = Backend::list_layout(&backend, QRect::new(0.0, 0.0, 200.0, 100.0), &list);
-        let shifted = Backend::list_layout(&backend, QRect::new(7.0, 13.0, 200.0, 100.0), &list);
-        assert_eq!(
-            at_origin, shifted,
-            "LOCAL list_layout must not shift geometry by rect.x/rect.y"
-        );
-
-        let via_helper = crate::gtk::gtk_list_layout(
-            200.0,
-            100.0,
-            &list,
-            backend.resolved_row_height(backend.current_line_height),
-            backend.current_char_width,
-        );
-        assert_eq!(
-            at_origin, via_helper,
-            "list_layout must equal the exact helper draw_list uses internally"
-        );
-        assert!(
-            !at_origin.visible_items.is_empty(),
-            "sanity: the sample list has an item to lay out"
-        );
-    }
-
-    /// The h-scrollbar row reservation must actually shrink the
-    /// returned layout — not just avoid crashing — and `Backend::list_layout`
-    /// must still equal the exact helper `draw_list` uses internally once
-    /// that reservation is active. Companion to
-    /// `gtk_backend_list_layout_ignores_rect_origin_and_matches_helper`
-    /// above but with `max_content_width` forcing a scrollbar, so this
-    /// specifically exercises the row-reservation math GTK now shares
-    /// with macOS via `primitives::layout_metrics::list_layout` — a
-    /// regression here would mean the two backends drifted apart again.
-    #[test]
-    fn gtk_backend_list_layout_reserves_hscrollbar_row_and_matches_helper() {
-        let list = ListView {
-            id: WidgetId::new("test:list"),
-            title: None,
-            items: (0..12)
-                .map(|i| crate::primitives::list::ListItem {
-                    text: crate::types::StyledText::plain(format!("row {i}")),
-                    icon: None,
-                    detail: None,
-                    decoration: crate::types::Decoration::Normal,
-                })
-                .collect(),
-            selected_idx: 0,
-            scroll_offset: 0,
-            has_focus: true,
-            bordered: false,
-            h_scroll: 0,
-            // Way past any plausible visible width at the default 8px
-            // char width, so this reliably forces the scrollbar.
-            max_content_width: Some(1000),
-            show_v_scrollbar: false,
-        };
-        let backend = GtkBackend::new();
-        let rect = QRect::new(0.0, 0.0, 200.0, 100.0);
-
-        let via_backend = Backend::list_layout(&backend, rect, &list);
-        let row_h = backend.resolved_row_height(backend.current_line_height);
-        let via_helper =
-            crate::gtk::gtk_list_layout(200.0, 100.0, &list, row_h, backend.current_char_width);
-        assert_eq!(
-            via_backend, via_helper,
-            "list_layout must equal the exact helper draw_list uses internally, \
-             even when an h-scrollbar row is reserved"
-        );
-
-        // Sanity: the reservation actually happened — content stops
-        // before filling the full 100px viewport height.
-        let last = via_backend.visible_items.last().expect("has items");
-        assert!(
-            last.bounds.y + last.bounds.height <= 100.0 - row_h as f32,
-            "h-scrollbar row must be reserved: last row bottom = {}, \
-             viewport height = 100, row_height = {}",
-            last.bounds.y + last.bounds.height,
-            row_h,
-        );
-    }
-
-    /// `board_layout` is documented **ABSOLUTE** — bounds are shifted by
-    /// `rect.x`/`rect.y`, matching `BoardLayout::hit_test`'s contract.
-    /// Both `board_layout` and `draw_board` route through `gtk_board_layout`.
-    #[test]
-    fn gtk_backend_board_layout_is_absolute_and_matches_helper() {
-        let model = crate::primitives::board::BoardModel {
-            id: WidgetId::new("test:board"),
-            columns: vec![crate::primitives::board::BoardColumn {
-                id: WidgetId::new("col:a"),
-                title: "Backlog".into(),
-                cards: vec![crate::primitives::board::BoardCard {
-                    id: WidgetId::new("card:1"),
-                    title: "Do the thing".into(),
-                    labels: vec![],
-                    badges: vec![],
-                    hint: None,
-                }],
-                scroll_offset: 0,
-            }],
-            selected_card_id: None,
-            col_scroll_offset: 0,
-        };
-        let backend = GtkBackend::new();
-        let rect = QRect::new(5.0, 2.0, 400.0, 300.0);
-
-        let no_paint = Backend::board_layout(&backend, rect, &model);
-        assert_eq!(
-            no_paint.bounds,
-            crate::event::Rect::new(rect.x, rect.y, rect.width, rect.height),
-            "board_layout must fold rect's origin into `bounds` (ABSOLUTE, issue #505)"
-        );
-
-        let via_helper = crate::gtk::gtk_board_layout(
-            &model,
-            rect.x as f64,
-            rect.y as f64,
-            rect.width as f64,
-            rect.height as f64,
-        );
-        assert_eq!(
-            no_paint, via_helper,
-            "board_layout must equal the exact helper draw_board uses internally"
-        );
-    }
-
-    /// `terminal_layout`'s default body must reserve the same scrollbar
-    /// gutter width `draw_terminal` reserves before iterating cells
-    /// (`cell_area_w = (rect.width - sb_width).max(0.0)`). Otherwise a click
-    /// on the gutter resolves to `TerminalHit::Cell` when the paint path shows
-    /// a scrollbar there. The last (gutter) column must not show the painted
+    /// The terminal's layout must reserve the same scrollbar gutter its
+    /// paint reserves before iterating cells. Otherwise a click on the
+    /// gutter resolves to `TerminalHit::Cell` when the paint path shows a
+    /// scrollbar there. The last (gutter) column must not show the painted
     /// cell colour — this test proves that against real Cairo paint.
     #[test]
-    fn gtk_backend_terminal_layout_reserves_scrollbar_gutter_matching_draw_terminal() {
+    fn gtk_terminal_layout_reserves_the_scrollbar_gutter_paint_leaves() {
         use pangocairo::cairo::{Context, Format, ImageSurface};
 
         let bright = crate::types::Color::rgb(0, 255, 0);
@@ -10569,7 +6488,7 @@ mod tests {
             cursor_shape: TerminalCursorShape::Block,
             cursor_blinking: false,
         };
-        let term = TerminalPrim {
+        let term = crate::Terminal {
             id: WidgetId::new("test:term-sb"),
             cells: vec![vec![cell; 4]],
             scrollbar: Some(crate::TerminalScrollbar {
@@ -10577,26 +6496,22 @@ mod tests {
                 visible_lines: 1,
                 scroll_offset: 0,
                 inverted: false,
-                // `None` — draw_terminal's `sb_width: … .unwrap_or(8.0)`
-                // fallback, which `terminal_scrollbar_default_width` must
-                // reproduce.
+                // `None` — the gutter falls back to `Style::scrollbar_width`.
                 width: None,
             }),
         };
 
-        let layout = Backend::terminal_layout(&backend, rect, &term);
-        // GTK's default scrollbar gutter is 8px: cell_area_w = 40 - 8 =
-        // 32; grid_cols = floor(32 / char_width=10) = 3.
+        let layout = crate::DrawsPrimitives::layout_primitive(&backend, rect, &term);
+        // The default 10px gutter: cell_area_w = 40 - 10 = 30;
+        // grid_cols = floor(30 / char_width=10) = 3.
         assert_eq!(
             layout.grid_cols, 3,
-            "terminal_layout must reserve the 8px scrollbar gutter default \
-             (GtkBackend::terminal_scrollbar_default_width), matching draw_terminal's \
-             `cell_area_w = (rect.width - sb_width).max(0.0)`"
+            "the layout must reserve the Style::scrollbar_width gutter"
         );
         assert_eq!(
             layout.hit_test(35.0, 0.0),
             crate::TerminalHit::Empty,
-            "a click at x=35 (inside the 8px scrollbar gutter, cols 32..40) must not resolve to \
+            "a click at x=35 (inside the 10px scrollbar gutter, cols 30..40) must not resolve to \
              a grid cell"
         );
 
@@ -10605,7 +6520,9 @@ mod tests {
             let cr = Context::new(&surface).expect("Context::new");
             let pango_layout = pangocairo::functions::create_layout(&cr);
             Backend::begin_frame(&mut backend, Viewport::new(w as f32, h as f32, 1.0));
-            backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_terminal(rect, &term));
+            backend.enter_frame_scope(&cr, &pango_layout, |b| {
+                crate::DrawsPrimitives::draw_primitive(b, rect, &term);
+            });
         }
         surface.flush();
         let stride = surface.stride() as usize;
@@ -10623,119 +6540,17 @@ mod tests {
         assert_ne!(
             probe(35, 5),
             (0, 255, 0),
-            "x=35 sits inside draw_terminal's 8px scrollbar gutter — it must not show the \
-             terminal cell colour, matching terminal_layout's grid_cols=3 exclusion of that \
-             region"
+            "x=35 sits inside the 10px scrollbar gutter — it must not show the terminal \
+             cell colour, matching the layout's grid_cols=3 exclusion of that region"
         );
     }
 
-    /// Minimal two-row-hunk `DiffView` fixture for `diff_view_layout`
-    /// parity tests below — mirrors `tui::backend::tests::sample_diff_view`.
-    fn gtk_sample_diff_view(mode: crate::DiffMode, left_label: Option<String>) -> crate::DiffView {
-        crate::DiffView {
-            id: WidgetId::new("diff"),
-            left: String::new(),
-            right: String::new(),
-            left_label,
-            right_label: None,
-            hunks: vec![crate::DiffHunk {
-                left_start: 1,
-                right_start: 1,
-                rows: vec![
-                    crate::DiffRow {
-                        left: Some("alpha".into()),
-                        right: Some("ALPHA".into()),
-                        kind: crate::DiffRowKind::Changed,
-                    },
-                    crate::DiffRow {
-                        left: Some("beta".into()),
-                        right: Some("beta".into()),
-                        kind: crate::DiffRowKind::Same,
-                    },
-                ],
-            }],
-            mode,
-            editability: crate::DiffEditability::ReadOnly,
-            scroll_offset: 0,
-            focused_pane: crate::DiffPane::Left,
-            has_focus: false,
-        }
-    }
-
-    /// `diff_view_layout` is verified byte-for-byte against the real paint
-    /// formula. Since #866, painting goes through `Backend::draw_diff_view`
-    /// (the shared `primitives::diff_view::native_surface_paint::paint`),
-    /// not a deprecated free-function shim. This routes through the real
-    /// trait method, compares the no-paint default body against the exact
-    /// value the real paint path produced, in `SideBySide` mode with a
-    /// header row reserved.
-    #[test]
-    fn gtk_diff_view_layout_matches_draw_diff_view_side_by_side_with_header() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let mut backend = GtkBackend::new();
-        backend.current_line_height = 20.0;
-        let view = gtk_sample_diff_view(crate::DiffMode::SideBySide, Some("left.txt".into()));
-        let rect = QRect::new(0.0, 0.0, 200.0, 100.0);
-
-        let no_paint = Backend::diff_view_layout(&backend, rect, &view);
-
-        let surface = ImageSurface::create(Format::ARgb32, 200, 100).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_layout = pangocairo::functions::create_layout(&cr);
-        let painted = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(&cr, &pango_layout, |b| {
-            *painted.borrow_mut() = Some(b.draw_diff_view(rect, &view));
-        });
-        let painted = painted.into_inner().expect("layout captured");
-
-        assert_eq!(
-            no_paint, painted,
-            "diff_view_layout must equal the exact layout draw_diff_view painted with"
-        );
-        assert_eq!(
-            no_paint.visible_rows, 4,
-            "a 100px-tall rect minus a 20px header (left_label is set) leaves 4 content rows at \
-             line_height=20"
-        );
-    }
-
-    /// Same parity check in `Unified` mode, where no header row is
-    /// reserved.
-    #[test]
-    fn gtk_diff_view_layout_matches_draw_diff_view_unified() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let mut backend = GtkBackend::new();
-        backend.current_line_height = 20.0;
-        let view = gtk_sample_diff_view(crate::DiffMode::Unified, None);
-        let rect = QRect::new(0.0, 0.0, 200.0, 100.0);
-
-        let no_paint = Backend::diff_view_layout(&backend, rect, &view);
-
-        let surface = ImageSurface::create(Format::ARgb32, 200, 100).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_layout = pangocairo::functions::create_layout(&cr);
-        let painted = std::cell::RefCell::new(None);
-        backend.enter_frame_scope(&cr, &pango_layout, |b| {
-            *painted.borrow_mut() = Some(b.draw_diff_view(rect, &view));
-        });
-        let painted = painted.into_inner().expect("layout captured");
-
-        assert_eq!(
-            no_paint, painted,
-            "diff_view_layout must equal the exact layout draw_diff_view painted with (unified \
-             mode reserves no header band)"
-        );
-    }
-
-    /// `editor_layout`'s default body must match the gutter/text geometry
-    /// the paint path actually uses: `gutter_width = editor.gutter_char_width
+    /// The editor's pixel layout on this backend matches the gutter/text
+    /// geometry its paint uses: `gutter_width = editor.gutter_char_width
     /// * char_width` and `text_x_offset = rect.x + gutter_width -
-    /// h_scroll_offset`. The paint path uses `editor.rect`, not the `rect`
-    /// argument, so callers must keep `editor.rect == rect` in sync.
+    /// h_scroll_offset`.
     #[test]
-    fn gtk_backend_editor_layout_matches_draw_editor_gutter_and_text_geometry() {
+    fn gtk_backend_editor_layout_matches_its_paint_gutter_and_text_geometry() {
         let mut backend = GtkBackend::new();
         backend.current_char_width = 10.0;
         backend.current_line_height = 20.0;
@@ -10765,37 +6580,39 @@ mod tests {
             tabstop: 4,
             cursorline: false,
             lightbulb_glyph: '!',
+            paint_options: Default::default(),
         };
 
-        let layout = Backend::editor_layout(&backend, rect, &editor);
+        let layout = crate::DrawsPrimitives::layout_primitive(&backend, rect, &editor);
         let gutter = layout
             .gutter_bounds
             .expect("gutter_char_width=3 must produce a gutter region");
         assert_eq!(
             gutter.width,
             editor.gutter_char_width as f32 * backend.current_char_width as f32,
-            "editor_layout's gutter width must match draw_editor's `gutter_width = \
-             editor.gutter_char_width * char_width` (src/gtk/editor.rs)"
+            "the layout's gutter width must be `gutter_width = \
+             editor.gutter_char_width * char_width`"
         );
         assert_eq!(
             layout.text_bounds.x,
             rect.x + gutter.width,
-            "editor_layout's text_bounds.x must match draw_editor's `text_x_offset = rect.x + \
-             gutter_width` when scroll_left is 0 (src/gtk/editor.rs)"
+            "the layout's text_bounds.x must be `text_x_offset = rect.x + \
+             gutter_width` when scroll_left is 0"
         );
 
-        // Paint via the real trait method with this exact geometry —
-        // proves it doesn't panic and exercises the formula this test
-        // pins.
+        // Paint with this exact geometry — proves it doesn't panic and
+        // exercises the formula this test pins.
         use pangocairo::cairo::{Context, Format, ImageSurface};
         let surface = ImageSurface::create(Format::ARgb32, 200, 100).expect("create ImageSurface");
         let cr = Context::new(&surface).expect("Context::new");
         let pango_layout = pangocairo::functions::create_layout(&cr);
-        backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_editor(rect, &editor));
+        backend.enter_frame_scope(&cr, &pango_layout, |b| {
+            crate::DrawsPrimitives::draw_primitive(b, rect, &editor);
+        });
     }
 
-    /// Paint an overflowing 200x80 editor through `GtkBackend::draw_editor`
-    /// after `set_editor_v_scrollbar_width(v_scrollbar_w)`, returning
+    /// Paint an overflowing 200x80 editor with
+    /// `paint_options.v_scrollbar_w = v_scrollbar_w` on `GtkBackend`, returning
     /// the pixel colour at `(x, 76)` for each `x` in `xs` — a row inside
     /// the scrollbar track, below the thumb.
     fn editor_v_scrollbar_probe(v_scrollbar_w: Option<f32>, xs: &[i32]) -> Vec<(u8, u8, u8)> {
@@ -10803,14 +6620,16 @@ mod tests {
         let rect = QRect::new(0.0, 0.0, 200.0, 80.0);
         let mut editor = crate::primitives::editor::Editor::new(WidgetId::new("ed"), rect);
         editor.total_lines = 50;
+        editor.paint_options.v_scrollbar_w = v_scrollbar_w;
         let mut backend = GtkBackend::new();
-        backend.set_editor_v_scrollbar_width(v_scrollbar_w);
         let mut surface =
             ImageSurface::create(Format::ARgb32, 200, 80).expect("create ImageSurface");
         {
             let cr = Context::new(&surface).expect("Context::new");
             let pango_layout = pangocairo::functions::create_layout(&cr);
-            backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_editor(rect, &editor));
+            backend.enter_frame_scope(&cr, &pango_layout, |b| {
+                crate::DrawsPrimitives::draw_primitive(b, rect, &editor);
+            });
         }
         surface.flush();
         let stride = surface.stride() as usize;
@@ -10823,13 +6642,12 @@ mod tests {
             .collect()
     }
 
-    /// `Backend::set_editor_v_scrollbar_width(Some(14.0))` makes
-    /// `GtkBackend::draw_editor` paint a scrollbar column exactly 14px
-    /// wide — `[186, 200)` in a 200px viewport — instead of one
-    /// `current_char_width` (8px), and `Backend::editor_layout` reports
-    /// the same column for hit-testing.
+    /// `paint_options.v_scrollbar_w = Some(14.0)` makes the editor paint a
+    /// scrollbar column exactly 14px wide — `[186, 200)` in a 200px
+    /// viewport — instead of one `current_char_width` (8px), and its
+    /// layout reports the same column for hit-testing.
     #[test]
-    fn gtk_backend_set_editor_v_scrollbar_width_paints_14px_column() {
+    fn gtk_backend_editor_v_scrollbar_w_paints_14px_column() {
         let bg = crate::Theme::default().background;
         let bg = (bg.r, bg.g, bg.b);
         let xs: Vec<i32> = (185..200).collect();
@@ -10846,25 +6664,23 @@ mod tests {
         );
         assert_ne!(default_px[1], bg, "default column is 8px: x=192 is track");
 
-        let mut backend = GtkBackend::new();
-        backend.set_editor_v_scrollbar_width(Some(14.0));
-        assert_eq!(backend.editor_v_scrollbar_width(), Some(14.0));
+        let backend = GtkBackend::new();
         let rect = QRect::new(0.0, 0.0, 200.0, 80.0);
         let mut editor = crate::primitives::editor::Editor::new(WidgetId::new("ed"), rect);
         editor.total_lines = 50;
-        let vsb = Backend::editor_layout(&backend, rect, &editor)
+        editor.paint_options.v_scrollbar_w = Some(14.0);
+        let vsb = crate::DrawsPrimitives::layout_primitive(&backend, rect, &editor)
             .v_scrollbar_bounds
             .expect("buffer overflows");
         assert_eq!((vsb.x, vsb.width), (186.0, 14.0));
     }
 
     /// `SidebarPanel` composes a `Toolbar` header internally — its button
-    /// text is measured/drawn via `PaintSurface` methods that use whatever
-    /// font is live on the shared `pango_layout`. The same editor-font leak
-    /// the previous test guards against propagates here too unless
-    /// `GtkBackend::draw_sidebar_panel` does its own save/swap/restore.
+    /// text is measured through the backend's chrome measurer and drawn
+    /// via `PaintSurface` methods, so the editor font on the shared
+    /// `pango_layout` must not leak into the header's geometry.
     #[test]
-    fn gtk_backend_draw_sidebar_panel_toolbar_uses_ui_font_not_editor_font() {
+    fn gtk_backend_sidebar_panel_toolbar_uses_ui_font_not_editor_font() {
         let (surface, small_editor_font, large_editor_font) = ui_font_test_surface_and_contexts();
         let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
         let panel = crate::primitives::sidebar_panel::SidebarPanel {
@@ -10879,13 +6695,21 @@ mod tests {
             pango_ctx.set_font_description(editor_font);
             let layout = pango::Layout::new(&pango_ctx);
             let mut backend = GtkBackend::new();
+            // The header's geometry is measured through
+            // `Backend::measure_text`, which reads the stored context the
+            // runner installs at realize time.
+            backend.set_pango_context(pango_ctx.clone());
             if let Some(f) = ui_font {
                 Backend::set_ui_font(&mut backend, f);
             }
             backend.enter_frame_scope(&cr, &layout, |b| {
-                b.draw_sidebar_panel_interactive(rect, &panel, &crate::InteractionState::new())
-                    .toolbar_layout
+                crate::DrawsPrimitives::draw_dyn(b, rect, &panel, &())
+                    .downcast_ref::<crate::SidebarPanelLayout>()
+                    .expect("a SidebarPanel resolves a SidebarPanelLayout")
+                    .toolbar
+                    .as_ref()
                     .expect("panel has a toolbar")
+                    .layout
                     .visible_items[0]
                     .bounds
                     .width
@@ -10910,765 +6734,11 @@ mod tests {
         );
     }
 
-    /// `GtkBackend::draw_panel` paints its title bar through the mapped
-    /// `SidebarPanel` + `Toolbar` header (`Panel::header_toolbar`) rather
-    /// than `panel::native_surface_paint::paint`'s own painter, while
-    /// `draw_panel` still returns `gtk_panel_layout(...)` for hit-testing.
-    /// Pins the paint↔layout agreements that migration depends on: the
-    /// title text paints inset from the title bar's left edge (not flush
-    /// against it); each action glyph paints inside the exact
-    /// `visible_actions[i].bounds` rect the returned layout reports; and
-    /// no ink paints in the gap between the title text and the first
-    /// action's own bounds. That last check is why each action's `icon`
-    /// carries trailing spaces: `Toolbar`'s own `measure_button` sizes an
-    /// `Action` button from the *text width* of `icon` (`action_text`,
-    /// including trailing-space advance) plus padding, not from
-    /// `PanelMeasure::action_button_width` — the trailing spaces inflate
-    /// that text-measured width well past the glyph's own rendered ink
-    /// width (with wide UI fonts, past the 24px button itself, which
-    /// `draw_panel` absorbs by left-aligning and clipping the glyph to its
-    /// bounds), so a measurer that sized action buttons that way (rather
-    /// than painting them directly against `visible_actions` the way
-    /// `draw_panel` does) would shift the whole trailing action group
-    /// left of `visible_actions`' own bounds, straight into this gap.
-    #[test]
-    #[allow(deprecated)]
-    fn gtk_backend_draw_panel_paints_title_inset_and_actions_in_bounds() {
-        const W: i32 = 300;
-        const H: i32 = 40;
-        let mut surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                .expect("create ImageSurface");
-        let layout;
-        {
-            let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-            // `ImageSurface` starts fully transparent — paint an opaque
-            // white background first so "painted ink" below can be
-            // detected as "not white" rather than "not transparent".
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.paint().ok();
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-
-            let mut backend = GtkBackend::new();
-            Backend::set_current_line_height(&mut backend, 20.0);
-            // White background/header_bg/separator so the title bar's own
-            // background fill is invisible against the page, and only the
-            // black foreground text/glyphs register as "ink" below.
-            backend.set_current_theme(crate::Theme {
-                background: crate::types::Color::rgb(255, 255, 255),
-                header_bg: crate::types::Color::rgb(255, 255, 255),
-                separator: crate::types::Color::rgb(255, 255, 255),
-                foreground: crate::types::Color::rgb(0, 0, 0),
-                ..crate::Theme::default()
-            });
-
-            let panel = crate::primitives::panel::Panel {
-                id: WidgetId::new("test:panel"),
-                title: Some(crate::types::StyledText::plain("T")),
-                actions: vec![
-                    crate::primitives::panel::PanelAction {
-                        id: WidgetId::new("close"),
-                        icon: "i     ".into(),
-                        tooltip: String::new(),
-                        is_active: false,
-                    },
-                    crate::primitives::panel::PanelAction {
-                        id: WidgetId::new("max"),
-                        icon: "i     ".into(),
-                        tooltip: String::new(),
-                        is_active: false,
-                    },
-                ],
-                accent: None,
-                collapsed: false,
-            };
-            let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
-
-            layout = backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_panel(rect, &panel));
-        }
-
-        surface.flush();
-        let stride = surface.stride() as usize;
-        let data = surface.data().expect("surface data");
-        let is_ink = |x: usize, y: usize| {
-            let off = y * stride + x * 4;
-            !(data[off] == 255 && data[off + 1] == 255 && data[off + 2] == 255)
-        };
-
-        let tb = layout.title_bar_bounds.expect("title bar present");
-        let row_top = tb.y.round() as usize;
-        let row_bottom = (tb.y + tb.height).round() as usize;
-
-        let first_ink_col = (tb.x.round() as usize..W as usize)
-            .find(|&x| (row_top..row_bottom).any(|y| is_ink(x, y)))
-            .expect("title text must paint some ink in the title bar row");
-        assert!(
-            first_ink_col as f32 > tb.x,
-            "title text must be inset from the title bar's left edge: \
-             first_ink_col={first_ink_col}, tb.x={}",
-            tb.x
-        );
-
-        assert_eq!(
-            layout.visible_actions.len(),
-            2,
-            "both actions should fit in a 300px-wide title bar"
-        );
-
-        // `Panel::layout` positions the first action rightmost (its own
-        // doc), so the leftmost edge of the action group is the minimum
-        // `bounds.x` across `visible_actions`, not `visible_actions[0]`.
-        let leftmost_action_x = layout
-            .visible_actions
-            .iter()
-            .map(|va| va.bounds.x)
-            .fold(f32::INFINITY, f32::min)
-            .round() as usize;
-        // Comfortably past the single-char title's own glyph, comfortably
-        // before the action group — any ink found here can only be a
-        // mis-measured action button bleeding left of its own bounds.
-        let gap_start = (tb.x.round() as usize + 20).min(leftmost_action_x);
-        for x in gap_start..leftmost_action_x {
-            assert!(
-                (row_top..row_bottom).all(|y| !is_ink(x, y)),
-                "no ink expected in the gap between the title and the \
-                 first action's own bounds at column {x} \
-                 (leftmost_action_x={leftmost_action_x})"
-            );
-        }
-
-        for va in &layout.visible_actions {
-            let x0 = va.bounds.x.round() as usize;
-            let x1 = (va.bounds.x + va.bounds.width).round() as usize;
-            let y0 = va.bounds.y.round() as usize;
-            let y1 = (va.bounds.y + va.bounds.height).round() as usize;
-            let has_ink = (x0..x1).any(|x| (y0..y1).any(|y| is_ink(x, y)));
-            assert!(
-                has_ink,
-                "action {:?} glyph must paint ink inside its own bounds {:?}",
-                va.id, va.bounds
-            );
-        }
-    }
-
-    /// `sidebar_panel::native_surface_paint`'s own active-state highlight
-    /// is a 2px-inset `theme.selected_bg` pill, not a full-bounds fill —
-    /// `GtkBackend::draw_panel` re-fills a `PanelAction::is_active` button's
-    /// *entire* bounds with `theme.accent_bg` afterward (there's no
-    /// interaction state to drive hover/press from `draw_panel`'s
-    /// non-interactive signature, so `is_active` is the only state left to
-    /// carry), keeping `panel::native_surface_paint::paint`'s old
-    /// full-rect-fill contract. Checked at the button's own corner pixel —
-    /// inside an inset pill's margin but inside a full-rect fill — so this
-    /// fails if the override regresses to the inset-only highlight.
-    #[test]
-    #[allow(deprecated)]
-    fn gtk_backend_draw_panel_is_active_action_fills_full_bounds_with_accent_bg() {
-        const W: i32 = 300;
-        const H: i32 = 40;
-        let accent_bg = crate::types::Color::rgb(10, 20, 200);
-        let mut surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                .expect("create ImageSurface");
-        let layout;
-        {
-            let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.paint().ok();
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-
-            let mut backend = GtkBackend::new();
-            Backend::set_current_line_height(&mut backend, 20.0);
-            backend.set_current_theme(crate::Theme {
-                background: crate::types::Color::rgb(255, 255, 255),
-                header_bg: crate::types::Color::rgb(255, 255, 255),
-                separator: crate::types::Color::rgb(255, 255, 255),
-                foreground: crate::types::Color::rgb(0, 0, 0),
-                accent_bg,
-                ..crate::Theme::default()
-            });
-
-            let panel = crate::primitives::panel::Panel {
-                id: WidgetId::new("test:panel"),
-                title: Some(crate::types::StyledText::plain("Title")),
-                actions: vec![crate::primitives::panel::PanelAction {
-                    id: WidgetId::new("pin"),
-                    icon: "*".into(),
-                    tooltip: String::new(),
-                    is_active: true,
-                }],
-                accent: None,
-                collapsed: false,
-            };
-            let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
-
-            layout = backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_panel(rect, &panel));
-        }
-
-        surface.flush();
-
-        let va = &layout.visible_actions[0];
-        let corner_x = va.bounds.x.round() as i32;
-        let corner_y = va.bounds.y.round() as i32;
-        assert_eq!(
-            pixel_argb(&mut surface, corner_x, corner_y),
-            (accent_bg.r, accent_bg.g, accent_bg.b),
-            "an is_active action's full bounds (down to its own corner) must \
-             fill with theme.accent_bg, not an inset pill"
-        );
-    }
-
-    /// `header_toolbar` leaves a title `Label`'s `fg` as `None` (which
-    /// `sidebar_panel::native_surface_paint`'s `Label` arm resolves to
-    /// `theme.muted_fg`) and maps the header `Toolbar`'s `bg` from
-    /// `panel.accent` alone (`None` here, which that same delegate
-    /// resolves to `theme.header_bg`). `GtkBackend::draw_panel` sets both
-    /// explicitly at the call site instead, so the title text colour and
-    /// title-bar background keep matching
-    /// `panel::native_surface_paint::paint`'s `theme.foreground` /
-    /// `theme.separator` contract exactly.
-    #[test]
-    #[allow(deprecated)]
-    fn gtk_backend_draw_panel_title_colours_match_panel_native_surface_paint() {
-        const W: i32 = 300;
-        const H: i32 = 40;
-        let foreground = crate::types::Color::rgb(10, 10, 10);
-        let muted_fg = crate::types::Color::rgb(130, 130, 130);
-        let header_bg = crate::types::Color::rgb(90, 90, 90);
-        let separator = crate::types::Color::rgb(40, 40, 40);
-        let mut surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                .expect("create ImageSurface");
-        let layout;
-        {
-            let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.paint().ok();
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-
-            let mut backend = GtkBackend::new();
-            Backend::set_current_line_height(&mut backend, 20.0);
-            backend.set_current_theme(crate::Theme {
-                background: crate::types::Color::rgb(255, 255, 255),
-                foreground,
-                muted_fg,
-                header_bg,
-                separator,
-                ..crate::Theme::default()
-            });
-
-            let panel = crate::primitives::panel::Panel {
-                id: WidgetId::new("test:panel"),
-                title: Some(crate::types::StyledText::plain("T")),
-                actions: vec![],
-                accent: None,
-                collapsed: false,
-            };
-            let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
-
-            layout = backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_panel(rect, &panel));
-        }
-
-        surface.flush();
-        let tb = layout.title_bar_bounds.expect("title bar present");
-
-        // Background: sample a point in the title bar clear of the
-        // single-char title's own glyph — must resolve to
-        // `theme.separator`, not `theme.header_bg`.
-        let bg_x = (tb.x + tb.width - 5.0).round() as i32;
-        let bg_y = (tb.y + tb.height / 2.0).round() as i32;
-        assert_eq!(
-            pixel_argb(&mut surface, bg_x, bg_y),
-            (separator.r, separator.g, separator.b),
-            "title-bar background with no accent must resolve to \
-             theme.separator, not theme.header_bg"
-        );
-
-        // Title text colour: the darkest pixel near the title's own
-        // glyph must sit closer to `theme.foreground` than
-        // `theme.muted_fg` — exact equality would be fragile against
-        // anti-aliased glyph edges, so this compares distances instead.
-        let row_top = tb.y.round() as i32;
-        let row_bottom = (tb.y + tb.height).round() as i32;
-        let text_x_start = tb.x.round() as i32;
-        let text_x_end = text_x_start + 20;
-        let mut darkest: Option<(u8, u8, u8)> = None;
-        let mut darkest_sum = i32::MAX;
-        for x in text_x_start..text_x_end {
-            for y in row_top..row_bottom {
-                let (r, g, b) = pixel_argb(&mut surface, x, y);
-                let sum = r as i32 + g as i32 + b as i32;
-                if sum < darkest_sum {
-                    darkest_sum = sum;
-                    darkest = Some((r, g, b));
-                }
-            }
-        }
-        let (r, g, b) = darkest.expect("title text must paint some ink");
-        let dist_to = |c: crate::types::Color| {
-            (r as i32 - c.r as i32).abs()
-                + (g as i32 - c.g as i32).abs()
-                + (b as i32 - c.b as i32).abs()
-        };
-        assert!(
-            dist_to(foreground) < dist_to(muted_fg),
-            "title text's darkest pixel {:?} must be closer to \
-             theme.foreground {:?} than theme.muted_fg {:?}",
-            (r, g, b),
-            foreground,
-            muted_fg
-        );
-    }
-
-    /// Disclosed-and-pinned divergence (`CHANGELOG.md`): the title label
-    /// now paints vertically centred in the title bar, not top-aligned
-    /// the way `panel::native_surface_paint::paint` drew it. Uses a title
-    /// bar much taller than the title glyph so top-aligned vs. centred
-    /// land at clearly different rows.
-    #[test]
-    #[allow(deprecated)]
-    fn gtk_backend_draw_panel_title_label_is_vertically_centered() {
-        const W: i32 = 300;
-        const H: i32 = 60;
-        let mut surface =
-            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
-                .expect("create ImageSurface");
-        let layout;
-        {
-            let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.paint().ok();
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-
-            let mut backend = GtkBackend::new();
-            // A title bar height far taller than the title glyph makes
-            // top-aligned vs. vertically-centred land at clearly
-            // different rows.
-            Backend::set_current_line_height(&mut backend, 50.0);
-            backend.set_current_theme(crate::Theme {
-                background: crate::types::Color::rgb(255, 255, 255),
-                header_bg: crate::types::Color::rgb(255, 255, 255),
-                separator: crate::types::Color::rgb(255, 255, 255),
-                foreground: crate::types::Color::rgb(0, 0, 0),
-                ..crate::Theme::default()
-            });
-
-            let panel = crate::primitives::panel::Panel {
-                id: WidgetId::new("test:panel"),
-                title: Some(crate::types::StyledText::plain("T")),
-                actions: vec![],
-                accent: None,
-                collapsed: false,
-            };
-            let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
-
-            layout = backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_panel(rect, &panel));
-        }
-
-        surface.flush();
-        let tb = layout.title_bar_bounds.expect("title bar present");
-        let row_top = tb.y.round() as i32;
-        let row_bottom = (tb.y + tb.height).round() as i32;
-        let text_x_start = tb.x.round() as i32;
-        let text_x_end = text_x_start + 20;
-        let mut is_ink = |x: i32, y: i32| pixel_argb(&mut surface, x, y) != (255, 255, 255);
-
-        let mut first_ink_row = None;
-        let mut last_ink_row = None;
-        for y in row_top..row_bottom {
-            if (text_x_start..text_x_end).any(|x| is_ink(x, y)) {
-                first_ink_row.get_or_insert(y);
-                last_ink_row = Some(y);
-            }
-        }
-        let first_ink_row = first_ink_row.expect("title text must paint some ink");
-        let last_ink_row = last_ink_row.expect("title text must paint some ink");
-
-        assert!(
-            first_ink_row > row_top + 5,
-            "title text must not be top-aligned flush against the title \
-             bar's top edge: first_ink_row={first_ink_row}, row_top={row_top}"
-        );
-
-        let text_mid = (first_ink_row + last_ink_row) as f32 / 2.0;
-        let bar_mid = tb.y + tb.height / 2.0;
-        assert!(
-            (text_mid - bar_mid).abs() < 4.0,
-            "title text must be vertically centred in the title bar: \
-             text_mid={text_mid}, bar_mid={bar_mid}"
-        );
-    }
-
-    // --- #615: `tab_bar_layout` must shift by `rect.x` exactly once ---
-    //
-    // Ported from `tui_main::backend::TuiBackend`'s
-    // `tab_bar_layout_returns_absolute_x_not_bar_relative` and
-    // `tab_bar_layout_agrees_with_draw_tab_bar_on_coordinate_space`
-    // (introduced for #552's audit). `GtkBackend::tab_bar_layout` had no
-    // equivalent coverage, which is how #552's shared `shift_tab_bar_hits`
-    // helper landed *alongside* a leftover hand-rolled `x_off` loop that
-    // shifted every hit range a second time — every `TabBarHits` this
-    // backend returned was one `rect.x` too far right whenever the bar
-    // wasn't flush with the surface origin (i.e. whenever the sidebar was
-    // open), silently breaking pixel-accurate close-button clicks.
-
-    fn audit_bar() -> TabBar {
-        TabBar {
-            id: WidgetId::new("tabs"),
-            tabs: vec![
-                crate::primitives::tab_bar::TabItem {
-                    label: "main.rs".into(),
-                    is_active: true,
-                    is_dirty: false,
-                    is_preview: false,
-                    is_closable: true,
-                },
-                crate::primitives::tab_bar::TabItem {
-                    label: "lib.rs".into(),
-                    is_active: false,
-                    is_dirty: false,
-                    is_preview: false,
-                    is_closable: true,
-                },
-            ],
-            right_segments: vec![],
-            active_accent: None,
-            scroll_offset: 0,
-            show_tab_close: true,
-            compact: false,
-        }
-    }
-
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn gtk_backend_tab_bar_layout_returns_absolute_x_not_bar_relative() {
-        let backend = GtkBackend::new();
-        let bar = audit_bar();
-
-        let at_origin = backend.tab_bar_layout(QRect::new(0.0, 0.0, 400.0, 30.0), &bar);
-        let shifted = backend.tab_bar_layout(QRect::new(418.0, 0.0, 400.0, 30.0), &bar);
-
-        assert!(
-            !at_origin.slot_positions.is_empty(),
-            "sanity: some tabs should be laid out"
-        );
-        for (i, (base, moved)) in at_origin
-            .slot_positions
-            .iter()
-            .zip(shifted.slot_positions.iter())
-            .enumerate()
-        {
-            if *base == (0.0, 0.0) {
-                // Scrolled-out sentinel — must stay recognisable, not
-                // become (418.0, 418.0).
-                assert_eq!(
-                    *moved,
-                    (0.0, 0.0),
-                    "tab {i}: the scrolled-out sentinel must not be shifted"
-                );
-                continue;
-            }
-            assert_eq!(
-                (moved.0, moved.1),
-                (base.0 + 418.0, base.1 + 418.0),
-                "tab {i}: `tab_bar_layout` is documented to return \
-                 target-surface coordinates, so moving the bar right by \
-                 418 must move its hit spans right by 418 exactly once \
-                 (issue #615 — previously this backend applied the shift \
-                 twice, via `shift_tab_bar_hits` and a leftover hand-rolled \
-                 loop)"
-            );
-        }
-    }
-
-    /// The no-paint path must agree with the painting path, since callers
-    /// use them interchangeably to route the same clicks. Both calls run
-    /// inside the same `enter_frame_scope` so they measure text with the
-    /// identical Pango layout — isolating the coordinate-shift bug from
-    /// the separate frame-layout-vs-`pango_ctx` fallback behaviour
-    /// already covered by the `menu_bar_layout` tests above.
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn gtk_backend_tab_bar_layout_agrees_with_draw_tab_bar_on_coordinate_space() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let surface = ImageSurface::create(Format::ARgb32, 800, 40).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_ctx = pangocairo::functions::create_context(&cr);
-        let pango_layout = pango::Layout::new(&pango_ctx);
-
-        let mut backend = GtkBackend::new();
-        let bar = audit_bar();
-        // Nonzero x: the whole point. At x = 0 the two paths agreed even
-        // before the fix, which is exactly how the defect stayed hidden.
-        let rect = QRect::new(418.0, 0.0, 400.0, 30.0);
-
-        let (from_paint, from_layout) = backend.enter_frame_scope(&cr, &pango_layout, |b| {
-            let painted = b.draw_tab_bar(rect, &bar, None);
-            let layout = b.tab_bar_layout(rect, &bar);
-            (painted, layout)
-        });
-
-        assert!(
-            from_paint.slot_positions.iter().any(|s| *s != (0.0, 0.0)),
-            "sanity: the rasteriser should have placed at least one tab"
-        );
-        assert_eq!(
-            from_layout.slot_positions, from_paint.slot_positions,
-            "`tab_bar_layout` and `draw_tab_bar` must report tab slots in \
-             the same coordinate space (issue #615)"
-        );
-        assert_eq!(
-            from_layout.close_bounds, from_paint.close_bounds,
-            "close-button spans must match between the paint and no-paint \
-             paths too"
-        );
-    }
-
-    /// The icon-aware pair must agree the same way — and must
-    /// actually differ from the icon-less pair, or the "reservation" is
-    /// a no-op nobody would notice until a user clicked a decorated tab.
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn gtk_backend_tab_bar_layout_icons_agrees_with_draw_tab_bar_icons() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let surface = ImageSurface::create(Format::ARgb32, 800, 40).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_ctx = pangocairo::functions::create_context(&cr);
-        let pango_layout = pango::Layout::new(&pango_ctx);
-
-        let mut backend = GtkBackend::new();
-        let bar = audit_bar();
-        let icons = vec![
-            Some(crate::TabIcon {
-                glyph: "R".to_string(),
-                color: crate::Color::rgb(222, 165, 132),
-            }),
-            None,
-        ];
-        let rect = QRect::new(418.0, 0.0, 400.0, 30.0);
-
-        let (from_paint, from_layout, plain_layout) =
-            backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                let painted = b.draw_tab_bar_icons(rect, &bar, &icons, None);
-                let layout = b.tab_bar_layout_icons(rect, &bar, &icons);
-                let plain = b.tab_bar_layout(rect, &bar);
-                (painted, layout, plain)
-            });
-
-        assert_eq!(
-            from_layout.slot_positions, from_paint.slot_positions,
-            "`tab_bar_layout_icons` must report the same tab slots \
-             `draw_tab_bar_icons` painted — a caller routing clicks \
-             through the no-paint twin otherwise lands left of every \
-             glyph on a decorated bar"
-        );
-        assert_eq!(
-            from_layout.close_bounds, from_paint.close_bounds,
-            "close-button spans must match between the icon-aware paint \
-             and no-paint paths too"
-        );
-        assert_ne!(
-            from_layout.slot_positions, plain_layout.slot_positions,
-            "an icon on tab 0 must widen its slot, so the icon-aware \
-             layout cannot equal the icon-less one"
-        );
-        // Tab 1 carries no icon, so only the *upstream* reservation moves
-        // it: its width must be unchanged.
-        let width = |s: &(f64, f64)| s.1 - s.0;
-        assert!(
-            (width(&from_layout.slot_positions[1]) - width(&plain_layout.slot_positions[1])).abs()
-                < 0.001,
-            "an undecorated tab must keep byte-identical width: {:?} vs {:?}",
-            from_layout.slot_positions[1],
-            plain_layout.slot_positions[1]
-        );
-    }
-
-    /// `draw_tab_bar_with_state` must tint the *whole* background of a
-    /// hovered tab — not just its close glyph, which `draw_tab_bar`'s own
-    /// `hovered_close_tab` already covers. Tab 1 ("lib.rs") is inactive, so
-    /// its resting fill is `tab_bar_bg` — the same colour as the
-    /// surrounding strip, which is what makes a hover tint visible
-    /// against it.
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn gtk_backend_hovered_tab_tints_the_whole_background_not_just_the_close_glyph() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let bar = audit_bar();
-        let theme = crate::Theme::default();
-        let rect = QRect::new(0.0, 0.0, 400.0, 30.0);
-
-        let surface = ImageSurface::create(Format::ARgb32, 400, 30).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_ctx = pangocairo::functions::create_context(&cr);
-        let pango_layout = pango::Layout::new(&pango_ctx);
-        let mut backend = GtkBackend::new();
-        let hits =
-            backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_tab_bar(rect, &bar, None));
-        let (start, end) = hits.slot_positions[1];
-        assert!(end > start, "second tab slot must have non-zero width");
-        let probe_x = (start + 2.0) as i32;
-        let probe_y = 15;
-
-        let resting_surface =
-            ImageSurface::create(Format::ARgb32, 400, 30).expect("create ImageSurface");
-        {
-            let cr = Context::new(&resting_surface).expect("Context::new");
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-            let mut backend = GtkBackend::new();
-            backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_tab_bar_with_state(rect, &bar, None, None, None)
-            });
-        }
-        let mut resting_surface = resting_surface;
-        resting_surface.flush();
-        let resting = pixel_argb(&mut resting_surface, probe_x, probe_y);
-        assert_eq!(
-            resting,
-            (theme.tab_bar_bg.r, theme.tab_bar_bg.g, theme.tab_bar_bg.b),
-            "with no hovered_tab, tab 1's background must stay tab_bar_bg"
-        );
-
-        let hovered_surface =
-            ImageSurface::create(Format::ARgb32, 400, 30).expect("create ImageSurface");
-        {
-            let cr = Context::new(&hovered_surface).expect("Context::new");
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-            let mut backend = GtkBackend::new();
-            backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_tab_bar_with_state(rect, &bar, None, Some(1), None)
-            });
-        }
-        let mut hovered_surface = hovered_surface;
-        hovered_surface.flush();
-        let hovered = pixel_argb(&mut hovered_surface, probe_x, probe_y);
-        let expected = theme.list_hover_bg(theme.tab_bar_bg);
-        assert_eq!(
-            hovered,
-            (expected.r, expected.g, expected.b),
-            "hovered_tab == Some(1) must tint tab 1's background toward list_hover_bg"
-        );
-    }
-
-    /// `pressed_tab` tints deeper than `hovered_tab` and wins when both name
-    /// the same tab — the same precedence
-    /// [`GtkBackend::draw_tab_bar_with_state`]'s doc links back to on every
-    /// sibling `_with_state` painter in this crate.
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn gtk_backend_pressed_tab_tints_deeper_than_hovered_tab() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let bar = audit_bar();
-        let theme = crate::Theme::default();
-        let rect = QRect::new(0.0, 0.0, 400.0, 30.0);
-
-        let surface = ImageSurface::create(Format::ARgb32, 400, 30).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_ctx = pangocairo::functions::create_context(&cr);
-        let pango_layout = pango::Layout::new(&pango_ctx);
-        let mut backend = GtkBackend::new();
-        let hits =
-            backend.enter_frame_scope(&cr, &pango_layout, |b| b.draw_tab_bar(rect, &bar, None));
-        let (start, _) = hits.slot_positions[1];
-        let probe_x = (start + 2.0) as i32;
-        let probe_y = 15;
-
-        let pressed_surface =
-            ImageSurface::create(Format::ARgb32, 400, 30).expect("create ImageSurface");
-        {
-            let cr = Context::new(&pressed_surface).expect("Context::new");
-            let pango_ctx = pangocairo::functions::create_context(&cr);
-            let pango_layout = pango::Layout::new(&pango_ctx);
-            let mut backend = GtkBackend::new();
-            backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_tab_bar_with_state(rect, &bar, None, Some(1), Some(1))
-            });
-        }
-        let mut pressed_surface = pressed_surface;
-        pressed_surface.flush();
-        let pressed = pixel_argb(&mut pressed_surface, probe_x, probe_y);
-        let expected = theme.list_pressed_bg(theme.tab_bar_bg);
-        assert_eq!(
-            pressed,
-            (expected.r, expected.g, expected.b),
-            "pressed_tab == Some(1) must tint tab 1's background toward \
-             list_pressed_bg, even though hovered_tab also names it"
-        );
-
-        let hover_expected = theme.list_hover_bg(theme.tab_bar_bg);
-        assert_ne!(
-            (expected.r, expected.g, expected.b),
-            (hover_expected.r, hover_expected.g, hover_expected.b),
-            "pressed and hover tints must read as visibly different colours"
-        );
-    }
-
-    /// `tab_bar_layout_with_chrome` must actually populate
-    /// `TabBarHits::available_cols` with the shared helper's estimate, not
-    /// leave it at the old bar-width-in-pixels placeholder. This compares
-    /// against the known-good value from `tab_bar_layout` with equivalent
-    /// inputs (no icons, default chrome).
-    #[test]
-    #[allow(deprecated)] // exercises the deprecated `TabBarHits` — issue #823
-    fn gtk_backend_tab_bar_layout_with_chrome_populates_available_cols() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let surface = ImageSurface::create(Format::ARgb32, 800, 40).expect("create ImageSurface");
-        let cr = Context::new(&surface).expect("Context::new");
-        let pango_ctx = pangocairo::functions::create_context(&cr);
-        let pango_layout = pango::Layout::new(&pango_ctx);
-
-        let mut backend = GtkBackend::new();
-        let bar = audit_bar();
-        let rect = QRect::new(0.0, 0.0, 400.0, 30.0);
-
-        let (from_chrome, from_plain) = backend.enter_frame_scope(&cr, &pango_layout, |b| {
-            let chrome = b.tab_bar_layout_with_chrome(rect, &bar, &TabChrome::default());
-            let plain = b.tab_bar_layout(rect, &bar);
-            (chrome, plain)
-        });
-
-        assert!(
-            from_chrome.available_cols > 0,
-            "sanity: an 800px-wide surface must yield a nonzero character-column estimate"
-        );
-        assert_eq!(
-            from_chrome.available_cols, from_plain.available_cols,
-            "`tab_bar_layout_with_chrome` (default chrome, no icons) must \
-             report the same `available_cols` as `tab_bar_layout` — both \
-             route through the shared `pixel_tab_bar_layout` with \
-             equivalent inputs, so a divergence means one of them still \
-             discards the shared estimate instead of assigning it"
-        );
-    }
-
-    // ── #417 dirty-row fast path ─────────────────────────────────────
-    //
-    // These tests drive `GtkBackend::draw_terminal` across several
-    // frames against one shared `ImageSurface` — a fresh `cairo::Context`
-    // per frame, same backing pixels, mirroring how GTK gives
-    // `set_draw_func` a new `Context` every call while the widget's
-    // render surface persists underneath (see the resize-ghosting note
-    // on `draw_terminal` and `gtk/run.rs`'s `connect_resize` handler).
-    // Between frames a throwaway `Context` paints a "corruption" colour
-    // directly over one row's cell — standing in for whatever a *skipped*
-    // repaint would fail to erase — so a passing test proves the row was
-    // (or wasn't) actually touched by the following `draw_terminal` call,
-    // not just that the end colour happens to match by coincidence.
+    // ── Terminal pane paint ──────────────────────────────────────────
 
     /// A one-cell row whose only visible output is a solid `bg` fill.
     ///
-    /// `text` is a space **on purpose**, so `draw_terminal_cells` fills the
+    /// `text` is a space **on purpose**, so the cell painter fills the
     /// cell rectangle and draws no glyph at all. These tests probe a
     /// *fixed* pixel inside a cell and assert it equals that row's
     /// background, but where a glyph's strokes land — and how far past the
@@ -11685,10 +6755,6 @@ mod tests {
     /// tests with the layout forced to `monospace 22` reproduces the CI
     /// failure exactly (the row above's glyph bleeds down over the probed
     /// pixel), which is what this shape rules out for good.
-    ///
-    /// Glyph rasterisation under the dirty-row filter is covered — with
-    /// real glyphs — by `gtk::terminal::tests`, whose probes are positioned
-    /// so no neighbouring row can paint over them.
     fn term_row_417(bg: crate::types::Color) -> Vec<TerminalCell> {
         vec![TerminalCell {
             text: " ".to_string(),
@@ -11713,338 +6779,17 @@ mod tests {
         (data[off + 2], data[off + 1], data[off])
     }
 
-    /// Paint a solid colour directly over `(x, y, w, h)` on `surface`,
-    /// bypassing `draw_terminal` entirely — the "corruption" stand-in
-    /// described above.
-    fn paint_corruption_417(
-        surface: &pangocairo::cairo::ImageSurface,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        color: crate::types::Color,
-    ) {
-        let cr = pangocairo::cairo::Context::new(surface).expect("Context::new");
-        cr.rectangle(x, y, w, h);
-        cr.set_source_rgb(
-            color.r as f64 / 255.0,
-            color.g as f64 / 255.0,
-            color.b as f64 / 255.0,
-        );
-        cr.fill().ok();
-    }
-
     const TERM_417_W: i32 = 40;
     const TERM_417_H: i32 = 40;
     const TERM_417_LH: f64 = 20.0;
     const TERM_417_CW: f64 = 10.0;
 
-    #[test]
-    fn draw_terminal_fast_path_does_not_repaint_unchanged_rows() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let red = crate::types::Color::rgb(200, 0, 0);
-        let blue = crate::types::Color::rgb(0, 0, 200);
-        let green = crate::types::Color::rgb(0, 200, 0);
-        let magenta = crate::types::Color::rgb(200, 0, 200);
-
-        let mut backend = GtkBackend::new();
-        backend.current_line_height = TERM_417_LH;
-        backend.current_char_width = TERM_417_CW;
-        let mut surface = ImageSurface::create(Format::ARgb32, TERM_417_W, TERM_417_H)
-            .expect("create ImageSurface");
-        let rect = QRect::new(0.0, 0.0, TERM_417_W as f32, TERM_417_H as f32);
-        let id = WidgetId::new("test:term");
-
-        // Frame 1: full paint — row 0 red, row 1 blue.
-        let term1 = TerminalPrim {
-            id: id.clone(),
-            cells: vec![term_row_417(red), term_row_417(blue)],
-            scrollbar: None,
-        };
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(
-                &mut backend,
-                Viewport::new(TERM_417_W as f32, TERM_417_H as f32, 1.0),
-            );
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term1));
-        }
-
-        // Stand-in for "whatever a skipped repaint would fail to erase":
-        // paint row 1's cell magenta directly, bypassing draw_terminal.
-        paint_corruption_417(
-            &surface,
-            0.0,
-            TERM_417_LH,
-            TERM_417_CW,
-            TERM_417_LH,
-            magenta,
-        );
-
-        // Frame 2: row 0 changes to green; row 1's `TerminalCell` is
-        // byte-identical to frame 1's, so `dirty_rows` must report only
-        // row 0 — the fast path should leave row 1 (now magenta) alone.
-        let term2 = TerminalPrim {
-            id: id.clone(),
-            cells: vec![term_row_417(green), term_row_417(blue)],
-            scrollbar: None,
-        };
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(
-                &mut backend,
-                Viewport::new(TERM_417_W as f32, TERM_417_H as f32, 1.0),
-            );
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term2));
-        }
-
-        surface.flush();
-        let stride = surface.stride() as usize;
-        let data = surface.data().expect("surface data");
-        assert_eq!(
-            probe_pixel_417(&data, stride, 5, 5),
-            (green.r, green.g, green.b),
-            "row 0 (dirty) must be repainted with its new colour"
-        );
-        assert_eq!(
-            probe_pixel_417(&data, stride, 5, TERM_417_LH as i32 + 5),
-            (magenta.r, magenta.g, magenta.b),
-            "row 1 (clean) must not be touched by the fast path — the \
-             corruption colour proves draw_terminal skipped it entirely"
-        );
-    }
-
-    #[test]
-    fn draw_terminal_full_repaint_after_a_skipped_frame() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let red = crate::types::Color::rgb(200, 0, 0);
-        let blue = crate::types::Color::rgb(0, 0, 200);
-        let magenta = crate::types::Color::rgb(200, 0, 200);
-
-        let mut backend = GtkBackend::new();
-        backend.current_line_height = TERM_417_LH;
-        backend.current_char_width = TERM_417_CW;
-        let mut surface = ImageSurface::create(Format::ARgb32, TERM_417_W, TERM_417_H)
-            .expect("create ImageSurface");
-        let rect = QRect::new(0.0, 0.0, TERM_417_W as f32, TERM_417_H as f32);
-        let id = WidgetId::new("test:term");
-        let term = TerminalPrim {
-            id: id.clone(),
-            cells: vec![term_row_417(red), term_row_417(blue)],
-            scrollbar: None,
-        };
-        let viewport = Viewport::new(TERM_417_W as f32, TERM_417_H as f32, 1.0);
-
-        // Frame 1: full paint.
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-
-        // Simulate something else painting over row 1 while this
-        // terminal pane goes unpainted for a frame (e.g. a tab switch
-        // away and back) — `begin_frame` fires with no matching
-        // `draw_terminal` call for this id, opening the gap the
-        // `painted_frame` guard exists to catch.
-        Backend::begin_frame(&mut backend, viewport);
-        paint_corruption_417(
-            &surface,
-            0.0,
-            TERM_417_LH,
-            TERM_417_CW,
-            TERM_417_LH,
-            magenta,
-        );
-
-        // Frame 3: content is byte-identical to frame 1's, but the
-        // one-frame gap must force a full repaint rather than trusting
-        // the (now stale) cache.
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-
-        surface.flush();
-        let stride = surface.stride() as usize;
-        let data = surface.data().expect("surface data");
-        assert_eq!(
-            probe_pixel_417(&data, stride, 5, TERM_417_LH as i32 + 5),
-            (blue.r, blue.g, blue.b),
-            "a paint gap must force a full repaint, erasing whatever \
-             painted over this terminal's pixels while it was skipped"
-        );
-    }
-
-    #[test]
-    fn draw_terminal_full_repaint_after_a_modal_opened_and_closed() {
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let red = crate::types::Color::rgb(200, 0, 0);
-        let blue = crate::types::Color::rgb(0, 0, 200);
-        let magenta = crate::types::Color::rgb(200, 0, 200);
-
-        let mut backend = GtkBackend::new();
-        backend.current_line_height = TERM_417_LH;
-        backend.current_char_width = TERM_417_CW;
-        let mut surface = ImageSurface::create(Format::ARgb32, TERM_417_W, TERM_417_H)
-            .expect("create ImageSurface");
-        let rect = QRect::new(0.0, 0.0, TERM_417_W as f32, TERM_417_H as f32);
-        let id = WidgetId::new("test:term");
-        let term = TerminalPrim {
-            id: id.clone(),
-            cells: vec![term_row_417(red), term_row_417(blue)],
-            scrollbar: None,
-        };
-        let viewport = Viewport::new(TERM_417_W as f32, TERM_417_H as f32, 1.0);
-
-        // Frame 1: full paint, no modal open.
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-
-        // Frame 2: a context menu / dialog / palette opens and overlaps
-        // the terminal pane, painting after it in z-order.
-        backend
-            .modal_stack_handle()
-            .borrow_mut()
-            .push(WidgetId::new("test:menu"), QRect::new(0.0, 0.0, 10.0, 10.0));
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-        paint_corruption_417(
-            &surface,
-            0.0,
-            TERM_417_LH,
-            TERM_417_CW,
-            TERM_417_LH,
-            magenta,
-        );
-
-        // Frame 3: the modal closes. Content is unchanged, but the
-        // modal's paint over row 1 in frame 2 means the cache from
-        // *before* the modal opened can't be trusted — it must force a
-        // full repaint rather than skip row 1.
-        backend.modal_stack_handle().borrow_mut().pop_top();
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-
-        surface.flush();
-        let stride = surface.stride() as usize;
-        let data = surface.data().expect("surface data");
-        assert_eq!(
-            probe_pixel_417(&data, stride, 5, TERM_417_LH as i32 + 5),
-            (blue.r, blue.g, blue.b),
-            "closing a modal that overlapped the terminal must force a \
-             full repaint, erasing its overlay"
-        );
-    }
-
-    #[test]
-    fn draw_terminal_full_repaint_after_theme_change() {
-        // Regression test for the #417 review finding: `set_theme` (a
-        // consumer-callable trait method — a live dark/light toggle) was
-        // not plumbed into `TermPaintCache`'s validity guard. `dirty_rows`
-        // only diffs `TerminalCell` content, so a theme swap with
-        // byte-identical cells between two frames used to be invisible to
-        // the fast path — leaving stale theme-derived overlay colours
-        // (`selected` / `is_cursor` / `is_find_match`, see
-        // `primitives/terminal.rs`) on screen. This proves a theme change
-        // alone now forces a full repaint, even with unchanged content and
-        // no modal/gap in between.
-        use pangocairo::cairo::{Context, Format, ImageSurface};
-
-        let red = crate::types::Color::rgb(200, 0, 0);
-        let blue = crate::types::Color::rgb(0, 0, 200);
-        let magenta = crate::types::Color::rgb(200, 0, 200);
-
-        let mut backend = GtkBackend::new();
-        backend.current_line_height = TERM_417_LH;
-        backend.current_char_width = TERM_417_CW;
-        let mut surface = ImageSurface::create(Format::ARgb32, TERM_417_W, TERM_417_H)
-            .expect("create ImageSurface");
-        let rect = QRect::new(0.0, 0.0, TERM_417_W as f32, TERM_417_H as f32);
-        let id = WidgetId::new("test:term");
-        let term = TerminalPrim {
-            id: id.clone(),
-            cells: vec![term_row_417(red), term_row_417(blue)],
-            scrollbar: None,
-        };
-        let viewport = Viewport::new(TERM_417_W as f32, TERM_417_H as f32, 1.0);
-
-        // Frame 1: full paint under the default (dark) theme.
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-
-        // Simulate a skipped repaint of row 1 so the test can tell "was
-        // this row actually repainted" from "did it just happen to still
-        // be correct" — same technique as the sibling tests above.
-        paint_corruption_417(
-            &surface,
-            0.0,
-            TERM_417_LH,
-            TERM_417_CW,
-            TERM_417_LH,
-            magenta,
-        );
-
-        // Frame 2: content is byte-identical to frame 1's — no scroll, no
-        // new PTY bytes, no modal — but the app calls `set_theme` (e.g. a
-        // dark/light toggle) in between. This alone must force a full
-        // repaint rather than trusting the (now theme-stale) cache.
-        Backend::set_theme(
-            &mut backend,
-            crate::Theme {
-                background: crate::types::Color::rgb(255, 255, 255),
-                foreground: crate::types::Color::rgb(0, 0, 0),
-                ..crate::Theme::default()
-            },
-        );
-        {
-            let cr = Context::new(&surface).expect("Context::new");
-            let layout = pangocairo::functions::create_layout(&cr);
-            Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
-        }
-
-        surface.flush();
-        let stride = surface.stride() as usize;
-        let data = surface.data().expect("surface data");
-        assert_eq!(
-            probe_pixel_417(&data, stride, 5, TERM_417_LH as i32 + 5),
-            (blue.r, blue.g, blue.b),
-            "a theme change must force a full repaint even with unchanged \
-             cell content, so theme-derived overlay colours never go stale"
-        );
-    }
-
-    /// The full-pane blank-area clear in `draw_terminal` must use the
+    /// The terminal's full-pane blank-area clear must use the
     /// active theme's background, not a hardcoded dark colour. A light
     /// theme's terminal pane must show the correct colour wherever the cell
     /// grid doesn't cover the full rect.
     #[test]
-    fn draw_terminal_blank_area_fill_uses_theme_background() {
+    fn terminal_blank_area_fill_uses_theme_background() {
         use pangocairo::cairo::{Context, Format, ImageSurface};
 
         let light_bg = crate::types::Color::rgb(250, 250, 245);
@@ -12069,8 +6814,8 @@ mod tests {
         // Only row 0 has content (`TERM_417_H` / `TERM_417_LH` = 2 rows
         // tall) — row 1's `y` range is never touched by any cell paint,
         // so it must come from the blank-area fill.
-        let term = TerminalPrim {
-            id: id.clone(),
+        let term = crate::Terminal {
+            id,
             cells: vec![term_row_417(red)],
             scrollbar: None,
         };
@@ -12080,7 +6825,9 @@ mod tests {
             let cr = Context::new(&surface).expect("Context::new");
             let layout = pangocairo::functions::create_layout(&cr);
             Backend::begin_frame(&mut backend, viewport);
-            backend.enter_frame_scope(&cr, &layout, |b| b.draw_terminal(rect, &term));
+            backend.enter_frame_scope(&cr, &layout, |b| {
+                crate::DrawsPrimitives::draw_primitive(b, rect, &term);
+            });
         }
 
         surface.flush();
@@ -12185,8 +6932,8 @@ mod tests {
                 fallback_text: "[i]".to_string(),
             };
             // Empty bytes decode-fail on the real GTK path too — this call
-            // only needs to prove it reaches the same code `Backend::
-            // draw_image` does, not any particular decode outcome.
+            // only needs to prove it reaches the decoder, not any
+            // particular decode outcome.
             let _ = b.surface_draw_image(QRect::new(0.0, 40.0, 8.0, 8.0), &image);
         });
 
@@ -12220,7 +6967,11 @@ mod tests {
             let pango_layout = pango::Layout::new(&pango_ctx);
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
                 Backend::push_clip(b, QRect::new(0.0, 0.0, 10.0, 10.0));
-                b.draw_solid_fill(QRect::new(0.0, 0.0, 40.0, 40.0), red);
+                b.draw_dyn(
+                    QRect::new(0.0, 0.0, 40.0, 40.0),
+                    &crate::testing::solid_canvas(QRect::new(0.0, 0.0, 40.0, 40.0), red),
+                    &(),
+                );
                 Backend::pop_clip(b);
             });
         }
@@ -12265,14 +7016,22 @@ mod tests {
                 // clip, this reaches (0,0)..(20,20) but not past it; if it
                 // dropped clipping entirely, it would reach the whole
                 // 40x40 surface, including (30,30) checked below.
-                b.draw_solid_fill(QRect::new(0.0, 0.0, 40.0, 40.0), green);
+                b.draw_dyn(
+                    QRect::new(0.0, 0.0, 40.0, 40.0),
+                    &crate::testing::solid_canvas(QRect::new(0.0, 0.0, 40.0, 40.0), green),
+                    &(),
+                );
                 Backend::pop_clip(b);
                 // Paint only after the outer pop, confined to pixels
                 // (20,20)..(40,40) — entirely outside the now-popped
                 // outer clip, so this fill can only land there if the
                 // outer pop actually cleared clipping rather than
                 // leaving the outer rect active.
-                b.draw_solid_fill(QRect::new(20.0, 20.0, 20.0, 20.0), white);
+                b.draw_dyn(
+                    QRect::new(20.0, 20.0, 20.0, 20.0),
+                    &crate::testing::solid_canvas(QRect::new(20.0, 20.0, 20.0, 20.0), white),
+                    &(),
+                );
             });
         }
 
@@ -12418,9 +7177,10 @@ mod tests {
             let pango_layout = pango::Layout::new(&pango_ctx);
             backend.begin_frame(crate::Viewport::new(W as f32, H as f32, 1.0));
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                let layout =
-                    b.draw_toast_overlay(QRect::new(0.0, 0.0, W as f32, H as f32), &overlay);
-                let vt = layout.visible_toasts[0].bounds;
+                let viewport = QRect::new(0.0, 0.0, W as f32, H as f32);
+                let layout = b.layout_primitive(viewport, &overlay);
+                b.draw_dyn(viewport, &overlay, &());
+                let vt = layout.layout.visible_toasts[0].bounds;
                 // A tab-stop focus ring whose rect is the toast's own
                 // bounds — the worst case, a toast that lands exactly
                 // over the focused widget it was raised from.
@@ -12433,7 +7193,7 @@ mod tests {
         surface.flush();
         let stride = surface.stride() as usize;
         let data = surface.data().expect("surface data");
-        let vt = layout.visible_toasts[0].bounds;
+        let vt = layout.layout.visible_toasts[0].bounds;
         let theme = crate::Theme::default();
         let success_bg = theme.success_bg();
 
@@ -12493,7 +7253,7 @@ mod tests {
             let pango_layout = pango::Layout::new(&pango_ctx);
             backend.begin_frame(crate::Viewport::new(W as f32, H as f32, 1.0));
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                let _layout = b.draw_toast_overlay(focused_rect, &overlay);
+                b.draw_dyn(focused_rect, &overlay, &());
                 b.draw_focus_ring(focused_rect);
             });
         }
@@ -12536,7 +7296,7 @@ mod tests {
     fn gtk_backend_draw_focus_ring_does_not_paint_over_a_tooltip_from_the_same_frame() {
         use pangocairo::cairo::{Context, Format, ImageSurface};
 
-        use crate::primitives::tooltip::{ResolvedPlacement, Tooltip, TooltipLayout};
+        use crate::primitives::tooltip::Tooltip;
 
         const W: i32 = 200;
         const H: i32 = 100;
@@ -12555,12 +7315,8 @@ mod tests {
             let pango_layout = pango::Layout::new(&pango_ctx);
             backend.begin_frame(crate::Viewport::new(W as f32, H as f32, 1.0));
             let tooltip = Tooltip::new(WidgetId::new("tip"), "Hover text");
-            let tooltip_layout = TooltipLayout {
-                bounds: rect,
-                resolved_placement: ResolvedPlacement::Bottom,
-            };
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_tooltip(&tooltip, &tooltip_layout);
+                b.draw_dyn(rect, &tooltip, &());
                 // The focused widget this tooltip is anchored to shares
                 // the tooltip's own bounds exactly — the ring must yield.
                 b.draw_focus_ring(rect);
@@ -12945,20 +7701,16 @@ mod tests {
         });
     }
 
-    /// [`Backend::draw_rich_text_popup_with_font_role`]
-    /// must select a genuinely different live font, not a documented
-    /// no-op — proven the same way as
+    /// [`crate::RichTextPopup::font_role`] must select a genuinely
+    /// different live font, not a documented no-op — proven the same way
+    /// as
     /// `gtk_backend_paint_surface_draw_text_run_with_role_uses_the_requested_fonts_size`:
     /// a huge chrome font versus a tiny editor font paints visibly
-    /// different amounts of ink for the same popup content. Plain
-    /// `draw_rich_text_popup` (no role argument) must still paint with
-    /// the chrome font — proving the new method didn't change today's
-    /// behaviour for existing call sites.
+    /// different amounts of ink for the same popup content. A descriptor
+    /// left at the default role must paint with the chrome font.
     #[test]
     fn gtk_rich_text_popup_font_role_selects_the_requested_fonts_size() {
-        use crate::primitives::rich_text_popup::{
-            PopupPlacement, RichTextPopup, RichTextPopupMeasure,
-        };
+        use crate::primitives::rich_text_popup::{PopupPlacement, RichTextPopup};
         use crate::types::{StyledText, WidgetId};
         use crate::FontRole;
         use pangocairo::cairo::{Context, Format, ImageSurface};
@@ -12966,13 +7718,23 @@ mod tests {
         const W: i32 = 100;
         const H: i32 = 100;
 
-        fn ink_pixel_count(surface: &mut ImageSurface) -> usize {
+        /// Glyph ink only: the popup's own `bg` fills `content_bounds`
+        /// pure black, so every non-black pixel strictly inside that box
+        /// is body text. Counting the whole surface instead would be
+        /// dominated by the frame stroke, whose perimeter is the same in
+        /// both font configurations and so swamps the glyph difference
+        /// this test is about.
+        fn ink_pixel_count(surface: &mut ImageSurface, content: QRect) -> usize {
             surface.flush();
             let stride = surface.stride() as usize;
             let data = surface.data().expect("surface data");
             let mut count = 0;
-            for y in 0..H {
-                for x in 0..W {
+            let y0 = content.y.ceil().max(0.0) as i32;
+            let y1 = (content.y + content.height).floor().min(H as f32) as i32;
+            let x0 = content.x.ceil().max(0.0) as i32;
+            let x1 = (content.x + content.width).floor().min(W as f32) as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let (r, g, b) = probe_pixel_417(&data, stride, x, y);
                     if r as u32 + g as u32 + b as u32 > 0 {
                         count += 1;
@@ -12998,34 +7760,39 @@ mod tests {
                 padding: 0.0,
                 fg: Some(Color::rgb(255, 255, 255)),
                 bg: Some(Color::rgb(0, 0, 0)),
+                font_role: Default::default(),
             }
         }
 
         fn paint(backend: &mut GtkBackend, role: Option<FontRole>) -> usize {
             let mut surface =
                 ImageSurface::create(Format::ARgb32, W, H).expect("create ImageSurface");
-            let p = popup();
+            // The descriptor carries the font role the popup measures
+            // and paints its body in.
+            let p = RichTextPopup {
+                font_role: role.unwrap_or_default(),
+                ..popup()
+            };
             let viewport = QRect::new(0.0, 0.0, W as f32, H as f32);
-            let measure = RichTextPopupMeasure::new(80.0, 80.0);
-            let layout = p.layout(2.0, 2.0, viewport, measure, |_, s, e| (e - s) as f32);
-            {
+            let content = {
                 let cr = Context::new(&surface).expect("Context::new");
                 let pango_ctx = pangocairo::functions::create_context(&cr);
                 let pango_layout = pango::Layout::new(&pango_ctx);
-                backend.enter_frame_scope(&cr, &pango_layout, |b| match role {
-                    Some(role) => b.draw_rich_text_popup_with_font_role(&p, &layout, role),
-                    None => b.draw_rich_text_popup(&p, &layout),
-                });
-            }
-            ink_pixel_count(&mut surface)
+                backend.enter_frame_scope(&cr, &pango_layout, |b| {
+                    crate::DrawsPrimitives::draw_primitive(b, viewport, &p)
+                        .layout
+                        .content_bounds
+                })
+            };
+            ink_pixel_count(&mut surface, content)
         }
 
         let mut backend = GtkBackend::new();
         backend.set_ui_font("Sans 48");
         backend.set_editor_font("Monospace", 6.0);
 
-        // `None` = plain `draw_rich_text_popup` (today's call site, no
-        // role argument at all) — must still paint the chrome font.
+        // `None` = a descriptor with the default role — must paint in
+        // the chrome font.
         let chrome_ink = paint(&mut backend, None);
         let editor_ink = paint(&mut backend, Some(FontRole::Editor));
 
@@ -13036,8 +7803,8 @@ mod tests {
         assert!(
             chrome_ink > editor_ink * 3,
             "a 48pt chrome font must paint far more ink than a 6pt editor font for the \
-             same glyph if plain draw_rich_text_popup (no role argument) really selects \
-             the chrome font: chrome={chrome_ink}, editor={editor_ink}"
+             same glyph if the descriptor's default role really selects the chrome \
+             font: chrome={chrome_ink}, editor={editor_ink}"
         );
     }
 
@@ -13079,23 +7846,15 @@ mod tests {
         );
     }
 
-    // ── find_replace (#809, `PaintSurface` Phase 2b) ──────────────────
+    // ── find_replace ───────────────────────────────────────────────────
     //
-    // `gtk::find_replace` used to carry its own `#[cfg(test)]` module
-    // with a `draw_find_replace_with_multibyte_query_does_not_panic`
-    // test, exercising `gtk::find_replace::draw_find_replace` directly
-    // against a bare Cairo `ImageSurface` — it never asserted rendered
-    // pixels. That module (and the whole file) is deleted — the paint
-    // logic it exercised now lives in
-    // `crate::primitives::find_replace::paint`, covered on every host by
-    // that module's own `RecordingSurface` tests. The test below goes a
-    // step further than the deleted one did: it asserts real rendered
-    // output (the popup background pixel), proving the *plumbing* —
-    // `GtkBackend::draw_find_replace` really does reach `paint` and
-    // `paint` really does land real Cairo pixels through `GtkBackend`'s
-    // `PaintSurface` impl — not just that it doesn't panic.
+    // The shared painter is covered on every host by
+    // `primitives::find_replace`'s own `RecordingSurface` tests; these
+    // assert the plumbing — `draw_dyn` on a `FindReplacePanel` reaches
+    // that painter and lands real Cairo pixels through `GtkBackend`'s
+    // `PaintSurface` impl.
     #[test]
-    fn gtk_backend_draw_find_replace_paints_popup_background() {
+    fn gtk_backend_draw_dyn_find_replace_paints_popup_background() {
         use crate::primitives::find_replace::{compute_hit_regions, FindReplacePanel};
         use pangocairo::cairo::{Context, Format, ImageSurface};
 
@@ -13104,6 +7863,7 @@ mod tests {
 
         let (hit_regions, _input_width) = compute_hit_regions(50, false, "1 of 3", 2, 2);
         let panel = FindReplacePanel {
+            id: crate::WidgetId::new("find_replace"),
             query: "needle".into(),
             replacement: String::new(),
             show_replace: false,
@@ -13121,6 +7881,7 @@ mod tests {
             replace_one_glyph: "R1".into(),
             replace_all_glyph: "R*".into(),
             hit_regions,
+            hidden_toggles: Vec::new(),
         };
 
         let mut backend = GtkBackend::new();
@@ -13132,24 +7893,25 @@ mod tests {
             let cr = Context::new(&surface).expect("Context::new");
             let pango_layout = pangocairo::functions::create_layout(&cr);
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_find_replace(QRect::new(0.0, 0.0, W as f32, H as f32), &panel);
+                let rect = panel.anchored_rect(&*b, QRect::new(0.0, 0.0, W as f32, H as f32));
+                let _ = crate::DrawsPrimitives::draw_dyn(b, rect, &panel, &());
             });
         }
 
         let cw = backend.char_width().max(1.0);
         let lh = backend.line_height().max(1.0);
-        let popup_w = panel.panel_width as f32 * cw;
-        let popup_h = 3.0 * lh; // show_replace == false: 1 content row + 2 border rows
-        let popup_x = (panel.group_bounds.x + panel.group_bounds.width - popup_w - 10.0)
-            .max(panel.group_bounds.x);
-        let popup_y = panel.group_bounds.y + 2.0;
+        // The box `anchored_rect` placed the panel in.
+        let style = crate::style::Style::default();
+        let metrics =
+            crate::primitives::find_replace::FindReplaceMetrics::resolve(&panel, &style, cw, lh);
+        let popup = metrics.popup_rect;
 
         surface.flush();
         let stride = surface.stride() as usize;
         let data = surface.data().expect("surface data");
         let px = (
-            (popup_x + popup_w - 4.0) as usize,
-            (popup_y + popup_h - 4.0) as usize,
+            (popup.x + popup.width - 4.0) as usize,
+            (popup.y + popup.height - 4.0) as usize,
         );
         let offset = px.1 * stride + px.0 * 4;
         // Cairo `ARgb32` is premultiplied BGRA in native byte order.
@@ -13168,7 +7930,7 @@ mod tests {
     /// abstract; this proves real Pango measurement/drawing of the same
     /// multibyte text through `GtkBackend` doesn't panic either.
     #[test]
-    fn gtk_backend_draw_find_replace_with_multibyte_query_does_not_panic() {
+    fn gtk_backend_draw_dyn_find_replace_with_multibyte_query_does_not_panic() {
         use crate::primitives::find_replace::{compute_hit_regions, FindReplacePanel};
         use pangocairo::cairo::{Context, Format, ImageSurface};
 
@@ -13177,6 +7939,7 @@ mod tests {
 
         let (hit_regions, _input_width) = compute_hit_regions(50, false, "1 of 3", 2, 2);
         let panel = FindReplacePanel {
+            id: crate::WidgetId::new("find_replace"),
             query: "café🎉中文".into(),
             replacement: String::new(),
             show_replace: false,
@@ -13194,6 +7957,7 @@ mod tests {
             replace_one_glyph: "R1".into(),
             replace_all_glyph: "R*".into(),
             hit_regions,
+            hidden_toggles: Vec::new(),
         };
 
         let mut backend = GtkBackend::new();
@@ -13201,17 +7965,15 @@ mod tests {
         let cr = Context::new(&surface).expect("Context::new");
         let pango_layout = pangocairo::functions::create_layout(&cr);
         backend.enter_frame_scope(&cr, &pango_layout, |b| {
-            b.draw_find_replace(QRect::new(0.0, 0.0, W as f32, H as f32), &panel);
+            let rect = panel.anchored_rect(&*b, QRect::new(0.0, 0.0, W as f32, H as f32));
+            let _ = crate::DrawsPrimitives::draw_dyn(b, rect, &panel, &());
         });
     }
 
-    // ── #810: draw_chart real-pixel driver tests ────────────────────────
+    // ── Chart real-pixel driver tests ───────────────────────────────────
     //
-    // Ported from the deleted `gtk::chart::tests` (that module painted
-    // straight onto a Cairo `ImageSurface` via the since-deleted free
-    // function `gtk::chart::draw_chart`) to instead drive the real
-    // `Backend::draw_chart` → `primitives::chart::paint` path end to
-    // end, the same shape `gtk_backend_draw_find_replace_*` above uses.
+    // Drive a chart through `draw_primitive` end to end on a real Cairo
+    // surface, the same shape `gtk_backend_draw_dyn_find_replace_*` above uses.
 
     use crate::primitives::chart::{Chart as ChartModel, ChartKind, Series, SERIES_COLORS};
 
@@ -13246,6 +8008,8 @@ mod tests {
             y_ticks: Some(0),
             x_ticks: Some(0),
             show_grid: false,
+            hovered_point: None,
+            crosshair_x: None,
         }
     }
 
@@ -13267,8 +8031,12 @@ mod tests {
         {
             let cr = Context::new(&surface).expect("Context::new");
             let pango_layout = pangocairo::functions::create_layout(&cr);
+            let chart = ChartModel {
+                hovered_point,
+                ..chart.clone()
+            };
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_chart(rect, chart, hovered_point, None);
+                crate::backend::DrawsPrimitives::draw_primitive(b, rect, &chart);
             });
         }
         surface.flush();
@@ -13276,7 +8044,7 @@ mod tests {
     }
 
     #[test]
-    fn gtk_backend_draw_chart_stacked_bar_paints_each_series_in_its_own_color() {
+    fn gtk_chart_stacked_bar_paints_each_series_in_its_own_color() {
         // Three equal-value series stacked in a single column, with an
         // explicit y_range so the geometry is exact: (0, 1/3), (1/3,
         // 2/3), (2/3, 1) bottom to top.
@@ -13317,7 +8085,7 @@ mod tests {
     }
 
     #[test]
-    fn gtk_backend_draw_chart_grouped_bar_paints_series_side_by_side() {
+    fn gtk_chart_grouped_bar_paints_series_side_by_side() {
         let chart = chart_bar_chart(
             ChartKind::BarGrouped,
             vec![
@@ -13350,13 +8118,12 @@ mod tests {
         );
     }
 
-    /// Before unification, GTK's `draw_chart` had no clip, so overlay
-    /// elements painted outside `plot_area` (legend, crosshair, hover
-    /// marker) could bleed past the chart's rect. The unified
-    /// `primitives::chart::paint` now owns this clip for every backend.
-    /// This is the driver-tier proof for GTK.
+    /// Overlay elements painted outside `plot_area` (legend, crosshair,
+    /// hover marker) must not bleed past the chart's rect: the shared
+    /// chart painter owns that clip for every backend. This is the
+    /// driver-tier proof for GTK.
     #[test]
-    fn gtk_backend_draw_chart_hover_marker_does_not_escape_chart_rect() {
+    fn gtk_chart_hover_marker_does_not_escape_chart_rect() {
         // origin=1.0 at index 0 → top edge; 0.0 at index 1 → bottom
         // edge. n=2 → index 0's x is the plot area's left edge. So data
         // point (0, 0) sits exactly at the chart's top-left corner.
@@ -13394,12 +8161,15 @@ mod tests {
             cr.fill().ok();
 
             let pango_layout = pangocairo::functions::create_layout(&cr);
+            let chart = ChartModel {
+                hovered_point: Some((0, 0)),
+                ..chart
+            };
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_chart(
+                crate::backend::DrawsPrimitives::draw_primitive(
+                    b,
                     QRect::new(chart_x, chart_y, chart_w, chart_h),
                     &chart,
-                    Some((0, 0)),
-                    None,
                 );
             });
         }
@@ -13445,6 +8215,7 @@ mod tests {
             id: WidgetId::new("td"),
             lines: (0..lines).map(|i| td_line(&format!("ln{i}"))).collect(),
             scroll_offset: 0,
+            items_window: None,
             auto_scroll: false,
             max_lines: 0,
             has_focus: false,
@@ -13465,7 +8236,7 @@ mod tests {
             let cr = Context::new(&surface).expect("Context::new");
             let pango_layout = pangocairo::functions::create_layout(&cr);
             backend.enter_frame_scope(&cr, &pango_layout, |b| {
-                b.draw_text_display(QRect::new(0.0, 0.0, TD_W as f32, TD_H as f32), td);
+                b.draw_dyn(QRect::new(0.0, 0.0, TD_W as f32, TD_H as f32), td, &());
             });
         }
         surface.flush();
@@ -13492,12 +8263,13 @@ mod tests {
     fn gtk_backend_draw_text_display_scrollbar_gutter_and_thumb_paint() {
         let td = make_td(100, true);
         let mut surface = paint_td_via_backend(&td);
-        let layout = crate::gtk::gtk_text_display_layout(
+        let layout = crate::primitives::text_display::pixel_layout(
             &td,
             QRect::new(0.0, 0.0, TD_W as f32, TD_H as f32),
             16.0,
             8.0,
-        );
+        )
+        .layout;
         let theme = crate::Theme::default();
         let stride = surface.stride() as usize;
         let data = surface.data().expect("surface data");
@@ -13571,6 +8343,71 @@ mod tests {
         assert!(theme_prefers_dark(crate::Theme::default()));
     }
 
+    // ── System theme change mapping ─────────────────────────────────────
+
+    fn sample_system_theme(dark: bool) -> SystemTheme {
+        SystemTheme {
+            dark,
+            accent: None,
+            high_contrast: false,
+            reduce_motion: false,
+        }
+    }
+
+    #[test]
+    fn system_theme_change_event_fires_on_first_read_with_no_baseline() {
+        let current = sample_system_theme(true);
+        assert_eq!(
+            system_theme_change_event(None, current),
+            Some(UiEvent::SystemThemeChanged(current))
+        );
+    }
+
+    #[test]
+    fn system_theme_change_event_fires_when_the_theme_actually_differs() {
+        let previous = sample_system_theme(false);
+        let current = sample_system_theme(true);
+        assert_eq!(
+            system_theme_change_event(Some(previous), current),
+            Some(UiEvent::SystemThemeChanged(current))
+        );
+    }
+
+    #[test]
+    fn system_theme_change_event_is_none_when_unchanged() {
+        let theme = sample_system_theme(true);
+        assert_eq!(system_theme_change_event(Some(theme), theme), None);
+    }
+
+    #[test]
+    fn system_theme_change_event_dedupes_a_second_producer_reporting_the_same_flip() {
+        // `GtkSettings`' own notify and the portal watch can both observe
+        // one OS flip; the second producer's read must not re-fire.
+        let before = sample_system_theme(false);
+        let after = sample_system_theme(true);
+        assert_eq!(
+            system_theme_change_event(Some(before), after),
+            Some(UiEvent::SystemThemeChanged(after))
+        );
+        assert_eq!(system_theme_change_event(Some(after), after), None);
+    }
+
+    #[test]
+    fn portal_color_scheme_dark_maps_prefer_dark() {
+        assert_eq!(portal_color_scheme_dark(1), Some(true));
+    }
+
+    #[test]
+    fn portal_color_scheme_dark_maps_no_preference_and_prefer_light_to_light() {
+        assert_eq!(portal_color_scheme_dark(0), Some(false));
+        assert_eq!(portal_color_scheme_dark(2), Some(false));
+    }
+
+    #[test]
+    fn portal_color_scheme_dark_rejects_an_out_of_range_value() {
+        assert_eq!(portal_color_scheme_dark(99), None);
+    }
+
     // ── Caret blink ──────────────────────────────────────────────────────
 
     /// `GtkBackend`'s caret-blink accessors forward to
@@ -13604,5 +8441,156 @@ mod tests {
             "a tick during an active typing pause must not flip the phase"
         );
         assert!(backend.caret_visible());
+    }
+
+    /// Paints `paint` on a white 300x300 surface and returns the RGB of
+    /// each pixel in column `x` for the `n` rows below the bottom edge
+    /// `paint` reports.
+    fn column_below_after_paint(
+        x: i32,
+        n: i32,
+        paint: impl FnOnce(&mut GtkBackend) -> f32,
+    ) -> Vec<(u8, u8, u8)> {
+        const W: i32 = 300;
+        const H: i32 = 300;
+        let mut surface =
+            pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::ARgb32, W, H)
+                .expect("create ImageSurface");
+        let mut bottom = 0.0;
+        {
+            let cr = pangocairo::cairo::Context::new(&surface).expect("Context::new");
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().ok();
+            let pango_ctx = pangocairo::functions::create_context(&cr);
+            pango_ctx.set_font_description(&pango::FontDescription::from_string("Sans 8"));
+            let layout = pango::Layout::new(&pango_ctx);
+            let mut backend = GtkBackend::new();
+            Backend::set_current_line_height(&mut backend, 20.0);
+            backend.enter_frame_scope(&cr, &layout, |b| bottom = paint(b));
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let y0 = bottom.ceil() as i32 + 1;
+        (y0..y0 + n)
+            .map(|y| {
+                let i = y as usize * stride + x as usize * 4;
+                (data[i + 2], data[i + 1], data[i])
+            })
+            .collect()
+    }
+
+    /// A context menu painted through the widget contract keeps its drop
+    /// shadow below its box: the paint clip is widened by the menu's
+    /// `paint_bleed`, not cut at the box edge.
+    #[test]
+    fn context_menu_shadow_paints_below_its_box() {
+        let menu = crate::ContextMenu {
+            id: WidgetId::new("menu"),
+            items: vec![crate::ContextMenuItem {
+                id: Some(WidgetId::new("open")),
+                label: crate::StyledText::plain("Open"),
+                ..Default::default()
+            }],
+            selected_idx: 0,
+            bg: None,
+            placement: Default::default(),
+            glyphs: Default::default(),
+        };
+        let below = column_below_after_paint(100, 4, |b| {
+            // The box a host hands the menu is the popup's own placed
+            // bounds, so the menu's bottom edge is the box's.
+            let placed = crate::DrawsPrimitives::layout_primitive(
+                b,
+                QRect::new(50.0, 50.0, 100.0, 200.0),
+                &menu,
+            )
+            .layout
+            .bounds;
+            crate::DrawsPrimitives::draw_dyn(b, placed, &menu, &());
+            placed.y + placed.height
+        });
+        assert!(
+            below.iter().any(|&px| px != (255, 255, 255)),
+            "the context menu's shadow must paint below its box, got {below:?}"
+        );
+    }
+
+    /// A palette painted through the widget contract keeps its drop
+    /// shadow below its box.
+    #[test]
+    fn palette_shadow_paints_below_its_box() {
+        let palette = crate::Palette {
+            id: WidgetId::new("palette"),
+            ..Default::default()
+        };
+        let rect = QRect::new(50.0, 50.0, 100.0, 100.0);
+        let below = column_below_after_paint(100, 4, |b| {
+            crate::DrawsPrimitives::draw_primitive(b, rect, &palette);
+            rect.y + rect.height
+        });
+        assert!(
+            below.iter().any(|&px| px != (255, 255, 255)),
+            "the palette's shadow must paint below its box, got {below:?}"
+        );
+    }
+
+    /// A fully-bordered tooltip painted through the widget contract keeps
+    /// its drop shadow below its box, pixel for pixel the shadow the same
+    /// tooltip paints with no clip at all.
+    #[test]
+    fn tooltip_shadow_paints_below_its_box() {
+        let tip = crate::Tooltip::new(WidgetId::new("tip"), "Hover hint");
+        let rect = QRect::new(50.0, 50.0, 120.0, 40.0);
+        let clipped = column_below_after_paint(100, 6, |b| {
+            crate::DrawsPrimitives::draw_dyn(b, rect, &tip, &crate::InteractionState::new());
+            rect.y + rect.height
+        });
+        let unclipped = column_below_after_paint(100, 6, |b| {
+            let layout = crate::DrawsPrimitives::layout_primitive(b, rect, &tip);
+            let placed = crate::Placed::new(tip.clone(), layout);
+            crate::DrawsPrimitives::draw_dyn(b, QRect::new(0.0, 0.0, 300.0, 300.0), &placed, &());
+            rect.y + rect.height
+        });
+        assert!(
+            unclipped.iter().any(|&px| px != (255, 255, 255)),
+            "the tooltip paints a shadow below its box, got {unclipped:?}"
+        );
+        assert_eq!(
+            clipped, unclipped,
+            "the tooltip's shadow must not be clipped"
+        );
+    }
+
+    /// A dialog whose box fills the rect it is drawn into keeps its drop
+    /// shadow below that rect.
+    #[test]
+    fn dialog_shadow_paints_below_its_box() {
+        let dialog = crate::Dialog {
+            id: WidgetId::new("dialog"),
+            title: crate::StyledText::plain("Confirm"),
+            body: vec![crate::StyledText::plain("Save changes?")],
+            buttons: Vec::new(),
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let below = column_below_after_paint(150, 6, |b| {
+            let probe = QRect::new(0.0, 0.0, 300.0, 300.0);
+            let height = crate::DrawsPrimitives::layout_primitive(b, probe, &dialog)
+                .layout
+                .bounds
+                .height;
+            // A viewport exactly the box's height centres the box flush
+            // with its top and bottom edges.
+            let rect = QRect::new(0.0, 40.0, 300.0, height);
+            crate::DrawsPrimitives::draw_dyn(b, rect, &dialog, &());
+            rect.y + rect.height
+        });
+        assert!(
+            below.iter().any(|&px| px != (255, 255, 255)),
+            "the dialog's shadow must paint below its box, got {below:?}"
+        );
     }
 }

@@ -133,6 +133,12 @@ pub struct Tooltip {
     /// Override foreground colour.
     #[serde(default)]
     pub fg: Option<Color>,
+    /// Border and optional title — see [`TooltipChrome`]. `#[serde(default)]`
+    /// with [`TooltipChrome`]'s own `Default` (a [`TooltipBorder::Full`]
+    /// box, no title), so a frame deserialized without the key keeps the
+    /// plain box every consumer had before the knob existed.
+    #[serde(default)]
+    pub chrome: TooltipChrome,
 }
 
 /// Border chrome vocabulary for [`Tooltip`].
@@ -320,7 +326,8 @@ impl Tooltip {
     /// Construct a `Tooltip` with just the two fields every consumer must
     /// supply — `id` and `text` — and every other field at its
     /// behaviour-preserving default (`styled_lines: None`, `placement:
-    /// Bottom`, `bg: None`, `fg: None`).
+    /// Bottom`, `bg: None`, `fg: None`, `chrome:
+    /// TooltipChrome::default()`).
     pub fn new(id: WidgetId, text: impl Into<String>) -> Self {
         Self {
             id,
@@ -329,7 +336,16 @@ impl Tooltip {
             placement: TooltipPlacement::default(),
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         }
+    }
+
+    /// This tooltip with `chrome` as its border/title — the builder half
+    /// of the `chrome` field, for a consumer that wants a titled or
+    /// border-less box.
+    pub fn with_chrome(mut self, chrome: TooltipChrome) -> Self {
+        self.chrome = chrome;
+        self
     }
 
     /// Compute tooltip placement.
@@ -403,6 +419,377 @@ impl Tooltip {
     }
 }
 
+// ── Widget contract: `Primitive` + `Interactive` ───────────────────────────
+//
+// `Tooltip` reaches the frame type-erased as `Surface::Widget`: its
+// `Primitive::layout` takes the rect the host already resolved through
+// [`Tooltip::layout`] (anchor, viewport, measure, margin — none of which
+// live on the descriptor) as the box's final bounds, `paint` runs the
+// shared pixel painter, and `paint_cells` runs the cell painter in
+// [`cell_paint`]. A tooltip reacts to no input of its own — hover delay,
+// pointer-leave and explicit dismissal all live in
+// [`crate::compose::HoverTooltipTracker`], which decides whether the host
+// builds a `Tooltip` at all — so it is `non_interactive!`.
+//
+// Both painters render [`TooltipChrome::default()`] on this path, since the
+// chrome request is not a field of the descriptor.
+
+/// Vertical inset between a [`TooltipBorder::Full`] card's stroked edge and
+/// its content on a pixel surface — VS Code's own hover-card inset.
+/// [`Tooltip`]'s `Primitive::measure` reserves it above and below the
+/// content; the pixel painter shrinks it to fit a tightly-sized card.
+const CARD_VPAD: f32 = 4.0;
+
+impl TooltipPlacement {
+    /// The [`ResolvedPlacement`] for this placement without a viewport
+    /// flip — what a layout built from an already-placed rect reports.
+    fn unflipped(self) -> ResolvedPlacement {
+        match self {
+            TooltipPlacement::Top => ResolvedPlacement::Top,
+            TooltipPlacement::Bottom => ResolvedPlacement::Bottom,
+            TooltipPlacement::Left => ResolvedPlacement::Left,
+            TooltipPlacement::Right => ResolvedPlacement::Right,
+        }
+    }
+}
+
+impl Tooltip {
+    /// How many content rows this tooltip paints: one per `styled_lines`
+    /// entry, else one per `\n`-separated line of `text`.
+    fn content_rows(&self) -> usize {
+        match &self.styled_lines {
+            Some(lines) => lines.len(),
+            None => self.text.lines().count(),
+        }
+    }
+
+    /// The widest content row, in terminal display columns.
+    fn content_cols(&self) -> usize {
+        use crate::text_util::display_width;
+        match &self.styled_lines {
+            Some(lines) => lines
+                .iter()
+                .map(|line| line.spans.iter().map(|s| display_width(&s.text)).sum())
+                .max()
+                .unwrap_or(0),
+            None => self.text.lines().map(display_width).max().unwrap_or(0),
+        }
+    }
+}
+
+impl crate::primitive::Primitive for Tooltip {
+    type Layout = TooltipLayout;
+    type Event = TooltipHit;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::Tooltip(self.clone())
+    }
+
+    /// The whole box — default [`TooltipBorder::Full`] chrome included —
+    /// that fits every content row, following the [`TooltipMeasure`]
+    /// contract. On a cell grid that is two leading columns (border +
+    /// pad) and one trailing border column around the widest row, plus a
+    /// top and bottom border row. On a pixel surface it is one
+    /// `char_width` of padding either side of the widest row (estimated
+    /// at `char_width` per column — no live text measurer reaches
+    /// `measure`) and a [`CARD_VPAD`] inset above and below the rows.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        _avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let rows = self.content_rows() as f32;
+        let cols = self.content_cols() as f32;
+        match ctx.units() {
+            crate::primitive::Units::Cells => {
+                crate::NaturalSize::new(Some(cols + 3.0), Some(rows + 2.0))
+            }
+            _ => crate::NaturalSize::new(
+                Some((cols + 2.0) * ctx.char_width),
+                Some(rows * ctx.line_height + 2.0 * CARD_VPAD),
+            ),
+        }
+    }
+
+    /// `rect` is the tooltip's final box — the `bounds` a host got from
+    /// [`Tooltip::layout`] — reported with the preferred placement as
+    /// the resolved one.
+    fn layout(&self, _ctx: &crate::primitive::LayoutCtx, rect: Rect) -> TooltipLayout {
+        TooltipLayout {
+            bounds: rect,
+            resolved_placement: self.placement.unflipped(),
+        }
+    }
+
+    /// A [`TooltipBorder::Full`] card paints its drop shadow and the
+    /// border stroke centred on its edge outside its box on a pixel
+    /// surface; `Sides` and `None` chrome paint inside it.
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        if matches!(self.chrome.border, TooltipBorder::Full) {
+            crate::paint_surface::shadow_extent(style.shadow_elevation) + style.border_width
+        } else {
+            0.0
+        }
+    }
+
+    /// The tooltip box is a surface every backend reports: on a cell
+    /// grid the whole-cell rect [`painted_bounds`] paints into, on a
+    /// pixel surface the box itself.
+    fn paint_zone(&self, layout: &TooltipLayout, units: crate::primitive::Units) -> Option<Rect> {
+        Some(match units {
+            crate::primitive::Units::Cells => painted_bounds(layout),
+            crate::primitive::Units::Pixels => layout.bounds,
+        })
+    }
+
+    /// The shared pixel painter, with the surface's own line height and
+    /// character advance as the row pitch and horizontal padding — the
+    /// same metrics every pixel backend's `draw_tooltip` passes it.
+    fn paint(
+        &self,
+        layout: &TooltipLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let style = env.style();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            let line_height = surface.surface_line_height();
+            let padding_x = surface.surface_char_width();
+            native_surface_paint::paint(
+                self,
+                layout,
+                &self.chrome,
+                line_height,
+                padding_x,
+                surface,
+                theme,
+                style,
+            );
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, theme, style);
+        }
+    }
+
+    /// [`cell_paint::paint`] over `buf`, reached through
+    /// [`crate::tui::draw_tooltip`] because the `Buffer` → `CellSurface`
+    /// adapter is private to `crate::tui`.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &TooltipLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        cell_paint::paint(self, layout, &self.chrome, cells, theme);
+    }
+}
+
+crate::non_interactive!(Tooltip);
+
+/// The whole-cell bounds the cell-grid painter actually paints into —
+/// `layout.bounds` rounded to integer terminal columns/rows. This, not the
+/// raw float bounds, is the tooltip's zone on a cell grid, so a
+/// structural-parity observer sees exactly the painted cells.
+pub(crate) fn painted_bounds(layout: &TooltipLayout) -> Rect {
+    Rect::new(
+        layout.bounds.x.round(),
+        layout.bounds.y.round(),
+        layout.bounds.width.round(),
+        layout.bounds.height.round(),
+    )
+}
+
+/// The cell-grid painter for [`Tooltip`], written against
+/// [`crate::CellSurface`].
+///
+/// Border chrome follows the [`TooltipChrome`] request:
+///
+/// - [`TooltipBorder::Full`] (the default) renders a closed box —
+///   `┌─┐`/`└─┘` top and bottom rows plus `│` sides — whenever the box
+///   leaves room for both border rows and at least one content row
+///   (`height >= 3`, `width >= 2`). Below that it falls back to the
+///   `Sides` rendering rather than an empty box. An optional
+///   `chrome.title` is centred into the top row when the box closes.
+/// - [`TooltipBorder::Sides`] renders `│` on the first/last column only,
+///   regardless of height. No title (no top rule to embed it in).
+/// - [`TooltipBorder::None`] renders no border chrome at all.
+///
+/// When `tooltip.styled_lines` is `Some`, each entry renders as one row of
+/// styled spans. Otherwise `tooltip.text` is split on `\n` and each line
+/// renders plain. Lines wider than the box or beyond the available
+/// content rows are truncated.
+///
+/// `layout.bounds.height` is the *total* box height, not a content-row
+/// count — see the contract note on [`TooltipMeasure`]. A caller that
+/// wants `N` content lines visible once a bordered box is drawn
+/// (`height >= 3`) must measure `N + 2`.
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{painted_bounds, Tooltip, TooltipBorder, TooltipChrome, TooltipLayout};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::event::Rect;
+    use crate::theme::Theme;
+    use crate::types::Color;
+
+    fn style(fg: Color, bg: Color) -> CellStyle {
+        CellStyle {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..CellStyle::default()
+        }
+    }
+
+    /// Paint `tooltip` into `layout`'s painted bounds on `surface`, with
+    /// the border and optional title `chrome` requests. Per-tooltip
+    /// `fg`/`bg` overrides win over the theme's hover colours; the border
+    /// always uses [`Theme::hover_border`].
+    pub(crate) fn paint(
+        tooltip: &Tooltip,
+        layout: &TooltipLayout,
+        chrome: &TooltipChrome,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+    ) {
+        let painted = painted_bounds(layout);
+        let x = painted.x as u16;
+        let y = painted.y as u16;
+        let w = painted.width as u16;
+        let h = painted.height as u16;
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        let fg = tooltip.fg.unwrap_or(theme.hover_fg);
+        let bg = tooltip.bg.unwrap_or(theme.hover_bg);
+        let text_style = style(fg, bg);
+        let border_style = style(theme.hover_border, bg);
+
+        // `Sides` never draws top/bottom, regardless of height. `Full`
+        // draws a closed box whenever there's room for both border rows
+        // and at least one content row; below that it falls back to the
+        // side bars `Sides` uses rather than rendering an empty box.
+        // `w >= 2` keeps the left and right corner columns distinct.
+        let has_horizontal_border =
+            matches!(chrome.border, TooltipBorder::Full) && h >= 3 && w >= 2;
+        let draw_side_bars = !matches!(chrome.border, TooltipBorder::None);
+        let content_row0: u16 = if has_horizontal_border { 1 } else { 0 };
+        let content_rows: u16 = if has_horizontal_border { h - 2 } else { h };
+        // Content starts one cell past the side border when one is drawn
+        // (border column + 1 pad), or one cell of padding when it isn't,
+        // and stops one column short of the right edge.
+        let text_col_offset: u16 = if draw_side_bars { 2 } else { 1 };
+        let text_cols = w.saturating_sub(text_col_offset + 1);
+
+        if has_horizontal_border {
+            paint_border_row(
+                surface,
+                (x, y, w),
+                true,
+                chrome.title.as_deref(),
+                border_style,
+                text_style,
+            );
+            paint_border_row(
+                surface,
+                (x, y + h - 1, w),
+                false,
+                None,
+                border_style,
+                text_style,
+            );
+        }
+
+        let paint_row_background = |surface: &mut dyn CellSurface, row: u16| {
+            surface.fill(Rect::new(x as f32, row as f32, w as f32, 1.0), text_style);
+            if draw_side_bars {
+                surface.put_char(x, row, '│', border_style);
+                surface.put_char(x + w - 1, row, '│', border_style);
+            }
+        };
+
+        if let Some(ref styled_lines) = tooltip.styled_lines {
+            for (i, styled) in styled_lines.iter().enumerate().take(content_rows as usize) {
+                let row = y + content_row0 + i as u16;
+                paint_row_background(surface, row);
+                let mut col: u16 = 0;
+                for span in &styled.spans {
+                    let span_style = style(span.fg.unwrap_or(fg), span.bg.unwrap_or(bg));
+                    col += surface.put_str_clipped(
+                        x + text_col_offset + col,
+                        row,
+                        &span.text,
+                        text_cols.saturating_sub(col),
+                        span_style,
+                    );
+                }
+            }
+            return;
+        }
+
+        for (i, text_line) in tooltip.text.lines().enumerate().take(content_rows as usize) {
+            let row = y + content_row0 + i as u16;
+            paint_row_background(surface, row);
+            surface.put_str_clipped(x + text_col_offset, row, text_line, text_cols, text_style);
+        }
+    }
+
+    /// One horizontal border row of a closed box at `(x, row)`, `w`
+    /// columns wide, with `title` — framed by a single space either side
+    /// — centred among the interior columns. A title that doesn't fit the
+    /// interior is dropped rather than clipped: a truncated title reads as
+    /// a rendering bug, plain dashes don't. An odd remainder puts the
+    /// title one column left of dead-centre, matching how the rest of
+    /// this crate centres odd remainders.
+    fn paint_border_row(
+        surface: &mut dyn CellSurface,
+        (x, row, w): (u16, u16, u16),
+        top: bool,
+        title: Option<&str>,
+        border_style: CellStyle,
+        title_style: CellStyle,
+    ) {
+        let (left, right) = if top { ('┌', '┐') } else { ('└', '┘') };
+        for col in 0..w {
+            let ch = if col == 0 {
+                left
+            } else if col == w - 1 {
+                right
+            } else {
+                '─'
+            };
+            surface.put_char(x + col, row, ch, border_style);
+        }
+
+        let interior = w.saturating_sub(2);
+        let Some(framed) = title.map(|t| format!(" {t} ")) else {
+            return;
+        };
+        let title_len = framed.chars().count() as u16;
+        if title_len > interior {
+            return;
+        }
+        let title_start = 1 + (interior - title_len) / 2;
+        surface.put_str_clipped(x + title_start, row, &framed, title_len, title_style);
+    }
+}
+
 // ── PaintSurface Phase 4 slice 4/8 ─────────────────────────────────────────
 //
 // `paint` below is the one shared paint implementation, written against
@@ -440,7 +827,7 @@ impl Tooltip {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::{Tooltip, TooltipBorder, TooltipChrome, TooltipLayout};
+    use super::{Tooltip, TooltipBorder, TooltipChrome, TooltipLayout, CARD_VPAD};
     use crate::paint_surface::PaintSurface;
     use crate::style::Style;
     use crate::theme::Theme;
@@ -475,6 +862,7 @@ pub(crate) mod native_surface_paint {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return;
         }
+        surface.surface_note_overlay(bounds);
 
         let bg = tooltip.bg.unwrap_or(theme.hover_bg);
         let fg = tooltip.fg.unwrap_or(theme.hover_fg);
@@ -506,7 +894,6 @@ pub(crate) mod native_surface_paint {
         // with the box's top edge — callers following the
         // `TooltipMeasure` contract size those two variants to exactly the
         // content rows they hold, with no border row to spare.
-        const CARD_VPAD: f32 = 4.0;
         let title = if matches!(chrome.border, TooltipBorder::Full) {
             chrome
                 .title
@@ -641,6 +1028,57 @@ mod tests {
 
     // ── Tooltip primitive tests (D6 shape) ────────────────────────────
 
+    /// Only the fully-bordered card paints a shadow and a centred border
+    /// stroke past its box; side-bar and borderless chrome stay inside.
+    #[test]
+    fn paint_bleed_covers_the_full_card_shadow_only() {
+        use crate::primitive::Primitive;
+        let style = crate::Style::default();
+        let mut tip = Tooltip::new(WidgetId::new("tip"), "hi");
+        assert_eq!(
+            tip.paint_bleed(&style),
+            crate::paint_surface::shadow_extent(style.shadow_elevation) + style.border_width
+        );
+        tip.chrome.border = TooltipBorder::Sides;
+        assert_eq!(tip.paint_bleed(&style), 0.0);
+        tip.chrome.border = TooltipBorder::None;
+        assert_eq!(tip.paint_bleed(&style), 0.0);
+    }
+
+    /// The zone the widget contract registers for a tooltip is the
+    /// whole-cell painted rect on a cell grid and the box itself on a
+    /// pixel surface, through both the typed and the erased entry points.
+    #[test]
+    fn paint_zone_is_cell_rounded_on_cells_and_raw_on_pixels() {
+        use crate::primitive::{DynWidget, Primitive, Units};
+        let tooltip = Tooltip {
+            chrome: TooltipChrome::default(),
+            id: WidgetId::new("hover"),
+            text: "hi".into(),
+            styled_lines: None,
+            placement: TooltipPlacement::Bottom,
+            fg: None,
+            bg: None,
+        };
+        let layout = TooltipLayout {
+            bounds: Rect::new(0.4, 1.6, 9.6, 2.5),
+            resolved_placement: ResolvedPlacement::Bottom,
+        };
+        assert_eq!(
+            Primitive::paint_zone(&tooltip, &layout, Units::Cells),
+            Some(Rect::new(0.0, 2.0, 10.0, 3.0))
+        );
+        assert_eq!(
+            Primitive::paint_zone(&tooltip, &layout, Units::Pixels),
+            Some(layout.bounds)
+        );
+        let erased: &dyn DynWidget = &tooltip;
+        assert_eq!(
+            erased.paint_zone(&layout, Units::Pixels),
+            Some(layout.bounds)
+        );
+    }
+
     /// The border/title vocabulary is a separate [`TooltipChrome`]
     /// value passed alongside the tooltip and its layout — *not* a field
     /// on `Tooltip` or on `TooltipLayout`, both of which consumers
@@ -686,6 +1124,7 @@ mod tests {
             styled_lines: None,
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         };
         let anchor = Rect::new(100.0, 50.0, 40.0, 20.0);
         let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -707,6 +1146,7 @@ mod tests {
             styled_lines: None,
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         };
         let viewport = Rect::new(0.0, 0.0, 800.0, 100.0);
         let anchor = Rect::new(100.0, 80.0, 40.0, 16.0);
@@ -729,6 +1169,7 @@ mod tests {
             styled_lines: None,
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         };
         let viewport = Rect::new(0.0, 0.0, 100.0, 30.0);
         let anchor = Rect::new(10.0, 10.0, 20.0, 10.0);
@@ -751,6 +1192,7 @@ mod tests {
             styled_lines: None,
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         };
         let anchor = Rect::new(50.0, 50.0, 10.0, 10.0);
         let viewport = Rect::new(0.0, 0.0, 100.0, 100.0);
@@ -772,6 +1214,7 @@ mod tests {
             styled_lines: None,
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         };
         let anchor = Rect::new(50.0, 50.0, 10.0, 10.0);
         let viewport = Rect::new(0.0, 0.0, 100.0, 100.0);
@@ -789,6 +1232,7 @@ mod tests {
             styled_lines: None,
             bg: None,
             fg: None,
+            chrome: TooltipChrome::default(),
         };
         let anchor = Rect::new(100.0, 100.0, 20.0, 20.0);
         let viewport = Rect::new(0.0, 0.0, 400.0, 400.0);
@@ -800,6 +1244,83 @@ mod tests {
             _ => panic!(),
         }
         assert_eq!(layout.hit_test(0.0, 0.0, &t.id), TooltipHit::Empty);
+    }
+
+    // ── Widget contract (`Primitive` + `Interactive`) ─────────────────
+
+    fn cell_ctx() -> crate::primitive::LayoutCtx<'static> {
+        crate::primitive::LayoutCtx::new(1.0, 1.0, false)
+    }
+
+    /// `Primitive::layout` keeps the host-placed rect as the box and
+    /// reports the preferred placement as the resolved one.
+    #[test]
+    fn primitive_layout_takes_the_rect_as_the_box() {
+        use crate::primitive::Primitive;
+        let mut tip = Tooltip::new(WidgetId::new("tip"), "hi");
+        tip.placement = TooltipPlacement::Left;
+        let rect = Rect::new(3.0, 4.0, 12.0, 3.0);
+        let layout = Primitive::layout(&tip, &cell_ctx(), rect);
+        assert_eq!(layout.bounds, rect);
+        assert_eq!(layout.resolved_placement, ResolvedPlacement::Left);
+        assert_eq!(Primitive::id(&tip), Some(&tip.id));
+    }
+
+    /// On a cell grid the natural box is the widest row plus border and
+    /// padding columns, and every row plus the two border rows.
+    #[test]
+    fn primitive_measure_in_cells_wraps_the_widest_row_in_the_full_box() {
+        use crate::primitive::{Primitive, Size};
+        let tip = Tooltip::new(WidgetId::new("tip"), "short\na longer line");
+        let size = Primitive::measure(&tip, &cell_ctx(), Size::new(80.0, 24.0));
+        assert_eq!(size.width, Some("a longer line".len() as f32 + 3.0));
+        assert_eq!(size.height, Some(4.0));
+    }
+
+    /// Styled lines measure by the summed width of their spans.
+    #[test]
+    fn primitive_measure_counts_styled_spans() {
+        use crate::primitive::{Primitive, Size};
+        use crate::types::StyledSpan;
+        let mut tip = Tooltip::new(WidgetId::new("tip"), "");
+        tip.styled_lines = Some(vec![StyledText {
+            spans: vec![StyledSpan::plain("fn "), StyledSpan::plain("foo()")],
+        }]);
+        let size = Primitive::measure(&tip, &cell_ctx(), Size::new(80.0, 24.0));
+        assert_eq!(size.width, Some(8.0 + 3.0));
+        assert_eq!(size.height, Some(3.0));
+    }
+
+    /// On a pixel surface the natural box pads the rows by one character
+    /// advance either side and by the card inset above and below.
+    #[test]
+    fn primitive_measure_in_pixels_pads_by_char_width_and_card_inset() {
+        use crate::primitive::{LayoutCtx, Primitive, Size};
+        let tip = Tooltip::new(WidgetId::new("tip"), "abcd\nef");
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let size = Primitive::measure(&tip, &ctx, Size::new(800.0, 600.0));
+        assert_eq!(size.width, Some((4.0 + 2.0) * 8.0));
+        assert_eq!(size.height, Some(2.0 * 16.0 + 2.0 * CARD_VPAD));
+    }
+
+    /// A tooltip takes no focus and ignores every routed event.
+    #[test]
+    fn tooltip_is_non_interactive() {
+        use crate::interactive::{FocusSpec, Interactive};
+        let tip = Tooltip::new(WidgetId::new("tip"), "hi");
+        assert_eq!(Interactive::focus(&tip), FocusSpec::None);
+    }
+
+    /// `Primitive::capture` round-trips through the tooltip's own
+    /// `OwnedContent` variant.
+    #[test]
+    fn primitive_capture_is_the_tooltip_content() {
+        use crate::primitive::Primitive;
+        let tip = Tooltip::new(WidgetId::new("tip"), "hi");
+        match Primitive::capture(&tip) {
+            crate::frame::OwnedContent::Tooltip(captured) => assert_eq!(captured, tip),
+            other => panic!("expected OwnedContent::Tooltip, got {other:?}"),
+        }
     }
 
     // ── Pixel-path card paint (`native_surface_paint::paint`) ──────────
@@ -825,6 +1346,10 @@ mod tests {
         struct RecordingSurface {
             /// `(rect, text, bold)` for every drawn run.
             runs: Vec<(Rect, String, bool)>,
+            /// Every rounded-rect stroke (a `Full` card's border).
+            rounded_strokes: Vec<Rect>,
+            /// Every straight line (a `Sides` card's bars).
+            lines: Vec<(Point, Point)>,
         }
 
         impl PaintSurface for RecordingSurface {
@@ -847,11 +1372,12 @@ mod tests {
             fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
             fn surface_stroke_rounded_rect(
                 &mut self,
-                _rect: Rect,
+                rect: Rect,
                 _radius: f32,
                 _color: Color,
                 _stroke_width: f32,
             ) {
+                self.rounded_strokes.push(rect);
             }
             fn surface_draw_text_run(&mut self, rect: Rect, text: &str, _color: Color) {
                 self.runs.push((rect, text.to_string(), false));
@@ -871,11 +1397,12 @@ mod tests {
             }
             fn surface_draw_line(
                 &mut self,
-                _from: Point,
-                _to: Point,
+                from: Point,
+                to: Point,
                 _color: Color,
                 _stroke_width: f32,
             ) {
+                self.lines.push((from, to));
             }
             fn surface_push_clip(&mut self, _rect: Rect) {}
             fn surface_pop_clip(&mut self) {}
@@ -1049,6 +1576,941 @@ mod tests {
                 );
                 assert_eq!(surface.runs[0].1, "Body text");
             }
+        }
+
+        fn paint_with(border: TooltipBorder) -> RecordingSurface {
+            let tooltip = Tooltip::new(WidgetId::new("tip"), "Body text");
+            let layout = TooltipLayout {
+                bounds: Rect::new(10.0, 10.0, 120.0, 30.0),
+                resolved_placement: ResolvedPlacement::Bottom,
+            };
+            let mut surface = RecordingSurface::default();
+            native_surface_paint::paint(
+                &tooltip,
+                &layout,
+                &TooltipChrome::new(border),
+                16.0,
+                8.0,
+                &mut surface,
+                &Theme::default(),
+                &Style::default(),
+            );
+            surface
+        }
+
+        /// `Full` strokes one closed rounded card around the bounds and
+        /// draws no loose side bars.
+        #[test]
+        fn full_border_strokes_one_closed_card() {
+            let surface = paint_with(TooltipBorder::Full);
+            assert_eq!(
+                surface.rounded_strokes,
+                vec![Rect::new(10.0, 10.0, 120.0, 30.0)]
+            );
+            assert!(surface.lines.is_empty());
+        }
+
+        /// `Sides` draws exactly the left and right bars, full height,
+        /// and no closed card.
+        #[test]
+        fn sides_border_draws_only_the_left_and_right_bars() {
+            let surface = paint_with(TooltipBorder::Sides);
+            assert!(surface.rounded_strokes.is_empty());
+            assert_eq!(
+                surface.lines,
+                vec![
+                    (Point::new(10.0, 10.0), Point::new(10.0, 40.0)),
+                    (Point::new(130.0, 10.0), Point::new(130.0, 40.0)),
+                ]
+            );
+        }
+
+        /// `None` strokes nothing at all but still paints the text.
+        #[test]
+        fn none_border_strokes_nothing() {
+            let surface = paint_with(TooltipBorder::None);
+            assert!(surface.rounded_strokes.is_empty());
+            assert!(surface.lines.is_empty());
+            assert_eq!(surface.runs.len(), 1);
+        }
+
+        /// `Primitive::paint` is the shared painter with the default
+        /// chrome, the surface's line height as the row pitch and its
+        /// character advance as the padding.
+        #[test]
+        fn primitive_paint_is_the_default_chrome_card() {
+            use crate::primitive::{LayoutCtx, Primitive};
+            let tooltip = Tooltip::new(WidgetId::new("tip"), "Body text");
+            let ctx = LayoutCtx::new(16.0, 8.0, false);
+            let layout = Primitive::layout(&tooltip, &ctx, Rect::new(10.0, 10.0, 120.0, 30.0));
+            let mut via_primitive = RecordingSurface::default();
+            Primitive::paint(
+                &tooltip,
+                &layout,
+                &mut via_primitive,
+                &crate::PaintEnv::new(&Theme::default(), &Style::default()),
+            );
+            let direct = paint_with(TooltipBorder::Full);
+            assert_eq!(via_primitive.runs, direct.runs);
+            assert_eq!(via_primitive.rounded_strokes, direct.rounded_strokes);
+            assert_eq!(via_primitive.lines, direct.lines);
+        }
+    }
+
+    // ── Cell-path paint (`cell_paint::paint`) ───────────────────────────
+
+    #[cfg(feature = "tui")]
+    mod cells {
+        use super::super::cell_test_paint::{draw_tooltip, draw_tooltip_with_chrome};
+        use super::*;
+        use crate::event::Rect as QRect;
+        use crate::theme::Theme;
+        use crate::types::StyledSpan;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        fn make_layout(x: f32, y: f32, w: f32, h: f32) -> TooltipLayout {
+            TooltipLayout {
+                bounds: QRect::new(x, y, w, h),
+                resolved_placement: ResolvedPlacement::Bottom,
+            }
+        }
+
+        fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+            buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+        }
+
+        /// The zone a backend registers for a
+        /// tooltip must match the cells `draw_tooltip` actually painted, not
+        /// the raw float layout bounds — otherwise a structural-parity
+        /// observer sees a surface offset from what's really on screen.
+        #[test]
+        fn painted_bounds_rounds_like_draw_tooltip_does() {
+            let layout = make_layout(0.4, 1.6, 9.6, 2.5);
+            let painted = painted_bounds(&layout);
+            assert_eq!(painted, QRect::new(0.0, 2.0, 10.0, 3.0));
+        }
+
+        #[test]
+        fn paints_side_borders_and_plain_text() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = Tooltip {
+                chrome: TooltipChrome::default(),
+                id: WidgetId::new("hover"),
+                text: "hello".into(),
+                styled_lines: None,
+                placement: TooltipPlacement::Bottom,
+                fg: None,
+                bg: None,
+            };
+            let layout = make_layout(0.0, 0.0, 10.0, 1.0);
+            draw_tooltip(&mut buf, &tt, &layout, &Theme::default());
+
+            // Borders at col 0 and col 9.
+            assert_eq!(cell_char(&buf, 0, 0), '│');
+            assert_eq!(cell_char(&buf, 9, 0), '│');
+            // Text starts at col 2.
+            let row: String = (2..7).map(|x| cell_char(&buf, x, 0)).collect();
+            assert_eq!(row, "hello");
+        }
+
+        /// Once there's room for both border rows (`height >= 3`),
+        /// the box must be closed on every side — not just left/right — so a
+        /// structural-parity observer sees the same chrome shape GTK has
+        /// always drawn.
+        #[test]
+        fn paints_a_full_box_when_height_allows_it() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = Tooltip {
+                chrome: TooltipChrome::default(),
+                id: WidgetId::new("hover"),
+                text: "hello".into(),
+                styled_lines: None,
+                placement: TooltipPlacement::Bottom,
+                fg: None,
+                bg: None,
+            };
+            let layout = make_layout(0.0, 0.0, 10.0, 3.0);
+            draw_tooltip(&mut buf, &tt, &layout, &Theme::default());
+
+            // Top row: corners + a solid horizontal rule.
+            assert_eq!(cell_char(&buf, 0, 0), '┌');
+            assert_eq!(cell_char(&buf, 9, 0), '┐');
+            assert_eq!(cell_char(&buf, 4, 0), '─');
+            // Bottom row: corners + a solid horizontal rule.
+            assert_eq!(cell_char(&buf, 0, 2), '└');
+            assert_eq!(cell_char(&buf, 9, 2), '┘');
+            assert_eq!(cell_char(&buf, 4, 2), '─');
+            // Content moved down one row, side borders unchanged.
+            assert_eq!(cell_char(&buf, 0, 1), '│');
+            assert_eq!(cell_char(&buf, 9, 1), '│');
+            let row: String = (2..7).map(|x| cell_char(&buf, x, 1)).collect();
+            assert_eq!(row, "hello");
+        }
+
+        #[test]
+        fn styled_lines_paint_each_row() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = Tooltip {
+                chrome: TooltipChrome::default(),
+                id: WidgetId::new("sig"),
+                text: String::new(),
+                styled_lines: Some(vec![
+                    StyledText {
+                        spans: vec![StyledSpan::plain("line1")],
+                    },
+                    StyledText {
+                        spans: vec![StyledSpan::plain("line2")],
+                    },
+                ]),
+                placement: TooltipPlacement::Bottom,
+                fg: None,
+                bg: None,
+            };
+            let layout = make_layout(0.0, 0.0, 12.0, 2.0);
+            draw_tooltip(&mut buf, &tt, &layout, &Theme::default());
+
+            let r0: String = (2..7).map(|x| cell_char(&buf, x, 0)).collect();
+            let r1: String = (2..7).map(|x| cell_char(&buf, x, 1)).collect();
+            assert_eq!(r0, "line1");
+            assert_eq!(r1, "line2");
+        }
+
+        #[test]
+        fn per_tooltip_bg_overrides_theme() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = Tooltip {
+                chrome: TooltipChrome::default(),
+                id: WidgetId::new("hover"),
+                text: "x".into(),
+                styled_lines: None,
+                placement: TooltipPlacement::Bottom,
+                fg: None,
+                bg: Some(Color::rgb(100, 0, 0)),
+            };
+            let layout = make_layout(0.0, 0.0, 10.0, 1.0);
+            draw_tooltip(&mut buf, &tt, &layout, &Theme::default());
+            // Cell 2 should have bg = (100, 0, 0).
+            let bg = buf[(2u16, 0u16)].bg;
+            assert_eq!(bg, ratatui::style::Color::Rgb(100, 0, 0));
+        }
+
+        #[test]
+        fn zero_size_is_a_no_op() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+            let tt = Tooltip {
+                chrome: TooltipChrome::default(),
+                id: WidgetId::new("hover"),
+                text: "x".into(),
+                styled_lines: None,
+                placement: TooltipPlacement::Bottom,
+                fg: None,
+                bg: None,
+            };
+            let layout = make_layout(0.0, 0.0, 0.0, 1.0);
+            draw_tooltip(&mut buf, &tt, &layout, &Theme::default());
+            assert_eq!(cell_char(&buf, 0, 0), ' ');
+        }
+
+        fn tooltip_with() -> Tooltip {
+            Tooltip::new(WidgetId::new("hover"), "hi")
+        }
+
+        /// `make_layout` paired with the [`TooltipChrome`] a test
+        /// wants — the in-crate equivalent of `tooltip.layout(...)` plus a
+        /// `TooltipChrome::new(..)` sidecar with `title` set directly.
+        fn layout_with(
+            w: f32,
+            h: f32,
+            border: TooltipBorder,
+            title: Option<&str>,
+        ) -> (TooltipLayout, TooltipChrome) {
+            let mut chrome = TooltipChrome::new(border);
+            chrome.title = title.map(str::to_string);
+            (make_layout(0.0, 0.0, w, h), chrome)
+        }
+
+        /// `Sides` must never draw top/bottom rules, even at a height that
+        /// would give `Full` plenty of room for a closed box — the whole
+        /// point of separating the two is that a consumer can *ask* for the
+        /// narrow look regardless of how tall its content is.
+        #[test]
+        fn sides_border_never_closes_even_when_height_allows_it() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 8));
+            // 5 lines so every one of the 5 rows the layout reserves actually
+            // gets painted (a row with no corresponding text line is left
+            // untouched by `draw_tooltip`, which would make an empty row's
+            // "no border here" look identical to a genuinely-suppressed one).
+            let mut tt = tooltip_with();
+            tt.text = "hi\nhi\nhi\nhi\nhi".into();
+            let (layout, chrome) = layout_with(10.0, 5.0, TooltipBorder::Sides, None);
+            draw_tooltip_with_chrome(&mut buf, &tt, &layout, &chrome, &Theme::default());
+
+            for row in 0..5u16 {
+                assert_eq!(
+                    cell_char(&buf, 0, row),
+                    '│',
+                    "row {row}: Sides must paint the left bar on every row"
+                );
+                assert_eq!(
+                    cell_char(&buf, 9, row),
+                    '│',
+                    "row {row}: Sides must paint the right bar on every row"
+                );
+            }
+            // No corners anywhere — a top/bottom rule would introduce one.
+            for row in 0..5u16 {
+                for col in 0..10u16 {
+                    let ch = cell_char(&buf, col, row);
+                    assert!(
+                        !['┌', '┐', '└', '┘', '─'].contains(&ch),
+                        "Sides must never paint box-drawing corner/rule glyphs \
+                         (found {ch:?} at ({col}, {row}))"
+                    );
+                }
+            }
+        }
+
+        /// `None` paints no border chrome at all — not even the side bars
+        /// `Sides` (and `Full`'s too-short fallback) always paint.
+        #[test]
+        fn none_border_paints_no_chrome() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 8));
+            let tt = tooltip_with();
+            let (layout, chrome) = layout_with(10.0, 3.0, TooltipBorder::None, None);
+            draw_tooltip_with_chrome(&mut buf, &tt, &layout, &chrome, &Theme::default());
+
+            for row in 0..3u16 {
+                for col in 0..10u16 {
+                    let ch = cell_char(&buf, col, row);
+                    assert!(
+                        !['┌', '┐', '└', '┘', '─', '│'].contains(&ch),
+                        "None must paint no border glyph at all (found {ch:?} at ({col}, {row}))"
+                    );
+                }
+            }
+            // Content starts one column earlier than `Full`/`Sides` (padding
+            // only, no border column to clear first).
+            let row: String = (1..3).map(|x| cell_char(&buf, x, 0)).collect();
+            assert_eq!(row, "hi");
+        }
+
+        /// An optional title is centred into the top border row
+        /// when `Full` actually closes the box.
+        #[test]
+        fn full_border_centers_title_in_top_row() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = tooltip_with();
+            let (layout, chrome) = layout_with(12.0, 3.0, TooltipBorder::default(), Some("Hi"));
+            draw_tooltip_with_chrome(&mut buf, &tt, &layout, &chrome, &Theme::default());
+
+            // Interior columns are 1..=10 (corners at 0 and 11); " Hi " (4
+            // chars) centred among 10 interior columns starts at col 1 + 3 = 4.
+            let top_row: String = (0..12).map(|x| cell_char(&buf, x, 0)).collect();
+            assert_eq!(top_row, "┌─── Hi ───┐");
+            // Bottom row carries no title — plain rule.
+            let bottom_row: String = (0..12).map(|x| cell_char(&buf, x, 2)).collect();
+            assert_eq!(bottom_row, "└──────────┘");
+        }
+
+        /// A title that doesn't fit the interior width is dropped rather than
+        /// clipped mid-glyph.
+        #[test]
+        fn oversized_title_is_dropped_not_truncated() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = tooltip_with();
+            let (layout, chrome) = layout_with(
+                12.0,
+                3.0,
+                TooltipBorder::default(),
+                Some("This title is far too long for the box"),
+            );
+            draw_tooltip_with_chrome(&mut buf, &tt, &layout, &chrome, &Theme::default());
+
+            let top_row: String = (0..12).map(|x| cell_char(&buf, x, 0)).collect();
+            assert_eq!(
+                top_row, "┌──────────┐",
+                "an oversized title must fall back to a plain rule, not a clipped label"
+            );
+        }
+
+        /// `title` has no top rule to embed into on `Sides` or `None`, so it
+        /// must not leak into the content area either.
+        #[test]
+        fn title_is_ignored_when_border_is_not_full() {
+            for border in [TooltipBorder::Sides, TooltipBorder::None] {
+                let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+                let tt = tooltip_with();
+                let (layout, chrome) = layout_with(12.0, 3.0, border, Some("Hi"));
+                draw_tooltip_with_chrome(&mut buf, &tt, &layout, &chrome, &Theme::default());
+
+                let screen: String = (0..3)
+                    .flat_map(|row| (0..12).map(move |col| (col, row)))
+                    .map(|(col, row)| cell_char(&buf, col, row))
+                    .collect();
+                assert!(
+                    !screen.contains("Hi"),
+                    "{border:?}: title must not appear anywhere when there's no top rule to \
+                     embed it in (screen contents: {screen:?})"
+                );
+            }
+        }
+
+        /// `Full`'s degrade-to-`Sides` fallback (too short for a box) must
+        /// also drop the title — there's no top row to put it in once the
+        /// box doesn't close.
+        #[test]
+        fn full_border_drops_title_when_too_short_to_close() {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+            let tt = tooltip_with();
+            let (layout, chrome) = layout_with(12.0, 1.0, TooltipBorder::default(), Some("Hi"));
+            draw_tooltip_with_chrome(&mut buf, &tt, &layout, &chrome, &Theme::default());
+
+            assert_eq!(cell_char(&buf, 0, 0), '│');
+            let row: String = (0..12).map(|x| cell_char(&buf, x, 0)).collect();
+            assert!(
+                !row.contains("Hi"),
+                "a too-short box has no top row to embed the title in: {row:?}"
+            );
+        }
+
+        /// `Primitive::paint_cells` paints exactly what the default-chrome
+        /// entry point paints.
+        #[test]
+        fn primitive_paint_cells_is_the_default_chrome_box() {
+            use crate::primitive::Primitive;
+            let tt = tooltip_with();
+            let layout = make_layout(1.0, 1.0, 10.0, 3.0);
+            let mut via_primitive = Buffer::empty(Rect::new(0, 0, 20, 6));
+            Primitive::paint_cells(
+                &tt,
+                &layout,
+                &mut crate::tui::BufferCellSurface::new(&mut via_primitive),
+                &crate::PaintEnv::new(&Theme::default(), &crate::Style::default()),
+            );
+            let mut direct = Buffer::empty(Rect::new(0, 0, 20, 6));
+            draw_tooltip(&mut direct, &tt, &layout, &Theme::default());
+            assert_eq!(via_primitive, direct);
+        }
+
+        /// A box sized by `Primitive::measure` shows every content row
+        /// inside a closed border.
+        #[test]
+        fn measured_box_shows_every_row() {
+            use crate::primitive::{Primitive, Size};
+            let tt = Tooltip::new(WidgetId::new("tip"), "one\ntwo\nthree");
+            let size = Primitive::measure(&tt, &super::cell_ctx(), Size::new(40.0, 10.0));
+            let rect = QRect::new(0.0, 0.0, size.width.unwrap(), size.height.unwrap());
+            let layout = Primitive::layout(&tt, &super::cell_ctx(), rect);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 40, 10));
+            Primitive::paint_cells(
+                &tt,
+                &layout,
+                &mut crate::tui::BufferCellSurface::new(&mut buf),
+                &crate::PaintEnv::new(&Theme::default(), &crate::Style::default()),
+            );
+
+            let row = |y: u16| -> String { (0..8).map(|x| cell_char(&buf, x, y)).collect() };
+            assert_eq!(row(0), "┌──────┐");
+            assert_eq!(row(1), "│ one  │");
+            assert_eq!(row(2), "│ two  │");
+            assert_eq!(row(3), "│ three│");
+            assert_eq!(row(4), "└──────┘");
+        }
+    }
+}
+
+/// Cell-painting entry points used by this module's own `#[cfg(test)]`
+/// rasteriser tests: they build the `Buffer` -> [`crate::CellSurface`]
+/// adapter (private to `crate::tui`) the same way
+/// [`crate::primitive::Primitive::paint_cells`] does, so a test can
+/// paint into a bare ratatui buffer without a backend.
+#[cfg(all(test, feature = "tui"))]
+mod cell_test_paint {
+    use super::*;
+    use crate::theme::Theme;
+    use ratatui::buffer::Buffer;
+
+    fn surface<'a>(
+        buf: &'a mut Buffer,
+        sink: &'a mut Option<(u16, u16, crate::cell_surface::CursorShape)>,
+    ) -> impl crate::CellSurface + 'a {
+        crate::tui::cell_surface::TuiCellSurface::over(
+            buf,
+            crate::backend::ColorDepth::TrueColor,
+            sink,
+        )
+    }
+
+    pub fn draw_tooltip(
+        buf: &mut Buffer,
+        tooltip: &Tooltip,
+        layout: &TooltipLayout,
+        theme: &Theme,
+    ) {
+        draw_tooltip_with_chrome(buf, tooltip, layout, &TooltipChrome::default(), theme);
+    }
+
+    pub fn draw_tooltip_with_chrome(
+        buf: &mut Buffer,
+        tooltip: &Tooltip,
+        layout: &TooltipLayout,
+        chrome: &TooltipChrome,
+        theme: &Theme,
+    ) {
+        let mut sink = None;
+        cell_paint::paint(tooltip, layout, chrome, &mut surface(buf, &mut sink), theme);
+    }
+}
+
+#[cfg(all(test, feature = "macos", target_os = "macos"))]
+mod macos_tests {
+    use crate::backend::DrawsPrimitives;
+    use crate::event::{Rect as QRect, Viewport};
+    use crate::macos::headless::BitmapSurface;
+    use crate::macos::text::make_font;
+    use crate::macos::MacBackend;
+    use crate::primitives::tooltip::TooltipChrome;
+    use crate::primitives::tooltip::{
+        ResolvedPlacement, Tooltip, TooltipBorder, TooltipLayout, TooltipPlacement,
+    };
+    use crate::theme::Theme;
+    use crate::types::WidgetId;
+    use crate::Backend;
+    use core_text::font::CTFont;
+
+    const W: u32 = 200;
+    const H: u32 = 60;
+
+    fn font() -> CTFont {
+        make_font("Menlo", 14.0).expect("Menlo installed")
+    }
+
+    fn sample_tooltip() -> Tooltip {
+        Tooltip {
+            id: WidgetId::new("tip"),
+            text: "Hover hint".into(),
+            styled_lines: None,
+            placement: TooltipPlacement::Bottom,
+            fg: None,
+            bg: None,
+            chrome: TooltipChrome::default(),
+        }
+    }
+
+    fn sample_layout(border: TooltipBorder, title: Option<&str>) -> (TooltipLayout, TooltipChrome) {
+        let layout = TooltipLayout {
+            bounds: QRect::new(10.0, 10.0, 120.0, 24.0),
+            resolved_placement: ResolvedPlacement::Bottom,
+        };
+        let mut chrome = TooltipChrome::new(border);
+        chrome.title = title.map(str::to_string);
+        (layout, chrome)
+    }
+
+    /// Paint `tip` — carrying `chrome` as its own descriptor field — into
+    /// the already-placed box `layout.bounds`, through the
+    /// widget-contract path.
+    fn paint(tip: &Tooltip, layout: &TooltipLayout, chrome: &TooltipChrome) -> BitmapSurface {
+        let tip = tip.clone().with_chrome(chrome.clone());
+        let surface = BitmapSurface::new(W, H);
+        surface.fill(0.0, 0.0, 0.0, 0.0);
+        let mut backend = MacBackend::new();
+        backend.set_current_font(font());
+        backend.begin_frame(Viewport::new(W as f32, H as f32, 1.0));
+        backend.enter_frame_scope(surface.context_ptr(), |b| {
+            b.draw_primitive(layout.bounds, &tip);
+        });
+        backend.end_frame();
+        surface
+    }
+
+    #[test]
+    fn tooltip_paints_hover_bg() {
+        let tip = sample_tooltip();
+        let (layout, chrome) = sample_layout(TooltipBorder::default(), None);
+        let surface = paint(&tip, &layout, &chrome);
+        let theme = Theme::default();
+        // Probe near right edge of bounds — glyph-free zone.
+        let bx = layout.bounds.x as u32;
+        let by = layout.bounds.y as u32;
+        let bw = layout.bounds.width as u32;
+        let bh = layout.bounds.height as u32;
+        let (r, g, b, _) = surface.pixel(bx + bw - 4, by + bh / 2);
+        assert_eq!(
+            (r, g, b),
+            (theme.hover_bg.r, theme.hover_bg.g, theme.hover_bg.b),
+        );
+    }
+
+    #[test]
+    fn tooltip_border_paints_at_edge() {
+        let tip = sample_tooltip();
+        let (layout, chrome) = sample_layout(TooltipBorder::default(), None);
+        let surface = paint(&tip, &layout, &chrome);
+        let theme = Theme::default();
+        // The 1pt border stroke centres on the rect's top edge, so
+        // the edge pixel is anti-aliased ~50/50 between border ink
+        // and tooltip bg. Verify the edge pixel differs from the
+        // pure bg fill (probed at +2 px below the top edge, well
+        // inside the bg region).
+        // Probe near the right edge, away from "Hover hint" glyphs.
+        let bx = layout.bounds.x as u32;
+        let by = layout.bounds.y as u32;
+        let bw = layout.bounds.width as u32;
+        let (edge_r, edge_g, edge_b, _) = surface.pixel(bx + bw - 4, by);
+        let (inner_r, inner_g, inner_b, _) = surface.pixel(bx + bw - 4, by + 4);
+        assert_eq!(
+            (inner_r, inner_g, inner_b),
+            (theme.hover_bg.r, theme.hover_bg.g, theme.hover_bg.b),
+            "inner pixel should be pure bg",
+        );
+        assert_ne!(
+            (edge_r, edge_g, edge_b),
+            (inner_r, inner_g, inner_b),
+            "edge pixel should differ from bg (border ink present)",
+        );
+    }
+
+    #[test]
+    fn tooltip_with_custom_bg_overrides_theme() {
+        let mut tip = sample_tooltip();
+        tip.bg = Some(crate::types::Color::rgb(50, 100, 150));
+        let (layout, chrome) = sample_layout(TooltipBorder::default(), None);
+        let surface = paint(&tip, &layout, &chrome);
+        let bx = layout.bounds.x as u32;
+        let by = layout.bounds.y as u32;
+        let bw = layout.bounds.width as u32;
+        let bh = layout.bounds.height as u32;
+        let (r, g, b, _) = surface.pixel(bx + bw - 4, by + bh / 2);
+        assert_eq!((r, g, b), (50, 100, 150));
+    }
+
+    #[test]
+    fn empty_bounds_no_op() {
+        let tip = sample_tooltip();
+        let layout = TooltipLayout {
+            bounds: QRect::new(10.0, 10.0, 0.0, 0.0),
+            resolved_placement: ResolvedPlacement::Bottom,
+        };
+        let surface = paint(&tip, &layout, &TooltipChrome::default());
+        // Surface stays all-zero.
+        let (r, g, b, _) = surface.pixel(10, 10);
+        assert_eq!((r, g, b), (0, 0, 0));
+    }
+
+    // Explicit border vocabulary tests, matching `gtk::tooltip::tests`' coverage.
+
+    /// A pure-background reference pixel: bottom-right corner, a few
+    /// pixels in from both edges — clear of any border stroke (which
+    /// hugs the very edge) and of `sample_tooltip`'s short, top-aligned
+    /// "Hover hint" body text.
+    fn bg_reference(surface: &BitmapSurface, bounds: QRect) -> (u8, u8, u8) {
+        let (r, g, b, _) = surface.pixel(
+            bounds.x as u32 + bounds.width as u32 - 4,
+            bounds.y as u32 + bounds.height as u32 - 4,
+        );
+        (r, g, b)
+    }
+
+    #[test]
+    fn sides_border_only_strokes_left_and_right() {
+        let tip = sample_tooltip();
+        let (layout, chrome) = sample_layout(TooltipBorder::Sides, None);
+        let surface = paint(&tip, &layout, &chrome);
+        let b = layout.bounds;
+        let (bx, by, bw, bh) = (b.x as u32, b.y as u32, b.width as u32, b.height as u32);
+
+        let inner = bg_reference(&surface, b);
+        let (top_r, top_g, top_b, _) = surface.pixel(bx + bw / 2, by);
+        let (bottom_r, bottom_g, bottom_b, _) = surface.pixel(bx + bw / 2, by + bh - 1);
+        let (left_r, left_g, left_b, _) = surface.pixel(bx, by + bh / 2);
+        let (right_r, right_g, right_b, _) = surface.pixel(bx + bw - 1, by + bh / 2);
+
+        assert_eq!(
+            (top_r, top_g, top_b),
+            inner,
+            "TooltipBorder::Sides must not stroke the top edge — no top/bottom rule, \
+             regardless of box height"
+        );
+        assert_eq!(
+            (bottom_r, bottom_g, bottom_b),
+            inner,
+            "TooltipBorder::Sides must not stroke the bottom edge"
+        );
+        assert_ne!(
+            (left_r, left_g, left_b),
+            inner,
+            "TooltipBorder::Sides must still stroke the left edge"
+        );
+        assert_ne!(
+            (right_r, right_g, right_b),
+            inner,
+            "TooltipBorder::Sides must still stroke the right edge"
+        );
+    }
+
+    #[test]
+    fn none_border_strokes_nothing() {
+        let tip = sample_tooltip();
+        let (layout, chrome) = sample_layout(TooltipBorder::None, None);
+        let surface = paint(&tip, &layout, &chrome);
+        let b = layout.bounds;
+        let (bx, by, bw, bh) = (b.x as u32, b.y as u32, b.width as u32, b.height as u32);
+
+        let inner = bg_reference(&surface, b);
+        for (name, (r, g, bl, _)) in [
+            ("top", surface.pixel(bx + bw / 2, by)),
+            ("bottom", surface.pixel(bx + bw / 2, by + bh - 1)),
+            ("left", surface.pixel(bx, by + bh / 2)),
+            ("right", surface.pixel(bx + bw - 1, by + bh / 2)),
+        ] {
+            assert_eq!(
+                (r, g, bl),
+                inner,
+                "TooltipBorder::None must not stroke {name} — no chrome at all"
+            );
+        }
+    }
+
+    /// A title renders as a bold first line *inside* the card — the top
+    /// border stroke is identical with or without a title (no punched
+    /// gap), and the title's glyph ink shows up a few pixels below that
+    /// stroke, inside the card bounds.
+    #[test]
+    fn full_border_title_renders_inside_the_card_without_punching_the_border() {
+        let tip = sample_tooltip();
+        let (layout, chrome_with) = sample_layout(TooltipBorder::Full, Some("Hi"));
+        let (_, chrome_without) = sample_layout(TooltipBorder::Full, None);
+        let surface_with = paint(&tip, &layout, &chrome_with);
+        let surface_without = paint(&tip, &layout, &chrome_without);
+        let b = layout.bounds;
+        let (bx, by, bw) = (b.x as u32, b.y as u32, b.width as u32);
+
+        for x in bx..bx + bw {
+            let (wr, wg, wb, _) = surface_with.pixel(x, by);
+            let (nr, ng, nb, _) = surface_without.pixel(x, by);
+            assert_eq!(
+                (wr, wg, wb),
+                (nr, ng, nb),
+                "top edge at x={x} must be unaffected by a title — the title renders \
+                 inside the card, not punched into the border"
+            );
+        }
+
+        // A few pixels below the top edge — inside the card, where the
+        // bold title row now sits — there is glyph ink the title-less
+        // tooltip doesn't have.
+        let inner = bg_reference(&surface_with, b);
+        let has_title_ink = (by + 1..by + 14).any(|y| {
+            (bx + 1..bx + bw - 1).any(|x| {
+                let (r, g, bl, _) = surface_with.pixel(x, y);
+                (r, g, bl) != inner
+            })
+        });
+        assert!(
+            has_title_ink,
+            "expected the title's glyph ink a few pixels below the top edge, inside the card"
+        );
+    }
+
+    /// Regression test: callers following the `TooltipMeasure` contract
+    /// (see that type's doc) size `Sides`/`None` tooltips to exactly one
+    /// content row — no border row to spare, unlike `Full`'s 3 — so
+    /// `paint`'s text placement must not assume a top border those two
+    /// variants never draw. Before that placement accounted for the
+    /// border mode, a one-row `Sides`/`None` box failed the
+    /// `row_y + line_height > bounds.y + bounds.height` guard and drew no
+    /// text at all, i.e. an empty box on every pixel backend.
+    #[test]
+    fn text_paints_inside_bounds_for_every_border_at_contract_height() {
+        let mut probe = MacBackend::new();
+        probe.set_current_font(font());
+        let line_h = probe.line_height();
+
+        for (border, rows) in [
+            (TooltipBorder::Sides, 1.0),
+            (TooltipBorder::Full, 3.0),
+            (TooltipBorder::None, 1.0),
+        ] {
+            let tip = sample_tooltip();
+            let layout = TooltipLayout {
+                bounds: QRect::new(10.0, 10.0, 120.0, line_h * rows),
+                resolved_placement: ResolvedPlacement::Bottom,
+            };
+            let chrome = TooltipChrome::new(border);
+            let surface = paint(&tip, &layout, &chrome);
+            let b = layout.bounds;
+            let bg = bg_reference(&surface, b);
+
+            let has_ink = (b.y as u32..(b.y + b.height) as u32).any(|y| {
+                (b.x as u32..(b.x + b.width) as u32).any(|x| {
+                    (
+                        surface.pixel(x, y).0,
+                        surface.pixel(x, y).1,
+                        surface.pixel(x, y).2,
+                    ) != bg
+                })
+            });
+            assert!(
+                has_ink,
+                "{border:?}: expected glyph ink somewhere inside a {rows}-row-tall box \
+                 sized per the `TooltipMeasure` contract, found none"
+            );
+        }
+    }
+
+    #[test]
+    fn title_is_ignored_when_border_is_sides_or_none() {
+        for border in [TooltipBorder::Sides, TooltipBorder::None] {
+            let with_title = sample_tooltip();
+            let without_title = sample_tooltip();
+            let (with_layout, with_chrome) = sample_layout(border, Some("Ignored"));
+            let (without_layout, without_chrome) = sample_layout(border, None);
+            let with_surface = paint(&with_title, &with_layout, &with_chrome);
+            let without_surface = paint(&without_title, &without_layout, &without_chrome);
+            let b = with_layout.bounds;
+            let (bx, by, bw) = (b.x as u32, b.y as u32, b.width as u32);
+            let top_with = with_surface.pixel(bx + bw / 2, by);
+            let top_without = without_surface.pixel(bx + bw / 2, by);
+            assert_eq!(
+                top_with, top_without,
+                "{border:?}: setting `title` must not change what's painted at the top edge"
+            );
+        }
+    }
+
+    // ── hover-driven tooltip, end to end through real pointer events ────
+
+    /// Drives [`crate::compose::HoverTooltipTracker`] through real
+    /// [`UiEvent::MouseMoved`] dispatch + [`crate::macos::testing::MacDriver::tick`]
+    /// — the same `dispatch_event`/`AppLogic::tick` path the live
+    /// `macos::run` runner uses for its `request_frame_in`-scheduled
+    /// repaint (see [`MacDriver::tick`]'s own doc for why the headless
+    /// driver needs this seam instead of a real `NSTimer`). Not a test of
+    /// `HoverTooltipTracker` itself (that lives in its own module) — this
+    /// proves the macOS dispatch + tick + tooltip paint wiring actually
+    /// shows and hides a tooltip in response to pointer movement.
+    mod hover_driven {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        use super::*;
+        use crate::compose::HoverTooltipTracker;
+        use crate::macos::testing::MacDriver;
+        use crate::runner::Reaction;
+        use crate::{AppLogic, ButtonMask, Point, UiEvent};
+
+        const DELAY_MS: u64 = 500;
+
+        /// Anchor rect the tooltip is shown for — matches both the
+        /// hover hit-test target and the tooltip's own bounds, so a
+        /// `MouseMoved` anywhere inside it hovers the one tracked item.
+        fn anchor() -> QRect {
+            QRect::new(10.0, 10.0, 60.0, 20.0)
+        }
+
+        /// Minimal [`AppLogic`] wiring a single-widget
+        /// [`HoverTooltipTracker`] to real pointer input: `handle` feeds
+        /// `MouseMoved`'s position through a plain [`QRect::contains`]
+        /// hit-test, `tick` advances the delay, `render` paints the
+        /// tooltip only while [`HoverTooltipTracker::visible_item`] is
+        /// `Some`. `clock_ms` is a caller-driven millisecond counter
+        /// (the tracker's own "headless-clock contract" — see its module
+        /// doc), not a wall clock, so the test controls elapsed time
+        /// exactly without sleeping.
+        struct HoverApp {
+            tracker: RefCell<HoverTooltipTracker<WidgetId>>,
+            clock_ms: Rc<Cell<u64>>,
+        }
+
+        impl AppLogic for HoverApp {
+            type AreaId = ();
+
+            fn render(&self, backend: &mut dyn Backend, _area: ()) {
+                if self.tracker.borrow().visible_item().is_some() {
+                    backend.draw_dyn(anchor(), &sample_tooltip(), &());
+                }
+            }
+
+            fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+                match event {
+                    UiEvent::MouseMoved { position, .. } => {
+                        let hovered = anchor().contains(position).then(|| WidgetId::new("w"));
+                        let now = self.clock_ms.get();
+                        let changed = self.tracker.borrow_mut().on_hover(hovered, now);
+                        if hovered.is_some() {
+                            backend.request_frame_in(std::time::Duration::from_millis(DELAY_MS));
+                        }
+                        if changed {
+                            Reaction::Redraw
+                        } else {
+                            Reaction::Continue
+                        }
+                    }
+                    _ => Reaction::Continue,
+                }
+            }
+
+            fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
+                let now = self.clock_ms.get();
+                if self.tracker.borrow_mut().tick(DELAY_MS, now) {
+                    Reaction::Redraw
+                } else {
+                    Reaction::Continue
+                }
+            }
+        }
+
+        fn hovering_move(driver: &mut MacDriver<HoverApp>, x: f32, y: f32) {
+            driver.dispatch(UiEvent::MouseMoved {
+                position: Point::new(x, y),
+                buttons: ButtonMask::default(),
+            });
+        }
+
+        #[test]
+        fn tooltip_appears_after_the_delay_and_hides_on_pointer_leave() {
+            let clock = Rc::new(Cell::new(0u64));
+            let app = HoverApp {
+                tracker: RefCell::new(HoverTooltipTracker::new()),
+                clock_ms: clock.clone(),
+            };
+            let mut driver = MacDriver::new(app, 100, 50);
+
+            // Pointer lands on the anchor — still pending, no tooltip yet.
+            hovering_move(&mut driver, 40.0, 20.0);
+            assert!(
+                !driver.screen_contains("Hover hint"),
+                "the tooltip must not show the instant the pointer lands"
+            );
+            // `HoverApp::handle` asked the real `MacBackend::request_frame_in`
+            // to schedule the redraw this delay needs — not just this test's
+            // hand-driven `clock`/`tick()` below. Without this, nothing here
+            // would fail if `request_frame_in` stopped being called at all.
+            assert_eq!(
+                driver.backend().frame_requests(),
+                vec![std::time::Duration::from_millis(DELAY_MS)],
+                "hovering the anchor must request a tick after the hover delay"
+            );
+
+            // The delay elapses with no further pointer movement — the
+            // `tick()` the real runner's `request_frame_in` timer would
+            // have fired now shows the tooltip.
+            clock.set(DELAY_MS);
+            driver.tick();
+            assert!(
+                driver.screen_contains("Hover hint"),
+                "the tooltip must show once the hover delay has elapsed"
+            );
+
+            // The pointer leaves the anchor entirely — the tooltip must
+            // disappear immediately, no further delay.
+            hovering_move(&mut driver, 90.0, 40.0);
+            assert!(
+                !driver.screen_contains("Hover hint"),
+                "the tooltip must hide as soon as the pointer leaves its anchor"
+            );
         }
     }
 }

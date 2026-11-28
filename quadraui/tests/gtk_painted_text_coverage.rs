@@ -10,12 +10,10 @@
 //!
 //! Not covered here, deliberately:
 //!
-//! * **`draw_terminal`** — the cell-grid rasteriser paints one Pango run
-//!   *per cell*, so routing it through the recorder would push thousands
-//!   of single-character entries into the map per frame. It needs the
-//!   cheaper row-coalescing path; see `src/gtk/painted_text.rs`.
-//! * **`draw_split` / `draw_split_tree` / `draw_scrollbar` /
-//!   `draw_drop_overlay`** — these paint no text at all (dividers,
+//! * **`Terminal`** — the cell-grid painter paints one Pango run *per
+//!   cell*, so a text needle spanning cells is never one recorded run. It
+//!   needs the cheaper row-coalescing path; see `src/gtk/painted_text.rs`.
+//! * **`Split` / `SplitTree` / `Scrollbar` / `DropOverlay`** — these paint no text at all (dividers,
 //!   tracks, tint rects), so there is nothing to record. The labels a
 //!   `Split` appears to have belong to whatever the app paints into
 //!   `first_bounds` / `second_bounds`.
@@ -28,11 +26,11 @@
 #![allow(dead_code)]
 
 use quadraui::gtk::testing::{driver_with_shell, GtkDriver};
+use quadraui::DrawsPrimitives;
 use quadraui::{
     compute_find_replace_hit_regions, AppLogic, Backend, CommandCenter, CompletionItem,
     CompletionItemMeasure, CompletionKind, Completions, FindReplacePanel, Reaction, Rect,
-    ResolvedPlacement, StyledText, Tooltip, TooltipBorder, TooltipChrome, TooltipLayout,
-    TooltipPlacement, UiEvent, WidgetId,
+    StyledText, Tooltip, TooltipBorder, TooltipChrome, TooltipPlacement, UiEvent, WidgetId,
 };
 
 #[path = "../examples/common/ai_transcript.rs"]
@@ -63,8 +61,6 @@ mod menu_bar_app;
 mod multi_tree;
 #[path = "../examples/common/palette_dual_mode_app.rs"]
 mod palette_dual_mode_app;
-#[path = "../examples/common/panel_app.rs"]
-mod panel_app;
 #[path = "../examples/common/shell_app.rs"]
 mod shell_app;
 #[path = "../examples/common/sidebar_panel_app.rs"]
@@ -122,19 +118,18 @@ fn shell_app_paints_locatable_chrome_and_tree_rows() {
     assert_locatable(
         &driver,
         &[
-            // AppShell paints the panel title + main-content label as
+            // ShellView paints the panel title + main-content label as
             // StatusBars — the one primitive that already recorded.
             ("draw_status_bar", "EXPLORER"),
             ("draw_status_bar", "Selected: nothing selected"),
-            // `draw_tree`: sidebar rows, including a collapsed-branch
+            // `TreeView`: sidebar rows, including a collapsed-branch
             // chevron row and a nested leaf.
-            ("draw_tree", "OPEN EDITORS"),
-            ("draw_tree", "backend.rs"),
-            ("draw_tree", "PROJECT"),
-            // `draw_activity_bar` paints icon glyphs (its labels are
-            // tooltips, which are never painted). Recorded through the
-            // rasteriser's `cr.translate(rect.x, rect.y)`, so this also
-            // pins the user→device coordinate conversion.
+            ("TreeView", "OPEN EDITORS"),
+            ("TreeView", "backend.rs"),
+            ("TreeView", "PROJECT"),
+            // The activity bar paints icon glyphs (its labels are
+            // tooltips, which are never painted), so this also pins the
+            // user→device coordinate conversion for its glyphs.
             //
             // `"G"` (source-control), not `ShellApp`'s first icon `"E"`:
             // `find_bounds` is a *substring* search over painted texts in
@@ -149,17 +144,16 @@ fn shell_app_paints_locatable_chrome_and_tree_rows() {
     );
 }
 
-/// The activity bar is painted under an active `cr.translate(...)` (see
-/// `GtkBackend::draw_activity_bar`), which is the one place a naive
-/// current-point read would record bar-local instead of surface
-/// coordinates. Its glyphs must land inside the bar's own column.
+/// The activity bar's glyphs are the place a naive current-point read
+/// would record bar-local instead of surface coordinates. Its glyphs must
+/// land inside the bar's own column.
 ///
 /// # Needle choice
 ///
 /// Both probes must be needles *no other* painted text in this fixture
 /// contains, because [`GtkDriver::find_bounds`] is a substring search over
-/// painted texts in paint order and `AppShell` paints the sidebar's
-/// `" EXPLORER "` panel-title status bar before `draw_activity_bar` runs.
+/// painted texts in paint order and `ShellView` paints the sidebar's
+/// `" EXPLORER "` panel-title status bar before the activity bar paints.
 /// `"G"` (source-control) and `"*"` (settings) are unique to the
 /// activity bar's own glyphs.
 #[test]
@@ -198,13 +192,13 @@ fn toolbar_app_paints_locatable_buttons_and_labels() {
     assert_locatable(
         &driver,
         &[
-            ("draw_toolbar", "Continue"),
-            ("draw_toolbar", "Pause"),
-            ("draw_toolbar", "Filter"),
+            ("draw_dyn(Toolbar)", "Continue"),
+            ("draw_dyn(Toolbar)", "Pause"),
+            ("draw_dyn(Toolbar)", "Filter"),
             // Disabled action: painted dimmed, still locatable.
-            ("draw_toolbar", "Debug"),
+            ("draw_dyn(Toolbar)", "Debug"),
             // `ToolbarButton::Label` (non-clickable state text).
-            ("draw_toolbar", "running"),
+            ("draw_dyn(Toolbar)", "running"),
         ],
     );
 }
@@ -220,8 +214,8 @@ fn full_chrome_demo_paints_locatable_menu_bar_and_command_line() {
     assert_locatable(
         &driver,
         &[
-            ("draw_menu_bar", "File"),
-            ("draw_menu_bar", "Help"),
+            ("draw_dyn(MenuBar)", "File"),
+            ("draw_dyn(MenuBar)", "Help"),
             ("draw_command_line", ":command-line-slot"),
             ("draw_status_bar", "Ln 1, Col 1"),
         ],
@@ -234,10 +228,10 @@ fn multi_tree_paints_locatable_section_headers_and_rows() {
     assert_locatable(
         &driver,
         &[
-            ("draw_multi_section_view", "VARIABLES"),
-            ("draw_multi_section_view", "WATCH"),
-            ("draw_multi_section_view", "CALL STACK"),
-            ("draw_tree", "frame0"),
+            ("MultiSectionView", "VARIABLES"),
+            ("MultiSectionView", "WATCH"),
+            ("MultiSectionView", "CALL STACK"),
+            ("TreeView", "frame0"),
             // The fourth section header ("BREAKPOINTS") is deliberately
             // absent: at this surface height the app paints it straddling
             // the bottom edge, so its recorded rect is legitimately
@@ -255,10 +249,10 @@ fn data_table_app_paints_locatable_header_body_and_footer_cells() {
     assert_locatable(
         &driver,
         &[
-            ("draw_data_table", "Restarts"),
-            ("draw_data_table", "nginx-7d9b8c66b-x2j4k"),
-            ("draw_data_table", "CrashLoopBackOff"),
-            ("draw_data_table", "20 pods"),
+            ("DataTable", "Restarts"),
+            ("DataTable", "nginx-7d9b8c66b-x2j4k"),
+            ("DataTable", "CrashLoopBackOff"),
+            ("DataTable", "20 pods"),
         ],
     );
 }
@@ -269,10 +263,10 @@ fn board_app_paints_locatable_columns_cards_and_hints() {
     assert_locatable(
         &driver,
         &[
-            ("draw_board", "Backlog"),
-            ("draw_board", "In Progress"),
-            ("draw_board", "Add dark-mode toggle"),
-            ("draw_board", "Waiting for design sign-off"),
+            ("BoardModel", "Backlog"),
+            ("BoardModel", "In Progress"),
+            ("BoardModel", "Add dark-mode toggle"),
+            ("BoardModel", "Waiting for design sign-off"),
         ],
     );
 }
@@ -283,9 +277,9 @@ fn diff_view_demo_paints_locatable_pane_labels_and_rows() {
     assert_locatable(
         &driver,
         &[
-            ("draw_diff_view", "original"),
-            ("draw_diff_view", "modified"),
-            ("draw_diff_view", "(a + b) as i64"),
+            ("DiffView", "original"),
+            ("DiffView", "modified"),
+            ("DiffView", "(a + b) as i64"),
         ],
     );
 }
@@ -301,8 +295,8 @@ fn editor_font_demo_paints_locatable_gutter_and_code_lines() {
     assert_locatable(
         &driver,
         &[
-            ("draw_editor", "The quick brown fox jumps over the lazy dog"),
-            ("draw_editor", "set_editor_font() painted this"),
+            ("editor", "The quick brown fox jumps over the lazy dog"),
+            ("editor", "set_editor_font() painted this"),
         ],
     );
 }
@@ -313,14 +307,14 @@ fn ai_transcript_paints_locatable_message_rows_and_input() {
     assert_locatable(
         &driver,
         &[
-            ("draw_message_list", "Connected."),
+            ("MessageList", "Connected."),
             ("draw_text_input", "Type a message…"),
         ],
     );
 }
 
 // `MarkdownDemo::render` paints exclusively through
-// `backend.draw_rich_text_popup` (there is no `draw_message_list` call
+// `backend.draw_rich_text_popup` (there is no `draw_primitive` call
 // anywhere in that file) — this doubles as the `draw_rich_text_popup`
 // coverage exemplar.
 #[test]
@@ -341,9 +335,9 @@ fn tab_group_demo_paints_locatable_tab_labels() {
     assert_locatable(
         &driver,
         &[
-            ("draw_tab_bar", "main.rs"),
-            ("draw_tab_bar", "lib.rs"),
-            ("draw_tab_bar", "Cargo.toml"),
+            ("draw_dyn(TabBar)", "main.rs"),
+            ("draw_dyn(TabBar)", "lib.rs"),
+            ("draw_dyn(TabBar)", "Cargo.toml"),
         ],
     );
 }
@@ -353,15 +347,15 @@ fn menu_bar_app_paints_locatable_context_menu_items() {
     let mut driver = GtkDriver::new(menu_bar_app::MenuBarApp::new(), W, H);
     let (fx, fy) = driver
         .find("File")
-        .expect("File label should be painted by draw_menu_bar");
+        .expect("File label should be painted by the menu bar");
     driver.click(fx, fy);
     assert_locatable(
         &driver,
         &[
-            ("draw_context_menu", "New File"),
-            ("draw_context_menu", "Open File"),
-            ("draw_context_menu", "Save"),
-            ("draw_context_menu", "Quit"),
+            ("draw_dyn(ContextMenu)", "New File"),
+            ("draw_dyn(ContextMenu)", "Open File"),
+            ("draw_dyn(ContextMenu)", "Save"),
+            ("draw_dyn(ContextMenu)", "Quit"),
         ],
     );
 }
@@ -382,11 +376,11 @@ fn chart_app_paints_locatable_axis_ticks_and_legend() {
     assert_locatable(
         &driver,
         &[
-            ("draw_chart", "CPU"),
-            ("draw_chart", "Memory"),
-            ("draw_chart", "Time (s)"),
-            ("draw_chart", "Usage"),
-            ("draw_chart", "100"),
+            ("Chart", "CPU"),
+            ("Chart", "Memory"),
+            ("Chart", "Time (s)"),
+            ("Chart", "Usage"),
+            ("Chart", "100"),
         ],
     );
 }
@@ -432,20 +426,14 @@ fn palette_dual_mode_paints_locatable_title_query_and_items() {
 }
 
 #[test]
-fn panel_app_paints_locatable_title_bar_and_actions() {
-    let driver = GtkDriver::new(panel_app::PanelApp::new(), W, H);
-    assert_locatable(&driver, &[("draw_sidebar_panel_interactive", "Demo Panel")]);
-}
-
-#[test]
 fn sidebar_panel_app_paints_locatable_toolbar_and_list_rows() {
     let driver = GtkDriver::new(sidebar_panel_app::SidebarPanelApp::new(), W, H);
     assert_locatable(
         &driver,
         &[
-            ("draw_sidebar_panel", "Filter (f)"),
-            ("draw_sidebar_panel", "Clear (c)"),
-            ("draw_list", "Review PR #257"),
+            ("draw_dyn(SidebarPanel)", "Filter (f)"),
+            ("draw_dyn(SidebarPanel)", "Clear (c)"),
+            ("draw_dyn(ListView)", "Review PR #257"),
         ],
     );
 }
@@ -468,22 +456,23 @@ fn indicators_app_paints_locatable_spinner_and_progress_labels() {
     let driver = GtkDriver::new(indicators_app::IndicatorsApp::new(), W, H);
     assert_locatable(
         &driver,
-        &[("draw_spinner", "Loading..."), ("draw_progress", "30%")],
+        &[
+            ("draw_dyn(Spinner)", "Loading..."),
+            ("draw_dyn(ProgressBar)", "30%"),
+        ],
     );
 }
 
 // ─── Overlays with no example-app call site (in-test fixtures) ─────────────
 //
-// `draw_tooltip` / `draw_command_center` / `draw_completions` /
-// `draw_find_replace` aren't reached by *any* example app's `AppLogic`
+// `draw_tooltip` / `CommandCenter` / `draw_completions` /
+// `FindReplacePanel` aren't reached by *any* example app's `AppLogic`
 // today — grepping `examples/common/*.rs` for `Tooltip`, `CommandCenter`,
 // `Completions`, and `FindReplacePanel` turns up zero constructions, so
 // there is no "through a real example app" fixture to route through yet.
 // These four mirror `gtk::testing::tests::StatusBarApp`'s pattern instead:
 // a minimal `AppLogic` that builds the primitive directly and hands it to
-// the backend, sourced from the equivalent fixtures already committed for
-// the macOS backend (`src/macos/{tooltip,command_center,completions,
-// find_replace}.rs`).
+// the backend.
 
 struct TooltipFixtureApp;
 
@@ -493,15 +482,8 @@ impl AppLogic for TooltipFixtureApp {
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let mut tooltip = Tooltip::new(WidgetId::new("tip"), "Hover hint");
         tooltip.placement = TooltipPlacement::Bottom;
-        let layout = TooltipLayout {
-            bounds: Rect::new(10.0, 10.0, 120.0, 24.0),
-            resolved_placement: ResolvedPlacement::Bottom,
-        };
-        backend.draw_tooltip_with_chrome(
-            &tooltip,
-            &layout,
-            &TooltipChrome::new(TooltipBorder::default()),
-        );
+        tooltip.chrome = TooltipChrome::new(TooltipBorder::default());
+        backend.draw_dyn(Rect::new(10.0, 10.0, 120.0, 24.0), &tooltip, &());
     }
 
     fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
@@ -521,11 +503,18 @@ impl AppLogic for CommandCenterFixtureApp {
     type AreaId = ();
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
-        let mut cc = CommandCenter::default();
-        cc.id = WidgetId::new("cc");
-        cc.back_enabled = true;
-        cc.search_label = "my-project".into();
-        backend.draw_command_center(Rect::new(0.0, 0.0, W as f32, 32.0), &cc);
+        let cc = CommandCenter {
+            id: WidgetId::new("cc"),
+            back_enabled: true,
+            search_label: "my-project".into(),
+            ..CommandCenter::default()
+        };
+        let _ = quadraui::DrawsPrimitives::draw_dyn(
+            backend,
+            Rect::new(0.0, 0.0, W as f32, 32.0),
+            &cc,
+            &(),
+        );
     }
 
     fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
@@ -536,7 +525,7 @@ impl AppLogic for CommandCenterFixtureApp {
 #[test]
 fn command_center_fixture_paints_locatable_search_label() {
     let driver = GtkDriver::new(CommandCenterFixtureApp, W, H);
-    assert_locatable(&driver, &[("draw_command_center", "my-project")]);
+    assert_locatable(&driver, &[("CommandCenter", "my-project")]);
 }
 
 struct CompletionsFixtureApp;
@@ -581,7 +570,7 @@ impl AppLogic for CompletionsFixtureApp {
             80.0,
             |_| CompletionItemMeasure::new(16.0),
         );
-        backend.draw_completions(&completions, &layout);
+        backend.draw_dyn(layout.bounds, &completions, &());
     }
 
     fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
@@ -610,6 +599,7 @@ impl AppLogic for FindReplaceFixtureApp {
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
         let (hit_regions, _input_width) = compute_find_replace_hit_regions(50, false, "", 2, 2);
         let panel = FindReplacePanel {
+            id: WidgetId::new("find_replace"),
             query: "needle".into(),
             replacement: String::new(),
             show_replace: false,
@@ -627,8 +617,10 @@ impl AppLogic for FindReplaceFixtureApp {
             replace_one_glyph: "R1".into(),
             replace_all_glyph: "R*".into(),
             hit_regions,
+            hidden_toggles: Vec::new(),
         };
-        backend.draw_find_replace(Rect::new(0.0, 0.0, W as f32, H as f32), &panel);
+        let rect = panel.anchored_rect(backend, Rect::new(0.0, 0.0, W as f32, H as f32));
+        let _ = backend.draw_dyn(rect, &panel, &());
     }
 
     fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
@@ -642,8 +634,8 @@ fn find_replace_fixture_paints_locatable_query_and_match_info() {
     assert_locatable(
         &driver,
         &[
-            ("draw_find_replace", "needle"),
-            ("draw_find_replace", "1 of 3"),
+            ("draw_dyn(FindReplacePanel)", "needle"),
+            ("draw_dyn(FindReplacePanel)", "1 of 3"),
         ],
     );
 }

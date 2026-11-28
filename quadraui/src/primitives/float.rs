@@ -3,15 +3,15 @@
 //! overlays/floats for Lua extensions" work needs so vimcode never has
 //! to build floats itself (the Platform-Neutrality Rule).
 //!
-//! A `Float` is pure chrome, the same contract as [`crate::Panel`]:
-//! this primitive paints a background fill and an optional border, and
-//! nothing else. The content a consumer actually wants inside a float
-//! — which-key-style key hints, flash-style jump labels, a
-//! treesitter-context-style sticky header, a floating terminal — is any
-//! other quadraui primitive, painted by the host into
-//! [`FloatLayout::content_bounds`] after [`crate::Backend::draw_float`]
-//! returns. `Float` doesn't own that content any more than `Panel`
-//! owns the tree/terminal/form a host draws into `PanelLayout::content_bounds`.
+//! A `Float` is pure chrome: this primitive paints a background fill
+//! and an optional border, and nothing else. The content a consumer
+//! actually wants inside a float — which-key-style key hints,
+//! flash-style jump labels, a treesitter-context-style sticky header, a
+//! floating terminal — is any other quadraui primitive, painted by the
+//! host into [`FloatLayout::content_bounds`] after
+//! [`crate::Backend::draw_float`] returns. `Float` doesn't own that
+//! content any more than [`crate::SidebarPanel`] owns the tree/terminal/
+//! form a host draws into `SidebarPanelLayout::content_bounds`.
 //!
 //! # Position: [`crate::layout::Anchor`]
 //!
@@ -42,7 +42,7 @@
 //! It is **not** enforced by this primitive — a `Float` is plain data, same as every
 //! other primitive here — it is carried through to
 //! [`crate::ModalStack`] via [`crate::ModalStack::push_with_focusable`] (push
-//! a non-focusable float with `push_with_focusable(id, bounds, Focusable::No)`
+//! a non-focusable float with `push_with_focusable(id, bounds, false)`
 //! instead of the focusable-by-default [`crate::ModalStack::push`]) and
 //! read back via [`crate::ModalStack::top_focusable`]: the topmost
 //! *focusable* entry, skipping any non-focusable float stacked above it
@@ -77,7 +77,16 @@
 //! background fill (`float.bg`, or the theme default) and, when
 //! `float.border` is set, a 1-unit border stroke — nothing else. No
 //! text, no sub-widgets. The host paints its own content into
-//! `layout.content_bounds` afterwards, same as `Panel`.
+//! `layout.content_bounds` afterwards, same as [`crate::SidebarPanel`].
+//!
+//! Setting [`Float::transparent`] skips the background fill entirely —
+//! a pure border-only overlay through which whatever is already
+//! painted underneath shows. On TUI this falls out for free: every
+//! backend paints floats directly onto the shared cell buffer in
+//! z-order, so not overwriting a cell leaves the layer below it
+//! exactly as the host last drew it. On a pixel surface (GTK/macOS/
+//! Win) skipping `surface_fill_rect` leaves the surface's existing
+//! contents in place for the same reason.
 
 use crate::event::{Point, Rect};
 use crate::layout::{Anchor, ResolvedSide, Side};
@@ -100,6 +109,7 @@ use serde::{Deserialize, Serialize};
 /// assert_eq!(layout.hit_test(Point::new(15.0, 12.0)), FloatHit::Body);
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Float {
     pub id: WidgetId,
@@ -121,9 +131,21 @@ pub struct Float {
     /// `false`.
     #[serde(default = "default_border")]
     pub border: bool,
-    /// Background colour override. `None` = theme default.
+    /// Background colour override. `None` = theme default. Ignored
+    /// when [`Float::transparent`] is `true` — there is no fill to
+    /// colour.
     #[serde(default)]
     pub bg: Option<Color>,
+    /// Skip the background fill entirely, leaving a border-only (when
+    /// `border` is set) overlay through which whatever is already
+    /// painted underneath shows. `false` by default, matching
+    /// [`Float::new`] — most floats (menus, popups, panels) want an
+    /// opaque surface; a sticky header or inline hint banner that must
+    /// not obscure the content behind it sets this to `true`. Takes
+    /// priority over [`Float::bg`]: a transparent float paints no
+    /// fill regardless of what `bg` is set to.
+    #[serde(default)]
+    pub transparent: bool,
 }
 
 fn default_border() -> bool {
@@ -136,12 +158,12 @@ fn default_focusable() -> bool {
 
 impl Float {
     /// A focusable-by-default float with a border, at `anchor`, no
-    /// colour override — the common case for an interactive popup.
-    /// Builder-free convenience matching `Tooltip::new`'s shape; set
-    /// `focusable`/`border`/`bg` directly afterwards (every field is
-    /// `pub`) rather than via a `with_*` chain — see
-    /// `docs/PRIMITIVE_RULES.md`'s rule-8 history of why this crate
-    /// stopped adding those.
+    /// colour override, opaque background — the common case for an
+    /// interactive popup. Builder-free convenience matching
+    /// `Tooltip::new`'s shape; set `focusable`/`border`/`bg`/
+    /// `transparent` directly afterwards (every field is `pub`) rather
+    /// than via a `with_*` chain — see `docs/PRIMITIVE_RULES.md`'s
+    /// rule-8 history of why this crate stopped adding those.
     pub fn new(id: WidgetId, anchor: Anchor) -> Self {
         Self {
             id,
@@ -149,6 +171,7 @@ impl Float {
             focusable: true,
             border: true,
             bg: None,
+            transparent: false,
         }
     }
 }
@@ -230,6 +253,12 @@ impl Float {
             .anchor
             .resolve((measure.width, measure.height), viewport);
         let bounds = Rect::new(origin.x, origin.y, measure.width, measure.height);
+        self.layout_at(bounds, resolved_side)
+    }
+
+    /// The layout of a float whose box is already placed at `bounds`:
+    /// `content_bounds` is `bounds` inset by the border, when there is one.
+    fn layout_at(&self, bounds: Rect, resolved_side: ResolvedSide) -> FloatLayout {
         let inset = if self.border { BORDER_INSET } else { 0.0 };
         let content_bounds = Rect::new(
             bounds.x + inset,
@@ -255,11 +284,187 @@ impl FloatLayout {
     }
 }
 
+// ── Widget contract: `Primitive` + `Interactive` ───────────────────────────
+//
+// `Float` reaches the frame type-erased as `Surface::Widget`. Its size is a
+// `layout()` argument rather than a descriptor field, so `Primitive::layout`
+// takes the rect the host already resolved through [`Float::layout`] as the
+// float's final box. A float paints chrome only and reacts to no input
+// itself — focus routing for a focusable float goes through
+// [`crate::ModalStack`], and the content inside it is another widget — so
+// it is `non_interactive!`.
+
+impl crate::a11y::A11yPrimitive for Float {
+    /// A generic group: the float is a container, and the content the host
+    /// paints inside it carries its own semantics.
+    fn a11y_info(&self) -> crate::a11y::A11yInfo {
+        crate::a11y::A11yInfo::new()
+            .with_role(crate::a11y::A11yRole::Group)
+            .with_label("Floating panel")
+    }
+}
+
+/// The [`ResolvedSide`] a preference names when no viewport flip applied —
+/// what a layout built from an already-placed rect reports.
+fn unflipped(side: Side) -> ResolvedSide {
+    match side {
+        Side::Top => ResolvedSide::Top,
+        Side::Bottom => ResolvedSide::Bottom,
+        Side::Left => ResolvedSide::Left,
+        Side::Right => ResolvedSide::Right,
+        Side::AtPoint => ResolvedSide::AtPoint,
+    }
+}
+
+impl crate::primitive::Primitive for Float {
+    type Layout = FloatLayout;
+    type Event = FloatHit;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::Float(self.clone())
+    }
+
+    /// `rect` is the float's final box — the `bounds` a host got from
+    /// [`Float::layout`] — reported with the anchor's preferred side as
+    /// the resolved one.
+    fn layout(&self, _ctx: &crate::primitive::LayoutCtx, rect: Rect) -> FloatLayout {
+        self.layout_at(rect, unflipped(self.anchor.preferred))
+    }
+
+    fn paint(
+        &self,
+        layout: &FloatLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            native_surface_paint::paint(self, layout, surface, theme);
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, theme);
+        }
+    }
+
+    /// [`cell_paint::paint`] over `buf`, reached through
+    /// [`crate::tui::draw_float`] because the `Buffer` → `CellSurface`
+    /// adapter is private to `crate::tui`.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &FloatLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        cell_paint::paint(self, layout, cells, theme);
+    }
+}
+
+crate::non_interactive!(Float);
+
+/// The cell-grid painter for [`Float`], written against
+/// [`crate::CellSurface`]: a filled background box and — when
+/// `float.border` is set — a square-corner border (`┌─┐`/`│`/`└─┘`).
+/// Content is the host's, painted into `layout.content_bounds`.
+///
+/// `float.transparent` skips the fill and paints the border glyphs over
+/// each cell's existing background, so the layer below shows through.
+#[cfg(feature = "tui")]
+pub(crate) mod cell_paint {
+    use super::{Float, FloatLayout};
+    use crate::cell_surface::{CellStyle, CellSurface};
+    use crate::theme::Theme;
+
+    /// Paint `float`'s chrome at `layout.bounds`, rounded to whole cells.
+    pub(crate) fn paint(
+        float: &Float,
+        layout: &FloatLayout,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+    ) {
+        let x = layout.bounds.x.round() as u16;
+        let y = layout.bounds.y.round() as u16;
+        let w = layout.bounds.width.round() as u16;
+        let h = layout.bounds.height.round() as u16;
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        let bg = float.bg.unwrap_or(theme.surface_bg);
+        if !float.transparent {
+            surface.fill(
+                layout.bounds,
+                CellStyle {
+                    fg: Some(bg),
+                    bg: Some(bg),
+                    ..CellStyle::default()
+                },
+            );
+        }
+
+        if !float.border {
+            return;
+        }
+        if w < 2 || h < 2 {
+            // Too small for a full box — leave the flat fill in place
+            // rather than a border that would overwrite all of it.
+            return;
+        }
+
+        // Per cell rather than `CellSurface::draw_border`, which takes one
+        // style for the whole border: a transparent float's border keeps
+        // each underlying cell's own background.
+        let put = |surface: &mut dyn CellSurface, cx: u16, cy: u16, ch: char| {
+            let cell_bg = if float.transparent {
+                surface.get(cx, cy).and_then(|(_, style)| style.bg)
+            } else {
+                Some(bg)
+            };
+            let style = CellStyle {
+                fg: Some(theme.border_fg),
+                bg: cell_bg,
+                ..CellStyle::default()
+            };
+            surface.put_char(cx, cy, ch, style);
+        };
+        let (right, bottom) = (x + w - 1, y + h - 1);
+        for cx in x..=right {
+            let (top_ch, bottom_ch) = if cx == x {
+                ('┌', '└')
+            } else if cx == right {
+                ('┐', '┘')
+            } else {
+                ('─', '─')
+            };
+            put(surface, cx, y, top_ch);
+            put(surface, cx, bottom, bottom_ch);
+        }
+        for cy in (y + 1)..bottom {
+            put(surface, x, cy, '│');
+            put(surface, right, cy, '│');
+        }
+    }
+}
+
 // ── PaintSurface shared chrome paint (mirrors `primitives::panel` /
 // `primitives::canvas` — GTK/macOS/Win share one implementation with
-// zero backend-specific policy; TUI has its own cell-based rasteriser
-// in `tui::float` because it has no pixel surface to route through
-// `PaintSurface`) ──────────────────────────────────────────────────────
+// zero backend-specific policy; TUI paints through `cell_paint` above
+// because it has no pixel surface to route through `PaintSurface`) ─────
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -274,7 +479,9 @@ pub(crate) mod native_surface_paint {
     /// Paint a [`Float`]'s chrome (background fill + optional border
     /// stroke) at `layout.bounds`. Content is NOT painted — the host
     /// draws into `layout.content_bounds`, same contract as
-    /// `Backend::draw_panel`.
+    /// [`crate::SidebarPanel`]'s own paint. Skips the fill entirely when
+    /// `float.transparent` is set, leaving whatever the surface
+    /// already holds in place underneath the border.
     pub(crate) fn paint(
         float: &Float,
         layout: &FloatLayout,
@@ -285,8 +492,10 @@ pub(crate) mod native_surface_paint {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return;
         }
-        let bg = float.bg.unwrap_or(theme.surface_bg);
-        surface.surface_fill_rect(bounds, bg);
+        if !float.transparent {
+            let bg = float.bg.unwrap_or(theme.surface_bg);
+            surface.surface_fill_rect(bounds, bg);
+        }
         if float.border {
             surface.surface_stroke_rect(bounds, theme.border_fg, 1.0);
         }
@@ -412,6 +621,38 @@ pub(crate) mod native_surface_paint {
             paint(&f, &layout, &mut surface, &theme);
             assert_eq!(surface.fills[0].1, Color::rgb(1, 2, 3));
         }
+
+        #[test]
+        fn paint_skips_fill_but_keeps_border_when_transparent() {
+            let mut f = float(true);
+            f.transparent = true;
+            f.bg = Some(Color::rgb(1, 2, 3)); // ignored — transparent wins.
+            let layout = f.layout(
+                Rect::new(0.0, 0.0, 200.0, 100.0),
+                FloatMeasure::new(20.0, 10.0),
+            );
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            paint(&f, &layout, &mut surface, &theme);
+            assert!(surface.fills.is_empty());
+            assert_eq!(surface.strokes.len(), 1);
+            assert_eq!(surface.strokes[0].0, layout.bounds);
+        }
+
+        #[test]
+        fn paint_skips_fill_and_border_when_transparent_and_borderless() {
+            let mut f = float(false);
+            f.transparent = true;
+            let layout = f.layout(
+                Rect::new(0.0, 0.0, 200.0, 100.0),
+                FloatMeasure::new(20.0, 10.0),
+            );
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            paint(&f, &layout, &mut surface, &theme);
+            assert!(surface.fills.is_empty());
+            assert!(surface.strokes.is_empty());
+        }
     }
 }
 
@@ -486,6 +727,7 @@ mod tests {
         assert!(f.focusable);
         assert!(f.border);
         assert!(f.bg.is_none());
+        assert!(!f.transparent);
     }
 
     #[test]
@@ -494,13 +736,14 @@ mod tests {
         let mut f = Float::new(WidgetId::new("hint"), anchor);
         f.focusable = false;
         f.bg = Some(Color::rgb(10, 20, 30));
+        f.transparent = true;
         let json = serde_json::to_string(&f).unwrap();
         let back: Float = serde_json::from_str(&json).unwrap();
         assert_eq!(f, back);
     }
 
     #[test]
-    fn serde_defaults_focusable_true_and_border_true_when_omitted() {
+    fn serde_defaults_focusable_true_border_true_and_transparent_false_when_omitted() {
         // Backward/forward-compat: a serialised float that predates a
         // field addition (or a hand-written JSON descriptor from a Lua
         // extension that only sets `id`/`anchor`) must still deserialise,
@@ -511,6 +754,7 @@ mod tests {
         assert!(f.focusable);
         assert!(f.border);
         assert!(f.bg.is_none());
+        assert!(!f.transparent);
     }
 
     #[test]
@@ -519,5 +763,220 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let back: FloatMeasure = serde_json::from_str(&json).unwrap();
         assert_eq!(m, back);
+    }
+
+    // ── Widget contract (`Primitive` + `Interactive`) ─────────────────
+
+    fn ctx() -> crate::primitive::LayoutCtx<'static> {
+        crate::primitive::LayoutCtx::new(1.0, 1.0, false)
+    }
+
+    /// `Primitive::layout` keeps the host-placed rect as the box, insets
+    /// the content by the border, and reports the anchor's preferred side.
+    #[test]
+    fn primitive_layout_takes_the_rect_as_the_box() {
+        use crate::primitive::Primitive;
+        let anchor = Anchor::new(Rect::new(0.0, 0.0, 1.0, 1.0), Side::Right);
+        let f = Float::new(WidgetId::new("f"), anchor);
+        let rect = Rect::new(4.0, 2.0, 10.0, 6.0);
+        let layout = Primitive::layout(&f, &ctx(), rect);
+        assert_eq!(layout.bounds, rect);
+        assert_eq!(layout.content_bounds, Rect::new(5.0, 3.0, 8.0, 4.0));
+        assert_eq!(layout.resolved_side, ResolvedSide::Right);
+        assert_eq!(Primitive::id(&f), Some(&f.id));
+    }
+
+    /// Fed the bounds `Float::layout` resolved, `Primitive::layout`
+    /// reproduces that layout whenever the preferred side was kept.
+    #[test]
+    fn primitive_layout_reproduces_an_unflipped_float_layout() {
+        use crate::primitive::Primitive;
+        let anchor = Anchor::new(Rect::new(40.0, 10.0, 10.0, 2.0), Side::Bottom).with_margin(1.0);
+        let mut f = Float::new(WidgetId::new("f"), anchor);
+        f.border = false;
+        let resolved = f.layout(viewport(), FloatMeasure::new(20.0, 5.0));
+        assert_eq!(Primitive::layout(&f, &ctx(), resolved.bounds), resolved);
+    }
+
+    /// A float takes no focus of its own: keyboard routing to a focusable
+    /// float goes through `ModalStack`, not the widget.
+    #[test]
+    fn float_is_non_interactive() {
+        use crate::interactive::{FocusSpec, Interactive};
+        let f = Float::default();
+        assert_eq!(Interactive::focus(&f), FocusSpec::None);
+    }
+
+    /// The a11y info matches the generic "Floating panel" group the
+    /// accessibility tree already reports for a float.
+    #[test]
+    fn a11y_info_is_a_floating_panel_group() {
+        use crate::a11y::{A11yInfo, A11yPrimitive, A11yRole};
+        assert_eq!(
+            Float::default().a11y_info(),
+            A11yInfo::new()
+                .with_role(A11yRole::Group)
+                .with_label("Floating panel")
+        );
+    }
+
+    #[test]
+    fn primitive_capture_is_the_float_content() {
+        use crate::primitive::Primitive;
+        let f = Float::default();
+        match Primitive::capture(&f) {
+            crate::frame::OwnedContent::Float(captured) => assert_eq!(captured, f),
+            other => panic!("expected OwnedContent::Float, got {other:?}"),
+        }
+    }
+
+    // ── Cell-path paint (`cell_paint::paint`) ───────────────────────────
+
+    #[cfg(feature = "tui")]
+    mod cells {
+        use super::super::cell_test_paint::draw_float;
+        use super::*;
+        use crate::event::Point;
+        use crate::theme::Theme;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect as RRect;
+
+        fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+            buf.cell((x, y)).unwrap().symbol().chars().next().unwrap()
+        }
+
+        fn theme() -> Theme {
+            Theme::default()
+        }
+
+        #[test]
+        fn draws_bordered_box_at_resolved_bounds() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 40, 20));
+            let anchor = Anchor::new(Rect::new(5.0, 5.0, 4.0, 1.0), Side::Bottom);
+            let float = Float::new(WidgetId::new("f"), anchor);
+            let viewport = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let layout = float.layout(viewport, FloatMeasure::new(10.0, 4.0));
+            draw_float(&mut buf, &float, &layout, &theme());
+
+            let x = layout.bounds.x.round() as u16;
+            let y = layout.bounds.y.round() as u16;
+            let w = layout.bounds.width.round() as u16;
+            let h = layout.bounds.height.round() as u16;
+            assert_eq!(cell_char(&buf, x, y), '┌');
+            assert_eq!(cell_char(&buf, x + w - 1, y), '┐');
+            assert_eq!(cell_char(&buf, x, y + h - 1), '└');
+            assert_eq!(cell_char(&buf, x + w - 1, y + h - 1), '┘');
+            assert_eq!(cell_char(&buf, x, y + 1), '│');
+        }
+
+        #[test]
+        fn borderless_float_paints_flat_fill_with_no_box_glyphs() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 40, 20));
+            let anchor = Anchor::new(Rect::new(5.0, 5.0, 4.0, 1.0), Side::Bottom);
+            let mut float = Float::new(WidgetId::new("f"), anchor);
+            float.border = false;
+            let viewport = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let layout = float.layout(viewport, FloatMeasure::new(10.0, 4.0));
+            draw_float(&mut buf, &float, &layout, &theme());
+
+            let x = layout.bounds.x.round() as u16;
+            let y = layout.bounds.y.round() as u16;
+            assert_eq!(cell_char(&buf, x, y), ' ');
+        }
+
+        /// Paint/click round-trip (`docs/PRIMITIVE_RULES.md` rule 4): find
+        /// the painted top-left border glyph, hit-test that exact cell
+        /// against `layout.hit_test`, and assert both agree the box starts
+        /// there.
+        #[test]
+        fn paint_and_hit_test_agree_on_the_box_bounds() {
+            let mut buf = Buffer::empty(RRect::new(0, 0, 40, 20));
+            let anchor = Anchor::new(Rect::new(5.0, 5.0, 4.0, 1.0), Side::Bottom);
+            let float = Float::new(WidgetId::new("f"), anchor);
+            let viewport = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let layout = float.layout(viewport, FloatMeasure::new(10.0, 4.0));
+            draw_float(&mut buf, &float, &layout, &theme());
+
+            // Find the painted top-left corner glyph by scanning the buffer —
+            // not by re-deriving it from `layout` (that would just check
+            // layout against itself).
+            let mut found: Option<(u16, u16)> = None;
+            for row in 0..20u16 {
+                for col in 0..40u16 {
+                    if cell_char(&buf, col, row) == '┌' {
+                        found = Some((col, row));
+                    }
+                }
+            }
+            let (fx, fy) = found.expect("top-left border glyph must have painted");
+
+            let p = Point::new(fx as f32, fy as f32);
+            assert_eq!(
+                layout.hit_test(p),
+                crate::primitives::float::FloatHit::Body,
+                "the painted top-left cell must hit-test as inside the float"
+            );
+            // One cell outside (up-left) must miss.
+            let outside = Point::new(fx as f32 - 1.0, fy as f32 - 1.0);
+            assert_eq!(
+                layout.hit_test(outside),
+                crate::primitives::float::FloatHit::Outside
+            );
+        }
+
+        /// `Primitive::paint_cells` paints exactly what the TUI entry
+        /// point paints.
+        #[test]
+        fn primitive_paint_cells_matches_draw_float() {
+            use crate::primitive::{LayoutCtx, Primitive};
+            let anchor = Anchor::new(Rect::new(5.0, 5.0, 4.0, 1.0), Side::Bottom);
+            let float = Float::new(WidgetId::new("f"), anchor);
+            let layout = float.layout(
+                Rect::new(0.0, 0.0, 40.0, 20.0),
+                FloatMeasure::new(10.0, 4.0),
+            );
+            let ctx = LayoutCtx::new(1.0, 1.0, false);
+            let via_layout = Primitive::layout(&float, &ctx, layout.bounds);
+            assert_eq!(via_layout, layout);
+
+            let mut via_primitive = Buffer::empty(RRect::new(0, 0, 40, 20));
+            Primitive::paint_cells(
+                &float,
+                &via_layout,
+                &mut crate::tui::BufferCellSurface::new(&mut via_primitive),
+                &crate::PaintEnv::new(&theme(), &crate::Style::default()),
+            );
+            let mut direct = Buffer::empty(RRect::new(0, 0, 40, 20));
+            draw_float(&mut direct, &float, &layout, &theme());
+            assert_eq!(via_primitive, direct);
+        }
+    }
+}
+
+/// Cell-painting entry points used by this module's own `#[cfg(test)]`
+/// rasteriser tests: they build the `Buffer` -> [`crate::CellSurface`]
+/// adapter (private to `crate::tui`) the same way
+/// [`crate::primitive::Primitive::paint_cells`] does, so a test can
+/// paint into a bare ratatui buffer without a backend.
+#[cfg(all(test, feature = "tui"))]
+mod cell_test_paint {
+    use super::*;
+    use crate::theme::Theme;
+    use ratatui::buffer::Buffer;
+
+    fn surface<'a>(
+        buf: &'a mut Buffer,
+        sink: &'a mut Option<(u16, u16, crate::cell_surface::CursorShape)>,
+    ) -> impl crate::CellSurface + 'a {
+        crate::tui::cell_surface::TuiCellSurface::over(
+            buf,
+            crate::backend::ColorDepth::TrueColor,
+            sink,
+        )
+    }
+
+    pub fn draw_float(buf: &mut Buffer, float: &Float, layout: &FloatLayout, theme: &Theme) {
+        let mut sink = None;
+        cell_paint::paint(float, layout, &mut surface(buf, &mut sink), theme);
     }
 }

@@ -28,6 +28,14 @@
 //! otherwise leave closed — so the capture shows the same opened state a
 //! person clicking through the gallery would see, not just the idle tab.
 //!
+//! Whenever that demo/variant's [`crate::Demo::hover_action`] also
+//! returns `Some`, every backend takes a *second* screenshot: the same
+//! `capture_action`-opened state, plus that hover input replayed on top,
+//! written to a `"__hover"`-suffixed file and manifested under a
+//! `"<variant> (hover)"` row. This proves a widget's hover/selection
+//! affordance actually repaints something — not just that the overlay
+//! opened.
+//!
 //! ## Per-backend story
 //!
 //! - **TUI**: drives the real [`GalleryApp`] through
@@ -93,7 +101,7 @@ use crate::registry::registry;
     all(feature = "win", target_os = "windows")
 ))]
 use crate::{
-    app::{demo_zone_id, group_panel_id, GROUPS},
+    app::{demo_zone_id, group_panel_id, variant_zone_id, GROUPS},
     GalleryApp,
 };
 
@@ -276,7 +284,7 @@ fn push_status(
 ) {
     for demo in registry() {
         let group = demo.group().to_string();
-        for variant in demo.variants() {
+        for (variant_idx, variant) in demo.variants().iter().enumerate() {
             manifest.push(ManifestEntry {
                 demo: demo.name().to_string(),
                 group: group.clone(),
@@ -287,6 +295,25 @@ fn push_status(
                 status: Some(status.to_string()),
                 note: Some(why.to_string()),
             });
+            // Keep the manifest's row shape the same across backends:
+            // a backend that *can* capture this demo/variant writes a
+            // second "(hover)" row (see `capture_tui_over` and its GTK/
+            // macOS/Windows siblings) whenever `Demo::hover_action`
+            // returns `Some`, so a backend that can't capture at all
+            // gets the matching `unsupported` placeholder for that same
+            // row instead of silently omitting it.
+            if demo.hover_action(variant_idx).is_some() {
+                manifest.push(ManifestEntry {
+                    demo: demo.name().to_string(),
+                    group: group.clone(),
+                    variant: format!("{variant} (hover)"),
+                    backend: backend.to_string(),
+                    theme: theme.label().to_string(),
+                    path: None,
+                    status: Some(status.to_string()),
+                    note: Some(why.to_string()),
+                });
+            }
         }
     }
 }
@@ -345,6 +372,25 @@ fn group_index_of(demo: &dyn crate::Demo) -> usize {
         })
 }
 
+/// Which registry row `capture_*_actions` (one per backend) should
+/// select before replaying its `actions`: the activity-bar group,
+/// sidebar demo, and (if there's more than one) variant-picker column —
+/// everything [`click_group_zone`]/[`click_demo_zone`]/[`click_variant_zone`]
+/// need, bundled into one value so those functions stay under
+/// clippy's argument-count limit.
+#[cfg(any(
+    feature = "tui",
+    all(feature = "macos", target_os = "macos"),
+    feature = "gtk",
+    all(feature = "win", target_os = "windows")
+))]
+struct DemoSelection {
+    group_idx: usize,
+    demo_idx: usize,
+    variant_idx: usize,
+    variants_len: usize,
+}
+
 // ── TUI capture ──────────────────────────────────────────────────────
 
 #[cfg(feature = "tui")]
@@ -373,9 +419,6 @@ fn capture_tui_over(
     theme: CaptureTheme,
     manifest: &mut Vec<ManifestEntry>,
 ) -> io::Result<()> {
-    use quadraui::testing::{Anchor, ConformanceDriver};
-    use quadraui::tui::testing::driver_with_shell;
-
     for (demo_idx, demo) in demos_fn().into_iter().enumerate() {
         let group = demo.group().to_string();
         let group_idx = group_index_of(demo.as_ref());
@@ -389,31 +432,15 @@ fn capture_tui_over(
             );
             let dest = dir.join(&filename);
             let capture_action = demo.capture_action(variant_idx);
+            let selection = DemoSelection {
+                group_idx,
+                demo_idx,
+                variant_idx,
+                variants_len: variants.len(),
+            };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut driver = driver_with_shell(
-                    GalleryApp::from_demos(demos_fn()).with_theme(theme.theme()),
-                    GalleryApp::config(),
-                    TUI_CAPTURE_WIDTH,
-                    TUI_CAPTURE_HEIGHT,
-                );
-                // Group 0 is already active on a freshly built `GalleryApp`
-                // (`GalleryApp::from_demos` defaults `active_group` to 0),
-                // so clicking its own activity-bar icon here would toggle
-                // it hidden instead of selecting it.
-                if group_idx != 0 {
-                    click_group_zone(&mut driver, group_idx);
-                }
-                // By zone, not by `demo.name()`'s painted text — two demos
-                // in the same group can have names where one is a literal
-                // substring of the other (see `click_demo_zone`'s doc).
-                click_demo_zone(&mut driver, demo_idx);
-                if variants.len() > 1 {
-                    driver.click_text_at(variant, Anchor::Center);
-                }
-                apply_capture_action_tui(&mut driver, capture_action);
-                write_tui_svg(&driver, TUI_CAPTURE_WIDTH, TUI_CAPTURE_HEIGHT, &dest)
+                capture_tui_actions(demos_fn, theme, &selection, &[capture_action], &dest)
             }));
-
             manifest.push(capture_outcome_entry(
                 demo.name(),
                 &group,
@@ -423,9 +450,82 @@ fn capture_tui_over(
                 filename,
                 outcome,
             ));
+
+            if let Some(hover_action) = demo.hover_action(variant_idx) {
+                let hover_variant = format!("{variant} (hover)");
+                let hover_filename = format!(
+                    "tui__{}__{}__{}__hover.svg",
+                    slug(&group),
+                    slug(demo.name()),
+                    slug(variant)
+                );
+                let hover_dest = dir.join(&hover_filename);
+                let hover_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture_tui_actions(
+                        demos_fn,
+                        theme,
+                        &selection,
+                        &[capture_action, hover_action],
+                        &hover_dest,
+                    )
+                }));
+                manifest.push(capture_outcome_entry(
+                    demo.name(),
+                    &group,
+                    &hover_variant,
+                    "tui",
+                    theme,
+                    hover_filename,
+                    hover_outcome,
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Build a fresh driver, select `demo_idx`'s `variant` (by zone, see
+/// [`click_demo_zone`]'s doc), replay every [`crate::CaptureAction`] in
+/// `actions` in order, and write the resulting screen to `dest`. The one
+/// body [`capture_tui_over`]'s base capture (one action) and its sibling
+/// hover capture (that same action, then [`crate::Demo::hover_action`]'s)
+/// share, so hovering is always applied on top of the exact state the
+/// base capture already reached — never a freshly reopened menu that
+/// might land hover state differently.
+#[cfg(feature = "tui")]
+fn capture_tui_actions(
+    demos_fn: fn() -> Vec<Box<dyn crate::Demo>>,
+    theme: CaptureTheme,
+    selection: &DemoSelection,
+    actions: &[crate::CaptureAction],
+    dest: &Path,
+) -> io::Result<()> {
+    use quadraui::tui::testing::driver_with_shell;
+
+    let mut driver = driver_with_shell(
+        GalleryApp::from_demos(demos_fn()).with_theme(theme.theme()),
+        GalleryApp::config(),
+        TUI_CAPTURE_WIDTH,
+        TUI_CAPTURE_HEIGHT,
+    );
+    // Group 0 is already active on a freshly built `GalleryApp`
+    // (`GalleryApp::from_demos` defaults `active_group` to 0), so
+    // clicking its own activity-bar icon here would toggle it hidden
+    // instead of selecting it.
+    if selection.group_idx != 0 {
+        click_group_zone(&mut driver, selection.group_idx);
+    }
+    // By zone, not by `demo.name()`'s painted text — two demos in the
+    // same group can have names where one is a literal substring of the
+    // other (see `click_demo_zone`'s doc).
+    click_demo_zone(&mut driver, selection.demo_idx);
+    if selection.variants_len > 1 {
+        click_variant_zone(&mut driver, selection.variant_idx);
+    }
+    for &action in actions {
+        apply_capture_action_tui(&mut driver, action);
+    }
+    write_tui_svg(&driver, TUI_CAPTURE_WIDTH, TUI_CAPTURE_HEIGHT, dest)
 }
 
 /// Replay `action` (see [`crate::CaptureAction`]) against `driver`,
@@ -482,6 +582,12 @@ fn apply_capture_action_tui<A: quadraui::AppLogic>(
                 y,
                 quadraui::Modifiers::default(),
             ));
+        }
+        CaptureAction::HoverText(text) => {
+            let (x, y) = driver
+                .find(text)
+                .unwrap_or_else(|| panic!("TuiDriver: {text:?} not painted"));
+            driver.dispatch(quadraui::mouse_moved(x, y, quadraui::ButtonMask::default()));
         }
     }
 }
@@ -592,13 +698,10 @@ where
 /// registered zone for [`demo_zone_id`] — a sibling of [`click_group_zone`],
 /// clicking by zone id rather than by the demo's painted name text. Two
 /// demos in the same group can have names where one is a literal substring
-/// of the other (e.g. "Panel" and "Bottom Panel"); the shared
-/// `find`/`find_bounds` text search every `ConformanceDriver` uses is a
-/// first-match substring search, so clicking by name text can silently
-/// select the wrong demo's row when its name collides with an
-/// earlier-registered one — the production `BottomPanelDemo`/`PanelDemo`
-/// pair, registered in that order, is exactly this collision
-/// (`"Panel"` matches inside `"Bottom Panel"`'s own row first).
+/// of the other; the shared `find`/`find_bounds` text search every
+/// `ConformanceDriver` uses is a first-match substring search, so clicking
+/// by name text can silently select the wrong demo's row when its name
+/// collides with an earlier-registered one.
 ///
 /// `GalleryApp::render_content` registers this zone on every backend
 /// (via `Backend::register_zone`, since a `ListView` row carries no
@@ -622,6 +725,34 @@ where
         .iter()
         .find(|z| z.id == id)
         .unwrap_or_else(|| panic!("no registered zone for demo {index}"))
+        .bounds;
+    driver.click(zone.x + zone.width / 2.0, zone.y + zone.height / 2.0);
+}
+
+/// Click the variant-picker column for `index` at its real painted
+/// bounds, resolved from [`quadraui::testing::ConformanceDriver::inventory`]'s
+/// registered zone for [`variant_zone_id`] — a sibling of
+/// [`click_demo_zone`]. The picker splits its row into equal-width
+/// columns, so a long variant name is ellipsised at narrow capture
+/// widths and under fallback fonts; selecting by the column's zone keeps
+/// every variant reachable regardless of how much of its name is painted.
+#[cfg(any(
+    feature = "tui",
+    all(feature = "macos", target_os = "macos"),
+    feature = "gtk",
+    all(feature = "win", target_os = "windows")
+))]
+fn click_variant_zone<D>(driver: &mut D, index: usize)
+where
+    D: quadraui::testing::ConformanceDriver + quadraui::testing::DriverInput,
+{
+    let id = variant_zone_id(index);
+    let zone = driver
+        .inventory()
+        .zones()
+        .iter()
+        .find(|z| z.id == id)
+        .unwrap_or_else(|| panic!("no registered zone for variant {index}"))
         .bounds;
     driver.click(zone.x + zone.width / 2.0, zone.y + zone.height / 2.0);
 }
@@ -814,9 +945,6 @@ fn capture_macos(
     theme: CaptureTheme,
     manifest: &mut Vec<ManifestEntry>,
 ) -> io::Result<()> {
-    use quadraui::macos::testing::driver_with_shell;
-    use quadraui::testing::{Anchor, ConformanceDriver};
-
     for (demo_idx, demo) in registry().into_iter().enumerate() {
         let group = demo.group().to_string();
         let group_idx = group_index_of(demo.as_ref());
@@ -830,35 +958,15 @@ fn capture_macos(
             );
             let dest = dir.join(&filename);
             let capture_action = demo.capture_action(variant_idx);
+            let selection = DemoSelection {
+                group_idx,
+                demo_idx,
+                variant_idx,
+                variants_len: variants.len(),
+            };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut driver = driver_with_shell(
-                    GalleryApp::new().with_theme(theme.theme()),
-                    GalleryApp::config(),
-                    MAC_CAPTURE_WIDTH,
-                    MAC_CAPTURE_HEIGHT,
-                );
-                // `GalleryApp::new()` defaults `active_group` to 0, so
-                // clicking group 0's own activity-bar icon here would
-                // toggle it hidden instead of selecting it.
-                if group_idx != 0 {
-                    click_group_zone(&mut driver, group_idx);
-                }
-                // By zone, not by `demo.name()`'s painted text — two demos
-                // in the same group can have names where one is a literal
-                // substring of the other (see `click_demo_zone`'s doc).
-                click_demo_zone(&mut driver, demo_idx);
-                if variants.len() > 1 {
-                    driver.click_text_at(variant, Anchor::Center);
-                }
-                apply_capture_action_macos(&mut driver, capture_action);
-                write_mac_png(
-                    driver.surface(),
-                    MAC_CAPTURE_WIDTH,
-                    MAC_CAPTURE_HEIGHT,
-                    &dest,
-                )
+                capture_macos_actions(theme, &selection, &[capture_action], &dest)
             }));
-
             manifest.push(capture_outcome_entry(
                 demo.name(),
                 &group,
@@ -868,9 +976,81 @@ fn capture_macos(
                 filename,
                 outcome,
             ));
+
+            if let Some(hover_action) = demo.hover_action(variant_idx) {
+                let hover_variant = format!("{variant} (hover)");
+                let hover_filename = format!(
+                    "macos__{}__{}__{}__hover.png",
+                    slug(&group),
+                    slug(demo.name()),
+                    slug(variant)
+                );
+                let hover_dest = dir.join(&hover_filename);
+                let hover_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture_macos_actions(
+                        theme,
+                        &selection,
+                        &[capture_action, hover_action],
+                        &hover_dest,
+                    )
+                }));
+                manifest.push(capture_outcome_entry(
+                    demo.name(),
+                    &group,
+                    &hover_variant,
+                    "macos",
+                    theme,
+                    hover_filename,
+                    hover_outcome,
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Build a fresh driver, select `demo_idx`'s `variant` (by zone, see
+/// [`click_demo_zone`]'s doc), replay every [`crate::CaptureAction`] in
+/// `actions` in order, and write the resulting screen to `dest` — the
+/// macOS leg of the shared base/hover capture body [`capture_tui_actions`]'s
+/// own doc describes.
+#[cfg(all(feature = "macos", target_os = "macos"))]
+fn capture_macos_actions(
+    theme: CaptureTheme,
+    selection: &DemoSelection,
+    actions: &[crate::CaptureAction],
+    dest: &Path,
+) -> io::Result<()> {
+    use quadraui::macos::testing::driver_with_shell;
+
+    let mut driver = driver_with_shell(
+        GalleryApp::new().with_theme(theme.theme()),
+        GalleryApp::config(),
+        MAC_CAPTURE_WIDTH,
+        MAC_CAPTURE_HEIGHT,
+    );
+    // `GalleryApp::new()` defaults `active_group` to 0, so clicking
+    // group 0's own activity-bar icon here would toggle it hidden
+    // instead of selecting it.
+    if selection.group_idx != 0 {
+        click_group_zone(&mut driver, selection.group_idx);
+    }
+    // By zone, not by `demo.name()`'s painted text — two demos in the
+    // same group can have names where one is a literal substring of the
+    // other (see `click_demo_zone`'s doc).
+    click_demo_zone(&mut driver, selection.demo_idx);
+    if selection.variants_len > 1 {
+        click_variant_zone(&mut driver, selection.variant_idx);
+    }
+    for &action in actions {
+        apply_capture_action_macos(&mut driver, action);
+    }
+    write_mac_png(
+        driver.surface(),
+        MAC_CAPTURE_WIDTH,
+        MAC_CAPTURE_HEIGHT,
+        dest,
+    )
 }
 
 /// Replay `action` against `driver` — the macOS leg of the hook
@@ -904,6 +1084,12 @@ fn apply_capture_action_macos<A: quadraui::AppLogic>(
                 y,
                 quadraui::Modifiers::default(),
             ));
+        }
+        CaptureAction::HoverText(text) => {
+            let (x, y) = driver
+                .find(text)
+                .unwrap_or_else(|| panic!("MacDriver: {text:?} not painted"));
+            driver.dispatch(quadraui::mouse_moved(x, y, quadraui::ButtonMask::default()));
         }
     }
 }
@@ -977,9 +1163,6 @@ fn capture_gtk_over(
     theme: CaptureTheme,
     manifest: &mut Vec<ManifestEntry>,
 ) -> io::Result<()> {
-    use quadraui::gtk::testing::driver_with_shell;
-    use quadraui::testing::{Anchor, ConformanceDriver};
-
     for (demo_idx, demo) in demos_fn().into_iter().enumerate() {
         let group = demo.group().to_string();
         let group_idx = group_index_of(demo.as_ref());
@@ -993,31 +1176,15 @@ fn capture_gtk_over(
             );
             let dest = dir.join(&filename);
             let capture_action = demo.capture_action(variant_idx);
+            let selection = DemoSelection {
+                group_idx,
+                demo_idx,
+                variant_idx,
+                variants_len: variants.len(),
+            };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut driver = driver_with_shell(
-                    GalleryApp::from_demos(demos_fn()).with_theme(theme.theme()),
-                    GalleryApp::config(),
-                    GTK_CAPTURE_WIDTH,
-                    GTK_CAPTURE_HEIGHT,
-                );
-                // Group 0 is already active on a freshly built `GalleryApp`
-                // (`GalleryApp::from_demos` defaults `active_group` to 0),
-                // so clicking its own activity-bar icon here would toggle
-                // it hidden instead of selecting it.
-                if group_idx != 0 {
-                    click_group_zone(&mut driver, group_idx);
-                }
-                // By zone, not by `demo.name()`'s painted text — two demos
-                // in the same group can have names where one is a literal
-                // substring of the other (see `click_demo_zone`'s doc).
-                click_demo_zone(&mut driver, demo_idx);
-                if variants.len() > 1 {
-                    driver.click_text_at(variant, Anchor::Center);
-                }
-                apply_capture_action_gtk(&mut driver, capture_action);
-                write_gtk_png(&mut driver, GTK_CAPTURE_WIDTH, GTK_CAPTURE_HEIGHT, &dest)
+                capture_gtk_actions(demos_fn, theme, &selection, &[capture_action], &dest)
             }));
-
             manifest.push(capture_outcome_entry(
                 demo.name(),
                 &group,
@@ -1027,9 +1194,79 @@ fn capture_gtk_over(
                 filename,
                 outcome,
             ));
+
+            if let Some(hover_action) = demo.hover_action(variant_idx) {
+                let hover_variant = format!("{variant} (hover)");
+                let hover_filename = format!(
+                    "gtk__{}__{}__{}__hover.png",
+                    slug(&group),
+                    slug(demo.name()),
+                    slug(variant)
+                );
+                let hover_dest = dir.join(&hover_filename);
+                let hover_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture_gtk_actions(
+                        demos_fn,
+                        theme,
+                        &selection,
+                        &[capture_action, hover_action],
+                        &hover_dest,
+                    )
+                }));
+                manifest.push(capture_outcome_entry(
+                    demo.name(),
+                    &group,
+                    &hover_variant,
+                    "gtk",
+                    theme,
+                    hover_filename,
+                    hover_outcome,
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Build a fresh driver, select `demo_idx`'s `variant` (by zone, see
+/// [`click_demo_zone`]'s doc), replay every [`crate::CaptureAction`] in
+/// `actions` in order, and write the resulting screen to `dest` — the
+/// GTK leg of the shared base/hover capture body [`capture_tui_actions`]'s
+/// own doc describes.
+#[cfg(feature = "gtk")]
+fn capture_gtk_actions(
+    demos_fn: fn() -> Vec<Box<dyn crate::Demo>>,
+    theme: CaptureTheme,
+    selection: &DemoSelection,
+    actions: &[crate::CaptureAction],
+    dest: &Path,
+) -> io::Result<()> {
+    use quadraui::gtk::testing::driver_with_shell;
+
+    let mut driver = driver_with_shell(
+        GalleryApp::from_demos(demos_fn()).with_theme(theme.theme()),
+        GalleryApp::config(),
+        GTK_CAPTURE_WIDTH,
+        GTK_CAPTURE_HEIGHT,
+    );
+    // Group 0 is already active on a freshly built `GalleryApp`
+    // (`GalleryApp::from_demos` defaults `active_group` to 0), so
+    // clicking its own activity-bar icon here would toggle it hidden
+    // instead of selecting it.
+    if selection.group_idx != 0 {
+        click_group_zone(&mut driver, selection.group_idx);
+    }
+    // By zone, not by `demo.name()`'s painted text — two demos in the
+    // same group can have names where one is a literal substring of the
+    // other (see `click_demo_zone`'s doc).
+    click_demo_zone(&mut driver, selection.demo_idx);
+    if selection.variants_len > 1 {
+        click_variant_zone(&mut driver, selection.variant_idx);
+    }
+    for &action in actions {
+        apply_capture_action_gtk(&mut driver, action);
+    }
+    write_gtk_png(&mut driver, GTK_CAPTURE_WIDTH, GTK_CAPTURE_HEIGHT, dest)
 }
 
 /// Replay `action` against `driver` — the GTK leg of the hook
@@ -1063,6 +1300,12 @@ fn apply_capture_action_gtk<A: quadraui::AppLogic>(
                 y,
                 quadraui::Modifiers::default(),
             ));
+        }
+        CaptureAction::HoverText(text) => {
+            let (x, y) = driver
+                .find(text)
+                .unwrap_or_else(|| panic!("GtkDriver: {text:?} not painted"));
+            driver.dispatch(quadraui::mouse_moved(x, y, quadraui::ButtonMask::default()));
         }
     }
 }
@@ -1184,9 +1427,6 @@ fn capture_win_over(
     theme: CaptureTheme,
     manifest: &mut Vec<ManifestEntry>,
 ) -> io::Result<()> {
-    use quadraui::testing::{Anchor, ConformanceDriver};
-    use quadraui::win::testing::driver_with_shell;
-
     for (demo_idx, demo) in demos_fn().into_iter().enumerate() {
         let group = demo.group().to_string();
         let group_idx = group_index_of(demo.as_ref());
@@ -1200,28 +1440,15 @@ fn capture_win_over(
             );
             let dest = dir.join(&filename);
             let capture_action = demo.capture_action(variant_idx);
+            let selection = DemoSelection {
+                group_idx,
+                demo_idx,
+                variant_idx,
+                variants_len: variants.len(),
+            };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut driver = driver_with_shell(
-                    GalleryApp::from_demos(demos_fn()).with_theme(theme.theme()),
-                    GalleryApp::config(),
-                    WIN_CAPTURE_WIDTH,
-                    WIN_CAPTURE_HEIGHT,
-                );
-                // Group 0 is already active on a freshly built `GalleryApp`
-                // (`GalleryApp::from_demos` defaults `active_group` to 0),
-                // so clicking its own activity-bar icon here would toggle
-                // it hidden instead of selecting it.
-                if group_idx != 0 {
-                    click_group_zone(&mut driver, group_idx);
-                }
-                click_demo_zone(&mut driver, demo_idx);
-                if variants.len() > 1 {
-                    driver.click_text_at(variant, Anchor::Center);
-                }
-                apply_capture_action_win(&mut driver, capture_action);
-                write_win_png(&mut driver, WIN_CAPTURE_WIDTH, WIN_CAPTURE_HEIGHT, &dest)
+                capture_win_actions(demos_fn, theme, &selection, &[capture_action], &dest)
             }));
-
             manifest.push(capture_outcome_entry(
                 demo.name(),
                 &group,
@@ -1231,9 +1458,76 @@ fn capture_win_over(
                 filename,
                 outcome,
             ));
+
+            if let Some(hover_action) = demo.hover_action(variant_idx) {
+                let hover_variant = format!("{variant} (hover)");
+                let hover_filename = format!(
+                    "win__{}__{}__{}__hover.png",
+                    slug(&group),
+                    slug(demo.name()),
+                    slug(variant)
+                );
+                let hover_dest = dir.join(&hover_filename);
+                let hover_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture_win_actions(
+                        demos_fn,
+                        theme,
+                        &selection,
+                        &[capture_action, hover_action],
+                        &hover_dest,
+                    )
+                }));
+                manifest.push(capture_outcome_entry(
+                    demo.name(),
+                    &group,
+                    &hover_variant,
+                    "win",
+                    theme,
+                    hover_filename,
+                    hover_outcome,
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Build a fresh driver, select `demo_idx`'s `variant` (by zone, see
+/// [`click_demo_zone`]'s doc), replay every [`crate::CaptureAction`] in
+/// `actions` in order, and write the resulting screen to `dest` — the
+/// Windows leg of the shared base/hover capture body
+/// [`capture_tui_actions`]'s own doc describes.
+#[cfg(all(feature = "win", target_os = "windows"))]
+fn capture_win_actions(
+    demos_fn: fn() -> Vec<Box<dyn crate::Demo>>,
+    theme: CaptureTheme,
+    selection: &DemoSelection,
+    actions: &[crate::CaptureAction],
+    dest: &Path,
+) -> io::Result<()> {
+    use quadraui::win::testing::driver_with_shell;
+
+    let mut driver = driver_with_shell(
+        GalleryApp::from_demos(demos_fn()).with_theme(theme.theme()),
+        GalleryApp::config(),
+        WIN_CAPTURE_WIDTH,
+        WIN_CAPTURE_HEIGHT,
+    );
+    // Group 0 is already active on a freshly built `GalleryApp`
+    // (`GalleryApp::from_demos` defaults `active_group` to 0), so
+    // clicking its own activity-bar icon here would toggle it hidden
+    // instead of selecting it.
+    if selection.group_idx != 0 {
+        click_group_zone(&mut driver, selection.group_idx);
+    }
+    click_demo_zone(&mut driver, selection.demo_idx);
+    if selection.variants_len > 1 {
+        click_variant_zone(&mut driver, selection.variant_idx);
+    }
+    for &action in actions {
+        apply_capture_action_win(&mut driver, action);
+    }
+    write_win_png(&mut driver, WIN_CAPTURE_WIDTH, WIN_CAPTURE_HEIGHT, dest)
 }
 
 /// Replay `action` against `driver` — the Windows leg of the hook
@@ -1267,6 +1561,12 @@ fn apply_capture_action_win<A: quadraui::AppLogic>(
                 y,
                 quadraui::Modifiers::default(),
             ));
+        }
+        CaptureAction::HoverText(text) => {
+            let (x, y) = driver
+                .find(text)
+                .unwrap_or_else(|| panic!("WinDriver: {text:?} not painted"));
+            driver.dispatch(quadraui::mouse_moved(x, y, quadraui::ButtonMask::default()));
         }
     }
 }
@@ -1523,7 +1823,7 @@ mod tests {
             backend: &mut dyn quadraui::Backend,
             area: quadraui::Rect,
         ) {
-            use quadraui::{Color, InteractionState, StatusBar, StatusBarSegment, WidgetId};
+            use quadraui::{Color, DrawsPrimitives, StatusBar, StatusBarSegment, WidgetId};
             let bar = StatusBar {
                 id: WidgetId::new("test:two-variant"),
                 left_segments: vec![StatusBarSegment {
@@ -1535,7 +1835,7 @@ mod tests {
                 }],
                 right_segments: vec![],
             };
-            let _ = backend.draw_status_bar_interactive(area, &bar, &InteractionState::new());
+            let _ = backend.draw_dyn(area, &bar, &());
         }
 
         fn handle(
@@ -1605,6 +1905,125 @@ mod tests {
             assert!(
                 svg.contains(&format!("variant={variant}")),
                 "SVG for {variant} should show that variant's own rendered content:\n{svg}"
+            );
+        }
+    }
+
+    /// Demo double whose variant names are far wider than the picker's
+    /// equal-width columns at the TUI capture size, so every painted tab
+    /// label is truncated and none can be found by its full text.
+    #[cfg(feature = "tui")]
+    struct LongVariantNamesDemo;
+
+    #[cfg(feature = "tui")]
+    const LONG_VARIANT_NAMES: &[&str] = &[
+        "First variant with a label far wider than its column",
+        "Second variant with a label far wider than its column",
+        "Third variant with a label far wider than its column",
+        "Fourth variant with a label far wider than its column",
+        "Fifth variant with a label far wider than its column",
+        "Sixth variant with a label far wider than its column",
+    ];
+
+    #[cfg(feature = "tui")]
+    impl crate::Demo for LongVariantNamesDemo {
+        fn name(&self) -> &'static str {
+            "LongVariantNames"
+        }
+
+        fn group(&self) -> &'static str {
+            "Overlays"
+        }
+
+        fn variants(&self) -> &'static [&'static str] {
+            LONG_VARIANT_NAMES
+        }
+
+        fn render(
+            &self,
+            variant: usize,
+            backend: &mut dyn quadraui::Backend,
+            area: quadraui::Rect,
+        ) {
+            use quadraui::{Color, DrawsPrimitives, StatusBar, StatusBarSegment, WidgetId};
+            let bar = StatusBar {
+                id: WidgetId::new("test:long-variant-names"),
+                left_segments: vec![StatusBarSegment {
+                    text: format!(" selected={variant} "),
+                    fg: Color::rgb(255, 255, 255),
+                    bg: Color::rgb(0, 0, 0),
+                    bold: false,
+                    action_id: None,
+                }],
+                right_segments: vec![],
+            };
+            let _ = backend.draw_dyn(area, &bar, &());
+        }
+
+        fn handle(
+            &mut self,
+            _variant: usize,
+            _event: &quadraui::UiEvent,
+            _backend: &mut dyn quadraui::Backend,
+            _area: quadraui::Rect,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+
+        fn source(&self) -> &'static str {
+            "struct LongVariantNamesDemo;"
+        }
+
+        fn data(&self, _variant: usize) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn long_variant_names_registry() -> Vec<Box<dyn crate::Demo>> {
+        vec![Box::new(LongVariantNamesDemo)]
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn capture_tui_selects_variants_whose_labels_are_truncated() {
+        let dir = tempfile::tempdir().expect("create temp capture dir");
+        let mut manifest = Vec::new();
+
+        capture_tui_over(
+            long_variant_names_registry,
+            dir.path(),
+            CaptureTheme::Dark,
+            &mut manifest,
+        )
+        .expect("capture_tui_over");
+
+        assert_eq!(
+            manifest.len(),
+            LONG_VARIANT_NAMES.len(),
+            "one row per variant: {manifest:#?}"
+        );
+        for (idx, variant) in LONG_VARIANT_NAMES.iter().enumerate() {
+            let entry = manifest
+                .iter()
+                .find(|e| e.variant == *variant)
+                .unwrap_or_else(|| {
+                    panic!("missing manifest row for variant {variant}: {manifest:#?}")
+                });
+            assert!(
+                entry.status.is_none(),
+                "variant {variant} should have captured cleanly: {entry:#?}"
+            );
+            let path = entry.path.as_deref().expect("captured row has a path");
+            let svg = fs::read_to_string(dir.path().join(path)).expect("read captured SVG");
+            assert!(
+                !svg.contains(variant),
+                "the picker should truncate {variant:?} at this width, or this test \
+                 no longer exercises a label that cannot be found by its text"
+            );
+            assert!(
+                svg.contains(&format!("selected={idx}")),
+                "SVG for variant {idx} should show that variant's own content:\n{svg}"
             );
         }
     }
@@ -1716,12 +2135,12 @@ mod tests {
     /// A single-variant [`crate::Demo`] test double that paints its own
     /// name — used in a pair below, under group index 0 (`GROUPS[0]`, the
     /// group every freshly built [`GalleryApp`] already has active), and
-    /// with one demo's name a literal substring of the other's (mirroring
-    /// the production "Panel"/"Bottom Panel" pair). Pins two regressions
-    /// at once: clicking group 0's own already-active activity-bar icon
-    /// (which toggles it hidden instead of selecting it), and selecting a
-    /// demo's sidebar row by its painted name text (ambiguous whenever
-    /// another registered demo's name contains it as a substring).
+    /// with one demo's name a literal substring of the other's. Pins two
+    /// regressions at once: clicking group 0's own already-active
+    /// activity-bar icon (which toggles it hidden instead of selecting
+    /// it), and selecting a demo's sidebar row by its painted name text
+    /// (ambiguous whenever another registered demo's name contains it
+    /// as a substring).
     #[cfg(any(feature = "tui", all(feature = "win", target_os = "windows")))]
     struct NamedDemo(&'static str);
 
@@ -1745,7 +2164,7 @@ mod tests {
             backend: &mut dyn quadraui::Backend,
             area: quadraui::Rect,
         ) {
-            use quadraui::{Color, InteractionState, StatusBar, StatusBarSegment, WidgetId};
+            use quadraui::{Color, DrawsPrimitives, StatusBar, StatusBarSegment, WidgetId};
             let bar = StatusBar {
                 id: WidgetId::new("test:named-demo"),
                 left_segments: vec![StatusBarSegment {
@@ -1757,7 +2176,7 @@ mod tests {
                 }],
                 right_segments: vec![],
             };
-            let _ = backend.draw_status_bar_interactive(area, &bar, &InteractionState::new());
+            let _ = backend.draw_dyn(area, &bar, &());
         }
 
         fn handle(
@@ -1779,10 +2198,9 @@ mod tests {
         }
     }
 
-    /// The longer name is registered first, exactly like the production
-    /// `BottomPanelDemo`/`PanelDemo` pair in `registry()` — a text search
-    /// for `"Zone"` would match this row first, since `"Drop Zone"`
-    /// contains `"Zone"` as a substring.
+    /// The longer name is registered first — a text search for `"Zone"`
+    /// would match this row first, since `"Drop Zone"` contains `"Zone"`
+    /// as a substring.
     #[cfg(any(feature = "tui", all(feature = "win", target_os = "windows")))]
     fn name_collision_registry() -> Vec<Box<dyn crate::Demo>> {
         vec![
@@ -1793,11 +2211,10 @@ mod tests {
 
     /// `click_demo_zone` lands each click by the sidebar row's registered
     /// `WidgetId` zone rather than by searching for its painted name, so a
-    /// name collision like `"Drop Zone"`/`"Zone"` (or the production
-    /// `"Bottom Panel"`/`"Panel"` pair) can't make it select the wrong
-    /// row — `GalleryApp::render_content` registers that zone on every
-    /// backend, so `capture_tui_over` picks the right row here exactly
-    /// the same way `capture_win_over` already did below.
+    /// name collision like `"Drop Zone"`/`"Zone"` can't make it select the
+    /// wrong row — `GalleryApp::render_content` registers that zone on
+    /// every backend, so `capture_tui_over` picks the right row here
+    /// exactly the same way `capture_win_over` already did below.
     #[cfg(feature = "tui")]
     #[test]
     fn capture_tui_selects_each_demo_by_its_own_zone_despite_a_group_0_name_collision() {
@@ -1832,78 +2249,6 @@ mod tests {
                 "SVG for {name} should show that demo's own rendered content \
                  (proving the click landed on its own row, not the other \
                  demo's whose name collides with it as a substring):\n{svg}"
-            );
-        }
-    }
-
-    /// The literal production pair, in production order: `BottomPanelDemo`
-    /// ("Bottom Panel") registered immediately before `PanelDemo`
-    /// ("Panel"), both in `registry()`'s `"Chrome"` group — a two-entry
-    /// double rather than driving the full ~400-capture production
-    /// `registry()` (every demo, re-constructed per variant, including a
-    /// `FilePickerDemo` temp directory tree each time) just to pin this
-    /// one name collision.
-    #[cfg(feature = "tui")]
-    fn panel_name_collision_registry() -> Vec<Box<dyn crate::Demo>> {
-        vec![
-            Box::new(crate::demos::bottom_panel::BottomPanelDemo::new()),
-            Box::new(crate::demos::panel::PanelDemo::new()),
-        ]
-    }
-
-    /// Pins the literal production regression the collision tests above
-    /// generalise: `BottomPanelDemo` ("Bottom Panel") is registered
-    /// immediately before `PanelDemo` ("Panel") in `registry()`, in the
-    /// same `"Chrome"` group — selecting "Panel" by painted name text
-    /// would land on "Bottom Panel"'s row instead (a first-match
-    /// substring search), and then every one of `PanelDemo`'s three
-    /// variant labels ("Expanded"/"Collapsed"/"No accent, close only")
-    /// fails to find its own text on `BottomPanelDemo`'s screen.
-    #[cfg(feature = "tui")]
-    #[test]
-    fn capture_tui_captures_every_panel_demo_variant_despite_the_bottom_panel_name_collision() {
-        let dir = tempfile::tempdir().expect("create temp capture dir");
-        let mut manifest = Vec::new();
-
-        capture_tui_over(
-            panel_name_collision_registry,
-            dir.path(),
-            CaptureTheme::Dark,
-            &mut manifest,
-        )
-        .expect("capture_tui_over");
-
-        let panel_entries: Vec<_> = manifest.iter().filter(|e| e.demo == "Panel").collect();
-        assert_eq!(
-            panel_entries.len(),
-            3,
-            "Panel has three variants, so three manifest rows: {panel_entries:#?}"
-        );
-        for entry in &panel_entries {
-            assert!(
-                entry.status.is_none(),
-                "Panel's {:?} variant should have captured cleanly: {entry:#?}",
-                entry.variant
-            );
-            let path = entry.path.as_deref().unwrap_or_else(|| {
-                panic!("Panel's {:?} variant should have a path", entry.variant)
-            });
-            let svg = fs::read_to_string(dir.path().join(path)).expect("read captured SVG");
-            // The title bar always paints — even collapsed (see
-            // `header_toolbar_present_when_collapsed` in
-            // `quadraui/src/primitives/panel.rs`, which pins that a
-            // collapsed panel still maps to a header `Toolbar`) — so
-            // "Demo Panel" shows on every one of the three variants.
-            // `BottomPanelDemo` never
-            // paints that string, so finding it here proves the click
-            // actually landed on `PanelDemo`'s own row, not on
-            // `BottomPanelDemo`'s whose name collides with it as a
-            // substring.
-            assert!(
-                svg.contains("Demo Panel"),
-                "SVG for Panel's {:?} variant should show its own painted \
-                 title:\n{svg}",
-                entry.variant
             );
         }
     }

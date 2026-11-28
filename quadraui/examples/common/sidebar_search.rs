@@ -1,4 +1,4 @@
-//! SidebarSystem-based search panel — manual smoke test for Form
+//! `Sidebar`-based search panel — manual smoke test for Form
 //! sections with ToggleGroup/ButtonRow items and
 //! Header-decorated tree rows.
 //!
@@ -17,183 +17,27 @@
 //! - Ctrl+A select all, Ctrl+C copy (not password), Ctrl+V paste
 //! - q / Esc to quit (when not typing)
 
+use quadraui::behaviour::text_edit::flat_selected_text;
 use quadraui::primitives::form::{FieldKind, FormField, ToggleGroupItem, ValidationState};
 use quadraui::{
-    AppLogic, Backend, Color, Decoration, Form, FormEvent, InteractionState, Key, Modifiers,
-    NamedKey, NavigationMode, Reaction, Rect, SidebarEvent, SidebarSectionDef, SidebarSystem,
+    AppLogic, Backend, Color, Decoration, Form, FormEvent, Handled, Key, Modifiers, NamedKey,
+    NavigationMode, Reaction, Rect, Sidebar, SidebarAction, SidebarSectionDef, SidebarState,
     StatusBar, StatusBarSegment, StyledText, TreeRow, UiEvent, WidgetId,
 };
+use quadraui::{DrawsPrimitives, EditOp, TextField};
 
 const STATUS_BAR_LINES: f32 = 1.5;
-
-// ─── Text editing state machine ───────────────────────���────────────────────
-
-struct TextFieldState {
-    value: String,
-    cursor: usize,
-    anchor: Option<usize>,
-}
-
-impl TextFieldState {
-    fn new() -> Self {
-        Self {
-            value: String::new(),
-            cursor: 0,
-            anchor: None,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.value.len()
-    }
-
-    fn selection_range(&self) -> Option<(usize, usize)> {
-        let anchor = self.anchor?;
-        if anchor == self.cursor {
-            return None;
-        }
-        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
-    }
-
-    fn selected_text(&self) -> Option<&str> {
-        let (start, end) = self.selection_range()?;
-        Some(&self.value[start..end])
-    }
-
-    fn delete_selection(&mut self) {
-        if let Some((start, end)) = self.selection_range() {
-            self.value.drain(start..end);
-            self.cursor = start;
-            self.anchor = None;
-        }
-    }
-
-    fn insert_char(&mut self, ch: char) {
-        self.delete_selection();
-        self.value.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-    }
-
-    fn insert_str(&mut self, s: &str) {
-        self.delete_selection();
-        self.value.insert_str(self.cursor, s);
-        self.cursor += s.len();
-    }
-
-    fn delete_back(&mut self) {
-        if self.selection_range().is_some() {
-            self.delete_selection();
-            return;
-        }
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.prev_char_boundary();
-        self.value.drain(prev..self.cursor);
-        self.cursor = prev;
-    }
-
-    fn delete_forward(&mut self) {
-        if self.selection_range().is_some() {
-            self.delete_selection();
-            return;
-        }
-        if self.cursor >= self.len() {
-            return;
-        }
-        let next = self.next_char_boundary();
-        self.value.drain(self.cursor..next);
-    }
-
-    fn move_left(&mut self) {
-        if let Some((start, _)) = self.selection_range() {
-            self.cursor = start;
-            self.anchor = None;
-        } else {
-            self.cursor = self.prev_char_boundary();
-            self.anchor = None;
-        }
-    }
-
-    fn move_right(&mut self) {
-        if let Some((_, end)) = self.selection_range() {
-            self.cursor = end;
-            self.anchor = None;
-        } else {
-            self.cursor = self.next_char_boundary();
-            self.anchor = None;
-        }
-    }
-
-    fn move_home(&mut self) {
-        self.cursor = 0;
-        self.anchor = None;
-    }
-
-    fn move_end(&mut self) {
-        self.cursor = self.len();
-        self.anchor = None;
-    }
-
-    fn select_left(&mut self) {
-        if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
-        }
-        self.cursor = self.prev_char_boundary();
-    }
-
-    fn select_right(&mut self) {
-        if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
-        }
-        self.cursor = self.next_char_boundary();
-    }
-
-    fn select_home(&mut self) {
-        if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
-        }
-        self.cursor = 0;
-    }
-
-    fn select_end(&mut self) {
-        if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
-        }
-        self.cursor = self.len();
-    }
-
-    fn select_all(&mut self) {
-        self.anchor = Some(0);
-        self.cursor = self.len();
-    }
-
-    fn prev_char_boundary(&self) -> usize {
-        let mut pos = self.cursor.saturating_sub(1);
-        while pos > 0 && !self.value.is_char_boundary(pos) {
-            pos -= 1;
-        }
-        pos
-    }
-
-    fn next_char_boundary(&self) -> usize {
-        let mut pos = (self.cursor + 1).min(self.len());
-        while pos < self.len() && !self.value.is_char_boundary(pos) {
-            pos += 1;
-        }
-        pos
-    }
-}
 
 // ─── App ─────────────────────────��────────────────────────��────────────────
 
 pub struct SidebarSearchApp {
-    sidebar: SidebarSystem,
+    sidebar: Sidebar,
+    sidebar_state: SidebarState,
     case_sensitive: bool,
     regex: bool,
     whole_word: bool,
-    query: TextFieldState,
-    password: TextFieldState,
+    query: TextField,
+    password: TextField,
     scope_idx: usize,
     focused_field: Option<String>,
     expanded: Vec<bool>,
@@ -202,21 +46,25 @@ pub struct SidebarSearchApp {
 
 impl SidebarSearchApp {
     pub fn new() -> Self {
-        let mut sidebar = SidebarSystem::new(vec![
-            SidebarSectionDef::form("search", "SEARCH"),
-            SidebarSectionDef::new("results", "RESULTS"),
-        ]);
-        sidebar.set_navigation_mode(NavigationMode::Selection);
-        sidebar.set_active_section(Some(0));
+        let mut sidebar = Sidebar::from_defs(
+            WidgetId::new("search-sidebar"),
+            &[
+                SidebarSectionDef::form("search", "SEARCH"),
+                SidebarSectionDef::new("results", "RESULTS"),
+            ],
+        );
+        sidebar.navigation_mode = NavigationMode::Selection;
+        sidebar.active_section = Some(0);
 
         let expanded = vec![true; 3];
         let mut app = Self {
             sidebar,
+            sidebar_state: SidebarState::default(),
             case_sensitive: false,
             regex: false,
             whole_word: false,
-            query: TextFieldState::new(),
-            password: TextFieldState::new(),
+            query: TextField::new(WidgetId::new("query")).with_cursor(Some(0)),
+            password: TextField::new(WidgetId::new("password")).with_cursor(Some(0)),
             scope_idx: 0,
             focused_field: Some("query".into()),
             expanded,
@@ -237,8 +85,8 @@ impl SidebarSearchApp {
                     kind: FieldKind::TextInput {
                         value: self.query.value.clone(),
                         placeholder: "Search...".into(),
-                        cursor: Some(self.query.cursor),
-                        selection_anchor: self.query.anchor,
+                        cursor: self.query.cursor,
+                        selection_anchor: self.query.selection_anchor,
                     },
                     hint: StyledText::default(),
                     disabled: false,
@@ -312,7 +160,7 @@ impl SidebarSearchApp {
                     kind: FieldKind::PasswordInput {
                         value: self.password.value.clone(),
                         placeholder: "API key...".into(),
-                        cursor: Some(self.password.cursor),
+                        cursor: self.password.cursor,
                         mask_char: '•',
                     },
                     hint: StyledText::default(),
@@ -337,7 +185,7 @@ impl SidebarSearchApp {
                 .as_ref()
                 .map(|f| WidgetId::new(f.clone())),
             scroll_offset: 0,
-            has_focus: self.sidebar.active_section() == Some(0),
+            has_focus: self.sidebar.active_section == Some(0),
             label_position: Default::default(),
             label_align: Default::default(),
             label_width: None,
@@ -345,7 +193,9 @@ impl SidebarSearchApp {
             min_control_width: None,
             spacing: Default::default(),
         };
-        self.sidebar.set_form(0, form);
+        if let Some(f) = self.sidebar.form_mut(0) {
+            *f = form;
+        }
     }
 
     fn update_results(&mut self) {
@@ -455,18 +305,22 @@ impl SidebarSearchApp {
         match ch.to_ascii_lowercase() {
             'a' => {
                 match self.focused_field.as_deref() {
-                    Some("query") => self.query.select_all(),
-                    Some("password") => self.password.select_all(),
+                    Some("query") => self.query.apply_edit_op(EditOp::SelectAll),
+                    Some("password") => self.password.apply_edit_op(EditOp::SelectAll),
                     _ => return None,
-                }
+                };
                 self.update_form();
                 Some(Reaction::Redraw)
             }
             'c' => {
                 // Copy — skip for password fields (don't expose masked text)
                 if self.focused_field.as_deref() == Some("query") {
-                    if let Some(text) = self.query.selected_text() {
-                        backend.services().clipboard().write_text(text);
+                    if let Some(text) = flat_selected_text(
+                        &self.query.value,
+                        self.query.cursor.unwrap_or(0),
+                        self.query.selection_anchor,
+                    ) {
+                        backend.services().clipboard().write_text(&text);
                         self.last_event = "Copied to clipboard".into();
                         return Some(Reaction::Redraw);
                     }
@@ -477,10 +331,10 @@ impl SidebarSearchApp {
                 let text = backend.services().clipboard().read_text();
                 if let Some(text) = text {
                     match self.focused_field.as_deref() {
-                        Some("query") => self.query.insert_str(&text),
-                        Some("password") => self.password.insert_str(&text),
+                        Some("query") => self.query.apply_edit_op(EditOp::InsertText(text)),
+                        Some("password") => self.password.apply_edit_op(EditOp::InsertText(text)),
                         _ => return None,
-                    }
+                    };
                     self.update_form();
                     Some(Reaction::Redraw)
                 } else {
@@ -492,56 +346,27 @@ impl SidebarSearchApp {
     }
 
     fn handle_named_key(&mut self, named: NamedKey, modifiers: Modifiers) -> Reaction {
-        if self.sidebar.active_section() == Some(0) {
+        if self.sidebar.active_section == Some(0) {
             let field = match self.focused_field.as_deref() {
                 Some("query") => Some(&mut self.query),
                 Some("password") => Some(&mut self.password),
                 _ => None,
             };
             if let Some(field) = field {
-                let handled = match (named, modifiers.shift) {
-                    (NamedKey::Left, false) => {
-                        field.move_left();
-                        true
-                    }
-                    (NamedKey::Right, false) => {
-                        field.move_right();
-                        true
-                    }
-                    (NamedKey::Home, false) => {
-                        field.move_home();
-                        true
-                    }
-                    (NamedKey::End, false) => {
-                        field.move_end();
-                        true
-                    }
-                    (NamedKey::Left, true) => {
-                        field.select_left();
-                        true
-                    }
-                    (NamedKey::Right, true) => {
-                        field.select_right();
-                        true
-                    }
-                    (NamedKey::Home, true) => {
-                        field.select_home();
-                        true
-                    }
-                    (NamedKey::End, true) => {
-                        field.select_end();
-                        true
-                    }
-                    (NamedKey::Backspace, _) => {
-                        field.delete_back();
-                        true
-                    }
-                    (NamedKey::Delete, _) => {
-                        field.delete_forward();
-                        true
-                    }
-                    _ => false,
+                let extend = modifiers.shift;
+                let op = match named {
+                    NamedKey::Left => Some(EditOp::MoveLeft { extend }),
+                    NamedKey::Right => Some(EditOp::MoveRight { extend }),
+                    NamedKey::Home => Some(EditOp::MoveLineStart { extend }),
+                    NamedKey::End => Some(EditOp::MoveLineEnd { extend }),
+                    NamedKey::Backspace => Some(EditOp::DeleteBackward),
+                    NamedKey::Delete => Some(EditOp::DeleteForward),
+                    _ => None,
                 };
+                let handled = op.is_some_and(|op| {
+                    field.apply_edit_op(op);
+                    true
+                });
                 if handled {
                     self.update_form();
                     return Reaction::Redraw;
@@ -561,24 +386,11 @@ impl Default for SidebarSearchApp {
     }
 }
 
-impl AppLogic for SidebarSearchApp {
-    type AreaId = ();
-
-    fn render(&self, backend: &mut dyn Backend, _area: ()) {
-        let sidebar_rect = Self::sidebar_rect(backend);
-        let status_rect = Self::status_rect(backend);
-        self.sidebar.render(backend, sidebar_rect);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.build_status_bar(),
-            &InteractionState::new(),
-        );
-    }
-
-    fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
-        let rect = Self::sidebar_rect(backend);
-        match self.sidebar.handle(&event, backend, rect) {
-            SidebarEvent::FormEvent { event, .. } => {
+impl SidebarSearchApp {
+    /// React to one action the sidebar answered, after it is applied.
+    fn on_action(&mut self, action: SidebarAction) {
+        match action {
+            SidebarAction::Form { event, .. } => {
                 match &event {
                     FormEvent::ToggleChanged { id, value } => {
                         let name = id.as_str();
@@ -609,9 +421,8 @@ impl AppLogic for SidebarSearchApp {
                     }
                 }
                 self.update_form();
-                Reaction::Redraw
             }
-            SidebarEvent::RowSelected { section, path } => {
+            SidebarAction::RowSelected { section, path } => {
                 if section == 1 && path.len() == 1 {
                     let fi = path[0] as usize;
                     if fi < self.expanded.len() {
@@ -630,35 +441,59 @@ impl AppLogic for SidebarSearchApp {
                 } else {
                     self.last_event = format!("row→{section} {path:?}");
                 }
-                Reaction::Redraw
             }
-            SidebarEvent::HeaderActivated { section } => {
+            SidebarAction::HeaderActivated { section } => {
                 self.last_event = format!("header→{section}");
+            }
+            _ => {}
+        }
+    }
+}
+
+impl AppLogic for SidebarSearchApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        let sidebar_rect = Self::sidebar_rect(backend);
+        let status_rect = Self::status_rect(backend);
+        let _ = backend.draw_dyn(sidebar_rect, &self.sidebar, &());
+        let _ = backend.draw_dyn(status_rect, &self.build_status_bar(), &());
+    }
+
+    fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        let rect = Self::sidebar_rect(backend);
+        match self
+            .sidebar
+            .handle_event(&mut self.sidebar_state, &event, backend, rect)
+        {
+            Handled::Event(actions) => {
+                for action in actions {
+                    self.sidebar.apply(&action);
+                    self.on_action(action);
+                }
                 Reaction::Redraw
             }
-            SidebarEvent::StateChanged
-            | SidebarEvent::Consumed
-            | SidebarEvent::ScrollChanged { .. } => Reaction::Redraw,
-            SidebarEvent::Ignored => match event {
+            Handled::Consumed => Reaction::Redraw,
+            Handled::Ignored => match event {
                 UiEvent::KeyPressed {
                     key: Key::Char(ch),
                     modifiers,
                     ..
                 } => {
-                    if self.sidebar.active_section() == Some(0) && modifiers.ctrl {
+                    if self.sidebar.active_section == Some(0) && modifiers.ctrl {
                         if let Some(reaction) = self.handle_ctrl_key(ch, backend) {
                             return reaction;
                         }
                     }
-                    if self.sidebar.active_section() == Some(0) && !modifiers.ctrl {
+                    if self.sidebar.active_section == Some(0) && !modifiers.ctrl {
                         match self.focused_field.as_deref() {
                             Some("query") => {
-                                self.query.insert_char(ch);
+                                self.query.apply_edit_op(EditOp::InsertChar(ch));
                                 self.update_form();
                                 return Reaction::Redraw;
                             }
                             Some("password") if !ch.is_control() => {
-                                self.password.insert_char(ch);
+                                self.password.apply_edit_op(EditOp::InsertChar(ch));
                                 self.update_form();
                                 return Reaction::Redraw;
                             }
@@ -672,15 +507,15 @@ impl AppLogic for SidebarSearchApp {
                     }
                 }
                 UiEvent::CharTyped(ch) => {
-                    if self.sidebar.active_section() == Some(0) {
+                    if self.sidebar.active_section == Some(0) {
                         match self.focused_field.as_deref() {
                             Some("query") => {
-                                self.query.insert_char(ch);
+                                self.query.apply_edit_op(EditOp::InsertChar(ch));
                                 self.update_form();
                                 return Reaction::Redraw;
                             }
                             Some("password") if !ch.is_control() => {
-                                self.password.insert_char(ch);
+                                self.password.apply_edit_op(EditOp::InsertChar(ch));
                                 self.update_form();
                                 return Reaction::Redraw;
                             }
@@ -699,15 +534,15 @@ impl AppLogic for SidebarSearchApp {
                     ..
                 } => self.handle_named_key(named, modifiers),
                 UiEvent::ClipboardPaste(text) => {
-                    if self.sidebar.active_section() == Some(0) {
+                    if self.sidebar.active_section == Some(0) {
                         match self.focused_field.as_deref() {
                             Some("query") => {
-                                self.query.insert_str(&text);
+                                self.query.apply_edit_op(EditOp::InsertText(text));
                                 self.update_form();
                                 Reaction::Redraw
                             }
                             Some("password") => {
-                                self.password.insert_str(&text);
+                                self.password.apply_edit_op(EditOp::InsertText(text));
                                 self.update_form();
                                 Reaction::Redraw
                             }
@@ -720,7 +555,6 @@ impl AppLogic for SidebarSearchApp {
                 UiEvent::WindowResized { .. } => Reaction::Redraw,
                 _ => Reaction::Continue,
             },
-            _ => Reaction::Redraw,
         }
     }
 }

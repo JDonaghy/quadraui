@@ -8,15 +8,32 @@
 //! the same [`DataTable`] primitive at both ends of the interactivity
 //! spectrum.
 
+use quadraui::primitives::data_table::DataTablePaintState;
+use quadraui::DrawsPrimitives;
 use quadraui::{
     Backend, BackendCaps, Color, Column, ColumnAlign, ColumnWidth, DataRow, DataTable,
-    DataTableHit, InteractionState, Key, Reaction, Rect, SortDirection, StatusBar,
-    StatusBarSegment, StyledText, UiEvent, WidgetId,
+    DataTableHit, Key, Reaction, Rect, SortDirection, StatusBar, StatusBarSegment, Style,
+    StyledText, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
 
 const SOURCE: &str = include_str!("data_table.rs");
+
+/// `Style`'s chrome-metric `token`, floored at the chrome line height on
+/// a pixel backend — never shrunk below it, so a chrome font taller than
+/// the design token isn't clipped — or the plain chrome line height on
+/// TUI's fixed cell grid, where every `Style` chrome metric is a
+/// documented no-op. Mirrors `ShellView`'s own token-vs-line-height carve
+/// (`compose::shell_layout::compute_layout`'s `header_h`/`status_h`).
+fn chrome_strip_height(backend: &dyn Backend, token: impl Fn(&Style) -> f32) -> f32 {
+    let lh = backend.chrome_line_height();
+    if lh <= 1.0 {
+        backend.snap_height(lh)
+    } else {
+        backend.snap_height(lh.max(token(&backend.style())))
+    }
+}
 
 // gallery:begin
 pub struct DataTableDemo {
@@ -26,6 +43,7 @@ pub struct DataTableDemo {
     sort_asc: bool,
     show_footer: bool,
     hovered_idx: Option<usize>,
+    striped: bool,
 }
 
 impl DataTableDemo {
@@ -58,6 +76,7 @@ impl DataTableDemo {
             sort_asc: true,
             show_footer: true,
             hovered_idx: None,
+            striped: true,
         }
     }
 
@@ -151,11 +170,15 @@ impl DataTableDemo {
                 });
             }
             DataTable {
+                selection_mode: Default::default(),
+                selected_indices: Vec::new(),
                 id: WidgetId::new("gallery:data-table:pods"),
                 columns: self.columns.clone(),
                 rows,
                 selected_idx: self.selected,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 sort: self.sort_col.map(|c| {
                     (
                         c,
@@ -177,9 +200,13 @@ impl DataTableDemo {
                     None
                 },
                 bordered: false,
+                striped: false,
+                glyphs: None,
             }
         } else {
             DataTable {
+                selection_mode: Default::default(),
+                selected_indices: Vec::new(),
                 id: WidgetId::new("gallery:data-table:keybindings"),
                 columns: vec![
                     Column {
@@ -196,6 +223,8 @@ impl DataTableDemo {
                 rows: Self::keybinding_rows(),
                 selected_idx: None,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
                 sort: None,
                 has_focus: false,
                 show_scrollbar: false,
@@ -204,6 +233,8 @@ impl DataTableDemo {
                 column_overrides: Vec::new(),
                 footer: None,
                 bordered: false,
+                striped: false,
+                glyphs: None,
             }
         }
     }
@@ -218,7 +249,8 @@ impl DataTableDemo {
                 ),
                 None => "sort: none".into(),
             };
-            format!(" {sort_text} — click header to sort, f=footer ")
+            let stripe_text = if self.striped { "striped" } else { "flat" };
+            format!(" {sort_text} — click header to sort, f=footer, z={stripe_text} ")
         } else {
             " static reference table — no sort, no selection ".into()
         };
@@ -236,12 +268,12 @@ impl DataTableDemo {
     }
 
     fn table_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y, area.width, (area.height - lh).max(0.0))
     }
 
     fn status_rect(area: Rect, backend: &dyn Backend) -> Rect {
-        let lh = backend.line_height();
+        let lh = chrome_strip_height(backend, |s| s.status_bar_height);
         Rect::new(area.x, area.y + area.height - lh, area.width, lh)
     }
 }
@@ -268,14 +300,13 @@ impl Demo for DataTableDemo {
     fn render(&self, variant: usize, backend: &mut dyn Backend, area: Rect) {
         let table_rect = Self::table_rect(area, backend);
         let hovered = if variant == 0 { self.hovered_idx } else { None };
-        let _ = backend.draw_data_table(table_rect, &self.table(variant), hovered);
+        let state = DataTablePaintState::default()
+            .with_hovered_idx(hovered)
+            .with_striped(variant == 0 && self.striped);
+        let _ = backend.draw_dyn(table_rect, &self.table(variant), &state);
 
         let status_rect = Self::status_rect(area, backend);
-        let _ = backend.draw_status_bar_interactive(
-            status_rect,
-            &self.status(variant),
-            &InteractionState::new(),
-        );
+        let _ = backend.draw_dyn(status_rect, &self.status(variant), &());
     }
 
     fn handle(
@@ -320,11 +351,16 @@ impl Demo for DataTableDemo {
                     self.show_footer = !self.show_footer;
                     Reaction::Redraw
                 }
+                Key::Char('z') => {
+                    self.striped = !self.striped;
+                    Reaction::Redraw
+                }
                 _ => Reaction::Continue,
             },
             UiEvent::MouseDown { position, .. } => {
                 let table = self.table(variant);
-                let layout = backend.data_table_layout(table_rect, &table);
+                #[allow(deprecated)]
+                let layout = backend.layout_primitive(table_rect, &table).layout;
                 // `DataTableLayout::hit_test` is viewport-relative (measured
                 // from the table's own left/top edge), not absolute like
                 // most other primitives' layouts — localize before testing.
@@ -348,7 +384,8 @@ impl Demo for DataTableDemo {
             }
             UiEvent::MouseMoved { position, .. } => {
                 let table = self.table(variant);
-                let layout = backend.data_table_layout(table_rect, &table);
+                #[allow(deprecated)]
+                let layout = backend.layout_primitive(table_rect, &table).layout;
                 let (lx, ly) = (position.x - table_rect.x, position.y - table_rect.y);
                 let old = self.hovered_idx;
                 self.hovered_idx = match layout.hit_test(lx, ly, 0, total) {
@@ -413,6 +450,22 @@ mod tests {
         assert!(matches!(reaction, Reaction::Redraw));
         assert!(!demo.show_footer);
     }
+
+    #[test]
+    fn new_starts_striped_and_z_key_toggles_it() {
+        let mut demo = DataTableDemo::new();
+        assert!(demo.striped, "demo should default to the striped variant");
+        let mut backend = quadraui::testing::RecordingBackend::new();
+        let area = Rect::new(0.0, 0.0, 80.0, 20.0);
+        let event = UiEvent::KeyPressed {
+            key: Key::Char('z'),
+            modifiers: Default::default(),
+            repeat: false,
+        };
+        let reaction = demo.handle(0, &event, &mut backend, area);
+        assert!(matches!(reaction, Reaction::Redraw));
+        assert!(!demo.striped);
+    }
 }
 
 #[cfg(all(test, feature = "tui"))]
@@ -420,6 +473,7 @@ mod tui_tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn clicking_the_status_header_at_a_nonzero_area_offset_sorts_by_it() {
         let mut demo = DataTableDemo::new();
         let mut backend = quadraui::tui::TuiBackend::new();
@@ -427,7 +481,7 @@ mod tui_tests {
         // area (offset past the activity bar + sidebar).
         let area = Rect::new(20.0, 0.0, 60.0, 20.0);
         let table_rect = DataTableDemo::table_rect(area, &backend);
-        let layout = backend.data_table_layout(table_rect, &demo.table(0));
+        let layout = backend.layout_primitive(table_rect, &demo.table(0)).layout;
         let col = 1; // "Status".
                      // Click well inside the column, not near either edge — the
                      // header-divider grab zone extends 3 cells either side of a

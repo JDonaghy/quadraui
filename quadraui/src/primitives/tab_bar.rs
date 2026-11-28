@@ -14,55 +14,45 @@
 //! The primitive defines declarative state + events; backends resolve clicks
 //! through [`crate::backend::tab_bar_hits_from_layout`].
 //!
-//! # `PaintSurface` migration status — painter lands, backends pending
+//! # Two painters, one primitive
 //!
-//! This module now has a shared [`native_surface_paint::paint`], the same
+//! This module holds both of the primitive's rasterisers: the pixel one
+//! ([`native_surface_paint::paint`], written against
+//! [`crate::paint_surface::PaintSurface`]) and the cell-grid one
+//! (`cell_paint::paint`). Neither resolves geometry — both paint an
+//! already-resolved [`TabBarLayout`] verbatim — and keeping them
+//! adjacent is what makes a divergence between terminal and pixel tab bars
+//! a single-file diff.
+//!
+//! # One painter per target, shared by every backend
+//!
+//! [`native_surface_paint::paint`] is the same
 //! `&mut dyn PaintSurface`-generic shape [`crate::primitives::menu_bar`],
 //! [`crate::primitives::toolbar`] and [`crate::primitives::activity_bar`]
-//! already use. It paints background, active accent + chip, whole-tab
+//! use. It paints background, active accent + chip, whole-tab
 //! hover/pressed, a focus-visible ring, the label with ellipsis, an
 //! optional leading icon, the close/dirty glyph, and scroll-arrow
 //! chevrons — all from an already-resolved [`TabBarLayout`], the same
 //! layout-in / paint-out split [`crate::primitives::toolbar::native_surface_paint::paint`]
-//! takes.
+//! takes. GTK, macOS and Windows all reach it through
+//! [`crate::primitive::Primitive::paint`]; TUI reaches `cell_paint::paint`
+//! through [`crate::primitive::Primitive::paint_cells`]. No backend
+//! carries a tab-bar rasteriser of its own, which
+//! `tests/backend_method_ratchet.rs` pins.
 //!
-//! **No backend calls it yet.** `gtk::tab_bar`, `macos::tab_bar` and
-//! `win::tab_bar` each still carry their own full Cairo / Core Graphics /
-//! Direct2D paint loop, and the three copies have already drifted:
+//! ## The `close_bounds` convention
 //!
-//! | Behaviour | GTK | macOS | Windows |
-//! |---|---|---|---|
-//! | Active-tab background | rounded, y-inset chip (radius 4, 4 px inset) | rounded, y-inset chip (radius 4, 4 px inset) | full-height square rect |
-//! | Active-tab top accent | 1 px, on the chip's inset top edge | 1 px, on the chip's inset top edge | 2 px, on the strip's top edge |
-//! | Close-button hover backdrop | rounded, `foreground` @ 15 % alpha | **none painted** | square, `tab_bar_bg.lighten(0.15)` |
-//! | Preview-tab label | italic + `tab_preview_*_fg` | upright + `tab_preview_*_fg` | upright, **`tab_preview_*_fg` ignored** |
-//! | [`TabFrame::Brackets`] framing | painted | **not painted** | **not painted** |
-//!
-//! Migrating each backend onto [`native_surface_paint::paint`] is a
-//! separate, per-backend issue — this module only adds the shared
-//! painter itself.
-//!
-//! ## Why each backend still carries its own loop
-//!
-//! GTK and Windows resolve geometry through the shared
-//! [`crate::primitives::layout_metrics::pixel_tab_bar_layout`],
-//! but macOS still resolves it in two bespoke, macOS-only builders
-//! that use a **different `close_bounds` convention**:
-//! macOS sizes the close box as `close_glyph_w + 2 * CLOSE_PAD` centred
-//! on the glyph, while `pixel_tab_bar_layout` sizes it as
+//! Every pixel backend resolves geometry through the shared
+//! [`crate::primitives::layout_metrics::pixel_tab_bar_layout`] (via
+//! [`crate::primitives::layout_metrics::pixel_tab_bar_layout_fitting_boundary`],
+//! which also ellipsis-fits the one boundary tab a narrow strip shows
+//! only partially), which sizes the close box as
 //! `tab_inner_gap + close_glyph_w` starting one inner gap *before* the
-//! glyph. [`native_surface_paint::paint`] sidesteps the mismatch by
-//! treating [`VisibleTab::close_bounds`] as an opaque "glyph lives
-//! somewhere in here" box and centring the glyph inside it, rather than
-//! assuming either backend's leading-gap convention — so a caller on
-//! either convention gets a correctly centred glyph without this module
-//! having to pick a side.
-//!
-//! Unifying the two backends' close-button **hit** geometry so macOS also
-//! resolves through `pixel_tab_bar_layout` remains a separate effort from
-//! wiring each backend onto this paint module — see
-//! [`native_surface_paint`] for what the shared painter does and does
-//! not yet cover (no [`TabFrame::Brackets`] framing).
+//! glyph. [`native_surface_paint::paint`] does not depend on that
+//! choice: it treats [`VisibleTab::close_bounds`] as an opaque "glyph
+//! lives somewhere in here" box and centres the glyph inside it, so a
+//! caller using a different convention still gets a correctly centred
+//! glyph.
 //!
 //! # Backend contract
 //!
@@ -112,13 +102,19 @@
 //! Skipping step 4 leaves the active tab off-screen until *some other*
 //! event triggers a paint — what looks like a sticky bug to the user.
 //!
-//! See vimcode's `src/gtk/quadraui_gtk.rs::draw_tab_bar` and
-//! `src/gtk/mod.rs::set_draw_func` for the GTK reference implementation,
-//! and `src/tui_main/mod.rs` (post-`terminal.draw` block) for TUI.
+//! See vimcode's `src/gtk/mod.rs::set_draw_func` for the GTK reference
+//! integration, and `src/tui_main/mod.rs` (post-`terminal.draw` block)
+//! for TUI.
 
-use crate::event::Rect;
+use crate::event::{Key, MouseButton, NamedKey, Rect};
 use crate::types::{Color, Icon, Modifiers, WidgetId};
 use serde::{Deserialize, Serialize};
+
+use crate::a11y::A11yAction;
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent, WidgetAction,
+};
+use crate::Handled;
 
 /// Declarative description of a tab bar.
 ///
@@ -134,11 +130,7 @@ use serde::{Deserialize, Serialize};
 ///         is_active: true,
 ///         ..Default::default()
 ///     }],
-///     scroll_offset: 0,
-///     right_segments: vec![],
-///     active_accent: None,
-///     show_tab_close: true,
-///     compact: false,
+///     ..Default::default()
 /// };
 ///
 /// let layout = bar.layout(
@@ -151,6 +143,7 @@ use serde::{Deserialize, Serialize};
 /// assert_eq!(layout.hit_test(1.0, 0.0), TabBarHit::Tab(0));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TabBar {
     pub id: WidgetId,
     pub tabs: Vec<TabItem>,
@@ -181,10 +174,47 @@ pub struct TabBar {
     /// provide that boundary instead.
     #[serde(default)]
     pub compact: bool,
+    /// Active-tab framing and keyboard-focus request for this bar — the
+    /// decoration [`crate::primitive::Primitive::paint`] /
+    /// [`crate::primitive::Primitive::paint_cells`] draw around the
+    /// active tab, and the tab index they paint the focus-visible
+    /// treatment on. [`TabChrome::default`] asks for no frame and no
+    /// focus ring.
+    #[serde(default)]
+    pub chrome: TabChrome,
+    /// Optional per-tab leading icons, index-aligned with [`Self::tabs`].
+    /// A `None` entry — or an `icons` shorter than `tabs` — means "no
+    /// icon" for that tab, so an empty `icons` paints a plain bar.
+    #[serde(default)]
+    pub icons: Vec<Option<TabIcon>>,
+    /// Close / dirty glyph overrides for every tab in this bar.
+    /// [`TabBarGlyphs::default`] keeps the crate's own `×` / `●`.
+    #[serde(default)]
+    pub glyphs: TabBarGlyphs,
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
+}
+
+/// An empty bar with the same field values a deserialised `{}` gets, so a
+/// struct literal can name only the fields it cares about and end in
+/// `..Default::default()`.
+impl Default for TabBar {
+    fn default() -> Self {
+        Self {
+            id: WidgetId::new("tab-bar"),
+            tabs: Vec::new(),
+            scroll_offset: 0,
+            right_segments: Vec::new(),
+            active_accent: None,
+            show_tab_close: true,
+            compact: false,
+            chrome: TabChrome::default(),
+            icons: Vec::new(),
+            glyphs: TabBarGlyphs::new(),
+        }
+    }
 }
 
 /// Optional per-tab icon drawn before the label — the coloured
@@ -195,23 +225,12 @@ fn default_true() -> bool {
 /// glyph and is independent of the tab's active/inactive foreground, so
 /// the icon keeps its identity colour even on an inactive tab.
 ///
-/// # Why icons ride *beside* the bar, not inside [`TabItem`]
+/// # Where icons live: on the bar, not inside [`TabItem`]
 ///
-/// Icons are supplied as a **sidecar slice** parallel to [`TabBar::tabs`]
-/// — see [`Backend::draw_tab_bar_icons`] — rather than as a
-/// `TabItem::icon` field. `TabItem` is a plain (non-`#[non_exhaustive]`)
-/// struct that both downstream consumers and this repo's sealed
-/// acceptance slices build with **exhaustive literals**, so a new field
-/// is a hard break for every one of them (CLAUDE.md rule 8 / the
-/// `PRIMITIVE_RULES.md` rule-8 blast-radius table: *"new field on a
-/// public struct a consumer constructs"* ⇒ breaking; *"new `Backend`
-/// method, no default"* ⇒ not breaking, keep doing this). The sidecar
-/// buys the same capability at zero migration cost: callers that want
-/// icons pass a slice, callers that don't keep calling
-/// [`Backend::draw_tab_bar`] unchanged.
-///
-/// [`Backend::draw_tab_bar_icons`]: crate::Backend::draw_tab_bar_icons
-/// [`Backend::draw_tab_bar`]: crate::Backend::draw_tab_bar
+/// Icons are a list *parallel to* [`TabBar::tabs`] rather than a
+/// `TabItem::icon` field: [`TabBar::icons`] indexes the same way the bar
+/// does — entry `i` decorates tab `i`, a short list leaves the remaining
+/// tabs plain — which is what [`tab_icon_at`] resolves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TabIcon {
     /// Icon glyph — usually a single Nerd Font character.
@@ -226,10 +245,11 @@ impl TabIcon {
     /// glyphs measure 1 column, per `char_cell_width`'s convention) plus
     /// a 1-column gap before the label.
     ///
-    /// GTK / macOS measure their own icon width in pixels (glyph metrics
-    /// differ from the TUI cell-width model), so this helper is
-    /// TUI-specific; see `gtk::tab_bar::draw_tab_bar_icons`'s own Pango
-    /// measurement instead.
+    /// Pixel backends measure their own icon width in pixels (glyph
+    /// metrics differ from the TUI cell-width model), so this helper is
+    /// TUI-specific; the pixel path measures through
+    /// [`crate::primitives::layout_metrics::pixel_tab_icon_extras`]
+    /// instead.
     pub fn cols(&self) -> u16 {
         crate::text_util::display_width(&self.glyph) as u16 + 1
     }
@@ -249,6 +269,19 @@ impl TabIcon {
     }
 }
 
+/// [`TabIcon`]'s two accepted wire shapes, `Codicon` first for the same
+/// reason as [`crate::Icon`]'s.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+enum TabIconWire {
+    Codicon { codicon: String, color: Color },
+    Glyph { glyph: String, color: Color },
+}
+
+#[cfg(feature = "schema")]
+crate::schema_as!(TabIcon, "TabIcon", TabIconWire);
+
 /// Accepts both `{"glyph": ..., "color": ...}` and `{"codicon": "...",
 /// "color": ...}` — the same two-shape convention as [`Icon`]'s manual
 /// `Deserialize` impl; see that type's doc for why `Codicon` is tried
@@ -258,16 +291,9 @@ impl<'de> Deserialize<'de> for TabIcon {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Codicon { codicon: String, color: Color },
-            Glyph { glyph: String, color: Color },
-        }
-
-        match Wire::deserialize(deserializer)? {
-            Wire::Glyph { glyph, color } => Ok(TabIcon { glyph, color }),
-            Wire::Codicon { codicon, color } => {
+        match TabIconWire::deserialize(deserializer)? {
+            TabIconWire::Glyph { glyph, color } => Ok(TabIcon { glyph, color }),
+            TabIconWire::Codicon { codicon, color } => {
                 let glyph = crate::codicon_names::codepoint(&codicon).ok_or_else(|| {
                     serde::de::Error::custom(format!(
                         "unknown codicon name {codicon:?} — see codicon_names::NAMES"
@@ -319,10 +345,10 @@ pub fn tab_icon_cols(icons: &[Option<TabIcon>], idx: usize) -> u16 {
 /// measured width never exceeds that budget, so a backend that paints it
 /// flush against the icon/close slots can never overlap either one.
 ///
-/// Every tab-bar backend calls this instead of re-deriving its own
-/// truncation — see [`crate::tui::tab_bar`]'s painter for the reference
-/// call, which derives `icon_width`/`close_width` from the same slot
-/// widths that built the tab's [`TabMeasure`].
+/// Both of this module's painters call this instead of re-deriving their
+/// own truncation — see `cell_paint`'s call for the reference, which
+/// derives `icon_width`/`close_width` from the same slot widths that
+/// built the tab's [`TabMeasure`].
 pub fn fit_tab_label<F>(
     label: &str,
     tab_width: f32,
@@ -339,6 +365,7 @@ where
 
 /// One tab in a `TabBar`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TabItem {
     /// Display label, e.g. `" 3: main.rs "`. Backends may underline a subset
     /// (the filename portion after the last `": "`) — they are responsible
@@ -382,6 +409,7 @@ impl Default for TabItem {
 /// use `width_cells` for click-region book-keeping in cell units; pixel
 /// positioning is done by Pango measurement at draw time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TabBarSegment {
     /// Text / icon glyph to render (e.g. `" … "`, `" ⇅ "`, `"2 of 5"`).
     pub text: String,
@@ -459,49 +487,6 @@ impl TabBar {
         }
         best_offset
     }
-
-    /// Keyboard navigation for [`TabChrome::focused_index`]: `Left`/
-    /// `ArrowLeft` and `Right`/`ArrowRight` move the focused tab one
-    /// position (clamped to `0..tab_count`, starting from tab `0` when
-    /// nothing was focused yet); `Enter` and `Space`/`" "` activate the
-    /// currently focused tab.
-    ///
-    /// A pure, static helper rather than a `&mut self` method — like
-    /// [`Self::fit_active_scroll_offset`] — because the focused index
-    /// lives in [`TabChrome`], not on `TabBar` itself (see that field's
-    /// doc for why). The caller supplies the current focus (`None` if no
-    /// tab is focused yet) and gets back either the new focus to store
-    /// for next frame (`FocusMoved`) or the tab to activate
-    /// (`TabActivated`); every other key returns `None` so the caller's
-    /// own [`TabBarEvent::KeyPressed`] fallback still fires.
-    ///
-    /// `tab_count == 0` always returns `None` — there is nothing to
-    /// focus or activate.
-    pub fn handle_focus_key(
-        focused: Option<usize>,
-        tab_count: usize,
-        key: &str,
-    ) -> Option<TabBarEvent> {
-        if tab_count == 0 {
-            return None;
-        }
-        match key {
-            "ArrowLeft" | "Left" => {
-                let cur = focused.unwrap_or(0);
-                Some(TabBarEvent::FocusMoved {
-                    index: cur.saturating_sub(1),
-                })
-            }
-            "ArrowRight" | "Right" => {
-                let cur = focused.unwrap_or(0);
-                Some(TabBarEvent::FocusMoved {
-                    index: (cur + 1).min(tab_count - 1),
-                })
-            }
-            "Enter" | "Space" | " " => focused.map(|index| TabBarEvent::TabActivated { index }),
-            _ => None,
-        }
-    }
 }
 
 // ── D6 Layout API ───────────────────────────────────────────────────────────
@@ -515,6 +500,43 @@ impl TabBar {
 // pixels for GTK / Win-GUI / macOS). The primitive is unit-agnostic: the
 // caller supplies measurements and the same unit comes back in the
 // returned `Rect`s.
+
+/// Close-button glyph the cell-grid rasteriser (`cell_paint::paint`,
+/// re-exported as `crate::tui::TAB_CLOSE_CHAR`) paints on each tab.
+/// `×` (U+00D7 MULTIPLICATION SIGN) — narrower than
+/// `✕` and present in every monospaced terminal font we've encountered.
+pub const TAB_CLOSE_CHAR: char = '×';
+
+/// Cell width reserved per tab for the close-button + trailing
+/// separator. Apps that build a [`TabMeasure`] for cell-grid tab-bar
+/// layout pass this as the `close_width` so the layout reserves the
+/// right amount of trailing space.
+pub const TAB_CLOSE_COLS: u16 = 2;
+
+/// Separator glyph painted between adjacent tab labels that have no
+/// close button to provide their own visual boundary (`show_tab_close:
+/// false`, or a non-closable tab). Light vertical box-drawing rule —
+/// renders in every monospaced terminal font and reads as a distinct
+/// item boundary rather than running labels together.
+pub const TAB_SEPARATOR_CHAR: char = '│';
+
+/// Cell width reserved after a tab with no close button, for
+/// [`TAB_SEPARATOR_CHAR`]. Apps that build a [`TabMeasure`] for a tab
+/// with `close_width: 0.0` should add this to the tab's measured width so
+/// the rasteriser has a cell to paint the separator into — with one
+/// exception: a bracket-framed active tab (see [`TabChrome`]) also
+/// measures `close_width: 0.0`, but its final column is the closing `]`,
+/// not a separator, so it must not add this constant.
+///
+/// The rasteriser paints the separator right after the label (plus any
+/// close glyph), not necessarily at the tab's last column — if the
+/// measurer reserves more trailing width than this constant, the extra
+/// slack lands as blank space between the separator and the next tab.
+/// Every no-close tab gets one, including the last visible tab, so a bar
+/// with no right segments ends on a trailing rule rather than a blank
+/// edge; that's deliberate, matching how a close-button bar always ends
+/// on its last `×`/`●` glyph rather than blank space.
+pub const TAB_SEPARATOR_COLS: u16 = 1;
 
 /// Per-tab measurement supplied by the backend's layout caller.
 ///
@@ -616,6 +638,172 @@ pub enum TabBarHit {
     Empty,
 }
 
+/// Which tab-bar sub-part a [`crate::interactive::SubTarget`] names —
+/// [`TabBarHit`] re-expressed as the borrow-less, widget-agnostic tag the
+/// widget contract addresses sub-parts with.
+///
+/// [`TabBarHit`] itself can't be that tag: it carries a [`WidgetId`] for
+/// a right segment (not expressible in a `SubTarget`'s `u64`) and has an
+/// `Empty` variant, which is the *absence* of a sub-part rather than one
+/// of them. This enum carries the segment's index instead, and has no
+/// `Empty`: "no sub-part under the point" is
+/// [`crate::primitive::PaintedWidgets::painted_hit`]'s `None`.
+///
+/// Round-trips through [`Self::sub_target`]/[`Self::from_sub_target`], so
+/// a driver asks for `TabBarSubPart::TabClose(2)`'s painted rect and a
+/// binding layer turns a hit back into a part it can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabBarSubPart {
+    /// A tab body (not its close button). Index is into `TabBar.tabs`.
+    Tab(usize),
+    /// A tab's close button. Index is into `TabBar.tabs`.
+    TabClose(usize),
+    /// The scroll-left affordance.
+    ScrollLeft,
+    /// The scroll-right affordance.
+    ScrollRight,
+    /// A right-aligned clickable segment, by index into
+    /// `TabBar.right_segments`.
+    RightSegment(usize),
+}
+
+impl TabBarSubPart {
+    /// This part's [`crate::interactive::SubTarget`] tag: an 8-bit kind
+    /// in the high bits, the index in the low 32 — the same
+    /// pack-a-pair-into-one-`u64` convention
+    /// [`crate::interactive::FocusStop`]'s own cell-packing example uses.
+    pub fn sub_target(self) -> crate::interactive::SubTarget {
+        let (kind, idx) = match self {
+            Self::Tab(i) => (1u64, i as u64),
+            Self::TabClose(i) => (2, i as u64),
+            Self::ScrollLeft => (3, 0),
+            Self::ScrollRight => (4, 0),
+            Self::RightSegment(i) => (5, i as u64),
+        };
+        crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
+    }
+
+    /// Decode a [`Self::sub_target`] tag back into a part, or `None` for
+    /// a tag this widget never produced (another widget's sub-target).
+    pub fn from_sub_target(sub: crate::interactive::SubTarget) -> Option<Self> {
+        let idx = (sub.0 & 0xffff_ffff) as usize;
+        match sub.0 >> 32 {
+            1 => Some(Self::Tab(idx)),
+            2 => Some(Self::TabClose(idx)),
+            3 => Some(Self::ScrollLeft),
+            4 => Some(Self::ScrollRight),
+            5 => Some(Self::RightSegment(idx)),
+            _ => None,
+        }
+    }
+}
+
+/// The pointer-driven slice of a tab bar's paint state, decoded from a
+/// [`crate::PaintEnv`]'s hover and press for one bar.
+///
+/// A pointer on a tab's close glyph also hovers the tab it belongs to,
+/// so the tab keeps its hover tint while the glyph gets its own. A press
+/// tints a tab only when it landed on the tab body; pressing the close
+/// glyph leaves the tab at its hover tint.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TabPointer {
+    hovered_tab: Option<usize>,
+    pressed_tab: Option<usize>,
+    hovered_close_tab: Option<usize>,
+}
+
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl TabPointer {
+    fn from_env(bar: &TabBar, env: &crate::PaintEnv) -> Self {
+        let hovered = env
+            .hovered_sub(&bar.id)
+            .and_then(TabBarSubPart::from_sub_target);
+        let pressed = env
+            .pressed_sub(&bar.id)
+            .and_then(TabBarSubPart::from_sub_target);
+        let in_range = |i: usize| (i < bar.tabs.len()).then_some(i);
+        Self {
+            hovered_tab: match hovered {
+                Some(TabBarSubPart::Tab(i) | TabBarSubPart::TabClose(i)) => in_range(i),
+                _ => None,
+            },
+            pressed_tab: match pressed {
+                Some(TabBarSubPart::Tab(i)) => in_range(i),
+                _ => None,
+            },
+            hovered_close_tab: match hovered {
+                Some(TabBarSubPart::TabClose(i)) => in_range(i),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Every addressable sub-part of a resolved [`TabBarLayout`], paired with
+/// the [`crate::interactive::SubTarget`] that names it, in the layout's
+/// own bar-relative space.
+///
+/// Most-specific first: close buttons before the tab bodies that contain
+/// them, so the first rect containing a point is the right answer — the
+/// same ordering [`TabBarLayout::hit_test`] walks its own `hit_regions`
+/// in. Only *clickable* right segments are listed; a decorative one
+/// addresses nothing.
+///
+/// Backs [`crate::interactive::Interactive::sub_regions`], the
+/// painted-layout record's source.
+pub fn tab_bar_sub_regions(layout: &TabBarLayout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+    let mut out = Vec::new();
+    for vt in &layout.visible_tabs {
+        if let Some(close) = vt.close_bounds {
+            out.push((close, TabBarSubPart::TabClose(vt.tab_idx).sub_target()));
+        }
+    }
+    for vt in &layout.visible_tabs {
+        out.push((vt.bounds, TabBarSubPart::Tab(vt.tab_idx).sub_target()));
+    }
+    if let Some(r) = layout.scroll_left {
+        out.push((r, TabBarSubPart::ScrollLeft.sub_target()));
+    }
+    if let Some(r) = layout.scroll_right {
+        out.push((r, TabBarSubPart::ScrollRight.sub_target()));
+    }
+    for vs in &layout.visible_segments {
+        if vs.clickable {
+            out.push((
+                vs.bounds,
+                TabBarSubPart::RightSegment(vs.segment_idx).sub_target(),
+            ));
+        }
+    }
+    out
+}
+
+/// The absolute center of one tab-bar sub-part in the bar `bar` — the
+/// point a click must land on to hit it.
+///
+/// Resolves against the frame's painted-layout record
+/// ([`crate::primitive::PaintedWidgets`]), which every bar painted
+/// through [`crate::DrawsPrimitives::draw_dyn`] registers itself in.
+///
+/// `None` when `bar` didn't paint this frame, or when the named part
+/// isn't on screen (a tab scrolled out of view behind the bar's
+/// `scroll_offset`, a tab that drew no close button, an absent scroll
+/// chevron).
+pub fn tab_part_center(bar: &WidgetId, part: TabBarSubPart) -> Option<(f32, f32)> {
+    crate::primitive::painted_sub_center(bar, part.sub_target())
+}
+
 /// Fully-resolved tab-bar layout. Backends iterate `visible_tabs` /
 /// `visible_segments` for painting; call [`Self::hit_test`] for clicks.
 ///
@@ -713,6 +901,7 @@ impl TabBarLayout {
 /// (e.g. a stroked border) is additive rather than breaking.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum TabFrame {
     /// No enclosing decoration beyond the tab's ordinary active
     /// background.
@@ -725,18 +914,30 @@ pub enum TabFrame {
     Brackets,
 }
 
-/// Per-bar chrome request: which active-tab frame a backend should
-/// paint. Passed alongside a [`TabBar`] to
-/// [`crate::Backend::draw_tab_bar_with_chrome`] /
-/// [`crate::Backend::tab_bar_layout_with_chrome`].
+/// What a cell-grid tab bar paints after a tab that has no close glyph
+/// (`show_tab_close: false`, or a non-closable tab) and no bracket frame.
 ///
-/// A separate sidecar value rather than a field on [`TabBar`] itself,
-/// to avoid requiring a new field on the plain struct `TabBar` which
-/// is built with exhaustive literals throughout this repo. Threading
-/// the vocabulary through a new value + new trait methods (both given
-/// default bodies that ignore chrome and delegate to the plain
-/// `draw_tab_bar` / `tab_bar_layout`) adds no required field and breaks
-/// no existing `Backend` implementor or call site.
+/// Pixel backends separate tabs with padding and ignore this setting.
+/// `#[non_exhaustive]`: a future separator style is additive.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum TabSeparator {
+    /// Reserve one column after the tab and paint
+    /// [`TAB_SEPARATOR_CHAR`] in it, so adjacent labels read as distinct
+    /// items even when they carry no padding of their own.
+    #[default]
+    Rule,
+    /// Reserve and paint nothing: the next tab starts right after the
+    /// label. For labels that already carry their own padding (`" Board "`),
+    /// which then render space-separated with no rule.
+    None,
+}
+
+/// Per-bar chrome request: which active-tab frame a backend should
+/// paint. Carried by [`TabBar::chrome`], so it reaches both
+/// [`crate::primitive::Primitive::layout`] (which reserves the frame's
+/// extra width) and the painters.
 ///
 /// `#[non_exhaustive]`: a future chrome knob (e.g. a frame colour
 /// override) is additive. Construct with [`TabChrome::new`] /
@@ -744,6 +945,7 @@ pub enum TabFrame {
 /// field stays `pub` for reading.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TabChrome {
     /// Which frame to paint around the active tab. Defaults to
     /// [`TabFrame::None`].
@@ -751,27 +953,25 @@ pub struct TabChrome {
     pub active_frame: TabFrame,
     /// Index into [`TabBar::tabs`] of the keyboard-focused tab, if any.
     ///
-    /// `Some(i)` tells the rasteriser to paint a focus-visible treatment
-    /// on tab `i` (reverse-video on TUI — see [`crate::tui::tab_bar`]).
+    /// `Some(i)` tells the painter to paint a focus-visible treatment
+    /// on tab `i` (reverse-video on TUI — see `cell_paint`).
     /// The caller is responsible for composing this with its own
-    /// focus-visible state (e.g. [`crate::compose::focus_ring::FocusRing`]):
+    /// focus-visible state (e.g. [`crate::FocusTree::is_focus_visible`]):
     /// pass `None` whenever the bar has keyboard focus but focus isn't
     /// currently *visible* (the most recent interaction was a click), the
     /// same convention [`Toolbar::focused_index`] documents.
     ///
     /// An index `>= tabs.len()` paints nothing (no reverse-video, no
-    /// panic) on TUI — see `tui::tab_bar::draw_tab_bar_with_chrome_*`,
-    /// which only ever compares against an actually-visible tab's index.
-    ///
-    /// A sidecar field rather than one on [`TabBar`] itself, for the same
-    /// reason [`Self::active_frame`] is: `TabBar` is built with
-    /// exhaustive literals throughout this repo (including the sealed
-    /// acceptance slices), so a new field there is breaking everywhere at
-    /// once; a new [`TabChrome`] knob is additive.
+    /// panic) on TUI — `cell_paint` only ever compares against an
+    /// actually-visible tab's index.
     ///
     /// [`Toolbar::focused_index`]: crate::primitives::toolbar::Toolbar::focused_index
     #[serde(default)]
     pub focused_index: Option<usize>,
+    /// What the cell-grid painter puts after a tab with no close glyph.
+    /// Defaults to [`TabSeparator::Rule`].
+    #[serde(default)]
+    pub separator: TabSeparator,
 }
 
 impl TabChrome {
@@ -780,7 +980,15 @@ impl TabChrome {
         Self {
             active_frame,
             focused_index: None,
+            separator: TabSeparator::Rule,
         }
+    }
+
+    /// Set what the cell-grid painter puts after a tab with no close
+    /// glyph.
+    pub fn with_separator(mut self, separator: TabSeparator) -> Self {
+        self.separator = separator;
+        self
     }
 
     /// Set the active-tab frame.
@@ -800,13 +1008,11 @@ impl TabChrome {
 /// Optional app-supplied override for the close and dirty (unsaved)
 /// marks a tab bar paints.
 ///
-/// A standalone, `#[non_exhaustive]` registry — not fields on
-/// [`TabBar`]/[`TabItem`], which stay exhaustive — so a consumer that
-/// wants its own iconography (e.g. a Nerd Font glyph) passes a
-/// `TabBarGlyphs` to the rasteriser without the crate taking on a
-/// breaking field addition. Leaving a field `None`, or passing no
-/// `TabBarGlyphs` at all, keeps today's default (`×` for close, `●` for
-/// dirty) byte-for-byte unchanged.
+/// A standalone, `#[non_exhaustive]` registry a consumer builds with the
+/// `with_*` setters and either hands to a rasteriser directly or stores
+/// on [`TabBar::glyphs`]. Leaving a field `None`, or passing no
+/// `TabBarGlyphs` at all, keeps the crate's own default (`×` for close,
+/// `●` for dirty) byte-for-byte unchanged.
 ///
 /// Each glyph is an [`Icon`], so a consumer can hand it a
 /// Nerd Font form and a plain-Unicode fallback; the TUI rasteriser
@@ -815,11 +1021,23 @@ impl TabChrome {
 /// `char` — a multi-character override silently degrades to its
 /// leading character. `Icon::color` is resolved but not painted on
 /// TUI: the glyph cell always uses the surrounding theme foreground.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// On the wire both entries are optional, so `{}` deserialises to
+/// [`Self::new`] and `{"close": {"glyph": "X", "fallback": "x"}}`
+/// overrides just the close mark.
+///
+/// Both entries are boxed: an override is rare, while this registry is a
+/// by-value field of the [`TabBar`] descriptor every frame carries (and
+/// that descriptor rides inside the binding layer's own frame enums), so
+/// the empty case costs two pointers rather than two whole [`Icon`]s.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct TabBarGlyphs {
-    close: Option<Icon>,
-    dirty: Option<Icon>,
+    #[serde(default)]
+    close: Option<Box<Icon>>,
+    #[serde(default)]
+    dirty: Option<Box<Icon>>,
 }
 
 impl TabBarGlyphs {
@@ -832,27 +1050,27 @@ impl TabBarGlyphs {
     /// Override the close-button glyph (default `×`).
     #[must_use]
     pub fn with_close_glyph(mut self, glyph: impl Into<Icon>) -> Self {
-        self.close = Some(glyph.into());
+        self.close = Some(Box::new(glyph.into()));
         self
     }
 
     /// Override the dirty (unsaved) mark (default `●`).
     #[must_use]
     pub fn with_dirty_glyph(mut self, glyph: impl Into<Icon>) -> Self {
-        self.dirty = Some(glyph.into());
+        self.dirty = Some(Box::new(glyph.into()));
         self
     }
 
     /// The overridden close-button glyph, or `None` to keep the default.
     #[must_use]
     pub fn close_glyph(&self) -> Option<&Icon> {
-        self.close.as_ref()
+        self.close.as_deref()
     }
 
     /// The overridden dirty-mark glyph, or `None` to keep the default.
     #[must_use]
     pub fn dirty_glyph(&self) -> Option<&Icon> {
-        self.dirty.as_ref()
+        self.dirty.as_deref()
     }
 }
 
@@ -872,17 +1090,21 @@ impl TabBarGlyphs {
 ///
 /// # Stability
 ///
-/// This is the stable return type of `draw_tab_bar` / `tab_bar_layout`
-/// and their icon/chrome twins, not a transitional shape scheduled for
-/// removal. [`TabBarLayout`] — f32, `Rect`/[`TabBarHit`]-based, unit
-/// agnostic — is a parallel addition the `*_layout`-suffixed methods and
-/// [`crate::primitives::layout_metrics::pixel_tab_bar_layout`] return, not
-/// a migration target for this one: `vimcode` depends directly on this
-/// struct's exact `f64` field shapes, and two of the four in-tree
-/// rasterisers construct it without ever computing an intermediate
-/// `TabBarLayout`. Both return types coexist; a caller picks whichever
-/// coordinate convention and unit fits — target-surface-absolute `f64`
-/// pairs here, bar-relative `Rect`s there.
+/// The pre-widget-contract hit shape, kept alongside [`TabBarLayout`] —
+/// f32, `Rect`/[`TabBarHit`]-based, unit agnostic — which
+/// [`crate::primitive::Primitive::layout`] and
+/// [`crate::primitives::layout_metrics::pixel_tab_bar_layout`] return
+/// instead. Both types coexist; a caller picks whichever coordinate
+/// convention and unit fits — target-surface-absolute `f64` pairs here,
+/// bar-relative `Rect`s there — and
+/// [`crate::backend::tab_bar_hits_from_layout`] converts a resolved
+/// `TabBarLayout` into this shape.
+///
+/// Removing this struct in favour of `TabBarLayout` alone is a
+/// consumer-side migration: `coord-tui` reads `.slot_positions` /
+/// `.close_bounds` / `.correct_scroll_offset` directly in several of its
+/// own click-dispatch paths, so dropping the type would stop that
+/// consumer from compiling against this crate.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TabBarHits {
     /// `[(start_x, end_x)]` per tab index. Tabs before
@@ -971,6 +1193,32 @@ impl TabBar {
         F1: Fn(usize) -> TabMeasure,
         F2: Fn(usize) -> SegmentMeasure,
     {
+        self.layout_at(
+            self.scroll_offset,
+            bar_width,
+            bar_height,
+            scroll_arrow_width,
+            measure_tab,
+            measure_segment,
+        )
+    }
+
+    /// [`Self::layout`] with `scroll_offset` standing in for
+    /// [`Self::scroll_offset`], so a caller that resolves its own offset
+    /// lays the bar out from it without cloning the descriptor.
+    fn layout_at<F1, F2>(
+        &self,
+        scroll_offset: usize,
+        bar_width: f32,
+        bar_height: f32,
+        scroll_arrow_width: f32,
+        measure_tab: F1,
+        measure_segment: F2,
+    ) -> TabBarLayout
+    where
+        F1: Fn(usize) -> TabMeasure,
+        F2: Fn(usize) -> SegmentMeasure,
+    {
         let mut visible_tabs: Vec<VisibleTab> = Vec::new();
         let mut visible_segments: Vec<VisibleSegment> = Vec::new();
         let mut hit_regions: Vec<(Rect, TabBarHit)> = Vec::new();
@@ -1016,7 +1264,7 @@ impl TabBar {
                 // active tab actually appears, instead of clipping
                 // from index 0 and dropping it. Clamp to a valid
                 // index so callers can't push out-of-range values.
-                let offset = self.scroll_offset.min(self.tabs.len().saturating_sub(1));
+                let offset = scroll_offset.min(self.tabs.len().saturating_sub(1));
                 (offset, 0.0, tab_area_no_scroll, false, false)
             } else {
                 // Need scroll arrows. Reserve space for two; even if only one
@@ -1138,6 +1386,7 @@ impl TabBar {
 /// defined for plugin invariants §10 — plugin-declared tab bars will
 /// consume events directly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum TabBarEvent {
     /// User clicked a tab body (not its close button) — index is into
@@ -1154,7 +1403,7 @@ pub enum TabBarEvent {
     /// Left/Right moved the keyboard-focused tab to this new index. The
     /// app is responsible for storing it and threading it back as
     /// [`TabChrome::focused_index`] (with focus-visible composition) on
-    /// the next render — see [`TabBar::handle_focus_key`].
+    /// the next render.
     FocusMoved { index: usize },
 }
 
@@ -1171,7 +1420,10 @@ pub enum TabBarEvent {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::{fit_tab_label, tab_icon_at, TabBar, TabBarGlyphs, TabBarLayout, TabIcon};
+    use super::{
+        fit_tab_label, tab_icon_at, TabBar, TabBarGlyphs, TabBarLayout, TabChrome, TabFrame,
+        TabIcon,
+    };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
     use crate::paint_surface::{PaintSurface, PathVerb};
@@ -1184,7 +1436,7 @@ pub(crate) mod native_surface_paint {
     /// carries no [`crate::types::WidgetId`] (every other
     /// `*_with_state` painter in this crate keys hover/press off an id),
     /// so hover/press/focus are reported by tab index instead — the same
-    /// convention `gtk::tab_bar::draw_tab_bar_icons_with_chrome_and_glyphs`'s
+    /// convention this module's own pixel painter's
     /// `hovered_tab`/`pressed_tab`/`hovered_close_tab` parameters already
     /// use. Bundled into one `Copy` struct, rather than four loose `Option<usize>`
     /// parameters, purely to keep [`paint`]'s own argument list short.
@@ -1212,7 +1464,7 @@ pub(crate) mod native_surface_paint {
     /// for [`TabBarLayout::scroll_left`]/[`TabBarLayout::scroll_right`].
     /// No in-tree pixel backend paints a visible glyph here today (each
     /// reserves the hit-region geometry and clips instead — see
-    /// `gtk::tab_bar`'s module doc), so this is new, not a port of an
+    /// this module's doc), so this is new, not a port of an
     /// existing per-backend shape.
     fn paint_scroll_chevron(
         surface: &mut dyn PaintSurface,
@@ -1248,12 +1500,16 @@ pub(crate) mod native_surface_paint {
     ///
     /// `layout` (a [`TabBarLayout`]) is bar-relative, not surface-absolute
     /// — see [`TabBarLayout::tab_center`]'s own doc. This function paints
-    /// every rect verbatim against that bar-relative origin, including the
-    /// `(0, 0)`-anchored background fill. A caller whose bar does not
-    /// start at the surface's own origin (e.g. a tab strip below a
-    /// toolbar) must first translate `surface` to the bar's own top-left
-    /// corner — `PaintSurface` has no offset argument on any `surface_*`
-    /// method, so this function cannot do that translation itself.
+    /// every rect verbatim against that bar-relative origin. A caller
+    /// whose bar does not start at the surface's own origin (e.g. a tab
+    /// strip below a toolbar) must either translate `surface` to the
+    /// bar's own top-left corner before calling (`PaintSurface` has no
+    /// offset argument on any `surface_*` method, so this function cannot
+    /// do that translation itself), or — if it instead bakes the offset
+    /// into every `Rect` in `layout` directly —
+    /// pass that same `(x, y)` offset as `bar_x`/`bar_y` so the one rect
+    /// this function derives itself, the background fill, lands in the
+    /// same place.
     ///
     /// # Visual contract
     ///
@@ -1265,7 +1521,7 @@ pub(crate) mod native_surface_paint {
     ///   inactive-tab fill and the focus ring) spans the tab's full
     ///   `vt.bounds` width, including [`pixel::TAB_OUTER_GAP`]'s share of
     ///   it — [`TabBarLayout`] carries no per-tab gap to narrow by, so
-    ///   (unlike `gtk::tab_bar`, which subtracts it) these come out up to
+    ///   (the shared layout does not subtract it) these come out up to
     ///   1px wider than the GTK reference.
     /// - **Whole-tab hover/pressed:** tints the tab's background toward
     ///   `theme.list_hover_bg`/`theme.list_pressed_bg` — pressed wins —
@@ -1298,8 +1554,18 @@ pub(crate) mod native_surface_paint {
     /// `&[]` is always legal. `glyphs` overrides the close/dirty glyph
     /// (see [`TabBarGlyphs`]); `nerd_fonts_enabled` resolves which half
     /// of an override [`crate::types::Icon`] paints, mirroring
-    /// [`crate::Backend::nerd_fonts_enabled`]. `TabFrame::Brackets`
-    /// framing is not yet painted here — see the module doc.
+    /// [`crate::Backend::nerd_fonts_enabled`]. `chrome.active_frame` ==
+    /// [`TabFrame::Brackets`] wraps the active tab's label (and close/dirty
+    /// glyph, when present) in `[` … `]`, painted in the tab's own `fg`
+    /// colour; [`TabBarLayout`]'s own `vt.bounds`/`close_bounds` already
+    /// reserve the bracket glyphs' width (see
+    /// [`crate::primitives::layout_metrics::pixel_tab_bar_layout`]'s doc),
+    /// so this function only has to paint them, not re-measure the slot.
+    /// `bar_x`/`bar_y` are the top-left this function's own background
+    /// fill starts at — `(0.0, 0.0)` for a caller that translates
+    /// `surface` to the bar's origin, or the same offset already baked
+    /// into `layout`'s own rects otherwise (see "Coordinate space"
+    /// above).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         bar: &TabBar,
@@ -1307,17 +1573,22 @@ pub(crate) mod native_surface_paint {
         icons: &[Option<TabIcon>],
         glyphs: Option<&TabBarGlyphs>,
         nerd_fonts_enabled: bool,
+        chrome: &TabChrome,
         state: TabBarPaintState,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
         style: &Style,
+        bar_x: f32,
+        bar_y: f32,
     ) {
         if layout.bar_width <= 0.0 || layout.bar_height <= 0.0 {
             return;
         }
 
+        let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
+
         surface.surface_fill_rect(
-            Rect::new(0.0, 0.0, layout.bar_width, layout.bar_height),
+            Rect::new(bar_x, bar_y, layout.bar_width, layout.bar_height),
             theme.tab_bar_bg,
         );
 
@@ -1359,11 +1630,18 @@ pub(crate) mod native_surface_paint {
             };
 
             if tab.is_active {
+                // Shrinks the inset (down to 0 at the limit) on a row only
+                // just tall enough for `line_height` — a fixed
+                // `TAB_CHIP_INSET_Y` on both edges there would leave the
+                // chip shorter than the label, letting a descender ink
+                // past its bottom edge.
+                let max_chip_inset_y = ((bounds.height - line_height) / 2.0).max(0.0);
+                let chip_inset_y = pixel::TAB_CHIP_INSET_Y.min(max_chip_inset_y);
                 let chip = Rect::new(
                     bounds.x,
-                    bounds.y + pixel::TAB_CHIP_INSET_Y,
+                    bounds.y + chip_inset_y,
                     bounds.width,
-                    (bounds.height - 2.0 * pixel::TAB_CHIP_INSET_Y).max(0.0),
+                    (bounds.height - 2.0 * chip_inset_y).max(0.0),
                 );
                 surface.surface_fill_rounded_rect(chip, pixel::TAB_CHIP_RADIUS, tab_base_bg);
                 if let Some(accent) = bar.active_accent {
@@ -1395,6 +1673,23 @@ pub(crate) mod native_surface_paint {
             };
             let mut cursor_x = bounds.x + tab_pad;
 
+            // Opening bracket, when this tab is active and `chrome`
+            // requests `TabFrame::Brackets` — painted in the tab's own
+            // `fg` colour, immediately before the icon/label content it
+            // encloses. `vt.bounds`/`vt.close_bounds` already reserved
+            // this glyph's width (and the closing one below), so painting
+            // it just advances `cursor_x` by its measured width.
+            let is_bracket = brackets && tab.is_active;
+            if is_bracket {
+                let (bracket_w, _) = surface.surface_measure_text("[");
+                surface.surface_draw_text_run(
+                    Rect::new(cursor_x, text_y, bracket_w, line_height),
+                    "[",
+                    fg,
+                );
+                cursor_x += bracket_w;
+            }
+
             if let Some(icon) = tab_icon_at(icons, vt.tab_idx) {
                 let (icon_w, _) = surface.surface_measure_text(&icon.glyph);
                 surface.surface_draw_icon_glyph(
@@ -1423,6 +1718,25 @@ pub(crate) mod native_surface_paint {
                 false,
                 1.0,
             );
+
+            // Closing bracket for a bracket-framed tab with no close
+            // button — painted right after the label. When a close
+            // button is present, the closing bracket instead paints
+            // right after that glyph, inside the block below, since its
+            // position depends on the glyph's own measured width.
+            if is_bracket && vt.close_bounds.is_none() {
+                let (bracket_w, _) = surface.surface_measure_text("]");
+                surface.surface_draw_text_run(
+                    Rect::new(
+                        cursor_x + label_w.min(label_budget),
+                        text_y,
+                        bracket_w,
+                        line_height,
+                    ),
+                    "]",
+                    fg,
+                );
+            }
 
             if let Some(cb) = vt.close_bounds {
                 let is_close_hovered = state.hovered_close_tab == Some(vt.tab_idx);
@@ -1459,6 +1773,18 @@ pub(crate) mod native_surface_paint {
                     glyph,
                     close_fg,
                 );
+
+                // Closing bracket, right after the close/dirty glyph —
+                // `vt.bounds`' own trailing width already reserved room
+                // for it beyond `cb`.
+                if is_bracket {
+                    let (bracket_w, _) = surface.surface_measure_text("]");
+                    surface.surface_draw_text_run(
+                        Rect::new(glyph_x + glyph_w, text_y, bracket_w, line_height),
+                        "]",
+                        fg,
+                    );
+                }
             }
         }
 
@@ -1584,6 +1910,7 @@ pub(crate) mod native_surface_paint {
                 active_accent: None,
                 show_tab_close: true,
                 compact: false,
+                ..Default::default()
             }
         }
 
@@ -1619,10 +1946,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             assert!(
@@ -1655,10 +1985,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 state,
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             let expected = theme.list_hover_bg(theme.tab_bar_bg);
@@ -1691,10 +2024,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 state,
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             let expected = theme.list_pressed_bg(theme.tab_bar_bg);
@@ -1725,10 +2061,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 state,
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             assert!(
@@ -1758,10 +2097,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             let dirty = crate::codicon::DIRTY.to_string();
@@ -1799,10 +2141,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 state,
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             let close = crate::codicon::CLOSE.to_string();
@@ -1824,6 +2169,135 @@ pub(crate) mod native_surface_paint {
                  from the tab's own resting background toward foreground; \
                  rounded_fills were {:?}",
                 surface.rounded_fills,
+            );
+        }
+
+        /// `chrome.active_frame == TabFrame::Brackets` wraps the active
+        /// tab's label and close glyph in `[` … `]`, each painted as its
+        /// own text run in the tab's own `fg` colour. The inactive tab
+        /// gets no bracket glyphs at all.
+        #[test]
+        fn bracket_chrome_paints_opening_and_closing_glyphs_around_an_active_tab_with_close() {
+            let mut b = bar(vec![tab("a"), tab("b")]);
+            b.tabs[0].is_active = true;
+            let layout = layout_for(&b, 200.0, 0.0, 60.0);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            let chrome = TabChrome::new(TabFrame::Brackets);
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &chrome,
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            let open_brackets = surface
+                .text_runs
+                .iter()
+                .filter(|(_, t, c)| t == "[" && *c == theme.tab_active_fg)
+                .count();
+            let close_brackets = surface
+                .text_runs
+                .iter()
+                .filter(|(_, t, c)| t == "]" && *c == theme.tab_active_fg)
+                .count();
+            assert_eq!(
+                open_brackets, 1,
+                "the active tab must paint exactly one opening bracket; \
+                 text runs were {:?}",
+                surface.text_runs,
+            );
+            assert_eq!(
+                close_brackets, 1,
+                "the active tab must paint exactly one closing bracket; \
+                 text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// Without `TabFrame::Brackets`, no tab paints `[`/`]` glyphs —
+        /// the default chrome used by every other test in this module
+        /// must stay bracket-free.
+        #[test]
+        fn plain_chrome_paints_no_bracket_glyphs() {
+            let mut b = bar(vec![tab("a")]);
+            b.tabs[0].is_active = true;
+            let layout = layout_for(&b, 100.0, 0.0, 60.0);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &TabChrome::default(),
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            assert!(
+                !surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, _)| t == "[" || t == "]"),
+                "TabFrame::None must not paint any bracket glyph; text runs \
+                 were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// A bracket-framed tab with no close button at all still paints
+        /// its closing bracket, right after the label rather than after a
+        /// close glyph that doesn't exist.
+        #[test]
+        fn bracket_chrome_paints_closing_glyph_after_the_label_when_no_close_button() {
+            let mut b = bar(vec![tab("a")]);
+            b.tabs[0].is_active = true;
+            b.show_tab_close = false;
+            let layout = layout_for(&b, 100.0, 0.0, 60.0);
+            assert!(
+                layout.visible_tabs[0].close_bounds.is_none(),
+                "a bar with no close button must resolve no close_bounds"
+            );
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            let chrome = TabChrome::new(TabFrame::Brackets);
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &chrome,
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            assert!(
+                surface.text_runs.iter().any(|(_, t, _)| t == "]"),
+                "a bracket-framed, non-closable tab must still paint its \
+                 closing bracket; text runs were {:?}",
+                surface.text_runs,
             );
         }
 
@@ -1850,10 +2324,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             assert_eq!(
@@ -1894,10 +2371,13 @@ pub(crate) mod native_surface_paint {
                     &[],
                     None,
                     true,
+                    &TabChrome::default(),
                     TabBarPaintState::default(),
                     &mut surface,
                     &theme,
                     &Style::default(),
+                    0.0,
+                    0.0,
                 );
 
                 assert!(surface.fills.is_empty());
@@ -1927,10 +2407,13 @@ pub(crate) mod native_surface_paint {
                 &icons,
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &style,
+                0.0,
+                0.0,
             );
 
             let tab_x = layout.visible_tabs[0].bounds.x;
@@ -1961,10 +2444,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             let cb = layout.visible_tabs[0]
@@ -2008,13 +2494,21 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
-            let chip_y = layout.visible_tabs[0].bounds.y + pixel::TAB_CHIP_INSET_Y;
+            // The bar's 20.0 row height against `RecordingSurface`'s
+            // 14.0 stub line height clamps the chip inset below the
+            // fixed `TAB_CHIP_INSET_Y`, same as production's adaptive
+            // inset in `paint`.
+            let chip_inset_y = pixel::TAB_CHIP_INSET_Y.min(((20.0 - 14.0) / 2.0_f32).max(0.0));
+            let chip_y = layout.visible_tabs[0].bounds.y + chip_inset_y;
             assert!(
                 surface.fills.iter().any(|(r, c)| {
                     *c == accent && r.y == chip_y && r.height == pixel::TAB_ACCENT_THICKNESS
@@ -2042,10 +2536,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &Style::default(),
+                0.0,
+                0.0,
             );
 
             let cb = layout.visible_tabs[0]
@@ -2090,10 +2587,13 @@ pub(crate) mod native_surface_paint {
                 &[],
                 None,
                 true,
+                &TabChrome::default(),
                 TabBarPaintState::default(),
                 &mut surface,
                 &theme,
                 &style,
+                0.0,
+                0.0,
             );
 
             let tab_x = layout.visible_tabs[0].bounds.x;
@@ -2110,6 +2610,1870 @@ pub(crate) mod native_surface_paint {
                 label_run.0,
             );
         }
+    }
+}
+
+// Shared cell-grid paint implementation — the whole-cell counterpart to
+// [`native_surface_paint`], which paints the same primitive onto a pixel
+// canvas through [`crate::paint_surface::PaintSurface`]. Both live in this
+// module so a change to one is reviewed next to the other instead of
+// drifting in a backend directory.
+//
+// Takes `&mut ratatui::buffer::Buffer` directly rather than a
+// quadraui-local cell-surface abstraction, for the reason
+// [`crate::primitive::Primitive::paint_cells`] documents at length: a
+// terminal rasteriser picks individual glyphs (`×`, `│`, `[`, `]`) and
+// reckons in `char_cell_width` columns, neither of which a pixel-shaped
+// `PaintSurface` verb can express, so the cell path gets its own entry
+// point instead of a lying `PaintSurface` impl.
+//
+// `pub` rather than `pub(crate)` so a consumer writing its own
+// cell-grid renderer can reach the same painter `Primitive::paint_cells`
+// uses. `#[doc(hidden)]` keeps it off the documented surface, the same
+// way every `crate::tui::draw_*` rasteriser re-export is hidden.
+#[cfg(feature = "tui")]
+#[doc(hidden)]
+pub mod cell_paint {
+    use ratatui::layout::Rect;
+
+    #[allow(deprecated)]
+    use super::TabBarHits;
+    use super::{
+        fit_tab_label, tab_icon_at, tab_icon_cols, TabBar, TabBarGlyphs, TabBarLayout, TabChrome,
+        TabFrame, TabIcon, TabSeparator, TAB_CLOSE_CHAR, TAB_SEPARATOR_CHAR,
+    };
+    use crate::cell_surface::{solid_style, CellStyle, CellSurface};
+    use crate::text_util::char_cell_width;
+    use crate::theme::Theme;
+    use crate::types::{Color, Icon};
+
+    /// Resolve a [`TabBarGlyphs`] slot (the close or dirty override) to the
+    /// single `char` this rasteriser paints, falling back to `default` when
+    /// the slot is unset. Shared so the close-glyph and dirty-glyph
+    /// branches below don't repeat the same `Option` chain.
+    fn tab_glyph_char(icon: Option<&Icon>, nerd_fonts_enabled: bool, default: char) -> char {
+        icon.map(|icon| icon.resolve(nerd_fonts_enabled))
+            .and_then(|s| s.chars().next())
+            .unwrap_or(default)
+    }
+
+    /// Which tab the pointer is over and which one is pressed, as tab
+    /// indices into [`TabBar::tabs`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct TabCellPointer {
+        pub hovered_tab: Option<usize>,
+        pub pressed_tab: Option<usize>,
+    }
+
+    /// Paint `bar` into `area` on `surface` from the already-resolved `layout`,
+    /// and return its hit geometry.
+    ///
+    /// Per D6 this consumes a pre-computed [`TabBarLayout`] (built by the
+    /// caller via [`TabBar::layout`] with its native cell-width measurer)
+    /// and paints the resolved `visible_tabs` + `visible_segments`
+    /// verbatim — it never recomputes widths. The returned
+    /// `TabBarHits::available_cols` carries the tab-content width in cells
+    /// so the caller can adjust the scroll offset for the next frame.
+    ///
+    /// # Visual contract
+    ///
+    /// - **Bar background:** filled with `theme.tab_bar_bg`.
+    /// - **Active tab:** `tab_active_fg` + `tab_active_bg`. When
+    ///   [`TabBar::active_accent`] is `Some`, the filename portion (chars
+    ///   after the last `": "` in `tab.label`) gets a
+    ///   an underline in that accent colour.
+    /// - **Dirty tab:** the close cell shows `●` in `theme.foreground`
+    ///   instead of `×`.
+    /// - **Preview tab:** `*_preview_*_fg` in italics; combines
+    ///   with the underline accent when active.
+    /// - **Right segments:** painted in `tab_inactive_fg` (or
+    ///   `seg.is_active`'s `tab_active_fg`). Double-width glyphs (per
+    ///   `unicode-width`) use the wide-cell helpers.
+    /// - **Tab labels:** measured and painted in display columns, not
+    ///   `char`s — a double-width glyph (per `unicode-width`) occupies two
+    ///   columns and advances the cursor by 2, mirroring the right-segment
+    ///   loop. The measure side ([`Primitive::layout`]'s own TUI
+    ///   branch) must agree, or a tab is
+    ///   measured narrower than it paints.
+    /// - **Icons:** `icons` is a sidecar slice parallel to `bar.tabs` (see
+    ///   [`TabBar::icons`]), resolved through
+    ///   [`tab_icon_at`] / [`tab_icon_cols`] so a short slice means "no
+    ///   icon" rather than a panic. A decorated tab paints its glyph at the
+    ///   tab's leading edge in [`TabIcon::color`] — independent of the tab's
+    ///   active/inactive foreground, so the icon keeps its identity colour
+    ///   on an inactive tab — followed by a 1-column gap before the label.
+    ///   That reservation is [`tab_icon_cols`], exactly what the measure
+    ///   side adds to the tab's measured width, so paint and measurement
+    ///   cannot drift. Passing `&[]` paints no icons at all.
+    /// - **Chrome:** when `chrome.active_frame` is [`TabFrame::Brackets`],
+    ///   the active tab's full content — icon, label, and close glyph — is
+    ///   enclosed in literal `[` / `]` glyphs; the caller's measurer must
+    ///   have already reserved those columns in `layout`. See
+    ///   [`TabChrome::focused_index`] for the keyboard-focus reverse-video
+    ///   treatment.
+    /// - **Glyph overrides:** `glyphs: None` paints the default `×`/`●`
+    ///   marks. `Some` overrides only the marks it sets;
+    ///   `nerd_fonts_enabled` selects which half of each override [`Icon`]
+    ///   — `glyph` or `fallback` — is resolved (see
+    ///   [`crate::Backend::nerd_fonts_enabled`]), and is ignored when
+    ///   `glyphs` does not set the mark being drawn.
+    /// - **Pointer:** the tab `pointer` names as hovered or pressed has
+    ///   its background tinted with [`Theme::list_hover_bg`] or the deeper
+    ///   [`Theme::list_pressed_bg`] (pressed wins), the same tints the
+    ///   pixel painter uses.
+    ///
+    /// Downstream: vimcode's `tab_hit_width` (`src/render.rs`) is
+    /// deliberately pinned on a `.chars().count()` measure because it must
+    /// agree with what this rasteriser paints; its own doc comment names a
+    /// `display_width` measure here as the unblocker for switching. coord-tui
+    /// consumes the same tab bar and should be checked for the equivalent
+    /// assumption.
+    #[allow(deprecated)] // returns the deprecated `TabBarHits`
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        surface: &mut dyn CellSurface,
+        area: Rect,
+        bar: &TabBar,
+        icons: &[Option<TabIcon>],
+        chrome: &TabChrome,
+        layout: &TabBarLayout,
+        theme: &Theme,
+        glyphs: Option<&TabBarGlyphs>,
+        nerd_fonts_enabled: bool,
+        pointer: TabCellPointer,
+    ) -> TabBarHits {
+        if area.width == 0 || area.height == 0 {
+            return TabBarHits::default();
+        }
+
+        let bar_bg = theme.tab_bar_bg;
+        let btn_fg = theme.tab_inactive_fg;
+        let btn_fg_active = theme.tab_active_fg;
+        let foreground = theme.foreground;
+
+        // Fill bar background.
+        for x in area.x..area.x + area.width {
+            surface.put_char(x, area.y, ' ', solid_style(bar_bg, bar_bg));
+        }
+
+        // Hit geometry comes straight from the shared `TabBarLayout` via the
+        // same `tab_bar_hits_from_layout`/`shift_tab_bar_hits` pair the
+        // no-paint [`crate::DrawsPrimitives::layout_primitive`] twin
+        // (`crate::tui::backend`) already uses — this function only
+        // overrides `available_cols` with the tab-content width below and
+        // sets `correct_scroll_offset` to the offset `layout` resolved.
+        let mut hits = crate::backend::tab_bar_hits_from_layout(layout, bar);
+        crate::backend::shift_tab_bar_hits(&mut hits, area.x as f64);
+
+        // Tab-content width (engine feedback): bar minus reserved right area.
+        let reserved: u16 = bar.right_segments.iter().map(|s| s.width_cells).sum();
+        let tab_content_width = if area.width >= reserved {
+            (area.width - reserved) as usize
+        } else {
+            area.width as usize
+        };
+
+        // ── Right-aligned segments (from layout) ───────────────────────────
+        for vs in &layout.visible_segments {
+            let seg = &bar.right_segments[vs.segment_idx];
+            let fg = if seg.is_active { btn_fg_active } else { btn_fg };
+            let bx = area.x + vs.bounds.x.round() as u16;
+            let seg_end = bx + seg.width_cells;
+            let mut cx = bx;
+            for ch in seg.text.chars() {
+                if cx >= seg_end {
+                    break;
+                }
+                let w = char_cell_width(ch);
+                if w == 2 {
+                    if cx + 1 < seg_end + 1 {
+                        surface.put_wide(cx, area.y, ch, solid_style(fg, bar_bg));
+                        cx += 2;
+                    } else {
+                        cx += 1;
+                    }
+                } else {
+                    surface.put_char(cx, area.y, ch, solid_style(fg, bar_bg));
+                    cx += 1;
+                }
+            }
+        }
+
+        // ── Tabs (from layout) ─────────────────────────────────────────────
+        let accent = bar.active_accent;
+        let active_fg = theme.tab_active_fg;
+        let active_bg = theme.tab_active_bg;
+        let preview_active_fg = theme.tab_preview_active_fg;
+        let inactive_fg = theme.tab_inactive_fg;
+        let preview_inactive_fg = theme.tab_preview_inactive_fg;
+        let separator = theme.separator;
+
+        for vt in &layout.visible_tabs {
+            let tab = &bar.tabs[vt.tab_idx];
+            let tab_x = area.x + vt.bounds.x.round() as u16;
+
+            let (fg, bg) = match (tab.is_active, tab.is_preview) {
+                (true, true) => (preview_active_fg, active_bg),
+                (true, false) => (active_fg, active_bg),
+                (false, true) => (preview_inactive_fg, bar_bg),
+                (false, false) => (inactive_fg, bar_bg),
+            };
+            let resting_bg = if tab.is_active {
+                theme.tab_active_bg
+            } else {
+                theme.tab_bar_bg
+            };
+            let bg = if pointer.pressed_tab == Some(vt.tab_idx) {
+                theme.list_pressed_bg(resting_bg)
+            } else if pointer.hovered_tab == Some(vt.tab_idx) {
+                theme.list_hover_bg(resting_bg)
+            } else {
+                bg
+            };
+
+            // Keyboard-focus treatment: swap fg/bg — reverse video — across
+            // this tab's whole slot (icon, label, close/dirty glyph, bracket
+            // framing, and the trailing separator/blank cell) when
+            // `chrome.focused_index` names it. The caller composes this with
+            // its own focus-visible state (see [`TabChrome::focused_index`]'s
+            // doc): a click-suppressed focus passes `None` here, so no swap
+            // happens and the tab paints exactly as it would unfocused.
+            // `base_bg` keeps the tab's own pre-swap background available so
+            // a glyph painted in a colour other than `fg` (the close/dirty
+            // mark, the icon) can swap against it the same way the label
+            // does, rather than keeping its own hue unswapped on an
+            // already-inverted background.
+            let is_focused = chrome.focused_index == Some(vt.tab_idx);
+            let base_bg = bg;
+            let (fg, bg) = if is_focused { (bg, fg) } else { (fg, bg) };
+            let swap_against = |glyph_fg: Color, base: Color| {
+                if is_focused {
+                    (base, glyph_fg)
+                } else {
+                    (glyph_fg, base)
+                }
+            };
+            let swap_against_base = |glyph_fg: Color| swap_against(glyph_fg, base_bg);
+
+            // When chrome requests bracket framing, the active tab's
+            // full content — icon, label, close glyph — is enclosed in `[` /
+            // `]`. `lead` shifts every subsequent paint position right by one
+            // column to make room for the opening bracket; the closing
+            // bracket is painted after the close glyph (or after the label,
+            // for a bar with no close button) below.
+            let bracket_active = matches!(chrome.active_frame, TabFrame::Brackets) && tab.is_active;
+            let lead: u16 = if bracket_active { 1 } else { 0 };
+            if bracket_active {
+                surface.put_char(tab_x, area.y, '[', solid_style(fg, bg));
+            }
+
+            // Icon glyph, if this tab has one — painted before the label in
+            // its own colour, independent of the tab's active/inactive fg.
+            // `tab_icon_cols` (glyph width + 1-column gap) is exactly what
+            // the measure side added to this tab's measured width, so the
+            // label loop below can start right after it without re-deriving
+            // the reservation.
+            let icon_cols = tab_icon_cols(icons, vt.tab_idx);
+            if let Some(icon) = tab_icon_at(icons, vt.tab_idx) {
+                let (icon_fg, icon_bg) = swap_against_base(icon.color);
+                let icon_end = tab_x + lead + icon_cols;
+                let mut cx = tab_x + lead;
+                for ch in icon.glyph.chars() {
+                    if cx >= icon_end {
+                        break;
+                    }
+                    let w = char_cell_width(ch);
+                    if w == 2 {
+                        surface.put_wide(cx, area.y, ch, solid_style(icon_fg, icon_bg));
+                        cx += 2;
+                    } else {
+                        surface.put_char(cx, area.y, ch, solid_style(icon_fg, icon_bg));
+                        cx += 1;
+                    }
+                }
+            }
+
+            // Layout carries total tab width; close_bounds (when present)
+            // covers the close-glyph cells (already positioned before any
+            // trailing chrome via `TabMeasure::trailing_width`). Label
+            // occupies the cells between the leading bracket (if any) and
+            // close_bounds.x.
+            let tab_width = vt.bounds.width.round() as u16;
+            // A bracket-framed tab with no close button still reserves its
+            // last column for the closing bracket; `close_bounds` is `None`
+            // in that case (no close button), so it isn't already excluded
+            // from `tab_width` the way the close region is.
+            let trailing_bracket_no_close: u16 = if bracket_active && vt.close_bounds.is_none() {
+                1
+            } else {
+                0
+            };
+            let label_end = match vt.close_bounds {
+                Some(cb) => area.x + cb.x.round() as u16,
+                None => tab_x + tab_width - trailing_bracket_no_close,
+            };
+            let tab_end = tab_x + tab_width;
+
+            // The label's cell budget is whatever sits between the leading
+            // bracket/icon slot and `label_end` (the close glyph, trailing
+            // bracket, or tab edge). A label that doesn't fit is
+            // ellipsis-truncated through the shared [`fit_tab_label`] rather
+            // than hard-clipped mid-glyph — the same `…`-costs-one-cell
+            // convention `truncate_with_ellipsis` uses everywhere else in
+            // the crate.
+            let leading_slot = (lead + icon_cols) as f32;
+            let trailing_slot = (tab_end.saturating_sub(label_end)) as f32;
+            let fitted_label = fit_tab_label(
+                &tab.label,
+                tab_width as f32,
+                leading_slot,
+                trailing_slot,
+                |s| crate::text_util::display_width(s) as f32,
+            );
+
+            // Filename (after the last ": ") carries the underline accent.
+            // Computed off the fitted label so an ellipsis-truncated cut
+            // before the ": " boundary falls back to treating the whole
+            // visible text as "filename" rather than indexing stale offsets
+            // from the untruncated original.
+            let prefix_len = fitted_label.rfind(": ").map(|p| p + 2).unwrap_or(0);
+
+            // Stride by display width, not by `char`: a double-width
+            // glyph (CJK, many emoji) must land in two columns, mirroring the
+            // right-segment loop above. The measure side computes
+            // `label_end`'s budget with the same `display_width` function, so
+            // the two sides agree.
+            let mut x = tab_x + lead + icon_cols;
+            for (ci, ch) in fitted_label.chars().enumerate() {
+                if x >= label_end {
+                    break;
+                }
+                let in_filename = ci >= prefix_len;
+                let style = CellStyle {
+                    italic: tab.is_preview,
+                    underline: if in_filename && tab.is_active {
+                        accent
+                    } else {
+                        None
+                    },
+                    ..solid_style(fg, bg)
+                };
+                let w = char_cell_width(ch);
+                if w == 2 {
+                    if x + 1 < label_end + 1 {
+                        surface.put_wide(x, area.y, ch, style);
+                        x += 2;
+                    } else {
+                        // Not enough budget left for the glyph's second column
+                        // — skip rather than paint half of a wide char.
+                        x += 1;
+                    }
+                } else {
+                    surface.put_char(x, area.y, ch, style);
+                    x += 1;
+                }
+            }
+
+            // Close glyph: ● for dirty, × otherwise (or the app-supplied
+            // override from `glyphs`).
+            if vt.close_bounds.is_some() && x < tab_end {
+                let (close_ch, close_fg) = if tab.is_dirty {
+                    let ch = tab_glyph_char(
+                        glyphs.and_then(TabBarGlyphs::dirty_glyph),
+                        nerd_fonts_enabled,
+                        '●',
+                    );
+                    (ch, foreground)
+                } else {
+                    let ch = tab_glyph_char(
+                        glyphs.and_then(TabBarGlyphs::close_glyph),
+                        nerd_fonts_enabled,
+                        TAB_CLOSE_CHAR,
+                    );
+                    let fg = if tab.is_active { active_fg } else { separator };
+                    (ch, fg)
+                };
+                let (close_fg, close_bg) = swap_against_base(close_fg);
+                surface.put_char(x, area.y, close_ch, solid_style(close_fg, close_bg));
+                x += 1;
+            }
+            // The closing bracket lands right after the close glyph
+            // (or right after the label, for a bracket-framed tab with no
+            // close button) — taking the place of the plain trailing
+            // separator cell a non-bracket tab paints here.
+            if bracket_active {
+                if x < tab_end {
+                    surface.put_char(x, area.y, ']', solid_style(fg, bg));
+                }
+            } else if x < tab_end {
+                if vt.close_bounds.is_none() && chrome.separator == TabSeparator::Rule {
+                    // No close button reserved for this tab — the measurer
+                    // reserved this cell as a separator column instead, so
+                    // paint a visible rule rather than blank space;
+                    // otherwise adjacent labels read as one run of text with
+                    // only bold-vs-not telling them apart.
+                    let (sep_fg, sep_bg) = swap_against(separator, bar_bg);
+                    surface.put_char(x, area.y, TAB_SEPARATOR_CHAR, solid_style(sep_fg, sep_bg));
+                } else {
+                    // Trailing separator space (within tab bounds, normally
+                    // bar bg; tracks the already-swapped `bg` instead when
+                    // focused, so a focused tab's reverse-video band reaches
+                    // its right edge rather than stopping one column short).
+                    let trailing_bg = if is_focused { bg } else { bar_bg };
+                    surface.put_char(x, area.y, ' ', solid_style(trailing_bg, trailing_bg));
+                }
+            }
+        }
+
+        hits.available_cols = tab_content_width;
+        // The layout already resolved the offset that shows the active tab.
+        hits.correct_scroll_offset = layout.resolved_scroll_offset;
+        hits
+    }
+}
+
+// ── `crate::primitive::Primitive` + `crate::interactive::Interactive` ──
+//
+// The backend-neutral widget-contract seam for `TabBar`, and the only
+// way a tab strip reaches any backend: `layout` owns the
+// measure-then-layout logic (the TUI branch is a char-cell measurer; the
+// pixel branch is `layout_metrics::pixel_tab_bar_layout_fitting_boundary`
+// fed by `LayoutCtx::text_width`, i.e. the calling backend's own
+// `Backend::measure_text`, so the shared layout places tabs at the same
+// glyph widths the painter draws them at). `paint`/`paint_cells` call
+// this module's two shared painters — `native_surface_paint::paint` /
+// `cell_paint::paint`. `Interactive::handle` owns the keyboard model.
+//
+// Chrome, icons and glyph overrides reach this seam as the descriptor
+// fields `TabBar::chrome`, `TabBar::icons` and `TabBar::glyphs`, since
+// `Primitive::layout`/`paint`/`paint_cells` only ever see `&self` and
+// `DynWidget::paint`'s `&dyn PaintState` carries no paint-time sidecar.
+// `layout` reserves the icon column widths, and both painters forward the
+// three fields to the shared painters.
+//
+// # Scope gaps against the full widget-contract recipe
+//
+// - **`focus()` is `FocusSpec::Stop`, not `Children`.** Matches
+//   `ListView`/`CellGrid`'s own precedent for a composite widget with
+//   internal keyboard navigation (one Tab stop; arrow keys move an
+//   internal cursor) rather than one keyboard stop per tab. The pointer
+//   side is separate and does name every part: `Interactive::sub_regions`
+//   publishes each tab body, close button, scroll chevron and clickable
+//   right segment as a `TabBarSubPart` tag, which is what the painted-
+//   layout record hit-tests. `handle` still resolves a click through
+//   `TabBarLayout::hit_test` against the `local` point, since the
+//   runtime's own mouse routing
+//   (`crate::runtime::route_widget_pointer_down`) delivers
+//   `RoutedEvent::Pointer { sub: None, .. }`.
+/// Resolve a [`TabBar`]'s layout in **character cells** — the cell-grid
+/// counterpart of [`crate::primitives::layout_metrics::pixel_tab_bar_layout`],
+/// and the one measurer behind every TUI tab-bar entry point
+/// ([`crate::tui::tui_tab_bar_layout`], `TuiBackend`'s chrome methods and
+/// [`crate::primitive::Primitive::layout`]'s cell branch), so a bar drawn
+/// through any of them can never disagree about where a tab starts.
+///
+/// `width`/`height` are the bar's own cell extent. Per tab it reserves, on
+/// top of the label's display width:
+///
+/// - the icon glyph and its gap ([`tab_icon_cols`]) when `icons` has an
+///   entry for that tab;
+/// - `[` and `]` around the active tab when `chrome` requests
+///   [`TabFrame::Brackets`] — one column each, with the close glyph
+///   itself inside the frame;
+/// - [`TAB_CLOSE_COLS`] for a closable tab on a bar with
+///   [`TabBar::show_tab_close`];
+/// - [`TAB_SEPARATOR_COLS`] for a tab with neither a close glyph nor
+///   bracket framing when `chrome.separator` is [`TabSeparator::Rule`], so
+///   adjacent labels still paint with a visible boundary
+///   (`cell_paint::paint` fills that column with
+///   [`crate::tui::TAB_SEPARATOR_CHAR`]); nothing under
+///   [`TabSeparator::None`].
+///
+/// The strip starts at [`TabBar::scroll_offset`] while that offset shows
+/// the active tab. When it does not, the strip starts at
+/// [`TabBar::fit_active_scroll_offset`]'s answer instead, so the active tab
+/// is always painted and [`TabBarLayout::resolved_scroll_offset`] carries
+/// the offset to store for the next frame.
+///
+/// The returned [`TabBarLayout`] is bar-relative, with no scroll arrows
+/// (TUI paints none).
+#[cfg(feature = "tui")]
+pub(crate) fn cell_tab_bar_layout(
+    bar: &TabBar,
+    width: f32,
+    height: f32,
+    icons: &[Option<TabIcon>],
+    chrome: &TabChrome,
+) -> TabBarLayout {
+    let close_cols = if bar.show_tab_close {
+        TAB_CLOSE_COLS as usize
+    } else {
+        0
+    };
+    let separator_cols = match chrome.separator {
+        TabSeparator::Rule => TAB_SEPARATOR_COLS as usize,
+        TabSeparator::None => 0,
+    };
+    let brackets = matches!(chrome.active_frame, TabFrame::Brackets);
+    let reservation = |i: usize| -> (bool, bool) {
+        let tab = &bar.tabs[i];
+        (
+            brackets && tab.is_active,
+            bar.show_tab_close && tab.is_closable,
+        )
+    };
+    let tab_widths: Vec<usize> = (0..bar.tabs.len())
+        .map(|i| {
+            let base = crate::text_util::display_width(&bar.tabs[i].label)
+                + tab_icon_cols(icons, i) as usize;
+            match reservation(i) {
+                // `[` + close glyph + `]`, replacing the plain
+                // glyph + separator reservation.
+                (true, true) => base + 3,
+                // `[` + `]` around a label with no close glyph.
+                (true, false) => base + 2,
+                (false, true) => base + close_cols,
+                (false, false) => base + separator_cols,
+            }
+        })
+        .collect();
+    let measure_tab = |i: usize| match reservation(i) {
+        (true, true) => TabMeasure::new(tab_widths[i] as f32, 1.0).with_trailing(1.0),
+        (_, true) => TabMeasure::new(tab_widths[i] as f32, close_cols as f32),
+        _ => TabMeasure::new(tab_widths[i] as f32, 0.0),
+    };
+    let measure_segment = |i: usize| SegmentMeasure::new(bar.right_segments[i].width_cells as f32);
+    let layout = bar.layout(width, height, 0.0, measure_tab, measure_segment);
+    let Some(active) = bar.tabs.iter().position(|t| t.is_active) else {
+        return layout;
+    };
+    if layout.visible_tabs.iter().any(|vt| vt.tab_idx == active) {
+        return layout;
+    }
+    let segments_width: f32 = layout
+        .visible_segments
+        .iter()
+        .map(|vs| vs.bounds.width)
+        .sum();
+    let tab_area = (width - segments_width).max(0.0) as usize;
+    let fitted =
+        TabBar::fit_active_scroll_offset(active, bar.tabs.len(), tab_area, |i| tab_widths[i]);
+    bar.layout_at(fitted, width, height, 0.0, measure_tab, measure_segment)
+}
+
+/// Translate every `Rect` inside a bar-relative [`TabBarLayout`] by
+/// `(dx, dy)` — [`native_surface_paint::paint`]'s `surface_*` calls paint
+/// every tab/segment/scroll-arrow rect verbatim from `layout` (see that
+/// function's own "Coordinate space" doc), and a generic
+/// `&mut dyn PaintSurface` has no translate verb, so
+/// [`Primitive::paint`](crate::primitive::Primitive::paint)'s pixel
+/// branch bakes the widget rect's own `(x, y)` into a translated copy of
+/// the computed `TabBarLayout` instead of passing the bar-relative one
+/// straight through — the painter's own background fill then gets that
+/// same offset via `bar_x`/`bar_y` so it lands in the same place as
+/// every translated rect.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+fn translate_tab_bar_layout(mut layout: TabBarLayout, dx: f32, dy: f32) -> TabBarLayout {
+    let shift = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.width, r.height);
+    for vt in &mut layout.visible_tabs {
+        vt.bounds = shift(vt.bounds);
+        vt.close_bounds = vt.close_bounds.map(shift);
+    }
+    for vs in &mut layout.visible_segments {
+        vs.bounds = shift(vs.bounds);
+    }
+    layout.scroll_left = layout.scroll_left.map(shift);
+    layout.scroll_right = layout.scroll_right.map(shift);
+    for (r, _) in &mut layout.hit_regions {
+        *r = shift(*r);
+    }
+    layout
+}
+
+/// [`crate::primitive::Primitive::Layout`] for [`TabBar`] — the
+/// bar-relative [`TabBarLayout`] paired with the absolute area it was
+/// laid out into and the Nerd-Font toggle resolved at layout time.
+///
+/// `layout`'s own `visible_tabs`/`visible_segments`/`hit_regions` stay
+/// bar-relative (origin at this struct's own [`Self::area`] top-left) —
+/// the same convention [`crate::interactive::RoutedEvent::Pointer`]'s own
+/// `local` field uses, so [`Interactive::handle`] hit-tests against
+/// `layout.layout` directly without subtracting [`Self::area`] first.
+///
+/// `#[non_exhaustive]`: backend-returned, never constructed by a
+/// consumer via struct literal, same convention as [`TabBarLayout`]
+/// itself.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TabBarPrimitiveLayout {
+    /// Absolute area [`crate::primitive::Primitive::layout`] was called
+    /// with.
+    pub area: Rect,
+    /// Nerd-Font toggle resolved from
+    /// [`crate::primitive::LayoutCtx::nerd_fonts_enabled`] at layout
+    /// time.
+    pub nerd_fonts_enabled: bool,
+    /// The bar-relative layout itself.
+    pub layout: TabBarLayout,
+    /// The scroll offset that keeps the active tab visible under this
+    /// frame's real measurements — [`crate::primitives::layout_metrics::
+    /// pixel_tab_bar_layout`]'s own `corrected_scroll_offset` on the pixel
+    /// branch, computed via [`TabBar::fit_active_scroll_offset`]. `layout
+    /// .resolved_scroll_offset` is `self.scroll_offset` merely clamped to
+    /// a valid index (see that field's own doc); a caller that wants the
+    /// *next* frame's strip to keep the active tab in view writes this
+    /// field back to its stored scroll state instead, the "two-pass
+    /// paint" pattern [`TabBar::layout`]'s own doc describes. On the TUI
+    /// branch this equals `layout.resolved_scroll_offset`: the cell layout
+    /// already starts the strip at an offset that shows the active tab
+    /// (see `cell_tab_bar_layout`), so the painted frame needs no second
+    /// pass.
+    pub corrected_scroll_offset: usize,
+}
+
+impl crate::primitive::Primitive for TabBar {
+    type Layout = TabBarPrimitiveLayout;
+    type Event = TabBarEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// Every tab label's width side by side, three rows tall (top border,
+    /// labels, bottom border) — what a container sizing this bar to its
+    /// content gives it.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let _ = avail;
+        let width = self
+            .tabs
+            .iter()
+            .map(|tab| tab.label.chars().count() as f32 * ctx.char_width.max(1.0))
+            .sum::<f32>();
+        crate::NaturalSize::new(Some(width), Some(3.0 * ctx.line_height.max(1.0)))
+    }
+
+    /// Round-trips through [`crate::frame::OwnedContent::TabBar`], so a
+    /// `TabBar` reached through [`crate::frame::Surface::Widget`] replays
+    /// through [`crate::backend::DrawsPrimitives::draw_primitive`] and
+    /// hit-tests as [`crate::frame::FrameZone::Widget`] after capture,
+    /// exactly as it does live — see that variant's own doc.
+    fn capture(&self) -> crate::frame::OwnedContent {
+        crate::frame::OwnedContent::TabBar(self.clone())
+    }
+
+    /// The bar lays out as its resolved descriptor ([`TabBar::live`]).
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            let state = state.and_then(|s| s.downcast_ref::<TabBarState>());
+            match self.live(state) {
+                std::borrow::Cow::Owned(live) => Some(live),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        });
+        match &live {
+            Some(live) => live.primitive_layout(ctx, rect),
+            None => self.primitive_layout(ctx, rect),
+        }
+    }
+
+    fn paint(
+        &self,
+        layout: &Self::Layout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        self.live(env.widget_state_as::<TabBarState>())
+            .paint_at(layout, surface, env);
+    }
+
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &Self::Layout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        self.live(env.widget_state_as::<TabBarState>())
+            .paint_cells_at(layout, cells, env);
+    }
+}
+
+impl TabBar {
+    fn primitive_layout(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+    ) -> TabBarPrimitiveLayout {
+        // Same TUI-vs-pixel-backend discriminator `ListView`/`DataTable`'s
+        // own `Primitive::layout` use — see `LayoutCtx::units`'s own doc
+        // for why `ctx.units()` is reliable even when both features are
+        // compiled into the same binary.
+        #[cfg(feature = "tui")]
+        {
+            if matches!(ctx.units(), crate::primitive::Units::Cells) {
+                // The same measurer this module's own cell painter
+                // entry point resolves its own layout through, so this
+                // seam can never drift from what TUI paints — fed the
+                // descriptor's own icon list and chrome request.
+                let layout =
+                    cell_tab_bar_layout(self, rect.width, rect.height, &self.icons, &self.chrome);
+                let corrected_scroll_offset = layout.resolved_scroll_offset;
+                return TabBarPrimitiveLayout {
+                    area: rect,
+                    nerd_fonts_enabled: ctx.nerd_fonts_enabled,
+                    layout,
+                    corrected_scroll_offset,
+                };
+            }
+        }
+        // Tab labels, close glyphs and right segments are chrome —
+        // painted in the backend's UI font by every
+        // painted by this module's pixel painter — so this measures them through the
+        // calling backend's own `Backend::measure_text` for
+        // `FontRole::Chrome`, the same font those rasterisers resolve.
+        // Without a measurer in reach (`LayoutCtx::new`) it degrades to
+        // the `ctx.char_width` approximation.
+        //
+        // Known gap: a preview tab (`TabItem::is_preview`) is rasterised
+        // in an *italic* variant of the chrome font, and `FontRole` has
+        // no italic member, so its label is measured here in the upright
+        // face. Widths for a bar containing preview tabs can therefore
+        // still drift slightly from what the pixel rasteriser paints.
+        let measure = crate::primitives::layout_metrics::LayoutCtxMeasure {
+            ctx,
+            role: crate::FontRole::Chrome,
+        };
+        let (tab_pad, tab_inner_gap, tab_outer_gap) = if self.compact {
+            (
+                crate::primitives::layout_metrics::pixel::TAB_PAD_COMPACT,
+                crate::primitives::layout_metrics::pixel::TAB_INNER_GAP_COMPACT,
+                crate::primitives::layout_metrics::pixel::TAB_OUTER_GAP_COMPACT,
+            )
+        } else {
+            // The same `Style::tab_padding_x` every pixel rasteriser reads
+            // for a non-compact bar.
+            (
+                ctx.style().tab_padding_x,
+                crate::primitives::layout_metrics::pixel::TAB_INNER_GAP,
+                crate::primitives::layout_metrics::pixel::TAB_OUTER_GAP,
+            )
+        };
+        let tab_name_widths: Vec<f32> = self
+            .tabs
+            .iter()
+            .map(|t| crate::primitives::layout_metrics::TextMeasure::width_of(&measure, &t.label))
+            .collect();
+        // Icon glyphs are measured in the font the rasteriser paints them
+        // in, which is not always the chrome font: GTK appends a Nerd Font
+        // fallback family for this pass (`gtk::tab_icon_font`).
+        let icon_measure = crate::primitives::layout_metrics::LayoutCtxMeasure {
+            ctx,
+            role: crate::FontRole::Icon,
+        };
+        let tab_icon_extras = crate::primitives::layout_metrics::pixel_tab_icon_extras(
+            &icon_measure,
+            self.tabs.len(),
+            &self.icons,
+        );
+        // A boundary tab that doesn't fit at full width shrinks to an
+        // ellipsised label rather than disappearing — the same composition
+        // the GTK and macOS rasterisers lay out with; the shared painter
+        // ellipsises the label to the narrowed bounds.
+        let (layout, corrected_scroll_offset, _available_cols, _fitted) =
+            crate::primitives::layout_metrics::pixel_tab_bar_layout_fitting_boundary(
+                self,
+                rect.width,
+                rect.height,
+                tab_pad,
+                tab_inner_gap,
+                tab_outer_gap,
+                &tab_name_widths,
+                &tab_icon_extras,
+                &self.chrome,
+                &measure,
+            );
+        TabBarPrimitiveLayout {
+            area: rect,
+            nerd_fonts_enabled: ctx.nerd_fonts_enabled,
+            layout,
+            corrected_scroll_offset,
+        }
+    }
+
+    fn paint_at(
+        &self,
+        layout: &TabBarPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let style = env.style();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        {
+            // See `translate_tab_bar_layout`'s own doc: bakes
+            // `layout.area`'s own origin into a translated copy of the
+            // bar-relative layout, then passes the same `(x, y)` as
+            // `bar_x`/`bar_y` so the shared painter's own background-fill
+            // rect lines up with it too.
+            let translated =
+                translate_tab_bar_layout(layout.layout.clone(), layout.area.x, layout.area.y);
+            // Hover and press come from the paint env; the focus request
+            // is not pointer-derived, so it comes from `chrome`.
+            let pointer = TabPointer::from_env(self, env);
+            let state = native_surface_paint::TabBarPaintState {
+                hovered_tab: pointer.hovered_tab,
+                pressed_tab: pointer.pressed_tab,
+                hovered_close_tab: pointer.hovered_close_tab,
+                focused_index: self.chrome.focused_index,
+            };
+            native_surface_paint::paint(
+                self,
+                &translated,
+                &self.icons,
+                Some(&self.glyphs),
+                layout.nerd_fonts_enabled,
+                &self.chrome,
+                state,
+                surface,
+                theme,
+                style,
+                layout.area.x,
+                layout.area.y,
+            );
+        }
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (layout, surface, theme, style);
+        }
+    }
+
+    /// Delegates straight to [`cell_paint::paint`] with an absolute
+    /// `area` derived from [`TabBarPrimitiveLayout::area`] — the one
+    /// cell-grid tab-strip painter this crate has.
+    #[cfg(feature = "tui")]
+    #[allow(deprecated)] // `cell_paint::paint` returns the deprecated `TabBarHits`
+    fn paint_cells_at(
+        &self,
+        layout: &TabBarPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
+        let pointer = TabPointer::from_env(self, env);
+        let _ = cell_paint::paint(
+            cells,
+            area,
+            self,
+            &self.icons,
+            &self.chrome,
+            &layout.layout,
+            theme,
+            Some(&self.glyphs),
+            layout.nerd_fonts_enabled,
+            cell_paint::TabCellPointer {
+                hovered_tab: pointer.hovered_tab,
+                pressed_tab: pointer.pressed_tab,
+            },
+        );
+    }
+}
+
+// ── Interactive: keyboard nav + mouse click ─────────────────────────
+//
+// `state.focused_index` is the keyboard-focused tab, moved by Left/Right
+// (clamped into the bar, starting from tab `0` when nothing is focused)
+// and activated by Enter/Space. While the state names no tab, the
+// descriptor's own [`TabChrome::focused_index`] is the current one, so a
+// host that threads focus through the descriptor keeps its place.
+
+impl WidgetAction for TabBarEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::TabBar(id, self)
+    }
+}
+
+/// [`Interactive::State`] for [`TabBar`] — see this section's module doc
+/// for why it carries only the keyboard-focused tab index,
+/// [`TabChrome::focused_index`]'s live counterpart.
+///
+/// `#[non_exhaustive]`: a future field add here is additive, same
+/// convention as [`TabBarLayout`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabBarState {
+    /// The tab Left/Right has moved keyboard focus to. `None` until the
+    /// first arrow press. The app threads this back onto the next
+    /// frame's [`TabChrome::focused_index`] (with its own focus-visible
+    /// composition — see that field's doc) to paint the reverse-video
+    /// treatment.
+    pub focused_index: Option<usize>,
+    /// The tab the last activation landed on, against the descriptor's
+    /// active tab (the first `is_active` tab) — see
+    /// [`crate::behaviour::row_window::HostLatch`]. An app that never
+    /// echoes [`TabBarEvent::TabActivated`] still sees the click.
+    pub active: crate::behaviour::row_window::HostLatch<Option<usize>>,
+}
+
+impl TabBarState {
+    /// Record an activation of tab `index` on `bar`.
+    pub fn activate(&mut self, bar: &TabBar, index: usize) {
+        self.active.set(&bar.descriptor_active(), Some(index));
+    }
+
+    /// Renumber after tab `closed` closes: later tabs shift down by one,
+    /// and the closed tab itself, if active, leaves nothing active.
+    pub fn close(&mut self, closed: usize) {
+        self.active.map(|idx| match *idx {
+            Some(i) if i == closed => None,
+            Some(i) if i > closed => Some(i - 1),
+            other => other,
+        });
+    }
+}
+
+impl TabBar {
+    /// The active tab the descriptor marks: the first `is_active` tab.
+    pub fn descriptor_active(&self) -> Option<usize> {
+        self.tabs.iter().position(|t| t.is_active)
+    }
+
+    /// The active tab `state` resolves this bar to — the widget's own
+    /// last activation while the descriptor still marks what it marked
+    /// then, the descriptor's otherwise. Out-of-range resolves to `None`.
+    pub fn resolved_active(&self, state: Option<&TabBarState>) -> Option<usize> {
+        let desc = self.descriptor_active();
+        state
+            .map_or(desc, |s| s.active.get(&desc))
+            .filter(|&i| i < self.tabs.len())
+    }
+
+    /// This bar with `state`'s resolved active tab marked `is_active` —
+    /// the descriptor it lays out and paints as.
+    pub fn live(&self, state: Option<&TabBarState>) -> std::borrow::Cow<'_, Self> {
+        let active = self.resolved_active(state);
+        if active == self.descriptor_active() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut live = self.clone();
+        for (i, tab) in live.tabs.iter_mut().enumerate() {
+            tab.is_active = Some(i) == active;
+        }
+        std::borrow::Cow::Owned(live)
+    }
+}
+
+/// Canonical key string for [`TabBarEvent::KeyPressed`] — the same
+/// spelling [`NamedKey::name`] already promises, mirroring
+/// `crate::primitives::list`'s own identically-named private helper so
+/// every `KeyPressed` event in the crate agrees on one spelling.
+fn tab_bar_key_to_event_string(key: &Key) -> String {
+    match key {
+        Key::Char(c) => c.to_string(),
+        Key::Named(named) => named.name().into_owned(),
+    }
+}
+
+impl TabBar {
+    /// Dispatch one keystroke against live [`TabBarState`]. Left/Right move
+    /// `state.focused_index` (clamped into `0..tabs.len()`, starting
+    /// from tab `0` when nothing was focused yet); Enter/Space activate
+    /// the currently focused tab; every other key is reported via
+    /// [`EventCx::emit`] as the raw [`TabBarEvent::KeyPressed`] an app
+    /// may bind its own hotkeys to, then declared [`Handled::Ignored`]
+    /// rather than claimed — see [`Interactive::handle`]'s own doc for
+    /// why an unclaimed key must still bubble.
+    fn handle_key_routed(
+        &self,
+        state: &mut TabBarState,
+        key: &Key,
+        modifiers: &Modifiers,
+        cx: &mut EventCx,
+    ) -> Handled<TabBarEvent> {
+        if self.tabs.is_empty() {
+            return Handled::Ignored;
+        }
+        let focused = state.focused_index.or(self.chrome.focused_index);
+        match key {
+            Key::Named(NamedKey::Left) => {
+                let cur = focused.unwrap_or(0);
+                let next = cur.saturating_sub(1);
+                state.focused_index = Some(next);
+                Handled::Event(TabBarEvent::FocusMoved { index: next })
+            }
+            Key::Named(NamedKey::Right) => {
+                let cur = focused.unwrap_or(0);
+                let next = (cur + 1).min(self.tabs.len() - 1);
+                state.focused_index = Some(next);
+                Handled::Event(TabBarEvent::FocusMoved { index: next })
+            }
+            Key::Named(NamedKey::Enter) | Key::Char(' ') => match focused {
+                Some(index) => {
+                    state.activate(self, index);
+                    Handled::Event(TabBarEvent::TabActivated { index })
+                }
+                None => Handled::Ignored,
+            },
+            _ => {
+                cx.emit(
+                    TabBarEvent::KeyPressed {
+                        key: tab_bar_key_to_event_string(key),
+                        modifiers: *modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
+                Handled::Ignored
+            }
+        }
+    }
+}
+
+impl Interactive for TabBar {
+    type State = TabBarState;
+    type Action = TabBarEvent;
+
+    /// One focus stop as a whole — see this section's parent doc's
+    /// "`focus()` is `FocusSpec::Stop`, not `Children`" bullet.
+    /// [`FocusSpec::None`] for an empty bar — there is no tab for
+    /// keyboard focus to land on.
+    fn focus(&self) -> FocusSpec {
+        if self.tabs.is_empty() {
+            FocusSpec::None
+        } else {
+            FocusSpec::Stop
+        }
+    }
+
+    /// Every tab body, close button, scroll chevron and clickable right
+    /// segment this layout resolved — [`tab_bar_sub_regions`], the same
+    /// geometry [`tab_part_center`] reads back out of the painted-layout
+    /// record.
+    ///
+    /// [`TabBarPrimitiveLayout::layout`] is already bar-relative (see
+    /// that field's doc), which is exactly the widget-local space
+    /// [`Interactive::sub_regions`] asks for — no translation needed
+    /// here.
+    fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        tab_bar_sub_regions(&layout.layout)
+    }
+
+    fn handle(
+        &self,
+        state: &mut TabBarState,
+        event: &RoutedEvent,
+        layout: &Self::Layout,
+        cx: &mut EventCx,
+    ) -> Handled<TabBarEvent> {
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                local,
+                ..
+            } => match layout.layout.hit_test(local.x, local.y) {
+                TabBarHit::Tab(index) => {
+                    cx.request_focus(None);
+                    state.focused_index = Some(index);
+                    state.activate(self, index);
+                    Handled::Event(TabBarEvent::TabActivated { index })
+                }
+                TabBarHit::TabClose(index) => {
+                    cx.request_focus(None);
+                    state.close(index);
+                    Handled::Event(TabBarEvent::TabClosed { index })
+                }
+                TabBarHit::RightSegment(id) => {
+                    cx.request_focus(None);
+                    Handled::Event(TabBarEvent::ButtonClicked { id })
+                }
+                // No `TabBarEvent` exists yet for a scroll-chevron click
+                // (see this section's parent doc) and empty space is
+                // simply not actionable.
+                TabBarHit::ScrollLeft | TabBarHit::ScrollRight | TabBarHit::Empty => {
+                    Handled::Ignored
+                }
+            },
+            RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
+                self.handle_key_routed(state, key, modifiers, cx)
+            }
+            // The assistive-technology default action activates whichever
+            // tab keyboard focus already names, falling back to the
+            // bar's own `is_active` tab when nothing has been
+            // keyboard-focused yet — the same "describe what a real
+            // keyboard/mouse gesture would do" contract
+            // `a11y::action::route_action`'s own doc states.
+            RoutedEvent::Action(A11yAction::Click) => {
+                let index = state
+                    .focused_index
+                    .filter(|&i| i < self.tabs.len())
+                    .or_else(|| self.resolved_active(Some(state)));
+                match index {
+                    Some(index) => {
+                        state.activate(self, index);
+                        Handled::Event(TabBarEvent::TabActivated { index })
+                    }
+                    None => Handled::Ignored,
+                }
+            }
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// A `TabActivated`/`TabClosed` for this bar the host delivered on the
+    /// app's behalf moves the active tab exactly as a click would.
+    fn follow_event(&self, state: &mut TabBarState, event: &crate::UiEvent) {
+        match event {
+            crate::UiEvent::TabBar(id, TabBarEvent::TabActivated { index }) if *id == self.id => {
+                state.activate(self, *index);
+            }
+            crate::UiEvent::TabBar(id, TabBarEvent::TabClosed { index }) if *id == self.id => {
+                state.close(*index);
+            }
+            _ => {}
+        }
+    }
+
+    fn state_summary(&self, state: &TabBarState) -> crate::interactive::StateSummary {
+        crate::interactive::StateSummary::default()
+            .with_active_tab(self.resolved_active(Some(state)))
+    }
+}
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    use crate::event::{NamedKey, Point};
+    use crate::interactive::EventHost;
+    use crate::primitive::{LayoutCtx, Primitive, Units};
+    use crate::PointerShape;
+
+    /// Minimal [`EventHost`] mock — the same shape
+    /// `crate::primitives::list`'s own module tests use.
+    #[derive(Debug, Default)]
+    struct MockHost {
+        focus_requests: Vec<Option<crate::interactive::SubTarget>>,
+        emitted: Vec<crate::UiEvent>,
+    }
+
+    impl EventHost for MockHost {
+        fn is_focused(&self, _id: &WidgetId, _sub: Option<crate::interactive::SubTarget>) -> bool {
+            false
+        }
+        fn request_focus(&mut self, _id: &WidgetId, sub: Option<crate::interactive::SubTarget>) {
+            self.focus_requests.push(sub);
+        }
+        fn capture_pointer(&mut self, _id: &WidgetId) {}
+        fn release_pointer(&mut self) {}
+        fn set_cursor(&mut self, _cursor: PointerShape) {}
+        fn request_redraw(&mut self) {}
+        fn emit(&mut self, event: crate::UiEvent) {
+            self.emitted.push(event);
+        }
+        fn units(&self) -> Units {
+            Units::Cells
+        }
+    }
+
+    /// A `TabActivated`/`TabClosed` the host delivers on the app's behalf
+    /// moves the active tab as a click would, and one naming another bar
+    /// is ignored.
+    #[test]
+    fn follow_event_activates_and_closes_only_for_this_bar() {
+        let b = bar(&["a", "b", "c"], 1);
+        let mut state = TabBarState::default();
+        let other = crate::UiEvent::TabBar(
+            WidgetId::new("elsewhere"),
+            TabBarEvent::TabActivated { index: 0 },
+        );
+        crate::interactive::Interactive::follow_event(&b, &mut state, &other);
+        assert_eq!(b.resolved_active(Some(&state)), Some(1));
+        let activated = crate::UiEvent::TabBar(b.id, TabBarEvent::TabActivated { index: 2 });
+        crate::interactive::Interactive::follow_event(&b, &mut state, &activated);
+        assert_eq!(b.resolved_active(Some(&state)), Some(2));
+        let closed = crate::UiEvent::TabBar(b.id, TabBarEvent::TabClosed { index: 0 });
+        crate::interactive::Interactive::follow_event(&b, &mut state, &closed);
+        let after_close = bar(&["b", "c"], 0);
+        assert_eq!(after_close.resolved_active(Some(&state)), Some(1));
+    }
+
+    #[test]
+    fn an_activation_the_app_never_echoes_still_resolves_and_shifts_on_close() {
+        let b = bar(&["a", "b", "c"], 0);
+        let mut state = TabBarState::default();
+        assert_eq!(b.resolved_active(Some(&state)), Some(0));
+        state.activate(&b, 2);
+        assert_eq!(
+            b.resolved_active(Some(&state)),
+            Some(2),
+            "the descriptor still marks tab 0, so the click stands"
+        );
+        assert!(b.live(Some(&state)).tabs[2].is_active);
+        assert!(!b.live(Some(&state)).tabs[0].is_active);
+        let echoed = bar(&["a", "b", "c"], 1);
+        assert_eq!(
+            echoed.resolved_active(Some(&state)),
+            Some(1),
+            "a descriptor that changed wins"
+        );
+
+        let b = bar(&["a", "b", "c"], 2);
+        let mut state = TabBarState::default();
+        state.activate(&b, 1);
+        state.close(0);
+        let after_close = bar(&["b", "c"], 1);
+        assert_eq!(
+            after_close.resolved_active(Some(&state)),
+            Some(0),
+            "closing an earlier tab renumbers the clicked tab and the descriptor's alike"
+        );
+        state.close(0);
+        let after_second = bar(&["c"], 0);
+        assert_eq!(
+            after_second.resolved_active(Some(&state)),
+            None,
+            "closing the active tab leaves nothing active"
+        );
+    }
+
+    fn bar(labels: &[&str], active: usize) -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabs:test"),
+            tabs: labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| TabItem {
+                    label: label.to_string(),
+                    is_active: i == active,
+                    ..Default::default()
+                })
+                .collect(),
+            scroll_offset: 0,
+            right_segments: vec![],
+            active_accent: None,
+            show_tab_close: true,
+            compact: false,
+            ..Default::default()
+        }
+    }
+
+    /// Whole-cell chrome metrics plus a 40×1 bar rect —
+    /// [`LayoutCtx::units`] reports [`Units::Cells`], so
+    /// [`Primitive::layout`] resolves its TUI branch.
+    #[cfg(feature = "tui")]
+    fn cell_regime() -> (LayoutCtx<'static>, Rect) {
+        (
+            LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, 40.0, 1.0),
+        )
+    }
+
+    /// Pixel chrome metrics plus a 400×24 bar rect — the regime every
+    /// pixel backend (GTK, Win, macOS) lays out in. The rect is wide
+    /// enough for the fixtures below to fit with
+    /// [`crate::primitives::layout_metrics::pixel`]'s own tab padding and
+    /// gaps, so the resolved layout has real tab and close-glyph bounds
+    /// to hit-test against.
+    fn pixel_regime() -> (LayoutCtx<'static>, Rect) {
+        (
+            LayoutCtx::new(24.0, 8.0, false),
+            Rect::new(0.0, 0.0, 400.0, 24.0),
+        )
+    }
+
+    /// Lay `bar` out once per unit regime this build can resolve: the
+    /// pixel regime always (its `Primitive::layout` branch compiles for
+    /// every backend feature), plus the whole-cell regime when `tui` is
+    /// compiled in. Geometry-dependent tests assert against every entry
+    /// so a hit-test holds on both branches rather than only on the one
+    /// the active feature set happens to select.
+    fn layout_regimes(bar: &TabBar) -> Vec<TabBarPrimitiveLayout> {
+        let mut out = Vec::new();
+        #[cfg(feature = "tui")]
+        {
+            let (ctx, rect) = cell_regime();
+            out.push(Primitive::layout(bar, &ctx, rect));
+        }
+        let (ctx, rect) = pixel_regime();
+        out.push(Primitive::layout(bar, &ctx, rect));
+        out
+    }
+
+    /// One representative layout, for the tests that need *a* layout
+    /// value but never read its geometry (keyboard and a11y dispatch
+    /// ignore `layout` entirely) — the whole-cell one when `tui` is
+    /// compiled in, so the cell-paint round-trip below gets a layout
+    /// matching its own 40×1 buffer.
+    fn layout_for(bar: &TabBar) -> TabBarPrimitiveLayout {
+        layout_regimes(bar).swap_remove(0)
+    }
+
+    fn key(named: NamedKey) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key: Key::Named(named),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        })
+    }
+
+    /// Per-label widths a fake [`LayoutCtx::with_measurer`] measurer
+    /// reports, deliberately unrelated to [`pixel_regime`]'s
+    /// `char_width: 8.0`: `alpha` (5 chars) measures *wider* than its
+    /// approximation and `beta` (4 chars) *narrower*, the same
+    /// both-directions error a real proportional chrome font produces.
+    /// Anything else (the `×` close glyph) falls through to the same
+    /// `char_width` the approximation uses, so only the label widths
+    /// differ between the two layouts below.
+    fn fake_text_width(text: &str) -> f32 {
+        match text {
+            "alpha" => 100.0,
+            "beta" => 20.0,
+            other => other.chars().count() as f32 * 8.0,
+        }
+    }
+
+    /// Each visible tab's `(x, x + width)` span.
+    fn tab_spans(layout: &TabBarPrimitiveLayout) -> Vec<(f32, f32)> {
+        layout
+            .layout
+            .visible_tabs
+            .iter()
+            .map(|vt| (vt.bounds.x, vt.bounds.x + vt.bounds.width))
+            .collect()
+    }
+
+    /// `Primitive::layout`'s pixel branch sizes tabs from
+    /// [`LayoutCtx::text_width`] — the calling backend's real font
+    /// measurement — not from `char_width * chars`.
+    ///
+    /// Expected spans come straight from `pixel_tab_bar_layout`'s own
+    /// `TabMeasure::total` arithmetic at
+    /// non-compact metrics — `Style::default().tab_padding_x` 10, and
+    /// [`crate::primitives::layout_metrics::pixel`]'s `TAB_INNER_GAP` 10
+    /// and `TAB_OUTER_GAP` 1 — plus an 8px `×`: each tab's slot is
+    /// `10 + name_w + (10 + 8) + 10 + 1` wide, so only `name_w` differs
+    /// between the two layouts.
+    #[test]
+    fn primitive_layout_sizes_tabs_from_the_ctx_text_measurer() {
+        let bar = bar(&["alpha", "beta"], 0);
+        let (base, rect) = pixel_regime();
+        let measurer = |text: &str, _role: crate::FontRole| fake_text_width(text);
+
+        let measured = Primitive::layout(&bar, &base.with_measurer(&measurer), rect);
+        assert_eq!(
+            tab_spans(&measured),
+            vec![(0.0, 139.0), (139.0, 198.0)],
+            "tab widths must come from the ctx's text measurer (alpha 100px, beta 20px), \
+             not from char_width * chars"
+        );
+
+        let approximated = Primitive::layout(&bar, &base, rect);
+        assert_eq!(
+            tab_spans(&approximated),
+            vec![(0.0, 79.0), (79.0, 150.0)],
+            "with no measurer attached the same layout falls back to char_width * chars \
+             (alpha 40px, beta 32px)"
+        );
+    }
+
+    /// `Surface::Widget` and `FrameTree::push` both take a
+    /// `Box<dyn DynWidget>`, and the blanket impl behind that bound needs
+    /// `TabBar: Interactive`. This module carries no feature gate, so the
+    /// coercion below is checked in every configuration the crate builds
+    /// in — including a backend-free one, the regime a backend-generic
+    /// `AppLogic` type-checks against.
+    #[test]
+    fn tab_bar_boxes_as_a_dyn_widget() {
+        let boxed: Box<dyn crate::primitive::DynWidget> = Box::new(bar(&["main.rs"], 0));
+        assert_eq!(boxed.id(), Some(&WidgetId::new("tabs:test")));
+        assert_eq!(boxed.focus(), FocusSpec::Stop);
+    }
+
+    #[test]
+    fn empty_bar_has_no_focus_stop() {
+        assert_eq!(bar(&[], 0).focus(), FocusSpec::None);
+    }
+
+    #[test]
+    fn non_empty_bar_is_one_focus_stop() {
+        assert_eq!(bar(&["a.rs"], 0).focus(), FocusSpec::Stop);
+    }
+
+    /// `TabBarPrimitiveLayout::corrected_scroll_offset` on the pixel
+    /// branch is `fit_active_scroll_offset`'s real correction, distinct
+    /// from `layout.resolved_scroll_offset` (which stays `0`, merely the
+    /// starting `scroll_offset` clamped) — a caller that reads the latter
+    /// instead never scrolls an overflowing strip into view.
+    #[test]
+    fn corrected_scroll_offset_keeps_the_active_tab_visible_on_a_pixel_layout() {
+        let labels: Vec<String> = (0..20).map(|i| format!("tab-label-{i}")).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let b = bar(&label_refs, 19);
+
+        let (ctx, rect) = pixel_regime();
+        let layout = Primitive::layout(&b, &ctx, rect);
+
+        assert_eq!(
+            layout.layout.resolved_scroll_offset, 0,
+            "the pixel branch's own `resolved_scroll_offset` is only clamped"
+        );
+        assert!(
+            layout.corrected_scroll_offset > 0,
+            "expected a non-zero correction to keep tab 19 visible, got 0"
+        );
+    }
+
+    /// On the TUI branch, `corrected_scroll_offset` equals
+    /// `resolved_scroll_offset` — a cell-grid char-based fit leaves scroll
+    /// correction to the caller (`TabBar::layout`'s own "Two-pass-paint
+    /// pattern" doc), so there is no further correction to compute here.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn corrected_scroll_offset_echoes_resolved_offset_on_a_cell_layout() {
+        let labels: Vec<String> = (0..20).map(|i| format!("tab-label-{i}")).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let b = bar(&label_refs, 19);
+
+        let (ctx, rect) = cell_regime();
+        let layout = Primitive::layout(&b, &ctx, rect);
+
+        assert_eq!(
+            layout.corrected_scroll_offset,
+            layout.layout.resolved_scroll_offset
+        );
+    }
+
+    #[test]
+    fn click_on_a_tab_body_activates_it_and_requests_focus() {
+        let b = bar(&["main.rs", "lib.rs"], 0);
+        for layout in layout_regimes(&b) {
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+
+            // The first tab's own centre, read back from the resolved
+            // layout rather than hardcoded, so the probe lands inside the
+            // tab body in whichever unit regime laid it out.
+            let (cx_pt, cy_pt) = layout
+                .layout
+                .tab_center(0)
+                .expect("the first tab is visible on a bar this wide");
+            let click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                sub: None,
+                local: Point::new(cx_pt, cy_pt),
+                mods: Modifiers::default(),
+            };
+            let outcome = b.handle(&mut state, &click, &layout, &mut cx);
+            assert_eq!(
+                outcome,
+                Handled::Event(TabBarEvent::TabActivated { index: 0 })
+            );
+            assert_eq!(state.focused_index, Some(0));
+            assert_eq!(host.focus_requests, vec![None]);
+        }
+    }
+
+    #[test]
+    fn click_on_a_close_glyph_closes_that_tab() {
+        let b = bar(&["main.rs"], 0);
+        for layout in layout_regimes(&b) {
+            let (close_x, close_y) = layout
+                .layout
+                .tab_close_center(0)
+                .expect("main.rs has a close button");
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+
+            let click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Left),
+                sub: None,
+                local: Point::new(close_x, close_y),
+                mods: Modifiers::default(),
+            };
+            let outcome = b.handle(&mut state, &click, &layout, &mut cx);
+            assert_eq!(outcome, Handled::Event(TabBarEvent::TabClosed { index: 0 }));
+        }
+    }
+
+    #[test]
+    fn right_arrow_then_left_arrow_move_the_focused_index_and_clamp() {
+        let b = bar(&["a", "b", "c"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let outcome = b.handle(&mut state, &key(NamedKey::Right), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::FocusMoved { index: 1 })
+        );
+        assert_eq!(state.focused_index, Some(1));
+
+        let outcome = b.handle(&mut state, &key(NamedKey::Right), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::FocusMoved { index: 2 })
+        );
+
+        // Already at the last tab — Right clamps rather than panicking
+        // or wrapping.
+        let outcome = b.handle(&mut state, &key(NamedKey::Right), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::FocusMoved { index: 2 })
+        );
+
+        let outcome = b.handle(&mut state, &key(NamedKey::Left), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::FocusMoved { index: 1 })
+        );
+    }
+
+    #[test]
+    fn enter_with_no_focused_tab_is_ignored() {
+        let b = bar(&["a", "b"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let outcome = b.handle(&mut state, &key(NamedKey::Enter), &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    /// With no tab focused in the state, the descriptor's own
+    /// `chrome.focused_index` is the current tab: Right moves on from it
+    /// and Enter activates it.
+    #[test]
+    fn keys_start_from_the_chromes_focused_index_when_the_state_has_none() {
+        let b = TabBar {
+            chrome: TabChrome::default().with_focused_index(Some(1)),
+            ..bar(&["a", "b", "c"], 0)
+        };
+        let layout = layout_for(&b);
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let mut state = TabBarState::default();
+        let moved = b.handle(&mut state, &key(NamedKey::Right), &layout, &mut cx);
+        assert_eq!(moved, Handled::Event(TabBarEvent::FocusMoved { index: 2 }));
+
+        let mut state = TabBarState::default();
+        let activated = b.handle(&mut state, &key(NamedKey::Enter), &layout, &mut cx);
+        assert_eq!(
+            activated,
+            Handled::Event(TabBarEvent::TabActivated { index: 1 })
+        );
+    }
+
+    #[test]
+    fn enter_activates_the_focused_tab() {
+        let b = bar(&["a", "b"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState {
+            focused_index: Some(1),
+            ..TabBarState::default()
+        };
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let outcome = b.handle(&mut state, &key(NamedKey::Enter), &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::TabActivated { index: 1 })
+        );
+    }
+
+    #[test]
+    fn unbound_key_still_emits_key_pressed_and_bubbles() {
+        let b = bar(&["a"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let outcome = b.handle(&mut state, &key(NamedKey::Escape), &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "Escape".to_string(),
+                modifiers: Modifiers::default(),
+            }
+            .into_ui_event(b.id)]
+        );
+    }
+
+    #[test]
+    fn a11y_click_activates_the_focused_tab_or_falls_back_to_is_active() {
+        let b = bar(&["a", "b", "c"], 1);
+        let layout = layout_for(&b);
+        let mut host = MockHost::default();
+
+        // No keyboard focus yet — falls back to whichever tab `is_active`.
+        let mut state = TabBarState::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+        let outcome = b.handle(
+            &mut state,
+            &RoutedEvent::Action(A11yAction::Click),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::TabActivated { index: 1 })
+        );
+
+        // Keyboard focus set — wins over `is_active`.
+        state.focused_index = Some(0);
+        let mut cx = EventCx::new(b.id, &mut host);
+        let outcome = b.handle(
+            &mut state,
+            &RoutedEvent::Action(A11yAction::Click),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::TabActivated { index: 0 })
+        );
+    }
+
+    /// Three-way event parity, the narrower (in-crate) half of this
+    /// slice's parity test: an `A11yAction::Click` routed through
+    /// [`crate::a11y::route_widget_action`] (the assistive-technology
+    /// path a screen reader's default action takes) produces the exact
+    /// same [`crate::UiEvent`] a direct [`Interactive::handle`] call with
+    /// the same `RoutedEvent::Action` does — proving the generic
+    /// `FrameTree`-based a11y routing seam and this widget's own
+    /// `handle` dispatch agree by construction. The TUI mouse-click leg
+    /// of the parity triangle lives in
+    /// `tests/tab_bar_interactive_driver.rs`, which drives the real
+    /// `event -> handle -> render` path `TuiDriver` exercises; this
+    /// in-crate test is the one place that can reach
+    /// `route_widget_action`, which (like `route_action`) is not
+    /// re-exported past this crate's own private `a11y` module.
+    #[test]
+    fn route_widget_action_click_matches_direct_interactive_handle() {
+        let b = bar(&["a", "b", "c"], 0);
+        let id = b.id;
+        let mut tree = crate::frame_tree::FrameTree::new();
+        tree.push(id, Rect::new(0.0, 0.0, 40.0, 1.0), Box::new(b.clone()));
+        let mut states = crate::widget_state::WidgetStateStore::new();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+
+        let events =
+            crate::a11y::route_widget_action(&tree, &mut states, &ctx, id, A11yAction::Click);
+
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(id, &mut host);
+        let direct = b.handle(
+            &mut state,
+            &RoutedEvent::Action(A11yAction::Click),
+            &layout,
+            &mut cx,
+        );
+        let expected = match direct {
+            Handled::Event(ev) => vec![ev.into_ui_event(id)],
+            _ => vec![],
+        };
+        assert_eq!(events, expected);
+        assert_eq!(
+            events,
+            vec![TabBarEvent::TabActivated { index: 0 }.into_ui_event(id)]
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn primitive_layout_round_trips_through_the_cell_paint_painter() {
+        let b = bar(&["main.rs", "lib.rs"], 0);
+        let layout = layout_for(&b);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 1));
+        Primitive::paint_cells(
+            &b,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &crate::PaintEnv::new(&crate::theme::Theme::default(), &crate::Style::default()),
+        );
+        let painted: String = (0..10).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            painted.starts_with("main.rs"),
+            "expected the first tab's label to paint at the bar's own origin, got {painted:?}"
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    fn cell_bg_of_tab(interaction: &crate::InteractionState, tab: usize) -> ratatui::style::Color {
+        let b = bar(&["alpha", "beta"], 0);
+        let (ctx, rect) = cell_regime();
+        let layout = Primitive::layout(&b, &ctx, rect);
+        let x = layout
+            .layout
+            .visible_tabs
+            .iter()
+            .find(|vt| vt.tab_idx == tab)
+            .map(|vt| vt.bounds.x as u16 + 1)
+            .expect("tab is visible");
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 1));
+        let theme = crate::theme::Theme::default();
+        let style = crate::Style::default();
+        Primitive::paint_cells(
+            &b,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &crate::PaintEnv::new(&theme, &style).with_interaction(interaction),
+        );
+        buf[(x, 0)].bg
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn cell_paint_tints_the_hovered_and_pressed_tab_from_the_paint_env() {
+        let theme = crate::theme::Theme::default();
+        let target = (
+            WidgetId::new("tabs:test"),
+            Some(TabBarSubPart::Tab(1).sub_target()),
+        );
+        let resting = cell_bg_of_tab(&crate::InteractionState::new(), 1);
+        assert_eq!(resting, crate::tui::ratatui_color(theme.tab_bar_bg));
+
+        let hovered = cell_bg_of_tab(
+            &crate::InteractionState::from_targets(Some(target), None),
+            1,
+        );
+        assert_eq!(
+            hovered,
+            crate::tui::ratatui_color(theme.list_hover_bg(theme.tab_bar_bg))
+        );
+
+        let pressed = cell_bg_of_tab(
+            &crate::InteractionState::from_targets(Some(target), Some(target)),
+            1,
+        );
+        assert_eq!(
+            pressed,
+            crate::tui::ratatui_color(theme.list_pressed_bg(theme.tab_bar_bg))
+        );
+
+        let other_tab = cell_bg_of_tab(
+            &crate::InteractionState::from_targets(Some(target), None),
+            0,
+        );
+        assert_eq!(other_tab, crate::tui::ratatui_color(theme.tab_active_bg));
+    }
+
+    /// The tab-strip cell painter, over every tab decoration and pointer
+    /// state, cell-for-cell against the golden.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn cell_paint_matches_the_golden() {
+        use crate::tui::cell_surface::oracle;
+
+        let theme = crate::theme::Theme::default();
+        let style = crate::Style::default();
+        let mut b = bar(
+            &["src: main.rs", "lib.rs", "\u{4e2d}\u{6587}.txt", "notes"],
+            0,
+        );
+        b.active_accent = Some(crate::Color::rgb(0, 140, 255));
+        b.tabs[1].is_dirty = true;
+        b.tabs[2].is_preview = true;
+        b.tabs[3].is_closable = false;
+        b.icons = vec![
+            Some(TabIcon {
+                glyph: "\u{e7a8}".into(),
+                color: crate::Color::rgb(220, 100, 30),
+            }),
+            None,
+            Some(TabIcon {
+                glyph: "\u{4e2d}".into(),
+                color: crate::Color::rgb(30, 200, 90),
+            }),
+        ];
+        b.right_segments = vec![
+            TabBarSegment {
+                text: " \u{2026} ".into(),
+                width_cells: 3,
+                id: Some(WidgetId::new("more")),
+                is_active: false,
+            },
+            TabBarSegment {
+                text: "\u{21c5}".into(),
+                width_cells: 1,
+                id: None,
+                is_active: true,
+            },
+        ];
+        let mut framed = b.clone();
+        framed.chrome.active_frame = TabFrame::Brackets;
+        framed.chrome.focused_index = Some(1);
+        framed.glyphs = TabBarGlyphs::new().with_close_glyph(Icon::new("\u{f00d}", "x"));
+        let mut ruled = b.clone();
+        ruled.chrome.separator = TabSeparator::None;
+        ruled.tabs[0].is_active = false;
+        ruled.tabs[2].is_active = true;
+
+        let paint = |bar: &TabBar, width: f32, origin: (f32, f32), interaction| {
+            let ctx = LayoutCtx::new(1.0, 1.0, false);
+            let layout = Primitive::layout(bar, &ctx, Rect::new(origin.0, origin.1, width, 1.0));
+            let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(
+                0,
+                0,
+                width as u16 + origin.0 as u16,
+                1 + origin.1 as u16,
+            ));
+            Primitive::paint_cells(
+                bar,
+                &layout,
+                &mut crate::tui::BufferCellSurface::new(&mut buf),
+                &crate::PaintEnv::new(&theme, &style).with_interaction(&interaction),
+            );
+            buf
+        };
+        let hover = |tab: usize, pressed: bool| {
+            let target = (b.id, Some(TabBarSubPart::Tab(tab).sub_target()));
+            crate::InteractionState::from_targets(Some(target), pressed.then_some(target))
+        };
+        let none = crate::InteractionState::new;
+
+        let plain = paint(&b, 70.0, (0.0, 0.0), none());
+        let hovered = paint(&b, 70.0, (0.0, 0.0), hover(1, false));
+        let pressed = paint(&b, 70.0, (2.0, 1.0), hover(2, true));
+        let narrow = paint(&b, 22.0, (0.0, 0.0), none());
+        let framed_cells = paint(&framed, 70.0, (0.0, 0.0), hover(0, false));
+        let ruled_cells = paint(&ruled, 70.0, (0.0, 0.0), none());
+        oracle::assert_golden(
+            "tab_bar",
+            &[
+                ("plain", &plain),
+                ("hovered", &hovered),
+                ("pressed_offset", &pressed),
+                ("narrow", &narrow),
+                ("framed", &framed_cells),
+                ("ruled", &ruled_cells),
+            ],
+        );
     }
 }
 
@@ -2185,6 +4549,7 @@ mod hit_test_diff_tests {
             scroll_offset: 0,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         }
     }
 
@@ -2294,10 +4659,74 @@ mod tests {
             active_accent: Some(Color::rgb(100, 200, 255)),
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         };
         let json = serde_json::to_string(&bar).unwrap();
         let back: TabBar = serde_json::from_str(&json).unwrap();
         assert_eq!(bar, back);
+    }
+
+    #[test]
+    fn tab_bar_round_trips_chrome_icons_and_glyph_overrides() {
+        let bar = TabBar {
+            id: WidgetId::new("tabbar:wire"),
+            tabs: vec![TabItem {
+                label: "main.rs".to_string(),
+                is_active: true,
+                is_closable: true,
+                ..Default::default()
+            }],
+            chrome: TabChrome::new(TabFrame::Brackets).with_focused_index(Some(0)),
+            icons: vec![Some(TabIcon {
+                glyph: "R".to_string(),
+                color: Color::rgb(222, 165, 132),
+            })],
+            glyphs: TabBarGlyphs::new()
+                .with_close_glyph("X")
+                .with_dirty_glyph("*"),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&bar).unwrap();
+        let back: TabBar = serde_json::from_str(&json).unwrap();
+        assert_eq!(bar, back);
+    }
+
+    /// A payload written before the three fields existed still decodes:
+    /// each is `#[serde(default)]`, so an absent one means "no chrome, no
+    /// icons, the crate's own glyphs".
+    #[test]
+    fn tab_bar_wire_payload_without_chrome_icons_or_glyphs_decodes_to_the_defaults() {
+        let bar: TabBar = serde_json::from_str(
+            r#"{"id": "tabbar:legacy", "tabs": [{"label": "main.rs", "is_active": true,
+                "is_dirty": false, "is_preview": false, "is_closable": true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(bar.chrome, TabChrome::default());
+        assert!(bar.icons.is_empty());
+        assert_eq!(bar.glyphs, TabBarGlyphs::new());
+        assert_eq!(bar, {
+            let mut expected = TabBar {
+                tabs: bar.tabs.clone(),
+                ..Default::default()
+            };
+            expected.id = WidgetId::new("tabbar:legacy");
+            expected
+        });
+    }
+
+    /// Each glyph slot is independently optional on the wire, matching
+    /// the builder's own "leave a field `None`" contract.
+    #[test]
+    fn tab_bar_glyphs_wire_payload_overrides_only_the_slots_it_names() {
+        let glyphs: TabBarGlyphs =
+            serde_json::from_str(r#"{"close": {"glyph": "X", "fallback": "x"}}"#).unwrap();
+        assert_eq!(
+            glyphs.close_glyph().map(|icon| icon.glyph.as_str()),
+            Some("X")
+        );
+        assert!(glyphs.dirty_glyph().is_none());
+        let empty: TabBarGlyphs = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, TabBarGlyphs::new());
     }
 
     #[test]
@@ -2365,6 +4794,7 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         }
     }
 
@@ -2566,6 +4996,7 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         };
         // Bar 100 wide. Tab 10 wide. Right segments: 6 wide total.
         let layout = bar.layout(
@@ -2605,6 +5036,7 @@ mod tests {
             active_accent: None,
             show_tab_close: true,
             compact: false,
+            ..Default::default()
         };
         // Bar 50 wide. Segment is 60 wide; literally doesn't fit → drop.
         let layout = bar.layout(
@@ -2993,59 +5425,6 @@ mod tests {
     // ── Keyboard-focusable seam ───────────────────────────────────────────
 
     #[test]
-    fn handle_focus_key_left_right_move_and_clamp() {
-        // Nothing focused yet: treated as if tab 0 were current, matching
-        // `PipelineView::handle_key`'s identical `unwrap_or(0)` convention.
-        assert_eq!(
-            TabBar::handle_focus_key(None, 3, "ArrowRight"),
-            Some(TabBarEvent::FocusMoved { index: 1 })
-        );
-        assert_eq!(
-            TabBar::handle_focus_key(Some(0), 3, "Right"),
-            Some(TabBarEvent::FocusMoved { index: 1 })
-        );
-        // Clamps at the last tab rather than wrapping or going out of range.
-        assert_eq!(
-            TabBar::handle_focus_key(Some(2), 3, "ArrowRight"),
-            Some(TabBarEvent::FocusMoved { index: 2 })
-        );
-        // Clamps at 0 going left.
-        assert_eq!(
-            TabBar::handle_focus_key(Some(0), 3, "ArrowLeft"),
-            Some(TabBarEvent::FocusMoved { index: 0 })
-        );
-        assert_eq!(
-            TabBar::handle_focus_key(Some(2), 3, "Left"),
-            Some(TabBarEvent::FocusMoved { index: 1 })
-        );
-    }
-
-    #[test]
-    fn handle_focus_key_enter_and_space_activate_the_focused_tab() {
-        assert_eq!(
-            TabBar::handle_focus_key(Some(1), 3, "Enter"),
-            Some(TabBarEvent::TabActivated { index: 1 })
-        );
-        assert_eq!(
-            TabBar::handle_focus_key(Some(1), 3, "Space"),
-            Some(TabBarEvent::TabActivated { index: 1 })
-        );
-        assert_eq!(
-            TabBar::handle_focus_key(Some(1), 3, " "),
-            Some(TabBarEvent::TabActivated { index: 1 })
-        );
-        // No tab focused yet: Enter/Space have nothing to activate.
-        assert_eq!(TabBar::handle_focus_key(None, 3, "Enter"), None);
-    }
-
-    #[test]
-    fn handle_focus_key_ignores_unrelated_keys_and_empty_bars() {
-        assert_eq!(TabBar::handle_focus_key(Some(0), 3, "Tab"), None);
-        assert_eq!(TabBar::handle_focus_key(Some(0), 0, "ArrowRight"), None);
-        assert_eq!(TabBar::handle_focus_key(Some(0), 0, "Enter"), None);
-    }
-
-    #[test]
     fn tab_chrome_with_focused_index_round_trips_through_builder_and_serde() {
         let chrome = TabChrome::new(TabFrame::None).with_focused_index(Some(2));
         assert_eq!(chrome.focused_index, Some(2));
@@ -3058,5 +5437,394 @@ mod tests {
         // `None`, not a hard error — the additive-knob contract.
         let legacy: TabChrome = serde_json::from_str(r#"{"active_frame":"None"}"#).unwrap();
         assert_eq!(legacy.focused_index, None);
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[cfg(test)]
+mod primitive_parity_tests {
+    use super::*;
+    use crate::backend::ImagePaintResult;
+    use crate::event::{Point, Viewport};
+    use crate::primitive::{LayoutCtx, Primitive};
+    use crate::style::Style;
+    use crate::theme::Theme;
+    use crate::types::Color;
+    use crate::Image;
+    use crate::PaintSurface;
+    use crate::PathVerb;
+
+    /// Records every verb call as a formatted line, in call order — a
+    /// byte-for-byte equal log from two different call paths is strong
+    /// evidence they painted the same thing. Mirrors
+    /// `crate::primitives::list::primitive_parity_tests::LogSurface`.
+    #[derive(Default)]
+    struct LogSurface {
+        calls: Vec<String>,
+    }
+
+    impl PaintSurface for LogSurface {
+        fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+        fn surface_end_frame(&mut self) {}
+        fn surface_viewport(&self) -> Viewport {
+            Viewport::new(400.0, 100.0, 1.0)
+        }
+        fn surface_line_height(&self) -> f32 {
+            24.0
+        }
+        fn surface_char_width(&self) -> f32 {
+            8.0
+        }
+        fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+            (text.chars().count() as f32 * 8.0, 14.0)
+        }
+        fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
+            self.calls.push(format!("fill_rect {rect:?} {color:?}"));
+        }
+        fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+            self.calls
+                .push(format!("fill_rounded_rect {rect:?} {radius} {color:?}"));
+        }
+        fn surface_stroke_rect(&mut self, rect: Rect, color: Color, stroke_width: f32) {
+            self.calls
+                .push(format!("stroke_rect {rect:?} {color:?} {stroke_width}"));
+        }
+        fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
+            self.calls
+                .push(format!("draw_text_run {rect:?} {text:?} {color:?}"));
+        }
+        fn surface_draw_line(&mut self, from: Point, to: Point, color: Color, stroke_width: f32) {
+            self.calls.push(format!(
+                "draw_line {from:?} {to:?} {color:?} {stroke_width}"
+            ));
+        }
+        fn surface_draw_path(&mut self, verbs: &[PathVerb], color: Color, stroke_width: f32) {
+            self.calls
+                .push(format!("draw_path {verbs:?} {color:?} {stroke_width}"));
+        }
+        fn surface_push_clip(&mut self, rect: Rect) {
+            self.calls.push(format!("push_clip {rect:?}"));
+        }
+        fn surface_pop_clip(&mut self) {
+            self.calls.push("pop_clip".to_string());
+        }
+        fn surface_draw_image(&mut self, rect: Rect, _image: &Image) -> ImagePaintResult {
+            self.calls.push(format!("surface_draw_image {rect:?}"));
+            ImagePaintResult::Unsupported
+        }
+    }
+
+    fn sample_bar() -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabs:parity"),
+            tabs: vec![
+                TabItem {
+                    label: "main.rs".into(),
+                    is_active: true,
+                    is_dirty: false,
+                    is_preview: false,
+                    is_closable: true,
+                },
+                TabItem {
+                    label: "lib.rs".into(),
+                    is_active: false,
+                    is_dirty: true,
+                    is_preview: false,
+                    is_closable: true,
+                },
+            ],
+            right_segments: vec![],
+            active_accent: None,
+            scroll_offset: 0,
+            show_tab_close: true,
+            compact: false,
+            ..Default::default()
+        }
+    }
+
+    /// The acceptance criterion: `TabBar`'s [`Primitive::layout`] +
+    /// [`Primitive::paint`] must produce the exact same verb log as
+    /// laying out via [`crate::primitives::layout_metrics::pixel_tab_bar_layout`]
+    /// and calling [`native_surface_paint::paint`] directly with the
+    /// equivalent, translated arguments — including, crucially, a `rect`
+    /// whose `x` is **not** `0.0`, which is what pins the background
+    /// fill at `layout.area`'s own origin rather than the surface's.
+    #[test]
+    fn tab_bar_primitive_paint_matches_native_surface_paint_at_a_nonzero_rect_x() {
+        let bar = sample_bar();
+        let rect = Rect::new(37.0, 5.0, 220.0, 24.0);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let theme = Theme::default();
+        let style = Style::default();
+
+        let via_primitive_layout = Primitive::layout(&bar, &ctx, rect);
+        let mut via_primitive_surface = LogSurface::default();
+        Primitive::paint(
+            &bar,
+            &via_primitive_layout,
+            &mut via_primitive_surface,
+            &crate::PaintEnv::new(&theme, &style),
+        );
+
+        let measure = crate::primitives::layout_metrics::LayoutCtxMeasure {
+            ctx: &ctx,
+            role: crate::FontRole::Chrome,
+        };
+        let tab_name_widths: Vec<f32> = bar
+            .tabs
+            .iter()
+            .map(|t| crate::primitives::layout_metrics::TextMeasure::width_of(&measure, &t.label))
+            .collect();
+        let tab_icon_extras = vec![0.0f32; bar.tabs.len()];
+        let chrome = TabChrome::default();
+        let (direct_layout, _corrected_scroll_offset, _available_cols) =
+            crate::primitives::layout_metrics::pixel_tab_bar_layout(
+                &bar,
+                rect.width,
+                rect.height,
+                style.tab_padding_x,
+                crate::primitives::layout_metrics::pixel::TAB_INNER_GAP,
+                crate::primitives::layout_metrics::pixel::TAB_OUTER_GAP,
+                &tab_name_widths,
+                &tab_icon_extras,
+                &chrome,
+                &measure,
+            );
+        let translated = translate_tab_bar_layout(direct_layout, rect.x, rect.y);
+        let mut direct_surface = LogSurface::default();
+        native_surface_paint::paint(
+            &bar,
+            &translated,
+            &[],
+            None,
+            ctx.nerd_fonts_enabled,
+            &TabChrome::default(),
+            native_surface_paint::TabBarPaintState::default(),
+            &mut direct_surface,
+            &theme,
+            &style,
+            rect.x,
+            rect.y,
+        );
+
+        assert!(
+            !via_primitive_surface.calls.is_empty(),
+            "the bar must paint something for this comparison to be meaningful"
+        );
+        assert_eq!(via_primitive_surface.calls, direct_surface.calls);
+
+        // Pin the exact bug this test guards: the background fill must
+        // start at `rect.x`, not `0.0`.
+        let bg_fill = via_primitive_surface
+            .calls
+            .iter()
+            .find(|c| c.contains(&format!("{:?}", theme.tab_bar_bg)) && c.starts_with("fill_rect"))
+            .expect("the bar must fill a background rect");
+        assert!(
+            bg_fill.contains(&format!("x: {:?}", rect.x)),
+            "the background fill must start at rect.x ({}); call was {bg_fill:?}",
+            rect.x,
+        );
+    }
+
+    fn paint_with_interaction(interaction: &crate::InteractionState) -> (Vec<String>, Theme) {
+        let bar = sample_bar();
+        let rect = Rect::new(0.0, 0.0, 220.0, 24.0);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let theme = Theme::default();
+        let style = Style::default();
+        let layout = Primitive::layout(&bar, &ctx, rect);
+        let mut surface = LogSurface::default();
+        Primitive::paint(
+            &bar,
+            &layout,
+            &mut surface,
+            &crate::PaintEnv::new(&theme, &style).with_interaction(interaction),
+        );
+        (surface.calls, theme)
+    }
+
+    fn fills_with(calls: &[String], color: Color) -> bool {
+        let color = format!("{color:?}");
+        calls
+            .iter()
+            .any(|c| c.starts_with("fill_") && c.ends_with(&color))
+    }
+
+    #[test]
+    fn a_hovered_tab_in_the_paint_env_tints_toward_list_hover_bg() {
+        let id = sample_bar().id;
+        let hovered = crate::InteractionState::from_targets(
+            Some((id, Some(TabBarSubPart::Tab(1).sub_target()))),
+            None,
+        );
+        let (calls, theme) = paint_with_interaction(&hovered);
+        assert!(
+            fills_with(&calls, theme.list_hover_bg(theme.tab_bar_bg)),
+            "hovering tab 1 must tint it; calls were {calls:?}"
+        );
+
+        let (resting, _) = paint_with_interaction(&crate::InteractionState::new());
+        assert!(!fills_with(&resting, theme.list_hover_bg(theme.tab_bar_bg)));
+    }
+
+    #[test]
+    fn a_pressed_tab_in_the_paint_env_tints_toward_list_pressed_bg() {
+        let target = (sample_bar().id, Some(TabBarSubPart::Tab(1).sub_target()));
+        let pressed = crate::InteractionState::from_targets(Some(target), Some(target));
+        let (calls, theme) = paint_with_interaction(&pressed);
+        assert!(
+            fills_with(&calls, theme.list_pressed_bg(theme.tab_bar_bg)),
+            "pressing tab 1 must tint it pressed; calls were {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_hovered_close_glyph_paints_its_backdrop_and_keeps_the_tab_hovered() {
+        let id = sample_bar().id;
+        let hovered = crate::InteractionState::from_targets(
+            Some((id, Some(TabBarSubPart::TabClose(1).sub_target()))),
+            None,
+        );
+        let (calls, theme) = paint_with_interaction(&hovered);
+        let tab_bg = theme.list_hover_bg(theme.tab_bar_bg);
+        assert!(fills_with(&calls, tab_bg), "calls were {calls:?}");
+        assert!(
+            fills_with(
+                &calls,
+                crate::primitives::layout_metrics::tab_close_hover_bg(tab_bg, theme.foreground)
+            ),
+            "the close glyph must paint its hover backdrop; calls were {calls:?}"
+        );
+    }
+
+    #[test]
+    fn hover_on_another_widget_leaves_the_tabs_at_rest() {
+        let other = crate::InteractionState::from_targets(
+            Some((
+                WidgetId::new("tabs:other"),
+                Some(TabBarSubPart::Tab(1).sub_target()),
+            )),
+            None,
+        );
+        let (calls, theme) = paint_with_interaction(&other);
+        assert!(!fills_with(&calls, theme.list_hover_bg(theme.tab_bar_bg)));
+    }
+}
+
+/// GTK-backed proof that the shared `Primitive::layout` and the GTK
+/// rasteriser agree on where each tab sits — the whole point of
+/// `LayoutCtx::text_width`: both measure the same labels with the same
+/// Pango font instead of one guessing from `char_width`.
+#[cfg(all(test, feature = "gtk"))]
+mod gtk_measure_parity_tests {
+    use super::*;
+    use crate::backend::{Backend, DrawsPrimitives};
+    use crate::gtk::backend::GtkBackend;
+    use crate::primitive::Primitive;
+    use crate::style::Style;
+    use pangocairo::cairo::{Context, Format, ImageSurface};
+    use pangocairo::pango;
+
+    /// Labels whose Pango widths diverge from `char_width * chars` in
+    /// *both* directions, so the comparison below cannot pass on a
+    /// scalar-corrected approximation.
+    fn parity_bar() -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabs:gtk-parity"),
+            tabs: ["alpha", "beta", "gamma"]
+                .iter()
+                .enumerate()
+                .map(|(i, label)| TabItem {
+                    label: (*label).to_string(),
+                    is_active: i == 0,
+                    ..Default::default()
+                })
+                .collect(),
+            right_segments: vec![],
+            active_accent: None,
+            scroll_offset: 0,
+            show_tab_close: true,
+            compact: false,
+            ..Default::default()
+        }
+    }
+
+    fn spans(tabs: &[VisibleTab]) -> Vec<(usize, f32, f32)> {
+        tabs.iter()
+            .map(|vt| (vt.tab_idx, vt.bounds.x, vt.bounds.x + vt.bounds.width))
+            .collect()
+    }
+
+    /// `draw_primitive` → `TabBar::layout` must measure tab labels with
+    /// the live Pango advances `Backend::measure_text` reports, not the
+    /// measurer-free `char_width` approximation a bare
+    /// [`crate::primitive::LayoutCtx`] falls back to. The two disagree on
+    /// these labels, so a strip laid out through `draw_primitive` that
+    /// matched the approximation would mean the measurer never got
+    /// attached.
+    ///
+    /// `tab_padding_x` is set to `pixel::TAB_PAD` so the comparison is
+    /// about glyph widths rather than which of `Style::tab_padding_x` /
+    /// the `layout_metrics::pixel` constant each path reads that one
+    /// metric from.
+    #[test]
+    fn primitive_layout_tab_spans_use_the_pango_measurer_not_the_char_width_estimate() {
+        let bar = parity_bar();
+        let rect = Rect::new(0.0, 0.0, 600.0, 35.0);
+
+        let surface = ImageSurface::create(Format::ARgb32, 600, 35).expect("create ImageSurface");
+        let cr = Context::new(&surface).expect("Context::new");
+        let pango_ctx = pangocairo::functions::create_context(&cr);
+        let pango_layout = pango::Layout::new(&pango_ctx);
+
+        let mut backend = GtkBackend::new();
+        // The measurer `draw_primitive` attaches reads this context, not
+        // the per-frame one, so `Backend::measure_text` resolves real
+        // Pango advances here instead of its pre-realise estimate.
+        backend.set_pango_context(pango_ctx.clone());
+        Backend::set_style(
+            &mut backend,
+            Style::default().with_tab_padding_x(crate::primitives::layout_metrics::pixel::TAB_PAD),
+        );
+
+        let (widget, approximated) = backend.enter_frame_scope(&cr, &pango_layout, |b| {
+            let widget = b.draw_primitive(rect, &bar);
+            let ctx = crate::primitive::LayoutCtx::new(
+                crate::primitive::LayoutCtx::resolve_row_height(
+                    Backend::chrome_line_height(b),
+                    &Backend::style(b),
+                ),
+                Backend::char_width(b),
+                Backend::nerd_fonts_enabled(b),
+            );
+            let approximated = Primitive::layout(&bar, &ctx, rect);
+            (widget, approximated)
+        });
+
+        assert_eq!(
+            widget.layout.visible_tabs.len(),
+            bar.tabs.len(),
+            "all three tabs must fit in a 600px strip for the comparison to cover them"
+        );
+        // Tab bodies are laid out left to right with no overlap, so a
+        // disagreement below can only come from the measured widths.
+        for pair in widget.layout.visible_tabs.windows(2) {
+            assert!(
+                pair[0].bounds.x + pair[0].bounds.width <= pair[1].bounds.x,
+                "tab bodies must not overlap: {:?}",
+                spans(&widget.layout.visible_tabs)
+            );
+        }
+        assert_ne!(
+            spans(&approximated.layout.visible_tabs),
+            spans(&widget.layout.visible_tabs),
+            "if the char_width approximation already matched Pango on these \
+             labels, this test would prove nothing about the measurer"
+        );
     }
 }

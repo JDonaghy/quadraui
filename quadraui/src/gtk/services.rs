@@ -50,7 +50,7 @@
 //! `n.icon()` maps to `gio::BytesIcon`/`gio::FileIcon` — GIO's own
 //! `GLoadableIcon` machinery decodes/loads it, not this crate's image
 //! pipeline, so no pixel decoding happens in-process for a notification
-//! icon the way [`Backend::draw_image`][crate::Backend::draw_image] does
+//! icon the way [`crate::PaintSurface::surface_draw_image`] does
 //! for a painted one. `n.is_silent()` has nothing to bind to: GTK4's
 //! `gio::Notification` carries no sound-control property at all — the
 //! desktop shell/notification daemon decides, same as
@@ -1299,7 +1299,7 @@ mod tests {
     /// CI and headless dev boxes don't have one, so these tests degrade
     /// to a no-op skip there rather than fail — mirrors how the crate's
     /// other GTK-object tests avoid needing a live display (see
-    /// `gtk::tab_bar` — Cairo `ImageSurface` tests intentionally sidestep
+    /// `gtk::status_bar` — Cairo `ImageSurface` tests intentionally sidestep
     /// this same problem). Cached in a `OnceLock` since `gtk4::init()`
     /// after a failed first attempt keeps failing.
     ///
