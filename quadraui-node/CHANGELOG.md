@@ -226,6 +226,11 @@ fragment step for this package (that mechanism, and
 
 ### Changed
 
+- `DecodeFailedError.code` is `"decode_failed"` instead of `"borrow"`
+  (#2805), in both `js/index.ts` and the published `index.d.ts`. Code that
+  compares `err.code` against `"borrow"` must use `"decode_failed"` or
+  `instanceof DecodeFailedError` instead.
+
 - Row/column and grid layout resolves through the core crate's one stack
   solver, `quadraui::layout::stack`, the same code a Rust app's layout
   uses, instead of a copy inside the binding; resolved geometry is

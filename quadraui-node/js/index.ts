@@ -105,9 +105,9 @@ export class VersionMismatchError extends InvalidDescriptorError {
   readonly code = "version_mismatch";
 }
 
-/** A decode failure none of the subclasses above names -- a bespoke cross-field validation this crate's own decoders perform (a duplicate leaf id, an out-of-range ratio), or a lower-level `serde` error neither of them diagnosed further -- mirrors `quadraui_binding_core::DecodeError::Borrow` (and `quadraui-py`'s `DecodeFailedError`). `code` is `"borrow"`. */
+/** A decode failure none of the subclasses above names -- a bespoke cross-field validation this crate's own decoders perform (a duplicate leaf id, an out-of-range ratio), or a lower-level `serde` error neither of them diagnosed further -- mirrors `quadraui_binding_core::DecodeError::Borrow` (and `quadraui-py`'s `DecodeFailedError`). `code` is `"decode_failed"`. */
 export class DecodeFailedError extends InvalidDescriptorError {
-  readonly code = "borrow";
+  readonly code = "decode_failed";
 }
 
 /** A zero width/height, or a byte buffer whose length does not match the width/height it is supposed to encode -- mirrors `quadraui-py`'s `InvalidDimensionsError`. */

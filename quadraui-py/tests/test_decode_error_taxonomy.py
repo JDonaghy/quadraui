@@ -120,9 +120,11 @@ def test_version_mismatch_names_both_versions():
 def test_a_duplicate_leaf_id_raises_decode_failed_error_naming_both_leaves():
     # The catch-all `DecodeError::Borrow` variant -- a bespoke cross-field
     # validation (`validate_unique_leaf_ids`) rather than a missing/wrongly
-    # typed/unknown field -- raises `DecodeFailedError`, with `code ==
-    # "borrow"`, instead of the bare `InvalidDescriptorError` every other
-    # non-`DecodeError` raise in this binding also uses.
+    # typed/unknown field -- raises `DecodeFailedError`, with
+    # `code == "decode_failed"`, instead of the bare
+    # `InvalidDescriptorError` every other non-`DecodeError` raise in this
+    # binding also uses. The message starts at the render root, with no
+    # code-name prefix ahead of it.
     app = QuiApp(20, 5)
 
     def render():
@@ -131,10 +133,11 @@ def test_a_duplicate_leaf_id_raises_decode_failed_error_naming_both_leaves():
     app.set_render(render)
     with pytest.raises(DecodeFailedError, match="leaf#a") as excinfo:
         app.screen()
-    assert excinfo.value.code == "borrow"
+    assert excinfo.value.code == "decode_failed"
     assert excinfo.value.path == "render › children[1] › leaf#a"
     assert isinstance(excinfo.value, InvalidDescriptorError)
     assert 'duplicate leaf id "a"' in str(excinfo.value)
+    assert str(excinfo.value).startswith("render: at ")
 
 
 def test_a_nested_decode_error_s_path_names_every_ancestor_on_the_way_down():

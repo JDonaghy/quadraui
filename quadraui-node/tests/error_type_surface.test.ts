@@ -64,7 +64,7 @@ test("declared code tags match the runtime code tags", () => {
   assert.deepEqual([...declared].sort(), [...runtime].sort());
   // Guard against both sides matching because neither parsed: the
   // `DecodeError` taxonomy pins six codes.
-  assert.equal(runtime.get("DecodeFailedError"), "borrow");
-  assert.equal(declared.get("DecodeFailedError"), "borrow");
+  assert.equal(runtime.get("DecodeFailedError"), "decode_failed");
+  assert.equal(declared.get("DecodeFailedError"), "decode_failed");
   assert.equal(runtime.size, 6);
 });
