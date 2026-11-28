@@ -14,7 +14,8 @@
 //! 1. **`frame_build`** — construct the declarative `CellGrid` snapshot
 //!    with its `WINDOW_ROWS`×`WINDOW_COLS` window of `Cell`s. O(window),
 //!    never O(total).
-//! 2. **`layout`** — [`quadraui::CellGrid::layout`]. `resolve_spans`
+//! 2. **`layout`** — [`quadraui::Primitive::layout`] on a pixel
+//!    [`quadraui::LayoutCtx`]. `resolve_spans`
 //!    (the shared row/column stacker both axes go through) stops as
 //!    soon as the viewport is full, so this stays flat regardless of
 //!    `TOTAL_ROWS`/`TOTAL_COLS`.
@@ -29,7 +30,7 @@
 //! Run: `cargo bench --bench cell_grid_bench --features tui`.
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use quadraui::{Cell, CellGrid, WidgetId};
+use quadraui::{Cell, CellGrid, LayoutCtx, Primitive, Rect, WidgetId};
 use std::hint::black_box;
 
 const TOTAL_ROWS: usize = 1_000_000;
@@ -83,25 +84,31 @@ fn bench_frame_build(c: &mut Criterion) {
     });
 }
 
+/// A pixel-units ctx (`line_height > 1.0`), so `Primitive::layout` runs
+/// the plain row/column-size arithmetic rather than the TUI cell-snapping
+/// resolver even in a `tui`-enabled build.
+fn pixel_ctx() -> LayoutCtx<'static> {
+    LayoutCtx::new(16.0, 8.0, false)
+}
+
+/// The viewport every bench lays the grid out in: 120 columns × 50 lines
+/// of `pixel_ctx` characters.
+fn viewport() -> Rect {
+    Rect::new(0.0, 0.0, 120.0 * 8.0, 50.0 * 16.0)
+}
+
 fn bench_layout(c: &mut Criterion) {
     let grid = build_grid(TOTAL_ROWS, TOTAL_COLS, WINDOW_ROWS, WINDOW_COLS);
+    let ctx = pixel_ctx();
+    let rect = viewport();
     c.bench_function("cell_grid_layout_100x100_window_of_1m_rows", |b| {
-        b.iter(|| {
-            black_box(grid.layout(
-                black_box(120.0),
-                black_box(50.0),
-                black_box(1.0),
-                black_box(6.0),
-                black_box(1.0),
-                black_box(1.0),
-            ))
-        })
+        b.iter(|| black_box(Primitive::layout(&grid, black_box(&ctx), black_box(rect))))
     });
 }
 
 fn bench_cells_requested(c: &mut Criterion) {
     let grid = build_grid(TOTAL_ROWS, TOTAL_COLS, WINDOW_ROWS, WINDOW_COLS);
-    let layout = grid.layout(120.0, 50.0, 1.0, 6.0, 1.0, 1.0);
+    let layout = Primitive::layout(&grid, &pixel_ctx(), viewport()).layout;
     c.bench_function("cell_grid_cells_requested_100x100_window_of_1m_rows", |b| {
         b.iter(|| black_box(grid.cells_requested(black_box(&layout))))
     });
@@ -118,7 +125,7 @@ criterion_group!(
 mod tui_bench {
     use super::*;
     use quadraui::tui::BufferCellSurface;
-    use quadraui::{LayoutCtx, PaintEnv, Primitive, Style, Theme};
+    use quadraui::{PaintEnv, Style, Theme};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
 
