@@ -196,7 +196,7 @@ impl DecodeError {
             DecodeError::TypeMismatch { .. } => "type_mismatch",
             DecodeError::UnknownKey { .. } => "unknown_key",
             DecodeError::VersionMismatch { .. } => "version_mismatch",
-            DecodeError::Borrow { .. } => "borrow",
+            DecodeError::Borrow { .. } => "decode_failed",
         }
     }
 

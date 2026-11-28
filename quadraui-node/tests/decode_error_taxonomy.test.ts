@@ -111,15 +111,15 @@ test("a wire_version newer than this host understands raises VersionMismatchErro
 test("a duplicate leaf id raises DecodeFailedError naming both leaves", () => {
   // The catch-all `DecodeError::Borrow` variant -- a bespoke cross-field
   // validation (`validate_unique_leaf_ids`) rather than a missing/wrongly
-  // typed/unknown field -- raises `DecodeFailedError`, with `code ==
-  // "borrow"`, instead of the bare `InvalidDescriptorError` every other
-  // non-`DecodeError` raise in this binding also uses.
+  // typed/unknown field -- raises `DecodeFailedError`, with
+  // `code == "decode_failed"`, instead of the bare `InvalidDescriptorError`
+  // every other non-`DecodeError` raise in this binding also uses.
   const app = new QuiApp(20, 5);
   app.setRender(() => ({ row: [button("a", "A"), button("a", "A")] }));
   assert.throws(() => app.screen(), (err: unknown) => {
     assert.ok(err instanceof DecodeFailedError);
     assert.ok(err instanceof InvalidDescriptorError);
-    assert.equal((err as { code: string }).code, "borrow");
+    assert.equal((err as { code: string }).code, "decode_failed");
     assert.match((err as Error).message, /leaf#a/);
     assert.match((err as Error).message, /duplicate leaf id "a"/);
     return true;

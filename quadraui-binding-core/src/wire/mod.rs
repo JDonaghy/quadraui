@@ -427,7 +427,7 @@ mod tests {
             "button": {"id": "leaf1", "label": "A"},
             "list": {"id": "leaf1", "items": []},
         })));
-        assert_eq!(borrow.code(), "borrow");
+        assert_eq!(borrow.code(), "decode_failed");
         assert_eq!(borrow.path(), "test › leaf#leaf1");
     }
 

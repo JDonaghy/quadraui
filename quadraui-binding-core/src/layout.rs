@@ -1399,7 +1399,7 @@ mod tests {
             wrap: false,
         });
         let error = validate_unique_leaf_ids("test", &node).unwrap_err();
-        assert_eq!(error.code(), "borrow");
+        assert_eq!(error.code(), "decode_failed");
         assert_eq!(error.path(), "test › children[1] › leaf#a");
         assert!(
             error.to_string().contains("duplicate leaf id \"a\""),
@@ -1444,7 +1444,7 @@ mod tests {
             spacing: Spacing::default(),
         });
         let error = validate_unique_leaf_ids("render", &split).unwrap_err();
-        assert_eq!(error.code(), "borrow");
+        assert_eq!(error.code(), "decode_failed");
         assert_eq!(
             error.path(),
             "render › split#body › sidebar_panel#chrome › leaf#dup"

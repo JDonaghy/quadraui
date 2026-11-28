@@ -327,7 +327,7 @@ create_exception!(
     validation this crate performs itself (a duplicate leaf id, an \
     out-of-range \"ratio\") -- mirrors \
     `quadraui_binding_core::DecodeError::Borrow`. Its `code` class \
-    attribute is `\"borrow\"`."
+    attribute is `\"decode_failed\"`."
 );
 
 create_exception!(
@@ -5957,7 +5957,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         (py.get_type::<TypeMismatchError>(), "type_mismatch"),
         (py.get_type::<UnknownKeyError>(), "unknown_key"),
         (py.get_type::<VersionMismatchError>(), "version_mismatch"),
-        (py.get_type::<DecodeFailedError>(), "borrow"),
+        (py.get_type::<DecodeFailedError>(), "decode_failed"),
     ] {
         ty.setattr("code", code)?;
     }

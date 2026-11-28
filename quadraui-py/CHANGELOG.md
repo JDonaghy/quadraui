@@ -230,6 +230,10 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ### Changed
 
+- `DecodeFailedError.code` is `"decode_failed"` instead of `"borrow"`
+  (#2805). Code that compares `err.code` against `"borrow"` must use
+  `"decode_failed"` or `isinstance(err, DecodeFailedError)` instead.
+
 - Row/column and grid layout resolves through the core crate's one stack
   solver, `quadraui::layout::stack`, the same code a Rust app's layout
   uses, instead of a copy inside the binding; resolved geometry is
