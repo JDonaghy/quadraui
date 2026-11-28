@@ -16,6 +16,7 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-28
 ### Added
 
 - The Linux addon (`@quadraui/node-linux-x64-gnu`) needs glibc 2.17 or

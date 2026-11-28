@@ -61,6 +61,4160 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-28
+### Added
+- `GtkBackend` now overrides `draw_context_menu_with_state`,
+  `draw_palette_with_state` and `draw_menu_bar_with_state` (#2311): a
+  hovered or pressed item in a context menu, the command palette's pinned
+  create row, or the painted menu-bar strip tints with the theme's
+  hover/pressed colours, through the same shared painters every other
+  `_with_state` backend override already uses — no app-side hover code
+  needed, including from `quadraui-py`/`quadraui-node`.
+- `MacBackend` now overrides `draw_context_menu_with_state`,
+  `draw_palette_with_state` and `draw_menu_bar_with_state` (#2312): a
+  hovered or pressed item in a context menu, the command palette's pinned
+  create row, or the painted menu-bar strip tints with the theme's
+  hover/pressed colours, through the same shared painters every other
+  `_with_state` backend override already uses — no app-side hover code
+  needed, including from `quadraui-py`/`quadraui-node`. `DualModePaletteController`
+  gains `handle_mouse_move_event`, the hover-tracking twin of
+  `handle_mouse_event`, and `render` now paints through
+  `Backend::draw_palette_with_state`.
+- `WinBackend` now overrides `draw_context_menu_with_state`,
+  `draw_palette_with_state` and `draw_menu_bar_with_state` (#2313): a
+  hovered or pressed item in a context menu, the command palette's pinned
+  create row, or the painted menu-bar strip tints with the theme's
+  hover/pressed colours, through the same shared painters every other
+  `_with_state` backend override already uses — no app-side hover code
+  needed, including from `quadraui-py`/`quadraui-node`.
+- `DataTablePaintState`/`ListPaintState` gain a `striped` flag (#2448),
+  set via `with_striped(true)`, that tints every other non-selected,
+  non-header body row with the new `Theme::row_alt_bg` accessor
+  ("zebra striping") — opt-in, default `false`; selection and hover
+  highlights still paint on top of the stripe. Honoured on every
+  backend (TUI, GTK, macOS, Win32) for both `DataTable` and
+  `ListView`. A terminal quantised to `ColorDepth::Ansi16` rounds the
+  stripe back to the row's own colour, dropping it automatically on
+  low-colour terminals.
+- `quadraui::BAR_HEIGHT`/`resolve_bar_height` (#2494): the in-canvas
+  `MenuBar` strip's fixed pixel-backend height (30px, VS Code's custom
+  title bar) as a metric token, instead of deriving it from the backend's
+  own chrome line height. `resolve_bar_height(candidate_line_height)`
+  floors `candidate_line_height` at `BAR_HEIGHT` whenever
+  `candidate_line_height > 1.0` (GTK/macOS/Win — so a chrome font taller
+  than 30px still gets the room it measured) and passes the candidate
+  through unchanged on TUI's `1.0`-per-row cell grid. A caller builds its
+  `bounds.height` for `MenuBar::layout`/`layout_with_leading` from this
+  helper instead of a raw line-height measurement; existing callers are
+  unaffected until they opt in.
+  `quadraui-gallery`'s `MenuBarDemo` and the `menu_bar_app`/`submenu_app`
+  example apps now derive their bar rect the same way, so their
+  macOS/GTK/Win capture shows the taller bar.
+- `Switch::hovered`/`Switch::pressed` and `RadioOption::hovered`/`RadioOption::pressed`
+  (#2512): optional, host-set hover/pressed flags on the descriptors
+  themselves, following the same convention `Switch::focused`/`RadioGroup::focused`
+  already use. `Backend::draw_switch`/`Backend::draw_radio_group` read these
+  directly to tint hover/pressed state, so one call covers both the resting
+  and the tinted paint without a separate `InteractionState`.
+- `quadraui::NaturalSize` and `quadraui-binding-core`'s
+  `ExtraPaint::natural_size` (#2524): every additive leaf kind — `Checkbox`,
+  `Switch`, `ProgressBar`, `Image`, `RadioGroup`, `Slider`, `Select`,
+  `ComboBox`, `TextInput`, `TextField`, `PasswordInput`, `TextArea`,
+  `Spinner`, and more — can now report its own best-effort intrinsic
+  `(width, height)`, consulted by a `Row`/`Column` layout tree's
+  non-`Stretch` `crate::layout::Align` so `Align::Start`/`Center`/`End`
+  sizes these leaves to their own content instead of always degrading to
+  the full cross-axis extent, the same treatment `Button`/`TextDisplay`/
+  `TabBar` already had. Defaults to `NaturalSize::NONE` (no cheap
+  measurement, degrade to `Stretch`), so every extra kind that doesn't
+  override it renders exactly as before.
+- `"row"`/`"column"` layout-tree nodes gain a `wrap: bool` key (#2525), additive
+  via `opt_bool` defaulting to `false` on the wire (an existing render callback
+  with no `"wrap"` key keeps laying every child out on a single line). With
+  `wrap: true`, children flow onto a new line, stacked along the container's
+  cross axis, once the next child would overflow the main-axis extent; each
+  line resolves its own `justify`/`align` independently. Rust's
+  `crate::layout::LayoutContainer` gains a matching `wrap: bool` field — not
+  additive at the Rust struct-literal level (every construction site must now
+  list it), but `LayoutContainer` is `quadraui-binding-core`-internal with no
+  in-tree or published consumer outside this crate.
+- `quadraui::Theme::leaf_hover_bg`/`leaf_pressed_bg`/`leaf_focus_fg` (#2528):
+  family-agnostic hover/pressed/focus derivations a per-node style
+  override's state-variant branch (`quadraui-binding-core`'s
+  `StyleOverride::resolve`) falls back to for a leaf with no
+  primitive-specific tint of its own (`button_hover_bg`, `list_hover_bg`,
+  and friends remain the primitive-specific derivations). Each tracks an
+  existing field (`list_hover_bg`/`list_pressed_bg`/`accent_fg`), so no
+  new `Theme` field is added and every existing exhaustive palette
+  literal keeps compiling unchanged.
+- A `"style"` wire dict (an inline node key, or a `define_style`/
+  `defineStyle` argument) now accepts `"font_family"`/`"font_size"`/
+  `"font_weight"` and `"hover"`/`"pressed"`/`"focus"` -- see
+  `quadraui-py/CHANGELOG.md`/`quadraui-node/CHANGELOG.md` for the wire
+  shape both bindings decode through `quadraui-binding-core`'s
+  `StyleOverride`/`style_override_fields`.
+- GTK backend now emits `UiEvent::SystemThemeChanged` when the OS light/dark
+  preference flips live (#2529): connects `gtk4::Settings`' own
+  `notify::gtk-application-prefer-dark-theme` signal, plus a best-effort
+  watch on the `org.freedesktop.portal.Settings` `SettingChanged` signal for
+  desktops that only speak the portal's colour-scheme preference with no
+  GTK-side settings bridge. The two producers share one dedup check so a
+  flip observed by both still dispatches exactly once.
+- `items_window` wire extension key for `ListViewDescriptor`/`TreeViewDescriptor`/
+  `DataTableDescriptor`/`TextDisplayDescriptor` (#2531): a render callback can now
+  set `{"items_window": {"start": ..., "total": ...}}` alongside its `"items"`/
+  `"rows"`/`"lines"` payload to say "this is only a `start..start+len` slice of
+  `total` real rows", decoded via `quadraui-binding-core`'s new
+  `render::items_window_from_value`. Paired with the new
+  `render::rows_requested_for_window`, which computes the bounded `{id, start,
+  count}` window (`RowsRequestedEvent`) a binding should ask its app to re-render
+  with once scrolling moves outside the currently loaded slice — never proportional
+  to `total`, so a 100k-row table with a 50-row window only ever asks for a few
+  hundred rows at a time. A descriptor that never sets `items_window` is
+  completely unaffected.
+- `A11yInfo::description`/`A11yInfo::with_description` (#2534): a
+  supplementary accessible description — ARIA's `aria-description` — read
+  after an element's label, merged field by field alongside `a11y_label`
+  and `live` through `crate::frame::OwnedNode::a11y` overrides, shown in
+  an `A11yTree` snapshot as a `desc="..."` state token, and mapped onto
+  `accesskit::Node::set_description` under the `a11y` feature. A binding's
+  wire decoder (`quadraui-binding-core`) now accepts a leaf-only `"a11y":
+  {"label": ..., "description": ..., "live": ...}` key, recording the
+  decoded `A11yInfo` against the leaf's id in `DecodeDiagnostics`'s
+  id-keyed `a11y_overrides()` side table for the binding to apply.
+- `DataTable::selection_mode` and `DataTable::selected_indices` (#2551):
+  in `SelectionMode::Multi`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
+  Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection reported as
+  `DataTableEvent::SelectionSet`, and `selected_indices` paints it back
+  (`DataTable::is_row_selected`). `Single` (the default) treats a modified
+  click as a plain one. `SelectionCore` gains `press`, `key`, `extend_by`
+  and `sync_painted` (it follows a set the app changes through the
+  descriptor) and a `painted` field. A `ListView` takes Ctrl+Space and
+  Insert as toggles alongside its existing multi-select gestures; plain
+  Space still activates.
+- `Float::transparent` (#2558): a `bool` field, `false` by default, that
+  skips the background fill `Backend::draw_float` would otherwise paint —
+  a border-only (when `border` is also set) overlay through which
+  whatever is already painted underneath shows. Honored by every backend
+  (`tui::draw_float` and the shared `primitives::float::native_surface_paint::paint`
+  GTK/macOS/Win rasteriser), and demonstrated by the `tui_float` /
+  `gtk_float` example's overlay banner, which `t` cycles between
+  transparent and opaque over the command list. Bindings reach it
+  through the optional `transparent` key on the wire
+  `FloatDescriptor` (`wire.pyi` / `wire.d.ts`).
+- `TuiBackend::kitty_graphics()` reports whether this session's terminal
+  supports the Kitty graphics protocol with Unicode placeholders, plus the
+  terminal's per-cell pixel size, for later rasterisers to build on
+  (#2573). Detection seeds from a cheap environment check
+  (`TERM=xterm-kitty`, `TERM_PROGRAM=ghostty`, `KITTY_WINDOW_ID`,
+  `GHOSTTY_RESOURCES_DIR`) and is overwritten by a live protocol probe in
+  `tui::run`, the same two-stage shape as `kitty_keyboard`/
+  `probe_kitty_keyboard`; `QUADRAUI_TUI_GRAPHICS=off`/`kitty` overrides the
+  answer in either direction. No rasteriser emits real Kitty graphics
+  escape sequences yet — this only detects.
+- `quadraui::tui::image_decode` (#2574, behind the new opt-in
+  `tui-images` Cargo feature) and `quadraui::tui::kitty_graphics`
+  (behind the bare `tui` feature): decode + downscale raster images
+  (PNG/JPEG/GIF first-frame/WebP, via the `image` crate) and turn them
+  into Kitty graphics protocol bytes — transmit (RGBA or PNG
+  passthrough, chunked), Unicode-placeholder virtual placement, delete,
+  and placeholder cell content/foreground-colour encoding. Both modules
+  are self-contained and not yet wired into any paint path.
+- `TuiBackend::register_opaque_rect` lets a rasteriser mark a cell rect as
+  painted with non-text content this frame — the seam a terminal-graphics
+  rasteriser's placeholder cells wire into (#2575). Post-paint passes skip
+  those cells instead of corrupting them: `apply_selection_highlight`
+  leaves their fg/bg alone (swapping it would scramble a placeholder cell
+  whose foreground colour encodes an image id, not a real colour) and
+  substitutes the registered `fallback_text` once per contiguous run
+  instead of copying the raw placeholder codepoints; `TuiDriver::inventory`
+  reports the rect as a zone rather than a text run, and `screen`/
+  `screen_contains` never surface the placeholder. A later paint over part
+  of a registered rect (a menu, toast, or dialog opened on top in the same
+  frame) wins those cells back for ordinary text behaviour automatically,
+  with no need to re-register or shrink the rect.
+- `TuiBackend::draw_image` now paints real pixels on a terminal with
+  confirmed Kitty-protocol graphics support (`tui-images` Cargo feature,
+  truecolor): it decodes through `tui::image_decode`, fills the placed
+  cells with `tui::kitty_graphics`'s Unicode placeholder content, queues
+  that image's transmit/placement bytes, and reports
+  `ImagePaintResult::Painted` (#2576) — the frame-loop wiring for the
+  previously-unwired decode (#2574) and protocol-byte (#2575) modules.
+  `tui::run::flush_kitty_graphics_writes` flushes the queued bytes to the
+  real terminal right after `terminal.draw` returns, and
+  `teardown_terminal` deletes every transmitted image on exit. Falls back
+  to today's `Image::fallback_text` path and
+  `ImagePaintResult::Unsupported` on a bare `tui` build, an unconfirmed
+  terminal, or a real decode failure. The TUI `Canvas` `DrawOp::Image` op
+  is upgraded the same way.
+- `TuiBackend::draw_image` now paints a `▀`-glyph half-block mosaic on a
+  truecolor terminal that hasn't confirmed Kitty-protocol graphics support
+  (#2577): `tui::image::draw_image_halfblock` decodes through
+  `tui::image_decode` and downscales to `(cols × 2·rows)` samples, filling
+  each cell's foreground with its top sample and background with its
+  bottom sample (alpha-blended onto the theme background), and reports
+  `ImagePaintResult::Painted`. A 256/16-colour terminal or a real decode
+  failure still falls all the way back to `Image::fallback_text` and
+  `ImagePaintResult::Unsupported`, the same as before.
+- `FormController` now gives a `Form`-embedded `FieldKind::Slider` field a
+  real click/drag/key arm (#2587): a click or drag on the field's painted
+  track maps the pointer's x position to a value, and Left/Down, Right/Up,
+  Home/End step or jump a focused `Slider` field's value, each emitting
+  `FormEvent::SliderChanged` — previously `form_click_event` fell through
+  to `FormEvent::FocusChanged` and there was no key handling at all, so
+  the only way to move a `Slider` field's value was the a11y
+  Increment/Decrement action. The track rect comes from the field's new
+  `VisibleFormField::item_bounds` entry, which every layout path now
+  populates (`layout_metrics::form_field_measure` for the pixel backends,
+  `tui::form`'s cell-unit measure, and `FormController`'s own
+  backend-free fallback), so a labeled field — `LabelPosition::Left`, the
+  form-wide default — is as click/drag-operable as an unlabeled one, and
+  a press on the label column or the value text only focuses the row
+  instead of snapping the value to a bound.
+- New standalone `TextField` primitive (#2590): a single-line framed text field
+  with an optional leading `Icon` (e.g. a search magnifier) and an
+  optional clear (×) button, placeable anywhere rather than only as a
+  `Form` row (now a `Surface::TextField`/`FrameZone::TextField` zone
+  too, so it can sit in a `ScreenLayout` like any other primitive).
+  `TextField::layout` scrolls horizontally so the cursor always stays
+  visible, and drops the clear button first, then the icon, under
+  width pressure. Editing goes through the existing `EditOp`/
+  `TextEditor` machinery via the new
+  `primitives::text_input::apply_flat_edit_op` bridge, now shared with
+  `FormController`'s `FieldKind::TextInput`/`TextArea`/`PasswordInput`
+  handling. `Backend::draw_text_field` is required on every backend:
+  TUI paints the one-row `[ icon value × ]` rasteriser; GTK/macOS/Win
+  share a stroked-box painter built from the same text-run/caret/
+  selection routine `Form`'s own `TextInput` row paints with. Exposed
+  to Python/JS as the `"text_field"` additive primitive kind.
+- New `IconGrid` primitive (#2591): a wrapping grid of large icons with a
+  label under each (Finder's Icons view / Explorer's Large icons), built on
+  the `quadraui::Primitive` seam from #2607 rather than new `Backend`
+  methods. `IconGrid::layout` wraps items into as many columns as fit the
+  viewport, stacking tile-rows through `primitives::row_stack`'s shared
+  arithmetic, and keeps `selected_idx`'s row inside the viewport the same
+  way every other row-stacking primitive's layout does. `icon_grid_move_
+  selection` resolves Left/Right/Up/Down/Home/End/PageUp/PageDown against
+  the resolved column count. TUI paints each tile as a 2-row icon-glyph +
+  truncated-label cell, falling back to a single-row `ls`-style tile when
+  the rect is too short for two rows; GUI backends paint through a new
+  centred icon/label tile painter shared with `ListView`/`Palette`'s
+  existing row-content painter (`row_stack::row_content_paint::
+  paint_tile_icon_label`). Single selection only today — `IconGridEvent::
+  SelectionSet` carries a `Vec<usize>` so a future multi-select extension
+  widens it without a breaking change.
+- `IconGrid`'s GUI tile painter (#2592) now paints `IconGridItem::image`
+  (scaled to fit the icon band, aspect preserved, falling back to the
+  codicon glyph when the backend can't yet decode the thumbnail), wraps a
+  tile's label to at most 2 lines before ellipsizing, and fills the
+  selected/hovered tile with a rounded highlight plus a focus ring —
+  `row_stack::row_content_paint::paint_tile_icon_label`'s new
+  `TileHighlight` parameter, shared by every GUI backend through the same
+  `native_surface_paint` path GTK/macOS/Win already paint `IconGrid`
+  through.
+- `ToolbarButton::Group` (#2593): a bordered cluster of `Action`/`Label`
+  children — a back/forward pair sharing one pill, or an exclusive segmented
+  view-mode switcher — laid out as one item in the toolbar's main-axis pack
+  through a new shared `layout_group_children` helper, so every backend
+  measures/paints/hit-tests the group's children from the same geometry.
+  Clicking a child of an `exclusive: true` group reports the new
+  `ToolbarEvent::GroupSelected { group, id }` (now `#[non_exhaustive]`)
+  instead of `ButtonClicked`; a non-exclusive group keeps the plain
+  `ButtonClicked` contract. GUI backends paint one shared border/background
+  around the group with 1px dividers and the active child filled with
+  `theme.selected_bg` through `primitives::toolbar::native_surface_paint`'s
+  new `paint_group`; TUI paints the same shape as one shared `[ a │ b │ c ]`
+  frame — a single bracket pair and `│` dividers, no bracket per child —
+  degrading to icon-only children and then to flat (ungrouped) items when
+  the bar is too narrow for the group at full size. A registered
+  `ToolbarIcons` pair resolves through a `Group`'s children the same way it
+  does for a top-level `Action`. Reachable from bindings via the wire
+  `ToolbarButtonDescriptor`'s new `Group` variant and `ToolbarEvent`'s new
+  `GroupSelected` payload.
+- `quadraui::ToolbarButton::Field`/`ToolbarButton::MenuButton` (#2595):
+  `Toolbar` can now host an embedded `TextField` search box (`Field`,
+  sized `ToolbarItemWidth::Fixed(px_or_cells)` or
+  `ToolbarItemWidth::Flex { min, max }` so it grows into spare bar room)
+  and a pull-down button (`MenuButton`, painted as a pill plus a trailing
+  `▾`, hit-testing to `ToolbarHit::MenuButton` with its own anchor rect in
+  `ToolbarLayout::visible_items`) — the Finder-style toolbar shape. New
+  `ToolbarEvent::FieldChanged`/`FieldCommitted`/`FieldCleared` variants
+  carry a `Field`'s edits; a `Field` is never dropped into a
+  `ToolbarOverflow::Menu` overflow menu, shrinking toward its own minimum
+  and, past that, painting icon-only instead. The Win dialog-embedded
+  toolbar paints both shapes too: a framed slot holding the field's text
+  (dimmed placeholder while empty) and the pull-down's label plus `▾`.
+- `TreeTable` (#2597): a `DataTable` plus per-row tree metadata
+  (`TreeTableNode`: path, indent, expand state, optional icon), built by
+  composition rather than as a parallel primitive — `TreeTable::layout`
+  calls `DataTable::layout` and lays out column 0's tree cell on top,
+  and `TreeTableLayout::hit_test` adds a `Chevron` hit to everything
+  `DataTableLayout::hit_test` already resolves. TUI paints it through
+  `tui::draw_tree_table` (`tui::data_table`'s painter, reusing `tree::
+  paint_tree_cell` for column 0 and `compose::tree_nav::TreeNavCore::
+  horizontal_nav` for Left/Right); `Backend::draw_tree_table`/
+  `tree_table_layout` default to painting a plain `DataTable` (no tree
+  decoration) until GTK/macOS/Win gain their own rasteriser. On a narrow
+  TUI rect, `tree_table_layout` drops the rightmost columns (never the
+  tree column itself) before ever truncating column 0 below indent +
+  chevron + one label character. `TreeTableEvent::ToggleExpanded` is
+  emitted by `TreeTableLayout::chevron_toggle` (chevron click) and
+  `TreeTableEvent::from_horizontal_nav` (Left/Right), both used by the
+  gallery demo. Demonstrated by the gallery's new "Tree Table" demo (a
+  small file tree with Name / Date Modified / Size / Kind columns).
+- `TreeTable` now paints on GTK, macOS and Win-GUI (#2598): the three
+  backends' `Backend::draw_tree_table`/`tree_table_layout` forward to a new
+  shared `primitives::tree_table::native_surface_paint` module — the same
+  `DataTable` header/body/scrollbar/footer skeleton with column 0 painted
+  as a tree cell (indent, chevron, icon) via the existing `TreeView` tree-
+  cell painter — instead of falling back to a plain `DataTable` render
+  with no chevrons.
+- `quadraui-binding-core` wires `TreeTable` through to Python/Node: a click
+  on a branch row's chevron now resolves to a typed `UiEvent::TreeTable(id,
+  TreeTableEvent::ToggleExpanded { .. })` instead of only a raw
+  `MouseDown`, via a new `HitDetail::TreeTableChevron` hit kind.
+- `compose::TreeTableController` (#2599): a hierarchical-model controller
+  over `TreeTable` — nodes keyed by a stable `NodeId` (not the positional
+  `TreePath` a sort reorders), an expanded set, and lazy child loading
+  (`TreeTableNodeData::lazy_branch` + `ChildrenRequested` + `set_children`,
+  with a dim `…` placeholder row shown meanwhile). A header click
+  (`header_clicked`) sorts every loaded level's children by that column's
+  cell text, recursively, keeping the hierarchy intact; selection survives
+  expand/collapse/sort because it's tracked by id, re-resolved against
+  `TreeNavCore`'s positional path on every navigation call. Navigation,
+  selection, scroll-to-follow, scrollbar drag, wheel scroll and
+  Left/Right expand-or-select all go through `compose::tree_nav::TreeNavCore`
+  — the same core `TreeController` uses for `TreeView` — rather than being
+  re-implemented; the keyboard nav entry points skip the lazy-load "…"
+  placeholder row the same way a mouse click on it already does. The
+  gallery's "Tree Table" demo now builds on this controller instead of its
+  own hand-rolled hierarchy/flatten/navigation.
+- `text_util::fit_chars_to_cells` — how many leading characters of a string
+  fit a terminal-cell budget, whether an ellipsis must follow them, and the
+  cell width the result occupies. The shared display-width text fitting every
+  cell-grid painter needs; `tui::data_table`'s body-cell painter is the first
+  caller (#2602).
+- `primitives::row_stack::stack_rows_from` — `layout_row_stack`'s stacking
+  walk driven by a row *count* from an already-resolved scroll position,
+  without the `scroll_offset` clamp or the last-row height clip. `DataTable`'s
+  GUI and TUI painters stack their body rows through it (#2602).
+- `TreeView`, `DataTable` and `TreeTable` implement `quadraui::Primitive`
+  (#2607), joining `ListView`'s pilot (#2646): each routes `Primitive::paint`
+  through its existing `native_surface_paint::paint`/`paint_with_state`
+  helper (pixel output unchanged) and `Primitive::paint_cells` straight to
+  its existing TUI `draw_*` rasteriser, verified byte-for-byte against that
+  rasteriser's own output by a `TuiBackend`-routed test for each of the
+  three (mirroring the pilot's TUI parity tests). `TreeTable`'s impl
+  composes `DataTable`'s own layout/paint plus the shared tree cell via
+  the new `layout_metrics::pixel_tree_table_layout` — no parallel row,
+  column or scrollbar logic of its own — and also gains its first
+  `A11yPrimitive` impl, delegating to the wrapped `DataTable`'s. On a GUI
+  backend, `DataTable`'s and `TreeTable`'s `Primitive::layout` resolves
+  column/chevron widths from `LayoutCtx::char_width` (an estimate); the
+  pixel paint that actually lands re-measures from the live surface, so
+  the returned layout's hit geometry is approximate until `LayoutCtx`
+  carries a live text measurer.
+- `Backend::cell_grid` (#2613): reports whether a backend's native unit is
+  a whole terminal cell (`true` on `TuiBackend`) or a sub-cell pixel/DIP
+  (`false` on GTK/macOS/Win-GUI) — the surface fact a
+  script-authored widget's render context uses alongside `measure_text`
+  to lay out in cells or pixels.
+- `quadraui-binding-core::scripted::ScriptedPrimitive` (#2614): a
+  `quadraui::primitive::Primitive` backed by a script-side `ScriptWidget`
+  (`measure`/`paint`/`on_event`/`a11y` callbacks), drawn through
+  `DrawsPrimitives::draw_primitive` on every backend and reusing the
+  `Canvas` `DrawOp`/`CanvasRegion` display list verbatim — no new op set.
+  Caches the script's `measure`/`paint` answer keyed on `(props, rect,
+  theme)` so an unchanged frame makes no further script calls.
+  `quadraui::primitives::canvas::native_surface_paint::paint` is now `pub`
+  and unconditional (previously `pub(crate)`, gated to the `gtk`/`macos`/
+  `win` features) so this and any other out-of-crate `PaintSurface`
+  implementor can replay a `Canvas`-shaped display list without a second
+  op-to-verb translator.
+- `ToolbarOverflow` (#2637): `Clip` (today's default, unchanged), `Wrap`,
+  and `Menu`, set via `ToolbarLayoutOptions::with_overflow` and consumed by
+  the new `Toolbar::layout_with_overflow` (kept separate from
+  `layout_with_options`, which keeps ignoring it, so Clip's own geometry
+  never moves). `Wrap` flows overflowing top-level items onto additional
+  lines — never splitting a `Group` — and `ToolbarLayout::cross_extent`
+  reports how much cross-axis room they used, so a host can grow its
+  container before the next paint. `Menu` drops top-level `Action`/`Group`
+  items lowest-priority-first (new `ToolbarOverflowPriorities` side table,
+  same registration shape as `ToolbarIcons`) behind a trailing `»`
+  affordance — `ToolbarItemKind::Overflow`, `ToolbarHit::Overflow` (now
+  `#[non_exhaustive]`) — and `ToolbarLayout::overflowed_items` converts
+  what was dropped into `ContextMenuItem`s ready for a `ContextMenu`,
+  recursing an exclusive `Group`'s children into radio items. TUI ships
+  the full rasteriser (`tui::draw_toolbar_with_overflow` /
+  `tui_toolbar_layout_with_overflow`, extra terminal rows for `Wrap`, a
+  `[ » ]` cell for `Menu`) via a new defaulted
+  `Backend::draw_toolbar_with_overflow` / `Backend::toolbar_layout_with_overflow`
+  pair; every other backend inherits the default, which forwards to
+  today's Clip-only `draw_toolbar_with_options` unchanged. Demoed in
+  `examples/tui_toolbar_overflow.rs`.
+- GTK rasteriser for `ToolbarOverflow::Wrap` and `ToolbarOverflow::Menu`
+  (#2638): `GtkBackend::draw_toolbar_with_overflow` /
+  `toolbar_layout_with_overflow` now override the default Clip-only
+  forward with new `gtk::draw_toolbar_with_overflow` /
+  `gtk_toolbar_layout_with_overflow` functions. `Wrap` stacks overflowing
+  top-level items onto additional rows `line_height` pixels apart — any
+  row the host's `h` doesn't cover is still reported for
+  `ToolbarLayout::cross_extent` probing but marked un-clickable, matching
+  what the Cairo clip at `(x, y, w, h)` actually paints. `Menu` paints the
+  trailing `»` affordance through the shared
+  `native_surface_paint::paint`'s `ToolbarItemKind::Overflow` arm (now
+  handled there instead of silently skipped), which GTK, macOS, and
+  Win-GUI all share — a click on it hit-tests to `ToolbarHit::Overflow`,
+  ready to open a `ContextMenu` from `ToolbarLayout::overflowed_items`.
+- macOS `ToolbarOverflow::Wrap`/`ToolbarOverflow::Menu` rasteriser (#2639):
+  `MacBackend::draw_toolbar_with_overflow` / `toolbar_layout_with_overflow`
+  now override the shared defaults, backed by new
+  `macos::toolbar::mac_toolbar_layout_with_overflow` /
+  `draw_toolbar_with_overflow` free functions — `Wrap` stacks overflowing
+  rows below the bar, clipped to the slot the caller allocated, instead
+  of clipping to a single row, and `Menu` paints the trailing `[ » ]`
+  affordance (a click hit-tests to `ToolbarHit::Overflow`;
+  `examples/common/toolbar_overflow_demo.rs` now opens the dropped items
+  as a native `NSMenu` via `Backend::show_context_menu` wherever a
+  backend implements it). The shared `native_surface_paint::paint` the
+  GTK/macOS rasterisers both use now resolves `ToolbarItemKind::Overflow`'s
+  synthetic `»` button and fills the full area every visible item's
+  bounds span rather than just the caller's original single-row rect, so
+  a `Wrap` layout's extra rows get the bar's background too. Demoed in
+  `examples/macos_toolbar_overflow.rs`.
+- Win-GUI rasteriser for `ToolbarOverflow::Wrap` and `ToolbarOverflow::Menu`
+  (#2640): `WinBackend::draw_toolbar_with_overflow` /
+  `toolbar_layout_with_overflow` now override the default Clip-only
+  forward with new `win::toolbar::draw_toolbar_with_overflow` /
+  `win_toolbar_layout_with_overflow` functions. `Wrap` stacks overflowing
+  top-level items onto additional rows `line_height` DIPs apart — any row
+  the host's `rect.height` doesn't cover is still reported for
+  `ToolbarLayout::cross_extent` probing but marked un-clickable, matching
+  what the Direct2D clip at `rect` actually paints. `Menu` paints the
+  trailing `»` affordance through the shared
+  `native_surface_paint::paint`'s `ToolbarItemKind::Overflow` arm, which
+  GTK, macOS, and Win-GUI all share — a click on it hit-tests to
+  `ToolbarHit::Overflow`, ready to open a `ContextMenu` from
+  `ToolbarLayout::overflowed_items`.
+- `quadraui::Primitive` (#2646): a `layout()` + `paint()` trait a widget
+  outside this crate implements to compose with every `PaintSurface`
+  backend (GTK, macOS, Win) through the new `DrawsPrimitives::draw_primitive`
+  entry point (`DrawsPrimitives`), without a bespoke `draw_*`/`*_layout`
+  pair added to the sealed `Backend` trait. Piloted on `ListView`, which
+  now also implements `Primitive`, routing paint through the existing
+  `native_surface_paint::paint` helper so pixel output is unchanged.
+- `crate::primitive::Primitive::paint_cells` (`feature = "tui"`) and
+  `crate::backend::Backend::cell_buffer` (#2647): a `Primitive` now has a
+  TUI paint story reachable through `&mut dyn Backend` — the shape every
+  `compose::*` controller's `render` is handed, same as the
+  pixel-backend path through `Backend::paint_surface`.
+  `DrawsPrimitives::draw_primitive`'s default body resolves
+  `Primitive::layout`, then calls the new cell-buffer-flavored
+  `paint_cells` method whenever `Backend::cell_buffer` answers `Some`
+  (`TuiBackend`'s case) instead of the pixel-shaped `PaintSurface`-based
+  `paint`, which TUI can never meaningfully supply. `ListView`'s pilot
+  `impl Primitive` now covers TUI too, delegating `paint_cells` straight
+  to `crate::tui::draw_list` so painting it through `Primitive` on TUI is
+  byte-for-byte identical to `TuiBackend::draw_list`. Both new methods
+  default to a no-op/`None`, so every existing `Backend`/`Primitive`
+  implementor with no TUI story compiles unchanged.
+- `Canvas` gains named, hit-testable `regions` (`CanvasRegion { id, rect, cursor }`)
+  and a `focusable` flag (#2664), both additive via `#[serde(default)]` on the
+  wire (a JSON/binding `CanvasDescriptor` written before this change still
+  decodes). A Rust `Canvas { .. }` or `CanvasHit` literal is not additive: the
+  two new struct fields must now be listed at every construction site, and
+  `CanvasHit` gaining `#[non_exhaustive]` breaks an exhaustive downstream
+  `match` — no in-tree or published consumer hits this today (zero `Canvas`/
+  `CanvasHit` references in vimcode or coord-tui).
+  `CanvasLayout::region_hit_test` resolves a click/hover to
+  `CanvasHit::Region { id }` (now `#[non_exhaustive]`) on every backend, and
+  TUI additionally ships `tui_canvas_region_hit_test` in `quadraui::tui`, a
+  cell-quantised variant using the same floor/ceil-outward rounding
+  `CellClip::push` already uses for `PushClip`.
+- `CanvasEvent` (`RegionClicked`/`RegionDoubleClicked`/`RegionHovered`) and
+  `UiEvent::Canvas(WidgetId, CanvasEvent)` (#2665) surface a `Canvas`'s
+  declared `regions` (#2664) as typed click/hover events. `quadraui-binding-core`
+  resolves a region hit through a new `HitDetail::CanvasRegion`, makes
+  `Canvas::focusable` drive its `ExtraPaint::tab_stop`, and wires
+  `CanvasEvent`/the `CanvasRegion` `HitDetail` kind into the Python/Node
+  wire schema (`wire.pyi`/`wire.d.ts` regenerated via
+  `scripts/gen_wire_types.py`).
+- `quadraui::layout::GridTrack` and `resolve_grid_tracks` (#2686): a
+  backend-neutral `Fixed`/`Percent`/`Weight`/`Content` track-sizing
+  vocabulary resolves a list of column tracks and a list of row tracks
+  against a container `Rect` into a 2D grid of cell `Rect`s, through the
+  same Fixed+Content → Percent → Weight pass order
+  `resolve_main_axis_sizes` uses for a `LayoutContainer`'s children.
+  `resolve_grid_areas` resolves a CSS-style `grid-template-areas`
+  template into a map from area name to the `GridAreaSpan` of cells it
+  spans, and `grid_area_rect` unions a span's cells back into one `Rect`.
+  Pure math — no primitive, backend, or wire change yet; a future issue
+  builds a `Grid` primitive on top of it.
+- A `"grid"` layout-tree node kind for the bindings (#2688):
+  `quadraui-binding-core`'s `LayoutNode::Grid`/`LayoutGrid` decode two
+  independent `columns`/`rows` track lists (`quadraui::layout::GridTrack`:
+  `Fixed`/`Percent`/`Weight`/`Content`) plus a row-major `cells` list, and
+  paint through `quadraui::layout::resolve_grid_tracks`, so a Python/
+  TypeScript render callback can return a two-dimensional dashboard as one
+  node instead of a hand-nested row of columns. `quadraui-py`'s
+  `wire.pyi` and `quadraui-node`'s `wire.d.ts` carry the generated
+  `GridTrack`/`LayoutGridPayload`/`LayoutGridNode` types. Ships with the
+  `tui_grid`/`gtk_grid` example pair and its `TuiDriver` acceptance test.
+- A live runner can opt a backend into keeping the `OwnedFrame` (plus focus)
+  from its most recent `ScreenLayout::draw`/`OwnedFrame::draw` call, via the
+  new `FrameCapture` slot a backend hands out from `Backend::frame_capture`
+  (`set_frame_capture(backend, true)` for the one-line form) (#2712).
+  `Backend::last_frame` exposes the captured frame, off by default and costing
+  nothing when left off; `backend_a11y_tree` turns it into an `A11yTree` from
+  the real screen a TUI app just painted, not only from a test `A11yScenario`.
+  TUI implements capture today — only the canonical `ScreenLayout` paint path
+  (D-006) populates it.
+- `A11yTree` and `A11yAction` now implement `serde::Serialize` (#2713),
+  giving the accessibility tree a stable JSON form: a top-level `focus`
+  field plus a `root` field holding the whole tree nested by `children`,
+  where each node carries its stable id, `widget_id` (when the owner
+  side-table has one), `role`, `label`, `description`, `value`, state
+  flags (`focused`, `selected`, `expanded`, `checked`, `disabled`),
+  `bounds`, and the actions `route_action` would accept for it. Node ids
+  equal `A11yNodeId::for_widget`/`child`, so a caller can hand one
+  straight back to `route_action` as an `act` target. `A11yInfo` gains a
+  new optional `total_rows` field, surfaced on a windowed container's
+  JSON node once a primitive's row-loading window populates it. See
+  `quadraui/src/a11y/tree.rs`'s "Stable JSON form" module-doc section for
+  the full shape and an example.
+- Added `quadraui::control`, a backend-neutral control channel behind the
+  new `control` cargo feature (#2714): a cloneable, `Send` `ControlHandle`
+  lets a thread that does not own the event loop snapshot an app's
+  accessibility tree, route an assistive-technology-style action against
+  it, or synthesize key input, all serviced through the same
+  `AppLogic::handle` dispatch path real input uses. Wired into the TUI
+  runner (`tui::run::TuiRunner::attach_control`, and
+  `tui::shell_runner::runner_with_shell` for `ShellApp`); GTK, macOS and
+  Windows wiring lands in their own issues.
+- Added `A11yNodeId::from_raw` (#2715): rebuilds a node id from its raw
+  `as_u64` form, the only shape an out-of-process caller ever sees (a
+  `control::ControlRequest::Snapshot` reply's JSON `id` field). Needed by
+  the new `quadraui-mcp` crate's `act` tool, which only ever receives that
+  raw number back from an MCP client.
+- Added `quadraui-mcp`, a new workspace crate: an MCP (Model Context
+  Protocol) server exposing a running `quadraui::control::ControlHandle`
+  as JSON-RPC tools (`snapshot`, `act`, `key`, `type`) over stdio or a
+  Unix-domain socket, so an AI agent can drive any `quadraui` app while a
+  person watches the live TUI or window.
+- Added "Level 2" app-level named commands to `quadraui::control` (#2716):
+  `control::CommandRegistry` lets an app register named commands (e.g.
+  `select(index)`, `count()`) that act on its own model rather than its
+  widgets, and `AppLogic::command_specs`/`AppLogic::run_command` are the
+  new default-bodied trait hooks an app overrides to plug one in.
+  `control::ControlRequest::Command`/`ControlRequest::ListCommands` route
+  through them for a *running* app over the control channel, and the new
+  `control::cli::run`/`run_result` run one command from argv against a
+  fresh app instance and print its JSON result, with no control channel,
+  event loop, or backend at all. `quadraui-mcp`'s `tools/list` lists every
+  registered command alongside its four built-in Level 1 tools, and
+  `tools/call` routes any other name straight to it.
+- The GTK backend now services the `quadraui::control` channel (#2717):
+  `gtk::run::GtkRunner::attach_control`/`gtk::shell_runner::runner_with_shell`
+  mirror the TUI runner's control wiring, draining pending
+  `ControlRequest`s once per GLib main-context iteration and routing
+  `Act`/`Key`/`Type` through the same `dispatch_event` pipeline real GTK
+  input goes through. `GtkBackend` also gains a `last_frame()`/
+  `frame_capture()` slot, so a control channel's `snapshot`/`act` can
+  build an accessibility tree from a live GTK window the same way it
+  already does on TUI.
+- The macOS backend now services the `quadraui::control` channel (#2718):
+  `macos::run::MacRunner::attach_control`/`macos::shell_runner::runner_with_shell`
+  mirror the TUI/GTK runners' control wiring, draining pending
+  `ControlRequest`s once per `step`/`pump` iteration and routing
+  `Act`/`Key`/`Type` through the same `dispatch_event` pipeline real macOS
+  input goes through. `MacBackend` also gains a `last_frame()`/
+  `frame_capture()` slot, so a control channel's `snapshot`/`act` can
+  build an accessibility tree from a live macOS window the same way it
+  already does on TUI/GTK.
+- The Win-GUI backend now services the `quadraui::control` channel (#2719):
+  `win::run::WinRunner::attach_control`/`win::shell_runner::runner_with_shell`
+  mirror the TUI/GTK/macOS runners' control wiring, draining pending
+  `ControlRequest`s once per `step`/`pump` iteration and routing
+  `Act`/`Key`/`Type` through the same `dispatch_event` pipeline real Win32
+  input goes through. `WinBackend` also gains a `last_frame()`/
+  `frame_capture()` slot, so a control channel's `snapshot`/`act` can
+  build an accessibility tree from a live Win-GUI window the same way it
+  already does on TUI/GTK/macOS.
+- Added an optional `screenshot` MCP tool for an agent that needs to *see*
+  the render, not just its accessibility tree (#2721): `Backend::screenshot`
+  is a new default-`None` trait method, `quadraui::control`'s
+  `ControlRequest::Screenshot`/`ControlHandle::screenshot` route it through
+  the control channel, and `quadraui-mcp` lists it as a fifth built-in
+  tool alongside `snapshot`/`act`/`key`/`type`. `TuiBackend` is the first
+  backend to implement it — same opt-in `crate::frame::set_frame_capture`
+  gate as `last_frame` — answering `Screenshot::Text`: one string per
+  rendered row plus each row's per-cell style, run-length encoded into
+  `ScreenshotRun`s. A backend with no screen to capture (every backend
+  without a cell grid or pixel-capture path today) answers a documented
+  error, never a panic.
+- `CellGrid` primitive (#2723): descriptor, layout and hit-testing for a
+  spreadsheet-style grid of cells, with no paint path yet. Column headers
+  default to spreadsheet letters (`A`…`Z`, `AA`…) via the new
+  `column_letters`, row headers to 1-based row numbers, both overridable
+  per-index and hideable independently. Leading rows/columns can be frozen
+  — `CellGrid::layout` resolves them first, in a fixed position, followed
+  by the scrolled body — and `CellGridLayout::hit_test` maps a click to
+  `CellGridHit::Corner`/`ColumnHeader`/`RowHeader`/`Cell`/`VScrollbar`/
+  `HScrollbar`. `CellStyle::align`'s `CellAlign::General` right-aligns
+  text that looks like an already-formatted number (`"$1,200.50"`,
+  `"(42)"`, `"42%"`) and left-aligns everything else, reusing
+  `DataTable`'s `ColumnAlign` rather than forking a parallel enum.
+- `CellGrid` TUI painter (#2724): paints the column-letter header strip, the
+  row-number gutter, cell text clipped to column width with an ellipsis,
+  frozen-pane dividers, the cursor cell highlighted, the selection range
+  tinted, and `CellStyle` mapped onto terminal bold/italic/underline and
+  colour. Reached through `crate::primitive::Primitive` (no bespoke
+  `Backend::draw_cell_grid` method) and a new `Surface::CellGrid` /
+  `FrameZone::CellGrid` pair, so a `CellGrid` composes into a
+  `ScreenLayout`-assembled screen the same way every other primitive
+  does. `crate::tui::{draw_cell_grid, tui_cell_grid_layout}` are
+  `#[doc(hidden)]` painter internals (unstable, not covered by semver) like
+  every other TUI painter with no consumer reaching it by that flat path.
+  GTK/macOS/Win get their own `CellGrid` rasteriser in a follow-up issue;
+  `CellGrid::paint` is a no-op on those backends until then.
+- `CellGrid` now paints on every pixel backend (GTK/macOS/Win) through
+  `Primitive::paint` (#2725): column/row headers, gridlines, frozen-pane
+  dividers, the rectangular selection fill (painted before cell
+  backgrounds/text, so it composites underneath them), the cursor ring
+  and styled cell text (per-cell bold/italic/underline/foreground/
+  background via `CellStyle`), reusing `DataTable`'s ellipsis/alignment
+  text-fitting helper rather than forking it. `CellGrid` also gets a real
+  `A11yPrimitive` impl: a `Table` role with a column-header `Row`, one
+  `Row` per visible sheet row (an optional row-header `Cell` plus one
+  `Cell` per visible column, each carrying its text and `selected` state
+  for the resolved selection rectangle), and `a11y_focus_key` naming the
+  cursor cell. A new `UiEvent::CellGrid(WidgetId, CellGridEvent)` variant
+  lets `route_action` translate an assistive-technology `Click` against a
+  `cell.{row}.{col}` node into a `CursorMoved` event, the same way a
+  mouse click does through `CellGridPrimitiveLayout::hit_test`.
+- `CellGrid::cells_window` and `CellGrid::cells_requested` — two-axis
+  virtualisation for the spreadsheet-style `CellGrid` primitive: the former
+  reports the absolute sheet block the scrolled (non-frozen) portion of
+  `CellGrid::cells` currently covers, based on the new
+  `CellGrid::loaded_row_start`/`CellGrid::loaded_col_start` fields (set by
+  whichever caller filled `cells`, independent of `row_scroll`/
+  `col_scroll` so a scroll or a jump past the loaded block is always
+  detectable); the latter compares that window against a resolved
+  `CellGridLayout` and returns a new `CellGridEvent::CellsRequested {
+  row_start, col_start, rows, cols }` when the loaded block no longer
+  covers the viewport, so a host can supply only the visible slab of a
+  sheet with millions of rows and tens of thousands of columns (#2726).
+- Added `compose::CellGridController` (#2727): spreadsheet-style cursor
+  movement and rectangular range selection for a `CellGrid` — arrows,
+  Tab/Shift+Tab, Enter/Shift+Enter, Page Up/Down, Home/End, Ctrl+Home/End,
+  Ctrl+Arrow, Shift-extend, click and click-drag range selection,
+  row/column header and corner/Ctrl+A "select all" clicks, and
+  keep-visible scrolling that respects frozen panes. Emits
+  `CellGridControllerEvent::CursorMoved`/`SelectionChanged`; does no
+  editing.
+- Added `CellGridController::layout`, which resolves the on-screen
+  rows/columns a host windows its `CellGrid::cells` from (#2727).
+- Added the `tui_cell_grid` example (`examples/common/cell_grid_demo.rs`):
+  a quarterly-sales sheet driven entirely by `CellGridController`, with
+  the cursor and selection extent reported in A1 notation (#2727).
+- Added in-cell editing to `CellGrid`/`CellGridController` (#2728):
+  typing a character or pressing F2 opens an inline single-line editor
+  over the cursor cell, built on `TextField`'s own edit ops rather than a
+  second line editor; Esc cancels; Enter/Tab/the arrow keys commit and
+  move, as in Excel. The commit event is
+  `CellGridControllerEvent::CellEditCommitted { row, col, text }` — the
+  host hands `text` to its engine (e.g. `cell.set`) and supplies the new
+  formatted value next frame. F2 has no cell content of its own to seed
+  the editor with, so it emits `CellGridControllerEvent::CellEditRequested`
+  instead, and the host calls the new `CellGridController::start_editing`
+  with that cell's raw text. `CellGridController::sync_formula_bar` /
+  `CellGridController::handle_formula_bar_key` keep an external `TextField`
+  (a formula bar) mirroring the same in-progress edit and let it commit
+  the same way. `CellGrid` gains a new `editing: Option<CellEditState>`
+  field a TUI/pixel backend paints as the overlay.
+- `CellGridController` clipboard support (#2729): `copy_selection` writes
+  the current selection's displayed text to the platform clipboard as TSV
+  (tab-separated within a row, newline-separated across rows), via the new
+  `CellGrid::range_as_tsv`; `cut_selection` does the same and additionally
+  reports `CellGridControllerEvent::CutRequested` for the host to clear the
+  range through its engine; `paste` reads the clipboard and reports
+  `CellGridControllerEvent::PasteRequested` with the current selection's
+  top-left anchor plus the clipboard text, for the host to parse and apply.
+  The controller still owns no cell content itself — all three take the
+  host's real `CellGrid`/`Clipboard` directly rather than going through
+  `CellGridController::handle`. `range_as_tsv`'s cost is bounded by the
+  loaded window (`CellGrid::cells_window`), not by the selection's
+  absolute size, so Ctrl+A then Ctrl+C on a virtualised sheet never
+  materialises the whole sheet: rows/columns outside the loaded block are
+  dropped from the result rather than padded with an empty placeholder.
+- Windowed `list`/`tree`/`data_table`/`text_display` leaves now honour their
+  `items_window` in layout, paint and scrolling (#2744). A leaf whose render
+  callback sends `{"items_window": {"start": ..., "total": ...}}` alongside a
+  slice of its rows now paints a scrollbar extent for the whole collection,
+  scrolls by absolute row index across the full
+  extent (wheel, scrollbar drag, `Home`/`End`/arrow/page keys), and paints empty
+  placeholders at positions the app has not supplied yet. Only the band of rows
+  the viewport actually shows is materialised per frame, so a 100,000-row window
+  costs the same per frame as a 50-row one and an adversarial `"total"` can never
+  drive an unbounded allocation.
+- `RowsRequested` is now emitted end to end (#2744): once a scroll input moves a
+  windowed leaf's viewport outside the loaded slice, the widget computes the
+  bounded `{id, start, count}` request (#2977 moved this into the core widgets)
+  and `quadraui-py` and `quadraui-node` deliver it to the registered handler as
+  `{"RowsRequested": {id, start, count}}`; an app
+  answers by re-rendering that leaf with an `items_window` starting at `start`,
+  and a slice already loaded is never re-requested.
+- New `CellSurface` trait (#2815): the cell-grid counterpart of `PaintSurface`
+  — `size`, `put_char`, `put_wide`, `put_str_clipped`, `fill`, `draw_border`,
+  `get`, `set_cursor`, `emit_graphics`, `color_depth`. `TuiBackend`'s TUI
+  rasteriser is the first implementor, reached off the new
+  `Backend::cell_surface`, which replaces `Backend::cell_buffer` (same method
+  count on `Backend`; `DrawsPrimitives::draw_primitive` now reaches the
+  `ratatui::buffer::Buffer` it needs for `Primitive::paint_cells` through
+  `CellSurface::ratatui_buffer`, a `#[doc(hidden)]` migration hatch deleted
+  once every TUI rasteriser has moved onto `CellSurface` itself). Additive
+  only: no existing `tui/<widget>.rs` rasteriser paints through it yet.
+- New `quadraui::interactive` module (#2817): the behaviour half of the
+  widget contract — `Interactive`, `RoutedEvent`, `PointerKind`, `KeyEvent`,
+  `EventHost`/`EventCx`, `FocusSpec`/`FocusStop`, `interactive::SubTarget`,
+  `WidgetAction`/`Never`, and the `non_interactive!` macro. `Interactive` is
+  declared `pub trait Interactive: Primitive` — `Self::Layout` is shared
+  between the two, so a widget never needs a second, behaviour-only layout
+  pass. `interactive::SubTarget` is an opaque per-widget sub-part address
+  (a cell, a row, a column), unrelated to the existing
+  `primitive::SubTarget` paint-target tag of the same short name. Applied via
+  `non_interactive!` to the 6 current `Primitive` impls with no behaviour
+  yet (`ListView`, `TreeView`, `DataTable`, `TreeTable`, `CellGrid`,
+  `IconGrid`); their real `Interactive` impls land in the widget-contract
+  epic's pilot and port issues. The runtime that calls `Interactive::handle`
+  is a later issue — nothing in this crate drives the trait yet.
+- Added `quadraui::behaviour`: the single shared implementation of
+  scroll-into-view (`behaviour::scroll::ensure_visible`/`ensure_visible_px`),
+  list/tree navigation (`behaviour::nav::FlatNav`, `behaviour::nav::NavKey`,
+  and `behaviour::nav::TreeNavCore`/`NavRow`, moved from the now-removed
+  `compose::tree_nav`), and typeahead (`behaviour::typeahead::Typeahead`)
+  (#2821). `FormController::scroll_to_field`, `PathPickerCore::sync_scroll`,
+  `DualModePaletteController::sync_scroll`, `Palette::resolved_scroll_offset`,
+  `IconGrid::layout`, `CellGridController::ensure_cursor_visible`,
+  `TextInput::layout`'s vertical and horizontal scroll clamp, and
+  `ComboBox::move_highlight` now call into `ensure_visible`/`FlatNav` instead
+  of each re-deriving the same clamp/wrap arithmetic. `PathPickerCore`'s
+  `move_up`/`move_down`, `MenuSystem`'s `next_enabled_menu`/`move_selection`,
+  `ContextMenuController::move_selection`, `ActivityBarKeyboard`'s
+  `select_next`/`select_prev`, and `Workspace::cycle` also now go through
+  `FlatNav` rather than their own clamped/wrapping index-move copy, and
+  `ComboBox` gains `typeahead_highlight` for a buffered, debounced
+  type-to-jump alternative to its live text filter.
+- `ProgressBar`, `Spinner` and `Scrollbar` implement the widget contract
+  (#2825): `Primitive` (`measure`, `layout`, the shared pixel paint and a
+  new cell painter written against `CellSurface`, both living in the
+  widget's own module) plus `Interactive` — `non_interactive!` for the
+  two indicators, and a real impl for `Scrollbar`. Each can now be pushed
+  as a `Surface::Widget`, registered in a `FrameTree`, and decoded from
+  the wire by `decode_widget` under its existing `"progress"` /
+  `"spinner"` / `"scrollbar"` kind name. `quadraui::tui::{draw_progress,
+  draw_spinner, draw_scrollbar}` are now thin delegates onto the
+  widget-owned cell painters.
+- `Scrollbar` answers its own gestures: a thumb drag (through
+  `EventCx::capture_pointer`, so it keeps tracking after the pointer
+  leaves the one-column gutter), a bare-track click that pages by one
+  viewport, and a wheel notch worth
+  `SCROLLBAR_WHEEL_VIEWPORTS_PER_NOTCH` of a viewport. All three resolve
+  to the new `UiEvent::ScrollbarMoved { widget, fraction }` — a fraction
+  of the thumb's travel, not an item index, because the descriptor is
+  geometry-only and the host owns the content extent. New public
+  `ScrollbarLayout`, `ScrollbarState` and `ScrollbarEvent` types carry
+  the resolved geometry, the hover/drag state a renderer derives, and the
+  action.
+- `RunError` (#2834): the unified `std::error::Error` +
+  `std::process::Termination` return type every backend's `run`/
+  `run_with` will converge on, replacing today's split between
+  `tui::run`'s `std::io::Result<()>` and `gtk::run`/`macos::run`/
+  `win::run`'s bare `std::process::ExitCode`. This change only adds the
+  type (`quadraui::RunError`); no backend's `run`/`run_with` signature
+  changes yet. A later per-backend issue switching one of those
+  functions to return `Result<(), RunError>` **will be a breaking
+  change** for that backend's callers.
+- `primitive.rs` gains `Units`, `LayoutMeasure`, `PrimitiveLayout<L>`, `SubTarget`,
+  `PaintTarget`, `PaintServices`, `PaintEnv` and the `PaintState` trait, plus
+  `LayoutCtx::resolve_row_height`/`LayoutCtx::measure` (#2851) — pure
+  additions laying the groundwork for a future widget contract; no existing
+  `Primitive` implementor changes shape. `DrawsPrimitives::draw_primitive`
+  is tightened to match: it floors the `LayoutCtx` it builds at the active
+  `Style::row_height` via `LayoutCtx::resolve_row_height` (matching every
+  bespoke `draw_list`/`draw_tree`/`draw_data_table` path's own row-pitch
+  resolution), clips a `PaintSurface`-backed paint to the primitive's `rect`,
+  and panics with a diagnostic instead of silently skipping a TUI
+  `Primitive::paint_cells` call made outside a frame scope.
+- `RowPaintState` (shared by `ListPaintState`/`TreePaintState`/`DataTablePaintState`)
+  now implements `crate::primitive::PaintState`, and `LayoutCtx` gains a
+  `units()` helper naming its existing `line_height <= 1.0` TUI-vs-pixel
+  discriminator as `Units::Cells`/`Units::Pixels` (#2853). `TreeView`'s
+  `Primitive::layout`/`Primitive::paint` impls are re-ported onto both: the
+  TUI branch checks `ctx.units()` instead of the bare float comparison, and
+  the hover/pressed values `Primitive::paint` hands to its pixel painter
+  are read through `PaintState`'s accessor methods off a `TreePaintState`
+  instead of inline `None` literals. Pure refactor — `TreePaintState::default()`
+  still reports no hover/press, so painted output is unchanged.
+- `Tooltip` and `Float` implement the widget contract (#2866):
+  `Primitive` (layout, pixel paint and cell paint in the widget's own
+  module, plus `Tooltip`'s natural-size `measure`) and `Interactive` via
+  `non_interactive!`, so either can be pushed as a `Surface::Widget` and
+  registered in a `FrameTree`. `Float` also implements `A11yPrimitive` (a
+  "Floating panel" group). `quadraui::tui::draw_tooltip*`/`draw_float`
+  are now thin delegates onto the widget-owned cell painters, which paint
+  through `CellSurface`: tooltip text now advances by display width, so a
+  double-width glyph takes two columns instead of overlapping its
+  neighbour.
+- `Completions` and `RichTextPopup` implement the widget contract
+  (#2867): `Primitive` (natural-size `measure`, layout, pixel paint and
+  cell paint all in the widget's own module) plus `Interactive`, so
+  either can be pushed as a `Surface::Widget` and registered in a
+  `FrameTree`. `Completions` navigates with the arrow/Page/Home/End keys
+  through `behaviour::nav::FlatNav`, scrolls the highlighted candidate
+  into view with `behaviour::scroll::ensure_visible`, selects on click
+  and accepts on double-click, Enter or Tab, and reports the new
+  `CompletionsEvent`. `RichTextPopup` scrolls its body on the wheel and
+  the Page keys, opens a clicked `RichTextLink`, and reports the new
+  `RichTextPopupEvent`. `quadraui::tui::draw_completions`/
+  `draw_rich_text_popup` are now thin delegates onto the widget-owned
+  cell painters, which paint through `CellSurface`: a completion row's
+  text advances by display width, so a double-width glyph takes two
+  columns instead of overlapping its neighbour.
+- Every pixel backend now paints `Completions` through the shared
+  `primitives::completions` painter (#2867), so GTK and macOS gain the
+  kind icon, every label span and the right-aligned `detail` they
+  previously dropped, and all three backends stay in step with the TUI
+  rendering.
+- `Dialog` and `ToastOverlay` implement the widget contract (#2868):
+  `Primitive` (layout, pixel paint and cell paint in the widget's own
+  module) plus `Interactive`, so either can be pushed as a
+  `Surface::Widget` and registered in a `FrameTree`. `Dialog` declares one
+  focus stop per button, cycles them with Tab/Shift-Tab, activates the
+  focused button on Enter and cancels on Escape (`DialogAction`);
+  `ToastOverlay` owns the whole stack's behaviour — click to dismiss,
+  action-button click, and the keyboard model
+  `compose::ToastStackController` now delegates to
+  (`ToastOverlayAction`). `quadraui::tui::{draw_dialog, draw_toast_stack}`
+  and their layout twins are thin delegates onto the widget-owned cell
+  painters, which paint through `CellSurface`: dialog body/label text and
+  toast titles now advance by display width, so a double-width glyph takes
+  two columns instead of overlapping its neighbour. `Dialog`'s cell-units
+  `Primitive::layout` resolves through one shared cell layout whatever
+  backend features are compiled in, so a `DialogInput::Toolbar` body slot
+  keeps its hit regions on a build with no terminal backend.
+- `NumberInput`, `ComboBox` and `DatePicker` implement the widget
+  contract (#2869): `Primitive` (natural-size `measure`, layout, pixel
+  paint and cell paint all in the widget's own module) plus
+  `Interactive`, so each can be pushed as a `Surface::Widget` and
+  registered in a `FrameTree` instead of only being drawn by `Form`.
+  `NumberInput` steps on a stepper click, a wheel notch and `Up`/`Down`,
+  edits a typed draft and commits it clamped on `Enter`. `ComboBox`
+  opens its list on `Alt+Down`, a closed-box `Down`/`Enter` or a field
+  click, navigates it through `behaviour::nav::FlatNav`, jumps the
+  highlight to the best prefix match through
+  `behaviour::typeahead::Typeahead` as you type, and commits on `Enter`
+  or a row click. `DatePicker` moves its cursor by day and week with the
+  arrow keys, by month with `PageUp`/`PageDown` or the header's `<`/`>`
+  controls, and confirms on `Enter` or a day click. Every outcome rides
+  `UiEvent::Form` under the widget's own id, on the `FormEvent` channels
+  that already name it.
+- `FormEvent::DateFocusMoved` (#2869) reports a `DatePicker`'s cursor
+  moving to a different day without confirming it — the scrubbing
+  `DatePickerEvent::FocusMoved` carries, which had no `UiEvent` channel
+  before. `FormEvent::DateChanged` stays the confirm-only channel.
+- `quadraui::tui::draw_number_input`/`draw_combo_box`/`draw_date_picker`
+  are now thin delegates onto the widget-owned cell painters (#2869),
+  which paint through `CellSurface` instead of writing cells directly.
+- `TextInput`, `TextField`, `CommandLine` and `TextDisplay` implement the
+  widget contract (#2870): `Primitive` (layout, pixel paint and cell paint
+  in the widget's own module) plus `Interactive`, so each can be pushed as
+  a `Surface::Widget` and registered in a `FrameTree`. The three editable
+  widgets share one editing core, `quadraui::behaviour::text_edit`, which
+  `TextEditor` also routes through: `EditView` is the single `EditOp`
+  mutator over `(lines, caret, anchor)`, `apply_flat_edit_op` its
+  byte-offset bridge for a flat `String` value, and `flat_selection_range`
+  the selected span a Ctrl-C needs. Keystrokes reach it through
+  `EditOp::from_key`, which now also maps Ctrl-Left/Right and
+  Ctrl-Backspace/Delete to the new `EditOp::MoveWordLeft`/`MoveWordRight`/
+  `DeleteWordBackward`/`DeleteWordForward` word-motion variants; a mid-char
+  byte cursor snaps to a char boundary instead of slicing. Edits ride
+  `UiEvent::Form`'s `TextInputChanged`/`TextInputCommitted`,
+  `TextDisplay`'s scrolling (arrows, PageUp/PageDown, Home/End, wheel,
+  scrollbar track click and thumb drag) rides `UiEvent::TextDisplay`, and a
+  copy or cut emits `UiEvent::TextCopied`.
+  `quadraui::tui::{draw_text_input, draw_text_field, draw_text_display}`
+  and their layout twins are thin delegates onto the widget-owned cell
+  painters, which paint through `CellSurface`. The command line gets the
+  same delegate pair, `draw_command_line{,_selection}`, but as a
+  crate-internal rendering path rather than a reachable public one: a
+  command line's selection highlight is now a parameter of that one
+  painter rather than a second draw path.
+- `StatusBar` and `ActivityBar` implement the widget contract (#2871):
+  `Primitive` (measure, layout, pixel paint and cell paint in the widget's
+  own module) plus `Interactive`, so either can be pushed as a
+  `Surface::Widget` and registered in a `FrameTree`. `StatusBar` is
+  pointer-only — hover tracks the clickable segment under the pointer, a
+  left press arms it and captures the pointer, and a release over the same
+  segment emits `StatusBarSegmentAction::SegmentClicked`, riding
+  `UiEvent::StatusBar(id, SegmentClicked)`. `ActivityBar` is one keyboard
+  focus stop whose cursor Up/Down walk through `behaviour::nav::FlatNav`
+  (saturating, not wrapping), with click and Enter emitting
+  `ActivityBarAction::ItemActivated` as
+  `UiEvent::ActivityBar(id, ItemClicked)`; a right click and the vim-style
+  keys a host maps itself are deliberately left unclaimed.
+  `quadraui::tui::draw_status_bar` is now a thin delegate onto the
+  widget-owned cell painter, which paints through `CellSurface`: segment
+  text advances by display width, so a double-width glyph takes two
+  columns instead of being written narrow in the bar's last column.
+- New on the status-bar primitive: `StatusBarPrimitiveLayout`,
+  `StatusBarState` (with the shared `hover`/`press`/`release` state
+  machine `compose::StatusBarInteraction` now adapts `UiEvent`s onto),
+  `StatusBarRelease`, `StatusBar::segment_at`, `cell_layout`,
+  `MIN_GAP_CELLS` and `PIXEL_MIN_GAP` (the one pixel gap constant, no
+  longer a private copy inside the shared painter).
+- New on the activity-bar primitive: `ActivityBarPrimitiveLayout`,
+  `ActivityBarState` (which owns the cursor model
+  `compose::AppShell`'s activity-bar keyboard handle now delegates to, and
+  implements `PaintState::hovered_idx`), `ActivityBarAction`,
+  `ActivityBar::{item_count, item_at, logical_index_of, pixel_layout}`,
+  and the `PIXEL_ROW_HEIGHT` / `PIXEL_ROW_HEIGHT_CELLS` /
+  `CELL_BAR_WIDTH` constants — `gtk::ACTIVITY_ROW_PX`,
+  `macos::ACTIVITY_ROW_PX` and `win::ACTIVITY_ROW_DIP` are now spellings
+  of that one shared row height rather than independent copies.
+- `Toolbar` is on the widget contract (#2872): it implements `Primitive`
+  (one `layout` resolving the same `ToolbarLayout` in cells or pixels, a
+  `paint` through the shared pixel painter, a `paint_cells` through the
+  cell rasteriser that moved out of `src/tui/toolbar.rs` into
+  `primitives/toolbar/{cell_layout,cell_paint}.rs`) and `Interactive`
+  (hover/press tracking in a new `ToolbarState`, which is also a
+  `PaintState`; click-to-activate through the descriptor's own
+  `Toolbar::click`; Left/Right/Up/Down/Home/End over the enabled items
+  via `behaviour::nav::FlatNav`, skipping separators, inline labels,
+  spacers and disabled actions). A bar can now be pushed as
+  `Surface::Widget` and registered in a `FrameTree` instead of reaching a
+  backend through `Backend::draw_toolbar_interactive`. The new
+  `ToolbarSubPart` names a button slot, a `Group` child, a menu button's
+  dropdown arrow and the overflow chevron for `painted_sub_center` and
+  driver targeting, and `ToolbarEvent` gains `MenuRequested` and
+  `OverflowRequested` for the two activations it had no vocabulary for.
+- `Toolbar` carries its own layout and paint knobs as `#[serde(default)]`
+  descriptor fields (#2872): `orientation`, `overflow`,
+  `pin_trailing_overflow_to_origin`, `overflow_priorities` and `valign`,
+  with a `with_*` builder each plus `Toolbar::with_layout_options` /
+  `Toolbar::layout_options` for the `ToolbarLayoutOptions` round trip.
+  `Primitive::layout` reads them, so one `layout` call covers what the
+  `_with_options` / `_with_overflow` entry-point family covered between
+  them: a bar pushed as `Surface::Widget` wraps, goes vertical, bottom-
+  aligns its text or grows the trailing `»` affordance purely from its
+  descriptor. All five keys are on the bindings wire, and
+  `ToolbarOverflowPriorities` serialises as the flat
+  `[{"id": …, "priority": …}]` list the wire schema already described.
+- `MenuBar` and `ContextMenu` now implement the widget contract
+  (`Primitive` + `Interactive`) in their own modules (#2873), so each one
+  reaches a frame type-erased as `Surface::Widget`, sits in a
+  `FrameTree`, and routes its own input instead of needing a per-backend
+  `draw_*`/`*_layout` pair:
+  - `MenuBar::pixel_layout`/`MenuBar::cell_layout` are the two layout
+    derivations every backend now measures through — GTK's Pango twin,
+    macOS's Core Text twin, Windows' DirectWrite twin and TUI's cell-grid
+    twin each pass their own measurer and share `ITEM_H_PADDING`, and
+    `display_text`/`alt_char_index`/`cell_item_width` are public
+    helpers rather than four private copies.
+  - `MenuBarEvent` reports a strip's outcomes: `FocusMoved` for a
+    keyboard/pointer cursor move, `MenuOpened` for a menu asking to open
+    (as `UiEvent::MenuActivated` under the top-level item's own id) and
+    `Closed` for Escape. Left/Right walk the menus (wrapping, skipping
+    disabled ones, carrying an open menu along), Down/Enter open the
+    focused one, F10 enters the strip, Alt+mnemonic opens a menu
+    directly, and a click toggles a menu open or closed.
+  - `ContextMenuEvent` reports a popup's outcomes: `SelectionChanged`,
+    `SubmenuOpened`, `Activated` (as `UiEvent::ContextMenuItemActivated`)
+    and `Dismissed` (as `UiEvent::ContextMenuDismissed`). Up/Down (and
+    Home/End/PageUp/PageDown) move the highlight through
+    `behaviour::nav::FlatNav`, skipping separators and disabled items;
+    typing jumps it to the best prefix match through
+    `behaviour::typeahead::Typeahead`; Enter/Right open a submenu parent;
+    Left/Escape close; and a click activates. `ContextMenuController`
+    resolves every keystroke and click through those shared rules instead
+    of keeping its own copy.
+  - `ContextMenuPrimitiveLayout` reports the box's `border_inset`, the
+    `viewport` the items were placed in and the host's
+    `nerd_fonts_enabled` flag, so a caller reads the border reservation
+    off the resolved layout and both paint paths resolve an icon against
+    the same font face; `ContextMenu::item_heights` is the one
+    item/separator row-height rule both menu styles use.
+  - Both widgets' TUI rasterisers moved into the widget modules as
+    `cell_paint`, written against `CellSurface`; `quadraui::tui`'s
+    `draw_menu_bar`/`draw_context_menu*` are thin `Buffer` →
+    `CellSurface` delegates onto them, and paint identically.
+- `Palette` is on the widget contract (#2874): it implements `Primitive`
+  (`PalettePrimitiveLayout`, with layout, pixel paint and cell paint all in
+  `primitives::palette`) and `Interactive` (`PaletteState`, emitting the
+  existing `PaletteEvent` as its `Action`), so a command palette paints and
+  routes through `Surface::Widget`/`DrawsPrimitives::draw_dyn` with no
+  `Backend::draw_palette`/`palette_layout` call. Keyboard: the query row
+  edits through the shared flat-value editing core (printable keys,
+  Backspace/Delete, Left/Right, Home/End, Ctrl-A/C/X) while Up/Down and
+  PageUp/PageDown move the item highlight; Enter confirms the highlighted
+  row and Escape dismisses. A single click selects the row under the
+  pointer, a double-click confirms it, and every other press inside the
+  popup is swallowed so a modal overlay never leaks a click to the UI it
+  covers.
+- `Form` is on the widget contract (#2875): it implements `Primitive`
+  (one `measure`, one unit-branching `layout`, one pixel paint and one
+  cell paint) and `Interactive` (`FocusSpec::Children`, one stop per
+  field; Tab/Shift-Tab traversal with scroll-into-view; per-`FieldKind`
+  keys answered by that field's own widget; click routing and the slider
+  drag), so it can reach every backend through
+  `DrawsPrimitives::draw_primitive`/`draw_dyn` and sit in a `FrameTree`
+  as `Surface::Widget`. New public items: `FormState` with its
+  `TextCursor` / `DateCursor` / `ItemCursor` parts, and
+  `FormPrimitiveLayout`. The cell-grid layout resolver and rasteriser
+  move from `tui::form` to `primitives::form::{cell_layout, cell_paint}`,
+  which `tui::form` now re-exports unchanged; the keyboard, focus and
+  click behaviour moves out of `compose::FormController`, which keeps its
+  public surface and drives the same implementation.
+- Widget-contract routing engine (#2885): `FrameTree`/`FrameTreeNode`
+  (`quadraui::frame_tree`) — the current frame's `Interactive` widgets as
+  `(id, rect, widget)` nodes, built via `ScreenLayout::into_frame_tree` or
+  assembled directly — and `WidgetStateStore`/`WidgetRoutingState`
+  (`quadraui::widget_state`) — persistent per-widget `Interactive::State`
+  plus hover/capture bookkeeping. `AppLogic::frame_tree` is a new,
+  empty-by-default per-event hook (mirroring `AppLogic::tab_stops`) an app
+  overrides to opt in. `runtime::preprocess_event` gained a new step
+  (right after double-click folding) that hit-tests/focus-routes/captures/
+  synthesizes Enter-Leave for these widgets and calls
+  `Interactive::handle` directly, bubbling an unclaimed event down to the
+  rest of the pipeline unchanged; an open `ModalStack` entry blocks the
+  whole step. A new `a11y::route_widget_action` feeds a
+  `Surface::Widget` id's assistive-technology action through the same
+  `Interactive::handle` path `route_action` cannot reach (it only ever
+  sees a captured `A11yTree` snapshot, never the live widget). `BackendCore`
+  carries the new `WidgetRoutingState` field; `TuiBackend`'s
+  `PreprocessBackend` impl is the one backend wired up today (GTK/macOS/
+  Win keep the trait's `None`-returning default, zero behavior change).
+- `a11y::FocusSource` (#2900): the trait `A11yTreeBuilder`/`frame_to_tree`/
+  `frame_to_tree_with_modal` now read "what's focused" through, implemented
+  for both `focus::FocusManager` and the richer `focus::FocusTree` so every
+  existing `&FocusManager` call site keeps compiling unchanged while a
+  caller that already holds a `FocusTree` (the test seam's
+  `testing::a11y::A11yScenario`, among others) passes it straight through
+  instead of re-deriving a `FocusManager` first.
+- `quadraui::widget_kinds!` macro + `quadraui::decode_widget`/`quadraui::KindError`
+  (#2903): a `kind` string → descriptor type registry that decodes a
+  JSON-shaped widget payload into a boxed `Box<dyn DynWidget>` without the
+  caller knowing which concrete `Primitive` type that kind names, seeded
+  with the `"cell_grid"`/`"icon_grid"` entries. A table entry may carry
+  attributes, so a descriptor whose `Primitive`/`Interactive` impls are
+  gated on a backend feature (`"icon_grid"`) joins the table under the same
+  `#[cfg(…)]` and reads as `KindError::Unknown` on a build without one.
+- `quadraui-binding-core`'s generic `DynWidget` leaf seam (#2904): a layout-tree
+  leaf can now carry `LeafDescriptor::Widget { kind, widget: Rc<dyn DynWidget> }`,
+  decoded through a new `crate::extra_paint::WIDGET_KINDS` table (parallel to
+  `EXTRA_PRIMITIVE_KINDS`, but routed through `quadraui::decode_widget` instead
+  of a bespoke `ExtraPaint` impl), painted via `DrawsPrimitives::draw_dyn`,
+  hit-tested as a whole area (`HitDetail::WidgetBody`), and dispatched to
+  `DynWidget::handle` by `InteractionEngine`, backed by a new per-widget
+  `quadraui::WidgetStateStore`. `"icon_grid"` is the seam's first member:
+  `IconGrid`'s old `ExtraPaint` impl and its `EXTRA_PRIMITIVE_KINDS` entry are
+  removed, so it now decodes and paints through this generic path instead of a
+  kind-specific one, both as a `LayoutLeafNode` leaf and as a flat top-level
+  `RenderFrameDict` slot key — the same two shapes its old `ExtraPaint` impl
+  supported. `IconGrid` also gains a real `Interactive::focus` returning
+  `FocusSpec::Stop`, so it stays a keyboard tab stop and click-to-focus target
+  through the generic path exactly as it was through its old
+  `ExtraPaint::tab_stop` override.
+- Add `FocusTree` (#2908): a per-frame tab order built from
+  `FrameTree` + each node's `Interactive`/`DynWidget::focus()`, expanding
+  `FocusSpec::Children` into one real stop per `FocusStop` addressed by
+  `(WidgetId, Option<SubTarget>)` instead of collapsing it to a single
+  stop, with the same reading-order cycling (`focus::cycle_index`) and
+  VS Code `:focus-visible` bookkeeping `compose::FocusRing` already
+  provides for a flat `WidgetId` list.
+- Every backend now keeps a `focus::FocusTree` alongside its existing
+  `focus::FocusManager`, so the widget-contract routing engine's
+  `EventHost::is_focused`/`request_focus` can finally tell a composite
+  widget's own children apart by `SubTarget` instead of answering every
+  child identically for one focused id. `set_focus` keeps both in step for
+  every whole-widget focus change, and the shared runner's Tab/Shift+Tab
+  cycling keeps them in step too. `FocusTree` derives
+  `Debug`/`Clone`/`PartialEq`, matching `FocusManager`.
+  `AppLogic::extra_tab_stops` is a new, empty-by-default hook alongside
+  `AppLogic::tab_stops` (the shared runner reads and cycles both,
+  concatenated) for an app that wants a second source of Tab stops
+  without touching its existing override.
+- `FocusTree::restrict` (#2910) narrows this frame's tab order down to
+  the stops a predicate keeps, clearing focus if the currently-focused
+  stop is dropped — the primitive a host uses to trap Tab/Shift+Tab
+  cycling inside an open modal (by id, or by containment against its
+  `ModalStack` bounds) instead of letting it escape to a base-layer
+  stop hidden behind it. `FocusTree::sync_tab_order` is now `pub`
+  (previously crate-private), for a host managing a `FocusTree`
+  directly from a flat `(WidgetId, Rect)` list with no `FrameTree`.
+- `FocusTree::focused_id` (#2911): the widget-id half of `FocusTree::focused`,
+  for a caller that addresses focus by whole widget and never sets a
+  `SubTarget` — the shape `quadraui-binding-core`'s `InteractionEngine` and
+  the gallery's Focus/Form demos need now that `FocusManager::focused`'s
+  plain `Option<&WidgetId>` is gone.
+- `CellGrid` now implements `Interactive` for real (#2918): keyboard
+  navigation (arrows, Tab/Shift+Tab, Enter/Shift+Enter, Page Up/Down,
+  Home/End and their Ctrl-jump variants, Ctrl+A, F2, plain typing) and
+  mouse click/drag over cells, column/row headers and the corner, routed
+  through the generic `Interactive`/`RoutedEvent` runtime instead of
+  `non_interactive!`. `CellGridEvent` gains `Navigated`,
+  `CellEditRequested`, `CellEditStarted`, `CellEditChanged`,
+  `CellEditCommitted` and `CellEditCancelled` variants carrying the
+  cursor/selection/scroll/edit state a host applies back onto its own
+  `CellGrid`, and a new `CellGridState` (`Interactive::State`) tracks the
+  in-progress mouse drag anchor. `crate::compose::CellGridController` is
+  unchanged and keeps working exactly as before — the two coexist as
+  alternative ways to drive the same primitive. `CellGridEvent` is no
+  longer `Copy` (the new `CellEdit*` variants carry an owned `String`);
+  `grep -rn 'CellGridEvent' ~/src/coord-tui/src ~/src/vimcode/src` finds
+  no hits, so this has zero downstream blast radius.
+- `CellGrid` gains two opt-in visual aids, both off by default (#2929):
+  `column_separators` paints a `theme.separator` `│` at every body/header
+  column's right-edge cell on TUI (no effect on a pixel backend, which
+  already draws gridlines), and `striped` tints every other non-frozen
+  body row with `theme.row_alt_bg` on every backend, by absolute row
+  index so the stripe survives scrolling. Both are plain `pub` fields
+  with `CellGrid::with_column_separators`/`with_striped` builders.
+- `ListView` now implements `Interactive` for real (#2937): keyboard
+  navigation (arrows/`j`/`k`, Home/End, Page Up/Down, Enter, Ctrl+A) and
+  mouse click/double-click over rows, routed through the generic
+  `Interactive`/`RoutedEvent` runtime instead of `non_interactive!`. A new
+  `ListViewState` (`Interactive::State`) tracks the multi-selection set
+  and its range-extension anchor; `ListViewEvent` gains an
+  `impl WidgetAction` so a routed event turns into `UiEvent::List`
+  automatically. `ListView` also gains `Primitive::id`/`Primitive::capture`
+  overrides, so it round-trips through `Surface::Widget`/`OwnedFrame`
+  the same way every other `Interactive` primitive does. `widget_kinds!`
+  gains a `"list" => ListView` entry alongside `cell_grid`/`icon_grid`.
+  `ListViewState` is `#[non_exhaustive]` and tracks a separate `cursor`
+  from its selection `anchor` (both `Option<usize>`, seeded from the
+  current selection on first use) so a keyboard range-select anchors at
+  the row the gesture started from and keeps extending correctly across
+  consecutive Shift presses.
+- `TreeView` implements `Interactive` (#2947): arrow/Home/End/Page
+  navigation (plus `j`/`k` when the new `TreeStyle::vim_keys` is set),
+  Left/Right collapse-or-parent and expand-or-first-child,
+  Space and chevron clicks toggle a branch, Enter activates, typing
+  letters jumps to the first matching row, the wheel and a scrollbar
+  thumb drag scroll, Ctrl/Shift-click grows a multi-selection, and an
+  open rename session (`TreeRow::edit`) edits through the shared text
+  editor. Selection, scroll offset and rename text stay app-owned:
+  `TreeViewState` holds only gesture data. New `TreeViewSubPart` names
+  each row, chevron and the scrollbar for hover and drivers.
+- `TreeEvent::RowActivated`, `TreeEvent::ScrollChanged` and
+  `TreeEvent::ContextMenuRequested`, plus the shared rename helpers
+  `tree_rename_key`/`tree_rename_insert` and `TreeRenameKey`.
+- `TreeTable` implements the widget contract (#2948): `Primitive` lays
+  out and paints in the surface's own units (cells and pixels), composed
+  over `DataTable`'s own layout and painters, and `Interactive` is
+  controlled. Keys go through `TreeNavCore` (Up/Down/Page/Home/End, `j`/`k`
+  when the new `TreeTable::vim_keys` is set, Left/Right fold and walk the
+  tree, Enter activates, Space toggles); chevron presses, the scrollbar
+  (thumb drag and track paging) and the wheel are handled by the tree
+  table; header clicks, divider drags, row selection, context menus,
+  type-to-jump and select-all go through `DataTable`'s own `Interactive`
+  impl and come back as `TreeTableEvent`s with each row's path. New
+  `TreeTableState`, `TreeTablePrimitiveLayout` and `TreeTableSubPart`.
+- Lazy children are descriptor content: `TreeTableNode::children_pending`
+  marks a branch whose children are not supplied yet (expanding it reports
+  the new `TreeTableEvent::ChildrenRequested` once, until the flag
+  clears), and `TreeTableNode::placeholder` marks the loading row that
+  stands in for them (never selected or activated). New
+  `TreeTableEvent::{ScrollChanged, ChildrenRequested,
+  ContextMenuRequested}`.
+- `TreeNavCore::press_scrollbar` (with `ScrollbarPress`), the scrollbar
+  press `TreeView`, `TreeController` and `TreeTable` share, and
+  `TreeNavCore::handle_key` (with `TreeKey`), the tree key dispatch
+  `TreeView` and `TreeTable` share; its vim gate ignores `j`/`k` while
+  Ctrl, Alt or Cmd is held.
+- `Chat` is a composite widget on the widget contract (#2949). The
+  transcript, status strip and hint paint through `MessageList`, the busy
+  indicator through `Spinner`, the transcript scrollbar through
+  `Scrollbar`, the input through `TextInput` and the Send/Stop segment
+  through `Button`, each driven through its own `Interactive`. `Chat` is
+  controlled: the input buffer and caret, the transcript scroll position,
+  the focused turn and the collapsed turns are descriptor fields, and
+  gestures report `ChatEvent::InputChanged`, `TranscriptScrolled`,
+  `FocusedTurnChanged` and `TurnCollapsed` alongside `Submit`,
+  `Cancelled`, `StopRequested`, `KeyPressed` and `TurnClicked`
+  (`Chat::apply` stores them). New `UiEvent::Chat(WidgetId, ChatEvent)`,
+  `ChatState`, `ChatLayout` and `ChatZones`. `ChatController` keeps its
+  API and drives a `Chat` underneath.
+- `MessageDialog`, `FormDialog` and `HelpOverlay` are widget-contract
+  widgets (#2950), each with its `*State`, composing `Dialog`'s (and, for
+  `FormDialog`, `Form`'s) own `Primitive` and `Interactive`. A form
+  dialog's focus is one order across the form's field stops and its
+  buttons. `HelpOverlayAction` reaches a runtime host as the new
+  `UiEvent::HelpOverlay`; a `FormDialog`'s field events ride `UiEvent::Form`
+  under the dialog's id.
+- `FilePicker`, `FolderPicker` and `DualModePalette` are widget-contract
+  widgets (#2951) composing `Palette`'s own `Primitive` and `Interactive`,
+  so query editing (caret, selection, word moves) and list navigation
+  come from the palette's editing core. `PathPickerState` (the former
+  private `PathPickerCore`) is the pickers' public browsing model. Their
+  actions reach a runtime host as the new `UiEvent::PathPicker` and
+  `UiEvent::DualModePalette`.
+- `AppMenu` is the menu system on the widget contract (#2952): the bar
+  paints and routes through `MenuBar`'s contract impls and each open
+  dropdown level is a `ContextMenu` popup the widget owns through
+  `Interactive::popups`, with submenus as nested popups. Its view
+  (`AppMenuView`) reaches a runtime host as the new `UiEvent::AppMenu`;
+  activations ride `UiEvent::MenuActivated`. `AppMenu` and `MenuDef`
+  serialise with the `menu_bar` leaf shape.
+- `Sidebar` is a composite widget on the widget contract (#2953): it is
+  laid out and painted as a `MultiSectionView`, each section body a
+  `TreeView` or `Form` painted and driven through its own widget. It is
+  controlled: collapse, visibility, the active section, each tree's
+  selection and scroll offset and the panel scroll are descriptor
+  fields, and gestures report `SidebarAction`s (`Sidebar::apply` stores
+  them). New `UiEvent::Sidebar(WidgetId, SidebarAction)`, `SidebarBody`,
+  `SidebarSection`, `SidebarLayout` and `SidebarState`.
+  `SidebarSystem` keeps its API, drives a `Sidebar` underneath and adds
+  `rows(section)` and `set_empty_space_context_menu(section, enabled)`.
+- `TreeNavCore::claims_key(event, vim_keys)` says whether
+  `TreeNavCore::handle_key` resolves a key to tree navigation, so a host
+  can leave every other key to the app without its own key list.
+- `ShellView` and `BottomPanel` are widget-contract descriptors (#2954):
+  `Primitive` + `Interactive` for the app shell and the tabbed bottom
+  panel, composed from `ActivityBar`, `StatusBar` and `TabBar` children,
+  reporting `UiEvent::AppShell` / `UiEvent::BottomPanel` intents
+  (controlled mode). `AppShell` and `BottomPanelController` now own one
+  of these and forward to it; the `bottom-panel:tabs` / `bp:maximise` ids
+  are unchanged.
+- `Interactive::sub_region_name` lets `draw_dyn` publish a widget's named
+  sub-regions as frame-inventory zones `"<id>:<name>"`, so `ShellView`
+  still reports every `app-shell:*` chrome zone; `Interactive::
+  HOVER_ON_SUB_REGIONS_ONLY` keeps a window-sized composite from being a
+  hover target outside the parts that react to the pointer.
+- `LayoutCtx::chrome_line_height` exposes the backend's chrome line
+  height before the row-height floor; `AppShellEvent::ActivityCursorMoved`
+  reports keyboard cursor moves on the shell's activity bar.
+- `TabGroup` implements the widget contract (#2955): the descriptor holds
+  the panes, their tabs and the split tree (`TabGroup`, `TabGroupPane`,
+  `TabGroupTab`, each generic over per-tab host content), lays the
+  dividers out and paints them through a `SplitTree` child and each
+  pane's strip through that pane's own `TabBar`
+  (`TabGroupPrimitiveLayout`, `TabGroupPaneLayout`). `Interactive` is
+  controlled: tab clicks report `TabGroupEvent::TabActivated` /
+  `TabClosed` / `NewTabRequested`, a body press `PaneFocused`, divider
+  drags `DividerResized { divider_idx, ratio }`, and a tab
+  press-drag-release `TabDropped { tab_id, instruction }`;
+  `TabGroup::apply` writes each back and reports the resulting changes.
+  A tab drag shows its `DropOverlay` as a popup. Focus is one stop per
+  pane (`TabGroupSubPart::Pane`). New `UiEvent::TabGroup(WidgetId,
+  TabGroupEvent)`, `TabGroupState` and `TabGroupSubPart`.
+- `SplitTree::split_leaf` and `SplitTree::remove_leaf` open a pane beside
+  a leaf and close one, giving its space to its sibling.
+- `Workspace` is a widget-contract descriptor (#2956): its strip paints
+  and routes through a `TabBar` child sharing its id, and a click reports
+  `UiEvent::Workspace` activate / close / promote intents (controlled
+  mode), with the strip's scroll offset derived in layout.
+  `WorkspaceController` now owns one and forwards to it.
+- `ShellApp::frame_tree` lets a shell-hosted app route its own widgets
+  through the runtime, the `AppLogic::frame_tree` counterpart (#2957); the
+  gallery's `Demo::frame_tree` forwards to it for the Demo tab.
+- `TreeView` paints a pixel-precise `scroll_px` from its paint state
+  (`TreePaintState::with_scroll_px` handed to `draw_dyn`) on every backend,
+  and `widget_kinds` registers `"tree"`, `"tree_table"` and
+  `"tree_table_controller"` (#2957). `layout_metrics::
+  pixel_tree_layout_with_scroll_px` lays a tree out against that position,
+  measuring the chevron through the backend.
+- `compose::drive_ui_event` (re-exported at the crate root with its
+  `Driven` answer) drives any `Interactive` widget with one raw `UiEvent`,
+  laid out exactly as `draw_dyn` paints it, for a host whose events do not
+  pass through `AppLogic::frame_tree` — a `ShellApp` or a gallery demo
+  (#2957). `DualModePalette::sync_caret` hands such a host's live query
+  caret to the paint.
+- `Viewport::rect` is the viewport as a rect at the origin. `MessageDialog`
+  gains `handle_event`, `bounds`, `dialog_layout` and `focused_button_id`;
+  `FormDialog` gains `handle_event`, `painted`, `bounds`, `dialog_layout`,
+  `focused_button_id` and the `with_buttons` / `with_severity` /
+  `with_vertical_buttons` / `with_body` builders (#2957).
+- `Editor` implements `Primitive` and `Interactive` (#2959), so it reaches a
+  frame as `Surface::Widget` and paints through `draw_dyn` on every backend.
+  Its layout uses the `rect` it is given and the editor font's metrics; its
+  cell paint lives in the widget and reports a `Bar`/`Underline` caret
+  through `CellSurface::set_cursor`. A press, drag, double-click or wheel
+  gesture becomes the new `UiEvent::Editor(id, EditorEvent)`, carrying the
+  `EditorHit` and monospace column under the pointer; keys and text bubble to
+  the app. A press or drag on a scrollbar track reports
+  `EditorEvent::Scrollbar` with the pointer's fraction along that track
+  instead, so a thumb drag never extends a text selection. New public items: `EditorEvent`, `EditorState`,
+  `Editor::paint_options` / `Editor::with_paint_options`.
+- `PaintSurface` gains three text-shaping verbs with monospace defaults
+  (#2960): `surface_draw_text_line` shapes and draws one line from styled
+  byte-range `TextRunStyle` runs in a `FontRole`'s font,
+  `surface_text_x_at_index` measures a prefix's advance, and
+  `surface_text_index_at_x` finds the cluster boundary nearest an x. GTK
+  shapes through one Pango layout, macOS through Core Text prefix
+  measurement and Win through DirectWrite, on every surface each backend
+  hands out.
+- `Minimap` implements `Primitive` and `Interactive` (#2963), so it reaches
+  a frame as `Surface::Widget` and paints through `draw_dyn` on every
+  backend: braille through `paint_cells` on a cell grid, and one shared
+  pixel painter on GTK, macOS and Win. A left press on the strip, and every
+  move of the captured drag that follows, becomes the new
+  `UiEvent::Minimap(id, MinimapEvent::Seek { fraction })`. New public items:
+  `MinimapEvent`, `MinimapState`, `Minimap::cell_layout`,
+  `Minimap::pixel_layout`, `primitives::minimap::resolve_cols_per_cell`,
+  `BRAILLE_LINES_PER_ROW` and `BRAILLE_COLS_PER_CELL`.
+- `PaintSurface` gains `surface_blit_alpha` (paint a coverage bitmap tinted
+  one colour; defaults to one alpha fill per run) and
+  `surface_glyph_alpha_sheet` (shape characters offscreen into a coverage
+  sheet; defaults to `None`), plus the `AlphaSheet` type (#2963). GTK
+  implements both with Pango and Cairo, macOS with Core Text and Core
+  Graphics.
+- `DataTable` is a full widget-contract widget (#2966): `impl Interactive`
+  with `DataTableState` (multi-selection, typeahead, column cursor, divider
+  and scrollbar-thumb drags). Arrow/Page/Home/End navigation scrolls the
+  cursor row into view, Left/Right move a column cursor, typing jumps to a
+  row by its first column, clicks honour Ctrl/Cmd and Shift, a header
+  divider drag resizes, and the wheel and scrollbar track scroll. New
+  `DataTableEvent::{ScrollChanged, ColumnFocused, ContextMenuRequested}`,
+  `DataTableSubPart`, and `DataTableHit::Scrollbar` /
+  `TreeTableHit::Scrollbar`.
+- `DataTable::striped` and `DataTable::glyphs` descriptor fields; `striped`
+  is on the py/node wire descriptor.
+- `DataTableLayout::v_scrollbar_track` (the one track every painter draws
+  and `hit_test` resolves) and `DataTableLayout::scroll_sub_px`.
+- `ColumnWidth::Native(f32)`: N cells on TUI, N pixels on GTK/macOS/Win
+  (#3039).
+- `ListViewPrimitiveLayout::{vscrollbar, vscrollbar_layout}` and the single
+  list layout resolver `ListView::resolve_layout` (#3039).
+- `SelectionCore` (shared multi-selection anchor + set),
+  `Typeahead::push_now` / `Typeahead::with_clock` and
+  `behaviour::typeahead::monotonic_now_ms`.
+- `Chart` implements `Primitive` and `Interactive` (#2967), so it reaches a
+  frame as `Surface::Widget` and paints through `draw_dyn` on every backend.
+  Hover and crosshair are app-owned descriptor fields: `Chart` gains
+  `hovered_point` and `crosshair_x` (both `#[serde(default)]`), and the
+  chart reports the point under the pointer as the new
+  `ChartEvent::DataPointHovered { id, point }`. A press reports
+  `DataPointClicked`/`LegendClicked`/`Clicked`; the arrow keys step the
+  hover through the points and Enter clicks it. New public items:
+  `ChartPrimitiveLayout`, `ChartState`, `Chart::layout_in` and
+  `Chart::series_color`.
+- `Canvas` implements `Primitive` and `Interactive` (#2967): a declared
+  region's hover, press and double-click become `UiEvent::Canvas` events,
+  and the pointer takes the region's `CanvasCursor`. On a cell surface with
+  a graphics channel, an image op paints real pixels. New public item:
+  `CanvasState`.
+- The `"chart"` binding kind decodes as a generic widget leaf, so its
+  clicks and hover reach bindings as typed `Chart` events (#2967).
+- `Split` and `SplitTree` implement `Primitive` and `Interactive` (#2968), so
+  both reach a frame as `Surface::Widget` and paint through `draw_dyn`: one
+  shared pixel sash painter, and one cell painter with junction glyphs that
+  a `Split` shares as the two-leaf tree it is. A left press on a divider
+  captures the pointer and sets the resize cursor, and every captured move
+  becomes `UiEvent::SplitDividerDragged`. New public items:
+  `SplitDividerDrag`, `SplitState`, `SplitTreeState`, `Split::cell_layout`,
+  `SplitTree::cell_layout`, `SplitLayout::ratio_at`, `SplitLayout::divider`,
+  `SplitTreeDivider::ratio_at` and `SplitTreeDivider::band`.
+- `BoardModel` and `PipelineView` implement `Primitive` and `Interactive`
+  (#2969) and register as the `board` and `pipeline_view` widget kinds in
+  the bindings. A board reports `UiEvent::Board(id, BoardAction)` for its
+  navigation keys, a card click (`SelectCard`), double-click (`OpenIssue`)
+  and right-click (`ContextMenu`). A pipeline reports
+  `UiEvent::PipelineView(id, PipelineEvent)`: Left/Right report the new
+  `PipelineEvent::StageFocused`, Enter and clicks select a stage or fire its
+  action. `focused_stage`, `selected_card_id` and the scroll offsets stay
+  descriptor fields the app writes back. New public items:
+  `BoardModel::cell_layout`, `PipelineView::cell_layout` and
+  `PipelineViewPrimitiveLayout`.
+- `DiffView` and `MessageList` implement `Primitive` and `Interactive`
+  (#2970); `diff_view` registers as a widget kind in the bindings, while
+  `message_list` keeps its text-region selection. A diff reports
+  `UiEvent::DiffView(id, DiffViewEvent)` — `Scrolled` for the wheel and
+  PageUp/PageDown, `PaneFocused` for Tab and pane clicks — and a message
+  list reports `UiEvent::MessageList(id, MessageListEvent::Scrolled {
+  scroll_top, at_bottom })` for the wheel, `at_bottom` driving follow-tail.
+  `scroll_offset`, `focused_pane` and `scroll_top` stay descriptor fields.
+  New public items: `DiffViewEvent`, `DiffViewPrimitiveLayout`,
+  `MessageListEvent`, and `MessageListLayout::bounds` / `line_height`.
+- `MultiSectionView` implements the widget contract (#2971): `Primitive`
+  lays out the chrome in the surface's own units and every expanded body
+  through that body widget's own `Primitive::layout`
+  (`MultiSectionViewPrimitiveLayout`, `SectionBodyView`,
+  `SectionBodyLayout`), and paints each body through the body widget's
+  own `paint` / `paint_cells`. `Interactive` is controlled: header clicks
+  and Enter/Space report `MultiSectionViewEvent::HeaderActivated` plus
+  `CollapseChanged`, divider drags `SectionResized`, scrollbar and wheel
+  gestures `ScrollChanged`, aux inputs `AuxInputChanged` /
+  `AuxInputSubmitted` (edited through the shared flat text-edit core),
+  and every pointer, wheel and key event on a body is forwarded to the
+  body widget's own `handle`, coming back as
+  `MultiSectionViewEvent::Body(section, event)`. New
+  `UiEvent::MultiSectionView(WidgetId, MultiSectionViewEvent)`,
+  `MultiSectionViewState`, `MultiSectionViewSubPart` and
+  `SectionBodyState`. `msv_metrics`, `msv_layout`, `msv_body_measure`,
+  `cell_msv_metrics` and `cell_msv_layout` live in
+  `primitives::multi_section_view`.
+- `ScrollView` implements `A11yPrimitive`, `Primitive` and `Interactive`
+  (#2972): it lays out a content clip beside a scrollbar gutter, paints the
+  scrollbar through `Scrollbar`'s own painter, and turns the wheel,
+  PageUp/PageDown/Home/End and arrow keys, and thumb drags into the new
+  `UiEvent::ScrollView(id, ScrollViewEvent::Scrolled { offset })`. The
+  offset stays the descriptor's. New public items: `ScrollViewLayout`,
+  `ScrollViewState`, `primitives::scroll_view::{paint_clipped,
+  draw_scrollbar_for}`. The `"scroll_view"` binding kind decodes as a
+  generic widget leaf.
+- `Checkbox`, `Slider` and `Select`: standalone core widgets on the widget
+  contract (`Primitive` + `Interactive`), the standalone forms of a form
+  row's `Toggle`, `Slider` and `Dropdown` kinds. Each paints through the
+  same per-kind control painter a `Form` row uses (extracted from
+  `form/cell_paint.rs` and `form.rs`'s pixel painter as
+  `paint_bare_field`), shares that row's key handling
+  (`checkbox::activates`, `slider::step_for_key`, `select::step_for_key`)
+  and reports the same `FormEvent` (`ToggleChanged`, `SliderChanged`,
+  `DropdownChanged`). A `Slider` press sets the value under the pointer on
+  its painted track and a drag follows it. `BareFieldLayout` is their
+  shared layout.
+- `PasswordInput`, `TextArea` and `Markdown`: core widgets on the widget
+  contract. `PasswordInput` and `TextArea` paint through the form's own
+  per-kind control painter and edit through the shared flat-value editing
+  handler (a password never copies or cuts its value out). `Markdown`
+  renders its source through `render_markdown_to_styled` into a composed
+  `TextDisplay`: each link line is a sub-region and a press on it reports
+  `UiEvent::RichTextLinkClicked`; the wheel scrolls through the display's
+  own `TextDisplayEvent::Scrolled`.
+- `widget_kinds!` decodes `message_list`, `password`, `textarea`,
+  `data_table` and `multi_section_view` (#2975).
+- `FindReplacePanel` is a contract widget (#2975): it fills the rect it
+  is laid out in (`FindReplaceLayout`), carries an `id` (default
+  `"find_replace"`), and its `Interactive` reports
+  `UiEvent::FindReplace(id, FindReplaceEvent)` in controlled mode —
+  field edits through the shared flat text-edit core, Tab between the
+  fields, Enter/Shift+Enter for next/previous match, Enter/Ctrl+Enter
+  in the replace field for replace/replace all, Alt+C/W/R/P and clicks
+  for the switches, Escape to close. `FindReplacePanel::apply_event`
+  writes an event back; `anchored_rect` places the box at the top-right
+  of `group_bounds`. It is registered as the `find_replace` widget kind.
+- `quadraui::layout::stack`, the one stack layout solver (#2976):
+  `resolve_main_axis_sizes` (the `Fixed`/`Content` → `Percent` →
+  `Weight`/`EqualShare` pass order over `SectionSize`), `justify_starts`,
+  `align_cross`, `stack_rects` (a whole row/column, including `wrap`),
+  `split_rects`/`split_rects_with_gap`, `shrink_main_axis`/
+  `apply_split_gap`, and the `quantise_*` native-unit helpers. `Justify`,
+  `Align`, `EdgeInsets` and `Spacing` are re-exported from the crate root.
+  `MultiSectionView`'s per-section sizing and `resolve_grid_tracks` both
+  resolve through it, with unchanged output; `MainAxisSpec::floor` carries
+  a section's header chrome cost. `quadraui::layout::grid_cell_rects`
+  resolves a spaced grid's cells row-major.
+- `Primitive::text_region` (#2977): a primitive reports the selectable
+  text it painted, and `draw_primitive`/`draw_dyn` register it through
+  `Backend::register_text_region`, so drag-select and copy work on it on
+  every host. `MessageList` reports its painted transcript rows.
+- `quadraui_binding_core::widget_leaf_kinds()` (#2977): the kinds a
+  binding's layout leaf or flat render dict decodes as a generic widget —
+  the built-in generic kinds plus every kind registered at runtime with
+  `quadraui::register_widget_kind`. A runtime-registered kind now decodes,
+  paints and routes through binding-core with no table edit, so a host
+  binding outside py/node can add widget kinds of its own.
+- `quadraui::popup::resolve_open_popups`, `route_popup_event`,
+  `popup_at` and `PopupRouting` (#2977): the open-popup resolution and
+  the press/release/wheel/Escape/outside-press routing rules the
+  widget-contract runtime applies, public so a host that routes events to
+  widgets it painted itself (binding-core) routes their popups by the same
+  rules. The runtime routes its frame tree's popups through them.
+- `FormState::focused_field` (#2977): the field focus a `Form` tracks
+  itself while its descriptor leaves `focused_field` unset, so Tab, Up/Down
+  and clicks move field focus and typing edits that field with no host
+  echoing `FormEvent::FocusChanged` back.
+- A core row-windowing seam (#2977): `ListView`, `TreeView`, `DataTable`
+  and `TextDisplay` take `items_window: Option<ItemsWindow>` (and the
+  first three `scroll_px: Option<f32>`) as real descriptor fields, with the
+  same wire keys the bindings already accepted. A windowed widget lays out
+  and paints only a viewport-sized band (placeholders for rows outside the
+  loaded slice, scrollbar sized from the real total), moves its cursor and
+  scroll by absolute index, and asks for rows with the new
+  `UiEvent::RowsRequested { id, start, count }` — the wire shape
+  `test_windowed_rows_requested.py` already expects — once per new range.
+  `quadraui::behaviour::row_window` holds `ItemsWindow`, the band
+  arithmetic, `HostLatch` and `RowsRequestLatch`; `FlatNav::mv_all`
+  navigates a total too long to enumerate.
+- `Interactive::data_requested` and `Interactive::state_summary` (#2977),
+  defaulted hooks mirrored on `DynWidget`: the content a widget needs
+  loaded after an input (a windowed collection's `RowsRequested`, a
+  `CellGrid`'s `CellsRequested`), and a `StateSummary` of the selection,
+  scroll, active tab and expansion it resolves. The core runtime and the
+  binding-core engine ask `data_requested` after every input a widget
+  handled.
+- `"text_display"` is registered in `widget_kinds!`, and `TextDisplay`
+  registers its own selectable `TextRegion` through
+  `Primitive::text_region` (#2977).
+- `Interactive::SCROLLS_OWN_ROWS` and `Interactive::scrolled_to_row`
+  (#2977), mirrored on `DynWidget` as `scrolls_own_rows`/`scrolled_to_row`:
+  a widget that paints a window of its content from its own scroll
+  position (`ListView`, `TreeView`, `DataTable`, `TextDisplay`) says so,
+  and returns a copy of itself scrolled to a given first row. A host
+  scroll container holding such a widget keeps it on the viewport and
+  paints that copy; binding-core's `scroll` node does, with no per-kind
+  table.
+- `TreeViewState::window_cursor_anchor` and `tree::WindowCursorAnchor`
+  (#2977): what the descriptor and the cursor's row said when a windowed
+  tree last handled input, so a new `selected_path` the app sends moves
+  the cursor and a re-flattened row set keeps it on its row's path.
+- `quadraui::register_widget_kind(kind, decode)`/`unregister_widget_kind`
+  (#2978): a widget defined outside this crate registers a runtime kind,
+  and `decode_widget`/`decode_widget_from` decode it after finding no
+  static `widget_kinds!` entry. Registering a kind that already exists is
+  `KindError::Duplicate`. `widget_kind_names()` lists every accepted kind,
+  static then runtime, and `DecodeFn` names the decoder signature,
+  `fn(kind, value)`: the decoder receives the kind it decodes, so one
+  function can serve every kind a scripting host defines. A
+  `widget_kinds!` invocation also generates `is_static_widget_kind` and
+  `static_widget_kinds`. `"command_line"`, `"number_input"`,
+  `"combo_box"` and `"date_picker"` join the static table.
+- `quadraui-binding-core` (#2978) gives a third binding everything it
+  needs without py/node code: `register_widget_kind`/
+  `register_widget_kind_with_schema` wrap the core registry and refuse a
+  name a layout node already uses (a container key, a fixed leaf or extra
+  kind, a sibling key such as `"style"`), which decoding would otherwise
+  shadow silently; `decode_overlay(what, kind, descriptor, anchor)` turns a
+  `show_overlay` call into the `DeferredAction` that opens it plus its
+  dismiss id, `overlay_anchor_from_value` reads an object-shaped anchor,
+  and the context-menu and message-dialog descriptor shapes are
+  `wire_schema()` roots.
+- `TreeTableModel` (#2978), the wire kind `"tree_table_controller"` as a
+  contract widget: a hierarchical node tree the app sends as content
+  every frame, lazily loaded children included, flattened and driven
+  through `TreeTableController`'s own behaviour. The user's expand,
+  selection, scroll and header-sort state is the widget's
+  `Interactive::State` (`TreeTableModelState`); a changed `selected_id`
+  selects that node, and `sort_override` tells the widget the app sends
+  `nodes` in its own order. It reports `UiEvent::TreeTableModel(id,
+  TreeTableModelEvent)`, serialized as `{"TreeTableController": [id,
+  event]}`. `TreeTableNodeData` derives `Serialize`/`Deserialize`
+  (`{"id", "cells", "icon", "has_children", "children"}`).
+- `quadraui-binding-core`'s engine keeps a generic widget leaf's
+  `Interactive::State` in the thread's runtime `WidgetStateStore` (#2978),
+  so a widget lays out and paints with the state its own events left
+  (`PaintEnv::widget_state`), the same as under the Rust runtime. Each
+  engine's states stay its own: an engine puts them in the store when it
+  is built and whenever it routes an event or records a frame, setting any
+  other engine's aside, and dropping an engine drops them.
+- `ScrolledForm` and `ScrolledFormLayout` (#2978): a `Form` with the
+  vertical scrollbar its fields need when they overflow. A press on the
+  track pages by one viewport, the thumb drags, and the focused item of a
+  `ButtonRow`/`ToggleGroup`/`Toolbar` field gets its keyboard ring; every
+  other event goes to `Form`'s own `Interactive`. Its state is `FormState`
+  (now re-exported at the crate root), which gains `thumb_drag`.
+  `ScrolledForm::draw`, `layout_at` and `handle_event` host it from raw
+  events.
+- `validation::mark_required(form, rules, marker_fg)` (#2978) appends the
+  `" *"` required-field marker to every field `rules` declares
+  `Validator::Required` for.
+- Tab/Shift+Tab walk a focused widget's own `FocusSpec::Children` stops
+  (#2978): when the focused widget leaves the key unclaimed and focus is on
+  one of its children, the runtime moves focus to the next (or previous)
+  child in the widget's declared order and delivers
+  `RoutedEvent::FocusIn` for it; at either end the key carries on as
+  before, so Tab can leave the widget. Binding-core's modal overlays walk
+  the same way. `focus::step_child_stop` and `focus::tab_step` are the
+  shared steps.
+- A `schema` feature on `quadraui` (#2979) derives `schemars::JsonSchema`
+  on every wire-facing descriptor, `UiEvent` and the types they carry.
+  `widget_kinds!` also generates `visit_widget_kinds`, which hands each
+  entry's descriptor type to a `KindVisitor` (with `schema` on, every
+  entry must implement `JsonSchema`, through `KindSchema`).
+  `register_widget_kind_with_schema(kind, decode, schema)` registers a
+  runtime kind together with its payload schema, read back with
+  `runtime_widget_kind_schema(kind)`. `quadraui-binding-core`'s own
+  `schema` feature adds `wire::schema::wire_schema()`, one JSON Schema
+  document with `$defs` for every wire type, a `kinds` map from each leaf
+  widget kind (static and runtime) to its descriptor and a `roots` map;
+  `export_wire_schema` prints it, and any binding can generate its types
+  from it.
+- `quadraui::route_widget_action` is public (#2982): a host routes an
+  assistive-technology action to a live `Surface::Widget`'s
+  `Interactive::handle`, the same path its mouse and keyboard input take,
+  for a widget defined inside or outside the crate.
+- CI pins the widget contract at its final values (#2982): every widget
+  kind implements both `Primitive` and `Interactive`
+  (`tests/widget_contract_coverage.rs`); a widget defined outside the crate
+  lays out, paints in cells and pixels, takes focus, and handles keys,
+  clicks and accessibility actions through public API
+  (`tests/primitive_public_api.rs`), and is reachable by kind name through
+  binding-core's runtime registry
+  (`quadraui-binding-core/tests/out_of_crate_widget.rs`); and a deny-list
+  (`tests/duplicate_symbols_deny_list.rs`) fails if a deleted duplicate
+  symbol, a widget-shaped `Backend` method or a per-backend widget file
+  comes back.
+- `TabBar` implements the widget-contract traits `Primitive` and
+  `Interactive` (#2984), the backend-neutral seam for porting it onto
+  `Surface::Widget`: `Primitive::layout` resolves a `TabBarLayout` from
+  either the TUI cell measurer or `layout_metrics::pixel_tab_bar_layout`
+  fed by `LayoutCtx::measure`'s char-width approximation,
+  `Primitive::paint`/`paint_cells` call the module's existing
+  `native_surface_paint::paint`/`cell_paint::paint` painters unchanged,
+  and `Interactive::handle` folds `TabBar::handle_focus_key`'s
+  Left/Right/Enter keyboard model directly into the generic
+  `RoutedEvent` dispatch (`focus()` is `FocusSpec::Stop`, matching
+  `ListView`/`CellGrid`). `"tab_bar" => TabBar` joins `widget_kinds!`,
+  and `OwnedContent::TabBar` lets a `TabBar` reached through
+  `Surface::Widget` capture and hit-test like the live frame. The
+  existing `Backend::draw_tab_bar*`/`tab_bar_layout*` methods and every
+  per-backend `tab_bar.rs` file are unchanged; callers migrate in a
+  follow-up slice.
+- `DrawsPrimitives::layout_primitive(rect, &primitive)` resolves a
+  primitive's `Primitive::Layout` exactly as `draw_primitive` / `draw_dyn`
+  do — the backend's row height and char width, text measured through its
+  own `Backend::measure_text` — without painting, so a caller hit-testing a
+  click reads back the geometry it painted (#2985).
+- A backend-neutral record of the layouts painted through
+  `DrawsPrimitives::draw_dyn` (#2989): every widget-contract widget with a
+  `WidgetId` is recorded for the frame in
+  `quadraui::primitive::PaintedWidgets` — absolute rect, downcastable
+  layout, and the widget's own sub-part rects — queried through
+  `PaintedWidgets::painted_layout` / `painted_hit` /
+  `painted_sub_rect`/`painted_sub_center` (plus the thread-scoped
+  `primitive::with_painted_widgets` / `painted_hit` / `painted_sub_center`
+  entry points), and cleared at every backend's begin-frame. Widgets name
+  their own sub-parts through the new defaulted
+  `interactive::Interactive::sub_regions` (erased as
+  `primitive::DynWidget::sub_regions`); `TabBar` implements it, with
+  `primitives::tab_bar::{TabBarSubPart, tab_bar_sub_regions,
+  tab_part_center}` encoding tab bodies, close buttons, scroll chevrons and
+  right segments as `interactive::SubTarget` tags. `TuiDriver`/`GtkDriver`'s
+  `tab_center`/`tab_close_center` and `compose::WorkspaceController`'s tab
+  strip now resolve through the record, so a driver or binding layer can
+  target one tab of a `draw_dyn`-painted bar without a per-backend layout
+  cache.
+- `TabBar` implements `Default` (an empty bar with the same field values a deserialised `{}` gets), so a struct literal can name only the fields it sets and end in `..Default::default()` (#2992).
+- `FontRole::Icon` — an icon glyph painted beside chrome text (#2992) — **breaking** for exhaustive `match`es on `FontRole`. `Backend::measure_text` with this role measures in the font the backend paints icons in: GTK the chrome font plus its Nerd Font fallback family, macOS/Windows/TUI the chrome font. `TabBar`'s `Primitive::layout` measures tab icons with it, so on a pixel backend the icon columns it reserves match what `draw_tab_bar_icons` paints — before, GTK on macOS reserved each icon about 2px narrower than it painted.
+- `Switch`, `RadioGroup` and `Button` implement the widget contract (#3005):
+  `Primitive` (measure, layout, pixel paint through each module's existing
+  `native_surface_paint`, and cell paint through a new `cell_paint` module
+  moved out of `quadraui::tui::{switch,radio_group,button}`) plus
+  `Interactive`. `Switch` and `Button` are each one keyboard focus stop
+  (`Enter`/`Space` activates, a left click activates and requests focus);
+  `RadioGroup` declares `FocusSpec::Children`, one stop per option, with
+  arrow keys moving the cursor and a click selecting the row under the
+  pointer. All three can now be pushed as a `Surface::Widget` and
+  registered in a `FrameTree`; `quadraui::tui::{draw_switch,
+  draw_radio_group, draw_button}` are now thin delegates onto the
+  widget-owned cell painters, which paint through `CellSurface`.
+  `OwnedContent` gains `Switch`/`RadioGroup`/`Button` capture variants, and
+  `widget_kinds!` gains `"switch"`/`"radio_group"`/`"button"` entries so
+  `decode_widget` can decode all three from the wire. `UiEvent` gains
+  `SwitchToggled`, `RadioGroupSelectionChanged` and `ButtonActivated` for
+  the events each widget's `Interactive::handle` now produces.
+
+  This slice only adds the contract impls; it does not remove any
+  existing `Backend::{draw_switch, switch_layout, draw_radio_group,
+  radio_group_layout, draw_button, draw_button_with_state,
+  button_layout}` method, per-backend wrapper file, or binding-core
+  dispatch. Those seven methods are recorded in
+  `KNOWN_LEGACY_PRIMITIVE_BACKEND_METHODS` as debt the sibling retirement
+  issues pay off, one widget at a time.
+- `Button::hovered`/`Button::pressed` (#3008): host-set `bool` fields, same
+  convention `Switch::hovered`/`Switch::pressed` already follow, read by
+  `Button`'s shared pixel/cell painters (reached through
+  `Primitive::paint`/`Primitive::paint_cells`) to tint the background
+  toward `Theme::button_hover_bg`/`Theme::button_pressed_bg`. A host feeds
+  them from its own `InteractionState` the same way
+  `examples/common/controls.rs` does.
+- `quadraui::decode_widget_from` (#3009): `decode_widget`'s
+  deserializer-taking twin, generated by the same `widget_kinds!` macro
+  invocation and matching the same `kind` → descriptor-type table, but
+  decoding out of any `serde::Deserializer` instead of an owned
+  `serde_json::Value`. A wire layer with its own unknown-key policy
+  substitutes its wrapping deserializer here and gets each descriptor
+  type's field list through `deserialize_struct`, so a typo'd key inside
+  a `"button"`/`"switch"`/`"radio_group"`/`"cell_grid"`/`"icon_grid"`
+  descriptor body is reported rather than silently ignored — the same
+  treatment a fixed leaf's own body already got. An unknown `kind` is a
+  `serde::de::Error::custom` message rather than a `KindError`, since the
+  error type is the deserializer's own; `decode_widget` is unchanged.
+- Widget-owned popups and persistent per-widget state (#3028). A widget
+  answers `Interactive::popups(&self, state, layout) -> Vec<Popup>`
+  (default none) with the popups it has open, and sets
+  `Interactive::OPENS_POPUPS = true` (routing never lays out a widget that
+  leaves it `false`); `Popup::new(key, anchor,
+  size, content)` (plus `side`, `z` and `dismiss`) anchors a content widget
+  in the owner's local space. Open popups paint above the whole frame,
+  focus ring and selection highlight included (each runner calls
+  `paint_open_popups` last), but not while a `ModalStack` entry is open;
+  a popup's content can open popups of its own (a submenu), which belong
+  to the root owner. Open popups are hit-tested
+  before every node (`FrameTree::hit`, `FrameHit`, `push_popup`,
+  `popup_at`), and route to their owner as `RoutedEvent::PopupEvent { popup,
+  event }`; an outside press or Escape arrives as
+  `RoutedEvent::PopupDismissed { popup, reason }`. `popup::painted_popups`
+  reports what painted. `PaintEnv::widget_state` (read with
+  `widget_state_as::<T>()`) hands a widget its persistent
+  `Interactive::State` at paint, and `Primitive::native_presentation` lets
+  a widget present itself through the platform instead of painting —
+  `MenuBar` uses it for the native macOS menu bar.
+- `DatePicker` can present as a dropdown (#3028): with `dropdown: true` it
+  paints a one-row date field, and while the app's `open` is set its
+  calendar is a widget-owned popup that dismisses on an outside press or
+  Escape. The new `DatePickerEvent::OpenChanged(bool)` reaches the app as
+  `FormEvent::DateOpenChanged { id, open }`; `DateSelected` also closes the
+  popup. Both descriptor fields default to `false` on the wire, so an
+  inline calendar is unchanged. Day cells under the pointer now paint a
+  hover wash.
+- Cell-grid look options for the widget contract (#3037):
+  `TabChrome::separator` / `TabChrome::with_separator` with the new
+  `TabSeparator::{Rule, None}` (`None` drops the `│` column after a tab with
+  no close glyph); `ControlWidth::ContentEnd`, a content-sized form control
+  placed against the row's right edge (two blank cells before the edge on
+  TUI) for `Toggle`, `TextInput`, `PasswordInput`, `TextArea`, `ReadOnly`,
+  `ColorPicker`, `Dropdown`, `ComboBox` and `DatePicker`, plus
+  `ControlWidth::place`; and `TreeStyle::show_scrollbar` (default `true`),
+  which when off gives a TUI tree's last column to its rows and paints no
+  scrollbar on pixel backends.
+- `Style::status_bar_cell_gap` (default `MIN_GAP_CELLS`, 2 cells) and
+  `Style::status_bar_cell_overflow` with the new
+  `CellOverflow::{Ellipsis, Clip}` (default `Ellipsis`), plus their
+  `with_*` builders (#3037): a host sets the minimum cell gap between a
+  cell-grid `StatusBar`'s two groups and whether overlong text ends in `…`
+  or is cut with no marker. A gap of `0.0` with `Clip` reproduces the
+  0.1.2 TUI status bar, whose left text ran up to the right group and was
+  cut there. Both are also `"style"` override keys on the Python/Node
+  bindings (`"status_bar_cell_overflow": "ellipsis" | "clip"`).
+- `StatusBar`'s `Primitive::measure` reports a natural width (#3038): the
+  narrowest bar its layout paints every segment in untruncated, from the
+  new `StatusBar::natural_width`, so a strip sized to its content (a
+  tooltip-like hint) keeps its text. `PaintSurface` gains
+  `surface_push_rounded_clip` (default: the square clip) and
+  `surface_overlay_scrollbar_opacity` (default `1.0`; GTK, macOS and Win
+  report their idle fade). `ListViewSubPart` names a list row or its
+  scrollbar as a `SubTarget`, and `ListViewPrimitiveLayout` gains
+  `border_inset` and `local_hit_test`.
+- `quadraui::Placed<W>` (#3055): a widget paired with a layout its host
+  already resolved. `Placed::layout` returns the held layout whatever rect
+  it is given, and paint, bleed, focus, sub-regions, event handling, popups
+  and accessibility are the wrapped widget's own, so a host that flips a
+  tooltip, sizes a dialog itself or places a completion list paints and
+  hit-tests at its own placement through `draw_dyn`.
+- `AppMenu::typeahead` (serde default `true`) and
+  `MenuSystem::set_typeahead(bool)` (#3057): with type-ahead off, a printable
+  key without Ctrl/Cmd in an open dropdown returns `MenuEvent::Ignored` and
+  leaves the dropdown open, so the host receives it. Navigation keys,
+  Escape and Alt mnemonics are unchanged.
+- `Style::list_cell_overflow` / `Style::with_list_cell_overflow` (#3066):
+  how a cell-grid `ListView` painted through the widget contract cuts a row
+  too long for the list — `CellOverflow::Ellipsis` (default) ends it in
+  `…`, `CellOverflow::Clip` cuts it at the last cell with no marker, as
+  0.1.2 did. Also a `"style"` override key on the Python/Node bindings
+  (`"list_cell_overflow": "ellipsis" | "clip"`).
+- `LayoutCtx` carries the widget's paint state (`LayoutCtx::with_paint_state`
+  / `paint_state`), so `Primitive::layout` resolves the same `scroll_px` the
+  painters use (#3068). `draw_dyn` attaches the caller's state to its layout
+  passes and records an owned `PaintStateSnapshot` in the new
+  `PaintedWidget::paint_state` field; event routing lays the widget out
+  again against that record (`primitive::painted_state`). `TreeTable::
+  layout_scrolled` lays a tree table out at a pixel scroll position.
+- `ListView::striped` (wire key `striped`, default `false`) paints
+  alternating row stripes from the descriptor itself, the way
+  `DataTable::striped` does; `PaintState::striped` still turns them on per
+  paint (#3068).
+- `Interactive::RECEIVES_HOVER_MOVES` (default `false`): a widget that sets
+  it receives `PointerKind::Move` for every pointer move inside it while it
+  is hovered, not only `Enter`/`Leave`, in both the native runtime and the
+  binding host. `Chart` and `Canvas` set it, so a chart's hovered data
+  point and a canvas's hovered region follow the pointer again (#3068).
+- `examples/hero/`: the README hero app, a counter with `-`/`+` buttons and
+  a label, written once each in Rust, Python and TypeScript/JSX with the same
+  state / view / update shape, plus a design note on that shared shape and
+  the API gaps it exposed (#3075). Each version runs headless on the TUI
+  backend in CI with the same click script; the Rust one also runs on the
+  macOS backend.
+- The docs site (jdonaghy.github.io/quadraui) is rebuilt for the 0.12 launch
+  (#3076): five-minute quick starts for Rust, Python and Node that end in a
+  terminal app and a native window; Concepts pages (widgets, events, layout,
+  state, focus, popups, theming), each mapped onto Elm, iced, React and
+  Textual; a bindings page lining up the three languages and linking the
+  generated wire types; and a widget gallery with one page per group that
+  shows every widget on every backend. `scripts/site_gallery.sh` regenerates
+  the gallery and builds the site, `site/SUMMARY.template.md` is the
+  hand-written navigation, `tools/check_site_links.py` fails the deploy on a
+  broken link, and `tools/test_doc_samples.py` checks that every code sample
+  on the site and in the README is a copy of a file CI builds or runs.
+- `examples/parity/` and the `parity` CI job: one todo app (text field, list,
+  buttons, status bar) in Rust, Python and TypeScript/JSX, driven headless on
+  the TUI backend by one input script. `scripts/parity_check.py` fails unless
+  every step renders the same cells (glyph, fg, bg) and fires the same app
+  updates in all three. Python and Node match exactly. Three Rust differences
+  are recorded in `examples/parity/known_divergences.json`, and an entry that
+  stops reproducing fails the check (#3077).
+- `quadraui::app::run_native_with(view, NativeOptions::new("Title"))`
+  titles the native window (and sets the GTK app id), as Python's
+  `run_native(title=...)` and Node's `runNative(title)` do; the Rust hero
+  counter's window is titled "Counter" (#3080).
+- The `quadraui` Python package now ships a GTK-enabled Linux wheel
+  (#3081): on glibc 2.39+ hosts (Ubuntu 24.04+, Fedora 40+, Debian 13+)
+  `pip install quadraui` gives a working `QuiApp.run_native()` GTK window
+  when the system GTK 4 (4.10+) runtime is installed, linking the system
+  libraries rather than vendoring them. Without GTK, `import quadraui` and
+  `run_tui()` still work and `run_native()` raises `UnsupportedError`
+  naming `libgtk-4.so.1` and the per-distro install command. Older-glibc
+  hosts keep the TUI-only `manylinux_2_17` wheel. See
+  `quadraui/docs/INSTALL.md`.
+- `CellGrid::navigate_to(cell, &layout)` (#3082) moves the cursor to a cell
+  and scrolls it into view, reporting `CellGridEvent::Navigated`. `CellGrid`
+  handles the mouse wheel itself (a row per notch, a column per horizontal
+  notch, cursor unmoved), and while a cell is being edited a click on it
+  places the caret and a drag selects text (`CellGridState::edit_drag`,
+  `CellGridPrimitiveLayout::char_width`). `Palette::show_mode_badge`
+  (default `true`) hides the `[L]`/`[I]` badge.
+  `FindReplacePanel::hidden_toggles` hides toggles the host cannot honour:
+  they paint nothing, take no click and ignore their Alt shortcut, and
+  `compute_find_replace_hit_regions_hiding` gives their slots to the input.
+  `FindReplaceClickTarget::toggle` and `Color::luminance` are new helpers.
+- A Rust app layer, `quadraui::app` (#3106), in the same model-view-update
+  shape as the Python and Node app layers: implement `View` (`view(&self)
+  -> Node<Msg>`, `update(&mut self, Msg) -> Command`, optional `on_event`
+  and `quits_on`), build the tree with `column`/`row` and the leaf
+  constructors `text` (sized to its lines by default, like Python's
+  `Text` and Node's `<text>`), `button`, `list`, `form` + `text_field`,
+  `status_bar` and `widget` (any widget implementing the new `Leaf`
+  trait), give each child its own `size`/`fixed`/`content`/`weight`/
+  `percent`/`min`/`max` and each container its `gap`/`padding`/`justify`/
+  `align`, and run it with `run_tui(app)` or `run_native(app)`. `Run<V>`
+  is the `AppLogic` adapter underneath (for test drivers and the
+  per-backend runners): it builds the view once per frame, lays it out
+  through the core stack solver, paints it, routes against the kept
+  frame, and keeps an uncontrolled `Form`'s focused field. `q` and Escape
+  quit by default unless the focused widget takes the key, and Ctrl-C
+  unless a focused text field takes it. Everything is in
+  `quadraui::prelude`. The README hero and the parity app's Rust versions
+  are rewritten on it.
+- `TextDisplayLine::plain(text)`: one unstyled line (a single
+  `StyledSpan::plain` span, no decoration, no timestamp). The Python and
+  Node app layers gain `App.quit()`, default quit keys (Ctrl-C, and `q`/Esc
+  when unconsumed), an optional `App` size, a `Text` node (`<text>` in
+  JSX), and per-child `size`/`min`/`max` on every node; see
+  `quadraui-py/CHANGELOG.md` and `quadraui-node/CHANGELOG.md` (#3107).
+- `Interactive::focus_ring` and `FocusIndicator` (#3108): a widget names where
+  the host's focus ring goes (its bounds, a rect inside them, or nowhere
+  because it shows its own focus). `PaintedWidget::focus_ring` and
+  `primitive::painted_focus_ring` read it back for the frame.
+  `frame::draw_widget` paints one widget the way `Surface::Widget` does,
+  focus included.
+- Core row windowing for `ListView`, `TreeView`, `DataTable` and
+  `TextDisplay`: an `items_window: Option<ItemsWindow>` descriptor field
+  (`ItemsWindow { start, total }`, now in `quadraui::behaviour::row_window`)
+  plus `scroll_px`, and `UiEvent::RowsRequested { id, start, count }`, sent
+  through the new `Interactive::data_requested` hook when navigation or
+  scrolling reaches rows the app has not loaded. Unloaded rows paint as
+  placeholders. The Python and Node bindings deliver `RowsRequested` with
+  the same wire shape as before, now from the core widgets.
+
+### Changed
+- macOS `TabBar` rasterisation now goes through the shared
+  `primitives::tab_bar::native_surface_paint::paint` and
+  `primitives::layout_metrics::pixel_tab_bar_layout_fitting_boundary`
+  instead of macOS-only layout/paint code (#2503): `macos::tab_bar::mac_tab_bar_layout`,
+  `mac_tab_bar_layout_icons`, `mac_tab_bar_native_layout`, and
+  `mac_tab_bar_native_layout_icons` are removed in favour of the new
+  `macos::tab_bar::mac_tab_bar_pixel_layout`. This also adopts the shared
+  painter's close-button convention on macOS: the close hit region is now
+  flush with the tab's trailing edge (`tab_inner_gap + glyph` wide) rather
+  than the old bespoke leading-gap box, and a hovered close glyph now
+  paints a rounded hover backdrop macOS previously left unpainted.
+- GTK's `TabBar` rasteriser (`gtk::tab_bar`) now paints through the shared
+  `primitives::tab_bar::native_surface_paint::paint` the same way
+  `gtk::toolbar`/`gtk::menu_bar`/`gtk::activity_bar` already do, instead of
+  its own Cairo per-tab paint loop; its boundary-tab ellipsis-fit geometry
+  (`pixel_tab_bar_layout_fitting_boundary`) moves next to its only other
+  callers, `GtkBackend`'s no-paint `tab_bar_layout*`/`resolve_tab_bar_layout*`
+  twins, in `gtk::backend` (#2504). `TabFrame::Brackets` framing now paints
+  through the shared painter too (`native_surface_paint::paint` gained a
+  `chrome: &TabChrome` parameter for this). A handful of small visual
+  deltas come with the migration: the active chip, inactive fill and focus
+  ring now span the tab's full slot width including `TAB_OUTER_GAP` (up to
+  1px wider, adjacent tabs touch); the close/dirty glyph centres inside its
+  hit region instead of starting a fixed leading gap after it; the
+  close-hover backdrop now covers the whole hit region rather than just the
+  glyph's own width plus a small pad; and the label paints in the ambient
+  font with the Nerd Font fallback applied, matching every other
+  `native_surface_paint`-painted primitive.
+- TUI's `TabBar` rasteriser (`tui::tab_bar`) is now a thin surface over a
+  shared painter instead of a bespoke copy of tab-bar layout and paint
+  (#2505). Its hit geometry comes from the shared
+  `backend::tab_bar_hits_from_layout` + `backend::shift_tab_bar_hits`
+  helpers — the same pair `TuiBackend::tab_bar_layout_icons`'s no-paint
+  twin already uses — rather than hand-built
+  `slot_positions`/`close_bounds`/`right_segment_bounds`, and the paint
+  loop itself moved into `primitives::tab_bar::cell_paint::paint`, the
+  cell-grid counterpart of the `native_surface_paint::paint` that GTK
+  already paints through, so both of the primitive's painters live beside
+  each other. `tui::draw_tab_bar_icons_with_chrome_and_glyphs` is that
+  shared painter (re-exported under its existing name), the three narrower
+  `tui::draw_tab_bar*` entry points still fill in TUI's defaults, and the
+  cell-measure constants (`TAB_CLOSE_CHAR`, `TAB_CLOSE_COLS`,
+  `TAB_SEPARATOR_CHAR`, `TAB_SEPARATOR_COLS`) now live with the primitive
+  and are re-exported from `tui::` under the same names. `quadraui/src/tui`
+  loses 392 non-test lines.
+- The painted and no-paint TUI tab-bar paths now return identical,
+  tab-indexed hit vectors (`slot_positions.len() == bar.tabs.len()`,
+  indexed by `tab_idx`), which differs from the old hand-rolled vectors
+  once tabs scroll or clip — a test pins that shape. Everything else is
+  behaviour-preserving: every pre-existing `tui::tab_bar` test, including
+  the close-glyph, bracket-framing, icon-reservation and reverse-video
+  focus tests, passes unchanged.
+
+  ## Downstream impact
+
+  Additive only. `draw_tab_bar_icons_with_chrome_and_glyphs` keeps its
+  name, signature and `tui::` path (now as a re-export of
+  `primitives::tab_bar::cell_paint::paint`, which is `pub` +
+  `#[doc(hidden)]` so the painter is callable but off the documented
+  surface); the four constants keep their `tui::` paths and gain
+  `primitives::tab_bar::` ones. No consumer hit:
+  `grep -rn 'draw_tab_bar\|TAB_CLOSE_COLS\|TAB_CLOSE_CHAR\|TAB_SEPARATOR'
+  ~/src/vimcode/src ~/src/coord-tui/src` finds only comments plus
+  vimcode's own `render::tab_bar::TAB_CLOSE_COLS`, and both consumers paint
+  through `Backend::draw_tab_bar_icons` rather than these free functions.
+  `grep -rn 'slot_positions\|TabBarHits' ~/src/vimcode/src` shows vimcode
+  has migrated off `TabBarHits` entirely (only doc-comment mentions
+  remain), and the sealed oracle's hit loop
+  (`tests/acceptance/ms-11/wide_tab_labels.rs:129`) already filters
+  sentinels with `end > start`, so it is index-safe either way.
+- `MacBackend::draw_spinner` now paints through the shared
+  `primitives::spinner::native_surface_paint::paint` (`self` as the
+  `PaintSurface`) instead of its own Core Text draw call, and
+  `MacBackend::draw_activity_bar_with_style` constructs its `CgSurface` and
+  calls `primitives::activity_bar::native_surface_paint::paint` directly
+  rather than through a `macos::activity_bar` wrapper (#2507). The
+  macOS-only `macos::activity_bar::draw_activity_bar[_with_style]` and
+  `macos::spinner::draw_spinner` free functions are removed — each module
+  now carries only its no-paint layout twin; no consumer referenced the
+  removed `#[doc(hidden)]` paths (`grep -rn` over
+  `~/src/coord-tui/src ~/src/vimcode/src` is clean).
+- Windows's `Spinner` rasteriser (`win::spinner`) now paints through the
+  shared `primitives::spinner::native_surface_paint::paint` instead of its
+  own `FRAMES`/`frame_text`/`draw_spinner` copy; `WinBackend::draw_spinner`
+  calls the shared painter directly (`self` is the `PaintSurface`), the
+  same shape `WinBackend::draw_progress` already uses (#2508). `win::panel`
+  and `win::activity_bar` were already reduced to this shape in an earlier
+  pass. No behaviour change: `win::spinner`'s own test suite, rewritten to
+  paint through the shared painter, still asserts the same contract
+  (layout/hit-test round trip, no-panic paint, accent override, live-theme
+  foreground). The now-unused `pub use spinner::draw_spinner` re-export in
+  `win::mod` is dropped; it had zero in-tree or downstream (`coord-tui`,
+  `vimcode`) callers.
+- GTK's `Spinner` rasteriser (`gtk::spinner::draw_spinner`) now paints through
+  `primitives::spinner::native_surface_paint::paint` via a `CairoSurface`
+  instead of duplicating the glyph-table lookup and glyph+label text-building
+  logic that painter already carries (#2509). `gtk_spinner_layout` measures
+  the same shared `spinner_text` string instead of rebuilding it from a
+  private local frame table. `gtk::activity_bar` and `gtk::panel` already
+  delegated their painting to shared primitives; no behavior change.
+- `RadioOption` is now `#[non_exhaustive]` (#2512), matching `RadioGroup`
+  and `Switch`: build it with `RadioOption::new` plus direct field
+  assignment instead of an exhaustive struct literal, so later field
+  additions stay additive. The binding wire format gains matching optional
+  `hovered`/`pressed` keys on `SwitchDescriptor` and
+  `RadioOptionDescriptor`.
+- Row presses report their mouse button (#2555). `SelectionCore::press`
+  resolves a press on a `DataTable`, `ListView`, `TreeView` or `TreeTable`
+  row once for every widget and binding (`RowPress`): left selects, right
+  asks for the context menu, and any other button (middle, `X1`/`X2`)
+  reports `DataTableEvent::RowClicked`, `ListViewEvent::ItemClicked` or
+  `TreeTableEvent::RowClicked` with `button` and `modifiers`.
+  `TreeEvent::RowClicked` gains `button`. `ListView` gains
+  `ListViewEvent::ContextMenuRequested`, and `ListViewEvent` no longer
+  derives `Eq` (it carries a `Point`).
+- A `Form`'s `FieldKind::Slider` field now reports its painted track as a
+  single `VisibleFormField::item_bounds` entry on every backend, and both
+  the shared pixel painter and the TUI painter draw the track into that
+  exact rect, so paint and click routing can't drift apart (#2587). On
+  the pixel backends the track keeps a fixed natural width
+  (`layout_metrics::pixel::FORM_SLIDER_TRACK_WIDTH`) rather than
+  stretching with the field's resolved `ControlWidth` — the same tradeoff
+  `FieldKind::NumberInput`'s item-bounds-driven control box already
+  makes. The TUI painter still stretches with `ControlWidth`, and its
+  reported track rect grows with it.
+- `DataTable`'s GUI and TUI painters are now each split into `paint_header`/
+  `paint_row`/`paint_cell` (GUI) and `draw_header`/`draw_row`/`draw_cell` (TUI)
+  helpers, with `paint_row`/`draw_row` taking an optional per-column cell-paint
+  hook that a future `TreeTable` can use to override column 0 while every
+  other column still renders through the unchanged default cell painter
+  (#2602). `DataTablePaintState` is now a type alias of the shared
+  `primitives::row_stack::RowPaintState` (the same type `ListPaintState` and
+  `TreePaintState` already alias) instead of its own struct; both painters'
+  body-row stacking now goes through `row_stack::stack_rows_from` and their
+  vertical scrollbar thumbs through `row_stack::vscrollbar_thumb`. The shared
+  GUI painter's three entry points collapse into one,
+  `native_surface_paint::paint_with_state` — `paint` had no callers and
+  `paint_with_glyphs` is subsumed by it; `win::data_table` and
+  `macos::data_table` call the single entry point directly. All of this is
+  crate-internal (`pub(crate)`), with no behavior change.
+- `TreeView`'s GTK/macOS/Windows `native_surface_paint::paint`/
+  `paint_with_scroll_px` and TUI `draw_tree`/`draw_tree_with_scroll_px` now
+  paint a row's leading indent + disclosure chevron + icon through a
+  shared `pub(crate) fn paint_tree_cell` helper (one per backend
+  family) instead of each repeating the same cursor/column
+  arithmetic inline (#2603). The pixel-backend helper returns the painted
+  chevron's hit-testable bounds and the rect left over for the caller's
+  own label/badge text; the TUI helper returns the equivalent column
+  range. `layout_metrics::tree_layout_inner` (pixel hit-testing) and
+  `tui::tree::tui_tree_layout_with_scroll_px` (TUI hit-testing) now call
+  the same chevron-boundary formula (`tree::chevron_end_x` /
+  `tui::tree::chevron_glyph_end`) the painters use, instead of each
+  re-deriving it. Pure refactor — no behavior change; every existing
+  `TreeView` test, including inline-rename (`TreeRowEditState`) and badge
+  painting, stays green.
+- `TreeController`'s selection/navigation state (selected path, scroll
+  offset, pixel scroll position, scrollbar drag) now lives in a new
+  row-agnostic `compose::tree_nav::TreeNavCore`, driven through a small
+  `NavRow` trait (`path`/`indent`/`is_expanded`) that `TreeRow` implements
+  (#2604). `TreeNavCore` also exposes a generic Left/Right rule (collapse
+  else select parent / expand else select first child) for a future
+  TreeTable row controller to reuse; `TreeController` itself keeps its
+  existing public API and behavior unchanged — it does not call the new
+  Left/Right method, since it has none today.
+- `UiEvent` is now `#[non_exhaustive]` (#2777): a downstream `match` on
+  `quadraui::UiEvent` must add a wildcard arm (`_ => {}`) to keep compiling.
+  Existing variants and construction are unaffected — this only closes off
+  adding a new variant (`Backend::poll_events` can grow more event kinds
+  going forward) from being a breaking change. Zero hits in `vimcode` or
+  `coord-tui`: both already fall through an `other =>`/`_ =>` arm on every
+  `UiEvent` match, so neither needs a migration.
+- `Key` is now `#[non_exhaustive]` (#2778): a downstream `match` on
+  `quadraui::Key` must add a wildcard arm (`_ => {}`) to keep compiling.
+  Construction (`Key::Char('x')`, `Key::Named(NamedKey::Enter)`) and
+  single-variant destructuring (`if let Key::Char(c) = key`) are
+  unaffected. Unlike `UiEvent` (#2777), this one has real downstream hits:
+  `vimcode`'s `render::engine_key_from_ui` (`render/key_decode.rs`) and
+  `App::handle_dispatch`'s key decode (`app/dispatch.rs`) both match `Key`
+  exhaustively over just `Char`/`Named` with no wildcard arm today, so
+  they need one added at `vimcode`'s next deliberate `quadraui` version
+  bump. `coord-tui`'s key-handling matches were all found to already
+  fall through a final `_`/unmatched-key arm, so it needs no migration.
+- `MouseButton` is now `#[non_exhaustive]` (#2779): a downstream `match` on
+  `quadraui::MouseButton` must add a wildcard arm (`_ => {}`) to keep
+  compiling. Construction (`MouseButton::Left`, `MouseButton::Other(3)`) and
+  single-variant destructuring (`if let MouseButton::Left = button`) are
+  unaffected. Grepping `vimcode` and `coord-tui` found no exhaustive
+  `MouseButton` match lacking a wildcard arm already, so neither needs a
+  migration.
+- `BackendError` is now `#[non_exhaustive]` (#2780): a downstream `match`
+  on `quadraui::BackendError` must add a wildcard arm (`_ => {}`) to keep
+  compiling. Construction (`BackendError::Unsupported`,
+  `BackendError::PlatformFailure { context }`) and single-variant
+  destructuring (`if let BackendError::Unsupported = err`) are unaffected.
+  `quadraui-binding-core`'s `From<BackendError> for ServiceError` was the
+  only in-repo exhaustive match living outside the defining crate (every
+  match inside `quadraui/src`/`quadraui/tests` is in-crate and needs no
+  change); it now folds any future variant into `ServiceError::Failure`.
+  Grepping `vimcode` and `coord-tui` found no exhaustive `BackendError`
+  match lacking a wildcard arm already, so neither needs a migration.
+- `AppShellEvent` is now `#[non_exhaustive]` (#2781): a downstream `match`
+  on `quadraui::compose::app_shell::AppShellEvent` must add a wildcard arm
+  (`_ => {}`) to keep compiling. Construction
+  (`AppShellEvent::PanelChanged { panel_id }`) and single-variant
+  destructuring (`if let AppShellEvent::SidebarHidden = ev`) are
+  unaffected. This closes off a future variant (e.g. a new panel-band
+  event) from being a breaking change on its own.
+  In-repo blast radius: every exhaustive `AppShellEvent` match inside
+  `quadraui/src` (non_exhaustive doesn't constrain the defining crate's
+  own matches) needs no change; the one exhaustive in-tree match living
+  outside the defining crate (`examples/common/shell_app.rs`, a separate
+  binary crate) now has a wildcard arm added. Grepping `vimcode` and
+  `coord-tui` found every exhaustive `AppShellEvent` match already falls
+  through a final wildcard/catch-all arm, so neither needs a migration.
+- `FormEvent` is now `#[non_exhaustive]` (#2782): a downstream `match` on
+  `quadraui::FormEvent` must add a wildcard arm (`_ => {}`) to keep
+  compiling. Construction (`FormEvent::ButtonClicked { id }`) and
+  single-variant destructuring (`if let FormEvent::FocusChanged { id } =
+  ev`) are unaffected. This closes off a future variant (e.g. a new field
+  kind's own event) from being a breaking change on its own.
+  In-repo blast radius: every exhaustive `FormEvent` match inside
+  `quadraui/src` and `quadraui/tests` needed no change (non_exhaustive
+  doesn't constrain the defining crate's own matches). The one exhaustive
+  match living outside the defining crate, `quadraui-binding-core`'s
+  `wire_schema.rs` coverage guard, now has a wildcard arm plus the same
+  `variant_shape_test!` runtime probe
+  (`form_event_variants_match_the_schema_tag_list`) that `Key`/`MouseButton`
+  established, since that enum's own exhaustive match lives outside the
+  defining crate. Grepping `vimcode` and `coord-tui` found every exhaustive
+  `FormEvent` match already falls through a final wildcard/catch-all arm,
+  so neither needs a migration.
+- `MenuEvent` is now `#[non_exhaustive]` (#2783): a downstream `match` on
+  `quadraui::compose::menu_system::MenuEvent` must add a wildcard arm
+  (`_ => {}`) to keep compiling. Construction (`MenuEvent::Activated(id)`)
+  and single-variant destructuring (`if let MenuEvent::Ignored = ev`) are
+  unaffected. This closes off a future variant (e.g. a highlight-only
+  event distinct from `Consumed`) from being a breaking change on its own.
+  In-repo blast radius: `MenuSystem`'s own matches inside
+  `quadraui/src/compose/menu_system.rs` needed no change (non_exhaustive
+  doesn't constrain the defining crate's own matches). Five exhaustive
+  matches living outside the defining crate now have a wildcard arm added:
+  `quadraui-binding-core`'s `engine.rs` dispatch, `quadraui-gallery`'s
+  `menu_bar.rs` demo, and the TUI examples `menu_bar_app.rs`,
+  `shell_menu_demo.rs` and `submenu_app.rs`. Grepping `coord-tui` found no
+  `MenuEvent` usage. `vimcode`'s `app/dispatch.rs` has one exhaustive
+  `MenuEvent` match with no wildcard arm and needs the same one-line
+  migration before it next updates past this release.
+- `@quadraui/node` compiles every entry point to `dist/` with generated
+  `.d.ts` files (#2801): `@quadraui/node/app`, `/testing` and the JSX
+  runtimes load from `node_modules` through `require()` and `import`, the
+  app layer is typed from TypeScript instead of `any`, and the root and the
+  app layer share one set of error classes. `quadraui-node/scripts/
+  pack_smoke.ts` installs the packed tarballs into a clean project and runs
+  the hero counter from there (#3079). Nothing is published yet.
+- **Breaking:** `CellGrid`'s inherent six-`f32` `layout(viewport_width,
+  viewport_height, col_header_height, row_header_width, scrollbar_width,
+  scrollbar_height)` is no longer public (#2802). Lay a `CellGrid` out
+  through `Primitive::layout` like every other primitive — the header-strip
+  and scrollbar sizes now come from the `LayoutCtx` — and read the
+  grid-local `CellGridLayout` off the returned
+  `CellGridPrimitiveLayout::layout` field:
+
+  ```rust
+  // before
+  let layout = grid.layout(w, h, col_header_h, row_header_w, sb_w, sb_h);
+  // after
+  use quadraui::{LayoutCtx, Primitive, Rect};
+  let placed = grid.layout(&LayoutCtx::new(line_height, char_width, false), Rect::new(0.0, 0.0, w, h));
+  let layout = placed.layout; // what `cells_requested` / `CellGridLayout::hit_test` take
+  ```
+
+  `CellGridPrimitiveLayout::hit_test` takes absolute coordinates;
+  `CellGridLayout::hit_test` stays grid-local.
+- `quadraui_binding_core::DecodeError::code()` returns `"decode_failed"`
+  instead of `"borrow"` for the catch-all `DecodeError::Borrow` variant
+  (#2805). The Python and Node `DecodeFailedError.code` follow it.
+- Widget-contract type erasure (#2818): added `primitive::DynWidget` (a
+  type-erased view of any `Interactive` widget, blanket-implemented for
+  every `Interactive` implementor) and `DrawsPrimitives::draw_dyn`, and
+  `frame::Surface` gained a `Widget { rect, widget: Box<dyn DynWidget> }`
+  variant that paints through it. `CellGrid`'s dedicated `Surface::CellGrid`
+  variant (and its `FrameZone::CellGrid` twin) are **removed**; CellGrid now
+  paints through `Surface::Widget`, and its hit-test zone is
+  `FrameZone::Widget { idx, id }` instead. `primitive::PrimitiveLayout` (the
+  struct pairing a primitive's absolute paint area with its primitive-local
+  layout) is renamed to `primitive::AreaLayout`, freeing that name for the
+  new object-safe `PrimitiveLayout` trait `DynWidget::layout` returns.
+  `primitive::PaintEnv` no longer carries a `target` field — `DynWidget::paint`
+  takes `PaintTarget` as its own parameter instead. `Primitive` gained three
+  defaulted methods (`id`, `font_role`, `measure`) and one defaulted
+  `capture` method that `DynWidget`'s blanket impl delegates to.
+- `UiEvent::Scroll` now routes into the widget contract as
+  `RoutedEvent::Wheel`, hit-tested and delivered to the widget under the
+  cursor — the wheel counterpart of the existing `MouseDown` /
+  `DoubleClick` arms, which left `RoutedEvent::Wheel` unreachable for
+  every contract widget (#2825). A widget that ignores the wheel still
+  lets the plain `UiEvent::Scroll` reach `AppLogic::handle` unchanged, so
+  existing wheel handling is unaffected.
+- `SidebarPanel` is on the widget contract (#2827): it implements `Primitive`
+  and `Interactive`, reaches a frame as `Surface::Widget`, and decodes through
+  `widget_kinds!` as `"sidebar_panel"`. `Primitive::layout` resolves a
+  `SidebarPanelLayout` whose panel/header/content rects are absolute and
+  whose `toolbar` field is the header's own `ToolbarPrimitiveLayout`
+  (header-local item bounds, replacing the old absolute `toolbar_layout`);
+  the default header height is one cell on a cell grid and
+  `Style::toolbar_height` (floored at the row height) on a pixel surface.
+  `Interactive` is pointer-only (`FocusSpec::None`): hover, press and click on
+  a header button go through the header `Toolbar`'s own `Interactive` impl
+  and arrive as `UiEvent::Toolbar(toolbar_id, ..)`, and an assistive-technology
+  `Click` activates the first enabled header button. Breaking:
+  `Backend::draw_sidebar_panel_interactive`/`Backend::sidebar_panel_layout`,
+  `Surface::SidebarPanel`, `FrameZone::SidebarPanel` (a captured panel now
+  reports `FrameZone::Widget`), the inherent `SidebarPanel::layout` and
+  `SidebarPanelMeasure`, the `tui`/`gtk`/`macos`/`win` `sidebar_panel`
+  rasteriser modules (`draw_sidebar_panel`, `tui_sidebar_panel_layout`,
+  `gtk_sidebar_panel_layout`, `mac_sidebar_panel_layout`,
+  `win_sidebar_panel_layout`) are removed — paint with
+  `DrawsPrimitives::draw_dyn`/`draw_primitive` and hit-test with
+  `layout_primitive`. A `SidebarPanel` is no longer a `ScreenLayout` tab stop.
+  In `quadraui-binding-core`, the `"sidebar_panel"` layout node's header is
+  recorded as a generic `PaintedHit::Widget`, so `PaintedHit::SidebarPanel`
+  and the `sidebar_panel_toolbar_button` hit-detail kind are removed from the
+  wire; a header-button click still emits the same `Toolbar` event.
+- `CommandCenter` is on the widget contract (#2827): it implements
+  `Primitive` + `Interactive`, reaches a frame as `Surface::Widget`, and
+  decodes as the `"command_center"` `widget_kinds!` kind (the py/node kind
+  name is unchanged). `Backend::draw_command_center` /
+  `Backend::command_center_layout`, `Surface::CommandCenter`,
+  `FrameZone::CommandCenter` and the per-backend `tui`/`gtk`/`macos`/`win`
+  `command_center` rasteriser files (with their `#[doc(hidden)]`
+  `draw_command_center` / `*_command_center_layout` re-exports) are removed;
+  paint through `DrawsPrimitives::draw_dyn` and resolve geometry with
+  `DrawsPrimitives::layout_primitive`. A left press on the back arrow,
+  forward arrow or search box, `Enter`/`Space` on the focused strip, or an
+  assistive-technology `Click` now emits the new
+  `UiEvent::CommandCenterActivated { widget, target: CommandCenterTarget }`;
+  a press on a disabled arrow is swallowed and one on the bar's padding
+  bubbles as a plain `MouseDown`. GTK and Windows now paint the shared
+  VS Code-style search box (`primitives::command_center::native_surface_paint`)
+  that macOS already used, and on Windows the strip's arrows and search box
+  read as client area in a custom title bar through the frame's painted
+  sub-regions rather than per-part `register_zone` entries.
+  `OwnedContent::CommandCenter` stays as the widget's capture and maps to
+  `FrameZone::Widget`.
+- `DropOverlay` is a widget-contract primitive (#2827): it implements
+  `Primitive` (layout and measure from `DropOverlay::bounds`, the shared
+  pixel painter on GTK/macOS/Windows and a cell painter on TUI) and is
+  `non_interactive!`. A host paints it with `DrawsPrimitives::draw_dyn` at
+  `DropOverlay::bounds()`, or pushes it as a `Surface::Widget` at that
+  rect, and registers the new `DROP_OVERLAY_ZONE_ID` zone there to
+  attribute the text-free overlay in a frame's inventory.
+  `TabGroupController::render` does both while a tab drag is active.
+  `Backend::draw_drop_overlay`, `Surface::DropOverlay`,
+  `OwnedContent::DropOverlay` and `FrameZone::DropOverlay` are removed,
+  along with the per-backend `drop_overlay` rasteriser files.
+  `DropOverlay::bounds` now covers both the highlight and the insertion
+  bar (widened to `DropOverlay::MIN_BAR_THICKNESS`) rather than whichever
+  one is present first, so a pixel backend's clip to that rect never cuts
+  the bar off. `OwnedFrame::from_layout` fills `OwnedNode::a11y` from a
+  `Surface::Widget`'s own `A11yPrimitive` impl when its content captures
+  as `OwnedContent::Opaque`, so a drop overlay still reads as a
+  `presentation "Drop overlay"` node.
+- `Terminal` is a widget-contract widget (#2827): it implements `Primitive`
+  and `Interactive`, reaches a frame only as `Surface::Widget`, and decodes
+  through `widget_kinds!` as `"terminal"`. Its layout reserves the scrollbar
+  gutter (`TerminalScrollbar::width`, else one cell on TUI and
+  `Style::scrollbar_width` on a pixel backend, which replaces the fixed
+  8px) before dividing the pane into editor-font cells, so
+  `TerminalLayout::hit_test`/`cell_bounds` match what paint drew;
+  `TerminalLayout` gains `area` and `scrollbar`. A left press on a cell
+  focuses the terminal and emits `TerminalEvent::SelectStart`, a drag
+  `SelectExtend`, the release `SelectEnd`, and a wheel notch `Scroll`, all as
+  `UiEvent::Terminal`; keys still bubble to the host. The split-pane divider
+  is the new `TerminalDivider` primitive. `Backend::draw_terminal`,
+  `Backend::terminal_layout`, `Backend::terminal_scrollbar_default_width`,
+  `Backend::draw_terminal_divider`, `quadraui::tui::draw_terminal`,
+  `quadraui::tui::draw_terminal_divider`, `Surface::Terminal` and
+  `FrameZone::Terminal` are removed: paint a terminal with
+  `DrawsPrimitives::draw_dyn`/`draw_primitive` (or push a
+  `Surface::Widget`) and resolve its geometry with
+  `DrawsPrimitives::layout_primitive`. `LayoutCtx` gains
+  `editor_line_height`, `PaintSurface` gains `surface_with_editor_font`, and
+  `CellSurface` gains `put_grapheme`. In the bindings a click on a
+  `"terminal"` leaf now arrives as a `Terminal` `SelectStart` event instead
+  of a raw `MouseDown`; the wire shape of the descriptor is unchanged.
+- `tui::run`/`tui::run_with`/`tui::shell_runner::run_with_shell` now return
+  `Result<(), quadraui::RunError>` instead of `io::Result<()>`/`()` (#2835):
+  the shared `RunError` seam (#2834) every backend's `run`/`run_with`
+  converges on. A caller's `fn main` that previously ended in
+  `quadraui::tui::run(app)` with a `-> std::io::Result<()>` signature
+  changes that signature to `-> Result<(), quadraui::RunError>`; a
+  `run_with_shell(app, config)` caller that previously ignored the return
+  value should now propagate or match it instead, since the call now
+  reports the same terminal-setup/teardown failures `run`/`run_with`
+  already did instead of silently discarding them.
+- `gtk::run`/`gtk::run_with`/`gtk::shell_runner::run_with_shell` now return
+  `Result<(), quadraui::RunError>` instead of `std::process::ExitCode`/`()`
+  (#2836): the shared `RunError` seam (#2834) every backend's `run`/
+  `run_with` converges on. A caller's `fn main` that previously ended in
+  `quadraui::gtk::run(app)` with a `-> std::process::ExitCode` signature
+  changes that signature to `-> Result<(), quadraui::RunError>` (or, to
+  keep `ExitCode` ergonomics, matches on the result and calls
+  `RunError::report`); a `run_with_shell(app, config)` caller that
+  previously ignored the return value should now propagate or match it
+  instead, since the call now reports the same GLib-exit-code/headless-
+  smoke failures `run`/`run_with` already did instead of silently
+  discarding them.
+- `macos::run`/`macos::run_with`/`macos::shell_runner::run_with_shell` now
+  return `Result<(), quadraui::RunError>` instead of
+  `std::process::ExitCode` (#2837): the shared `RunError` seam (#2834)
+  every backend's `run`/`run_with` converges on, mirroring the TUI (#2835)
+  and GTK (#2836) migrations. A caller's `fn main` that previously ended
+  in `quadraui::macos::run(app)` with a `-> std::process::ExitCode`
+  signature changes that signature to `-> Result<(), quadraui::RunError>`
+  (or, to keep `ExitCode` ergonomics, matches on the result and calls
+  `RunError::report`); a `run_with_shell(app, config)` caller that
+  previously ignored the return value should now propagate or match it
+  instead.
+- `win::run`/`win::run_with`/`win::shell_runner::run_with_shell` now
+  return `Result<(), quadraui::RunError>` instead of
+  `std::process::ExitCode` (#2838): the shared `RunError` seam (#2834)
+  every backend's `run`/`run_with` converges on, completing the TUI
+  (#2835), GTK (#2836), and macOS (#2837) migrations. A caller's `fn main`
+  that previously ended in `quadraui::win::run(app)` with a `->
+  std::process::ExitCode` signature changes that signature to `->
+  Result<(), quadraui::RunError>` (or, to keep `ExitCode` ergonomics,
+  matches on the result and calls `RunError::report`); a
+  `run_with_shell(app, config)` caller that previously ignored the return
+  value should now propagate or match it instead. A failed native Win32
+  call now arrives as `RunError::Backend(BackendError::PlatformFailure
+  { .. })` with the failing call's name and HRESULT message intact,
+  instead of being summarized away into a bare exit code; a headless
+  `QUADRAUI_WIN_SMOKE_MS` self-check failure arrives as
+  `RunError::Code(1)`.
+- `ListView`'s `Primitive::paint`/`paint_cells` pilot now sources its
+  hover/pressed/scroll/stripe/focus-ring paint inputs from a
+  `ListPaintState` read through the `crate::primitive::PaintState` trait
+  (#2852) instead of bare `None`/`false` literals. `PaintState` gains a
+  new defaulted `focus_ring_visible` method (`false` for every existing
+  implementor, non-breaking). `Primitive::layout`'s TUI/pixel-backend
+  discriminator now compares a `crate::primitive::Units` value, via
+  `LayoutCtx::units`, instead of a bare `line_height <= 1.0`
+  check.
+- `DataTable`'s `Primitive::layout` impl is re-ported onto `LayoutCtx::units()`
+  (#2854): its TUI-vs-pixel-backend discriminator now checks
+  `ctx.units() == Units::Cells` instead of the bare `line_height <= 1.0`
+  float comparison. `Primitive::paint` already threads the whole
+  `DataTablePaintState` (the `RowPaintState` alias that implements
+  `crate::primitive::PaintState`) into its pixel painter, so it needed no
+  further change. Pure refactor — painted output is unchanged.
+- `TreeTable`'s `Primitive::layout` TUI/pixel-backend discriminator now
+  compares a `crate::primitive::Units` value, via `LayoutCtx::units`,
+  instead of a bare `line_height <= 1.0` check, and its `paint`/
+  `paint_cells` pilots source the "no such state" hover input they hand to
+  their painters from a `DataTablePaintState` read through the
+  `crate::primitive::PaintState` trait instead of an inline `None` literal
+  (#2855). Pure refactor — `DataTablePaintState::default()` still reports
+  no hover/press, so painted output is unchanged.
+- `CellGrid`'s `Primitive::layout` impl is re-ported onto `LayoutCtx::units()`
+  (#2856): its TUI-vs-pixel-backend discriminator now checks
+  `ctx.units() == Units::Cells` instead of the bare `line_height <= 1.0`
+  float comparison. Unlike `ListView`/`TreeView`/`DataTable`, `Primitive::paint`
+  has no `crate::primitive::PaintState` to thread through — `CellGrid`'s
+  selection, cursor and focus are already persistent fields on the primitive
+  itself rather than transient backend-tracked hover/press state, so there is
+  nothing for a `PaintState` impl to add. Pure refactor — painted output is
+  unchanged.
+- `IconGrid`'s `Primitive::layout` TUI/pixel-backend discriminator now
+  compares a `crate::primitive::Units` value, via `LayoutCtx::units`,
+  instead of a bare `line_height <= 1.0` check, and its `paint` pilot
+  sources the "no such state" hover index it hands to
+  `native_surface_paint::paint` from a new `IconGridPaintState` (another
+  alias of `RowPaintState`) read through the `crate::primitive::PaintState`
+  trait instead of an inline `None` literal (#2857). Pure refactor —
+  `IconGridPaintState::default()` still reports no hover, so painted
+  output is unchanged.
+- **Breaking:** `RichTextPopup` carries a `font_role: FontRole` field
+  (#2867). It replaces the per-call
+  `Backend::draw_rich_text_popup_with_font_role` role request on the
+  widget-contract path: `Primitive::font_role` reports it, and
+  `Primitive::measure`/`Primitive::layout` measure the body and the link
+  hit regions through it, so an editor-role popup is sized in the editor
+  font instead of always the chrome font. A consumer with an exhaustive
+  `RichTextPopup` literal adds `font_role: FontRole::Chrome` (or
+  `Default::default()`) to keep today's metrics; frames deserialized
+  without the field also default to `FontRole::Chrome`. `FontRole` itself
+  now derives `Default` (`Chrome`), `Serialize` and `Deserialize` so the
+  descriptor round-trips.
+- **Breaking:** `ContextMenu` gained a `glyphs: ContextMenuGlyphs` field
+  (#2873), so the check-mark / submenu-arrow overrides ride the
+  descriptor instead of being an extra painter argument. A popup painted
+  as a `Surface::Widget` through `Primitive::paint`/`Primitive::paint_cells`
+  — which take no glyph argument — now renders the same marks one painted
+  through a backend wrapper does. Struct literals add
+  `glyphs: Default::default()` (`{}` on the wire, or the key omitted
+  entirely, keeps today's default `✓`/`▶`); a caller that passed
+  `Some(&glyphs)` to a rasteriser still overrides the descriptor's own
+  set.
+- A context-menu row whose `detail` carries several styled spans now
+  renders every span in its TUI shortcut hint (#2873), matching what the
+  pixel backends have always shown; previously only the first span
+  reached the cell grid.
+- `StatusBar` and `ActivityBar` paint only through the widget contract
+  (#2877). Breaking: `Backend::draw_status_bar`,
+  `draw_status_bar_interactive`, `draw_status_bar_interactive_scaled`,
+  `status_bar_layout`, `draw_activity_bar`, `draw_activity_bar_with_style`
+  and `activity_bar_layout` are removed, along with `Surface::StatusBar`,
+  `Surface::ActivityBar`, `FrameZone::StatusBar`, `FrameZone::ActivityBar`,
+  the free `backend::activity_bar_hits` helper and the per-backend
+  `status_bar`/`activity_bar` rasteriser modules (`tui::draw_status_bar`,
+  `tui::draw_activity_bar[_with_style]`, `gtk::draw_status_bar`,
+  `gtk::MIN_GAP_PX`, `gtk::ACTIVITY_ROW_PX`, `gtk::draw_activity_bar[_with_style]`,
+  `macos::mac_status_bar_layout`, `macos::mac_activity_bar_layout`,
+  `win::win_status_bar_layout`, `win::MIN_GAP_DIP`, `win::draw_activity_bar`,
+  `win::win_activity_bar_layout`, `win::ACTIVITY_ROW_DIP`). Paint with
+  `DrawsPrimitives::draw_dyn` (or push `Surface::Widget`) and read geometry
+  with `DrawsPrimitives::layout_primitive`; `ActivityBarPrimitiveLayout::row_hits`
+  returns the bar-relative `ActivityBarRowHit`s the removed methods returned,
+  and `primitives::activity_bar::PIXEL_ROW_HEIGHT` is the pixel row height.
+  The per-call font scale has no replacement. A captured bar reports
+  `FrameZone::Widget`. A status bar is no longer a `ScreenLayout` tab stop
+  (its widget contract takes no keyboard focus).
+- `ActivityBar` gains two descriptor fields (#2877): `style: ActivityBarStyle`
+  (the active-row fill and icon size the removed `_with_style` method took)
+  and `hovered: Option<usize>` (the hovered `visible_items` row). Both default
+  under serde; struct literals add `style: Default::default(), hovered: None`.
+  `ActivityBar` no longer derives `Eq`. The activity bar's icon glyphs paint at
+  `ActivityBarStyle::resolved_icon_size_px` on every pixel backend through the
+  new `PaintSurface::surface_with_icon_font`, and the rail paints at its own
+  rect's origin.
+- A rail's keyboard focus (`ActivityBar::is_keyboard_focused`) is read from
+  the frame's painted widgets at `end_frame` (#2877), so key presses still
+  redirect to `UiEvent::ActivityBar(_, KeyPressed { .. })` on every backend.
+  On Win-GUI a status bar painted in the custom title band needs no zone of its
+  own: its painted segments read as client area in `nc_hit_test`.
+- `quadraui-binding-core` decodes `"status_bar"` and `"activity_bar"` through
+  `WIDGET_KINDS` (#2877); the py/node kind names and wire shapes are unchanged,
+  except that `ActivityBarDescriptor` gains optional `style` and `hovered`.
+  A status-bar segment now emits `StatusBar(SegmentClicked)` on release over
+  the segment it was pressed on, and an activity-bar click may be preceded by
+  a `FocusChanged` onto the rail.
+- `Toolbar`, `MenuBar` and `ContextMenu` lose their legacy `Backend` path
+  (#2877). Breaking: `Backend::draw_toolbar_interactive`,
+  `draw_toolbar_with_options`, `draw_toolbar_with_overflow`,
+  `toolbar_layout`, `toolbar_layout_with_overflow`, `draw_menu_bar`,
+  `draw_menu_bar_with_state`, `menu_bar_layout`, `draw_context_menu`,
+  `draw_context_menu_with_state`, `draw_context_menu_with_glyphs`,
+  `context_menu_border_inset` and `context_menu_viewport` are removed, as
+  are `Surface::Toolbar`/`MenuBar`/`ContextMenu`, `FrameZone::Toolbar`/
+  `MenuBar`/`ContextMenu` (a captured bar or popup now reports
+  `FrameZone::Widget`) and the per-backend rasteriser modules with their
+  free functions (`tui::draw_toolbar*`, `tui::tui_toolbar_layout*`,
+  `tui::draw_menu_bar`, `tui::tui_menu_bar_layout`, `tui::draw_context_menu*`,
+  `tui::CONTEXT_MENU_BORDER_INSET`, `gtk::draw_toolbar*`,
+  `gtk::gtk_toolbar_layout*`, `gtk::draw_menu_bar*`, `gtk::gtk_menu_bar_layout`,
+  `gtk::draw_context_menu`, `macos::toolbar`, `macos::menu_bar`,
+  `macos::context_menu`, `win::draw_toolbar*`, `win::win_toolbar_layout`,
+  `win::draw_menu_bar`, `win::win_menu_bar_layout`, `win::draw_context_menu`).
+  Paint the widgets with `DrawsPrimitives::draw_dyn`/`draw_primitive` and
+  hit-test with `layout_primitive` — a toolbar's contract layout is
+  bar-local, so subtract the bar's origin before `hit_test`; read a popup's
+  border reservation off `ContextMenuPrimitiveLayout::border_inset`/
+  `viewport`. The native-menu services (`install_menu_bar`, `set_menu`,
+  `show_context_menu`, `set_dock_menu`, the `menu_style` family) stay.
+  Hover/press tinting of toolbar buttons, menu-bar items and popup rows is
+  no longer painted, since the widget contract's paint carries no
+  interaction state.
+- `toolbar`, `menu_bar` and `context_menu` are `widget_kinds!` kinds (#2877).
+- `MenuSystem::render` paints the strip through the widget contract and,
+  under the native menu style, installs the bar through
+  `Backend::install_menu_bar` instead; `MacBackend::install_menu_bar` skips a
+  bar identical to the last one it installed, so a per-frame install does not
+  rebuild the `NSMenu` tree (#2877).
+- **Breaking:** `Palette` and `Form` reach a frame only through the widget
+  contract (#2877). `Backend::draw_palette`, `draw_palette_with_state`,
+  `palette_layout`, `draw_form` and `form_layout`, the
+  `tui`/`gtk`/`macos`/`win` `palette` and `form` modules (with
+  `tui::draw_form`, `tui::tui_form_layout`, `tui::draw_palette`,
+  `tui::tui_palette_layout`, `gtk::gtk_palette_layout`,
+  `macos::mac_form_layout`, `macos::mac_palette_layout` and every
+  per-backend `draw_settings_chrome` free function), and the
+  `Surface::Palette`/`Surface::Form` and `FrameZone::Palette`/`FrameZone::Form`
+  variants are removed. Push the widget as `Surface::Widget`, paint it with
+  `DrawsPrimitives::draw_dyn` (or `draw_primitive` when the host routes its
+  own pointer events), and resolve hit geometry with
+  `DrawsPrimitives::layout_primitive(rect, &widget).layout`. A captured
+  palette or form reports `FrameZone::Widget`. `"palette"` and `"form"` join
+  `widget_kinds!`; bindings decode `"palette"` as a generic widget kind, so a
+  click on a row now dispatches `Palette(id, SelectionChanged)` rather than a
+  raw `MouseDown`.
+- The settings-panel chrome painter is one shared painter in
+  `compose::sidebar_panel_body` (`paint_settings_chrome` on a pixel surface,
+  `paint_settings_chrome_cells` on a cell grid) that every
+  `Backend::draw_settings_chrome` forwards to; header and query text sit
+  vertically centred in their rows on every pixel backend.
+- A `Form`'s `Toolbar` field paints its embedded toolbar through the
+  toolbar's widget contract on every pixel backend, and pixel `Form` and
+  `Palette` rows pitch off `Backend::line_height` as before.
+- `MenuBar::present(backend, rect)` and `MenuBar::presented_layout(backend, rect)`
+  show a standalone menu bar the way the backend's menu style asks for
+  (#2877): under `ResolvedMenuStyle::Native` (macOS by default) the bar is
+  installed as the platform menu bar and the layout is zero-height; otherwise
+  it paints through the widget contract. Frame replay, a `Surface::Widget`
+  menu bar, `MenuSystem` and the binding layer's `"menu_bar"` all go through
+  it, so a frame-tree or py/node menu bar on macOS installs natively again.
+- `Primitive::paint_bleed(style)` (default `0.0`) reports how far past its rect
+  a primitive paints (#2877); `draw_primitive`/`draw_dyn` widen their clip by
+  it. `Palette` and `ContextMenu` report their drop shadow and border stroke,
+  so both keep their shadow on GTK, macOS and Win-GUI. Breaking for a
+  hand-written `DynWidget` impl, which adds `paint_bleed`.
+- `FontRole::ChromeBold` measures (and on GTK/Win paints) chrome text at bold
+  weight (#2877). `StatusBar`'s pixel layout measures a bold segment in it, so
+  its hit region matches the bold text the painter draws on GTK and Win-GUI.
+  Breaking for an exhaustive `match` on `FontRole`.
+- `quadraui-binding-core` decodes `"context_menu"` as a `WIDGET_KINDS` layout
+  leaf (#2877); `wire.pyi`/`wire.d.ts` gain `ContextMenuDescriptor`.
+- The unused TUI `primitives::form::cell_paint::draw_settings_chrome` is
+  removed (#2877); `compose::sidebar_panel_body` holds the one settings-chrome
+  painter.
+- `MacBackend` now wires its `PreprocessBackend::widget_routing_mut`
+  override onto the widget-contract routing engine added in #2885,
+  forwarding to the `WidgetRoutingState` already carried by its shared
+  `BackendCore` — the same pattern `TuiBackend` uses. `GtkBackend`/
+  `WinBackend` still keep the trait's `None`-returning default (zero
+  behavior change) until each adopts it in its own issue.
+- `WinBackend`'s `PreprocessBackend` impl now overrides `widget_routing_mut`
+  (#2888), returning its embedded `BackendCore`'s `WidgetRoutingState` instead
+  of the trait's `None` default: the widget-contract routing engine's
+  hit-test/focus-route/capture/hover-synthesis step in
+  `runtime::preprocess_event` is now live for `WinBackend`, matching
+  `TuiBackend`.
+- `GtkBackend`'s `PreprocessBackend` impl now overrides `widget_routing_mut`
+  (#2896), returning its embedded `BackendCore`'s `WidgetRoutingState` instead
+  of the trait's `None` default: the widget-contract routing engine's
+  hit-test/focus-route/capture/hover-synthesis step in
+  `runtime::preprocess_event` is now live for `GtkBackend`, matching
+  `TuiBackend`/`MacBackend`/`WinBackend`.
+- `quadraui-binding-core`'s `cell_grid` wire extra (#2919): migrated off the
+  cached `CellGridController`/`CellGridControllerDescriptor` onto the generic
+  `DynWidget`/`WIDGET_KINDS` leaf seam #2904 built for `icon_grid` — a
+  `cell_grid` leaf now decodes straight into `quadraui::CellGrid` (no more
+  per-id controller cache in `InteractionEngine`) and its navigation/editing/
+  virtualisation outcomes arrive as `UiEvent::CellGrid(id, CellGridEvent)`,
+  dispatched through the same generic path every other `WIDGET_KINDS` member
+  uses rather than a bespoke `dispatch_cell_grid_controller` `EventSink`
+  method. `quadraui::primitive::DynWidget` gained `as_any`/the inherent `dyn
+  DynWidget::downcast_ref` helper, so a caller that needs a widget-specific
+  method the trait doesn't erase (`CellGrid::cells_requested`) can still reach
+  it. `InteractionEngine` also gained a generic pointer-capture seam
+  (`EventHost::capture_pointer`/`release_pointer`, previously a no-op) and now
+  dispatches `UiEvent::FocusChanged` on a `WIDGET_KINDS` click-to-focus, both
+  needed for `CellGrid`'s own click-and-drag range selection and usable by any
+  future `WIDGET_KINDS` member. `wire_schema.rs` (and the generated
+  `wire.pyi`/`wire.d.ts`/`docs/bindings-wire-format.md`) replace
+  `CellGridControllerDescriptor` with `CellGridDescriptor`/
+  `CellEditStateDescriptor` and add the `CellGridEvent` tagged union a
+  `quadraui-py`/`quadraui-node` host now receives instead of the old
+  `{"CellGridController": [id, event]}` shape. A paste with no active edit now
+  starts a single-cell edit seeded with the whole pasted text (via
+  `CellGrid`'s own `RoutedEvent::Text` handling) rather than spreading a
+  multi-cell TSV paste across the grid — `CellGridEvent` has no
+  `PasteRequested` counterpart to the old `CellGridControllerWireEvent`'s.
+- `Primitive::paint_cells` takes `cells: &mut dyn CellSurface` instead of
+  a ratatui `Buffer` (#2946), and `PaintTarget::Cells` holds the same
+  trait object, so a cell painter reaches the surface's cursor and
+  graphics verbs. `quadraui::tui::BufferCellSurface` wraps a bare
+  `Buffer` for tests and headless callers; painters that still delegate
+  to a ratatui rasteriser reach the buffer through
+  `CellSurface::ratatui_buffer`.
+- `TreeView`'s `Primitive::layout` reserves a one-column scrollbar on a
+  cell grid when the rows overflow, and paints it through `Scrollbar`'s
+  own `Primitive` (#2947). `TreeViewPrimitiveLayout` gains `row_pitch`,
+  `viewport_rows`, `vscrollbar` and `vscrollbar_layout`; on a cell grid
+  its `area` excludes the scrollbar column. `TreeView` now reports its
+  `id`, so pixel paint tints the hovered and pressed row from the
+  runtime's hover channel.
+- `TreeEvent` no longer derives `Eq` (`ContextMenuRequested` carries a
+  `Point`).
+- `TreeController`'s rename session edits through the shared text editor,
+  so it also gains word motion and word delete (Ctrl+Left/Right,
+  Ctrl+Backspace/Delete).
+- **Breaking:** `TreeTableHit` is `{ Chevron(usize), Table(DataTableHit) }`
+  (#2948), so a tree table resolves every zone a `DataTable` does.
+  `TreeTableEvent::HeaderClicked` became `SortChanged { col, ascending }`:
+  a header click reports the sort it asks for (ascending unless already
+  sorted ascending by that column). `TreeTable` gains a `vim_keys` field
+  (serde default `false`; `TreeTable::new(table, tree)` builds one) and
+  `TreeTableNode` gains `children_pending` and `placeholder`.
+- **Breaking:** `TreeTableController`, `TreeTableControllerEvent` and
+  `TreeTableNodeData` exist only with a backend feature enabled: the
+  controller drives `TreeTable`'s `Interactive` impl, which needs one.
+  The controller keeps its public API and still claims only the tree's
+  navigation keys, so letters and Ctrl+A reach the app.
+- `TreeTable` rows carry their tree level, sibling position and expand
+  state to assistive technology (#2948); the cells stay row children.
+- `TreeTable` honours `DataTable::striped` (and a caller's striped paint
+  state) on every backend; tree rows used to paint unstriped (#2948).
+- A tree table's chevron hit bounds are clipped to column 0 on pixel
+  backends too, not only on cells (#2948).
+- The chat input edits through the shared text-edit core (#2949), like
+  every other text widget: word motion and word delete stop at
+  punctuation (letters, digits and `_` make a word), `Ctrl+A` selects
+  the whole input instead of moving to the line start, `Ctrl+C`/`Ctrl+X`
+  copy and cut a selection, and a drag in the input selects. `Ctrl+E` is
+  no longer a line-end key; it reaches the app as `KeyPressed`.
+- The chat's Send/Stop segment is a `Button` rather than a one-field
+  `Form`, and its parts paint through their own widgets' painters, so
+  the segment and (on GTK) the transcript rows look slightly different.
+- `ChatController::set_transcript_scroll_top` stops following the
+  transcript's tail.
+- `MessageDialogController`, `FormDialogController` and
+  `HelpOverlayController` are thin wrappers over the new widgets (#2950).
+  `FormDialogController` no longer embeds a `FormController`: its form
+  is laid out, painted and edited through `Form`'s own contract impls.
+  The form keeps its vertical scrollbar and keyboard item-focus ring,
+  painted through `Scrollbar`'s `Primitive` and the focus-ring chrome;
+  `FormDialogLayout` gains `scrollbar` and `line_height`.
+- `PathPickerAction` gains `QueryChanged`, `SelectionChanged` and
+  `Navigated`, and `DualModePaletteAction` gains `SelectionChanged`; both
+  are `#[non_exhaustive]` (#2951). The controllers apply these
+  themselves, so `FilePickerController`/`FolderPickerController` still
+  only report `Confirmed`/`Cancelled`, but a `match` on their result needs
+  a wildcard arm. Ctrl/Cmd-chorded characters are left to the app in all
+  three, as before.
+- `MenuSystem` is a thin wrapper over `AppMenu` (#2952); its dropdown
+  ids are now derived from the bar id (`menu-system-bar:dropdown`,
+  `menu-system-bar:submenu-N`).
+- `SidebarPanelBody` implements `Primitive` and is `non_interactive`
+  (#2953). `render`/`render_with` paint the panel through `draw_dyn`: the
+  background and header/search chrome no longer go through
+  `Backend::draw_solid_fill`/`Backend::draw_settings_chrome`, and the
+  `Search`/`StatusBars` rows paint through `StatusBar`'s own `Primitive`
+  inside the panel, so they are no longer separate entries in the
+  painted-widget record. Chrome rows stay pitched at the backend's chrome
+  line height. New `SidebarPanelBodyPrimitiveLayout`.
+- Sidebar form sections handle every press through the form's own
+  handling (#2953): number-input steppers step, a slider track press
+  sets the value and drags it, where the sidebar used to report only a
+  focus change.
+- A sidebar tree section can request a context menu for a right-click
+  on its empty space (`SidebarSystem::set_empty_space_context_menu`),
+  reported with an empty `path`.
+- Sidebar tree rows lay out through `TreeView`'s own layout, so on a
+  terminal a click on a branch row's title selects it; only the chevron
+  cells before the title expand it. Selection-mode navigation keys go
+  to the tree's own handling, and Left/Right now fold the selected
+  branch or walk to its parent or first child; every other key,
+  type-ahead letters included, still reaches the app.
+- `PaintedWidget` gains `hover_targets` (#2954); `AppShellEvent`,
+  `BottomPanelEvent` and `WorkspaceEvent` now implement `Deserialize`,
+  and `PanelDefinition` implements `PartialEq`. `AppShell` no longer
+  paints its divider through `Backend::draw_solid_fill`.
+- `TabGroupController` is a thin wrapper over `TabGroup` (#2955): it
+  paints through the widget contract and routes its `handle_*` calls
+  through `TabGroup`'s `Interactive::handle`. Its dividers paint as one
+  `SplitTree`, so a stacked divider meeting a side-by-side one draws a
+  junction glyph (`├ ┤ ┬ ┴ ┼`). A divider drag places the divider under
+  the pointer (the ratio now accounts for the divider's own thickness)
+  and clamps ratios to `SplitTree`'s `0.1..=0.9`. A stacked pane is
+  never squeezed shorter than its tab strip. A pane's strip scrolls the
+  active tab into view on the frame it becomes active.
+- A drop zone on a pane less than six units tall splits into its top and
+  bottom edges instead of panicking (#2955).
+- **Breaking:** `TabGroupEvent` gains `TabDropped` and
+  `DividerResized` gains `ratio`; `TabGroupEvent` and
+  `TabDropInstruction` derive `Serialize`/`Deserialize`.
+  `TabGroupController::layout` returns `GroupLayout` by value. `Pane` and
+  `PaneTab` are aliases of `TabGroupPane` / `TabGroupTab` over
+  `Box<dyn BackendWidget>`.
+- `HelpOverlay` carries the open/close state machine itself (#2957):
+  `HelpOverlay::handle_event` resolves a `UiEvent` (keys through
+  `handle_key`, now public; any other event is consumed while open and
+  ignored while closed), `HelpOverlay::apply` writes a reported
+  `HelpOverlayAction` back onto `open`, and `HelpOverlay::toggle_action`
+  names the flip. `compose::HelpOverlayController` and the deprecated
+  `HelpOverlayEvent` are removed: hold a `HelpOverlay`, set its `help`
+  per frame and paint it with `draw_dyn`.
+- `TreeViewState`'s multi-selection is a `SelectionCore` (#2957): the
+  `anchor`/`selected` fields become one `selection` field, so a tree grows
+  a Ctrl/Cmd or Shift selection through the same core `DataTableState`
+  uses.
+- On TUI a `Canvas` `DrawOp::Rect` whose edges all sit on cell boundaries
+  paints solid cells instead of braille dots (#2957): an opaque colour
+  blanks each cell to that colour and covers shapes declared before it,
+  and a translucent colour blends over each cell's background while
+  keeping the glyph and foreground already there, so a scrim dims the
+  content under it. `CellSurface::tint_bg` is the cell-grid form of that
+  translucent fill. Any other `Rect` still paints braille.
+- The shared pixel `MessageList` painter sizes a styled row's glyphs by
+  its `MessageRow::scale` (markdown headings) through
+  `PaintSurface::surface_draw_text_line`, on GTK, macOS and Windows alike
+  (#2957). An underlined span on a scaled row paints without its
+  underline.
+- `AppShellEvent` is renamed `ShellEvent` and `AppShellLayout` is renamed
+  `ShellLayout` (#2958), and `UiEvent::AppShell` is renamed
+  `UiEvent::ShellView`. The binding wire key for that event changes from
+  `"AppShell"` to `"ShellView"`; the payload shapes, the `app-shell:*` zone
+  ids and the `bottom-panel:tabs`/`bp:maximise` widget ids are unchanged.
+  `ShellContext::new` takes the frame's bottom-band bounds and hovered
+  activity row, and `ShellContext::shell`/`shell_mut` lend the
+  `ShellView` itself.
+- `EditorPaintOptions` gains `v_scrollbar_w` and `right_reserve_w`, rides on
+  the descriptor as `Editor::paint_options`, derives serde, and no longer
+  derives `Eq` (#2959). `EditorHit` and `interactive::PointerKind` derive
+  serde. The `Editor` wire descriptor gains an optional `paint_options` key.
+- The GTK editor paints through the editor's own shared pixel painter
+  (#2961), built from GTK's pass structure on `PaintSurface` alone:
+  `gtk::draw_editor*` are thin delegates, and `Surface::Widget` editors get
+  the full painter (gutter, diagnostics, spell and diagnostic underlines,
+  indent guides, colour columns, bracket match, ghost text, secondary
+  carets) on every pixel backend. The caret is always visible. GTK output
+  is pixel-identical except the wavy diagnostic underline (now line
+  segments) and the gutter diagnostic dot (a rounded rect); span
+  backgrounds cover the font's line box, and `Style::font_scale` spans
+  paint at the editor's own size.
+- The macOS and Windows editors paint through the editor's shared pixel
+  painter (#2962), so they gain the features GTK already had: diagnostic
+  and spell underlines, indent guides, colour columns, bracket match, AI
+  ghost text, secondary carets, breakpoint/git gutter columns and the
+  diagnostic dot / lightbulb. The block caret is now a translucent cell
+  over the glyph (`cursor_normal_alpha`), and Win positions text by
+  DirectWrite advances rather than a fixed cell grid.
+- `Minimap` gains `scale: MinimapScale` and `sizing: Option<MinimapSizing>`
+  (#2963), both `#[serde(default)]`; `Minimap` is not `#[non_exhaustive]`,
+  so a struct literal must name them. `MinimapScale` and `MinimapSizing`
+  derive serde, and the wire `MinimapDescriptor` gains optional `scale` and
+  `sizing` keys.
+- The minimap glyph atlas is cached per thread in `primitives::minimap`,
+  keyed on the sampled glyph sheet and the tile size, instead of in a field
+  on `GtkBackend` and `MacBackend` (#2963).
+- Win paints a `MinimapScale::Two` minimap as column blocks rather than
+  DirectWrite text runs (#2963): its surface rasterises no glyph sheet.
+- `Image` is on the widget contract (#2964): it implements `Primitive`
+  (`non_interactive!`), so a `Surface::Widget` image paints through the
+  same path as every other contract widget. `Primitive::paint` hands the
+  source to `PaintSurface::surface_draw_image`, which now holds each pixel
+  backend's decode-and-paint (Win gains the decode cache GTK and macOS
+  already had); `Primitive::paint_cells` asks
+  `CellSurface::emit_graphics` first — Kitty graphics or the half-block
+  mosaic on TUI under `tui-images` — and paints `fallback_text` itself
+  when the channel paints nothing. `Primitive::measure` reports the
+  fallback text's width by one row on a cell grid and `intrinsic_size` on
+  a pixel surface. **Breaking:** `ImageLayout` gains a public `area`
+  field, the rect the image was fitted within.
+- `editor`, `minimap` and `image` bindings leaves decode through the generic
+  widget registry (`widget_kinds!`, binding-core `WIDGET_KINDS`) instead of
+  bespoke `ExtraPaint` impls (#2965); their state is gesture-only. A TUI
+  image painted with real pixels through the widget contract registers its
+  cells as opaque to selection and copy, and the terminal caret's DECSCUSR
+  shape is rewritten only when it changes.
+- A dragged split divider lands exactly under the pointer (#2968):
+  `SplitTreeDivider::ratio_at` inverts the layout over the span minus the
+  divider's thickness, and `dispatch_mouse_drag` and the binding layer's
+  split drags use it. `DragTarget::SplitDivider` carries the grabbed
+  `divider: SplitTreeDivider` in place of `split_index`, `direction`,
+  `axis_start` and `axis_size`.
+- On a cell grid a `SplitTree` places every divider on the whole cell it
+  paints at and lays its sub-trees out against that cell, so a leaf rect
+  never covers a divider (#2968); `tui_split_tree_layout` returns these
+  rects.
+- The bindings' `message_list` extra paints through the widget contract
+  (`draw_dyn`) instead of `Backend::draw_message_list`, so GTK hosts get the
+  widget's own painter, and its selectable text region counts rows at the
+  widget's row pitch. A styled span's TUI underline now carries the span's
+  colour as its underline colour.
+- `MultiSectionView` section bodies paint through their own widgets on
+  every backend (#2971): message-list bodies now paint on macOS, terminal
+  bodies paint on every backend instead of being left to the host, and
+  form bodies paint their toolbar fields through the form's own painter.
+  A tree or list body whose section shows a scrollbar gutter no longer
+  paints a second scrollbar of its own (GTK and Windows painted both).
+  Pixel backends paint section headers on whole-pixel rows (GTK already
+  did). A message with no text measures one header line plus one text
+  line on a cell grid, as on a pixel surface.
+- **Breaking:** `primitives::layout_metrics::{msv_metrics, msv_layout,
+  msv_body_measure}` moved to `primitives::multi_section_view`.
+  `HeaderHit` and `AuxHit` derive `Serialize`/`Deserialize`.
+- `CellGrid`'s cell painter is written against `CellSurface` and lives with
+  the widget (#2972). Its inline editor paints through the text field's row
+  painter: a selection inside the edit buffer is reverse video instead of a
+  blended tint, and an empty buffer shows its placeholder dimmed with no
+  caret block over it.
+- Bindings: the `checkbox`, `slider` and `select` layout kinds decode into
+  the core widgets through the generic widget seam (`WIDGET_KINDS`)
+  instead of binding-only extras. Their wire shapes and events are
+  unchanged. A standalone slider press now maps across its painted track
+  rather than the whole leaf width.
+- A `Form` `Slider` row now also steps ten steps on PageUp/PageDown, the
+  same stepping the standalone `Slider` uses.
+- Bindings: the `markdown` layout kind decodes into the core `Markdown`
+  widget through the generic widget seam (`WIDGET_KINDS`); the `password`
+  and `textarea` extras paint the core `PasswordInput`/`TextArea` through
+  `draw_dyn`. Wire shapes and events are unchanged.
+- `board_layout` is renamed `measured_board_layout`, and
+  `multi_section_view::{msv_layout, msv_metrics}` are renamed
+  `pixel_msv_layout`/`pixel_msv_metrics` (#2975).
+- On GTK a `MessageList` paints every row through the shared per-span
+  painter, the same one macOS and Windows use, so markdown heading rows
+  no longer scale on GTK (#2975).
+- The bindings place a `"canvas"` leaf on the generic widget leaf
+  (`WIDGET_KINDS`) instead of the `ExtraPaint` table (#2975): the canvas's
+  own `Interactive` resolves its region clicks, double-clicks and hover,
+  and a hover over a canvas reports the generic `MouseEntered`/`MouseLeft`
+  with `hit: {"kind": "widget_body"}` rather than `"canvas_region"`. Every
+  generic leaf now gets the native runtime's hover tracking in the
+  bindings: entering a leaf routes it an `Enter` and leaving routes a
+  `Leave`, so a `Canvas` reports `RegionHovered` and a `Chart` reports
+  `DataPointHovered` from Python and Node as they do natively. As on the
+  native runtime, a move that stays within one widget does not reach it.
+- Every editable text widget undoes and redoes through one shared history
+  (#2978 TE7): `behaviour::text_edit::EditHistory` serves `EditOp::Undo`/
+  `EditOp::Redo` for `TextEditor`, `LinesEditState` (`TextInput`) and
+  `FlatEditState` (`TextField`, `CommandLine`, the palette query,
+  `PasswordInput`, `TextArea`, ...). Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z
+  redoes in every one of them; with nothing to give back the chord stays
+  `Ignored`, so an app accelerator still fires. The history survives a
+  focus change. **Breaking:** `FlatEditState` and `LinesEditState` gain a
+  `history` field and are no longer `Copy`, and neither are
+  `DualModePaletteState` and `PathPickerEditState`, which hold one.
+- **Breaking:** `form::TextCursor` gains a `history: EditHistory` field so
+  a `Form` text row keeps its undo history while it holds focus; code that
+  builds a `TextCursor` literal adds `history: EditHistory::default()`.
+- `TextInput` paints the caret its own `TextInputState` walked to, not the
+  descriptor's `cursor_line`/`cursor_col` (#2978 TE11), so a host that
+  never echoes a caret back still sees it where typing lands.
+  `TextInputPrimitiveLayout` gains `line_height`, `units` and `relayout`.
+- `"text_input"` (`TextInput`) and `"text_field"` (`TextField`) join the
+  static `widget_kinds!` table.
+- `quadraui-binding-core`: `"text_input"`, `"text_field"`, `"password"` and
+  `"textarea"` are generic `LeafDescriptor::Widget` leaves decoded through
+  `widget_kinds!` and edited through the core widgets' own `Interactive`
+  state; their `ExtraPaint` impls, the binding-side `PasswordInput`/
+  `TextArea` wrappers, `extra_as_text_input` and `text_input.rs`
+  (`TextEditorCache`, `text_input_key_event`, `text_input_insert_event`,
+  `text_input_click_event`, `apply_text_input_edit`, `clamp_cursor`) are
+  deleted, along with `InteractionEngine::sync_text_input_carets`.
+  `InteractionEngine::paint_with_widget_state(paint)` installs the
+  engine's per-widget state for a paint pass, so every generic leaf paints
+  from the state its own input handling walked; that state is keyed by the
+  widget's own id (else the leaf id). A dialog's or popover's layout
+  subtree routes keys and committed text to a focused generic leaf
+  through the same dispatch.
+- The `"menu_bar"` wire kind decodes to `AppMenu`, the whole application
+  menu with its dropdown cascade as popups, instead of the bare `MenuBar`
+  strip (#2977, 0.12 rec 12). `AppMenu` and `MenuDef` derive `JsonSchema`
+  under the `schema` feature. An `AppMenu` whose `view` is the default is
+  uncontrolled: it keeps the view it moves to in the new
+  `AppMenuState::view` and paints, opens its popups and handles input
+  from it, so a host that never applies `AppMenuEvent::Changed` still has
+  a working menu. A host that applies it controls the view as before.
+- Binding-core delivers a key a focused generic leaf answers `Ignored`
+  after emitting its own report of it (a tab bar's scoped `KeyPressed`)
+  once, as that report, and not also as the raw `KeyPressed`.
+- `Form`'s widget contract reads its live state (#2977): its layout and
+  paint apply the stored `FormState`'s scroll offset, caret and field
+  focus, so a wheel notch or a scroll-into-view moves what is painted and
+  hit-tested; a host reporting the form focused through
+  `PaintState::focus_ring_visible` shows its focused-row highlight. Its
+  `Interactive::handle` requests focus for the newly focused field's stop
+  (`FocusSpec::Children`'s sub-target) whenever field focus moves, so a
+  host knows which child holds focus; moves field focus on a plain Up/Down
+  the focused field has no use for, stopping at either end; and captures
+  the pointer for a slider drag. `FormDialog`'s Tab hand-off reads the
+  form's live field focus, so it follows focus the form tracks itself.
+- `TabBar`'s keyboard navigation starts from the descriptor's
+  `chrome.focused_index` while its `TabBarState` names no tab (#2977), so
+  a host that threads keyboard focus through the descriptor keeps its
+  place: Right moves on from that tab and Enter activates it.
+- `ListView`, `TreeView`, `DataTable`, `TextDisplay`, `TabBar` and
+  `CellGrid` keep their scroll, selection, active tab, expansion and
+  navigated scroll in their own `Interactive::State` and resolve it
+  uncontrolled by default (#2977): the descriptor's value wins only when it
+  changed since the widget last moved, so an app that never echoes a move
+  still sees it, and one that does sees its own value. `TreeView`
+  collapses a branch it toggled itself by dropping its descendants. Each
+  move still emits the widget's existing event. `ListView` handles the
+  wheel and its own scrollbar (thumb drag and track paging), reporting
+  `ScrollOffsetChanged`. A windowed `ListView`/`DataTable` answers
+  Ctrl+A and Shift/Ctrl extension as a plain cursor move, since a selection
+  over the whole total would be unbounded.
+- **Breaking:** `ListView` and `TreeView` no longer implement `Eq` (their new
+  `scroll_px: Option<f32>`), and `TextDisplayState`/`CellGridState` no
+  longer implement `Copy` (#2977). Every struct literal of the four row
+  widgets needs `items_window` (and `scroll_px` where it exists): add
+  `items_window: None` (and `scroll_px: None`) to each.
+- A layout-tree `text_display` leaf's selectable text region is now
+  registered under the descriptor's own `id` rather than the leaf's
+  tree-address id (#2977), so `TextSelectionChanged`/`TextCopied` name the
+  display the way they already did for a top-level `text_display`.
+- `quadraui-binding-core` drives every widget leaf through the generic
+  widget path (#2977): `list`, `tree`, `data_table`, `text_display` and
+  `tab_bar` decode to `LeafDescriptor::Widget` (now the only variant) and
+  paint, hit-test and route through their core widget, keeping selection,
+  scroll, expansion and the active tab in its own state and asking for
+  rows through `Interactive::data_requested`. `RenderFrame` and
+  `BindingHost` carry one `widgets` map; `draw_bands(backend, widgets,
+  hits)` paints it in `WIDGET_KINDS` order (the five kinds first, four
+  lines tall for `list`/`tree`/`data_table`, three otherwise).
+  `resolve_layout_node(engine, backend, area, node)` resolves container
+  state only (split ratio, scroll offset, a tab group's pane, which follows
+  its strip's own `TabBarState`) and keeps the widget state of a subtree a
+  container hides through `InteractionEngine::keep_widget_states_alive`.
+  `widget_state_snapshot(engine, id)` reads a painted widget's
+  `StateSummary` (by its leaf or descriptor id) plus a split ratio, and
+  `WidgetStateSnapshot` is `{ summary (flattened), ratio }` with the same
+  wire shape. `InteractionEngine::activate_tab` activates a painted tab
+  bar's tab. A `TabActivated`/`TabClosed`/`RowToggleExpand` the app
+  dispatches reaches the painted widget it names through the new
+  `Interactive::follow_event` hook, so its uncontrolled state follows, and
+  a quadraui-ffi slot decodes through `quadraui::decode_widget` into the
+  host's widget map behind the unchanged C ABI. See the bindings'
+  changelogs for the py/node-visible event changes.
+- `Interactive::follow_event` and `Interactive::settle` (#2977), defaulted
+  hooks mirrored on `DynWidget`: an event the host delivered on the app's
+  behalf that names the widget (`TabBar` and `TreeView` follow theirs), and
+  what a layout resolved recorded into state before paint —
+  `DrawsPrimitives::draw_dyn` calls `settle` after laying a widget out and
+  lays it out again when it changed state. `TreeView` uses it to scroll a
+  selection the app moved into view.
+- `ListView`, `TreeView`, `DataTable` and `TabBar` implement
+  `Primitive::measure` (row count times the line height; a tab bar's label
+  widths, three rows tall), and `TextDisplay::measure` no longer clamps to
+  `avail.height` (#2977), so a container sizes them to their content.
+- `ListView` and `DataTable` follow a selection the app moves (#2977):
+  a new descriptor `selected_idx` outside the viewport scrolls into view
+  through `Interactive::settle`, as `TreeView`'s `selected_path` already
+  did, unless the app also sets `scroll_offset` that frame (or pins a
+  non-zero one from the first frame). The rule is the shared
+  `HostLatch::<usize>::follow_selection`, which `TreeView` now uses too, so
+  a tree's pinned `scroll_offset` also stands over its app-moved selection.
+- Binding-core's completions and rich-text-popup overlays (#2978) route
+  pointer input through `Completions`'/`RichTextPopup`'s own
+  `Interactive::handle` instead of a hand-written hit test: a click on a
+  completion row moves the highlight and a double-click accepts it, a
+  wheel over an overflowing rich-text popup scrolls the popup, and neither
+  overlay takes focus from the widget it floats over.
+- Binding-core's `ScriptedPrimitive<W>` (#2978) implements
+  `Primitive` + `Interactive` and decodes as a generic widget leaf:
+  `"scripted_widget"` is a kind binding-core registers in core's runtime
+  kind registry, its payload carries the registered widget's `id`, and
+  `register_scripted_widget(primitive)` registers a `ScriptedPrimitive`
+  under its own id. A press on a declared region reaches the script and
+  the app (`UiEvent::Canvas`) through the generic widget routing; a
+  focused key reaches the script and still travels on to the app.
+- One per-widget state store (#2978): `quadraui::WidgetStateStore` gains
+  typed host values (`resolve`/`value`/`set`) and a frame sweep
+  (`mark_seen`/`keep_alive`/`gc`) and `take`/`insert`; the new
+  `quadraui::lend_widget_state(id, state, f)` lends a host-held state to
+  the runtime's per-thread store while `f` paints, then hands it back and
+  restores whatever the store held for `id`. Binding-core's
+  engine keeps every generic widget's state and every host-resolved
+  value in it; `InteractionEngine::widget_state()` returns
+  `&RefCell<WidgetStateStore>` and the `crate::host` `apply_*`/`resolve_*`
+  helpers take that.
+- Binding-core's message and form dialogs, completions list and rich-text
+  popup (#2978) are one overlay-stack entry kind holding a generic
+  widget: each paints through `draw_dyn` with its stored state and is
+  routed through its own `Interactive::handle` (a modal dialog with
+  every part focused, which claims every pointer, key and text input so
+  none reaches the widget beside or beneath it), with raw input
+  translated by the now-public `quadraui::compose::routed_event`.
+- The binding-core engine asks every generic widget it dispatched an input
+  to for `Interactive::data_requested` against a layout re-taken after
+  `handle`, and activates its own widget-state store before laying a widget
+  out (#2978). This replaces the `CellGrid`-only `CellsRequested` check and
+  its downcast; a generic `list`/`tree`/`data_table`/`text_display` leaf
+  with an `items_window` emits `RowsRequested` the same way.
+- `FormDialog` (#2978) lays its form out as a `ScrolledForm`:
+  `FormDialogLayout::form` is a `ScrolledFormLayout`, which carries the
+  scrollbar (the `scrollbar` and `line_height` fields are gone). A Tab
+  from the last field onto the first button, between buttons, or from
+  the first button back onto the last field is left to the host's
+  child-stop walk; the dialog keeps only its two wraps (past the last
+  button, and back past the first field). `FormDialogState` and
+  `FormState` are no longer `Eq`, since `FormState` holds a thumb drag.
+- `TabGroupController` paints each pane's tab strip through the `TabBar`
+  primitive (`DrawsPrimitives::draw_dyn`) instead of
+  `Backend::draw_tab_bar`, and classifies every strip click with the
+  painted `TabBarLayout`'s own `hit_test` instead of comparing cached
+  `TabBarHits` x-ranges by hand (#2985). `render` still returns the same
+  `TabGroupLayout`, `handle_click_event`/`handle_tab_drag_start`/
+  `drop_group_rects` still report the same events and geometry, and
+  `set_drag_geometry` still primes drag hit-testing without a render
+  pass. `PaneDragRect::tab_slots` keeps its `(0.0, 0.0)` scrolled-off
+  sentinel convention. `Pane::tab_scroll_offset` is now written from the
+  new `TabBarPrimitiveLayout::corrected_scroll_offset` rather than
+  `TabBarLayout::resolved_scroll_offset` (which is only clamped, not
+  corrected), so a GTK pane with more tabs than fit the strip keeps the
+  active tab in view across frames instead of pinning to offset 0.
+- `WorkspaceController` and `BottomPanelController` paint their tab
+  strips through the same `TabBar` widget contract and classify strip
+  clicks with the painted `TabBarLayout`'s own `hit_test`, instead of
+  caching `TabBarHits` x-ranges from `Backend::draw_tab_bar` (#2985).
+  Both still report the same events for the same clicks — close glyph
+  before tab body, `WorkspaceController`'s middle-click still closes
+  anywhere on a tab's full span, `BottomPanelController`'s maximise
+  segment still toggles — and `WorkspaceController::render` keeps its
+  two-pass paint, now driven by
+  `TabBarPrimitiveLayout::corrected_scroll_offset`.
+- `TabBar`'s widget contract — its `Primitive` and `Interactive` impls,
+  `TabBarPrimitiveLayout`, `TabBarState`, and `WidgetAction for
+  TabBarEvent` — now compiles with no backend feature enabled, matching
+  `CellGrid` (#2985). The impls were already backend-agnostic (their
+  TUI-specific branches carry their own `tui` gate), and dropping the
+  outer gate is what lets a backend-generic `AppLogic` push a `TabBar`
+  through `Surface::Widget` in a feature-free type-check such as
+  `cargo check --test acceptance`.
+- `quadraui-binding-core` paints all three of its tab-bar paths — the
+  fixed `"tab_bar"` render slot, the `LeafDescriptor::TabBar` leaf, and the
+  `"tabs"` layout node — through the `TabBar` widget contract instead of a
+  `Backend` tab-bar method (#2985). The `"tabs"` node's focused tab now
+  reaches the paint as the bar's own `TabBar::chrome` field. `PaintedHit::TabBar`
+  carries the same bar-relative `TabBarLayout`, so hit detail, key routing and
+  right-segment lookup are unchanged.
+- `quadraui-gallery`'s chrome and icon `TabBar` variants, `tab_chrome_demo`
+  and `tab_icons_demo` set `TabBar::chrome` / `TabBar::icons` on the
+  descriptor and paint through the widget contract, hit-testing clicks with
+  `DrawsPrimitives::layout_primitive` instead of
+  `Backend::tab_bar_layout_with_chrome` / `tab_bar_layout_icons` (#2985).
+  Every pixel caller now sizes tabs with real font measurement
+  (`LayoutCtx::text_width`), so a widget-contract strip lays out the same
+  tabs at the same spans as the backend's own rasteriser. No in-repo caller
+  outside the backends calls a `Backend` tab-bar method any more.
+- `quadraui-binding-core` keeps its fixed `"tab_bar"` render slot, its
+  `SLOT_TAB_BAR` host arms and its per-kind key/click routing, alongside the
+  five other fixed slots (`"button"`, `"text_display"`, `"list"`, `"tree"`,
+  `"data_table"`), so the flat wire shape every binding decodes is unchanged
+  (#2985). The slot is what records `PaintedHit::TabBar` with the resolved
+  `TabBarLayout`, so a binding's click still resolves to a tab index or a
+  close glyph; the generic `widgets` map records `PaintedHit::Widget` with a
+  painted area and no sub-region detail, so folding the slot in waits on a
+  hit seam for `DynWidget` — the binding-core slot collapse (#2977).
+- `primitive::LayoutCtx` now carries the calling backend's text measurer and
+  is built with `LayoutCtx::new(line_height, char_width, nerd_fonts_enabled)`
+  instead of a struct literal (#2991) — **breaking**: the type gains a
+  lifetime parameter and a private `measurer` field. `LayoutCtx::text_width`
+  measures through `Backend::measure_text` for a given `FontRole` when
+  `DrawsPrimitives::draw_primitive`/`draw_dyn` attached one (via the new
+  `LayoutCtx::with_measurer`), and falls back to `char_width * chars` for a
+  ctx built with no backend in reach. `TabBar`'s `Primitive::layout` sizes
+  tab labels, close glyphs and right segments through it, so its shared
+  pixel layout now places tabs where each pixel rasteriser paints them
+  instead of at a `char_width` approximation that ellipsised labels the
+  rasteriser fits. The runtime's own widget pointer routing attaches the
+  same measurer before resolving the layout it hit-tests against, so a
+  click at a painted tab's centre can no longer activate its neighbour on
+  a proportional chrome font.
+- `TabBar` carries its active-tab chrome, per-tab icons and close/dirty glyph
+  overrides as descriptor fields — `chrome: TabChrome`, `icons:
+  Vec<Option<TabIcon>>`, `glyphs: TabBarGlyphs` (#2992) — **breaking**: three
+  new fields on a struct consumers build with exhaustive literals (end the
+  literal in `..Default::default()`). `TabBar`'s `Primitive` impl honours all
+  three, so a chrome, icon or glyph tab strip paints through
+  `DrawsPrimitives::draw_primitive`/`draw_dyn` with no
+  `Backend::draw_tab_bar_with_chrome`/`draw_tab_bar_icons`/
+  `draw_tab_bar_with_chrome_and_glyphs` call; `Primitive::layout` reserves the
+  icon columns and the bracket frame those rasterisers reserve, and those
+  `Backend` methods keep their signatures and read only their arguments. All
+  three fields are optional on the wire (`#[serde(default)]`), and
+  `TabBarGlyphs` gains `Serialize`/`Deserialize`, so `TabBar`'s py/node
+  descriptor shape is unchanged.
+- **Breaking:** `ButtonLayout` gains a required `nerd_fonts_enabled` field
+  (#3005), carried from `LayoutCtx` at layout time so `paint_cells` (which
+  takes no `LayoutCtx` of its own) still knows whether to paint a Nerd Font
+  icon glyph or its ASCII fallback — the same information
+  `TabBarPrimitiveLayout::nerd_fonts_enabled` and
+  `ActivityBarPrimitiveLayout::nerd_fonts` already carry for the same
+  reason. `Button::layout` and every `Backend::{draw_button,
+  draw_button_with_state, button_layout}` impl set it to `false`, so code
+  that only *reads* a returned `ButtonLayout` is unaffected; code that
+  builds one with a struct literal must add the field.
+- Hover and press reach every widget's painter through one channel
+  (#3024). `Primitive::paint` is now `paint(&self, layout, surface, env:
+  &PaintEnv)`, and `PaintEnv` (`#[non_exhaustive]`, built with
+  `PaintEnv::new(theme, style)` plus `with_state`/`with_interaction`)
+  carries the theme, style and the resolved `InteractionState`, read with
+  `hovered`/`pressed`/`hovered_sub`/`pressed_sub`/`is_hovered`/
+  `is_pressed`/`child_interaction`. `InteractionState` is keyed by widget
+  plus sub-part (`from_targets`, `hovered_target`, `track_painted`), and
+  every runner feeds pointer events into a per-thread ambient state
+  (`interaction::track_pointer`, `ambient_interaction`,
+  `reset_ambient_interaction`). `draw_dyn(.., &())` paints with the
+  ambient state; pass an `InteractionState` as the state to pin hover.
+  StatusBar, Toolbar, SidebarPanel header, ActivityBar, MenuBar,
+  ContextMenu (and MenuSystem dropdowns), Palette rows, Button, Switch,
+  RadioGroup and TabBar now tint from it on pixels and cells alike, with
+  menu, palette and tab rows gaining hover/press tints on cells. The
+  Palette create row has its own sub-part, `Palette::CREATE_ROW`, so
+  hovering an item no longer tints it. On macOS, pointer moves and
+  releases now go through the shared event pre-processing like every
+  other backend, so hover tracks and a press releases there too. The
+  binding-core toolbar chrome paints through `draw_dyn`, so its buttons
+  are hit-tested by the same ambient state.
+- `RoutedEvent` is `#[non_exhaustive]` (#3028). The runtime's per-widget
+  `Interactive::State` lives in a per-thread store reached with
+  `with_widget_states`, so `draw_dyn` can paint from it;
+  `WidgetRoutingState::states` is removed, and a widget's state is dropped
+  as soon as an event's `FrameTree` no longer names it. The binding host
+  reports sub-target focus: `EventCx::is_focused(Some(sub))` answers for
+  the sub-part a generic leaf last requested focus for.
+- `ComboBox`'s dropdown opens through `Interactive::popups` (#3028): it
+  paints above every widget in the frame, a press on a row commits it, and
+  an outside press or Escape cancels the edit, even while the filter
+  matches nothing. In the binding host a press on the open list is
+  swallowed rather than reaching the leaf it covers. The box itself is one row
+  (`measure` no longer adds a row per match); the list is at most
+  `MAX_DROPDOWN_ROWS` tall and scrolls to keep the highlight in view.
+  `ComboBox::dropdown_id` names the list for drivers.
+- `ListViewState` keeps its multi-selection in a `SelectionCore`
+  (`state.selection.selected`/`state.selection.anchor`), the engine
+  `TreeView` and `DataTable` share (#3029).
+- A `Dialog` with a `DialogInput::Toolbar` body paints the toolbar on every
+  pixel backend through the widget contract (#3029); it was blank when
+  painted with `draw_dyn`.
+- `ListView` is a widget (`Primitive` + `Interactive`) on every build,
+  including one with no backend feature (#3029).
+- The contract `Editor` resolves clicks, carets and selections against the
+  glyphs it actually painted (#3030). `EditorLayout::col_at_x` and
+  `EditorLayout::x_at_col` take a new `Option<&mut dyn PaintSurface>`
+  argument (pass `backend.paint_surface()`) and measure the row through
+  that surface's editor-font text verbs with the row's bold, italic and
+  scale runs applied — Pango on GTK, Core Text on macOS, DirectWrite on
+  Windows — so proportional fonts and wide glyphs (emoji, CJK) land on the
+  right column; a click inside a glyph resolves to that glyph's column and
+  columns past the end continue one cell each. The measurement runs only
+  when asked (a logarithmic number of shapings per click), never per frame.
+  `EditorEvent::Pointer` (and the `EditorHit::BufferPos` it carries)
+  reports that measured column through the new
+  `EventHost::text_surface`/`EventCx::text_surface` hook, which the
+  runtime fills with the backend's paint surface. Without a surface — the
+  TUI cell grid — columns count display cells: a wide glyph takes two
+  cells and a tab runs to the next tab stop. The TUI editor now paints a
+  wide glyph across two cells, and `text_util::char_col_to_visual` counts
+  each character's display width rather than one cell per character. GTK's
+  text verbs measure outside a frame on the last painted frame's Pango
+  context instead of panicking.
+- The editor's `Style::font_scale` is honoured again by every pixel
+  backend (#3037): `TextRunStyle` gains a `scale` field and
+  `with_scale(f32)` builder (default 1.0), and every `PaintSurface`
+  text-line verb applies it — GTK as a Pango scale attribute, macOS as a
+  Core Text font at the scaled size, Win as a DirectWrite font-size range,
+  the monospace default as a scaled advance. The shared editor pixel
+  painter passes each span's `font_scale` through, grows the line's text
+  box to its tallest run, and measures caret, selection, span background
+  and underline positions with the run attributes (weight, slant, scale)
+  applied. **Breaking:** `PaintSurface::surface_text_x_at_index` and
+  `surface_text_index_at_x` take the line's `runs: &[TextRunStyle]` after
+  `text`; pass `&[]` for the unstyled advance. The TUI cell painter is
+  unchanged: a scaled span still paints one cell per character.
+- **Breaking:** `primitives::status_bar::cell_layout` takes the host's
+  `&Style` as a third argument, and reads the cell gap from
+  `Style::status_bar_cell_gap` (#3037).
+- A `ContextMenuController` menu and each of its submenus is as wide as
+  its widest row (#3044), measured in the chrome font the way an
+  application menu's dropdowns already were, instead of a fixed
+  20 line-heights. `ContextMenu`'s `Primitive::measure` reports the same
+  width. A narrower menu changes where a submenu pulls out, so captures of
+  right-click menus shift.
+- A menu level's width counts each row's rendered key equivalent
+  (`ContextMenuItem::key_equivalent`), not only its `detail`, so a
+  right-aligned shortcut no longer overlaps its label in a right-click
+  menu or an application menu's dropdown.
+- Both path pickers share one walk (`walk_entries` + `WalkOptions`) and
+  one set of builders (`with_id`, `with_show_hidden`,
+  `with_extra_file_names`, `with_ignore_dirs`, `with_max_depth`) (#3047).
+  Enter with nothing to confirm is now `Handled::Consumed` for both
+  kinds (the file picker used to report `Ignored`).
+- `DualModePalette` gains `vim_keys` / `with_vim_keys` (default off): an
+  unmodified `j`/`k` in List mode now types into the query unless the
+  host opts in (#3047). The pickers and `DualModePalette` share one
+  Escape/Enter/`j`/`k` prelude.
+- A `ClipboardPaste` into a `DualModePalette` in List mode now types into
+  the query and reports `QueryChanged`, the way `j`/`k` do; it used to be
+  ignored outside Input mode (#3047).
+- `StatusBarOverflow` is renamed `CellOverflow` and moves to `quadraui::style`
+  (re-exported as `quadraui::CellOverflow`), now that `ListView` shares the
+  same cell overflow policy (#3066). `Style::status_bar_cell_overflow` and
+  its wire spelling are unchanged.
+- Breaking: `PaintedWidget` gains a required `paint_state` field, and
+  `ListView` a required `striped` field, so struct literals of either need
+  the new field (#3068).
+- `UiEvent::DoubleClick` carries the `button` that was double-clicked, and
+  `CanvasEvent::RegionDoubleClicked` carries it too (#3074). The shared
+  `DoubleClickDetector` folds only left presses, so two quick right-clicks
+  on a row are two `ContextMenuRequested`s rather than a double-click on
+  every backend. A double-click a widget ignores reaches it again as a
+  plain press (`DynWidget::handle`, via the new
+  `RoutedEvent::double_click_as_press`), so two quick clicks on a `Button`
+  activate it twice, live and in every driver.
+- The README's first screen now leads with a one-line pitch, the hero
+  counter rendered by all four backends, the same counter in Python,
+  TypeScript (JSX) and Rust, and install lines for all three (#3075). The
+  images come from `scripts/capture_hero.sh`, which paints the counter
+  through each backend's headless test driver. The README's custom-widget
+  sample is now compiled and painted by `quadraui/tests/readme_own_widget.rs`.
+- **Breaking (bindings):** the Python and Node `Tree` row-click callback is
+  `on_click(path, button)` / `onClick(path, button)`, matching `List` and
+  `Table`'s `on_click(idx, button)`, so an app can tell a middle or
+  back/forward press from a left one; `on_row_click` / `onRowClick` is
+  gone (#3080).
+- A `FocusChanged` pushed into a binding app (a test harness's
+  `focus(id)`) moves keyboard focus to that widget, so the keys that
+  follow reach it; on a form, its first field (#3080).
+- The TUI focus ring no longer covers a focused control's content (#3108).
+  It draws only in blank cells, stepping around a row of text, and a
+  one-row control is underlined instead. A `Button` rings its `[ Label ]` at
+  its natural width rather than its whole layout cell (`ButtonLayout`
+  gains `label_rect`), and a focused button's brackets take the accent
+  colour. A `Form` shows its own focused-row highlight with no host ring.
+  `TextDisplay` is no longer a Tab stop unless it shows a scrollbar
+  (`show_scrollbar`). A Rust app routing widgets through
+  `AppLogic::frame_tree` alone now shows the ring on the widget a click
+  focused, and `ScreenLayout::draw` tells each widget whether it holds
+  focus (`PaintState::focus_ring_visible`), the same as the Python and Node
+  hosts, so focus renders identically in all three languages.
+
+### Deprecated
+- `frame::FrameHitMap`/`frame::FrameZone` (#2889): superseded by
+  `crate::frame_tree::FrameTree` (via `ScreenLayout::into_frame_tree`/
+  `AppLogic::frame_tree`) for `Surface::Widget` click/hit-test routing;
+  every other `Surface` variant's hit-testing moves to the app recomputing
+  its own rects, the way `examples/common/frame_demo.rs` now does.
+  `ScreenLayout::hit_map`/`OwnedFrame::hit_map` are deprecated too — their
+  only in-tree consumer (`examples/common/hit_map_recover_demo.rs` and its
+  `tui_hit_map_recover`/`gtk_hit_map_recover` runners) is removed.
+  `ScreenLayout::draw`/`OwnedFrame::draw` still compile and still return a
+  `FrameHitMap` for now (both carry a scoped `#[allow(deprecated)]`); this
+  is PR 1 of the two-PR protocol — removal (PR 2) waits on vimcode's own
+  migration off `FrameHitMap`/`FrameZone`.
+- `AppLogic::tab_stops` is deprecated in favor of `AppLogic::extra_tab_stops`
+  — identical shape and contract, just renamed to sit alongside
+  `AppLogic::frame_tree`'s own tab stops rather than being the one true
+  list. The shared runner still reads and cycles both, concatenated, so an
+  existing override keeps working unchanged.
+
+### Removed
+- `Backend::draw_switch_with_state`/`Backend::draw_radio_group_with_state`
+  (#2512): superseded by `Backend::draw_switch`/`Backend::draw_radio_group`
+  now that `Switch`/`RadioOption` carry their own `hovered`/`pressed`
+  fields — set those on the descriptor and call the plain method, which is
+  exactly what the removed methods' default bodies did. Neither method had
+  a caller in this repo or in any published consumer.
+- `Panel`/`PanelAction` (#2229): use [`SidebarPanel`] with a [`Toolbar`]
+  header instead — a `Label` title, a `Spacer`, then right-aligned
+  `Action` buttons reproduce the same title-bar-plus-actions shape. PR 2
+  of issue #2229's two-PR deprecation protocol: deletes the deprecated
+  shim entirely now that every backend already paints chrome through
+  `SidebarPanel` + `Toolbar` and the crate is past the 0.10.0 bump
+  deprecation was gated on. Removed: `Panel`/`PanelAction` themselves,
+  `Backend::draw_panel`/`Backend::panel_layout`, `frame.rs`'s
+  `Surface`/`OwnedContent::Panel` variants, the four per-backend
+  `tui`/`gtk`/`macos`/`win` `panel` rasteriser modules, the
+  `quadraui-binding-core` `"panel"` wire/layout node
+  (`LayoutPanel`/`LayoutPanelNode`), and the dedicated `Panel`
+  examples/gallery demo.
+- Removed the bespoke Cairo+Pango `DataTable` rasteriser from
+  `quadraui::gtk` (`draw_data_table`, `draw_data_table_with_glyphs`,
+  `draw_data_table_with_state`, `gtk_data_table_layout`) (#2849):
+  `GtkBackend::draw_data_table`/`draw_data_table_with_glyphs`/
+  `draw_data_table_with_state` now forward to the same shared
+  `primitives::data_table::native_surface_paint` pixel painter every other
+  GUI backend's `TreeTable` already uses, dropping GTK's data-table
+  scrollbar idle-fade (it never fades on `ListView`/`TreeView`/`TreeTable`
+  either).
+- **Breaking:** the group-B widgets' bespoke `Backend` methods and
+  `frame::Surface` variants are gone (#2876); every one of them now paints
+  through the widget contract (`DrawsPrimitives::draw_primitive` /
+  `draw_dyn`, or `Surface::Widget` from a `ScreenLayout`). Removed from
+  `Backend`: `draw_text_display`/`text_display_layout`,
+  `draw_text_input`/`text_input_layout`,
+  `draw_text_field`/`text_field_layout`,
+  `draw_command_line`/`draw_command_line_selection`/`command_line_layout`,
+  `draw_completions`, `draw_dialog`, `draw_float`, `draw_tooltip`/
+  `draw_tooltip_with_chrome`, `draw_rich_text_popup`/
+  `draw_rich_text_popup_with_font_role`,
+  `draw_toast_overlay`/`toast_stack_layout`, `draw_number_input`,
+  `draw_combo_box` and `draw_date_picker`; removed from `frame::Surface`:
+  `TextDisplay`, `TextInput`, `TextField`, `CommandLine`, `Completions`,
+  `Dialog`, `Float`, `Tooltip`, `RichTextPopup` and `Toast`. The per-backend
+  TUI wrapper modules behind them are deleted too. A host that called one of
+  these calls `backend.draw_dyn(rect, &widget, &state)` (or
+  `draw_primitive`) instead, and reads the resolved layout back off the
+  return value; `Tooltip::chrome` and `RichTextPopup::font_role` carry what
+  the `_with_chrome`/`_with_font_role` variants took as arguments. A host
+  that relied on a deleted method registering a frame zone registers it
+  itself with `Backend::register_zone`, as `TabGroupController::render`
+  does.
+- The macOS toast entrance slide is gone with
+  `MacBackend::draw_toast_overlay` (#2876): a toast now paints at the
+  resting position its own `ToastStackLayout` reports on the first frame it
+  is shown, matching GTK, Windows and TUI. The animation hook the slide used
+  (`primitives::toast::native_surface_paint::paint_with_x_offset`) is still
+  there for a backend that wants to re-introduce it behind the contract.
+- `ModalStack::Focusable` is removed (#2910): `ModalStack::push_with_focusable`/
+  `ModalStack::push_float`'s internals take a plain `bool` again instead
+  of the `Focusable::Yes`/`Focusable::No` enum; `ModalEntry::focusable`
+  is unchanged (it was always `bool`). `ModalStack::push_focusable`
+  (deprecated since 0.9.0, removal target "not before a 0.10.0 bump" per
+  #2178) is also removed now that the crate is past 0.10.0 — use
+  `push_with_focusable` directly.
+- `FocusManager`, `AppLogic::tab_stops` (deprecated since 0.12.0, see #2909)
+  and `compose::FocusRing`/`compose::focus_ring` are removed (#2911), now
+  that `FocusTree` (#2908-#2910) is the one focus surface every backend and
+  in-tree consumer drives. `Backend::focus_manager` is replaced by
+  `Backend::focus_tree`, returning a `&FocusTree`; `Backend::set_focus`
+  keeps its existing signature, now backed by `FocusTree` internally. Every
+  in-tree override of the deleted `AppLogic::tab_stops` (the TUI/GTK focus
+  and form-groups examples, the gallery's Focus/Form demos, and
+  `quadraui-binding-core`/`quadraui-node`/`quadraui-py`'s own `AppLogic`
+  wrappers) is migrated to `AppLogic::extra_tab_stops`.
+- Removed `compose::CellGridController`/`CellGridControllerEvent` (#2920):
+  `CellGrid`'s own `Interactive` impl (#2918) now covers everything the
+  controller did, so the two-path coexistence that landed alongside it
+  ends here. `CellGrid` gains `CellGrid::new(id)` and is now
+  `#[non_exhaustive]` — a struct-literal construction from outside this
+  crate (every field but `id` was previously settable that way) no
+  longer compiles; build one with `CellGrid::new(id)` and set the fields
+  you need on the result instead. `examples/common/cell_grid_demo.rs`
+  drives `CellGrid` directly through `Interactive` via its own hand-rolled,
+  per-band dispatch (mirroring `data_table_app.rs`'s existing pattern)
+  rather than a bespoke controller.
+- `primitives::layout_metrics::pixel_tree_table_layout` (#2948): the
+  pixel tree-table resolver lives with the widget now; GUI backends reach
+  it through `tree_table::native_surface_paint::pixel_tree_table_layout`
+  and contract callers through `TreeTable`'s `Primitive::layout`.
+- `SidebarSystem` and `SidebarEvent` are removed (#2957); host the
+  `Sidebar` widget directly. `Sidebar::from_defs` builds it from
+  `SidebarSectionDef`s, `Sidebar::set_rows` keeps a row's rename session
+  across rebuilt rows, and `start_editing`/`cancel_editing`/`is_editing`,
+  `reveal`/`reveal_in` and `toggle_expand_selected` move onto the widget.
+  A host that drives it with raw `UiEvent`s holds a `SidebarState` and
+  calls `Sidebar::handle_event` (or `handle_event_in` with a
+  `LayoutCtx`), which answers every `SidebarAction` the event produced
+  for the host to `apply`; paint it with `draw_dyn`. The former
+  accessors and setters are the widget's public fields (`active_section`,
+  `navigation_mode`, `scroll_mode`, `panel_scroll`, `allow_collapse`,
+  `has_focus`, and each `SidebarSection`'s `collapsed`, `visible`,
+  `badge`, `empty_space_context_menu` and `form_focused`), with
+  `tree`/`tree_mut`/`form`/`form_mut` for the bodies. The
+  `compose::sidebar_system` module is now `compose::sidebar`.
+- The crate-private `compose::divider_drag` module and the
+  `primitives::tab_bar::draw_tab_strip` helper, both without callers now
+  that `TabGroup` drags and paints through its `SplitTree` and `TabBar`
+  children (#2955).
+- **Breaking:** `TabGroupController`, its `TabGroupLayout` and
+  `PaneDragRect`, and the `Pane` / `PaneTab` aliases are removed (#2957).
+  Host a `TabGroup` directly: paint it as a widget, register it in the
+  app's `FrameTree`, and write each `UiEvent::TabGroup` intent back with
+  `TabGroup::apply`; the layout's `content_bounds` are where each pane's
+  body paints. Pane keyboard focus is the runtime's (one stop per pane),
+  and a host that needs its own notion of a "current pane" tracks
+  `PaneFocused` itself.
+- **Breaking:** `WorkspaceController` and its `WorkspaceLayout` are
+  removed (#2957). `Workspace` is the model: `open`, `open_preview`,
+  `close`, `activate`, `activate_index`, `reorder`, `cycle`, `promote`,
+  `set_label` and `set_dirty` move onto it unchanged, and
+  `Workspace::apply` writes back the `UiEvent::Workspace` intents its
+  routed strip reports (an `Activated` intent never promotes; a click on
+  the preview tab reports `Promoted` separately). A host binds
+  `Ctrl+Tab`-style cycling app-wide with `Workspace::cycle_delta` +
+  `Workspace::cycle`.
+- The tree-family legacy paint path is removed (#2957): the `Backend` methods
+  `draw_tree`, `draw_tree_with_state`, `tree_layout`, `tree_vscrollbar`,
+  `tree_paints_own_scrollbar`, `tree_scroll_row_height`, `draw_tree_table`,
+  `tree_table_layout`, `draw_settings_chrome` and `draw_solid_fill`; the
+  per-backend `tui`/`gtk`/`macos`/`win` `tree.rs` rasteriser files and
+  `tui/solid_fill.rs` (with their `tui::draw_tree`, `tui::draw_tree_table`,
+  `tui::draw_solid_fill`, `gtk::draw_tree`, `macos::draw_tree`,
+  `win::draw_tree` and `*_tree_layout` re-exports); `Surface::Tree`,
+  `FrameZone::Tree` and `ScreenLayout::tree_frame` (a captured
+  `OwnedContent::Tree` now maps to `FrameZone::Widget`); `compose::
+  TreeController`, `TreeControllerEvent`, `TreeNavKey`,
+  `classify_tree_nav_key` and `TreeHoverTracker`. Paint a `TreeView` or
+  `TreeTable` with `DrawsPrimitives::draw_dyn`/`draw_primitive`, read its
+  geometry with `layout_primitive`, drive it through its `Interactive`
+  (or `behaviour::nav::TreeNavCore` for bare path arithmetic), and paint a
+  plain colour block with a `Canvas` `DrawOp::Rect`. The settings chrome
+  paints through `compose::sidebar_panel_body::paint_settings_chrome`/
+  `paint_settings_chrome_cells`. `layout_metrics::tree_layout`/
+  `tree_layout_measured` are renamed `pixel_tree_layout`/
+  `pixel_tree_layout_measured`.
+- `compose::ChatController`, `ChatControllerAction` and the deprecated
+  `ChatControllerEvent` are removed, and `compose::chat_controller` is
+  renamed `compose::chat` (#2957). Own a `Chat` descriptor instead: paint
+  it with `Surface::Widget`/`draw_dyn`, register it in
+  `AppLogic::frame_tree` (the runtime keeps its `ChatState`), and apply
+  every `UiEvent::Chat` with `Chat::apply`. `Chat::clear_input`,
+  `Chat::toggle_turn_collapsed` and `Chat::set_turn_summary` replace the
+  controller's helpers.
+- `compose::DualModePaletteController` and the deprecated
+  `DualModePaletteEvent` are removed (#2957). Own a `DualModePalette`,
+  route it through `AppLogic::frame_tree`, and store each
+  `UiEvent::DualModePalette` with `DualModePalette::apply`
+  (`set_items`, `with_mode` and `with_vim_keys` cover the controller's
+  setters).
+- `MessageDialogController`, `MessageDialogEvent`, `FormDialogController`
+  and `FormDialogEvent` are removed (#2957). Own a `MessageDialog` or
+  `FormDialog` and its `*State`: on the runtime's routing engine push it
+  as a `Surface::Widget` over the viewport and register it in
+  `AppLogic::frame_tree`; a host that reads raw `UiEvent`s paints it with
+  `draw_dyn` over `backend.viewport().rect()` (`FormDialog::painted(&state)`
+  for the form dialog) and resolves each event with `handle_event(&mut
+  state, &event, backend)`. The binding-core interaction engine's
+  `open_form_dialog` takes a `FormDialog`, and `form_dialog_mut` returns
+  one.
+- `compose::MenuSystem` and its `MenuEvent` are removed (#2957). Own an
+  `AppMenu` (`AppMenu::new(id, menus)`) and an `AppMenuState`: a host on
+  the runtime's routing engine registers it in `AppLogic::frame_tree`
+  and applies each `UiEvent::AppMenu` with `AppMenu::apply`; a host that
+  reads raw `UiEvent`s calls `AppMenu::render(backend, bar_rect)` and
+  `AppMenu::handle_ui_event(&mut state, &event, backend, bar_rect)`,
+  which applies every view change itself and answers
+  `Handled::Event(AppMenuEvent::Activated(id))` for an activation,
+  `Handled::Event(AppMenuEvent::Changed(_))`/`Consumed` for a redraw and
+  `Ignored` for an event that is not the menu's. `set_menus`, `dismiss`
+  (close and leave the modal stack) and the public `typeahead` field
+  replace the wrapper's `set_menus`, `close` and `set_typeahead`;
+  `gtk::MenuOverlay::connect` takes the menu and its state as two shared
+  cells.
+- The `AppShell` and `BottomPanelController` owners are removed (#2958),
+  along with `BottomPanelLayout`. Use the `ShellView` and `BottomPanel`
+  descriptors directly. `ShellView` now carries every `AppShell` builder,
+  accessor and mutator (`with_status_bar`, `show_panel`,
+  `toggle_sidebar`, `add_panel`, `activity_select_next`, ...). Its
+  gesture state is a `ShellViewState` the host keeps beside it:
+  `AppShell::render(backend, area)` becomes
+  `ShellView::render(&state, backend, area)`,
+  `AppShell::handle(event, backend, area)` becomes
+  `ShellView::handle_event(&mut state, event, backend, area)`,
+  `AppShell::layout(area, line_height)` becomes
+  `ShellView::shell_layout(area, line_height)`, and
+  `AppShell::bottom_band_bounds()` becomes
+  `ShellView::bottom_band_bounds(area, line_height, style)` /
+  `bottom_band_bounds_for(backend, area)`. A plain
+  `draw_dyn(area, &shell, &())` also paints the shell and publishes its
+  `app-shell:*` chrome zones. `AppShell::hovered_activity_idx` is
+  `ShellViewState::activity.hovered_idx`, and `ShellContext` exposes it
+  as `hovered_activity_idx()`. A bottom panel is now a `BottomPanel`
+  (`BottomPanel::from_config`) with a `BottomPanelState`:
+  `BottomPanel::click(&mut state, &layout, position)` resolves a click
+  against the `BottomPanelPrimitiveLayout` that `draw_dyn` returns, and
+  `BottomPanel::apply` applies what it reports. `close_tab`,
+  `activate_tab` and `toggle_maximised` move onto `BottomPanel`.
+- `primitives::layout_metrics::pixel_minimap_layout_scaled` (#2963); use
+  `Minimap::pixel_layout`.
+- `Editor`, `Minimap` and `Image` paint only through the widget contract
+  (#2965). Breaking: `Backend::draw_editor`, `set_editor_v_scrollbar_width`,
+  `editor_v_scrollbar_width`, `set_editor_right_reserve_w`,
+  `editor_right_reserve_w`, `editor_layout`, `editor_col_at_x`,
+  `draw_minimap`, `minimap_layout`, `minimap_scale`, `set_minimap_scale`,
+  `minimap_sizing`, `set_minimap_sizing` and `draw_image` are removed, along
+  with `EditorPaintResult`, `MinimapPaintResult`, `Surface::Editor`,
+  `Surface::Minimap`, `Surface::Image`, `FrameZone::Editor`,
+  `FrameZone::Minimap`, `FrameZone::Image` and the per-backend
+  editor/minimap/image rasteriser modules and their re-exports
+  (`tui::draw_editor[_with_reserve]`, `tui::EditorPaintResult`,
+  `tui::draw_minimap[_with_scale|_with_sizing]`,
+  `tui::tui_minimap_layout[_with_sizing]`, `tui::COLS_PER_CELL`,
+  `tui::LINES_PER_ROW`, `tui::draw_image`, `gtk::draw_editor`,
+  `gtk::editor_col_at_x`, `gtk::draw_minimap`, `gtk::gtk_minimap_layout`,
+  `gtk::draw_image`, `macos::editor`, `macos::minimap`, `macos::image`,
+  `macos::draw_editor`, `macos::mac_minimap_layout`, `win::draw_editor`,
+  `win::draw_minimap`, `win::win_minimap_layout`, `win::draw_image`). Paint
+  with `DrawsPrimitives::draw_primitive`/`draw_dyn` (or push
+  `Surface::Widget`) and read geometry with
+  `DrawsPrimitives::layout_primitive`. The editor's scrollbar width and
+  right reserve ride on `Editor::paint_options`, the minimap's scale and
+  sizing on `Minimap::scale`/`Minimap::sizing`, and a bar or underline
+  caret reaches the terminal through `CellSurface::set_cursor`. Click
+  columns resolve monospace (`EditorLayout::col_at_x`). A captured editor,
+  minimap or image reports `FrameZone::Widget`; a minimap is no longer a
+  `ScreenLayout` tab stop (its widget contract takes no keyboard focus).
+- `ColumnWidth::Fixed` (#3039). Use `ColumnWidth::Native` for a width in
+  each backend's own unit, or `FixedCells`/`FixedPx`.
+- `layout_metrics::pixel_chart_layout` is removed (#2967); call
+  `Chart::layout_in(rect, char_width, line_height)`, the one pixel chart
+  layout entry point every backend uses.
+- `TextFieldAction::Copied`, `CommandLineAction::Copied` and
+  `TextInputAction::Copied`: a copy now reaches the host as
+  `UiEvent::TextCopied` emitted directly, the channel the `Palette` query
+  already used.
+- `TextFieldState`, `CommandLineState` and `PaletteState` are now aliases
+  of `behaviour::text_edit::FlatEditState` (which adds a `dragging` flag),
+  and `TextInputState` of `behaviour::text_edit::LinesEditState`.
+- The group-F legacy paint path is removed (#2975): the `Backend` methods
+  `draw_multi_section_view`, `msv_layout`, `msv_metrics`, `draw_chart`,
+  `chart_layout`, `draw_canvas`, `canvas_layout`, `draw_split`,
+  `split_layout`, `draw_split_tree`, `split_tree_layout`, `draw_board`,
+  `board_layout`, `draw_pipeline_view`, `pipeline_view_layout`,
+  `draw_diff_view`, `diff_view_layout`, `draw_message_list`,
+  `draw_data_table`, `draw_data_table_with_state`,
+  `draw_data_table_with_glyphs` and `data_table_layout`; the per-backend
+  `tui`/`gtk`/`macos`/`win` wrapper files for those widgets (with their
+  `tui::draw_*`/`tui_*_layout`, `gtk_*_layout`, `mac_*_layout`,
+  `win_*_layout`, `gtk::scroll_view` and `win::scroll_view` re-exports);
+  and the `Surface`/`FrameZone` variants `MultiSectionView`, `Split`,
+  `SplitTree`, `DataTable`, `Chart`, `Canvas`, `Board`, `DiffView`,
+  `MessageList` and `PipelineView` (a captured `OwnedContent` of each now
+  maps to `FrameZone::Widget`). Paint these widgets with
+  `DrawsPrimitives::draw_dyn`/`draw_primitive`, read their geometry with
+  `layout_primitive`, and push them as `Surface::Widget`. A chart's hover
+  and crosshair are the descriptor's `hovered_point`/`crosshair_x`; a data
+  table's hovered row, stripe and pixel scroll are a `DataTablePaintState`
+  passed to `draw_dyn`, and its sort glyphs are `DataTable::glyphs`.
+  `ScrollView`'s painters are `primitives::scroll_view::{paint_clipped,
+  draw_scrollbar_for}`.
+- `SidebarSystem::set_backend_info` drops its unused `MsvLayoutMetrics`
+  argument.
+- `Backend::draw_find_replace`, the `tui::draw_find_replace` rasteriser
+  and the `Surface::FindReplace`/`FrameZone::FindReplace` variants are
+  removed (#2975); a captured `OwnedContent::FindReplace` maps to
+  `FrameZone::Widget`. Paint a `FindReplacePanel` with
+  `DrawsPrimitives::draw_dyn` in the box
+  `FindReplacePanel::anchored_rect` places, and push it as
+  `Surface::Widget`.
+- `quadraui::flex` (`FlexLayout`, `pack_1d` and the re-exported `taffy`
+  styles), the `layout` Cargo feature and the `taffy` dependency (#2976).
+  `ShellView`, `Form` and `Toolbar` pack their items with the same
+  arithmetic they used without the feature, so their geometry is
+  unchanged. Use `quadraui::layout::stack` (stacked rows/columns) or
+  `quadraui::layout::resolve_grid_tracks` (2D grids) instead.
+- From `quadraui-binding-core` (#2977): the `extra_paint` module (its
+  generic-kind table and runtime registration live on as `widget_kinds`:
+  `WIDGET_KINDS`, `widget_leaf_kinds`, `register_widget_kind`,
+  `register_widget_kind_with_schema`), the `ExtraPaint` trait,
+  `extra_as`, `EXTRA_PRIMITIVE_KINDS`, `decode_extra_primitive` and the
+  `extra_primitives!` table, `LeafDescriptor::Extra`,
+  `PaintedHit::Extra`, `HitDetail::ExtraBody` (the `"extra_body"` hit
+  detail) and the `extra` field of `RenderFrame` and `RenderRefs`. Every
+  widget leaf decodes to `LeafDescriptor::Widget` through
+  `quadraui::decode_widget`.
+- `TabBar::handle_focus_key` (#2977, BARS-C6). `TabBar`'s own
+  `Interactive::handle` is the one tab-bar keyboard model; a host driving
+  a `TabBar` outside the runtime routes keys through
+  `quadraui::drive_ui_event` with a `TabBarState`.
+- From `quadraui-binding-core` (#2977): `PaintedHit::TabBar`, the
+  `HitDetail::{TabBarTab, TabBarTabClose, TabBarScrollLeft,
+  TabBarScrollRight, TabBarRightSegment}` hit details and
+  `tab_bar_for_right_segment`. A tab bar (the `"tab_bar"` slot and leaf,
+  and a `"tabs"` node's strip) is painted and routed as a generic widget,
+  through `TabBar`'s own `Interactive` impl.
+- From `quadraui-binding-core` (#2977): the fixed leaf slots
+  `LeafDescriptor::{TextDisplay, List, Tree, DataTable, TabBar}`,
+  `LEAF_KIND_KEYS`, `LayoutLeaf::scroll_px`, `RenderRefs`, `RenderFrame`'s
+  and `BindingHost`'s fixed fields (`text_display`, `list`, `tree`,
+  `data_table`, `tab_bar`, `*_scroll_px`), `BindingHost::render_refs`,
+  `slot_occupied`, `is_known_slot`, `clear_slot` and `SLOT_*`,
+  `PaintedHit::{Tree, List, DataTable, TextDisplay}` and their per-kind
+  `HitDetail` variants, `LoadedRows`, `loaded_row_path`,
+  `windowed_leaf_extent`, `{tree,list,data_table}_rows_and_viewport`,
+  `tree_total_rows_and_viewport`, the `semantic` module
+  (`semantic_event_for_hit`, `focus_scoped_key_event`,
+  `key_to_focus_string`; `DragGestureWireEvent` moves to `drag`),
+  `ScrollbarDrag`, `DataTableColumnDrag`, `tree_row_path`,
+  `tree_scroll_state`, `text_display_scroll_state`, every
+  `apply_*_nav_key`/`resolve_*_cursor`/`resolve_tab_bar_active`/
+  `apply_tab_activated`/`apply_tab_closed`/`apply_tree_toggle_expand`/
+  `resolve_tree_expansion`/`stored_cursor_scroll_offset` helper,
+  `resolve_render_refs`, `resolve_layout_node_windowed`,
+  `paint_layout_windowed`, `paint_leaf_windowed`, `draw_tree_with_scrollbar*`,
+  `WindowedTreeExtent`, `{tree,list,data_table}_viewport_rows`,
+  `items_window_from_value`, `scroll_px_from_value`,
+  `rows_requested_for_window`, `RowsRequestedEvent`, the binding-core
+  `ItemsWindow` re-export, `DecodeDiagnostics::items_windows`,
+  `EventSink::dispatch_rows_requested` and the py/node implementations of
+  it. Their behaviour lives in the core widgets.
+- The imperative tree-table answers (#2978, 0.12 rec 14): lazily loaded
+  children and a host sort order are `"tree_table_controller"` descriptor
+  content now, so `quadraui-binding-core` drops
+  `InteractionEngine::{sync_tree_tables, set_tree_table_children,
+  set_tree_table_sort_override}`, `EventSink::dispatch_tree_table_controller`,
+  `TreeTableControllerWireEvent` (now `quadraui::TreeTableModelEvent`,
+  delivered through `EventSink::dispatch`), `TreeTableControllerDescriptor`,
+  `TreeTableControllerNode`, `tree_table_controller_nodes_from_wire` and
+  `DeferredAction::{SetTreeTableChildren, SetTreeTableSortOverride}`;
+  `quadraui-py` drops `QuiApp`/`QuiAppActions.set_tree_table_children`/
+  `set_tree_table_sort_override` and `quadraui-node` drops
+  `QuiApp.setTreeTableChildren`/`setTreeTableSortOverride`. See each
+  binding's `CHANGELOG.md` for the migration.
+- From `quadraui-binding-core` (#2978): the `widget_state` module and
+  its `WidgetState` store (replaced by `quadraui::WidgetStateStore`),
+  `ScriptedExtra`, `ExtraPaint::as_scripted`, `scripted_region_click`,
+  `scripted_key_press`, `HitDetail::CanvasRegion`, and the unused
+  `button`/`point` parameters of `semantic_event_for_hit`.
+- `DualModePalette::sync_caret` (#2978): the palette already paints its
+  caret from its own `DualModePaletteState`, so a host that keeps that
+  state itself lends it to `quadraui::with_widget_states` for the paint
+  instead of writing the caret back into the descriptor.
+- The binding-core engine's per-kind widget state (#2978): the host-side
+  tree, list and table cursors, the tab bar's active-tab store and the
+  tree expansion store, with the engine's nav-key, wheel, scrollbar and
+  column-divider handling for those kinds. The core widgets keep that state
+  in their own `Interactive::State`; the removed API is listed under #2977.
+- `FormController`, `FormControllerAction` and the deprecated
+  `FormControllerEvent` (#2978, 0.12 rec 20). Host a form as a
+  `Surface::Widget` on the routing engine, or, from raw events, through
+  `ScrolledForm::draw`/`ScrolledForm::handle_event` with a `FormState` the
+  host keeps. `set_rules`/`set_visibility` become the host's own
+  `validation::validate`, `validation::mark_required` and
+  `visibility::apply_visibility` calls on the form it builds;
+  `set_has_focus` becomes forwarding keys only while the form's panel is
+  active; `field_rect` is `ScrolledFormLayout::field_rect`; `scroll_offset`
+  is `FormState::live_scroll_offset`. The backend-free
+  `handle_cached_event` layout, which measured TUI glyphs at 0.6 cells, has
+  no replacement: a form is laid out by the backend that paints it.
+- `quadraui-binding-core`'s hand-written wire schema (#2979):
+  `wire_schema.rs` with `schema()`, `TyJson`/`FieldJson`/`DefJson` and
+  its `coverage` field-name guards. `WIRE_VERSION` moved to the crate
+  root (`quadraui_binding_core::WIRE_VERSION`).
+- `CellSurface::ratatui_buffer` is gone (#2980): every cell painter writes
+  through `CellSurface` verbs. Two verbs join the trait for decorating a
+  cell another painter already filled: `set_bg` (replace its background)
+  and `add_modifier` with the new `CellModifier` (reverse video, or an
+  underline that keeps or recolours the cell's underline colour).
+- The `quadraui::tui` cell rasterisers take `&mut dyn CellSurface` instead
+  of a ratatui `Buffer`: `draw_focus_ring` (which now takes a
+  `quadraui::Rect`), the `Toolbar` painters in
+  `primitives::toolbar::cell_paint`, `primitives::form::cell_paint::draw_form`
+  and `primitives::tab_bar::cell_paint::paint`. Wrap a bare buffer in
+  `quadraui::tui::BufferCellSurface`.
+- `Backend` holds platform services only (#2981): exactly 66 methods, none
+  of them a widget's `draw_*` or `*_layout`. `Backend::scrollbar_reserve` is
+  gone (it returned 8.0 on GTK and 0 elsewhere). A host that reserved
+  toolkit overlay-scrollbar room for its own content keeps its own
+  constant; a host whose own scrollbar gutter is already wider than 8 px
+  drops the `.max(backend.scrollbar_reserve())` term with no pixel change.
+- `frame::Surface` has exactly two variants (#2981): `Widget`, and the new
+  `Opaque { rect }`, a rect with a z-order slot and an empty hit zone but no
+  paint.
+- `FrameZone::TabBar` is gone (#2981); a tab bar's zone is
+  `FrameZone::Widget`.
+- `OwnedContent::List` and `OwnedContent::FindReplace` are gone (#2981). A
+  captured `ListView` is `OwnedContent::ListWidget`; a captured
+  `FindReplacePanel` is `OwnedContent::Opaque`, which the accessibility tree
+  still names from the panel's own `a11y_info` ("Find and replace") and
+  which hit-tests as `FrameZone::Empty` in a replayed frame.
+- `src/{tui,gtk,macos,win}/` hold platform modules only (#2981). The TUI
+  braille dot packing moves from `tui::braille` to
+  `cell_surface::braille`.
+- **Breaking:** `Surface::TabBar` is removed (#2985) — push a tab bar as
+  `Surface::Widget { rect, widget: Box::new(tab_bar) }` instead, which
+  paints through `DrawsPrimitives::draw_dyn` and routes clicks/keys
+  through `TabBar`'s own `Interactive` impl via
+  `ScreenLayout::into_frame_tree`. The variant's `hovered_close` field has
+  no replacement: `Primitive::paint` takes no paint-time state, so a
+  hovered close glyph is not expressible through the widget contract yet.
+  `OwnedContent::TabBar` is now the capture of a `TabBar` reached through
+  `Surface::Widget` (it maps to `FrameZone::Widget`, not
+  `FrameZone::TabBar`), replacing the separate `OwnedContent::TabBarWidget`
+  variant. `FrameZone::TabBar` still exists but is no longer produced by
+  any `ScreenLayout`/`OwnedFrame`.
+- **Breaking:** all 15 `Backend` tab-bar methods are removed (#2986) —
+  `draw_tab_bar`, `draw_tab_bar_with_state`, `draw_tab_bar_layout`,
+  `draw_tab_bar_layout_with_state`, `draw_tab_bar_icons`,
+  `draw_tab_bar_icons_layout`, `draw_tab_bar_with_chrome`,
+  `draw_tab_bar_with_chrome_layout`, `draw_tab_bar_with_chrome_and_glyphs`,
+  `tab_bar_layout`, `tab_bar_layout_icons`, `tab_bar_layout_with_chrome`,
+  `resolve_tab_bar_layout`, `resolve_tab_bar_layout_icons` and
+  `resolve_tab_bar_layout_with_chrome`. Paint a tab strip by pushing the
+  `TabBar` descriptor through `DrawsPrimitives::draw_dyn` /
+  `draw_primitive` (or `Surface::Widget`), read its geometry back off the
+  returned `TabBarPrimitiveLayout::layout`, and use
+  `DrawsPrimitives::layout_primitive` for the no-paint query. What the
+  removed methods took as sidecar arguments now lives on the descriptor:
+  `chrome` -> `TabBar::chrome`, `icons` -> `TabBar::icons`, `glyphs` ->
+  `TabBar::glyphs`. `backend::tab_bar_hits_from_layout` +
+  `backend::shift_tab_bar_hits` convert a resolved `TabBarLayout` into the
+  legacy `TabBarHits` shape for a caller that still reads
+  `slot_positions` / `close_bounds` / `correct_scroll_offset`.
+  `hovered_close_tab` / `hovered_tab` / `pressed_tab` have no replacement
+  on the widget contract: `Primitive::paint` takes no paint-time state, so
+  a hover or press tint is not expressible through `draw_dyn` yet.
+- **Breaking:** the four per-backend tab-bar rasteriser modules are
+  removed with them (#2986) — `quadraui::tui::{draw_tab_bar,
+  draw_tab_bar_icons, draw_tab_bar_icons_with_chrome,
+  draw_tab_bar_icons_with_chrome_and_glyphs, draw_tab_bar_with_chrome,
+  tui_tab_bar_layout}`, `quadraui::gtk::{draw_tab_bar, draw_tab_bar_icons,
+  draw_tab_bar_icons_with_chrome,
+  draw_tab_bar_icons_with_chrome_and_glyphs, draw_tab_bar_with_chrome,
+  draw_tab_bar_with_chrome_and_glyphs}`, `quadraui::macos::tab_bar` (and
+  its `draw_tab_bar` / `mac_tab_bar_pixel_layout` re-exports), and
+  `quadraui::win::{draw_tab_bar, draw_tab_bar_icons,
+  draw_tab_bar_layout, draw_tab_bar_icons_layout, win_tab_bar_layout,
+  win_tab_bar_layout_icons, win_tab_bar_native_layout,
+  win_tab_bar_native_layout_icons}`. Windows no longer carries its own
+  DirectWrite `pixel_layout` or Direct2D paint loop: it measures through
+  `layout_metrics::pixel_tab_bar_layout_fitting_boundary` and paints
+  through `primitives::tab_bar::native_surface_paint`, the same shared
+  layout and painter GTK and macOS already used, so the Win strip picks up
+  the rounded active-tab chip, the 1 px chip-edge accent, the alpha-blended
+  close-hover backdrop, italic preview labels and `TabFrame::Brackets`
+  framing it previously painted differently or not at all.
+- `quadraui::tui::tab_bar`, `quadraui::gtk::tab_bar`,
+  `quadraui::macos::tab_bar` and `quadraui::win::tab_bar` no longer exist
+  as modules; `primitives::tab_bar::cell_paint::paint` and
+  `primitives::tab_bar::native_surface_paint::paint` are the only tab-bar
+  painters left (#2986).
+- `primitives::tab_bar::tab_part_center(bar, part)` drops its third
+  `legacy: Option<(Rect, &TabBarLayout)>` parameter (#2986): with no
+  per-backend rasteriser left to fill a layout cache, it resolves against
+  the painted-layout record alone.
+- `Backend::draw_switch`/`Backend::switch_layout` and the per-backend
+  `tui`/`macos`/`win` `switch` rasteriser modules are removed (#3006): `Switch`
+  already paints and lays out through the widget contract (`Primitive` +
+  `Interactive`, #3005), so every caller — `tui/form.rs`'s inline body,
+  `examples/common/controls.rs`, the three `*_controls.rs` example runners and
+  the four `*_standalone_controls_driver.rs`/`conformance/c0.rs` test suites —
+  now calls `DrawsPrimitives::draw_primitive`/`layout_primitive` instead of a
+  `Backend` method. `quadraui-binding-core` drops `Switch`'s `ExtraPaint` impl
+  and its hand-written click/key dispatch arms in favor of the same generic
+  `WIDGET_KINDS`/`PaintedHit::Widget` seam `IconGrid`/`CellGrid` already use;
+  a `Switch` click or Enter/Space key now emits `UiEvent::SwitchToggled`
+  instead of `UiEvent::Form(.., FormEvent::ToggleChanged)`. Neither removed
+  `Backend` method had a caller in any published consumer.
+- `Backend::draw_radio_group`/`Backend::radio_group_layout` and the
+  per-backend `tui`/`macos`/`win` `radio_group` rasteriser modules are
+  removed (#3007): `RadioGroup` already paints and lays out through the
+  widget contract (`Primitive` + `Interactive`, #3005), so every caller —
+  `tui/form.rs`'s embedded-field body, `examples/common/controls.rs`, the
+  three `*_controls.rs` example runners and the `*_standalone_controls_driver.rs`
+  test suites — now calls `DrawsPrimitives::draw_primitive`/`layout_primitive`
+  instead of a `Backend` method; `conformance/c0.rs`'s two radio-group C0 cases
+  are deleted outright. `quadraui-binding-core` drops `RadioGroup`'s
+  `ExtraPaint` impl and its hand-written `radio_group_key_event` dispatch
+  arm in favor of the same generic `WIDGET_KINDS`/`PaintedHit::Widget` seam
+  `IconGrid`/`CellGrid`/`Switch` already use; an arrow-key move now emits
+  `UiEvent::RadioGroupSelectionChanged` instead of
+  `UiEvent::Form(.., FormEvent::SegmentedControlChanged)`, and a standalone
+  `RadioGroup` click now resolves straight to the clicked option (it
+  previously only focused the whole group, with no per-option hit test
+  available at that layer). Neither removed `Backend` method had a caller
+  in any published consumer.
+- `Backend::draw_button`/`Backend::draw_button_with_state`/`Backend::button_layout`
+  and the per-backend `tui`/`macos`/`win` `button` rasteriser wrapper files are
+  removed (#3008): `Button` already paints and lays out through the widget
+  contract (`Primitive` + `Interactive`, #3005), so every caller —
+  `frame.rs`'s `OwnedContent::Button` arm, `primitives/dialog.rs`'s button-row
+  rendering, `examples/common/{controls,grid}.rs`, the three
+  `*_controls.rs` example runners, `quadraui-binding-core`'s band/leaf
+  painters, and the `tui_focused_button_label.rs`, `macos_menu_reaction.rs`,
+  `conformance/c0.rs` and `*_standalone_controls_driver.rs` test suites — now
+  calls `DrawsPrimitives::draw_primitive`/`draw_dyn`/`layout_primitive`
+  instead of a `Backend` method. `examples/common/controls.rs`'s
+  hover/pressed tint demo keeps working, now reading back `Button::hovered`/
+  `Button::pressed` (see the matching `added` fragment) instead of calling
+  `Backend::draw_button_with_state`. Neither removed `Backend` method had a
+  caller in any published consumer.
+- `quadraui_binding_core::layout::LeafDescriptor::Button`,
+  `quadraui_binding_core::hit::PaintedHit::Button`,
+  `quadraui_binding_core::hit::HitDetail::ButtonBody`, and the fixed `button`
+  field on `RenderFrame`/`RenderRefs`/`BindingHost` are removed (#3009):
+  `Button` already decodes through the generic
+  `crate::extra_paint::WIDGET_KINDS` seam (`LeafDescriptor::Widget`,
+  `PaintedHit::Widget`, `HitDetail::WidgetBody`) `IconGrid`/`CellGrid`/
+  `Switch`/`RadioGroup` already use, so the dedicated fixed-slot machinery
+  is now dead weight. `BindingHost` carries its `"button"` slot as an entry
+  in the new `BindingHost::widgets` map instead of a typed field (`SLOT_BUTTON`
+  is unchanged, still `0`, for ABI compatibility with `quadraui-ffi`'s
+  `qui_button_insert`/`QUI_SLOT_BUTTON`). A `Button` click or Enter/Space key
+  now emits `UiEvent::ButtonActivated` through the generic dyn-widget
+  dispatch instead of `UiEvent::Form(.., FormEvent::ButtonClicked)` via the
+  removed `crate::semantic::button_clicked_event`. The wire shape is
+  unaffected for a binding author: a `"button"` key still decodes the exact
+  same `ButtonDescriptor` in both the `LayoutLeafNode` and `RenderFrameDict`
+  shapes (`wire.pyi`/`wire.d.ts`/`docs/bindings-wire-format.md` regenerated).
+  A handler reading the raw event stream sees that activation where it used
+  to see a hit-tested `MouseDown` plus a `Form`-wrapped twin, and the
+  `quadraui-py`/`quadraui-node` app layers dispatch `Button`'s
+  `on_click`/`onClick` from it. None of the removed Rust types had a caller
+  in any published consumer. The flat-slot paint order moves too: a
+  `"button"` slot used to paint first among the fixed bands and now paints
+  last, after every other fixed slot and `EXTRA_PRIMITIVE_KINDS` entry — a
+  host filling `qui_button_insert` plus another slot sees a different
+  on-screen stacking order.
+- `Button::hovered`/`pressed`, `Switch::hovered`/`pressed`,
+  `RadioOption::hovered`/`pressed` and `ActivityBar::hovered`, with the
+  matching binding wire-descriptor keys (#3024): hover and press reach
+  these widgets' painters through `PaintEnv`. Pass an `InteractionState`
+  as the `draw_dyn` state to pin them, or `&()` for the ambient pointer
+  state. Binding-core's `InteractionEngine::chrome_interaction`,
+  `hit::chrome_hover_hit` and the `interaction` parameter of
+  `ExtraPaint::paint_chrome`/`draw_bands` are removed with them; the
+  engine feeds the ambient state instead.
+- `ComboBox::layout`, `ComboBox::click`, `ComboBoxLayout` and `ComboBoxHit`
+  (#3028). The dropdown is the box's own popup now, so a host no longer
+  lays it out or hit-tests it; a host that routes clicks itself commits a
+  row with the new `ComboBox::pick(index)`. `ComboBoxPrimitiveLayout`'s
+  `layout` field is replaced by `field` and `dropdown_rows`.
+- The last per-widget `Backend` methods are gone (#3029): `draw_list`,
+  `draw_list_with_state`, `list_layout`, `list_vscrollbar`,
+  `list_hscrollbar`, `list_char_width`, `draw_progress`,
+  `progress_layout`, `draw_spinner`, `spinner_layout` and
+  `draw_scrollbar`. Paint `ListView`, `ProgressBar`, `Spinner` and
+  `Scrollbar` with `draw_dyn` (a `ListPaintState` or any `PaintState`
+  carries `scroll_px`, striping and the focus-visible ring) and read
+  geometry from `layout_primitive` — `ListViewPrimitiveLayout` reports
+  `vscrollbar` and `hscrollbar`. On GTK, macOS and Windows a `ListView`
+  painted through `draw_dyn` tints the row under the runtime's pointer as
+  hovered or pressed, the same pointer feedback every other contract
+  widget paints; `draw_list` painted no hover. The tint follows the
+  runtime's `InteractionState`, so a list the pointer is not on paints
+  exactly as before. A `Scrollbar` that must appear in the
+  frame inventory registers its own zone (`Backend::register_zone`).
+- `Surface::{List, Progress, Spinner, Scrollbar}` and
+  `FrameZone::{List, Progress, Spinner, Scrollbar}` are gone (#3029): push
+  the widget as a `Surface::Widget`. Captured `OwnedContent::{Progress,
+  Spinner, Scrollbar}` stay and hit-test as `FrameZone::Widget`.
+  A cancellable `ProgressBar` no longer gets a tab stop of its own.
+- The per-backend widget painters are gone (#3029): `quadraui::tui::{draw_list,
+  draw_list_with_state, draw_list_with_scroll_px, tui_list_layout,
+  tui_list_layout_with_scroll_px, draw_progress, tui_progress_layout,
+  draw_spinner, tui_spinner_layout, draw_scrollbar}`, the `quadraui::gtk`,
+  `quadraui::macos` and `quadraui::win` `draw_*`/`*_layout` free
+  functions for lists, progress bars, spinners, completions, dialogs,
+  tooltips, toasts, text inputs, text displays, rich-text popups and the
+  command line, and `quadraui::gtk::MenuOverlay`.
+- `compose::ListHoverTracker` is gone (#3029): the runtime reports the
+  hovered list row as a sub-part of the list's own id.
+- `ContextMenu::move_selection(cur, ±1)` is gone (#3029); use
+  `ContextMenu::navigate(cur, NavKey::Down | NavKey::Up, page).unwrap_or(cur)`,
+  which also skips separators and disabled items and wraps at both ends. `PathPickerState::push_char`/`pop_char`
+  are gone; set the query with `PathPickerState::set_query`.
+- `layout_metrics::list_layout` is gone (#3029); use
+  `ListView::resolve_layout`.
+- `GtkBackend::editor_pango_layout` (#3030). Measure editor text outside
+  a frame with `EditorLayout::col_at_x`/`x_at_col` over
+  `backend.paint_surface()`, which shapes exactly as the painter does.
+- `FilePickerController`, `FolderPickerController` and their deprecated
+  `FilePickerEvent`/`FolderPickerEvent` are gone (#3047, #2957). Host the
+  picker widget itself: `FilePicker`/`FolderPicker` are now aliases of one
+  generic `PathPicker<K: PickerKind>` (`FileKind`/`FolderKind`). Paint it
+  with `draw_dyn` or a `Surface::Widget`; on the routing engine its
+  actions arrive as `UiEvent::PathPicker`, and a host reading raw events
+  calls `PathPicker::handle_event` and hands each browsing change to
+  `PathPicker::apply`. `FilePickerState`/`FolderPickerState` are replaced
+  by `PathPickerEditState`.
+
+### Fixed
+- A macOS app (native AppKit or GTK) launched from a process detached from
+  the current GUI login session — most commonly a `tmux` server that
+  outlives a logout/login — now prints one actionable stderr hint when
+  AppKit never actually activates the window (#1333): no Dock icon, keys
+  landing in the launching terminal instead of the app, and until now
+  nothing printed anywhere to say why. `macos::run`'s `QuadraAppDelegate`
+  and `gtk::run`'s post-launch check both sample `NSApp.isActive()`/
+  `keyWindow()` once, ~1.5s after launch, through the new pure
+  `macos_session_hint::activation_hint` decision function, and name `tmux`
+  specifically when `$TMUX` is set. The activation sequence itself is
+  unchanged; this only diagnoses the failure. Opt out with
+  `QUADRAUI_NO_SESSION_HINT=1` (set by this crate's own headless lanes).
+- GTK: the `quadraui` lib test binary could intermittently crash with
+  `SIGSEGV` mid-run on `gtk (build, test, clippy)` CI (#2303, follow-up to
+  #2284/#2296). A dozen `GtkBackend` measurement methods
+  (`editor_pango_layout`, `create_stable_pango_layout`,
+  `chrome_measure_layout`, `measure_text`, `status_bar_layout`,
+  `tab_bar_layout_icons`/`resolve_tab_bar_layout_icons`,
+  `tab_bar_layout_with_chrome`/`resolve_tab_bar_layout_with_chrome`,
+  `menu_bar_layout`, `toolbar_layout`/`toolbar_layout_with_overflow`,
+  `sidebar_panel_layout`) can run outside `GtkBackend::enter_frame_scope`
+  (click-time hit-testing with no live frame) and touch the stored Pango
+  context directly without serialising against `TEST_RENDER_LOCK`, so two
+  such calls on different libtest threads could race Pango's
+  process-global font map. They now take the same re-entrant
+  `#[cfg(test)]` guard `enter_frame_scope` does.
+- `Form`'s `FieldKind::Button` and `FieldKind::Dropdown` now paint through
+  the shared `button` chrome / a stroked box instead of text runs (#2488):
+  a standalone `Button` field painted its caption as `<label>` bracket
+  glyphs with no fill, border or `Style::button_radius` corner, and a
+  `Dropdown` field painted its chosen option as bare text next to a
+  floating chevron with no box around either. Both now read as real
+  controls on every GUI pixel backend (GTK/macOS/Win); the TUI painter,
+  which has no fill/stroke affordance, is unaffected.
+- A single-line `TextInput`/`PasswordInput` — standalone or a `Form` row —
+  now sizes its box from `Style::control_height` (26px) instead of a
+  backend's own line-height measurement (#2489): a new
+  `text_input::TextInputMetrics::resolve` resolves the box height
+  straight from `Style`, and `Form`'s `FieldKind::TextInput`/
+  `PasswordInput` rows floor at `control_height + 4.0` so the stroked box
+  `native_surface_paint::paint_text_input_box` draws actually reaches
+  26px on every GUI pixel backend (GTK/macOS/Win); TUI (cell-quantised,
+  no sub-cell height to refine) is unaffected.
+- A bare `Dialog`'s button row now paints at `Style::control_height` on a
+  pixel backend instead of the raw chrome line height, matching
+  `MessageDialogController`'s OK/Cancel row (#2490): new
+  `Dialog::measure_generic_with_style` and
+  `Dialog::measure_generic_measured_with_style` helpers size
+  `DialogMeasure::button_row_height` from `Style::control_height`
+  whenever `line_height > 1.0` (TUI's `line_height == 1.0` char-grid
+  geometry is unchanged), and `quadraui-gallery`'s `DialogDemo` now
+  derives its button row the same way, so its macOS/GTK/Win capture
+  shows the same button height as the gallery's `MessageDialog` demo.
+  The button row's corner radius (`Style::button_radius`) was already
+  unaffected — `native_surface_paint::paint` resolves it via
+  `ButtonMetrics::resolve` regardless of row height.
+- `FindReplacePanel`'s shared `native_surface_paint::paint` now sizes every
+  input/toggle/nav/action box at `Style::control_height` (26px) instead of
+  the backend's raw chrome line height, and insets the popup's content from
+  its border by `Style::padding` (8px) instead of one ad hoc char
+  cell/line (#2491): the find/replace overlay's inputs and icon toggle
+  buttons on a GUI pixel backend (GTK/macOS/Win) now match the 26px
+  "standard single-line control" height `Button`/`TextInput` already
+  resolve from the same token, with their text/cursor/selection highlight
+  re-centered within the taller box. TUI (cell-quantised, no sub-cell
+  height to refine) is unaffected — `compute_hit_regions`'s char-cell
+  layout contract, which TUI shares, is unchanged. A new `FindReplaceMetrics::resolve`
+  exposes this geometry so `FindReplacePanel::hit_test` callers can feed it
+  the same `content_origin`/row pitch `paint` itself resolves, instead of
+  re-deriving (and drifting from) that arithmetic on their own.
+- `Palette` item rows (and the pinned create-action row) now pitch at the
+  `Style::row_height` list/tree token (22px) on a pixel backend instead of
+  the raw chrome line height, matching `List`/`TreeView`'s own row pitch
+  (#2492): `native_surface_paint::layout` floors each row at `22.0`, same
+  as `GtkBackend::resolved_row_height`'s rationale. The selected row's `▶`
+  text marker is also dropped — the selection highlight
+  (`Theme::selected_bg`) alone now conveys which row is selected, on
+  GTK/macOS/Win; TUI's own cell-grid palette renderer is unaffected.
+- `HelpOverlayController`'s `?`-triggered cheatsheet now renders as a
+  `Dialog`-backed card — padding, border, `Style::corner_radius` — in the
+  chrome/UI font on every backend, instead of a `SidebarPanel` +
+  `TextDisplay` composition that painted the body through the (often
+  monospace) editor font on GTK/macOS/Win (#2493). Registered actions now
+  render in a `DialogTable` ("Shortcut" | "Description") whose column
+  widths are auto-sized from each cell's real measured text width, so the
+  columns stay aligned under a proportional font instead of a
+  fixed-character-count `format!` pad that only lined up on a monospace
+  grid.
+- `MacBackend`'s `MultiSectionView` rasteriser no longer paints a redundant
+  8px scrollbar-shaped gutter column beside a `Tree` section's own 10px
+  overlay scrollbar (#2495): an overflowing `Tree` section's body already
+  paints its own vertical scrollbar via the shared tree painter, so the
+  MSV's own gutter column — previously painted unconditionally whenever
+  the section's content overflowed — now stays plain background whenever
+  the body already paints one of its own, leaving a single scrollbar
+  column instead of two adjacent shaded strips.
+- A `Form`'s `ToggleGroup`/`ButtonRow`/`SegmentedControl`/`Toolbar` field now
+  starts its control at the same shared `LabelPosition::Left` label column
+  every other field kind's control already starts near, instead of reserving
+  only its own (often much narrower) label's width (#2496): `FormFieldMeasure`
+  gains a `label_w` field and `FormLayout` gains a `left_label_width` field
+  and a `toolbar_field_rect` method, `Form::layout` widens an item-bearing
+  row's `items_start_x` to the shared column, and every embedded-`Toolbar`
+  rasteriser (`GtkBackend`/`MacBackend`'s `draw_form`, both
+  `MultiSectionView` form bodies) calls `toolbar_field_rect` for that same
+  column instead of re-measuring just the field's own label — so these rows
+  no longer crowd into the span a wider-labelled sibling row reserves for
+  its own label, and the painted toolbar always lines up with where clicks
+  are routed.
+- `Form`'s `FieldKind::Dropdown` ("Select") and `FieldKind::ComboBox` trailing
+  chevrons now paint the codicon `chevron-down` glyph on GTK/macOS/Win
+  instead of the plain Unicode `▾` text glyph (#2498), matching
+  `TreeView`/section-header chevrons' own codicon substitution; TUI's own
+  cell-grid `tui::form` renderer still paints the plain `▾`.
+- `SidebarSystem`'s active-section marker now paints the codicon
+  `chevron-right` glyph on a GUI backend instead of the plain Unicode `▶`
+  text glyph (#2498); TUI still paints the plain `▶`.
+- `AppShell`'s sidebar resize divider now paints as a 1px line (VS Code's
+  single-pixel resize affordance) instead of a solid 3-4px band (#2500):
+  `AppShellLayout::divider_bounds` stays the wider hit-testable drag band
+  (`compose::shell_layout`'s `snap(lh * 0.25).clamp(1, 4)`), and
+  `AppShell::render` now centres a 1px line inside it via the new
+  `compose::shell_layout::divider_paint_bounds` helper before filling it
+  with `theme.separator` — mirroring the hit-band-vs-paint-line split
+  `primitives::split`'s sash already uses. Drag-to-resize is unaffected;
+  it still hit-tests the full band.
+- GTK `Backend::request_frame_in` no longer panics ("default main context
+  already acquired by another thread") when the default `glib::MainContext`
+  is owned by a thread other than the caller's (#2524): it arms no timer in
+  that state instead of letting `glib::source::timeout_add_local_once`
+  abort. A test process that runs `gtk4::init()` from a harness-spawned
+  thread stays in that state permanently, which made every headless
+  `gtk::testing::GtkDriver` test whose app returns
+  `Reaction::RedrawAfter` panic on a host with a display.
+- `compose::MenuSystem::render` now installs a native macOS menu bar
+  (#2560) with each top-level item's real dropdown content instead of an
+  empty submenu: `MenuSystem::build_menu_bar` previously zeroed out
+  `MenuBarItem::submenu` on every call, so the per-frame repaint pass
+  that follows the initial paint overwrote `Backend::install_menu_bar`'s
+  correctly-populated `NSMenu` with one whose top-level items had no
+  dropdown at all, regardless of where the `menu_bar` descriptor sat in
+  the render tree. TUI/GTK's painted strip was unaffected (their dropdown
+  overlay never read this field), but `A11yPrimitive for MenuBar`'s
+  accessible children were silently empty too.
+- `TextDisplay` and `CommandLine` now report `FontRole::Editor` from
+  `Primitive::font_role`, the role `EditorClassPrimitive::ALL` already
+  listed them under (#2876): on the widget-contract paint path both were
+  falling back to the trait's chrome default, so their rows were measured
+  and painted in the host chrome font instead of the editor font. A
+  `TextDisplay`'s rows also lay out on `LayoutCtx::editor_line_height`
+  now, the same row pitch the editor-font surface it paints through
+  reports, so row hit-testing and the painted rows stay on one grid when
+  the two fonts differ in height.
+- `TextInput` measures its monospace caret grid with the advance of the
+  font it actually paints in, through `LayoutCtx::text_width` and its own
+  `Primitive::font_role`, rather than the ambient `LayoutCtx::char_width`
+  (#2876). `char_width` is the editor advance; an input painted in the
+  chrome font put its caret on the editor pitch, so the caret drifted
+  away from the glyphs beside it whenever the two fonts differed.
+- Widget-contract routing no longer discards the `Reaction` an
+  `EventHost::emit`ted event produced when the widget answers
+  `Handled::Ignored`. The event still bubbles to the remaining
+  `preprocess_event` steps and `app.handle` untouched, but the merged
+  reaction from those emitted events now rides back with it and is folded
+  into the final `Reaction`, so an `Exit` or a short `RedrawAfter`
+  deadline one of them asked for is no longer silently swallowed — by the
+  declining arm, or by a later interception step (Tab cycling, Ctrl-C,
+  paste, select-all) answering the bubbled event itself.
+- macOS: a native menu item's `Reaction` (e.g. `Reaction::Exit` from File >
+  Quit) is no longer silently discarded (#2931). Events queued from
+  non-responder sources — native menu and tray activations,
+  `Backend::waker` payloads, notification activations — are drained through
+  `QuadraView::dispatch_queued_events`, which routes each one into the same
+  `QuadraView::dispatch` path every responder event takes, so its
+  `Reaction` is applied (`Exit` → `[NSApp terminate:]`, `Redraw` →
+  `setNeedsDisplay`, `RedrawAfter` → a backend timer). The drain runs from
+  the wake callback the menu/tray action selectors invoke and from the
+  `idlePollTick:` backstop, mirroring GTK's `drain_and_tick`, instead of
+  from inside `drawRect:`. The `macos_native_menu` example gains a
+  File > Quit Demo item that exercises the `Exit` case.
+- `ListView` as a widget-contract (`Surface::Widget`) primitive: fixed a
+  first Ctrl/Cmd-click discarding the descriptor's own `selected_idx`
+  instead of growing its selection, `Enter`/`A11yAction::Click` activating
+  the app's stale echoed `selected_idx` instead of the keyboard cursor
+  after consecutive extending moves, controlled mode (an app-set
+  `selected_idx`) losing to a stale internal cursor, `j`/`k` navigating
+  even with Ctrl/Alt/Cmd held, and `Space` not activating the current row.
+  Double-click on any `Surface::Widget` now reaches `Interactive::handle`
+  as `PointerKind::DoubleClick` — `route_widget_event` had no arm for
+  `UiEvent::DoubleClick` at all, so it was dead on every widget-contract
+  primitive, not just `ListView`.
+- `a11y::route_action`'s tree `Expand`/`Collapse` now toggles a row only
+  when it moves the row the requested way, matching `TreeView`'s own
+  `Interactive` (#2957); before, either action flipped whatever state the
+  row was in.
+- `DataTableLayout::hit_test` resolves a click to the row painted under it
+  when the table is scrolled by a fraction of a row, and to the scrollbar
+  (not the row beside it) on the vertical scrollbar's track (#2966).
+- `DataTable`'s pixel `Primitive::layout` sizes `Content` columns with the
+  backend's own text measurer, so its column hit-test agrees with the
+  painted text; `Primitive::paint`/`paint_cells` paint the hover, scroll
+  and stripe state they are given (#2966).
+- Row icons on `ListView` and `Palette` rows paint in the icon's own
+  `Icon::color` (#3039).
+- The shared pixel chart painter draws the grid under the data instead of
+  over it, paints `Series::fill` as a translucent area under the line, and
+  paints the hover marker's solid centre over its halo instead of under it
+  (#2967). On TUI a `fill` series lights every braille dot down to the plot
+  floor. Win's `draw_chart` paints in the current theme rather than
+  `Theme::default()`.
+- Every editable text widget (`TextField`, `CommandLine`, the `Palette`
+  query, `TextInput`, `Form`'s text rows and the `CellGrid` cell editor)
+  now handles keys, text, presses, drags and focus through one shared
+  handler, `behaviour::text_edit::handle_flat_edit_event` /
+  `handle_lines_edit_event`. Fixes:
+  - a Ctrl/Cmd chord that is not a clipboard chord (Ctrl+Z, Cmd+S, …) no
+    longer types its letter into the field; it is left to the app's
+    accelerators (`EditIntent::from_key` returns `None`; Ctrl+Alt still
+    types, for AltGr);
+  - a press-and-drag over a `TextField` or `TextInput` now selects the
+    dragged-over text, as it already did on `CommandLine`;
+  - a `TextField`, `CommandLine`, `Palette` or `Form` painted as a
+    `Surface::Widget` now shows the caret and selection its own editing
+    moved, instead of the descriptor's stale ones;
+  - `Form` text rows and the `CellGrid` cell editor gain Ctrl/Cmd+A/C/X
+    (a `PasswordInput` row never copies its value out).
+- `TextDisplay`'s wheel scrolled the wrong way on the widget contract: a
+  negative `ScrollDelta::y` (a notch toward later lines, the sign every
+  other scroller reads through `wheel_row_delta`) moved it back up. It now
+  reads the wheel through `wheel_row_delta` too.
+- `PasswordInput` drops a line break from pasted or IME-committed text
+  instead of splitting its one-line value.
+- A `Form` text row keeps its undo history while it holds focus, so
+  Ctrl/Cmd+Z undoes past the last keystroke.
+- Binding-core's completions and rich-text-popup overlays (#2978) swallow
+  every press, double-click and wheel notch that lands on them, so input
+  the overlay ignores no longer clicks through to the app or the widget
+  beneath it.
+- `FormDialog`'s form scrollbar (#2978): its thumb drags and a press on
+  the track pages, where only the wheel scrolled before, and a dialog on
+  the routing engine lays its form out at the live scroll offset its
+  state holds.
+- `FocusTree::sync` now keeps a whole-widget focus address (`(id, None)`)
+  focused across a rebuild when the matching id still has *any* stop, not
+  only an exact address match — the address `AppLogic::extra_tab_stops`
+  always lands on, which a `FocusSpec::Children` widget (`RadioGroup`,
+  `CellGrid`, `Dialog`, …) only ever expands into per-child
+  `(id, Some(sub))` stops. Without this, tabbing into a `FocusSpec::Children`
+  widget lost focus again on the very next routed event.
+- A TUI `TabBar` painted through the widget contract keeps its active tab
+  on screen (#3037): when `scroll_offset` would hide it, the cell layout
+  starts the strip at `TabBar::fit_active_scroll_offset`'s offset and
+  reports it as `corrected_scroll_offset`, so a host no longer probes
+  offsets itself. `StatusBar::layout` no longer ellipsis-truncates left
+  text that fits beside the right group: the minimum gap shrinks first.
+- Widgets painted through `draw_dyn` on GTK/macOS/Win now look, lay out and
+  hit-test like the legacy `Backend::draw_*` methods they replace (#3038): a
+  `bordered` `ListView` clips its content to a rounded rect, strokes its
+  1px `border_fg` frame and insets (and hit-tests) its rows inside it; a
+  contract `Scrollbar` paints at the backend's overlay idle-fade opacity
+  (hidden until the user scrolls, full while hovered or dragged); a
+  `DataTable` `Content` column measures its title in the bold chrome font
+  the header paints it in, so the title is no longer ellipsised inside the
+  column it sized; a `TreeView`'s pixel layout reads the host's live
+  `Style` (`row_padding_x`, `scrollbar_width`) and measures its chevrons
+  through the backend; and `ListView` takes hover and press for a row from
+  the runtime's pointer state, as `TreeView` and `DataTable` do. The
+  find/replace panel paints with the backend's own `Style` instead of
+  `Style::default()`, so a host resolves its click geometry with
+  `FindReplaceMetrics::resolve(panel, &backend.style(), …)`.
+- Path pickers (#3047): browsing to another directory now clears the
+  query caret and selection anchor on every host, `with_show_hidden(true)`
+  no longer drops the folder picker's `extra_file_names` files, and
+  `ignore_dirs` skips only directories in both pickers.
+- `DualModePalette` no longer swallows an unmodified `j`/`k` in List mode,
+  so a search query can contain them (#3047). Vim-style highlight moves are
+  opt-in through `DualModePalette::vim_keys`/`with_vim_keys`, routed by the
+  same palette-host key prelude the path pickers use. `Chat` floors a
+  hand-set `input_rows` (`min` to 1, `max` to `min`) instead of panicking.
+- `Tooltip`, `Dialog` and `ToastOverlay` report their drop-shadow extent
+  plus border width as `Primitive::paint_bleed` (#3054), so
+  `draw_dyn`/`draw_primitive` no longer clip the shadow to the box on GTK,
+  macOS and Win. `Tooltip` bleeds only when its chrome border is `Full`
+  (the only card that paints a shadow); `Dialog` uses its modal shadow
+  elevation floor. `RichTextPopup`, `Completions` and `Float` paint no
+  shadow and are unchanged.
+- `Dialog` sizes its box to its widest body line (#3055), measured with the
+  real text metrics on pixel surfaces and clamped to the viewport minus the
+  dialog margin, instead of a fixed 30–60 char-width box, so long confirm
+  messages are no longer clipped. The cell-grid body is no longer capped at
+  10 rows: it gets every row the viewport leaves after the title, table,
+  input and buttons.
+- While the menu is closed, a pointer event on the menu-bar strip outside a
+  label — including the band past the last label — returns
+  `MenuEvent::Ignored` again (#3057), so it reaches the host's own chrome
+  (a command center, window controls). A move there still clears the label
+  hover; the new `MenuSystem::view_changed()` reports that the call changed
+  what the menu paints, so a host that repaints only on a handled event
+  still repaints the bar.
+- An in-window `MenuBar` always underlines a label's `&` mnemonic (#3057),
+  chosen by the menu style rather than the host OS, so GTK on macOS
+  underlines `&File`. The macOS-only painter without mnemonics is removed.
+- `ChatController` sizes a multi-line input at the `TextInput`'s own row
+  pitch (#3060), the primitive line height raised to `Style::row_height`,
+  instead of the backend's chrome line height, so every line of a
+  multi-line input paints on GTK rather than only the line holding the
+  cursor.
+- A click on a `DataTable`, `ListView`, `TreeView` or `TreeTable` row
+  painted under a host `scroll_px` now selects the row painted under the
+  pointer on every backend: FrameTree routing, `hit_test` and
+  `sub_regions` used to resolve the rows unshifted (#3068). The contract
+  `TreeView` paint now applies `scroll_px` on the cell grid and on pixel
+  backends.
+- Python and Node: a content-sized `Row`/`Column` with `padding` keeps its
+  children instead of measuring without the padding and painting nothing,
+  and a plain arrow key on a `List` or `Tree` moves the multi-selection's
+  anchor to the cursor row, so a later Ctrl- or Shift-click grows the
+  selection from there as it does in Rust (#3080).
+- Python and Node: a `List` or `Tree` the app leaves uncontrolled follows
+  its own clicks and arrow keys (a click moves its cursor, the first Down
+  goes to row 1, and an unset `Tree` selected path is sent as none rather
+  than an empty path that pinned the cursor) (#3080).
+- Python and Node test harnesses find a node given `size`, `min` or `max`,
+  and everything inside it, which those keys used to hide (#3080).
+- The `CellGrid` cursor no longer vanishes on a cell filled close to the
+  cursor colour (#3082): such a cell paints inverse under the cursor.
+- macOS: a modal native service opened from `AppLogic::tick`/`handle`
+  (`NSAlert` message/confirm dialogs, open/save panels, `NSMenu` popups) no
+  longer panics with `RefCell already borrowed` when its nested run loop
+  repaints the window or fires timers. The runner's paint/handle/tick
+  closures, `mouseDown:` and `request_frame_in` now skip under borrow
+  contention, and a skipped frame is repainted once the outer borrow ends
+  (#3084, vimcode#2206).
+- The Rust app layer (`quadraui::app`) matches the Python and Node
+  engines where it did not (#3106): Tab repaints the focus ring at once
+  instead of on the next event; Tab or Shift+Tab at a form's last or first
+  field moves focus on to the next widget instead of wrapping inside the
+  form (`FocusSpec::child_at_edge`, shared with binding-core, and
+  `FocusTree::sync_tab_order` keeping a child-focused widget's place in
+  the cycle); `q` and Escape no longer quit while a focused list keeps the
+  key, and Ctrl-C still does; a content-sized `row`/`column` with
+  `padding` or margin measures them (`Spacing::outset`), so its children
+  no longer vanish; and `Run` paints and lists tab stops from its kept
+  frame by reference, copying the widgets only for `frame_tree`.
+- A content-sized stack measures its children: `NaturalSize::stacked`
+  adds the children's main-axis sizes and gaps and takes their largest
+  cross-axis size. The Rust app layer's `column`/`row` and the Python and
+  Node `Column`/`Row` (`size="content"`) share it, so a content-sized row
+  of buttons takes its buttons' height in every language instead of
+  collapsing in the bindings (#3107).
+- A content-sized `TextDisplay` is as wide as its widest line plus the
+  gutter each row reserves for a wrap marker or timestamp
+  (`TextDisplay::natural_cols`, used by its `measure` and by the bindings),
+  so `row([text("Name:"), text("Ada")])` and Python/Node `Row(Text(..),
+  Text(..))` show each label whole instead of wrapping it into nothing
+  (#3107).
+- Python and Node now match Rust on two row-widget inputs, since both go
+  through the core widgets: Down on a focused `List` whose selection the app
+  pins moves the selection and reports `SelectionChanged` (it used to do
+  nothing), and Ctrl+Space or Insert on a `"Multi"` table toggles the row
+  the last click moved the cursor to, not the app-echoed `selected_idx`.
+- The undo and redo chords reach the app again from a focused
+  `FindReplacePanel` and a `TreeView` row rename (#3116). Neither keeps an
+  edit history, yet both consumed Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z, so the
+  app's own Undo/Redo accelerator never fired while they had the keyboard.
+  They now answer `Ignored`, as every text widget does when it has nothing
+  to undo or redo. `tests/undo_chord_passthrough.rs` checks the chord
+  against every text-edit widget.
+
 ## [0.11.0] - 2026-11-14
 ### Added
 - `Backend::push_clip`/`pop_clip`: a backend-neutral, nested clip-rect seam
