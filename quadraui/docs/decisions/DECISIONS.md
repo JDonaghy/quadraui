@@ -2536,8 +2536,8 @@ quadraui public). Shipped in 0.12.
 Every widget had one implementation per backend: a `Backend::draw_<widget>`
 / `<widget>_layout` pair, implemented four times (TUI, GTK, macOS, Win),
 plus a separate binding-core path for the Python/Node bindings. Audit 6
-counted 202 `Backend` methods, and found the documented rule "every
-primitive MUST have a Backend method" producing new legacy code (TreeTable
+counted 202 `Backend` methods, and found the documented rule that every
+primitive gets its own Backend method producing new legacy code (TreeTable
 added a TreeTable draw and layout method pair). Each copy could drift from
 the others in paint, hit-testing and behaviour. Should a widget keep one
 implementation per backend, or own all of its behaviour in one place?
@@ -3025,7 +3025,7 @@ adding a method back?
 
 ### Why
 
-- A rule a worker can misread ("every primitive must have a Backend
+- A rule a worker can misread ("every primitive gets its own Backend
   method") produced new legacy code. A test that parses the trait
   cannot be misread, and its failure message names the contract.
 - Counting methods only downward keeps the cost of a new backend fixed:

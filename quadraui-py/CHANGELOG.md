@@ -230,6 +230,11 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ### Changed
 
+- Row/column and grid layout resolves through the core crate's one stack
+  solver, `quadraui::layout::stack`, the same code a Rust app's layout
+  uses, instead of a copy inside the binding; resolved geometry is
+  unchanged (#2976).
+
 - Every widget leaf -- `list`, `tree`, `data_table`, `text_display` and
   `tab_bar` included -- is a generic widget driven by its core widget's own
   state and input handling (#2977), with these visible changes:
