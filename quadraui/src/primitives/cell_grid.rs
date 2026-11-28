@@ -2210,7 +2210,9 @@ impl CellGrid {
     /// row use), reporting a changed buffer, caret or selection as
     /// [`CellGridEvent::CellEditChanged`]. Ctrl/Cmd+C and Ctrl/Cmd+X copy
     /// the selection out through `cx`; with nothing selected they answer
-    /// `Ignored`, so the chord bubbles to the app's accelerators.
+    /// `Ignored`, so the chord bubbles to the app's accelerators. The
+    /// editor keeps no undo history between events, so Ctrl/Cmd+Z and
+    /// Ctrl/Cmd+Shift+Z always answer `Ignored` the same way.
     fn edit_event(
         &self,
         edit: &CellEditState,

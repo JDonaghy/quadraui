@@ -718,5 +718,9 @@ fragment step for this package (that mechanism, and
   `"context_menu"` and `"message_dialog"` descriptors are now typed in
   `wire.d.ts` (`ContextMenuOverlayDescriptor`,
   `MessageDialogOverlayDescriptor`).
+- Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z in a focused `find_replace` panel or a
+  `tree` row being renamed reach `onEvent` as a key event: neither keeps an
+  edit history, and both used to swallow the chord, so the app's own
+  undo/redo key never fired (#3116).
 - Enter or Space on a focused `"button"` leaf inside a popover or a
   layout dialog activates it.

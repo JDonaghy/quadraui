@@ -775,7 +775,9 @@ impl FindReplacePanel {
     /// replaces, Tab moves between the two fields while the replace row
     /// shows, Alt+C/W/R/P flip match case, whole word, regex and preserve
     /// case, and every other key edits the focused field through the
-    /// shared flat text-edit core.
+    /// shared flat text-edit core. The undo and redo chords answer
+    /// `Ignored`: the panel keeps no edit history, so the app's own
+    /// Undo/Redo accelerators get them.
     fn handle_key(
         &self,
         key: &crate::interactive::KeyEvent,
@@ -833,6 +835,9 @@ impl FindReplacePanel {
         }
         match EditIntent::from_key(&key.key, mods) {
             Some(EditIntent::SelectAll) => self.edit_focused(EditOp::SelectAll),
+            // The panel keeps no edit history, so the undo and redo
+            // chords are the app's.
+            Some(EditIntent::Op(EditOp::Undo | EditOp::Redo)) => Handled::Ignored,
             Some(EditIntent::Op(op)) => self.edit_focused(op),
             Some(EditIntent::Copy) => {
                 if let Some(text) = self.focused_selection() {
