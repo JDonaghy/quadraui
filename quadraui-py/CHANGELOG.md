@@ -10,6 +10,7 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-28
 ### Added
 
 - `examples/windowed_list_demo.py` (#2977): a `list` over a
