@@ -62,7 +62,7 @@ pub(crate) fn layout(grid: &CellGrid, area: Rect) -> CellGridLayout {
     } else {
         (0.0, 0.0)
     };
-    grid.layout(
+    grid.resolve_layout(
         area.width,
         area.height,
         col_header_height,

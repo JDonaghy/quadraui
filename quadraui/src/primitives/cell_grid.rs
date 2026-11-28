@@ -27,7 +27,7 @@
 //! scrollbar's content extent — but [`CellGrid::cells`] only ever holds
 //! the cells a caller actually needs to paint this frame: the frozen
 //! rows/columns plus whatever the current scroll position brings into
-//! view. A caller first resolves [`CellGrid::layout`] (which needs none
+//! view. A caller first resolves [`crate::Primitive::layout`] (which needs none
 //! of `cells`' contents, only the row/column counts and sizes) to learn
 //! exactly which absolute rows and columns are visible — [`CellGridLayout::rows`]
 //! and [`CellGridLayout::cols`], in the same frozen-then-scrolled order
@@ -64,7 +64,7 @@
 //! `row_start`/`col_start`/`rows`/`cols` — the app should supply next.
 //! [`CellGrid::row_count`]/[`CellGrid::col_count`] (the sheet totals)
 //! never change size with the loaded block, so the header strips and any
-//! scrollbar built from [`CellGrid::layout`] stay anchored to the real
+//! scrollbar built from [`crate::Primitive::layout`] stay anchored to the real
 //! sheet extent regardless of how small a window the app currently has
 //! loaded.
 
@@ -227,7 +227,7 @@ pub fn column_letters(index: usize) -> String {
 /// # Examples
 ///
 /// ```
-/// use quadraui::{Cell, CellGrid, CellGridHit, WidgetId};
+/// use quadraui::{Cell, CellGrid, CellGridHit, LayoutCtx, Primitive, Rect, WidgetId};
 ///
 /// let mut grid = CellGrid::new(WidgetId::new("grid:sheet1"));
 /// grid.row_count = 100;
@@ -237,7 +237,8 @@ pub fn column_letters(index: usize) -> String {
 /// grid.has_focus = true;
 /// grid.cells = vec![vec![Cell::plain("A1")]];
 ///
-/// let layout = grid.layout(80.0, 24.0, 1.0, 4.0, 1.0, 1.0);
+/// let ctx = LayoutCtx::new(16.0, 8.0, false);
+/// let layout = grid.layout(&ctx, Rect::new(0.0, 0.0, 640.0, 384.0));
 /// assert_eq!(layout.hit_test(0.0, 0.0), CellGridHit::Corner);
 /// ```
 ///
@@ -557,13 +558,15 @@ impl CellGrid {
     }
 
     /// Compute layout from viewport dimensions, header strip sizes and
-    /// scrollbar sizes, all in surface-native units.
+    /// scrollbar sizes, all in surface-native units — the arithmetic behind
+    /// [`crate::Primitive::layout`], which derives these sizes from its
+    /// [`crate::LayoutCtx`].
     ///
     /// `col_header_height`/`row_header_width` are ignored (treated as
     /// `0.0`) when [`Self::show_col_headers`]/[`Self::show_row_headers`]
     /// is `false`; likewise `scrollbar_width`/`scrollbar_height` when
     /// [`Self::show_scrollbar`] is `false`.
-    pub fn layout(
+    pub(crate) fn resolve_layout(
         &self,
         viewport_width: f32,
         viewport_height: f32,
@@ -649,7 +652,7 @@ pub struct ResolvedSpan {
 /// back smaller than the requested `frozen` once enough of them are
 /// clipped), then, immediately following them, indices from
 /// `frozen + scroll` up to `total` (the scrolled body). Shared by
-/// [`CellGrid::layout`] for both the row (y) and column (x) axis, since the
+/// [`CellGrid::resolve_layout`] for both the row (y) and column (x) axis, since the
 /// arithmetic — a running position plus a per-index size lookup — is
 /// identical either way.
 ///
@@ -736,7 +739,7 @@ pub enum CellGridHit {
 /// Fully-resolved `CellGrid` layout.
 ///
 /// `#[non_exhaustive]`: never constructed by a consumer via struct
-/// literal, only ever received from [`CellGrid::layout`] — same
+/// literal, only ever received as [`CellGridPrimitiveLayout::layout`] — same
 /// convention as [`crate::DataTableLayout`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -841,7 +844,7 @@ impl CellGridLayout {
 
 /// Events a `CellGrid` emits back to the app.
 ///
-/// [`Self::CursorMoved`] is not produced by [`CellGrid::layout`]/
+/// [`Self::CursorMoved`] is not produced by [`crate::Primitive::layout`]/
 /// [`CellGridLayout::hit_test`] themselves — a host derives it from
 /// [`crate::UiEvent`] plus `CellGridPrimitiveLayout::hit_test`, the same
 /// convention every other row-family primitive's `*Event` enum follows
@@ -985,7 +988,7 @@ pub struct CellsWindow {
 /// Absolute sheet index for windowed position `pos` along one axis —
 /// the same frozen-then-scrolled order [`resolve_spans`] resolves a
 /// pixel [`CellGridLayout`] in, but viewport-agnostic: unlike
-/// [`CellGrid::layout`]'s caller, [`CellGrid::a11y_children`] has no
+/// [`CellGrid::resolve_layout`]'s caller, [`CellGrid::a11y_children`] has no
 /// pixel rect to resolve a real layout from, only [`CellGrid::cells`]'
 /// windowed shape plus the frozen/scroll counts that produced it. Never
 /// clips past `total` the way [`resolve_spans`]'s own early-break does —
@@ -1618,7 +1621,7 @@ pub(crate) mod native_surface_paint {
 }
 
 /// [`crate::primitive::Primitive::Layout`] for [`CellGrid`]: the
-/// absolute `area` [`CellGrid::layout`] was resolved for, plus the
+/// absolute `area` [`crate::Primitive::layout`] was resolved for, plus the
 /// resolved [`CellGridLayout`] itself.
 ///
 /// `#[non_exhaustive]`: backend-returned, never constructed by a
@@ -1776,7 +1779,7 @@ impl CellGrid {
         } else {
             (0.0, 0.0)
         };
-        let layout = self.layout(
+        let layout = self.resolve_layout(
             rect.width,
             rect.height,
             col_header_height,
@@ -2709,7 +2712,7 @@ mod tests {
     #[test]
     fn frozen_row_and_column_stay_put_as_the_body_scrolls() {
         let mut g = grid();
-        let unscrolled = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let unscrolled = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
         assert_eq!(unscrolled.rows[0].index, 0);
         assert_eq!(unscrolled.cols[0].index, 0);
         let frozen_row0_y = unscrolled.rows[0].start;
@@ -2717,7 +2720,7 @@ mod tests {
 
         g.row_scroll = 20;
         g.col_scroll = 15;
-        let scrolled = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let scrolled = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
 
         // The frozen row/column are still the very first entries, at the
         // exact same position — scrolling never moves them.
@@ -2745,7 +2748,7 @@ mod tests {
         // Absolute column 0 (the frozen column) is 9 units wide instead
         // of the default 4.
         g.col_widths.insert(0, 9.0);
-        let layout = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
 
         assert_eq!(layout.rows[1].index, 11);
         assert_eq!(layout.rows[1].size, 3.0);
@@ -2773,7 +2776,7 @@ mod tests {
     #[test]
     fn hit_test_resolves_corner_headers_and_cells() {
         let g = grid();
-        let layout = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
 
         assert_eq!(layout.hit_test(0.0, 0.0), CellGridHit::Corner);
         // Just right of the row-header strip, still in the header band:
@@ -2791,7 +2794,7 @@ mod tests {
         let mut g = grid();
         g.row_scroll = 10;
         g.col_scroll = 5;
-        let layout = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
 
         // Row entry 0 is frozen row 0 at y in [1.0, 2.0); row entry 1 is
         // the scrolled body's first row (absolute index 11) at
@@ -2830,7 +2833,7 @@ mod tests {
     fn hit_test_resolves_scrollbar_strips_and_the_dead_corner() {
         let mut g = grid();
         g.show_scrollbar = true;
-        let layout = g.layout(100.0, 50.0, 1.0, 4.0, 2.0, 2.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 2.0, 2.0);
 
         assert_eq!(layout.hit_test(99.0, 10.0), CellGridHit::VScrollbar);
         assert_eq!(layout.hit_test(10.0, 49.0), CellGridHit::HScrollbar);
@@ -2842,7 +2845,7 @@ mod tests {
     #[test]
     fn hit_test_outside_the_viewport_is_empty() {
         let g = grid();
-        let layout = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
         assert_eq!(layout.hit_test(-1.0, 0.0), CellGridHit::Empty);
         assert_eq!(layout.hit_test(0.0, -1.0), CellGridHit::Empty);
         assert_eq!(layout.hit_test(100.0, 0.0), CellGridHit::Empty);
@@ -2854,7 +2857,7 @@ mod tests {
         let mut g = grid();
         g.show_row_headers = false;
         g.show_col_headers = false;
-        let layout = g.layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 4.0, 1.0, 1.0);
         assert_eq!(layout.row_header_width, 0.0);
         assert_eq!(layout.col_header_height, 0.0);
         // With no header strips, a click at the origin lands directly on
@@ -2975,7 +2978,7 @@ mod tests {
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 500_000;
         g.col_scroll = 8_000;
-        let layout = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         load_cells_at(
             &mut g,
             layout.rows[0].index,
@@ -2998,7 +3001,7 @@ mod tests {
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 0;
         g.col_scroll = 0;
-        let first = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let first = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         load_cells_at(
             &mut g,
             first.rows[0].index,
@@ -3010,7 +3013,7 @@ mod tests {
 
         g.row_scroll = 500_000;
         g.col_scroll = 8_000;
-        let scrolled = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let scrolled = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         // `cells`/`loaded_row_start`/`loaded_col_start` are unchanged —
         // only the viewport moved.
         assert_eq!(g.cells.len(), first.rows.len());
@@ -3034,7 +3037,7 @@ mod tests {
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 0;
         g.col_scroll = 0;
-        let first = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let first = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         load_cells_at(
             &mut g,
             first.rows[0].index,
@@ -3047,7 +3050,7 @@ mod tests {
         // Jump straight to the far corner without reloading `cells`.
         g.row_scroll = 1_000_000 - 5;
         g.col_scroll = 16_384 - 5;
-        let far = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let far = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         let last_row = far.rows.last().expect("far corner must have a row").index;
         let last_col = far.cols.last().expect("far corner must have a col").index;
         assert_eq!(last_row, 1_000_000 - 1);
@@ -3076,7 +3079,7 @@ mod tests {
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 500_000;
         g.col_scroll = 8_000;
-        let layout = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         let expected_row_start = layout.rows[0].index;
         let expected_col_start = layout.cols[0].index;
         let expected_rows = layout.rows.len();
@@ -3099,7 +3102,7 @@ mod tests {
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 1_000_000 - 5;
         g.col_scroll = 16_384 - 5;
-        let layout = g.layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
+        let layout = g.resolve_layout(100.0, 50.0, 1.0, 8.0, 0.0, 0.0);
         let last_row = layout
             .rows
             .last()
@@ -3136,7 +3139,7 @@ mod tests {
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 100;
         g.col_scroll = 100;
-        let small = g.layout(40.0, 20.0, 1.0, 8.0, 0.0, 0.0);
+        let small = g.resolve_layout(40.0, 20.0, 1.0, 8.0, 0.0, 0.0);
         load_cells_at(
             &mut g,
             small.rows[0].index,
@@ -3149,7 +3152,7 @@ mod tests {
         // Resize to a much larger viewport without reloading `cells` —
         // the loaded window does not cover every visible row/column, so
         // a fresh request names the bigger block the new viewport needs.
-        let big = g.layout(400.0, 200.0, 1.0, 8.0, 0.0, 0.0);
+        let big = g.resolve_layout(400.0, 200.0, 1.0, 8.0, 0.0, 0.0);
         let event = g
             .cells_requested(&big)
             .expect("a grown viewport must request more cells");
@@ -3172,13 +3175,13 @@ mod tests {
         // fire a fresh request.
         let mut g = virtual_grid(1_000_000, 16_384);
         g.row_scroll = 500;
-        let tall = g.layout(400.0, 50.0, 0.0, 0.0, 0.0, 0.0);
+        let tall = g.resolve_layout(400.0, 50.0, 0.0, 0.0, 0.0, 0.0);
         load_cells_at(&mut g, 500, 0, tall.rows.len(), tall.cols.len());
         assert_eq!(g.cells_requested(&tall), None);
 
         // Viewport shrinks to 40 rows; the loaded 50-row block still starts
         // at the same origin, so no request fires and `cells` stays as-is.
-        let short = g.layout(400.0, 40.0, 0.0, 0.0, 0.0, 0.0);
+        let short = g.resolve_layout(400.0, 40.0, 0.0, 0.0, 0.0, 0.0);
         assert_eq!(g.cells_requested(&short), None);
         assert_eq!(g.cells.len(), tall.rows.len());
 
@@ -3187,7 +3190,7 @@ mod tests {
         // 550); the origin no longer matches the viewport's first row, so a
         // fresh request must fire naming the new block.
         g.row_scroll = 510;
-        let after = g.layout(400.0, 40.0, 0.0, 0.0, 0.0, 0.0);
+        let after = g.resolve_layout(400.0, 40.0, 0.0, 0.0, 0.0, 0.0);
         let event = g
             .cells_requested(&after)
             .expect("a stale loaded window whose origin has drifted must be requested again");
@@ -3245,7 +3248,7 @@ mod interactive_tests {
     /// enough body rows/columns that none of the navigation tests below
     /// need to reason about clipping. `line_height` is deliberately > 1.0
     /// ([`crate::primitive::Units::Pixels`]) so [`Primitive::layout`]
-    /// resolves through [`CellGrid::layout`]'s own plain
+    /// resolves through [`CellGrid::resolve_layout`]'s own plain
     /// row/column-size arithmetic (`default_row_height`/
     /// `default_col_width`) rather than TUI's own `tui_cell_grid_layout`
     /// resolver, whose cell-snapping would make the hand-computed
@@ -4491,7 +4494,7 @@ mod native_surface_paint_tests {
     #[test]
     fn column_and_row_headers_paint_their_labels_at_the_resolved_positions() {
         let grid = grid();
-        let layout = grid.layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();
@@ -4526,7 +4529,7 @@ mod native_surface_paint_tests {
     #[test]
     fn cursor_ring_strokes_exactly_the_active_cells_resolved_rect() {
         let grid = grid();
-        let layout = grid.layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();
@@ -4548,7 +4551,7 @@ mod native_surface_paint_tests {
     fn no_cursor_ring_is_painted_when_the_grid_is_not_focused() {
         let mut grid = grid();
         grid.has_focus = false;
-        let layout = grid.layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();
@@ -4560,7 +4563,7 @@ mod native_surface_paint_tests {
     #[test]
     fn selection_fill_covers_exactly_the_selected_rows_and_columns() {
         let grid = grid();
-        let layout = grid.layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();
@@ -4620,7 +4623,7 @@ mod native_surface_paint_tests {
         let mut grid = grid();
         grid.cells[2][2].style.fg = Some(Color::rgb(200, 10, 10));
         grid.cells[2][2].style.bold = Some(true);
-        let layout = grid.layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();
@@ -4639,7 +4642,7 @@ mod native_surface_paint_tests {
     #[test]
     fn striping_off_by_default_paints_no_stripe_fill() {
         let grid = grid();
-        let layout = grid.layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();
@@ -4676,7 +4679,7 @@ mod native_surface_paint_tests {
         grid.cursor = (3, 0);
         grid.cells = vec![row("r0"), row("r1"), row("r2"), row("r3"), row("r4")];
         grid.striped = true;
-        let layout = grid.layout(200.0, 100.0, 0.0, 0.0, 0.0, 0.0);
+        let layout = grid.resolve_layout(200.0, 100.0, 0.0, 0.0, 0.0, 0.0);
         let area = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut surface = RecordingSurface::default();
         let theme = Theme::default();

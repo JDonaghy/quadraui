@@ -167,10 +167,8 @@ fn layout_ctx(backend: &dyn Backend) -> LayoutCtx<'static> {
     )
 }
 
-/// `Primitive::layout` resolved for `grid` at `rect` — called through
-/// the trait explicitly (not `grid.layout(...)`) since `CellGrid` also
-/// has its own unrelated six-argument inherent `layout` method (see that
-/// method's own doc) that dot-call syntax would otherwise prefer.
+/// `Primitive::layout` resolved for `grid` at `rect` against `backend`'s
+/// metrics.
 fn grid_layout(grid: &CellGrid, backend: &dyn Backend, rect: Rect) -> CellGridPrimitiveLayout {
     Primitive::layout(grid, &layout_ctx(backend), rect)
 }
