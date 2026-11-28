@@ -544,7 +544,11 @@ vt100 = { version = "0.16", optional = true }
 # transitive versions already match this crate's own `win`/`macos`
 # dependencies exactly, so enabling it alongside them unifies rather than
 # duplicating either dependency graph.
-trash = { version = "5", optional = true }
+# The 5.3 floor is load-bearing on Windows: earlier releases took a
+# Recycle Bin item's `name` from its shell display name, which drops the
+# extension whenever Explorer hides known extensions (the Windows default),
+# so `restore_from_trash` could neither match nor correctly restore a file.
+trash = { version = "5.3", optional = true }
 # Optional — pulled in by `tui`, `gtk`, `macos`, and `win` (issue #958):
 # `PlatformServices::secret_store`'s one shared implementation across
 # every backend (`backend::KeyringSecretStore`) — see that type's own doc
