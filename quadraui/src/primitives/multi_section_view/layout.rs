@@ -12,7 +12,6 @@ use super::{
 };
 use crate::event::Rect;
 use crate::layout::stack::{resolve_main_axis_sizes, MainAxisSpec};
-use crate::types::Decoration;
 
 impl MultiSectionView {
     /// Compute the full chrome layout for this view.
@@ -844,81 +843,132 @@ pub fn cell_msv_metrics(allow_resize: bool) -> MsvLayoutMetrics {
 }
 
 /// One section's body content size and aux row size at `line_height` —
-/// whole cells when `line_height` is `1.0`, pixels otherwise.
+/// whole cells when `line_height` is `1.0`, pixels otherwise — with every
+/// body laid out at that same line height.
 ///
-/// Tree header rows take `1.2 ×` the line height and every other tree,
-/// list, form or empty-state row `1.4 ×`, each rounded; a list title, a
-/// text line and each message line take one line height, and a message
-/// takes one header line plus at least one text line. Terminal and
-/// custom bodies report no natural size.
+/// Each row-based body measures the rows its own widget lays out: a
+/// tree's [`crate::types::Decoration::Header`] rows `1.2 ×` the line
+/// height and every other row its [`crate::types::TreeStyle::row_height`]
+/// when set on a pixel surface, else `1.4 ×`; a list's title and each
+/// item one line height; a form field or empty-state row `1.4 ×`; a text
+/// line one line height; each message one header line plus at least one
+/// text line. The aux row is `1.4 ×`. Every multiple is rounded. Terminal
+/// and custom bodies report no natural size.
 pub fn msv_body_measure(
     body: &SectionBody,
     aux: &Option<SectionAux>,
     line_height: f64,
 ) -> SectionMeasure {
-    let item_h = (line_height * 1.4).round() as f32;
-    let aux_size = if aux.is_some() { item_h } else { 0.0 };
-    let content_size = match body {
-        SectionBody::Tree(t) => {
-            let header_h = (line_height * 1.2).round() as f32;
-            t.rows
+    BodyLineHeights::uniform(line_height as f32).measure(body, aux)
+}
+
+/// The line heights a section's body and aux row are laid out at: the
+/// chrome line height the headers, the aux row and this module's own
+/// text and empty-state painters use; the row line height a tree, list,
+/// form or chart body lays its rows out at; and the editor line height a
+/// message list lays its lines out at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BodyLineHeights {
+    pub(crate) chrome: f32,
+    pub(crate) rows: f32,
+    pub(crate) editor: f32,
+}
+
+impl BodyLineHeights {
+    /// One line height for every part — a cell grid, or a host that lays
+    /// a view out at a single metric.
+    pub(crate) fn uniform(line_height: f32) -> Self {
+        Self {
+            chrome: line_height,
+            rows: line_height,
+            editor: line_height,
+        }
+    }
+
+    /// The line heights `ctx` lays a view's chrome and bodies out at.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    pub(crate) fn of(ctx: &crate::primitive::LayoutCtx) -> Self {
+        Self {
+            chrome: ctx.chrome_line_height(),
+            rows: ctx.line_height,
+            editor: ctx.editor_line_height(),
+        }
+    }
+
+    /// `body`'s content size and `aux`'s row size at these line heights.
+    pub(crate) fn measure(&self, body: &SectionBody, aux: &Option<SectionAux>) -> SectionMeasure {
+        let chrome = self.chrome as f64;
+        let rows = self.rows as f64;
+        let aux_size = if aux.is_some() {
+            (chrome * 1.4).round() as f32
+        } else {
+            0.0
+        };
+        let row_item_h = (rows * 1.4).round() as f32;
+        let content_size = match body {
+            SectionBody::Tree(t) => t
+                .rows
                 .iter()
                 .map(|row| {
-                    if matches!(row.decoration, Decoration::Header) {
-                        header_h
-                    } else {
-                        item_h
-                    }
+                    crate::primitives::layout_metrics::tree_row_height(t, &row.decoration, rows)
                 })
-                .sum()
-        }
-        SectionBody::List(l) => {
-            let title_h = if l.title.is_some() {
-                line_height as f32
-            } else {
-                0.0
-            };
-            title_h + l.items.len() as f32 * item_h
-        }
-        SectionBody::Form(f) => f.fields.len() as f32 * item_h,
-        SectionBody::Chart(c) => {
-            if matches!(c.kind, crate::primitives::chart::ChartKind::Sparkline) {
-                line_height as f32
-            } else {
-                item_h * 8.0
+                .sum(),
+            SectionBody::List(l) => {
+                let title_h = if l.title.is_some() { self.rows } else { 0.0 };
+                title_h + l.items.len() as f32 * self.rows
             }
+            SectionBody::Form(f) => f.fields.len() as f32 * row_item_h,
+            SectionBody::Chart(c) => {
+                if matches!(c.kind, crate::primitives::chart::ChartKind::Sparkline) {
+                    self.rows
+                } else {
+                    row_item_h * 8.0
+                }
+            }
+            SectionBody::MessageList(m) => m
+                .rows
+                .iter()
+                .map(|r| {
+                    let lines = r.text.lines().count().max(1) as f32;
+                    self.editor + lines * self.editor
+                })
+                .sum(),
+            SectionBody::Terminal(_) => 0.0,
+            SectionBody::Text(lines) => lines.len() as f32 * self.chrome,
+            SectionBody::Empty(_) => (chrome * 1.4).round() as f32 * 4.0,
+            SectionBody::Custom(_) => 0.0,
+        };
+        SectionMeasure {
+            content_size,
+            aux_size,
         }
-        SectionBody::MessageList(m) => m
-            .rows
-            .iter()
-            .map(|r| {
-                let lines = r.text.lines().count().max(1) as f32;
-                line_height as f32 + lines * line_height as f32
-            })
-            .sum(),
-        SectionBody::Terminal(_) => 0.0,
-        SectionBody::Text(lines) => lines.len() as f32 * line_height as f32,
-        SectionBody::Empty(_) => item_h * 4.0,
-        SectionBody::Custom(_) => 0.0,
-    };
-    SectionMeasure {
-        content_size,
-        aux_size,
     }
 }
 
 /// The chrome layout a pixel surface resolves for `view` in `bounds` at
-/// `line_height` — [`pixel_msv_metrics`] plus [`msv_body_measure`]. A host
-/// hit-testing a view it paints through a pixel backend calls this with
-/// the backend's chrome line height, the same value the paint used.
+/// `line_height` — [`pixel_msv_metrics`] plus [`msv_body_measure`], the
+/// chrome and every body at that one line height.
+///
+/// A host painting through a backend gets the exact painted geometry,
+/// with each body measured at the row and editor line heights the
+/// backend lays it out at, from the view's own [`Primitive::layout`]
+/// ([`crate::DrawsPrimitives::layout_primitive`]).
+///
+/// [`Primitive::layout`]: crate::primitive::Primitive::layout
 pub fn pixel_msv_layout(
     view: &MultiSectionView,
     bounds: Rect,
     line_height: f64,
 ) -> MultiSectionViewLayout {
     let metrics = pixel_msv_metrics(line_height, view.allow_resize);
+    let heights = BodyLineHeights::uniform(line_height as f32);
     view.layout(bounds, metrics, |i| {
-        msv_body_measure(&view.sections[i].body, &view.sections[i].aux, line_height)
+        heights.measure(&view.sections[i].body, &view.sections[i].aux)
     })
 }
 
@@ -950,7 +1000,7 @@ pub use contract_layout::{MultiSectionViewPrimitiveLayout, SectionBodyLayout, Se
     all(feature = "macos", target_os = "macos")
 ))]
 mod contract_layout {
-    use super::{cell_msv_layout, pixel_msv_layout};
+    use super::{cell_msv_layout, pixel_msv_metrics, BodyLineHeights};
     use crate::event::Rect;
     use crate::primitive::{LayoutCtx, Primitive, Units};
     use crate::primitives::chart::ChartPrimitiveLayout;
@@ -985,6 +1035,8 @@ mod contract_layout {
         /// `None` when the section is collapsed, its body is off screen,
         /// or the host paints it ([`SectionBody::Custom`]).
         pub bodies: Vec<Option<SectionBodyView>>,
+        /// The line heights every section's body was measured at.
+        pub(crate) body_line_heights: BodyLineHeights,
     }
 
     impl MultiSectionViewPrimitiveLayout {
@@ -1073,11 +1125,21 @@ mod contract_layout {
             rect: Rect,
         ) -> MultiSectionViewPrimitiveLayout {
             let units = ctx.units();
-            let (chrome, line_height, char_width) = match units {
-                Units::Cells => (cell_msv_layout(self, rect), 1.0, 1.0),
+            let (chrome, line_height, char_width, body_line_heights) = match units {
+                Units::Cells => (
+                    cell_msv_layout(self, rect),
+                    1.0,
+                    1.0,
+                    BodyLineHeights::uniform(1.0),
+                ),
                 _ => {
-                    let lh = ctx.chrome_line_height();
-                    (pixel_msv_layout(self, rect, lh as f64), lh, ctx.char_width)
+                    let heights = BodyLineHeights::of(ctx);
+                    (
+                        self.pixel_layout(ctx, rect, heights),
+                        heights.chrome,
+                        ctx.char_width,
+                        heights,
+                    )
                 }
             };
             let bodies = chrome
@@ -1091,7 +1153,33 @@ mod contract_layout {
                 line_height,
                 char_width,
                 bodies,
+                body_line_heights,
             }
+        }
+
+        /// The pixel chrome layout for `rect`: headers and aux rows at
+        /// the chrome line height, and each body measured at the line
+        /// heights `ctx` lays it out at — a form by laying it out through
+        /// its own [`Primitive::measure`], since its field rows are sized
+        /// per field kind.
+        fn pixel_layout(
+            &self,
+            ctx: &LayoutCtx,
+            rect: Rect,
+            heights: BodyLineHeights,
+        ) -> MultiSectionViewLayout {
+            let metrics = pixel_msv_metrics(heights.chrome as f64, self.allow_resize);
+            self.layout(rect, metrics, |i| {
+                let section = &self.sections[i];
+                let mut measure = heights.measure(&section.body, &section.aux);
+                if let SectionBody::Form(f) = &section.body {
+                    let avail = crate::primitive::Size::new(rect.width, f32::INFINITY);
+                    if let Some(h) = Primitive::measure(f, ctx, avail).height {
+                        measure.content_size = h;
+                    }
+                }
+                measure
+            })
         }
 
         fn body_view(
@@ -1162,7 +1250,8 @@ mod contract_layout {
 mod tests {
     use super::*;
     use crate::primitives::message_list::{MessageList, MessageRow};
-    use crate::types::{Color, WidgetId};
+    use crate::primitives::tree::{TreeRow, TreeView};
+    use crate::types::{Color, Decoration, SelectionMode, StyledText, TreeStyle, WidgetId};
 
     /// A message measures one header line plus at least one text line in
     /// both units, so an empty message reserves the same rows on a cell
@@ -1193,5 +1282,161 @@ mod tests {
             msv_body_measure(&body, &None, 20.0).content_size,
             20.0 + 2.0 * 20.0
         );
+    }
+
+    fn tree_row(path: Vec<u16>, text: &str, decoration: Decoration) -> TreeRow {
+        TreeRow {
+            path,
+            indent: 0,
+            icon: None,
+            text: StyledText::plain(text),
+            badge: None,
+            is_expanded: None,
+            decoration,
+            edit: None,
+        }
+    }
+
+    /// A tree of one header row and one child row.
+    fn header_and_one_child() -> TreeView {
+        TreeView {
+            id: WidgetId::new("tree"),
+            rows: vec![
+                tree_row(vec![0], "Milestone", Decoration::Header),
+                tree_row(vec![0, 0], "#101", Decoration::Normal),
+            ],
+            selection_mode: SelectionMode::Single,
+            selected_path: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            style: TreeStyle::default(),
+            has_focus: false,
+        }
+    }
+
+    /// A tree body measures each row at the height its own layout gives
+    /// it, so the measure is the bottom of its last laid-out row.
+    #[test]
+    fn a_tree_measures_the_rows_its_layout_stacks() {
+        let tree = header_and_one_child();
+        let layout = crate::primitives::layout_metrics::pixel_tree_layout(
+            &tree,
+            Rect::new(0.0, 0.0, 200.0, 1000.0),
+            22.0,
+            8.0,
+        );
+        let last = layout.visible_rows.last().expect("rows laid out").bounds;
+        let body = SectionBody::Tree(tree);
+        assert_eq!(
+            msv_body_measure(&body, &None, 22.0).content_size,
+            last.y + last.height
+        );
+    }
+
+    #[test]
+    fn a_tree_measures_its_style_row_height_on_pixels_but_not_on_cells() {
+        let mut tree = header_and_one_child();
+        tree.style.row_height = Some(40);
+        let body = SectionBody::Tree(tree);
+        assert_eq!(
+            msv_body_measure(&body, &None, 20.0).content_size,
+            24.0 + 40.0
+        );
+        assert_eq!(msv_body_measure(&body, &None, 1.0).content_size, 2.0);
+    }
+
+    #[test]
+    fn a_list_measures_one_line_height_per_title_and_item() {
+        use crate::primitives::list::{ListItem, ListView};
+        let list = ListView {
+            id: WidgetId::new("list"),
+            title: Some(StyledText::plain("title")),
+            items: (0..3)
+                .map(|i| ListItem {
+                    text: StyledText::plain(format!("item {i}")),
+                    icon: None,
+                    detail: None,
+                    decoration: Decoration::Normal,
+                })
+                .collect(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: false,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: true,
+            striped: false,
+        };
+        let body = SectionBody::List(list);
+        assert_eq!(msv_body_measure(&body, &None, 20.0).content_size, 80.0);
+        assert_eq!(msv_body_measure(&body, &None, 1.0).content_size, 4.0);
+    }
+
+    /// The contract layout measures a content-sized tree section at the
+    /// row line height its tree is laid out at — the chrome line height
+    /// floored at `Style::row_height` — not the chrome line height the
+    /// headers use, so the section's body holds every row the tree lays
+    /// out.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn a_content_tree_section_holds_every_row_its_tree_lays_out() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        use crate::primitives::multi_section_view::{
+            Axis, ScrollMode, SectionBodyLayout, SectionHeader, SectionSize,
+        };
+
+        let view = MultiSectionView {
+            id: WidgetId::new("view"),
+            sections: vec![Section {
+                id: "repo".into(),
+                header: SectionHeader {
+                    title: StyledText::plain("REPO"),
+                    show_chevron: true,
+                    ..Default::default()
+                },
+                body: SectionBody::Tree(header_and_one_child()),
+                aux: None,
+                size: SectionSize::Content,
+                collapsed: false,
+                min_size: None,
+                max_size: None,
+            }],
+            active_section: None,
+            axis: Axis::Vertical,
+            allow_resize: false,
+            allow_collapse: true,
+            scroll_mode: ScrollMode::WholePanel,
+            has_focus: false,
+            panel_scroll: 0.0,
+        };
+        // A chrome font 18px tall under the default 22px row floor.
+        let ctx = LayoutCtx::new(22.0, 8.0, false).with_chrome_line_height(18.0);
+        let layout = Primitive::layout(&view, &ctx, Rect::new(0.0, 0.0, 300.0, 600.0));
+        let section = layout.section(0).expect("section laid out");
+        let body = layout.body(0).expect("body laid out");
+        let SectionBodyLayout::Tree(tree) = &body.layout else {
+            panic!("tree body");
+        };
+        let rows = &tree.layout.visible_rows;
+        assert_eq!(rows.len(), 2);
+        let last = rows.last().unwrap().bounds;
+        let pitch =
+            crate::primitives::layout_metrics::tree_row_pitch(&header_and_one_child(), 22.0);
+        assert!(
+            (last.height - pitch as f32).abs() < 1e-3,
+            "the child row is clipped to {} of its {pitch}",
+            last.height
+        );
+        // Tree rows are laid out relative to the body's own top edge.
+        assert!((section.body_bounds.height - (last.y + last.height)).abs() < 1e-3);
     }
 }
