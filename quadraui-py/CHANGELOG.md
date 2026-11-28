@@ -612,6 +612,10 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
   masked this: each ran the `ReentrantCallError` guard itself before
   forwarding to the shared overlay logic, so the gap was unreachable until
   `show_overlay`/`dismiss_overlay` became the only way in.
+- Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z in a focused `find_replace` panel or a
+  `tree` row being renamed reach `on_event` as a key event: neither keeps an
+  edit history, and both used to swallow the chord, so the app's own
+  undo/redo key never fired (#3116).
 
 ## [0.11.0] - 2026-11-14
 

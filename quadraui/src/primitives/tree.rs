@@ -3146,6 +3146,7 @@ impl TreeView {
         key: &crate::event::Key,
         modifiers: Modifiers,
     ) -> Handled<TreeEvent> {
+        use crate::behaviour::text_edit::{EditIntent, EditOp};
         let path = self.rows[idx].path.clone();
         match tree_rename_key(edit, key, modifiers) {
             TreeRenameKey::Commit => Handled::Event(TreeEvent::RowRenameCommitted {
@@ -3160,6 +3161,16 @@ impl TreeView {
                     cursor: next.cursor,
                     selection_anchor: next.selection_anchor,
                 })
+            }
+            // The session keeps no edit history, so the undo and redo
+            // chords are the app's.
+            TreeRenameKey::Unhandled
+                if matches!(
+                    EditIntent::from_key(key, modifiers),
+                    Some(EditIntent::Op(EditOp::Undo | EditOp::Redo))
+                ) =>
+            {
+                Handled::Ignored
             }
             // A rename session swallows every other key, so Tab or a
             // letter never escapes into tree navigation mid-edit.
