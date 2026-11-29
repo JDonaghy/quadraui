@@ -59,8 +59,12 @@ schema = ["quadraui/schema", "dep:schemars"]
 # publishes to crates.io: `cargo publish`'s own verify build (and any real
 # consumer outside this workspace) resolves this dependency off the
 # registry, not the local path, so a bare `path` dependency with no
-# `version` would make this crate unpublishable. The two must stay the
-# same minor as `quadraui/Cargo.toml`'s own version — bump both together.
+# `version` would make this crate unpublishable. This requirement's minor
+# must stay the same as `quadraui/Cargo.toml`'s own version and the
+# `[package] version` above -- `scripts/release.py prepare` bumps all three
+# together on a minor release, and `scripts/release_decide.py
+# check-binding-versions` fails the bump PR if this line ever drifts from
+# the other two.
 quadraui = { path = "../quadraui", version = "0.12", features = ["tui"] }
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature

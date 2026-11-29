@@ -426,9 +426,28 @@ class BindingVersionFixtureRepo:
             encoding="utf-8",
         )
 
-    def write_binding_core(self, version: str) -> None:
+    def write_binding_core(
+        self, version: str, *, dep_version: str | None = None
+    ) -> None:
+        """Write `quadraui-binding-core/Cargo.toml`, including the
+        `quadraui` path dependency's own `version` requirement (mirrors the
+        real manifest: this crate also publishes to crates.io, so its
+        `quadraui` dependency can't be a bare `path` with no `version`).
+        Defaults that requirement's minor to `version`'s own minor, same as
+        `[package] version`, since the two should agree unless a test is
+        deliberately exercising drift between them.
+        """
+        resolved_dep_version = (
+            dep_version
+            if dep_version is not None
+            else ".".join(version.split(".")[:2])
+        )
         (self.root / "quadraui-binding-core" / "Cargo.toml").write_text(
-            f'[package]\nname = "quadraui-binding-core"\nversion = "{version}"\n',
+            "[package]\n"
+            'name = "quadraui-binding-core"\n'
+            f'version = "{version}"\n'
+            "\n[dependencies]\n"
+            f'quadraui = {{ path = "../quadraui", version = "{resolved_dep_version}" }}\n',
             encoding="utf-8",
         )
 
@@ -489,6 +508,31 @@ class CheckBindingVersionsCommandTests(unittest.TestCase):
             result = run_check_binding_versions(repo.root)
             self.assertEqual(result.returncode, 1)
             self.assertIn("quadraui-binding-core/Cargo.toml", result.stderr)
+
+    def test_fails_when_binding_core_quadraui_dependency_requirement_disagrees(self):
+        """Safety net for `scripts/release.py prepare`'s own rewrite: even
+        when `quadraui-binding-core`'s `[package] version` tracks the
+        crate's minor, a stale `quadraui` path dependency `version`
+        requirement is caught here rather than only surfacing as a `cargo
+        publish`-time resolver error."""
+        with BindingVersionFixtureRepo() as repo:
+            repo.write_binding_core("0.10.0", dep_version="0.9")
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-binding-core/Cargo.toml", result.stderr)
+            self.assertIn("quadraui` path", result.stderr)
+            self.assertIn("0.9", result.stderr)
+
+    def test_fails_when_binding_core_has_no_quadraui_dependency_line(self):
+        with BindingVersionFixtureRepo() as repo:
+            (repo.root / "quadraui-binding-core" / "Cargo.toml").write_text(
+                '[package]\nname = "quadraui-binding-core"\nversion = "0.10.0"\n',
+                encoding="utf-8",
+            )
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-binding-core/Cargo.toml", result.stderr)
+            self.assertIn("no", result.stderr)
 
     def test_fails_when_node_package_json_minor_disagrees(self):
         with BindingVersionFixtureRepo() as repo:

@@ -109,6 +109,7 @@ class ReleaseFixtureRepo:
         node_version: str = "0.1.0",
         with_binding_core: bool = False,
         binding_core_version: str = "0.1.0",
+        binding_core_dep_version: str | None = None,
         with_mcp: bool = False,
         mcp_pins_version: bool = False,
         with_py_changelog: bool = False,
@@ -193,11 +194,25 @@ class ReleaseFixtureRepo:
                 )
         if with_binding_core:
             (self.root / "quadraui-binding-core" / "src").mkdir(parents=True)
+            # Mirrors the real manifest's `quadraui = { path = "../quadraui",
+            # version = "X.Y", ... }` dependency: a path dependency that also
+            # publishes to crates.io carries a `version` requirement
+            # alongside the `path`, and `prepare` must keep it in step with
+            # `quadraui/Cargo.toml`'s own minor the same way it keeps this
+            # file's own `[package] version` in step.
+            dep_version = (
+                binding_core_dep_version
+                if binding_core_dep_version is not None
+                else ".".join(binding_core_version.split(".")[:2])
+            )
             (self.root / "quadraui-binding-core" / "Cargo.toml").write_text(
                 "[package]\n"
                 'name = "quadraui-binding-core"\n'
                 f'version = "{binding_core_version}"\n'
                 'edition = "2021"\n'
+                "\n"
+                "[dependencies]\n"
+                f'quadraui = {{ path = "../quadraui", version = "{dep_version}" }}\n'
             )
             (self.root / "quadraui-binding-core" / "src" / "lib.rs").write_text(
                 "pub fn b() {}\n"
@@ -1012,6 +1027,15 @@ class PrepareBindingVersionTrackingTests(unittest.TestCase):
             self.assertIn('version = "0.2.0"', repo.cargo_toml_text())
             self.assertIn('"version": "0.2.0"', repo.node_package_json_text())
             self.assertIn('version = "0.2.0"', repo.binding_core_cargo_toml_text())
+            # The `quadraui` path dependency's own `version` requirement
+            # moves to the new minor too, not just the `[package] version`
+            # line above it -- otherwise the `cargo update` below fails to
+            # resolve a path dependency whose local version no longer
+            # satisfies its own stale requirement.
+            self.assertIn(
+                'quadraui = { path = "../quadraui", version = "0.2" }',
+                repo.binding_core_cargo_toml_text(),
+            )
 
             # The lock carries binding-core's new version too (it's a
             # workspace member); quadraui-node's `package.json` isn't a
@@ -1032,6 +1056,29 @@ class PrepareBindingVersionTrackingTests(unittest.TestCase):
             # subject wording.
             self.assertIn("Release v0.2.0", commit_subject)
 
+    def test_prepare_fixes_stale_binding_core_dependency_requirement(self):
+        """Reproduces the resolver failure a stale `quadraui` path
+        dependency `version` requirement causes on a minor bump (mirrors
+        `PrepareWorkspaceResolutionTests`'s pinned-`quadraui-mcp` case):
+        without rewriting the requirement alongside `[package] version`,
+        `cargo update -p quadraui-binding-core --offline` fails to resolve
+        a local version that no longer satisfies it."""
+        with ReleaseFixtureRepo(
+            with_binding_core=True,
+            binding_core_version="0.1.0",
+            binding_core_dep_version="0.1",
+        ) as repo:
+            result = run_release(
+                ["prepare", "0.2.0", "--repo-dir", str(repo.root), "--date", "2026-10-11"],
+                repo.root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = repo.binding_core_cargo_toml_text()
+            self.assertIn('version = "0.2.0"', text)
+            self.assertIn(
+                'quadraui = { path = "../quadraui", version = "0.2" }', text
+            )
+
     def test_prepare_leaves_already_tracking_binding_untouched(self):
         with ReleaseFixtureRepo(
             with_node=True,
@@ -1048,6 +1095,10 @@ class PrepareBindingVersionTrackingTests(unittest.TestCase):
             # neither binding's own patch number is disturbed.
             self.assertIn('"version": "0.1.7"', repo.node_package_json_text())
             self.assertIn('version = "0.1.3"', repo.binding_core_cargo_toml_text())
+            self.assertIn(
+                'quadraui = { path = "../quadraui", version = "0.1" }',
+                repo.binding_core_cargo_toml_text(),
+            )
             self.assertNotIn("Also bumped", result.stdout)
 
     def test_prepare_bumps_node_changelog_and_package_lock_on_minor_release(self):

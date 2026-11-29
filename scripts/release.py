@@ -418,6 +418,44 @@ def minor_pair(version: str) -> tuple[int, int]:
     return (major, minor)
 
 
+def set_binding_core_quadraui_dependency_version(
+    text: str, new_minor: str, *, label: str
+) -> str:
+    """Rewrite quadraui-binding-core/Cargo.toml's `quadraui` path
+    dependency's `version` requirement (`quadraui = { path = "../quadraui",
+    version = "X.Y", ... }`) to `new_minor`.
+
+    `cargo publish`'s own verify build (and any real consumer outside this
+    workspace) resolves this dependency off the registry rather than the
+    local `path`, so the requirement must track `quadraui/Cargo.toml`'s own
+    minor the same way the `[package] version` line just above it does.
+    Left behind, it is a `cargo update -p quadraui --offline` resolver
+    error the moment `quadraui`'s new version stops satisfying the stale
+    requirement (`failed to select a version for the requirement
+    \\`quadraui = "^X.Y"\\` ... candidate versions found which didn't
+    match`) -- the same failure mode `PrepareWorkspaceResolutionTests`
+    covers for a workspace member that pins this dependency's version.
+    """
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if 'path = "../quadraui"' not in line:
+            continue
+        new_line, count = re.subn(
+            r'(version\s*=\s*)"[^"]+"', rf'\1"{new_minor}"', line, count=1
+        )
+        if count != 1:
+            raise ReleaseError(
+                f'`quadraui = {{ path = "../quadraui", ... }}` dependency '
+                f'line in {label} has no `version = "..."` field'
+            )
+        lines[i] = new_line
+        return "".join(lines)
+    raise ReleaseError(
+        f'could not find a `quadraui = {{ path = "../quadraui", version = '
+        f'"..." }}` dependency line in {label}'
+    )
+
+
 def pre_1_0_status_string(version: str) -> str:
     """The `` `X.Y.x` `` pre-1.0 status marker for `version`, e.g. "0.3.1"
     -> "0.3.x". Mirrors `tests/readme_truth.rs`'s `major_minor_x()`."""
@@ -749,6 +787,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         # doesn't exist in this checkout (mirrors `cmd_promote`'s own
         # `.exists()` guards for the same two files).
         target_minor = minor_pair(args.version)
+        target_minor_str = f"{target_minor[0]}.{target_minor[1]}"
 
         bump_binding_core = False
         if binding_core_cargo_toml_path.exists():
@@ -758,13 +797,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             )
             bump_binding_core = minor_pair(binding_core_current) != target_minor
             if bump_binding_core:
+                binding_core_text = set_version_line(
+                    binding_core_text,
+                    args.version,
+                    label="quadraui-binding-core/Cargo.toml",
+                )
+                # The `[package] version` bump above moves this crate's own
+                # version; its `quadraui` path dependency's `version`
+                # requirement is a separate string that `cargo update`
+                # never touches on its own, so it has to move here too --
+                # see `set_binding_core_quadraui_dependency_version`'s doc.
+                binding_core_text = set_binding_core_quadraui_dependency_version(
+                    binding_core_text,
+                    target_minor_str,
+                    label="quadraui-binding-core/Cargo.toml",
+                )
                 binding_core_cargo_toml_path.write_text(
-                    set_version_line(
-                        binding_core_text,
-                        args.version,
-                        label="quadraui-binding-core/Cargo.toml",
-                    ),
-                    encoding="utf-8",
+                    binding_core_text, encoding="utf-8"
                 )
                 lock_packages = (*lock_packages, "quadraui-binding-core")
 

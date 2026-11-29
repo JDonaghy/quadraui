@@ -297,6 +297,22 @@ BINDING_MANIFESTS: tuple[tuple[str, Callable[[str], str | None]], ...] = (
 )
 
 
+def binding_core_quadraui_dependency_version(cargo_toml_text: str) -> str | None:
+    """Return `quadraui-binding-core/Cargo.toml`'s `quadraui` path
+    dependency's `version` requirement (`quadraui = { path = "../quadraui",
+    version = "X.Y", ... }`), or `None` if that line is missing.
+
+    Reads the one line that names `path = "../quadraui"`, so it never
+    confuses this with the `[package]` version `manifest_version` reads, or
+    with any other dependency table's own `version` field.
+    """
+    for line in cargo_toml_text.splitlines():
+        if 'path = "../quadraui"' in line:
+            match = re.search(r'version\s*=\s*"([^"]+)"', line)
+            return match.group(1) if match else None
+    return None
+
+
 def cmd_check_binding_versions(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo_dir)
     crate_path = repo_dir / "quadraui" / "Cargo.toml"
@@ -314,19 +330,56 @@ def cmd_check_binding_versions(args: argparse.Namespace) -> int:
     crate_minor = minor_version(crate_version)
 
     mismatches: list[tuple[str, str]] = []
+    binding_core_text: str | None = None
     for rel_path, read_version in BINDING_MANIFESTS:
         path = repo_dir / rel_path
         if not path.is_file():
             print(f"::error::{path} does not exist", file=sys.stderr)
             return 1
-        version = read_version(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if rel_path == "quadraui-binding-core/Cargo.toml":
+            binding_core_text = text
+        version = read_version(text)
         if version is None:
             print(f"::error::{path} has no readable version", file=sys.stderr)
             return 1
         if minor_version(version) != crate_minor:
             mismatches.append((rel_path, version))
 
-    if mismatches:
+    # `quadraui-binding-core` also publishes to crates.io, so its `quadraui`
+    # path dependency carries its own `version` requirement alongside the
+    # `path` -- a second place the crate's minor has to be reflected,
+    # independent of the `[package] version` line `BINDING_MANIFESTS`
+    # already checks above. Catching drift here, on the bump PR, is the
+    # safety net for `scripts/release.py prepare`'s own
+    # `set_binding_core_quadraui_dependency_version` rewrite: if that ever
+    # regresses, this fails loudly instead of only surfacing as a `cargo
+    # publish`-time resolver error. Collected into `dep_error` rather than
+    # returned immediately, so it is reported alongside any `mismatches`
+    # below in one pass -- the same "every mismatching binding at once"
+    # shape the loop above already gives `mismatches` itself.
+    dep_error: str | None = None
+    if binding_core_text is not None:
+        dep_version = binding_core_quadraui_dependency_version(binding_core_text)
+        if dep_version is None:
+            dep_error = (
+                "quadraui-binding-core/Cargo.toml has no "
+                '`quadraui = { path = "../quadraui", version = "..." }` '
+                "dependency line"
+            )
+        elif minor_version(dep_version) != crate_minor:
+            dep_error = (
+                "quadraui-binding-core/Cargo.toml's `quadraui` path "
+                f"dependency declares version requirement {dep_version!r} "
+                f"(minor {minor_version(dep_version)}), which disagrees with "
+                f"quadraui/Cargo.toml's version {crate_version} (minor "
+                f"{crate_minor}). `scripts/release.py prepare` bumps this "
+                "requirement alongside quadraui-binding-core's own package "
+                f'version -- bump it by hand to `"{crate_minor}"` if it '
+                "drifted some other way."
+            )
+
+    if mismatches or dep_error:
         for rel_path, version in mismatches:
             print(
                 f"::error::{rel_path} declares version {version} (minor "
@@ -339,6 +392,8 @@ def cmd_check_binding_versions(args: argparse.Namespace) -> int:
                 "may move independently of the crate's.",
                 file=sys.stderr,
             )
+        if dep_error:
+            print(f"::error::{dep_error}", file=sys.stderr)
         return 1
 
     print(f"Binding versions agree with quadraui's minor version ({crate_minor}).")
