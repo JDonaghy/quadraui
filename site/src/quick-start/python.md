@@ -22,6 +22,8 @@ this exact file (`examples/hero/python/counter.py`):
 
 <!-- sample: examples/hero/python/counter.py -->
 ```python
+import sys
+
 from quadraui.app import App, Button, Column, Row, Text
 
 
@@ -47,7 +49,11 @@ class Counter:
 
 
 if __name__ == "__main__":
-    App(view=Counter().view).run_tui()  # q quits; or .run_native(title="Counter"): same Counter
+    app = App(view=Counter().view)
+    if "--gui" in sys.argv:
+        app.run_native(title="Counter")
+    else:
+        app.run_tui()  # q quits
 ```
 
 The three parts:
@@ -99,7 +105,12 @@ so `q` quits faster there.
 
 ## 4. Run it in a native window
 
-Change the last line's `.run_tui()` to `.run_native(title="Counter")`.
+```sh
+python counter.py --gui
+```
+
+`--gui` makes the `__main__` block call `.run_native(title="Counter")`
+instead of `.run_tui()`: the same `Counter`, in a window titled "Counter".
 
 - **macOS and Windows:** that is all. The wheels from PyPI include the
   native backend.

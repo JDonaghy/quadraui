@@ -11,10 +11,15 @@ each language:
 | Python | [`python/counter.py`](python/counter.py) | `python examples/hero/python/counter.py` | `python examples/hero/python/run_headless.py` |
 | Node (TSX) | [`node/counter.tsx`](node/counter.tsx) | `node examples/hero/node/run_tui.ts` | `node examples/hero/node/run_headless.ts` |
 
-A native window: `cargo run -p quadraui-hero --features tui,macos --bin
-counter-native` (or `tui,gtk` / `tui,win`) runs the same Rust `Counter`
-through `run_native`. In
-Python and Node, swap `run_tui()` for `run_native(...)`. `q` quits all three.
+Add `--gui` to any of the three to open the same counter in a native
+window instead: `cargo run -p quadraui-hero --features tui,macos --bin
+counter -- --gui` (or `tui,gtk` / `tui,win`), `python
+examples/hero/python/counter.py --gui`, `node examples/hero/node/run_tui.ts
+--gui`. Each program then calls `run_native` (`runNative` in Node) instead
+of `run_tui`. A build without a native backend reports that it has none:
+Rust returns `RunError::Backend(BackendError::Unsupported)`, Python raises
+`UnsupportedError`, and the prebuilt npm addons raise `NoNativeBackendError`.
+`q` quits all three.
 `node examples/hero/node/run_tui.ts path/to/app.tsx` runs a JSX file of your
 own the same way, which is how the Node quick start runs a reader's app until
 `@quadraui/node` is on npm (#3079).
@@ -29,7 +34,7 @@ Textual and React. Each one is a plain object with three parts:
 | **State** | `struct Counter { count: i32 }` | `self.count = 0` | `count = 0` |
 | **View**: state to a widget tree, rebuilt each frame | `fn view(&self) -> Node<Msg>` returning `column([...])` | `def view(self)` returning `Column(...)` | `view()` returning `<column>...</column>` |
 | **Update**: events change state | `.on_click(Msg::Inc)` on the nodes, applied by `fn update(&mut self, msg: Msg)` | `on_click=self.inc` callbacks on the nodes | `onClick={() => this.count++}` callbacks on the elements |
-| **Run** | `run_tui(Counter::default())` | `App(view=counter.view).run_tui()` | `new App({ view }).runTui()` |
+| **Run** | `run_tui(Counter::default())`, or `run_native_with(...)` with `--gui` | `App(view=counter.view).run_tui()`, or `.run_native(title=...)` with `--gui` | `new App({ view }).runTui()`, or `.runNative(title)` with `--gui` |
 
 None of them bind data, mark anything dirty, or ask for a redraw. A changed
 `count` appears because the next frame calls `view()` again. Widget ids

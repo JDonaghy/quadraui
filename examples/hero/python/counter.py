@@ -1,3 +1,5 @@
+import sys
+
 from quadraui.app import App, Button, Column, Row, Text
 
 
@@ -23,4 +25,8 @@ class Counter:
 
 
 if __name__ == "__main__":
-    App(view=Counter().view).run_tui()  # q quits; or .run_native(title="Counter"): same Counter
+    app = App(view=Counter().view)
+    if "--gui" in sys.argv:
+        app.run_native(title="Counter")
+    else:
+        app.run_tui()  # q quits

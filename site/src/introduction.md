@@ -26,6 +26,8 @@ from the same `Column` and `Row` tree.
 
 <!-- sample: examples/hero/python/counter.py -->
 ```python
+import sys
+
 from quadraui.app import App, Button, Column, Row, Text
 
 
@@ -51,7 +53,11 @@ class Counter:
 
 
 if __name__ == "__main__":
-    App(view=Counter().view).run_tui()  # q quits; or .run_native(title="Counter"): same Counter
+    app = App(view=Counter().view)
+    if "--gui" in sys.argv:
+        app.run_native(title="Counter")
+    else:
+        app.run_tui()  # q quits
 ```
 
 **TypeScript (JSX)**
@@ -78,7 +84,9 @@ class Counter {
 
 if (require.main === module) {
   const counter = new Counter();
-  new App({ view: () => counter.view() }).runTui(); // q quits; or .runNative("Counter"): same Counter
+  const app = new App({ view: () => counter.view() });
+  if (process.argv.includes("--gui")) app.runNative("Counter");
+  else app.runTui(); // q quits
 }
 module.exports = { Counter };
 ```
@@ -123,11 +131,16 @@ impl View for Counter {
 }
 
 fn main() -> Result<(), quadraui::RunError> {
-    run_tui(Counter::default()) // or run_native: the same Counter in a window
+    if std::env::args().any(|a| a == "--gui") {
+        run_native_with(Counter::default(), NativeOptions::new("Counter"))
+    } else {
+        run_tui(Counter::default()) // q quits
+    }
 }
 ```
 
-CI runs all three headless with the same clicks and checks the frame
+Each runs in the terminal; add `--gui` for a native window. CI runs all
+three headless with the same clicks and checks the frame
 (`examples/hero/`). [Bindings](bindings.md) lines them up part by part.
 
 ## Install
