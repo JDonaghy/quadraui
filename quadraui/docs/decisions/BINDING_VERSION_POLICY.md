@@ -40,13 +40,13 @@ a crate patch release does not force a binding release:
 | `quadraui-binding-core/Cargo.toml` | `[package] version` |
 | `quadraui-lua/Cargo.toml` | `[package] version` |
 
-`quadraui-binding-core` is included even though it is `publish = false` and
-has no independent release artifact of its own (see
-`BINDING_CORE_PUBLISH_POLICY.md`): it is the shared engine every binding
-leaf's own minor tracks, so its own version number should tell the same
-story at a glance, and a future extraction (per that policy's two options)
-inherits a version that already means something instead of starting from
-`0.1.0`.
+`quadraui-binding-core` and `quadraui-lua` both publish to crates.io on
+every `quadraui` release (`release.yml`, right after `quadraui` and in that
+order — see each manifest's own comment): `quadraui-binding-core` is the
+shared engine every binding leaf's own minor tracks, and `quadraui-lua`
+depends on it by path *and* version, so both need their own version number
+to tell the same story at a glance as every other binding in the table
+above.
 
 Enforced by `scripts/release_decide.py check-binding-versions`, wired into
 `ci.yml`'s `changelog-version-check` job (the `develop` -> `main` promotion
