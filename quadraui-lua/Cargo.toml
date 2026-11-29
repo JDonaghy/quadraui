@@ -1,0 +1,65 @@
+[package]
+name = "quadraui-lua"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# Not published yet -- flipping this is tracked separately (quadraui#3149),
+# the same two-step `quadraui-binding-core` itself went through.
+publish = false
+description = """\
+Embeddable Lua 5.4/5.3/LuaJIT binding over the quadraui widget kind \
+registry. A Rust host owns the event loop, the window and the placement; \
+Lua scripts only build descriptors (validated against the derived wire \
+schema) and receive the registry's typed events through per-widget \
+callbacks. Depends on quadraui and quadraui-binding-core only -- no \
+per-kind code.\
+"""
+
+[features]
+# `lua54` is the default Lua major; `vendored` rides along in the default
+# set too so `cargo build -p quadraui-lua` (and the workspace-wide `cargo
+# build --workspace` steps CI already runs) link mlua's bundled Lua 5.4
+# source and never need a system `liblua5.4-dev`/`lua54.pc` -- the same
+# "just works with no extra install step" default a plain `mlua = "0.9"`
+# dependency does not have on its own (upstream defaults `vendored` off).
+# A host picks a different Lua major/implementation, or a dynamically
+# linked system Lua, with `default-features = false, features = [...]` --
+# vimcode, this crate's first consumer, uses `["lua54", "vendored"]`
+# explicitly anyway, so this default doesn't change what it links. Each
+# feature below forwards to `mlua`'s own same-named feature with no
+# behaviour of its own; see that crate's docs for what each one links
+# against.
+default = ["lua54", "vendored"]
+lua54 = ["mlua/lua54"]
+lua53 = ["mlua/lua53"]
+luajit = ["mlua/luajit"]
+vendored = ["mlua/vendored"]
+
+[dependencies]
+# No backend feature needed: this crate never paints, hit-tests or runs a
+# loop -- it only builds and retains the JSON-shaped descriptors the host's
+# own `quadraui-binding-core` decode path (`wire::decode_layout_node` and
+# friends) turns into real widgets.
+quadraui = { path = "../quadraui" }
+# `schema` turns on `wire::schema::wire_schema`, the derived JSON Schema
+# this crate validates every Lua-built descriptor against -- the mechanism
+# that keeps this crate from needing a line of per-kind code: a kind added
+# later through `register_widget_kind_with_schema` is picked up the same
+# way the 48 static kinds are, with nothing here naming either.
+quadraui-binding-core = { path = "../quadraui-binding-core", features = ["schema"] }
+# `default-features = false` here is deliberate and independent of this
+# crate's own `[features]` table above: whichever Lua major/implementation
+# the embedder picks (or none, defaulting to `lua54`), `serialize` (the
+# `to_value`/`from_value` bridge between a Lua table and `serde_json::Value`
+# this crate's descriptor/event conversion runs on) is always on.
+mlua = { version = "0.9", default-features = false, features = ["serialize"] }
+serde_json = "1.0"
+# The validation medium for `ui.widget`/`ui.tree`: compiles the derived
+# wire schema's per-kind (and per-root) JSON Schema once and validates every
+# descriptor a Lua script builds against it, so a wrong type or a missing
+# required field is rejected before it ever reaches the store. No network
+# or file `$ref` resolution is needed -- the whole document is self-
+# contained, the same reason `quadraui-binding-core`'s own schema tests
+# disable it.
+jsonschema = { version = "0.63", default-features = false }
