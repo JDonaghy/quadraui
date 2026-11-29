@@ -205,6 +205,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo package (default features, full build verification)
         run: cargo package -p quadraui --locked
+      # quadraui-binding-core publishes to crates.io on every release
+      # (release.yml, right after `cargo publish -p quadraui`), so its own
+      # manifest needs the same build-verification proof as quadraui's own
+      # step above — a non-publishable manifest (a path dependency missing
+      # a `version`, bad `keywords`/`categories`, …) fails here, on the PR,
+      # rather than at release time after quadraui has already published.
+      - name: cargo package -p quadraui-binding-core (build verification)
+        run: cargo package -p quadraui-binding-core --locked
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
