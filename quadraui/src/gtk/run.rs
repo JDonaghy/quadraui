@@ -411,8 +411,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                 backend.clone(),
                 smoke.clone(),
                 smoke_failed.clone(),
-                // No control channel: `run_with` returns nothing to attach
-                // one to. `GtkRunner::new_with` is the path that has one.
+                // No control channel here; `GtkRunner::new_with` has one.
                 ControlSlot::default(),
                 title.clone(),
                 icon_name.clone(),
