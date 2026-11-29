@@ -12386,6 +12386,80 @@ fn cell_grid_f2_seeds_the_editor_with_the_cells_existing_text_not_empty() {
     );
 }
 
+/// F2 opens the edit in `CellEditMode::Edit`, where Left moves the caret
+/// inside the buffer instead of committing — so two Lefts then a
+/// character land that character mid-text and the grid cursor never
+/// leaves A1.
+#[test]
+fn cell_grid_f2_edit_mode_left_arrow_moves_the_caret_inside_the_text() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    press_with(&mut driver, NamedKey::F(2), Modifiers::default());
+    assert!(
+        driver.screen_contains("Mode Edit"),
+        "F2 starts the edit in Edit mode:\n{}",
+        driver.screen()
+    );
+
+    press_with(&mut driver, NamedKey::Left, Modifiers::default());
+    press_with(&mut driver, NamedKey::Left, Modifiers::default());
+    driver.type_char('-');
+    let after = driver.screen();
+    assert!(
+        after.contains("Regi-on"),
+        "two Lefts should move the caret back two characters, not commit:\n{after}"
+    );
+    assert!(
+        after.contains("Sel A1 (1 cell)"),
+        "the grid cursor stays on the edited cell:\n{after}"
+    );
+}
+
+/// Typing over a cell opens the edit in the default
+/// `CellEditMode::Enter`, where Left still commits and moves the grid
+/// cursor one column left.
+#[test]
+fn cell_grid_typing_starts_enter_mode_where_left_commits_and_moves() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    press_with(&mut driver, NamedKey::Right, Modifiers::default());
+    driver.type_char('5');
+    assert!(
+        driver.screen_contains("Mode Enter"),
+        "typing starts the edit in Enter mode:\n{}",
+        driver.screen()
+    );
+
+    press_with(&mut driver, NamedKey::Left, Modifiers::default());
+    let after = driver.screen();
+    assert!(
+        after.contains("Sel A1 (1 cell)"),
+        "Left should commit the edit and move the cursor one column left:\n{after}"
+    );
+    assert!(after.contains("Mode ready"), "the edit is over:\n{after}");
+}
+
+/// F2 pressed during an edit bubbles out of `CellGrid::handle` to the
+/// demo, which toggles the mode with it.
+#[test]
+fn cell_grid_f2_during_an_edit_toggles_the_keyboard_mode() {
+    let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);
+    driver.type_char('7');
+    assert!(driver.screen_contains("Mode Enter"), "{}", driver.screen());
+
+    press_with(&mut driver, NamedKey::F(2), Modifiers::default());
+    assert!(
+        driver.screen_contains("Mode Edit"),
+        "F2 during an edit switches to Edit mode:\n{}",
+        driver.screen()
+    );
+
+    press_with(&mut driver, NamedKey::F(2), Modifiers::default());
+    assert!(
+        driver.screen_contains("Mode Enter"),
+        "and back again:\n{}",
+        driver.screen()
+    );
+}
+
 #[test]
 fn cell_grid_tab_commits_and_moves_right_while_editing() {
     let mut driver = TuiDriver::new(CellGridDemo::new(), 100, 20);

@@ -397,7 +397,7 @@ pub(crate) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitives::cell_grid::{Cell, CellAlign, CellGridHit, CellStyle};
+    use crate::primitives::cell_grid::{Cell, CellAlign, CellEditMode, CellGridHit, CellStyle};
     use crate::tui::{ratatui_color, BufferCellSurface};
     use crate::types::{Color, WidgetId};
     use ratatui::buffer::Buffer;
@@ -473,6 +473,7 @@ mod tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }

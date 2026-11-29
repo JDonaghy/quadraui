@@ -20,6 +20,22 @@
 //! paints it) editing UI, and reports what the user did; formatting and
 //! computation stay the app's job.
 //!
+//! # Edit modes
+//!
+//! An in-cell edit runs in one of two keyboard modes, which the host
+//! picks with [`CellGrid::edit_mode`] when it seeds
+//! [`CellGrid::editing`]. In [`CellEditMode::Enter`] — the default, how
+//! a spreadsheet behaves when the user simply types over a cell — every
+//! arrow key commits the edit and moves the grid cursor. In
+//! [`CellEditMode::Edit`] — what F2, a double-click or a formula-bar
+//! click starts — Left and Right move the caret inside the text instead
+//! (Shift extends the text selection), while Up, Down, Enter, Tab and
+//! Escape still commit or cancel exactly as they do in `Enter` mode.
+//! Home and End move the caret in both modes. F2 pressed *during* an
+//! edit is never consumed: the grid answers [`crate::Handled::Ignored`]
+//! so it bubbles to the host, whose own key handling is what switches
+//! `edit_mode` between the two.
+//!
 //! # `cells` is a viewport-sized window, not the whole sheet
 //!
 //! [`CellGrid::row_count`]/[`CellGrid::col_count`] describe the full
@@ -349,6 +365,15 @@ pub struct CellGrid {
     /// events `handle` returns.
     #[serde(default)]
     pub editing: Option<CellEditState>,
+    /// Which keyboard mode an active [`Self::editing`] edit runs in — see
+    /// the module doc's "Edit modes" section. Unlike [`Self::editing`]
+    /// itself this one *is* the host's to set: it picks the mode when it
+    /// seeds `editing` (typed-over cell → [`CellEditMode::Enter`], F2 /
+    /// double-click / formula-bar click → [`CellEditMode::Edit`]) and may
+    /// change it mid-edit, e.g. when F2 bubbles back out of the grid as a
+    /// plain key press. Ignored while `editing` is `None`.
+    #[serde(default)]
+    pub edit_mode: CellEditMode,
     /// Paint a `theme.separator` column divider at every body/header
     /// column's right-edge cell on TUI — the same reservation
     /// [`crate::tui::data_table`]'s own `usable_width` makes for
@@ -370,6 +395,27 @@ pub struct CellGrid {
     /// column/row header strips are never striped.
     #[serde(default)]
     pub striped: bool,
+}
+
+/// Which spreadsheet keyboard mode an active [`CellGrid::editing`] edit
+/// runs in — see the module doc's "Edit modes" section for what each one
+/// does with Left/Right/Home/End.
+///
+/// `#[non_exhaustive]` so a future variant (a formula's point mode, say)
+/// can land without breaking an external exhaustive `match` — see
+/// `CLAUDE.md`'s *Downstream consumers* section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CellEditMode {
+    /// Typing over a cell: every arrow key commits the edit and moves
+    /// the grid cursor. The default.
+    #[default]
+    Enter,
+    /// F2, a double-click or a formula-bar click: Left and Right move
+    /// the caret inside the text instead of committing, and Shift
+    /// extends the text selection.
+    Edit,
 }
 
 /// Single-line inline edit state for [`CellGrid::editing`] — the text
@@ -429,6 +475,7 @@ impl CellGrid {
             has_focus: false,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }
@@ -2281,6 +2328,10 @@ impl CellGrid {
     /// [`Interactive::handle`] can only return one [`Handled::Event`],
     /// and the commit itself is the more specific of the two; everything
     /// else edits the in-progress text.
+    ///
+    /// Which of Left/Right/Home/End commit and which move the caret
+    /// depends on [`Self::edit_mode`] — see the module doc's "Edit modes"
+    /// section. F2 always bubbles so the host can switch that mode.
     fn handle_key_editing(
         &self,
         edit: &CellEditState,
@@ -2291,6 +2342,10 @@ impl CellGrid {
         cx: &mut EventCx,
     ) -> Handled<CellGridEvent> {
         let (row, col) = self.cursor;
+        // Only `Edit` opts the horizontal keys into caret motion, so a
+        // mode added later to this `#[non_exhaustive]` enum keeps the
+        // committing default until it says otherwise.
+        let caret_moves_in_text = matches!(self.edit_mode, CellEditMode::Edit);
         let mut commit_and = |nav: Handled<CellGridEvent>| -> Handled<CellGridEvent> {
             if let Handled::Event(navigated) = nav {
                 cx.emit(navigated.into_ui_event(cx.id));
@@ -2317,8 +2372,23 @@ impl CellGrid {
             }
             Key::Named(NamedKey::Up) => commit_and(self.navigate_by(-1, 0, false, layout)),
             Key::Named(NamedKey::Down) => commit_and(self.navigate_by(1, 0, false, layout)),
-            Key::Named(NamedKey::Left) => commit_and(self.navigate_by(0, -1, false, layout)),
-            Key::Named(NamedKey::Right) => commit_and(self.navigate_by(0, 1, false, layout)),
+            // Left/Right commit and move the grid cursor in
+            // `CellEditMode::Enter`; in `CellEditMode::Edit` they fall
+            // through to the text editor below instead, so the caret
+            // moves inside the buffer and Shift extends the text
+            // selection. Home/End reach that editor in both modes
+            // already, having no arm of their own here.
+            Key::Named(NamedKey::Left) if !caret_moves_in_text => {
+                commit_and(self.navigate_by(0, -1, false, layout))
+            }
+            Key::Named(NamedKey::Right) if !caret_moves_in_text => {
+                commit_and(self.navigate_by(0, 1, false, layout))
+            }
+
+            // Switching edit mode is the host's decision, not the grid's,
+            // so F2 bubbles rather than dying as a key the text editor
+            // does not interpret.
+            Key::Named(NamedKey::F(2)) => Handled::Ignored,
 
             // An Alt chord (a menu accelerator) is not this widget's to
             // claim; AltGr arrives as Ctrl+Alt and still types.
@@ -2642,6 +2712,7 @@ mod tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }
@@ -3239,6 +3310,7 @@ mod interactive_tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }
@@ -3720,6 +3792,100 @@ mod interactive_tests {
     }
 
     #[test]
+    fn edit_mode_defaults_to_enter() {
+        assert_eq!(CellEditMode::default(), CellEditMode::Enter);
+        assert_eq!(
+            CellGrid::new(WidgetId::new("g")).edit_mode,
+            CellEditMode::Enter
+        );
+    }
+
+    /// A descriptor serialised before `edit_mode` existed carries no such
+    /// key, and must still decode as the committing `Enter` mode.
+    #[test]
+    fn a_grid_json_without_edit_mode_deserialises_to_enter() {
+        let json = r#"{
+            "id": "sheet",
+            "row_count": 4,
+            "col_count": 4,
+            "default_row_height": 1.0,
+            "default_col_width": 8.0
+        }"#;
+        let decoded: CellGrid = serde_json::from_str(json).expect("CellGrid decodes");
+        assert_eq!(decoded.edit_mode, CellEditMode::Enter);
+    }
+
+    /// Switching modes is the host's call, so F2 during an edit bubbles
+    /// instead of dying inside the text editor.
+    #[test]
+    fn f2_while_editing_bubbles_to_the_host() {
+        let mut g = grid(5, 5);
+        g.editing = Some(CellEditState {
+            text: "hi".to_string(),
+            cursor: 2,
+            selection_anchor: None,
+            placeholder: None,
+        });
+        let layout = layout_for(&g);
+        let mut state = CellGridState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(g.id, &mut host);
+
+        let outcome = g.handle(
+            &mut state,
+            &key(NamedKey::F(2), Modifiers::default()),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    /// In `Edit` mode Shift+Left extends the *text* selection rather than
+    /// committing and moving the grid cursor.
+    #[test]
+    fn edit_mode_shift_left_extends_the_text_selection() {
+        let mut g = grid(5, 5);
+        g.edit_mode = CellEditMode::Edit;
+        g.editing = Some(CellEditState {
+            text: "abcd".to_string(),
+            cursor: 4,
+            selection_anchor: None,
+            placeholder: None,
+        });
+        let layout = layout_for(&g);
+        let mut state = CellGridState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(g.id, &mut host);
+
+        let outcome = g.handle(
+            &mut state,
+            &key(
+                NamedKey::Left,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            outcome,
+            Handled::Event(CellGridEvent::CellEditChanged {
+                row: 0,
+                col: 0,
+                edit: CellEditState {
+                    text: "abcd".to_string(),
+                    cursor: 3,
+                    selection_anchor: Some(4),
+                    placeholder: None,
+                },
+            })
+        );
+        assert!(host.emitted.is_empty(), "no navigation was emitted");
+    }
+
+    #[test]
     fn ctrl_c_while_editing_copies_the_selected_text() {
         let mut g = grid(5, 5);
         g.editing = Some(CellEditState {
@@ -4120,6 +4286,7 @@ mod a11y_tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }
@@ -4263,6 +4430,7 @@ mod range_as_tsv_tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }
@@ -4486,6 +4654,7 @@ mod native_surface_paint_tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         }
