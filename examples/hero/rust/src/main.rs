@@ -33,5 +33,9 @@ impl View for Counter {
 }
 
 fn main() -> Result<(), quadraui::RunError> {
-    run_tui(Counter::default()) // or run_native: the same Counter in a window
+    if std::env::args().any(|a| a == "--gui") {
+        run_native_with(Counter::default(), NativeOptions::new("Counter"))
+    } else {
+        run_tui(Counter::default()) // q quits
+    }
 }

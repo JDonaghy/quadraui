@@ -60,7 +60,11 @@ impl View for Counter {
 }
 
 fn main() -> Result<(), quadraui::RunError> {
-    run_tui(Counter::default()) // or run_native: the same Counter in a window
+    if std::env::args().any(|a| a == "--gui") {
+        run_native_with(Counter::default(), NativeOptions::new("Counter"))
+    } else {
+        run_tui(Counter::default()) // q quits
+    }
 }
 ```
 
@@ -105,8 +109,7 @@ input is piped or there is no terminal; a scripted run goes through
 
 ## 4. Run it in a native window
 
-Enable a native backend feature and call `run_native` instead of
-`run_tui`. Nothing else changes:
+Enable a native backend feature next to `tui`, then run with `--gui`:
 
 | Platform | Feature |
 |---|---|
@@ -114,15 +117,16 @@ Enable a native backend feature and call `run_native` instead of
 | Linux | `cargo add quadraui --features gtk` |
 | Windows | `cargo add quadraui --features win` |
 
-`run_native(Counter::default())` opens a window on the native backend this
-build enables, and returns `RunError::Backend(BackendError::Unsupported)`
-when there is none, so an app can fall back to `run_tui`.
-`run_native_with(Counter::default(), NativeOptions::new("Counter"))` also
-titles the window, as Python's `run_native(title=...)` and Node's
-`runNative(title)` do.
+```sh
+cargo run -- --gui
+```
 
-Enable `tui` and a native feature together to choose at run time, for
-example from a `--tui` flag.
+`--gui` makes `main` call
+`run_native_with(Counter::default(), NativeOptions::new("Counter"))`
+instead of `run_tui`: the same `Counter`, in a window titled "Counter", on
+the native backend this build enables. With none enabled it returns
+`RunError::Backend(BackendError::Unsupported)`, so an app can fall back to
+`run_tui`. `run_native(Counter::default())` is the same without a title.
 
 **Windows:** a binary using the `win` feature must embed the Common-Controls
 v6 manifest, or Windows refuses to start it (error 0xc0000139). Copy

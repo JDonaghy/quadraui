@@ -63,7 +63,9 @@ class Counter {
 
 if (require.main === module) {
   const counter = new Counter();
-  new App({ view: () => counter.view() }).runTui(); // q quits; or .runNative("Counter"): same Counter
+  const app = new App({ view: () => counter.view() });
+  if (process.argv.includes("--gui")) app.runNative("Counter");
+  else app.runTui(); // q quits
 }
 module.exports = { Counter };
 ```
@@ -123,15 +125,17 @@ it fails or hangs when input is piped or comes from `script`.
 
 ## 4. Run it in a native window
 
-The prebuilt addons from npm are terminal-only: `runNative()` raises
-`NoNativeBackendError` with them. A window needs the addon built from a
-clone with a native backend ([From a clone](#from-a-clone) has the
-setup; `libgtk-4-dev` is needed on Linux). Then change `.runTui()` to
-`.runNative("Counter")`, and from the clone's root:
+`--gui` makes the sample call `.runNative("Counter")` instead of
+`.runTui()`. The prebuilt addons from npm are terminal-only, so
+`npx tsx counter.tsx --gui` stops with `NoNativeBackendError` ("startNative
+requires this binary to be built with the gtk, macos, or win feature").
+A window needs the addon built from a clone with a native backend
+([From a clone](#from-a-clone) has the setup; `libgtk-4-dev` is needed on
+Linux). Then, from the clone's root:
 
 ```sh
 cd quadraui-node && npx napi build --platform --release --features macos && cd ..   # or gtk, win
-node examples/hero/node/run_tui.ts ~/counter/counter.tsx
+node examples/hero/node/run_tui.ts ~/counter/counter.tsx --gui
 ```
 
 ## 5. Test it headless

@@ -14,23 +14,17 @@ path = "src/main.rs"
 required-features = ["tui"]
 
 [[bin]]
-name = "counter-native"
-path = "src/bin/native.rs"
-# `tui` too: this reuses `src/main.rs` wholesale, whose `main` calls the TUI
-# runner.
-required-features = ["tui"]
-
-[[bin]]
 name = "hero-capture"
 path = "src/bin/capture.rs"
-# `tui` for the same reason as `counter-native`; `capture` for the PNG
-# encoder. Add `gtk`, `macos` or `win` for that backend's image.
+# `tui` because it reuses `src/main.rs` wholesale, whose `main` calls the TUI
+# runner; `capture` for the PNG encoder. Add `gtk`, `macos` or `win` for that
+# backend's image.
 required-features = ["tui", "capture"]
 
 [features]
 # No default backend, matching quadraui's own feature policy. Each feature
 # forwards to the identically-named one on quadraui. The hero program
-# (`src/main.rs`) needs `tui`; `src/bin/native.rs` reads the native ones.
+# (`src/main.rs`) needs `tui`; its `--gui` flag needs one of the native ones.
 tui = ["quadraui/tui"]
 gtk = ["quadraui/gtk"]
 macos = ["quadraui/macos"]
