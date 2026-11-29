@@ -10,6 +10,7 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-11-28
 ## [0.12.1] - 2026-11-28
 ## [0.12.0] - 2026-11-28
 ### Added

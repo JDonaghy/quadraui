@@ -23,6 +23,8 @@ built from the same `Column` and `Row` tree:
 
 <!-- sample: examples/hero/python/counter.py -->
 ```python
+import sys
+
 from quadraui.app import App, Button, Column, Row, Text
 
 
@@ -48,7 +50,11 @@ class Counter:
 
 
 if __name__ == "__main__":
-    App(view=Counter().view).run_tui()  # q quits; or .run_native(title="Counter"): same Counter
+    app = App(view=Counter().view)
+    if "--gui" in sys.argv:
+        app.run_native(title="Counter")
+    else:
+        app.run_tui()  # q quits
 ```
 
 **TypeScript (JSX)**
@@ -75,7 +81,9 @@ class Counter {
 
 if (require.main === module) {
   const counter = new Counter();
-  new App({ view: () => counter.view() }).runTui(); // q quits; or .runNative("Counter"): same Counter
+  const app = new App({ view: () => counter.view() });
+  if (process.argv.includes("--gui")) app.runNative("Counter");
+  else app.runTui(); // q quits
 }
 module.exports = { Counter };
 ```
@@ -120,21 +128,27 @@ impl View for Counter {
 }
 
 fn main() -> Result<(), quadraui::RunError> {
-    run_tui(Counter::default()) // or run_native: the same Counter in a window
+    if std::env::args().any(|a| a == "--gui") {
+        run_native_with(Counter::default(), NativeOptions::new("Counter"))
+    } else {
+        run_tui(Counter::default()) // q quits
+    }
 }
 ```
 
-All three are run headless in CI with the same clicks (`examples/hero/`).
+Each runs in the terminal; add `--gui` for a native window. All three are
+run headless in CI with the same clicks (`examples/hero/`).
 
 ```sh
 cargo add quadraui --features tui   # add gtk, macos or win for a native window
 pip install quadraui
-npm install @quadraui/node          # published with 0.12; until then, build from a clone
+npm install @quadraui/node          # prebuilt terminal-only addons; a native window needs a source build
 ```
 
-These track `develop`, which becomes 0.12: crates.io and PyPI carry 0.11
-today and npm has no package yet, so each quick start below shows how to
-run it from a clone until 0.12 ships.
+All three are published at 0.12: the crate on crates.io, `quadraui` on
+PyPI and `@quadraui/node` on npm. The docs site tracks `develop`, so a
+detail there can be newer than the last release; each quick start shows
+how to build from a clone to follow unreleased work.
 
 📖 **[Docs and quick starts](https://jdonaghy.github.io/quadraui)**
 ([Rust](https://jdonaghy.github.io/quadraui/quick-start/rust.html) ·
@@ -173,7 +187,7 @@ run it from a clone until 0.12 ships.
   current backend can do. Where a terminal cannot do something (a tray
   icon, a native dialog) the backend degrades and says so, rather than
   silently doing nothing.
-- **Heavily tested.** Around 8,600 tests, including headless
+- **Heavily tested.** Around 8,700 tests, including headless
   paint-then-click round trips on all four backends, an end-to-end
   `TuiDriver` that drives real example apps through the event loop, and
   benchmarks for 100k-row tables and trees and a 4k-line editor.
@@ -201,10 +215,9 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.12.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI at
-the same minor version. `@quadraui/node` is first published to npm with
-0.12, the next release, and the docs site already tracks `develop`, which
-becomes 0.12. Breaking changes are grouped
+`0.12.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`@quadraui/node` on npm at the same minor version. The docs site tracks
+`develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
 release may change is D-019 in
 [`quadraui/docs/decisions/DECISIONS.md`](quadraui/docs/decisions/DECISIONS.md);
@@ -251,9 +264,10 @@ tracker.
 quadraui = { version = "0.12", features = ["tui", "gtk"] }
 ```
 
-**Python and Node.js** — `pip install quadraui`, and
-`npm install @quadraui/node` once 0.12 publishes it (until then the Node
-quick start builds it from a clone). Both bindings are the same Rust renderer
+**Python and Node.js** — `pip install quadraui` and
+`npm install @quadraui/node` (prebuilt terminal-only addons for macOS
+arm64, Linux x64 and Windows x64; a native window from Node needs a
+source build with a backend feature). Both bindings are the same Rust renderer
 under a thin app layer (`quadraui.app`, `@quadraui/node/app`, with JSX for
 Node). Each has a five-minute quick start on the docs site:
 [Python](https://jdonaghy.github.io/quadraui/quick-start/python.html),

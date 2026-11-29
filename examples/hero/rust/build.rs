@@ -4,7 +4,7 @@
 //! service), which only comctl32 v6 exports. `cargo:rustc-link-arg` does not
 //! propagate across crates, so quadraui's own manifest embed
 //! (`quadraui/build.rs`) does not cover this crate's binaries. Without this,
-//! `counter-native` and `hero-capture` bind the legacy comctl32 5.82 and the
+//! `counter` and `hero-capture` bind the legacy comctl32 5.82 and the
 //! loader kills them before `main` with 0xc0000139
 //! (STATUS_ENTRYPOINT_NOT_FOUND). `quadraui-gallery/build.rs` does the same.
 

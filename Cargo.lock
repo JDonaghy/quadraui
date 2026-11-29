@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3586,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-py"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "objc2",
  "pyo3",

@@ -16,7 +16,7 @@ name: quadraui-node release
 # scaffolded once under `quadraui-node/npm/<platform>/` by `napi
 # create-npm-dirs` and checked in). The root package's `optionalDependencies`
 # (one entry per platform package, same version -- written at publish time
-# by `napi pre-publish` below, never checked in, since `npm ci` on every
+# by the per-platform publish step below, never checked in, since `npm ci` on every
 # push/PR would otherwise need those packages to already exist on npm) is
 # how `npm install
 # @quadraui/node` on a given OS/arch ends up with exactly that platform's
@@ -41,7 +41,7 @@ name: quadraui-node release
 # of the four packages needs a one-time manual `npm publish` from an
 # authenticated maintainer account before this workflow's trusted-publishing
 # run can take over for every release after that. Until both are done, the
-# `publish` job fails at whichever `npm publish`/`napi pre-publish` step
+# `publish` job fails at whichever `npm publish` step
 # reaches the not-yet-configured package -- the `build` jobs still succeed
 # and upload the prebuilt binaries as workflow artifacts, so nothing is lost
 # even before that setup lands.
@@ -206,8 +206,7 @@ jobs:
       contents: read
       # Lets npm's CLI request the OIDC token npm's trusted publisher
       # exchanges for an upload credential, for both the per-platform
-      # packages `napi pre-publish` publishes and the root package `npm
-      # publish` below publishes directly.
+      # packages and the root package `npm publish` publishes below.
       id-token: write
     defaults:
       run:
@@ -244,30 +243,46 @@ jobs:
         run: rm -f *.node
       - name: Collect binaries into their per-platform packages
         run: npm run artifacts
+      # The checked-in `npm/<platform>/package.json` files carry a stale
+      # version; `napi version` rewrites each one to the root package's
+      # version so every platform package publishes in lockstep with it.
+      - name: Sync platform package versions to the root version
+        run: npx napi version
       # Publishes `@quadraui/node-darwin-arm64`/`-linux-x64-gnu`/
       # `-win32-x64-msvc` (each `npm/<platform>/package.json`'s
       # `publishConfig.access: public`, needed since every one is scoped)
       # and writes this checkout's `quadraui-node/package.json`
-      # `optionalDependencies` from the `napi.targets` list -- that rewrite is never committed
-      # back; it only needs to be on disk for the `npm publish` step below,
-      # the same "prepare in the ephemeral checkout, never push it back"
-      # shape `quadraui-py-wheels.yml` uses for its own build-time file
-      # changes. `--no-gh-release` is explicit: `--tag-style npm`'s derived
-      # tag is `v<version>`, the crate's own tag namespace this file's
-      # header says must not collide with, and this job has no
-      # `contents: write`/`GITHUB_TOKEN` to create a GitHub release with
-      # anyway.
-      - name: Publish per-platform optional-dependency packages
-        run: npx napi pre-publish -t npm --no-gh-release
+      # `optionalDependencies` with one entry per platform package. That
+      # rewrite is never committed back; it only needs to be on disk for the
+      # root package's `npm publish` below, the same "prepare in the
+      # ephemeral checkout, never push it back" shape
+      # `quadraui-py-wheels.yml` uses for its own build-time file changes.
+      #
       # npm refuses to attach a trusted publisher to a package that does not
       # exist yet, so the first version of each package is published by hand
       # and this workflow's run for that same tag finds it already on the
-      # registry. `napi pre-publish` above already skips an already-published
-      # platform package; this skips the root one the same way instead of
-      # failing on npm's "cannot publish over the previously published
-      # versions" error. Any other `npm view` outcome (the package or version
-      # is not on npm yet, a registry hiccup) falls through to `npm publish`,
-      # which then reports the real error itself.
+      # registry. A platform package whose version is already on npm is
+      # skipped rather than re-published, which npm would refuse with
+      # "cannot publish over the previously published versions". Any other
+      # `npm view` outcome (the package or version is not on npm yet, a
+      # registry hiccup) falls through to `npm publish`, which then reports
+      # the real error itself.
+      - name: Publish per-platform optional-dependency packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          for dir in npm/*/; do
+            name=$(node -p "require('./${dir}package.json').name")
+            npm pkg set "optionalDependencies.${name}=${version}"
+            if [ "$(npm view "${name}@${version}" version 2>/dev/null || true)" = "${version}" ]; then
+              echo "${name}@${version} is already on npm; skipping publish"
+              continue
+            fi
+            (cd "$dir" && npm publish)
+          done
+      # The root package is skipped the same way when its version is already
+      # on npm.
       - name: Publish @quadraui/node
         shell: bash
         run: |

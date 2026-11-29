@@ -351,8 +351,19 @@ pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), RunError> {
     run_with(app, RunConfig::default())
 }
 
+/// What [`run_with`] hands GLib: the program name, positional (file/URL)
+/// arguments and `--gapplication-*` options, but not the app's own flags.
+fn glib_argv(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut args = args.into_iter();
+    args.next()
+        .into_iter()
+        .chain(args.filter(|arg| !arg.starts_with('-') || arg.starts_with("--gapplication-")))
+        .collect()
+}
+
 /// Same as [`run`], but with a caller-supplied [`RunConfig`] (app id +
-/// window title) instead of the generic quadraui defaults.
+/// window title) instead of the generic quadraui defaults. GLib sees only
+/// the arguments [`glib_argv`] keeps, so an app's own flags reach the app.
 pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), RunError> {
     let app = Rc::new(RefCell::new(app));
     let backend = Rc::new(RefCell::new(GtkBackend::new()));
@@ -400,11 +411,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                 backend.clone(),
                 smoke.clone(),
                 smoke_failed.clone(),
-                // `run`/`run_with` own the process end to end and return
-                // nothing a caller could later attach a control channel
-                // to — mirrors `tui::run`/`run_with`, which likewise never
-                // call `TuiRunner::attach_control`. `GtkRunner::new_with`
-                // below is the one path that threads a real slot through.
+                // No control channel here; `GtkRunner::new_with` has one.
                 ControlSlot::default(),
                 title.clone(),
                 icon_name.clone(),
@@ -412,18 +419,10 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
         });
     }
 
-    // GLib emits `open` *instead of* `activate` whenever the
-    // launch carries file/URL arguments — at first launch (a registered
-    // `.myext` file double-clicked in a file manager, a `myapp://` URL
-    // activation) or, with `single_instance` on, forwarded here from a
-    // second launch via GLib's own D-Bus dedup (no extra wiring needed
-    // for that half — see `RunConfig::single_instance`'s doc). Either
-    // way `activate` never separately fires for this same launch, so
-    // `gapp.windows()` being empty is exactly the "no window built yet"
-    // signal: build one via the same `activate` this closure otherwise
-    // shares nothing with, so a files-at-launch invocation still gets a
-    // window instead of silently pushing an event nothing will ever
-    // read.
+    // GLib emits `open` *instead of* `activate` when the launch carries
+    // file/URL arguments (at first launch, or forwarded from a second
+    // launch with `single_instance` on), so with no window yet this builds
+    // one before pushing the event.
     {
         let app = app.clone();
         let backend = backend.clone();
@@ -462,7 +461,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
         });
     }
 
-    let glib_code = gapp.run();
+    let glib_code = gapp.run_with_args(&glib_argv(std::env::args()));
     // Smoke-mode failures (bad window size, clipboard round-trip mismatch
     // — see `schedule_smoke_check`) override GLib's own exit code so an
     // `xvfb-run` caller sees a non-zero status even though the app itself
@@ -3208,6 +3207,18 @@ mod window_close_tests {
             300,
         );
         assert_eq!(driver.dispatch(UiEvent::WindowClose), Reaction::Redraw);
+    }
+}
+
+#[cfg(test)]
+mod glib_argv_tests {
+    #[test]
+    fn app_flags_are_dropped_and_files_and_gapplication_options_kept() {
+        let argv = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let given = argv(&["-app", "--gui", "notes.txt", "-v", "--gapplication-service"]);
+        let expected = argv(&["-app", "notes.txt", "--gapplication-service"]);
+        assert_eq!(super::glib_argv(given), expected);
+        assert!(super::glib_argv(Vec::new()).is_empty());
     }
 }
 

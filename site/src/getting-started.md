@@ -7,9 +7,9 @@ native window wherever the table below has a native backend for you.
 
 | | Install | Quick start |
 |---|---|---|
-| **Rust** | `cargo add quadraui --features tui` (0.12; until it ships, from git) | [Rust](quick-start/rust.md) |
+| **Rust** | `cargo add quadraui --features tui` | [Rust](quick-start/rust.md) |
 | **Python** 3.8+ | `pip install quadraui` | [Python](quick-start/python.md) |
-| **Node.js** 22+ / TypeScript | from a clone until 0.12; then `npm install @quadraui/node` | [Node and TypeScript](quick-start/node.md) |
+| **Node.js** 22+ / TypeScript | `npm install @quadraui/node` | [Node and TypeScript](quick-start/node.md) |
 
 ## Which backends you get
 
@@ -32,7 +32,8 @@ The prebuilt Node addons that `npm install @quadraui/node` downloads are
 terminal-only on every platform: `runNative()` raises
 `NoNativeBackendError`. A native Node window needs the addon built from
 source with `--features macos`, `--features gtk` or `--features win`.
-Each quick start shows the source build.
+Each quick start shows the source build, which is also how to follow
+unreleased `develop` work.
 
 ## Try it without writing code
 

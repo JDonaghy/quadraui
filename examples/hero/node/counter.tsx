@@ -18,6 +18,8 @@ class Counter {
 
 if (require.main === module) {
   const counter = new Counter();
-  new App({ view: () => counter.view() }).runTui(); // q quits; or .runNative("Counter"): same Counter
+  const app = new App({ view: () => counter.view() });
+  if (process.argv.includes("--gui")) app.runNative("Counter");
+  else app.runTui(); // q quits
 }
 module.exports = { Counter };

@@ -542,9 +542,10 @@ impl MultiSectionView {
             _ => return None,
         };
         let body = layout.section(idx)?.body_bounds;
-        let content =
-            super::msv_body_measure(&section.body, &section.aux, layout.line_height as f64)
-                .content_size;
+        let content = layout
+            .body_line_heights
+            .measure(&section.body, &section.aux)
+            .content_size;
         if rows == 0 || content <= 0.0 {
             return None;
         }

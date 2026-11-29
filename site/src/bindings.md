@@ -41,8 +41,9 @@ has the table.
   `quit_keys=False` and Node with `quitKeys: false`. Python and Node quit
   from any callback with `app.quit()`; a Rust `update` returns
   `Command::Exit`.
-- **Node from npm.** `@quadraui/node` is first published with 0.12; until
-  then Node apps run from a clone ([Node quick start](quick-start/node.md)).
+- **Node from npm.** `npm install @quadraui/node` installs a prebuilt,
+  terminal-only addon for macOS arm64, Linux x64 (glibc 2.17+) and
+  Windows x64 ([Node quick start](quick-start/node.md)).
 - **Text.** Rust has `text("...")`, Python `Text("...")` and Node `<text>` /
   `Text()`, all sized to their content. A span's `fg`/`bg` are optional
   everywhere.
@@ -68,7 +69,7 @@ by `scripts/gen_wire_types.py`, and CI fails if they drift:
   [`js/app/nodes.ts`](https://github.com/JDonaghy/quadraui/blob/develop/quadraui-node/js/app/nodes.ts).
 
 **Versions.** The bindings' minor version always equals the Rust crate's:
-`quadraui` 0.N.x on PyPI pairs with crate 0.N.x, and so will
-`@quadraui/node` from 0.12, its first npm release. The last release is
-0.11; these pages track `develop`, which becomes 0.12. The policy is
+`quadraui` 0.N.x on PyPI and `@quadraui/node` 0.N.x on npm pair with
+crate 0.N.x. The last release is 0.12; these pages track `develop`, so a
+detail here can be newer than it. The policy is
 [`BINDING_VERSION_POLICY.md`](https://github.com/JDonaghy/quadraui/blob/develop/quadraui/docs/decisions/BINDING_VERSION_POLICY.md).

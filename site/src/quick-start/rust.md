@@ -8,15 +8,15 @@ native window also needs GTK4's development files
 
 ```sh
 cargo new counter && cd counter
-cargo add quadraui --git https://github.com/JDonaghy/quadraui --branch develop --features tui
+cargo add quadraui --features tui
 ```
 
-> **Versions.** These pages track `develop`, which becomes 0.12. The last
-> crates.io release is 0.11, which lacks the app layer this page uses, so
-> until 0.12 is published take the crate from git as above.
+> **Versions.** That installs the last release, 0.12, from crates.io.
+> These pages track `develop`, so a detail here can be newer than it. To
+> follow unreleased work, take the crate from git instead:
+> `cargo add quadraui --git https://github.com/JDonaghy/quadraui --branch develop --features tui`.
 > `cargo add` records the commit it fetched in `Cargo.lock`, so the build
-> stays on it until you run `cargo update`. After 0.12 it is
-> `cargo add quadraui --features tui`.
+> stays on it until you run `cargo update`.
 
 ## 2. Write the app
 
@@ -60,7 +60,11 @@ impl View for Counter {
 }
 
 fn main() -> Result<(), quadraui::RunError> {
-    run_tui(Counter::default()) // or run_native: the same Counter in a window
+    if std::env::args().any(|a| a == "--gui") {
+        run_native_with(Counter::default(), NativeOptions::new("Counter"))
+    } else {
+        run_tui(Counter::default()) // q quits
+    }
 }
 ```
 
@@ -105,8 +109,7 @@ input is piped or there is no terminal; a scripted run goes through
 
 ## 4. Run it in a native window
 
-Enable a native backend feature and call `run_native` instead of
-`run_tui`. Nothing else changes:
+Enable a native backend feature next to `tui`, then run with `--gui`:
 
 | Platform | Feature |
 |---|---|
@@ -114,15 +117,16 @@ Enable a native backend feature and call `run_native` instead of
 | Linux | `cargo add quadraui --features gtk` |
 | Windows | `cargo add quadraui --features win` |
 
-`run_native(Counter::default())` opens a window on the native backend this
-build enables, and returns `RunError::Backend(BackendError::Unsupported)`
-when there is none, so an app can fall back to `run_tui`.
-`run_native_with(Counter::default(), NativeOptions::new("Counter"))` also
-titles the window, as Python's `run_native(title=...)` and Node's
-`runNative(title)` do.
+```sh
+cargo run -- --gui
+```
 
-Enable `tui` and a native feature together to choose at run time, for
-example from a `--tui` flag.
+`--gui` makes `main` call
+`run_native_with(Counter::default(), NativeOptions::new("Counter"))`
+instead of `run_tui`: the same `Counter`, in a window titled "Counter", on
+the native backend this build enables. With none enabled it returns
+`RunError::Backend(BackendError::Unsupported)`, so an app can fall back to
+`run_tui`. `run_native(Counter::default())` is the same without a title.
 
 **Windows:** a binary using the `win` feature must embed the Common-Controls
 v6 manifest, or Windows refuses to start it (error 0xc0000139). Copy
