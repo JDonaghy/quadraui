@@ -61,6 +61,20 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-11-28
+### Fixed
+- `restore_from_trash` now finds a trashed item when the caller spells its
+  path differently from the canonical form the trash recorded (#3129) — a
+  Windows 8.3 short path such as `C:\Users\RUNNER~1\...`, a `..` or
+  symlinked component, or a relative path. Both sides are compared with
+  the parent directory canonicalized, the same normalization
+  `move_to_trash` applies, instead of literally. The `trash` dependency
+  floor rises to 5.3, whose Windows listing reports an item's real file
+  name instead of its shell display name (which drops the extension when
+  Explorer hides known extensions, the Windows default) — without it,
+  Windows restores neither matched nor put the file back under its own
+  name.
+
 ## [0.12.0] - 2026-11-28
 ### Added
 - `GtkBackend` now overrides `draw_context_menu_with_state`,
