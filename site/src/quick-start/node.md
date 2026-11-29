@@ -1,34 +1,43 @@
 # Quick start: Node and TypeScript
 
-You need Node.js 22.18 or newer (22.6 to 22.17 work with
-`--experimental-strip-types`), because the runners below are `.ts` files
-that Node runs directly. `@quadraui/node` carries the Rust renderer as a
-native addon.
+You need Node.js 22 or newer. `@quadraui/node` carries the Rust renderer
+as a native addon, and `npm install @quadraui/node` installs a prebuilt,
+terminal-only one for macOS arm64, Linux x64 (glibc 2.17+) and Windows
+x64. A native window from Node still needs the addon built from source
+with a backend feature (step 4); so does any other platform.
 
-> **Status: run it from a clone today.** `@quadraui/node` is first
-> published to npm with quadraui 0.12
-> ([#3079](https://github.com/JDonaghy/quadraui/issues/3079)). Until then
-> this page runs your app through the clone's own loader, which CI uses.
-> [From npm](#from-npm-after-012) shows the setup for an installed package;
-> CI already runs it against `npm pack` tarballs of the clone.
-
-## 1. Get quadraui
+## 1. Make a project
 
 ```sh
-git clone https://github.com/JDonaghy/quadraui
-cd quadraui/quadraui-node && npm ci && npm run build:debug && npm run build:dist && cd ..
+mkdir counter && cd counter && npm init -y
+npm install @quadraui/node
+npm install --save-dev tsx typescript @types/node
 ```
 
-`npm ci` installs the exact locked versions without touching
-`package-lock.json`. npm 11 may warn that esbuild's install script was
-blocked by `allow-scripts`; the loader works anyway, so you can ignore it.
-`build:debug` compiles the native addon (it needs a Rust toolchain), and
-`build:dist` compiles the package's TypeScript to `dist/`, where its
-entry points live.
+Save this as `tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "strict": true,
+    "module": "node16",
+    "target": "es2020",
+    "types": ["node"],
+    "jsx": "react-jsx",
+    "jsxImportSource": "@quadraui/node"
+  }
+}
+```
+
+`"module": "node16"` (or `"nodenext"`, or `"bundler"` with a bundler) is
+what makes `tsc` read the package's `exports` map, so
+`@quadraui/node/app` and the JSX runtime resolve with their types.
+`@types/node` and `"types": ["node"]` let `tsc` see `require.main` and
+`module`. `tsx` runs `.tsx` files directly, JSX included.
 
 ## 2. Write the app
 
-Save this anywhere, for example `~/counter/counter.tsx`. It is the counter
+Save this as `counter.tsx`. It is the counter
 from the README, and CI runs and type-checks this exact file
 (`examples/hero/node/counter.tsx`):
 
@@ -70,9 +79,8 @@ The three parts:
 
 Lowercase tags are quadraui's built-in widgets, typed from the same
 generated schema as the Rust side, so an editor or `tsc` flags a misspelled
-prop or a wrong argument to `App`. `run_tui.ts` (step 3) strips the types
-without checking them; to type-check your own file, give it the
-`tsconfig.json` under [From npm](#from-npm-after-012).
+prop or a wrong argument to `App`. `tsx` (step 3) strips the types
+without checking them; `npx tsc --noEmit` type-checks the project.
 
 The file is CommonJS, the module style Node's `require` loads: `import`
 brings in quadraui, `require.main === module` starts the app only when the
@@ -103,16 +111,11 @@ Some details the sample does not explain:
 
 ## 3. Run it in the terminal
 
-From the clone's root:
-
 ```sh
-node examples/hero/node/run_tui.ts ~/counter/counter.tsx
+npx tsx counter.tsx
 ```
 
-`run_tui.ts` compiles the file's JSX in memory with esbuild, points
-`@quadraui/node/*` at the clone, and runs it as the main module. With no
-argument it runs the clone's own copy of the counter. Click `+` and `-`, or
-Tab to a button and press Enter. `q` quits.
+Click `+` and `-`, or Tab to a button and press Enter. `q` quits.
 
 Run it in a real terminal (tmux and ssh are fine). The terminal backend
 asks the terminal for its cursor position and capabilities at startup, so
@@ -120,8 +123,11 @@ it fails or hangs when input is piped or comes from `script`.
 
 ## 4. Run it in a native window
 
-Change `.runTui()` to `.runNative("Counter")`, and build the addon
-with a native backend (`libgtk-4-dev` is needed on Linux):
+The prebuilt addons from npm are terminal-only: `runNative()` raises
+`NoNativeBackendError` with them. A window needs the addon built from a
+clone with a native backend ([From a clone](#from-a-clone) has the
+setup; `libgtk-4-dev` is needed on Linux). Then change `.runTui()` to
+`.runNative("Counter")`, and from the clone's root:
 
 ```sh
 cd quadraui-node && npx napi build --platform --release --features macos && cd ..   # or gtk, win
@@ -131,7 +137,7 @@ node examples/hero/node/run_tui.ts ~/counter/counter.tsx
 ## 5. Test it headless
 
 `@quadraui/node/testing` renders the app off screen. You click what was
-painted, by its text, and read the frame back. From
+painted, by its text, and read the frame back. CI's own check is
 `examples/hero/node/run_headless.ts`, which loads `counter.tsx` and the
 two modules through the clone's loader:
 
@@ -153,9 +159,9 @@ console.log(h.screen());
 if (!h.contains("Count: 1")) throw new Error(h.screen());
 ```
 
-A test of your own app is a file of its own, run the same way
-(`node examples/hero/node/run_tui.ts ~/counter/counter.test.tsx`), with
-plain imports. This one is `examples/hero/node/counter.test.tsx`:
+A test of your own app is a file of its own with plain imports, run with
+`npx tsx counter.test.tsx`. This one is
+`examples/hero/node/counter.test.tsx`:
 
 <!-- sample: examples/hero/node/counter.test.tsx -->
 ```tsx
@@ -270,37 +276,26 @@ object: `Button("+", { id: "inc", onClick })` and `Column([a, b])`, and
 `tsc` rejects `Button({ id, label })`. A whole app in this style is
 `quadraui-node/examples/sample_app.ts`.
 
-## From npm (after 0.12)
+## From a clone
 
-Once `@quadraui/node` is on npm, a project of your own looks like this.
-Until then, `npm pack` in the clone's `quadraui-node/` (and in
-`quadraui-node/npm/<your platform>/`, with the built `.node` file copied
-in) gives you tarballs to `npm install` instead.
+To follow unreleased `develop` work, or to build a native-window addon,
+run your app through a clone instead of the npm package. This is how CI
+runs the pages above:
 
 ```sh
-mkdir counter && cd counter && npm init -y
-npm install @quadraui/node
-npm install --save-dev tsx typescript @types/node
+git clone https://github.com/JDonaghy/quadraui
+cd quadraui/quadraui-node && npm ci && npm run build:debug && npm run build:dist && cd ..
+node examples/hero/node/run_tui.ts ~/counter/counter.tsx
 ```
 
-```json
-{
-  "compilerOptions": {
-    "strict": true,
-    "module": "node16",
-    "target": "es2020",
-    "types": ["node"],
-    "jsx": "react-jsx",
-    "jsxImportSource": "@quadraui/node"
-  }
-}
-```
-
-`"module": "node16"` (or `"nodenext"`, or `"bundler"` with a bundler) is
-what makes `tsc` read the package's `exports` map, so
-`@quadraui/node/app` and the JSX runtime resolve with their types.
-`@types/node` and `"types": ["node"]` let `tsc` see `require.main` and
-`module`. Then `npx tsx counter.tsx` runs the app.
+`build:debug` compiles the native addon (it needs a Rust toolchain), and
+`build:dist` compiles the package's TypeScript to `dist/`, where its
+entry points live. npm 11 may warn that esbuild's install script was
+blocked by `allow-scripts`; the loader works anyway. `run_tui.ts` (Node
+22.18 or newer, or 22.6 to 22.17 with `--experimental-strip-types`)
+compiles the file's JSX in memory with esbuild, points `@quadraui/node/*`
+at the clone, and runs it as the main module. With no argument it runs
+the clone's own copy of the counter.
 
 ## More
 

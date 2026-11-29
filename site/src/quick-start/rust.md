@@ -8,15 +8,15 @@ native window also needs GTK4's development files
 
 ```sh
 cargo new counter && cd counter
-cargo add quadraui --git https://github.com/JDonaghy/quadraui --branch develop --features tui
+cargo add quadraui --features tui
 ```
 
-> **Versions.** These pages track `develop`, which becomes 0.12. The last
-> crates.io release is 0.11, which lacks the app layer this page uses, so
-> until 0.12 is published take the crate from git as above.
+> **Versions.** That installs the last release, 0.12, from crates.io.
+> These pages track `develop`, so a detail here can be newer than it. To
+> follow unreleased work, take the crate from git instead:
+> `cargo add quadraui --git https://github.com/JDonaghy/quadraui --branch develop --features tui`.
 > `cargo add` records the commit it fetched in `Cargo.lock`, so the build
-> stays on it until you run `cargo update`. After 0.12 it is
-> `cargo add quadraui --features tui`.
+> stays on it until you run `cargo update`.
 
 ## 2. Write the app
 

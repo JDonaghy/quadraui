@@ -3,13 +3,10 @@
 You need Python 3.8 or newer. Nothing else: the wheel carries the Rust
 renderer.
 
-> **Versions.** These pages track `develop`, which becomes quadraui 0.12.
-> The `quadraui` wheel on PyPI is the last release (0.11 today); it has
-> the `quadraui.app` layer used here, but a detail on these pages can be
-> newer. To run exactly what they describe, build from a clone:
-> `cd quadraui/quadraui-py && maturin develop --release`. A clone still
-> reports version 0.11.0 until the release bumps it, so the version
-> number does not tell the two apart.
+> **Versions.** `pip install quadraui` installs the last release, 0.12.
+> These pages track `develop`, so a detail here can be newer than it. To
+> follow unreleased work, build from a clone:
+> `cd quadraui/quadraui-py && maturin develop --release`.
 
 ## 1. Install
 
