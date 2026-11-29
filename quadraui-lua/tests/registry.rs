@@ -288,6 +288,27 @@ fn a_keyed_row_update_on_a_5000_row_table_is_an_o1_sized_patch() {
     assert_eq!(rows.len(), 5000, "the rest of the table must be untouched");
     assert_eq!(rows[2499]["text"], serde_json::json!("Updated"));
     assert_eq!(rows[0]["text"], serde_json::json!("Row 1"));
+
+    // The host's own read path (`take_changes`) must see the same O(1)
+    // patch, not the whole 5,000-row table: this is what actually reaches
+    // the host, as opposed to what `update_row` merely returned to Lua.
+    let changes = ui.take_changes();
+    let (changed_id, change) = changes
+        .last()
+        .expect("update_row should have queued a change for the host");
+    assert_eq!(*changed_id, WidgetId::new("ml:big"));
+    match change {
+        quadraui_lua::Change::Row(quadraui_lua::RowChange::Updated { field, key, row }) => {
+            assert_eq!(field, "rows");
+            assert_eq!(key, &serde_json::json!("row-2500"));
+            assert_eq!(
+                row.as_object().unwrap().len(),
+                3,
+                "the host's own queue must carry only the one row, not the table"
+            );
+        }
+        other => panic!("expected the host's queue to carry a RowChange::Updated, got {other:?}"),
+    }
 }
 
 /// A callback error raised from an event handler is caught and reported
@@ -325,4 +346,103 @@ fn a_callback_error_is_isolated_and_a_later_callback_still_runs() {
 
     let good_saw: Option<bool> = ui.lua().globals().get("good_saw").unwrap();
     assert_eq!(good_saw, Some(true), "a later callback must still run");
+}
+
+/// A one-shot handler that unregisters itself (`h:off(...)`) from inside
+/// its own callback must not panic the host: `dispatch_event` has to
+/// release its own borrow of the event router before the callback runs,
+/// since `handle:off` needs a fresh `borrow_mut()` on that same router.
+#[test]
+fn a_callback_that_unregisters_itself_during_dispatch_does_not_panic() {
+    let (ui, host) = new_ui();
+    ui.lua()
+        .load(
+            r#"
+            local h = ui.widget("switch", { id = "sw:oneshot", value = false })
+            fired = 0
+            h:on("SwitchToggled", function(event)
+                fired = fired + 1
+                h:off("SwitchToggled")
+            end)
+            "#,
+        )
+        .exec()
+        .unwrap();
+
+    // Must not panic -- this call returning at all is what this test is
+    // checking.
+    ui.dispatch_event(&quadraui::UiEvent::SwitchToggled {
+        widget: WidgetId::new("sw:oneshot"),
+        value: true,
+    });
+    ui.dispatch_event(&quadraui::UiEvent::SwitchToggled {
+        widget: WidgetId::new("sw:oneshot"),
+        value: true,
+    });
+
+    assert!(host.errors.borrow().is_empty());
+    let fired: i64 = ui.lua().globals().get("fired").unwrap();
+    assert_eq!(
+        fired, 1,
+        "the self-unregistering handler should run exactly once"
+    );
+}
+
+/// A kind registered after a `LuaUi` already exists -- through
+/// [`quadraui::register_widget_kind_with_schema`], the same path a binding
+/// or scripting host uses to add its own kind at runtime -- is buildable
+/// from Lua once [`quadraui_lua::LuaUi::refresh_schema`] has picked it up,
+/// with no change to this crate naming it.
+#[test]
+fn a_kind_registered_after_the_runtime_is_built_becomes_buildable_once_refreshed() {
+    fn decode(
+        _kind: &str,
+        value: Value,
+    ) -> Result<Box<dyn quadraui::primitive::DynWidget>, serde_json::Error> {
+        let bar: quadraui::ProgressBar = serde_json::from_value(value)?;
+        Ok(Box::new(bar))
+    }
+    fn schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}},
+        })
+    }
+
+    let (ui, _host) = new_ui();
+
+    // Not registered yet: unknown to a runtime built before `register_*`
+    // ran.
+    let err = ui
+        .lua()
+        .load(r#"ui.widget("lua_test_runtime_kind", { id = "late:1" })"#)
+        .exec()
+        .expect_err("a not-yet-registered kind must fail to build");
+    assert!(err.to_string().contains("lua_test_runtime_kind"), "{err}");
+
+    // Unregisters the runtime kind on drop, even if an assertion below
+    // panics, so a failing test doesn't leak the registration into every
+    // other test sharing this process.
+    struct UnregisterOnDrop(&'static str);
+    impl Drop for UnregisterOnDrop {
+        fn drop(&mut self) {
+            quadraui::unregister_widget_kind(self.0);
+        }
+    }
+    quadraui::register_widget_kind_with_schema("lua_test_runtime_kind", decode, schema)
+        .expect("registers a fresh runtime kind");
+    let _guard = UnregisterOnDrop("lua_test_runtime_kind");
+
+    ui.refresh_schema();
+    call_ui_widget(
+        ui.lua(),
+        "lua_test_runtime_kind",
+        &serde_json::json!({"id": "late:1"}),
+    )
+    .expect("the now-registered kind should build");
+    let (kind, _) = ui
+        .widget(WidgetId::new("late:1"))
+        .expect("the widget should have been retained");
+    assert_eq!(kind, "lua_test_runtime_kind");
 }

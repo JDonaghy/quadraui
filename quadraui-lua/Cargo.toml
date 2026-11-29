@@ -29,7 +29,12 @@ per-kind code.\
 # explicitly anyway, so this default doesn't change what it links. Each
 # feature below forwards to `mlua`'s own same-named feature with no
 # behaviour of its own; see that crate's docs for what each one links
-# against.
+# against. Caution: having `lua54` in the default set means any crate in
+# the dependency graph that pulls this one in with default features
+# unifies `lua54` with whatever Lua major/implementation the final binary
+# actually wants (`luajit`, say) -- and two `mlua` Lua features can't link
+# into one binary. A host that needs a different Lua picks it with
+# `default-features = false, features = [...]`, as vimcode already does.
 default = ["lua54", "vendored"]
 lua54 = ["mlua/lua54"]
 lua53 = ["mlua/lua53"]
