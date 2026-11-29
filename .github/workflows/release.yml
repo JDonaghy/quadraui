@@ -15,6 +15,19 @@ name: Release
 # file (`release.yml`) and the `release` environment — renaming either breaks
 # publishing until the crates.io side is updated to match.
 #
+# `quadraui-binding-core` publishes right after `quadraui` in the same
+# `publish` job (dependency order: its own `Cargo.toml` depends on
+# `quadraui`). crates.io's trusted publishing is configured per *crate*, so
+# this needs its own, separate trusted-publisher entry — same file, same
+# `release` environment — in addition to `quadraui`'s. **OPERATOR ACTION
+# REQUIRED** the first time this runs: crates.io also requires a crate to
+# already exist (one manual, authenticated `cargo publish`) before a
+# trusted publisher can be attached to it, the same one-time bootstrap
+# `quadraui-node-release.yml`'s header describes for each npm package.
+# Until that first manual publish + trusted-publisher entry are both done,
+# the `cargo publish (quadraui-binding-core)` step below fails with an
+# auth/not-found error even though `quadraui`'s own publish succeeds.
+#
 # The `release` environment is scoped to the `publish` job only (not
 # `check`), so a no-op push to `main` finishes in a couple of minutes with
 # nobody paged. By default, though, `environment: release` does NOT gate on
@@ -189,6 +202,65 @@ jobs:
           if [ "${status}" -ne 0 ]; then
             if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded"; then
               echo "::notice::quadraui ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing to tag + release."
+            else
+              exit "${status}"
+            fi
+          fi
+
+      # `quadraui-binding-core/Cargo.toml` depends on `quadraui` by `path`
+      # *and* `version` (needed so `quadraui-binding-core` itself is
+      # publishable — see that file's own comment). `cargo publish -p
+      # quadraui-binding-core` below verifies the packaged tarball in an
+      # isolated directory outside this workspace, so that verify build
+      # resolves the `quadraui` dependency off the registry by version, not
+      # the local path — it needs the version just published above to
+      # actually be live on the index first. crates.io's sparse index can
+      # lag the upload by a few seconds, so this polls rather than assuming
+      # the step above already left it visible.
+      - name: Wait for crates.io to serve the just-published quadraui version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index now serves quadraui ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out waiting for crates.io's sparse index to serve quadraui ${VERSION}; quadraui-binding-core's own verify build resolves its quadraui dependency off the registry and needs this version live there first." >&2
+          exit 1
+
+      - name: Read the quadraui-binding-core version
+        id: binding_core_version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "quadraui-binding-core") | .version')
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::cargo metadata returned an empty or malformed quadraui-binding-core version: '${version}'" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Same idempotent "already uploaded" tolerance as the `quadraui`
+      # publish step above, in dependency order: `quadraui-binding-core`
+      # publishes second because its own `Cargo.toml` depends on `quadraui`.
+      - name: cargo publish (quadraui-binding-core)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.binding_core_version.outputs.version }}
+        run: |
+          set +e
+          output=$(cargo publish -p quadraui-binding-core --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded"; then
+              echo "::notice::quadraui-binding-core ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing to tag + release."
             else
               exit "${status}"
             fi
