@@ -117,6 +117,48 @@ function node(file: string): string {
   return run(process.execPath, [file], consumer);
 }
 
+// --- 0. native backend --------------------------------------------------
+
+// Which native window feature (if any) each of the three shipped platform
+// packages' `.node` file is expected to be compiled with -- see
+// `quadraui-node-build.yml`/`quadraui-node-release.yml`'s own `--features`
+// per matrix leg. `null` means "no native feature": `startNative` still
+// raises `NoNativeBackendError` there, by design -- GTK is a follow-up
+// issue, so `linux-x64-gnu` stays headless/TUI-only. A host outside this
+// map (a local dev machine on, say, `darwin-x64`) skips the check instead
+// of failing it -- this assertion is about catching a broken/missing
+// `--features` flag on the three legs that actually ship a native feature,
+// not about dictating what every local build must be compiled with.
+const expectedNativeBackend: Record<string, string | null> = {
+  "darwin-arm64": "macos",
+  "win32-x64-msvc": "win",
+  "linux-x64-gnu": null,
+};
+
+if (host in expectedNativeBackend) {
+  fs.writeFileSync(
+    path.join(consumer, "native_backend_check.cjs"),
+    `
+const { QuiApp } = require("@quadraui/node");
+console.log("NATIVE_BACKEND:" + QuiApp.nativeBackend());
+`,
+  );
+  // Only reads a build-time report off the addon -- never calls
+  // \`startNative()\`, so this never opens a window even on the real
+  // macOS/Windows desktop sessions \`macos-latest\`/\`windows-latest\`
+  // runners have.
+  const reported = node("native_backend_check.cjs").trim().replace(/^NATIVE_BACKEND:/, "");
+  const expected = expectedNativeBackend[host];
+  const expectedLabel = expected === null ? "null" : expected;
+  if (reported !== expectedLabel) {
+    fail(
+      `nativeBackend() reported ${JSON.stringify(reported)} on ${host}; expected ${JSON.stringify(expectedLabel)} -- ` +
+        `rebuild with \`npm run build -- --features ${expected ?? "<none>"}\``,
+    );
+  }
+  console.log(`native backend: ${reported} (ok)`);
+}
+
 // --- 1. require() ----------------------------------------------------------
 
 fs.writeFileSync(

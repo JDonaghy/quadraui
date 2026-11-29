@@ -100,21 +100,33 @@ jobs:
           # `aarch64-apple-darwin` binary this matrix wants, with no
           # cross-compilation toolchain needed. Same `macos-latest` leg
           # `quadraui-py-wheels.yml` uses, one target narrower: this matrix
-          # ships `aarch64` only, no Intel Mac leg.
+          # ships `aarch64` only, no Intel Mac leg. `--features macos` ships
+          # the real AppKit/Core Graphics `startNative` backend (objc2,
+          # system frameworks only, same as `quadraui-py-wheels.yml`'s own
+          # `macos` `CARGO_FEATURES` entry) -- without it every `@quadraui/
+          # node-darwin-arm64` install would raise `NoNativeBackendError` on
+          # every `startNative` call.
           - os: macos-latest
             platform: darwin-arm64
+            build_args: --features macos
           # The Linux binary is linked against `@napi-rs/cross-toolchain`'s
           # glibc 2.17 sysroot (`--use-napi-cross`), not the runner's own
           # glibc: built natively on `ubuntu-latest` (glibc 2.39) it would
           # refuse to load on every older distro, including Debian 12 -- the
           # base of the official `node` container images -- Ubuntu 22.04 and
           # RHEL 9. 2.17 is the same floor the `manylinux: auto` wheel in
-          # `quadraui-py-wheels.yml` ships.
+          # `quadraui-py-wheels.yml` ships. No native feature here -- GTK is
+          # a follow-up issue, so this prebuilt stays headless/TUI-only.
           - os: ubuntu-latest
             platform: linux-x64-gnu
             build_args: --target x86_64-unknown-linux-gnu --use-napi-cross
+          # `--features win` ships the real Direct2D/DirectWrite
+          # `startNative` backend (system DLLs only), mirroring
+          # `quadraui-py-wheels.yml`'s own `win` `CARGO_FEATURES` entry --
+          # same reasoning as the `macos` leg above.
           - os: windows-latest
             platform: win32-x64-msvc
+            build_args: --features win
     runs-on: ${{ matrix.os }}
     # Sized generously for a cold Rust + napi build; a healthy run is a few
     # minutes once dependencies are warm.
