@@ -247,7 +247,10 @@ impl Store {
 
     /// Builds `field`'s key → index map from its current array, unless one
     /// is already cached. Costs one scan of the array; every row patch
-    /// after this one reuses the map instead of repeating it.
+    /// after this one reuses the map instead of repeating it. Rejects a
+    /// duplicate key in the array the same way [`Self::insert_row`] rejects
+    /// one being added -- an initial array built outside a row op can't be
+    /// row-keyed unambiguously either.
     fn ensure_row_index(&mut self, id: WidgetId, field: &str) -> Result<(), StoreError> {
         let retained = self
             .widgets
@@ -273,7 +276,15 @@ impl Store {
                     key_field: "id".to_string(),
                 }
             })?;
-            map.insert(key_repr(id, field, key)?, index);
+            let repr = key_repr(id, field, key)?;
+            if map.contains_key(&repr) {
+                return Err(StoreError::DuplicateKey {
+                    widget: id,
+                    field: field.to_string(),
+                    key: key.clone(),
+                });
+            }
+            map.insert(repr, index);
         }
         self.widgets
             .get_mut(&id)
@@ -308,7 +319,11 @@ impl Store {
 
     /// Merges `patch` into the row keyed `key` inside `field`'s array,
     /// without touching any other row -- the array's other 4,999 rows
-    /// (if there are that many) are never read or rewritten.
+    /// (if there are that many) are never read or rewritten. If `patch`
+    /// changes the row's own key field (`"id"`/`"key"`), the row index is
+    /// re-keyed to the new value at the same array index, so a later
+    /// lookup by the new key finds this row and the old key stops
+    /// resolving to it.
     pub fn update_row(
         &mut self,
         id: WidgetId,
@@ -317,6 +332,7 @@ impl Store {
         patch: Map<String, Value>,
     ) -> Result<RowChange, StoreError> {
         let index = self.row_index_of(id, field, &key)?;
+        let old_repr = key_repr(id, field, &key)?;
         let retained = self.widgets.get_mut(&id).expect("looked up above");
         let array = retained
             .value
@@ -336,11 +352,22 @@ impl Store {
         for (k, v) in patch {
             row.insert(k, v);
         }
-        Ok(RowChange::Updated {
+        let new_key = row.get("id").or_else(|| row.get("key")).cloned();
+        let result = RowChange::Updated {
             field: field.to_string(),
             key,
             row: Value::Object(row.clone()),
-        })
+        };
+        if let Some(new_key) = new_key {
+            let new_repr = key_repr(id, field, &new_key)?;
+            if new_repr != old_repr {
+                if let Some(map) = retained.row_index.get_mut(field) {
+                    map.remove(&old_repr);
+                    map.insert(new_repr, index);
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Appends `row` to `field`'s array under a key that must not already
@@ -585,5 +612,61 @@ mod tests {
             .update_row(id, "rows", json!("missing"), Map::new())
             .unwrap_err();
         assert!(err.to_string().contains("missing"));
+    }
+
+    /// A patch that changes the row's own key field re-keys the row index
+    /// in place: the new key resolves to the same row, and the old key
+    /// stops resolving to anything.
+    #[test]
+    fn update_row_changing_the_key_field_rekeys_the_index() {
+        let mut store = Store::new();
+        let id = WidgetId::new("dt:rekey");
+        store.upsert(
+            id,
+            "data_table",
+            json!({"id": "dt:rekey", "rows": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
+        );
+
+        store
+            .update_row(id, "rows", json!("a"), obj(json!({"id": "renamed"})))
+            .expect("renaming a row's own key should still succeed");
+
+        let err = store
+            .update_row(id, "rows", json!("a"), Map::new())
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::KeyNotFound { .. }),
+            "the old key must no longer resolve: {err}"
+        );
+
+        let found = store
+            .update_row(id, "rows", json!("renamed"), obj(json!({"label": "A2"})))
+            .expect("the new key should resolve to the renamed row");
+        assert_eq!(found.clone(), found);
+
+        // The other row is untouched and still resolves too.
+        store
+            .update_row(id, "rows", json!("b"), obj(json!({"label": "B2"})))
+            .expect("the untouched row must still resolve after the re-key");
+    }
+
+    /// Building the row index itself rejects a duplicate key already
+    /// sitting in the array, the same way `insert_row` rejects adding one.
+    #[test]
+    fn a_duplicate_key_in_the_initial_array_is_rejected_when_the_index_is_built() {
+        let mut store = Store::new();
+        let id = WidgetId::new("dt:dup");
+        store.upsert(
+            id,
+            "data_table",
+            json!({"id": "dt:dup", "rows": [
+                {"id": "a", "label": "A"},
+                {"id": "a", "label": "A again"},
+            ]}),
+        );
+        let err = store
+            .update_row(id, "rows", json!("a"), Map::new())
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DuplicateKey { .. }), "{err}");
     }
 }

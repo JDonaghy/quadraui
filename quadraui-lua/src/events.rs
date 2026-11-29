@@ -5,6 +5,7 @@
 //! ([`crate::LuaUiHost::report_error`]) -- it never unwinds into the host
 //! or stops a later event from being dispatched.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use mlua::{Function, Lua, LuaSerdeExt, RegistryKey};
@@ -87,12 +88,21 @@ fn widget_of(payload: &Value) -> Option<WidgetId> {
 }
 
 /// Dispatches one `event` to whatever Lua callback `router` has
-/// registered for its widget id and kind, if any. A `UiEvent` the
-/// registry emits for no particular widget (a window-level event, say)
-/// resolves no [`widget_of`] and is silently not delivered -- callbacks
-/// here are always per-widget. A callback that raises is caught and
-/// reported through `host`, never propagated.
-pub fn dispatch(lua: &Lua, router: &EventRouter, host: &dyn LuaUiHost, event: &quadraui::UiEvent) {
+/// registered for its widget id and kind, if any. The `router` borrow is
+/// held only long enough to look up and clone the registered callback out
+/// of the Lua registry -- it is dropped before `callback.call` runs, so a
+/// callback that itself calls `handle:on`/`handle:off` (which need their
+/// own `router.borrow_mut()`) never hits an `already borrowed` panic. A
+/// `UiEvent` the registry emits for no particular widget (a window-level
+/// event, say) resolves no [`widget_of`] and is silently not delivered --
+/// callbacks here are always per-widget. A callback that raises is caught
+/// and reported through `host`, never propagated.
+pub fn dispatch(
+    lua: &Lua,
+    router: &RefCell<EventRouter>,
+    host: &dyn LuaUiHost,
+    event: &quadraui::UiEvent,
+) {
     let value = match serde_json::to_value(event) {
         Ok(value) => value,
         Err(err) => {
@@ -104,17 +114,23 @@ pub fn dispatch(lua: &Lua, router: &EventRouter, host: &dyn LuaUiHost, event: &q
     let Some(widget) = widget_of(&payload) else {
         return;
     };
-    let Some(registry_key) = router.lookup(widget, &kind) else {
-        return;
-    };
-    let callback: Function = match lua.registry_value(registry_key) {
-        Ok(callback) => callback,
-        Err(err) => {
-            host.report_error(&format!(
-                "lost the callback registered for \"{}\".{kind}: {err}",
-                widget.as_str()
-            ));
+    // Scoped so the borrow is released before `callback.call` runs below:
+    // the callback may itself register/unregister handlers, which needs
+    // its own `borrow_mut()` on this same `RefCell`.
+    let callback: Function = {
+        let borrowed = router.borrow();
+        let Some(registry_key) = borrowed.lookup(widget, &kind) else {
             return;
+        };
+        match lua.registry_value(registry_key) {
+            Ok(callback) => callback,
+            Err(err) => {
+                host.report_error(&format!(
+                    "lost the callback registered for \"{}\".{kind}: {err}",
+                    widget.as_str()
+                ));
+                return;
+            }
         }
     };
     let lua_payload = match lua.to_value(&payload) {
@@ -157,7 +173,7 @@ mod tests {
     #[test]
     fn a_struct_variant_routes_on_its_named_widget_field() {
         let lua = Lua::new();
-        let mut router = EventRouter::new();
+        let router = RefCell::new(EventRouter::new());
         let host = RecordingHost::default();
         let id = WidgetId::new("sw:1");
 
@@ -172,6 +188,7 @@ mod tests {
             })
             .unwrap();
         router
+            .borrow_mut()
             .on(&lua, id, "SwitchToggled".to_string(), callback)
             .unwrap();
 
@@ -192,7 +209,7 @@ mod tests {
     #[test]
     fn a_callback_error_is_isolated_and_reported_through_the_host() {
         let lua = Lua::new();
-        let mut router = EventRouter::new();
+        let router = RefCell::new(EventRouter::new());
         let host = RecordingHost::default();
         let id = WidgetId::new("sw:boom");
 
@@ -201,6 +218,7 @@ mod tests {
             .eval::<Function>()
             .unwrap();
         router
+            .borrow_mut()
             .on(&lua, id, "SwitchToggled".to_string(), callback)
             .unwrap();
 
@@ -221,10 +239,64 @@ mod tests {
         assert!(errors[0].contains("boom"), "{errors:?}");
     }
 
+    /// A callback that re-registers or unregisters a handler during its own
+    /// dispatch must not panic the host with `already borrowed`: the
+    /// `router` borrow this function takes to look up the callback has to
+    /// be dropped before the callback itself runs.
+    #[test]
+    fn a_callback_that_reregisters_itself_during_dispatch_does_not_panic() {
+        let lua = Lua::new();
+        let router = std::rc::Rc::new(RefCell::new(EventRouter::new()));
+        let host = RecordingHost::default();
+        let id = WidgetId::new("sw:reentrant");
+
+        let router_for_closure = std::rc::Rc::clone(&router);
+        let callback = lua
+            .create_function(move |inner_lua, _: mlua::Value| {
+                // This is exactly the shape `handle:off`/`handle:on` take:
+                // a fresh `borrow_mut()` from inside a callback that
+                // `dispatch` is still running.
+                router_for_closure
+                    .borrow_mut()
+                    .off(inner_lua, id, "SwitchToggled")?;
+                let rereg = inner_lua.create_function(|_, _: mlua::Value| Ok(()))?;
+                router_for_closure.borrow_mut().on(
+                    inner_lua,
+                    id,
+                    "SwitchToggled".to_string(),
+                    rereg,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        router
+            .borrow_mut()
+            .on(&lua, id, "SwitchToggled".to_string(), callback)
+            .unwrap();
+
+        // Must not panic -- this call returning at all is what this test
+        // is checking.
+        dispatch(
+            &lua,
+            &router,
+            &host,
+            &quadraui::UiEvent::SwitchToggled {
+                widget: id,
+                value: true,
+            },
+        );
+
+        assert!(host.errors.borrow().is_empty());
+        assert!(
+            router.borrow().lookup(id, "SwitchToggled").is_some(),
+            "the re-registration made inside the callback should have taken"
+        );
+    }
+
     #[test]
     fn an_event_with_no_registered_callback_is_a_silent_no_op() {
         let lua = Lua::new();
-        let router = EventRouter::new();
+        let router = RefCell::new(EventRouter::new());
         let host = RecordingHost::default();
         dispatch(
             &lua,

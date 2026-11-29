@@ -231,6 +231,12 @@ struct State {
     schema: RefCell<SchemaCache>,
     store: RefCell<Store>,
     events: RefCell<EventRouter>,
+    /// Every [`Change`] a mutation (`ui.widget`, `handle:set`,
+    /// `handle:update_row`/`insert_row`/`remove_row`) has produced since
+    /// the host last called [`LuaUi::take_changes`] -- the host's only
+    /// view of what to forward over its own wire, sized by what changed
+    /// rather than by the widget's whole retained descriptor.
+    changes: RefCell<Vec<(WidgetId, Change)>>,
     host: Rc<dyn LuaUiHost>,
 }
 
@@ -329,6 +335,10 @@ impl UserData for WidgetHandle {
                 .borrow_mut()
                 .set_fields(this.id, fields)
                 .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
+            this.state
+                .changes
+                .borrow_mut()
+                .push((this.id, Change::FieldsChanged(changed.clone())));
             this.state.host.request_repaint();
             lua.to_value(&json!({"type": "fields_changed", "fields": Value::Object(changed)}))
         });
@@ -344,6 +354,10 @@ impl UserData for WidgetHandle {
                     .borrow_mut()
                     .update_row(this.id, &field, key, row)
                     .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
+                this.state
+                    .changes
+                    .borrow_mut()
+                    .push((this.id, Change::Row(change.clone())));
                 this.state.host.request_repaint();
                 lua.to_value(&row_change_json(change))
             },
@@ -357,6 +371,10 @@ impl UserData for WidgetHandle {
                 .borrow_mut()
                 .insert_row(this.id, &field, row)
                 .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
+            this.state
+                .changes
+                .borrow_mut()
+                .push((this.id, Change::Row(change.clone())));
             this.state.host.request_repaint();
             lua.to_value(&row_change_json(change))
         });
@@ -371,6 +389,10 @@ impl UserData for WidgetHandle {
                     .borrow_mut()
                     .remove_row(this.id, &field, key)
                     .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
+                this.state
+                    .changes
+                    .borrow_mut()
+                    .push((this.id, Change::Row(change.clone())));
                 this.state.host.request_repaint();
                 lua.to_value(&row_change_json(change))
             },
@@ -407,10 +429,11 @@ fn install(lua: &Lua, state: Rc<State>) -> mlua::Result<()> {
             .validate_object(&kind, &value)
             .map_err(|err| mlua::Error::RuntimeError(err.0))?;
         let id = widget_id_of(&kind, &value)?;
-        widget_state
+        let change = widget_state
             .store
             .borrow_mut()
             .upsert(id, kind.clone(), value);
+        widget_state.changes.borrow_mut().push((id, change));
         widget_state.host.request_repaint();
         Ok(WidgetHandle {
             id,
@@ -456,6 +479,7 @@ impl LuaUi {
             schema: RefCell::new(SchemaCache::build()),
             store: RefCell::new(Store::new()),
             events: RefCell::new(EventRouter::new()),
+            changes: RefCell::new(Vec::new()),
             host,
         });
         install(&lua, Rc::clone(&state))?;
@@ -491,14 +515,24 @@ impl LuaUi {
     /// Delivers `event` to whatever Lua callback is registered for its
     /// widget id and kind (`handle:on`), if any. A callback that errors
     /// is caught and reported through [`LuaUiHost::report_error`]; it
-    /// never unwinds into this call.
+    /// never unwinds into this call. A callback that itself calls
+    /// `handle:on`/`handle:off` (registering or unregistering a handler
+    /// from inside its own dispatch) is safe too: [`events::dispatch`]
+    /// only ever holds the `events` borrow long enough to look up the
+    /// callback, never while the callback itself runs.
     pub fn dispatch_event(&self, event: &quadraui::UiEvent) {
-        events::dispatch(
-            &self.lua,
-            &self.state.events.borrow(),
-            &*self.state.host,
-            event,
-        );
+        events::dispatch(&self.lua, &self.state.events, &*self.state.host, event);
+    }
+
+    /// Drains every [`Change`] queued since the last call to this method --
+    /// `ui.widget`'s own first build and every resend, and every widget
+    /// handle's `set`/`update_row`/`insert_row`/`remove_row` -- in the
+    /// order they happened, for the host to forward over its own wire.
+    /// Draining clears the queue, so the host sees each change exactly
+    /// once; a one-row update to a large table queues only that row's own
+    /// [`RowChange`], never the rest of the array.
+    pub fn take_changes(&self) -> Vec<(WidgetId, Change)> {
+        std::mem::take(&mut self.state.changes.borrow_mut())
     }
 }
 
@@ -636,6 +670,56 @@ mod tests {
         let rows = value["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 5000);
         assert_eq!(rows[2499]["text"], json!("Updated"));
+
+        // The queue the host actually reads (`take_changes`) carries the
+        // same O(1)-sized patch, not a copy of the whole table: this is
+        // what reaches the host, not just what `update_row` returned to
+        // the calling script.
+        let changes = ui.take_changes();
+        let (changed_id, row_change) = changes
+            .last()
+            .expect("the update_row call above should have queued a change");
+        assert_eq!(*changed_id, WidgetId::new("ml:big"));
+        match row_change {
+            Change::Row(RowChange::Updated { field, key, row }) => {
+                assert_eq!(field, "rows");
+                assert_eq!(key, &json!("row-2500"));
+                assert_eq!(
+                    row.as_object().unwrap().len(),
+                    3,
+                    "the queued patch must carry only the one row, not the table"
+                );
+            }
+            other => panic!("expected a RowChange::Updated patch in the queue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn take_changes_drains_every_mutation_path_in_order() {
+        let host = Rc::new(RecordingHost::default());
+        let ui = ui_with(host);
+        ui.lua()
+            .load(
+                r#"
+                local h = ui.widget("slider", { id = "sl:q", value = 0.0, min = 0.0, max = 10.0 })
+                h:set({ value = 1.0 })
+                "#,
+            )
+            .exec()
+            .expect("build then set should both succeed");
+
+        let changes = ui.take_changes();
+        assert_eq!(
+            changes.len(),
+            2,
+            "one Created, one FieldsChanged: {changes:?}"
+        );
+        assert!(matches!(changes[0].1, Change::Created { .. }));
+        assert!(matches!(changes[1].1, Change::FieldsChanged(_)));
+
+        // Draining clears the queue -- a second call with no new mutation
+        // sees nothing.
+        assert!(ui.take_changes().is_empty());
     }
 
     #[test]
@@ -660,5 +744,85 @@ mod tests {
         let errors = host.errors.borrow();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("boom"), "{errors:?}");
+    }
+
+    /// A one-shot handler that unregisters itself (`h:off(...)`) from
+    /// inside its own callback must not panic the host: `handle:off` needs
+    /// `events.borrow_mut()`, and `dispatch_event` must have already
+    /// released its own borrow before the callback runs.
+    #[test]
+    fn a_callback_calling_off_on_itself_during_dispatch_does_not_panic() {
+        let host = Rc::new(RecordingHost::default());
+        let ui = ui_with(Rc::clone(&host));
+        ui.lua()
+            .load(
+                r#"
+                local h = ui.widget("switch", { id = "sw:oneshot", value = false })
+                fired = 0
+                h:on("SwitchToggled", function(event)
+                    fired = fired + 1
+                    h:off("SwitchToggled")
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Must not panic -- this call returning at all is what this test
+        // is checking.
+        ui.dispatch_event(&quadraui::UiEvent::SwitchToggled {
+            widget: WidgetId::new("sw:oneshot"),
+            value: true,
+        });
+        // The handler unregistered itself, so a second event is a no-op.
+        ui.dispatch_event(&quadraui::UiEvent::SwitchToggled {
+            widget: WidgetId::new("sw:oneshot"),
+            value: true,
+        });
+
+        assert!(host.errors.borrow().is_empty());
+        let fired: i64 = ui.lua().globals().get("fired").unwrap();
+        assert_eq!(fired, 1, "the handler should have run exactly once");
+    }
+
+    /// A callback that builds a *new* widget and registers a handler on it
+    /// (`:on`) from inside its own dispatch must not panic either -- the
+    /// same `events.borrow_mut()` reentrancy, through a different method.
+    #[test]
+    fn a_callback_registering_a_new_handler_during_dispatch_does_not_panic() {
+        let host = Rc::new(RecordingHost::default());
+        let ui = ui_with(Rc::clone(&host));
+        ui.lua()
+            .load(
+                r#"
+                local h = ui.widget("switch", { id = "sw:spawner", value = false })
+                spawned_saw = nil
+                h:on("SwitchToggled", function(event)
+                    local spawned = ui.widget("switch", { id = "sw:spawned", value = false })
+                    spawned:on("SwitchToggled", function(inner) spawned_saw = inner.value end)
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        ui.dispatch_event(&quadraui::UiEvent::SwitchToggled {
+            widget: WidgetId::new("sw:spawner"),
+            value: true,
+        });
+        assert!(host.errors.borrow().is_empty());
+
+        ui.dispatch_event(&quadraui::UiEvent::SwitchToggled {
+            widget: WidgetId::new("sw:spawned"),
+            value: true,
+        });
+        assert!(host.errors.borrow().is_empty());
+
+        let spawned_saw: Option<bool> = ui.lua().globals().get("spawned_saw").unwrap();
+        assert_eq!(
+            spawned_saw,
+            Some(true),
+            "the handler registered inside the first callback should have run"
+        );
     }
 }
