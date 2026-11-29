@@ -351,9 +351,8 @@ pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), RunError> {
     run_with(app, RunConfig::default())
 }
 
-/// The arguments [`run_with`] hands GLib: `args`' first item (the program
-/// name), every positional argument, and GLib's own `--gapplication-*`
-/// options, dropping the app's own `-`-prefixed flags.
+/// What [`run_with`] hands GLib: the program name, positional (file/URL)
+/// arguments and `--gapplication-*` options, but not the app's own flags.
 fn glib_argv(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut args = args.into_iter();
     args.next()
@@ -363,10 +362,8 @@ fn glib_argv(args: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 /// Same as [`run`], but with a caller-supplied [`RunConfig`] (app id +
-/// window title) instead of the generic quadraui defaults.
-/// GLib sees only the program name, the positional (file/URL) arguments
-/// and its own `--gapplication-*` options, so an app's own flags, such as
-/// a `--gui`, are not rejected as unknown options.
+/// window title) instead of the generic quadraui defaults. GLib sees only
+/// the arguments [`glib_argv`] keeps, so an app's own flags reach the app.
 pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), RunError> {
     let app = Rc::new(RefCell::new(app));
     let backend = Rc::new(RefCell::new(GtkBackend::new()));
@@ -414,11 +411,8 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                 backend.clone(),
                 smoke.clone(),
                 smoke_failed.clone(),
-                // `run`/`run_with` own the process end to end and return
-                // nothing a caller could later attach a control channel
-                // to — mirrors `tui::run`/`run_with`, which likewise never
-                // call `TuiRunner::attach_control`. `GtkRunner::new_with`
-                // below is the one path that threads a real slot through.
+                // No control channel: `run_with` returns nothing to attach
+                // one to. `GtkRunner::new_with` is the path that has one.
                 ControlSlot::default(),
                 title.clone(),
                 icon_name.clone(),
@@ -426,18 +420,10 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
         });
     }
 
-    // GLib emits `open` *instead of* `activate` whenever the
-    // launch carries file/URL arguments — at first launch (a registered
-    // `.myext` file double-clicked in a file manager, a `myapp://` URL
-    // activation) or, with `single_instance` on, forwarded here from a
-    // second launch via GLib's own D-Bus dedup (no extra wiring needed
-    // for that half — see `RunConfig::single_instance`'s doc). Either
-    // way `activate` never separately fires for this same launch, so
-    // `gapp.windows()` being empty is exactly the "no window built yet"
-    // signal: build one via the same `activate` this closure otherwise
-    // shares nothing with, so a files-at-launch invocation still gets a
-    // window instead of silently pushing an event nothing will ever
-    // read.
+    // GLib emits `open` *instead of* `activate` when the launch carries
+    // file/URL arguments (at first launch, or forwarded from a second
+    // launch with `single_instance` on), so with no window yet this builds
+    // one before pushing the event.
     {
         let app = app.clone();
         let backend = backend.clone();
