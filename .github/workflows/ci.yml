@@ -221,11 +221,19 @@ jobs:
       # off the registry, so this step only goes green once
       # quadraui-binding-core's own one-time crates.io bootstrap publish
       # (see release.yml's header comment) has actually happened — before
-      # that, this fails with "no matching package named
+      # that, it fails with "no matching package named
       # `quadraui-binding-core` found", not a problem with this crate's own
-      # manifest.
+      # manifest. Probes the sparse index first and skips with a warning
+      # rather than failing the job while that bootstrap is still pending,
+      # so this job stays green on every other PR in the meantime; once
+      # the probe finds the index entry, every run verifies for real.
       - name: cargo package -p quadraui-lua (build verification)
-        run: cargo package -p quadraui-lua --locked
+        run: |
+          if curl -sf "https://index.crates.io/qu/ad/quadraui-binding-core" >/dev/null; then
+            cargo package -p quadraui-lua --locked
+          else
+            echo "::warning::quadraui-binding-core is not yet published on crates.io (https://index.crates.io/qu/ad/quadraui-binding-core returned 404) -- skipping quadraui-lua's cargo package build verification until an operator completes its one-time bootstrap publish (see release.yml's header comment). quadraui-lua's manifest is still covered by check-binding-versions and cargo metadata/fmt elsewhere."
+          fi
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
