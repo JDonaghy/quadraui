@@ -1,12 +1,31 @@
 [package]
 name = "quadraui-lua"
-version = "0.1.0"
+# Minor tracks `quadraui/Cargo.toml`'s own minor; patch is independent of
+# both the crate's and every other binding leaf's own patch — see
+# `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`. Checked in CI by
+# `scripts/release_decide.py check-binding-versions`.
+version = "0.12.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Not published yet -- flipping this is tracked separately (quadraui#3149),
-# the same two-step `quadraui-binding-core` itself went through.
-publish = false
+# Published to crates.io with every `quadraui` release (`release.yml`,
+# right after `cargo publish -p quadraui-binding-core` succeeds), the same
+# way `quadraui-binding-core` itself publishes right after `quadraui` — see
+# `quadraui/docs/decisions/BINDING_CORE_PUBLISH_POLICY.md`. This crate's
+# first consumer, vimcode, lives outside this workspace and depends on it
+# by version (`quadraui-lua = "0.12"`), not a pinned git rev, so it needs
+# to be on the registry rather than only reachable as a path dependency.
+documentation = "https://docs.rs/quadraui-lua"
+# Points *above* this crate's own dir on purpose, the same "canonical copy
+# lives one level up" shape `quadraui-binding-core/Cargo.toml`'s own
+# `readme` field uses.
+readme = "../README.md"
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["gui", "tui", "lua", "bindings", "widgets"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time.
+categories = ["gui", "api-bindings"]
 description = """\
 Embeddable Lua 5.4/5.3/LuaJIT binding over the quadraui widget kind \
 registry. A Rust host owns the event loop, the window and the placement; \
@@ -46,13 +65,26 @@ vendored = ["mlua/vendored"]
 # loop -- it only builds and retains the JSON-shaped descriptors the host's
 # own `quadraui-binding-core` decode path (`wire::decode_layout_node` and
 # friends) turns into real widgets.
-quadraui = { path = "../quadraui" }
+# `version` alongside `path` is required now that this crate itself
+# publishes to crates.io: `cargo publish`'s own verify build (and any real
+# consumer outside this workspace, e.g. vimcode) resolves this dependency
+# off the registry, not the local path, so a bare `path` dependency with no
+# `version` would make this crate unpublishable. This requirement's minor
+# must stay the same as `quadraui/Cargo.toml`'s own version and the
+# `[package] version` above -- `scripts/release_decide.py
+# check-binding-versions` fails the bump PR if this line ever drifts from
+# the other two.
+quadraui = { path = "../quadraui", version = "0.12" }
 # `schema` turns on `wire::schema::wire_schema`, the derived JSON Schema
 # this crate validates every Lua-built descriptor against -- the mechanism
 # that keeps this crate from needing a line of per-kind code: a kind added
 # later through `register_widget_kind_with_schema` is picked up the same
 # way the 48 static kinds are, with nothing here naming either.
-quadraui-binding-core = { path = "../quadraui-binding-core", features = ["schema"] }
+# `version` is required for the same publishability reason as the
+# `quadraui` dependency above -- `quadraui-binding-core` also publishes to
+# crates.io (right before this crate, in `release.yml`), so this crate's
+# verify build and any outside consumer resolve it off the registry too.
+quadraui-binding-core = { path = "../quadraui-binding-core", version = "0.12", features = ["schema"] }
 # `default-features = false` here is deliberate and independent of this
 # crate's own `[features]` table above: whichever Lua major/implementation
 # the embedder picks (or none, defaulting to `lua54`), `serialize` (the

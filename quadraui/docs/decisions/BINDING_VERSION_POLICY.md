@@ -38,6 +38,7 @@ a crate patch release does not force a binding release:
 | `quadraui-py/Cargo.toml` | `[package] version` (kept identical to the `pyproject.toml` value — see that file's own comment) |
 | `quadraui-node/package.json` | `"version"` |
 | `quadraui-binding-core/Cargo.toml` | `[package] version` |
+| `quadraui-lua/Cargo.toml` | `[package] version` |
 
 `quadraui-binding-core` is included even though it is `publish = false` and
 has no independent release artifact of its own (see
@@ -85,6 +86,6 @@ version/lockfile/changelog consistency.
   decoupled from `develop` -> `main` promotions; the check would need to move
   with it or be re-scoped to a tag-triggered workflow instead of the
   promotion-PR gate.
-- A binding adds a fifth manifest (e.g. a `quadraui-ffi` version field, if
+- A binding adds a sixth manifest (e.g. a `quadraui-ffi` version field, if
   that leaf ever gains one) — add it to `scripts/release_decide.py`'s
   `BINDING_MANIFESTS` table and this file's table in the same PR.

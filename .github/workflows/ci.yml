@@ -213,6 +213,19 @@ jobs:
       # rather than at release time after quadraui has already published.
       - name: cargo package -p quadraui-binding-core (build verification)
         run: cargo package -p quadraui-binding-core --locked
+      # quadraui-lua publishes to crates.io third, right after
+      # quadraui-binding-core (release.yml), so it needs the same
+      # build-verification proof as the two steps above — same reasoning,
+      # one dependency hop further out: `cargo package` here resolves
+      # *both* its path dependencies (`quadraui`, `quadraui-binding-core`)
+      # off the registry, so this step only goes green once
+      # quadraui-binding-core's own one-time crates.io bootstrap publish
+      # (see release.yml's header comment) has actually happened — before
+      # that, this fails with "no matching package named
+      # `quadraui-binding-core` found", not a problem with this crate's own
+      # manifest.
+      - name: cargo package -p quadraui-lua (build verification)
+        run: cargo package -p quadraui-lua --locked
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
@@ -519,10 +532,10 @@ jobs:
     # `check` job runs, but here it runs before the merge instead of after,
     # so a CHANGELOG still titled `## [Unreleased]` fails the PR instead of
     # `main`. Also verifies, via `check-binding-versions`, that
-    # quadraui-py/quadraui-node/quadraui-binding-core's own minor versions
-    # still agree with that same quadraui/Cargo.toml version — see
-    # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md` for why minor
-    # tracking (not an exact match) is the rule.
+    # quadraui-py/quadraui-node/quadraui-binding-core/quadraui-lua's own
+    # minor versions still agree with that same quadraui/Cargo.toml version
+    # — see `quadraui/docs/decisions/BINDING_VERSION_POLICY.md` for why
+    # minor tracking (not an exact match) is the rule.
     #
     # Deliberately NOT the same job as `changelog-check` above: that one
     # enforces (on every PR) that a `quadraui/src/**` change adds a line
@@ -562,7 +575,7 @@ jobs:
             --changelog CHANGELOG.md \
             --version "${VERSION}" \
             --out "${RUNNER_TEMP}/notes-preview.md"
-      - name: Verify quadraui-py/quadraui-node/quadraui-binding-core minor versions match quadraui's
+      - name: Verify quadraui-py/quadraui-node/quadraui-binding-core/quadraui-lua minor versions match quadraui's
         run: python3 scripts/release_decide.py check-binding-versions
 
   comment-lint:
