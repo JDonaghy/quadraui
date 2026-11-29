@@ -353,6 +353,13 @@ pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), RunError> {
 
 /// Same as [`run`], but with a caller-supplied [`RunConfig`] (app id +
 /// window title) instead of the generic quadraui defaults.
+///
+/// GLib sees the program name, the positional arguments (the files/URLs
+/// [`RunConfig::single_instance`]'s doc describes) and GLib's own
+/// `--gapplication-*` options. Every other `-`-prefixed argument is the
+/// app's own flag, such as a `--gui` that chose this runner, and is left
+/// for the app to read from `std::env::args()` rather than being rejected
+/// by GLib as an unknown option.
 pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), RunError> {
     let app = Rc::new(RefCell::new(app));
     let backend = Rc::new(RefCell::new(GtkBackend::new()));
@@ -462,7 +469,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
         });
     }
 
-    let glib_code = gapp.run();
+    let glib_code = gapp.run_with_args(&glib_argv(std::env::args()));
     // Smoke-mode failures (bad window size, clipboard round-trip mismatch
     // — see `schedule_smoke_check`) override GLib's own exit code so an
     // `xvfb-run` caller sees a non-zero status even though the app itself
@@ -3208,6 +3215,48 @@ mod window_close_tests {
             300,
         );
         assert_eq!(driver.dispatch(UiEvent::WindowClose), Reaction::Redraw);
+    }
+}
+
+/// The arguments [`run_with`] hands GLib: `args`' first item (the program
+/// name), every positional argument, and GLib's own `--gapplication-*`
+/// options, dropping the app's own `-`-prefixed flags.
+fn glib_argv(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut args = args.into_iter();
+    args.next()
+        .into_iter()
+        .chain(args.filter(|arg| !arg.starts_with('-') || arg.starts_with("--gapplication-")))
+        .collect()
+}
+
+#[cfg(test)]
+mod glib_argv_tests {
+    use super::glib_argv;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn app_flags_are_dropped_and_files_kept() {
+        assert_eq!(
+            glib_argv(argv(&["counter", "--gui", "notes.txt", "-v"])),
+            argv(&["counter", "notes.txt"])
+        );
+    }
+
+    #[test]
+    fn gapplication_options_reach_glib() {
+        assert_eq!(
+            glib_argv(argv(&["app", "--gapplication-service", "--gui"])),
+            argv(&["app", "--gapplication-service"])
+        );
+    }
+
+    #[test]
+    fn a_dash_prefixed_program_name_is_kept() {
+        assert_eq!(glib_argv(argv(&["-app"])), argv(&["-app"]));
+        assert!(glib_argv(Vec::new()).is_empty());
     }
 }
 
