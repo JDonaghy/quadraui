@@ -205,6 +205,7 @@ pub struct BoardColumn {
 ///     }],
 ///     selected_card_id: None,
 ///     col_scroll_offset: 0,
+///     has_focus: false,
 /// };
 ///
 /// let measure = BoardMeasure::new(20.0, 1.0, 1.0, 3.0, 1.0);
@@ -227,6 +228,15 @@ pub struct BoardModel {
     /// the board overflows the viewport.
     #[serde(default)]
     pub col_scroll_offset: usize,
+    /// Whether this board currently holds keyboard focus. Gates the
+    /// selected card's highlight (TUI accent border/background, GUI
+    /// `Theme::board_selected_card_bg` fill) — mirrors
+    /// [`crate::ListView::has_focus`]'s own semantics: a card can be
+    /// `selected_card_id` without the board itself holding keyboard
+    /// focus (e.g. the host's focus moved to a different panel), in
+    /// which case the selection highlight is suppressed.
+    #[serde(default)]
+    pub has_focus: bool,
 }
 
 // ── Actions ───────────────────────────────────────────────────────────────────
@@ -760,11 +770,12 @@ pub(crate) mod native_surface_paint {
             // ── Cards ────────────────────────────────────────────────────
             for card_layout in &col_layout.cards {
                 let card: &BoardCard = &col.cards[card_layout.card_index];
-                let is_selected = model
-                    .selected_card_id
-                    .as_ref()
-                    .map(|id| id == &card.id)
-                    .unwrap_or(false);
+                let is_selected = model.has_focus
+                    && model
+                        .selected_card_id
+                        .as_ref()
+                        .map(|id| id == &card.id)
+                        .unwrap_or(false);
 
                 let cb = card_layout.bounds;
                 if cb.width <= 0.0 || cb.height <= 0.0 {
@@ -984,6 +995,7 @@ pub(crate) mod native_surface_paint {
                 }],
                 selected_card_id: None,
                 col_scroll_offset: 0,
+                has_focus: true,
             }
         }
 
@@ -1234,6 +1246,40 @@ pub(crate) mod native_surface_paint {
                 .fills
                 .iter()
                 .any(|(r, c)| *r == cb && *c == theme.board_selected_card_bg));
+        }
+
+        /// A card can be `selected_card_id` without the board holding
+        /// keyboard focus (the host's focus moved elsewhere) — the
+        /// selection highlight is suppressed in that case, mirroring
+        /// `ListView::has_focus`.
+        #[test]
+        fn selected_card_highlight_is_suppressed_without_focus() {
+            let mut model = sample_model();
+            model.selected_card_id = Some(WidgetId::new("card:a"));
+            model.has_focus = false;
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            let layout = paint(
+                &model,
+                &mut surface,
+                &theme,
+                Rect::new(0.0, 0.0, 220.0, 300.0),
+            );
+            let cb = layout.columns[0].cards[0].bounds;
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| *r == cb && *c == theme.board_selected_card_bg),
+                "an unfocused board must not paint the selected-card background"
+            );
+            assert!(
+                !surface
+                    .strokes
+                    .iter()
+                    .any(|(r, c)| *r == cb && *c == theme.accent_bg),
+                "an unfocused board must not paint the selected-card accent border"
+            );
         }
 
         /// Badge glyph + label text is drawn via `surface_draw_text_run`,
@@ -1541,6 +1587,7 @@ mod tests {
             ],
             selected_card_id: Some(WidgetId::new("card:362")),
             col_scroll_offset: 0,
+            has_focus: true,
         }
     }
 
@@ -1701,6 +1748,7 @@ mod tests {
             columns: vec![],
             selected_card_id: None,
             col_scroll_offset: 0,
+            has_focus: false,
         };
         let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 30.0, measure());
         assert_eq!(layout.columns.len(), 0);
