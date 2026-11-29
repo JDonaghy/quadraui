@@ -18,8 +18,21 @@
 // `@quadraui/node` ships, plus a plain source build with none of
 // `gtk`/`macos`/`win` enabled, lands in exactly one of this file's two
 // `test()` blocks below.
+//
+// The second block's real `startNative()` call runs in its own spawned
+// child process (`node -e`), exactly the way `tests/live_runner_win.test.ts`/
+// `tests/live_runner_macos.test.ts`/`tests/live_runner_gtk.test.ts` each
+// isolate their own live sessions -- see those files' own header docs for
+// why: a backend/OS-level failure down in `WinRunner`/`MacRunner` (a real
+// window, a real render target) can abort the process outright rather than
+// unwind as a catchable JS exception, and this file's own process is the
+// one `node --test` keeps every *other* test file's result in. Isolating
+// it here means that kind of failure surfaces as this one test failing
+// with a clear exit status instead of silently taking the rest of this
+// `node --test` run down with it.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const { QuiApp, NoNativeBackendError } = require("@quadraui/node");
 
 const nativeBackend: string | null = QuiApp.nativeBackend();
@@ -43,23 +56,47 @@ test(
   },
 );
 
+const indexPath = require.resolve("@quadraui/node");
+
 test(
   "startNative does not raise NoNativeBackendError once a native feature is compiled in",
   { skip: nativeBackend === null && "built with no gtk/macos/win feature" },
   () => {
-    const app = new QuiApp(10, 5);
-    try {
-      app.startNative();
-    } catch (err) {
-      assert.ok(
-        !(err instanceof NoNativeBackendError),
-        `startNative raised NoNativeBackendError even though nativeBackend() reported ${JSON.stringify(nativeBackend)}`,
-      );
-    } finally {
-      // Harmless no-op if `startNative` above never actually opened a live
-      // session (e.g. the `InternalError` cross-feature-typecheck arm) --
-      // see `QuiApp.stopLive`'s own doc.
-      app.stopLive();
-    }
+    // The spawned script below reports the caught error by its
+    // constructor name rather than returning it: an `Error` instance
+    // never crosses the process boundary `spawnSync` draws, only the
+    // `stdout` text it prints.
+    const body = `
+      const { QuiApp } = require(${JSON.stringify(indexPath)});
+      const app = new QuiApp(10, 5);
+      try {
+        app.startNative();
+        console.log("THREW:none");
+      } catch (err) {
+        console.log("THREW:" + (err && err.constructor && err.constructor.name));
+      } finally {
+        // Harmless no-op if \`startNative\` above never actually opened a
+        // live session (e.g. the \`InternalError\` cross-feature-typecheck
+        // arm) -- see \`QuiApp.stopLive\`'s own doc.
+        app.stopLive();
+      }
+    `;
+    const result = spawnSync(process.execPath, ["-e", body], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 30_000,
+    });
+    const stdout = result.stdout ?? "";
+    assert.equal(
+      result.status,
+      0,
+      `script did not exit cleanly (status ${result.status}, signal ${result.signal}): ` +
+        `stdout=${stdout} stderr=${result.stderr ?? ""}`,
+    );
+    assert.doesNotMatch(
+      stdout,
+      /THREW:NoNativeBackendError/,
+      `startNative raised NoNativeBackendError even though nativeBackend() reported ${JSON.stringify(nativeBackend)}`,
+    );
   },
 );
