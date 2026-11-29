@@ -167,6 +167,7 @@ fn sprint_board() -> BoardModel {
         columns: vec![backlog, in_progress, review],
         selected_card_id: Some(WidgetId::new("gallery:board:card:3")),
         col_scroll_offset: 0,
+        has_focus: true,
     }
 }
 
@@ -189,6 +190,7 @@ fn empty_board() -> BoardModel {
         ],
         selected_card_id: None,
         col_scroll_offset: 0,
+        has_focus: true,
     }
 }
 

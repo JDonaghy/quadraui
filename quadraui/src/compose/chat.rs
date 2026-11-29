@@ -269,6 +269,16 @@ pub struct Chat {
     pub input_scroll_offset: usize,
     /// Whether the input shows its caret.
     pub input_has_focus: bool,
+    /// Whether this chat panel currently holds keyboard focus, distinct
+    /// from [`Self::input_has_focus`] (which arbitrates focus *within*
+    /// the panel, between the composer and a focused transcript turn).
+    /// Gates the composer's focus-visible ring/caret
+    /// ([`TextInput::has_focus`]) off entirely when the host's keyboard
+    /// focus has moved to a different panel — e.g. vimcode's own
+    /// `Ctrl-W`-style panel navigation — even while `input_has_focus` is
+    /// still `true`. Set via [`Chat::new`]; a host updates it the same
+    /// way it already tracks focus for other panels.
+    pub has_focus: bool,
     /// The transcript's keyboard focus cursor: `Some(turn)` while `Tab`
     /// or a transcript click parked focus on a turn.
     pub focused_turn: Option<usize>,
@@ -307,6 +317,7 @@ impl Chat {
             input_anchor: None,
             input_scroll_offset: 0,
             input_has_focus: true,
+            has_focus: true,
             focused_turn: None,
             collapsed_turns: BTreeSet::new(),
             turn_summaries: BTreeMap::new(),
@@ -619,7 +630,11 @@ impl Chat {
         );
         ti.scroll_offset = self.input_scroll_offset;
         ti.scroll_col = 0;
-        ti.has_focus = self.input_has_focus;
+        // The composer's focus-visible ring/caret paints only while the
+        // chat panel itself holds keyboard focus, even if `input_has_focus`
+        // (focus parked on the composer rather than a transcript turn) is
+        // still true — see `Chat::has_focus`'s own doc.
+        ti.has_focus = self.has_focus && self.input_has_focus;
         ti
     }
 
@@ -3355,6 +3370,34 @@ mod tests {
         let layout = cc.compute_layout(&RecordingBackend::new(), make_rect());
         let expected_input_y = make_rect().height - (8.0 * 1.0 + 2.0);
         assert_eq!(layout.input.y, expected_input_y);
+    }
+
+    /// The composer's focus-visible ring/caret
+    /// ([`TextInput::has_focus`]) paints only while `Chat::has_focus` is
+    /// true, even though `input_has_focus` (focus parked on the
+    /// composer rather than a transcript turn) defaults `true` from
+    /// [`Chat::new`] — mirrors `ListView::has_focus`'s own "host sets
+    /// it" semantics: an unfocused panel's selection/caret never shows
+    /// even while a selection/caret position is logically tracked.
+    #[test]
+    fn composer_focus_ring_is_suppressed_when_the_panel_lacks_focus() {
+        use crate::backend::DrawsPrimitives;
+
+        let mut cc = TestHost::new("c");
+        assert!(cc.input_has_focus);
+        let layout = RecordingBackend::new().layout_primitive(make_rect(), &cc.chat);
+        assert!(
+            layout.text_input().has_focus,
+            "a focused panel's composer shows its focus ring"
+        );
+
+        cc.chat.has_focus = false;
+        let layout = RecordingBackend::new().layout_primitive(make_rect(), &cc.chat);
+        assert!(
+            !layout.text_input().has_focus,
+            "an unfocused panel's composer must not show its focus ring, \
+             even though input_has_focus is still true"
+        );
     }
 
     #[test]

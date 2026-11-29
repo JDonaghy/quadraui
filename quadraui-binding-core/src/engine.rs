@@ -6194,6 +6194,7 @@ mod tests {
                 ],
                 selected_card_id: None,
                 col_scroll_offset: 0,
+                has_focus: true,
             };
             let mut driver = leaf("board", "board", Rc::new(board), 50, 13);
             let (x, y) = driver.find("Third card").expect("card painted");
