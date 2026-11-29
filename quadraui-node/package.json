@@ -63,7 +63,7 @@
     "prepack": "npm run build:dist",
     "test": "node --test tests/*.test.ts",
     "typecheck:jsx": "tsc -p tsconfig.jsx.json",
-    "typecheck:examples": "tsc --strict --noEmit --module commonjs --target es2020 --moduleResolution node --skipLibCheck --types node examples/*.ts",
+    "typecheck:examples": "tsc -p tsconfig.examples.json",
     "typecheck:dist-types": "tsc --strict --noEmit --module node16 --moduleResolution node16 --types node dist/index.d.ts dist/app/index.d.ts dist/testing.d.ts dist/jsx-runtime.d.ts dist/jsx-dev-runtime.d.ts",
     "pretest": "npm run build:dist",
     "smoke:pack": "node scripts/pack_smoke.ts"
