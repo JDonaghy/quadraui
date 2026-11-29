@@ -242,6 +242,9 @@ class Cell(TypedDict):
 # Horizontal alignment for one cell's text.
 CellAlign = Literal['Left', 'Center', 'Right', 'General']
 
+# Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End.
+CellEditMode = Literal['Enter', 'Edit']
+
 class CellEditState(TypedDict):
     """Single-line inline edit state for `CellGrid::editing` — the text buffer, a byte-offset cursor into it, an optional byte-offset selection anchor, and a placeholder shown when `text` is empty."""
     cursor: NotRequired[int]  # Byte offset into `text`.
@@ -260,6 +263,7 @@ class CellGrid(TypedDict):
     cursor: NotRequired[Tuple[int, int]]  # The active cell, as an absolute `(row, col)`.
     default_col_width: float  # Column width in surface-native units for any column with no `Self::col_widths` entry.
     default_row_height: float  # Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+    edit_mode: NotRequired[CellEditMode]  # Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
     editing: NotRequired[Optional[CellEditState]]  # Active inline edit of `Self::cursor`, if any.
     frozen_cols: NotRequired[int]  # Leading columns that never scroll, clamped to `col_count`.
     frozen_rows: NotRequired[int]  # Leading rows that never scroll, clamped to `row_count` by `Self::layout`.

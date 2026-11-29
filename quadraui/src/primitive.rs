@@ -2377,7 +2377,7 @@ mod tests {
     /// extending the trait's own vtable.
     #[test]
     fn dyn_widget_downcast_ref_recovers_the_concrete_type() {
-        use crate::CellGrid;
+        use crate::{CellEditMode, CellGrid};
 
         let grid = CellGrid {
             id: WidgetId::new("sheet"),
@@ -2403,6 +2403,7 @@ mod tests {
             has_focus: false,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         };

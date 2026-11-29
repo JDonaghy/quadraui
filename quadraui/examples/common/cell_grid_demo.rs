@@ -5,6 +5,14 @@
 //! editing (typing a character or F2 starts an edit at the cursor cell,
 //! Esc cancels, Enter/Tab/the arrow keys commit and move).
 //!
+//! Both of a spreadsheet's keyboard edit modes are on show, through
+//! [`CellGrid::edit_mode`]. Typing over a cell starts `Enter` mode,
+//! where Left/Right commit and move the grid cursor; F2 or a
+//! formula-bar click starts `Edit` mode, where they move the caret
+//! inside the text instead. F2 pressed *during* an edit toggles the two
+//! — the grid deliberately lets that key bubble so the host owns the
+//! choice — and the status bar names the mode currently in force.
+//!
 //! The sheet is `ROW_COUNT` × `COL_COUNT` — far larger than any
 //! terminal or window shows at once — and every cell's text is computed
 //! on demand from its own `(row, col)` ([`Self::default_cell`]), never
@@ -64,7 +72,9 @@ use std::collections::HashMap;
 
 use quadraui::interactive::SubTarget;
 use quadraui::primitive::{LayoutCtx, Primitive, Units};
-use quadraui::primitives::cell_grid::{column_letters, Cell, CellAlign, CellEditState, CellStyle};
+use quadraui::primitives::cell_grid::{
+    column_letters, Cell, CellAlign, CellEditMode, CellEditState, CellStyle,
+};
 use quadraui::{
     AppLogic, Backend, ButtonMask, CellGrid, CellGridEvent, CellGridPrimitiveLayout, CellGridState,
     Color, EventCx, EventHost, Handled, Interactive, Key, KeyEvent, Modifiers, MouseButton,
@@ -457,7 +467,10 @@ impl CellGridDemo {
                 action_id: None,
             }],
             right_segments: vec![StatusBarSegment {
-                text: " F2/formula bar edit | Esc cancel | q quit ".into(),
+                text: format!(
+                    " {} | F2 edit mode | Esc cancel | q quit ",
+                    self.mode_label()
+                ),
                 fg,
                 bg,
                 bold: false,
@@ -466,16 +479,33 @@ impl CellGridDemo {
         }
     }
 
-    /// Seed [`CellGrid::editing`] with `text`, cursor at its end — F2,
-    /// plain typing and a formula-bar click all start an edit this way.
-    fn start_editing(&mut self, text: String) {
+    /// Which keyboard mode the in-progress edit runs in, for the status
+    /// bar: `Mode Enter` means Left/Right commit and move the grid
+    /// cursor, `Mode Edit` means they move the caret inside the text.
+    /// `Mode ready` when nothing is being edited.
+    fn mode_label(&self) -> &'static str {
+        if self.sheet().grid.editing.is_none() {
+            return "Mode ready";
+        }
+        match self.sheet().grid.edit_mode {
+            CellEditMode::Edit => "Mode Edit",
+            _ => "Mode Enter",
+        }
+    }
+
+    /// Seed [`CellGrid::editing`] with `text`, cursor at its end, in
+    /// `mode` — F2, plain typing and a formula-bar click all start an
+    /// edit this way, differing only in the mode they pick.
+    fn start_editing(&mut self, text: String, mode: CellEditMode) {
         let cursor = text.len();
-        self.sheet_mut().grid.editing = Some(CellEditState {
+        let grid = &mut self.sheet_mut().grid;
+        grid.editing = Some(CellEditState {
             text,
             cursor,
             selection_anchor: None,
             placeholder: None,
         });
+        grid.edit_mode = mode;
     }
 
     /// Route one [`RoutedEvent`] into the active sheet's own
@@ -535,11 +565,20 @@ impl CellGridDemo {
             // with this cell's current raw text ourselves.
             CellGridEvent::CellEditRequested { row, col } => {
                 let text = Self::raw_text(&self.sheet().edits, row, col);
-                self.start_editing(text);
+                self.start_editing(text, CellEditMode::Edit);
                 Reaction::Redraw
             }
-            CellGridEvent::CellEditStarted { edit, .. }
-            | CellGridEvent::CellEditChanged { edit, .. } => {
+            // Typing over a cell starts in `Enter` mode, where an arrow
+            // key commits and moves on — `CellEditStarted` is the grid
+            // reporting exactly that, so this is where the two modes
+            // part company.
+            CellGridEvent::CellEditStarted { edit, .. } => {
+                let grid = &mut self.sheet_mut().grid;
+                grid.editing = Some(edit);
+                grid.edit_mode = CellEditMode::Enter;
+                Reaction::Redraw
+            }
+            CellGridEvent::CellEditChanged { edit, .. } => {
                 self.sheet_mut().grid.editing = Some(edit);
                 Reaction::Redraw
             }
@@ -645,9 +684,27 @@ impl AppLogic for CellGridDemo {
                 if self.sheet().grid.editing.is_none() {
                     let (row, col) = self.sheet().grid.cursor;
                     let text = Self::raw_text(&self.sheet().edits, row, col);
-                    self.start_editing(text);
+                    self.start_editing(text, CellEditMode::Edit);
                 }
                 self.formula_focused = true;
+                return Reaction::Redraw;
+            }
+        }
+
+        // F2 *during* an edit toggles the two keyboard modes. The grid
+        // declines that key (its module doc's "Edit modes" section)
+        // precisely so a host can own the choice, as this one does.
+        if self.sheet().grid.editing.is_some() {
+            if let UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::F(2)),
+                ..
+            } = &event
+            {
+                let grid = &mut self.sheet_mut().grid;
+                grid.edit_mode = match grid.edit_mode {
+                    CellEditMode::Edit => CellEditMode::Enter,
+                    _ => CellEditMode::Edit,
+                };
                 return Reaction::Redraw;
             }
         }
