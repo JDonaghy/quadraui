@@ -336,19 +336,12 @@ fn tree_layout_inner(
     row_padding_x: f32,
     scroll_px: Option<f32>,
 ) -> TreeViewLayout {
-    let header_height = (line_height * 1.2).round();
-    let item_height = tree_row_pitch(tree, line_height);
     use crate::primitives::tree::tree_cell;
     let indent_px = tree_cell::tree_indent_px(line_height as f32);
     let show_chevrons = tree.style.show_chevrons;
     tree.layout_with_scroll_px(area.width, area.height, scroll_px, |i| {
         let row = &tree.rows[i];
-        let is_header = matches!(row.decoration, Decoration::Header);
-        let row_h = if is_header {
-            header_height as f32
-        } else {
-            item_height as f32
-        };
+        let row_h = tree_row_height(tree, &row.decoration, line_height);
         // `crate::primitives::tree::chevron_end_x` is the same formula
         // `native_surface_paint::tree_cell::paint_tree_cell` advances its
         // own paint cursor by after drawing the chevron glyph — calling
@@ -380,6 +373,17 @@ fn tree_layout_inner(
             chevron_end_x,
         }
     })
+}
+
+/// The height [`pixel_tree_layout`] gives one row of `tree` decorated
+/// `decoration`: a [`Decoration::Header`] row `(line_height * 1.2)
+/// .round()`, every other row [`tree_row_pitch`].
+pub(crate) fn tree_row_height(tree: &TreeView, decoration: &Decoration, line_height: f64) -> f32 {
+    if matches!(decoration, Decoration::Header) {
+        (line_height * 1.2).round() as f32
+    } else {
+        tree_row_pitch(tree, line_height) as f32
+    }
 }
 
 /// The non-header row pitch [`pixel_tree_layout`] uses for the bulk of a
