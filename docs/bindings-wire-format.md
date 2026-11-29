@@ -1257,6 +1257,7 @@ Top-level model for a `Board` widget.
 | --- | --- | --- | --- |
 | `col_scroll_offset` | `number` | no | Horizontal scroll: index of the first visible column. |
 | `columns` | `BoardColumn[]` | yes | Ordered list of columns rendered left-to-right. |
+| `has_focus` | `boolean` | no | Whether this board currently holds keyboard focus. |
 | `id` | `WidgetId` | yes | Unique identifier for this board widget. |
 | `selected_card_id` | `WidgetId \| null` | no | The currently selected card, if any (host-owned). |
 

@@ -45,6 +45,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "tui")]
 pub(crate) mod paint_cells;
 
+/// Deserialize default for [`BoardModel::has_focus`]: `true`, so a wire
+/// payload written before this field existed keeps its previous
+/// unconditional selection highlight instead of silently losing it.
+fn default_true() -> bool {
+    true
+}
+
 // ── Shared layout constants ─────────────────────────────────────────────────
 // These constants are shared by pixel/DIP-unit backends (gtk, macos, win).
 // Cells and DIP units are not the same unit; tui::board keeps its own constants.
@@ -235,7 +242,11 @@ pub struct BoardModel {
     /// `selected_card_id` without the board itself holding keyboard
     /// focus (e.g. the host's focus moved to a different panel), in
     /// which case the selection highlight is suppressed.
-    #[serde(default)]
+    ///
+    /// Deserializes to `true` when absent (`default_true`), so a wire
+    /// payload from before this field existed keeps its previous
+    /// unconditional highlight instead of silently losing it.
+    #[serde(default = "default_true")]
     pub has_focus: bool,
 }
 
@@ -1748,7 +1759,7 @@ mod tests {
             columns: vec![],
             selected_card_id: None,
             col_scroll_offset: 0,
-            has_focus: false,
+            has_focus: true,
         };
         let layout = measured_board_layout(&m, 0.0, 0.0, 100.0, 30.0, measure());
         assert_eq!(layout.columns.len(), 0);
@@ -1912,6 +1923,24 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let back: BoardModel = serde_json::from_str(&json).unwrap();
         assert_eq!(m, back);
+    }
+
+    /// A wire payload written before `has_focus` existed (every real
+    /// Python/Node board payload prior to this field's addition) has no
+    /// `has_focus` key at all. It must decode to `true`, not `false`,
+    /// so an existing binding app keeps its previous unconditional
+    /// selection highlight instead of silently losing it.
+    #[test]
+    fn missing_has_focus_key_deserializes_to_true() {
+        let json = serde_json::json!({
+            "id": "board",
+            "columns": [],
+        });
+        let m: BoardModel = serde_json::from_value(json).unwrap();
+        assert!(
+            m.has_focus,
+            "a board payload with no has_focus key must default to true"
+        );
     }
 
     #[test]

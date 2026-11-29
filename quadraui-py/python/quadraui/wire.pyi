@@ -136,6 +136,7 @@ class BoardModel(TypedDict):
     """Top-level model for a `Board` widget."""
     col_scroll_offset: NotRequired[int]  # Horizontal scroll: index of the first visible column.
     columns: List[BoardColumn]  # Ordered list of columns rendered left-to-right.
+    has_focus: NotRequired[bool]  # Whether this board currently holds keyboard focus.
     id: WidgetId  # Unique identifier for this board widget.
     selected_card_id: NotRequired[Optional[WidgetId]]  # The currently selected card, if any (host-owned).
 

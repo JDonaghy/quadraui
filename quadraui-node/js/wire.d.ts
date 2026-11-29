@@ -136,6 +136,7 @@ export interface BoardColumn {
 export interface BoardModel {
   col_scroll_offset?: number; // Horizontal scroll: index of the first visible column.
   columns: BoardColumn[]; // Ordered list of columns rendered left-to-right.
+  has_focus?: boolean; // Whether this board currently holds keyboard focus.
   id: WidgetId; // Unique identifier for this board widget.
   selected_card_id?: WidgetId | null; // The currently selected card, if any (host-owned).
 }
