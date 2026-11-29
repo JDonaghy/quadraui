@@ -1,0 +1,13 @@
+{
+  "//": "Type-checks every top-level examples/*.ts file against tsc --strict, the same way typecheck:dist-types checks the generated declarations (see this package's `npm run typecheck:examples`). `include` here is TypeScript's own glob resolution, not the invoking shell's -- npm's default script-shell on Windows (cmd.exe) does not expand a bare `examples/*.ts` CLI argument the way bash does, which left this check silently uncompiled on that platform.",
+  "compilerOptions": {
+    "strict": true,
+    "module": "commonjs",
+    "target": "es2020",
+    "moduleResolution": "node",
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": ["examples/*.ts"]
+}
