@@ -1,0 +1,33 @@
+{
+  "width": 100,
+  "height": 20,
+  "scenarios": [
+    {
+      "name": "add two files",
+      "steps": [
+        {"click_text": "chat.rs"},
+        {"click_text": "wire.pyi"},
+        {"expect_screen": "[x] quadraui/wire.pyi"},
+        {"click_text": "Done"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"files": ["quadraui-py/quadraui/wire.pyi", "quadraui/src/primitives/board.rs", "quadraui/src/primitives/chat.rs"]},
+        "unordered": false
+      }
+    },
+    {
+      "name": "untoggle the preselected file",
+      "steps": [
+        {"click_text": "board.rs"},
+        {"click_text": "wire.d.ts"},
+        {"click_text": "Done"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"files": ["quadraui-node/js/wire.d.ts"]},
+        "unordered": false
+      }
+    }
+  ]
+}

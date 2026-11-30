@@ -1,0 +1,7 @@
+{
+  "repos": ["quadraui", "vimcode", "coord-tui"],
+  "default_repo": "quadraui",
+  "priorities": ["low", "medium", "high"],
+  "default_priority": "medium",
+  "max_title_length": 60
+}

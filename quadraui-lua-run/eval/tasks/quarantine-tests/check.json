@@ -1,0 +1,29 @@
+{
+  "width": 120,
+  "height": 20,
+  "scenarios": [
+    {
+      "name": "quarantine two",
+      "steps": [
+        {"expect_screen": "7/20"},
+        {"click_text": "gtk_drag_split_resizes_panes"},
+        {"click_text": "node_native_backend_starts"},
+        {"click_text": "Quarantine"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"quarantine": ["gtk_drag_split_resizes_panes", "node_native_backend_starts"]},
+        "unordered": false
+      }
+    },
+    {
+      "name": "toggle on and off again",
+      "steps": [
+        {"click_text": "win_menu_open_on_alt"},
+        {"click_text": "win_menu_open_on_alt"},
+        {"click_text": "Quarantine"}
+      ],
+      "expect": {"status": "submitted", "value": {"quarantine": []}}
+    }
+  ]
+}

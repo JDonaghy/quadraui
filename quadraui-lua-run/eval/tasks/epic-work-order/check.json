@@ -1,0 +1,24 @@
+{
+  "width": 140,
+  "height": 30,
+  "scenarios": [
+    {
+      "name": "pick B",
+      "steps": [
+        {"expect_screen": "#3147 → #3156 → #3148 → #3149"},
+        {"click_text": "Option B"},
+        {"click_text": "Confirm"}
+      ],
+      "expect": {"status": "submitted", "value": {"choice": "B", "note": ""}}
+    },
+    {
+      "name": "keep A with a note",
+      "steps": [
+        {"click_text": "Note (optional)"},
+        {"type": "publish early"},
+        {"click_text": "Confirm"}
+      ],
+      "expect": {"status": "submitted", "value": {"choice": "A", "note": "publish early"}}
+    }
+  ]
+}

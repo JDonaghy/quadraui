@@ -1,0 +1,6 @@
+{
+  "repo": "quadraui",
+  "current": {"max_fix_rounds": 2, "review_model": "sonnet", "auto_merge": false},
+  "models": ["sonnet", "opus", "haiku"],
+  "max_fix_rounds_range": {"min": 1, "max": 5}
+}
