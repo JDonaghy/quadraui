@@ -180,3 +180,39 @@ test("Editor onWheel receives the wheel gesture", () => {
   h.dispatch({ Scroll: { delta: { x: 0, y: -3 }, position: { x, y }, modifiers: {} } });
   assert.equal(wheels.length, 1, JSON.stringify(wheels));
 });
+
+// `Editor`'s own `Interactive::handle` leaves every key unconsumed (see
+// `quadraui::primitives::editor::contract`'s own doc), so it bubbles to the
+// app the same plain top-level `KeyPressed` any other unclaimed key does --
+// the `onEvent` escape hatch `AppOptions` documents for "a keyboard-driven
+// app ... with no single widget owning the keys". An app wanting a live,
+// typed-in buffer builds it from this rather than from an `Editor`-specific
+// callback: track focus through `app._focusedId`, mutate its own buffer and
+// highlight spans on each keystroke, and hand the updated `text`/`cursor`
+// back to `Editor` on the next render.
+test("Editor leaves keys unconsumed, so typing while it is focused reaches the app's onEvent", () => {
+  const state = { text: "ab", cursor: 2 };
+  const keysSeen: string[] = [];
+  const app = new App(40, 8, {
+    view: () => Column([Editor(state.text, { id: "body", cursor: { line: 0, col: state.cursor } })]),
+    onEvent: (event: unknown) => {
+      if (app._focusedId !== "body" || typeof event !== "object" || event === null || !("KeyPressed" in event)) {
+        return;
+      }
+      const key = (event as { KeyPressed: { key: { Char?: string } } }).KeyPressed.key;
+      if (typeof key.Char !== "string") {
+        return;
+      }
+      keysSeen.push(key.Char);
+      state.text = state.text.slice(0, state.cursor) + key.Char + state.text.slice(state.cursor);
+      state.cursor += 1;
+      return true;
+    },
+  });
+  const h = harness(app);
+  h.focus("body");
+  h.type("!");
+  assert.deepEqual(keysSeen, ["!"]);
+  assert.equal(state.text, "ab!");
+  h.assertText("ab!");
+});
