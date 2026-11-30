@@ -592,6 +592,29 @@ impl<A: AppLogic> TuiRunner<A> {
         self.run_one(Some(timeout))
     }
 
+    /// Paint one frame right now, clearing the terminal first when
+    /// `full_repaint` is set, and clear [`Self::needs_redraw`]. Called at
+    /// the top of [`Self::run_one`] for the redraw a previous call left
+    /// pending, and again from inside this call's own event-dispatch loop
+    /// so a multi-event batch sees an up-to-date frame between events —
+    /// see the call site's doc for why that second call matters.
+    fn redraw_now(&mut self, full_repaint: bool) -> io::Result<()> {
+        let mut guard = self.terminal.borrow_mut();
+        if full_repaint {
+            guard.clear()?;
+        }
+        render_frame(&mut guard, &mut self.backend, &self.app)?;
+        // After `terminal.draw` returns inside `render_frame` above:
+        // flush this frame's queued Kitty-graphics escape bytes to the
+        // real terminal — see `flush_kitty_graphics_writes`'s doc for why
+        // this is a sibling call rather than a step inside `render_frame`
+        // itself.
+        flush_kitty_graphics_writes(&mut self.backend, guard.backend_mut())?;
+        drop(guard);
+        self.needs_redraw = false;
+        Ok(())
+    }
+
     fn run_one(&mut self, block_for: Option<Duration>) -> io::Result<StepOutcome> {
         if self.finished {
             return Ok(StepOutcome::Exited);
@@ -603,20 +626,7 @@ impl<A: AppLogic> TuiRunner<A> {
         let full_repaint = self.backend.take_full_repaint_requested();
         self.needs_redraw |= full_repaint;
         if self.needs_redraw {
-            let mut guard = self.terminal.borrow_mut();
-            if full_repaint {
-                guard.clear()?;
-            }
-            render_frame(&mut guard, &mut self.backend, &self.app)?;
-            // After `terminal.draw` returns inside `render_frame`
-            // above: flush this frame's queued Kitty-graphics escape
-            // bytes to the real terminal — see
-            // `flush_kitty_graphics_writes`'s doc for why this is a
-            // sibling call rather than a step inside `render_frame`
-            // itself.
-            flush_kitty_graphics_writes(&mut self.backend, guard.backend_mut())?;
-            drop(guard);
-            self.needs_redraw = false;
+            self.redraw_now(full_repaint)?;
         }
 
         // `step` (`block_for: None`) never blocks — `Backend::poll_events`
@@ -644,6 +654,23 @@ impl<A: AppLogic> TuiRunner<A> {
         for event in events {
             if let Some(outcome) = self.handle_native_event(event)? {
                 return Ok(outcome);
+            }
+            // Re-render right away rather than waiting for the next
+            // `run_one` call. `Backend::poll_events`/`wait_events` can
+            // hand back several events from one batch (fast typing, a
+            // paste, key repeat) and every binding's `AppLogic::render`
+            // is the only place that rebuilds the widget tree/hit map
+            // from the app's latest state — a binding that keeps editing
+            // against the descriptor/hit map `render` produced *last*
+            // frame (the Node/Python host layer's `InteractionEngine`
+            // does exactly this for a `TextInput`'s value) would apply
+            // every event in the batch to that same stale snapshot,
+            // e.g. three keystrokes each computing "" + one char instead
+            // of chaining. Mirrors
+            // `crate::tui::testing::TuiDriver::dispatch`, which already
+            // renders after every `Redraw` outcome on the headless path.
+            if self.needs_redraw {
+                self.redraw_now(false)?;
             }
         }
 
