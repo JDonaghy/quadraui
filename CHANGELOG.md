@@ -61,6 +61,15 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-30
+### Fixed
+- `Form`'s focused `TextInput`/`PasswordInput` field no longer swallows a
+  plain `Up`/`Down` keystroke with zero effect (#3185): it now moves field
+  focus to the next/previous stop the same way `Tab`/`Shift+Tab` does, and
+  forwards the key unclaimed as a raw `KeyPressed` once there is no further
+  stop to move to — the same way an unmapped key like `Escape` already did —
+  so an app can act on it (e.g. move focus out of the form).
+
 ## [0.13.0] - 2026-11-30
 ### Added
 - `CellGrid` now has a host-set keyboard edit mode, `CellGrid::edit_mode:
