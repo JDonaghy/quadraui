@@ -98,6 +98,28 @@ impl FormApp {
     }
 }
 
+impl FormApp {
+    /// A one-field form, so that field is both the first and the last
+    /// focus stop — every `Up`/`Down` on it is at
+    /// `focus_at_boundary`, the case that must still reach
+    /// [`AppLogic::handle`] as a raw `KeyPressed` rather than being
+    /// swallowed with nowhere to move focus to.
+    fn with_single_text_field() -> Self {
+        let mut app = Self::new();
+        app.form.fields = vec![field(
+            "font",
+            "Font",
+            FieldKind::TextInput {
+                value: "Mono".to_string(),
+                placeholder: String::new(),
+                cursor: None,
+                selection_anchor: None,
+            },
+        )];
+        app
+    }
+}
+
 impl AppLogic for FormApp {
     type AreaId = ();
 
@@ -119,6 +141,17 @@ impl AppLogic for FormApp {
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
         if let UiEvent::TextCopied(text) = &event {
             self.applied.push(format!("copied({text})"));
+            return Reaction::Continue;
+        }
+        // Proof an unclaimed arrow key actually reaches the app, the
+        // same way an unclaimed `Escape` already does — not merely
+        // "no longer swallowed inside `Form`".
+        if let UiEvent::KeyPressed {
+            key: Key::Named(named @ (NamedKey::Up | NamedKey::Down)),
+            ..
+        } = &event
+        {
+            self.applied.push(format!("raw_key({named:?})"));
             return Reaction::Continue;
         }
         let UiEvent::Form(id, form_event) = event else {
@@ -353,4 +386,53 @@ fn ctrl_z_on_a_focused_text_field_undoes_the_last_keystroke() {
     chord(&mut driver, 'z');
     assert!(!driver.screen_contains("MonoX"), "{}", driver.screen());
     assert!(driver.screen_contains("Mono"), "{}", driver.screen());
+}
+
+#[test]
+fn down_on_a_focused_text_field_moves_focus_to_the_next_field() {
+    let mut driver = driver();
+    click_row(&mut driver, "Font");
+    assert_eq!(driver.app().form.focused_field, Some(WidgetId::new("font")));
+
+    driver.press_named(NamedKey::Down);
+    assert_eq!(
+        driver.app().form.focused_field,
+        Some(WidgetId::new("apply")),
+        "Down moves focus to the next focus stop, same as Tab, instead \
+         of being swallowed by the focused TextInput with no effect:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn up_on_a_focused_text_field_moves_focus_to_the_previous_field() {
+    let mut driver = driver();
+    click_row(&mut driver, "Font");
+
+    driver.press_named(NamedKey::Up);
+    assert_eq!(
+        driver.app().form.focused_field,
+        Some(WidgetId::new("wrap")),
+        "{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn down_on_a_focused_text_field_at_the_last_focus_stop_reaches_the_app_as_a_raw_key() {
+    let mut driver = TuiDriver::new(FormApp::with_single_text_field(), COLS, ROWS);
+    click_row(&mut driver, "Font");
+    assert_eq!(driver.app().form.focused_field, Some(WidgetId::new("font")));
+    driver.app_mut().applied.clear();
+
+    driver.press_named(NamedKey::Down);
+    assert_eq!(
+        driver.app().applied,
+        vec!["raw_key(Down)".to_string()],
+        "an arrow key with nowhere left to move focus to must still \
+         reach the app unclaimed, the same way an unmapped key like \
+         Escape already does, instead of being swallowed with zero \
+         observable effect:\n{}",
+        driver.screen()
+    );
 }
