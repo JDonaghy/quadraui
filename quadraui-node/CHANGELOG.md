@@ -16,6 +16,17 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-30
+
+### Fixed
+- Rebuilt on `quadraui` 0.13.1: a focused `TextInput`/`PasswordInput` field
+  inside a `Form` now moves focus on `Up`/`Down` and forwards the key to
+  `onEvent` as a plain `KeyPressed` once there is no further field, instead
+  of swallowing it (quadraui#3185).
+- Documented that `Editor` leaves every key unconsumed, so an app can build
+  a typed, syntax-highlighted buffer from `Editor` + `onEvent` +
+  `App._focusedId` (quadraui#3183).
+
 ## [0.13.0] - 2026-11-30
 ### Added
 

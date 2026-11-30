@@ -1569,6 +1569,23 @@ pub(crate) fn handle_text_event(
             return Handled::Consumed;
         }
     }
+    // `EditOp::from_key` maps `Up`/`Down` to `MoveUp`/`MoveDown`
+    // unconditionally, but `TextInput`/`PasswordInput` hold a single
+    // flat line, so that move always resolves to the same position —
+    // a same-value `Handled::Consumed` that swallows the key with no
+    // observable effect. `TextArea` is the one kind that actually has
+    // more than one line to move across, so it keeps going through
+    // the generic dispatch below; every other kind falls through here
+    // to `Handled::Ignored`, the same way an unmapped key like
+    // `Escape` already does, so the app can use the key itself (move
+    // focus to the next widget, say).
+    if let RoutedEvent::Key(key) = event {
+        if matches!(key.key, Key::Named(NamedKey::Up | NamedKey::Down))
+            && !matches!(field.kind, FieldKind::TextArea { .. })
+        {
+            return Handled::Ignored;
+        }
+    }
     let (seed_cursor, seed_anchor) = default_text_cursor(&field.kind);
     let mut edit = FlatEditState::default();
     if let Some(e) = state

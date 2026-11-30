@@ -844,6 +844,17 @@ export interface EditorOptions extends LayoutOptions {
  * `highlights` option's per-line spans. The `Editor` kind does not edit
  * its buffer: `onPointer`/`onScrollbar`/`onWheel` report gestures resolved
  * against its layout, and the app moves `cursor`/`scrollTop` in response.
+ *
+ * An app that wants a *typed-in* buffer (an editable, syntax-highlighted
+ * body) still builds that from `Editor` rather than reaching for an
+ * unstyled `TextArea`: `Editor`'s own `Interactive::handle` leaves every
+ * key unconsumed, so while it is focused each keystroke arrives as the
+ * same plain top-level `KeyPressed` `AppOptions.onEvent` already documents
+ * for "a keyboard-driven app ... with no single widget owning the keys".
+ * Track focus with `App._focusedId`, mutate the app's own buffer and
+ * `highlights` in that handler, and hand the updated `text`/`cursor` back
+ * on the next render -- see `tests/app_cellgrid_editor.test.ts`'s own
+ * "leaves keys unconsumed" case for the round trip.
  */
 export function Editor(text: string, options: EditorOptions = {}): Node {
   const {
