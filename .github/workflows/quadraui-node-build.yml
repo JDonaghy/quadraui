@@ -202,10 +202,17 @@ jobs:
         if: matrix.platform == 'linux-x64-gnu'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
       - name: Build the GTK-enabled addon variant (Linux)
+        # `napi build` always writes to the plain `quadraui-node.<platform>.node`
+        # name, so it would overwrite the GTK-free addon this leg's earlier
+        # `build:debug` step produced. Set that addon aside first and restore
+        # it after the `mv` below, leaving both addons on disk under their
+        # own names (plain = GTK-free, `-gtk` = GTK-enabled).
         if: matrix.platform == 'linux-x64-gnu'
         run: |
+          mv quadraui-node.linux-x64-gnu.node quadraui-node.linux-x64-gnu.node.bak
           npx napi build --platform --no-js --features gtk-ext
           mv quadraui-node.linux-x64-gnu.node quadraui-node-gtk.linux-x64-gnu.node
+          mv quadraui-node.linux-x64-gnu.node.bak quadraui-node.linux-x64-gnu.node
       # Windows has no tmux, so `pack_smoke.ts` reports that step as
       # skipped there -- same conditional `quadraui-node-release.yml` uses
       # for its own matrix.
@@ -247,6 +254,11 @@ jobs:
     # `npm install` only ever has the one `@quadraui/node-linux-x64-gnu`
     # package to pick for this `os`/`cpu`).
     name: linux addon smoke (${{ matrix.mode }})
+    # Ubuntu 24.04's apt `nodejs` is 18.x, unlike every other leg in this
+    # workflow (Node 24) -- deliberate, not an oversight: `engines: >=18`
+    # means the oldest supported Node is what this job's own clean-install
+    # smoke should run under.
+    #
     # `needs: build` orders this after the whole `build` matrix (there is
     # no way to `needs:` a single leg of it), but intentionally does not
     # gate on its overall result the way `!cancelled()` already overrides
