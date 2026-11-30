@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
 
 use mlua::LuaSerdeExt;
 use quadraui::WidgetId;
@@ -25,6 +26,19 @@ impl LuaUiHost for RecordingHost {
         self.errors.borrow_mut().push(message.to_string());
     }
     fn schedule_callback(&self, _callback: mlua::RegistryKey) {}
+}
+
+/// Serializes the tests that read the process-wide widget-kind registry
+/// against the one that registers a runtime kind into it. `cargo test`
+/// runs this file's tests on parallel threads, and a kind registered
+/// mid-walk shows up in `wire_schema()` without being known to a `LuaUi`
+/// built before the registration.
+static KIND_REGISTRY: Mutex<()> = Mutex::new(());
+
+fn lock_kind_registry() -> MutexGuard<'static, ()> {
+    KIND_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn new_ui() -> (quadraui_lua::LuaUi, Rc<RecordingHost>) {
@@ -178,6 +192,7 @@ fn set_id(doc: &Value, schema: &Value, value: &mut Value, id: &str) -> bool {
 /// here automatically, with no edit to this test.
 #[test]
 fn every_registry_kind_builds_from_a_minimal_schema_sample() {
+    let _registry = lock_kind_registry();
     let doc = quadraui_binding_core::wire::schema::wire_schema();
     let kinds = doc["kinds"].as_object().expect("kinds map");
     assert!(
@@ -410,6 +425,7 @@ fn a_kind_registered_after_the_runtime_is_built_becomes_buildable_once_refreshed
         })
     }
 
+    let _registry = lock_kind_registry();
     let (ui, _host) = new_ui();
 
     // Not registered yet: unknown to a runtime built before `register_*`
