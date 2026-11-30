@@ -97,6 +97,7 @@ fn every_sandbox_escape_raises_without_allow_flags() {
         "sandbox_require.lua",
         "sandbox_load.lua",
         "sandbox_debug.lua",
+        "sandbox_coroutine.lua",
     ] {
         let output = run_binary(fixture, None, &[]);
         assert_eq!(
@@ -161,6 +162,21 @@ fn a_runaway_top_level_loop_exits_2_within_a_bounded_time() {
     assert!(
         start.elapsed() < Duration::from_secs(20),
         "the instruction limit should abort this long before a real timeout would"
+    );
+    assert_eq!(output.status.code(), Some(quadraui_lua_run::EXIT_ERROR));
+}
+
+/// A `pcall` around the runaway loop catches the first limit error, but
+/// must not be able to catch every one of them forever -- regression
+/// coverage for the sticky, every-instruction hook `sandbox.rs` arms
+/// once the budget runs out.
+#[test]
+fn a_pcall_guarded_runaway_loop_still_exits_2_within_a_bounded_time() {
+    let start = Instant::now();
+    let output = run_binary("runaway_pcall.lua", None, &[]);
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "a pcall around the runaway loop must not let it outrun the instruction limit"
     );
     assert_eq!(output.status.code(), Some(quadraui_lua_run::EXIT_ERROR));
 }
