@@ -176,6 +176,17 @@ jobs:
       - name: Install GTK 4 development files (linux-x64-gnu-gtk)
         if: matrix.platform == 'linux-x64-gnu-gtk'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
+      # This leg's own `npm test` below needs a display -- its addon is
+      # compiled with `gtk-ext` and carries the plain `quadraui-node.
+      # linux-x64-gnu.node` name (see this leg's own matrix comment), so
+      # `QuiApp.nativeBackend()` reports `"gtk"` and `tests/
+      # live_runner_gtk.test.ts` (normally skipped) runs its real
+      # `startNative()` scenarios for real instead.
+      - name: Install Xvfb for this leg's own npm test (linux-x64-gnu-gtk)
+        if: matrix.platform == 'linux-x64-gnu-gtk'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb dbus fonts-dejavu-core
       - name: Build the native addon (release)
         run: npm run build -- ${{ matrix.build_args }}
       - name: Check the Linux binary loads on glibc 2.17
@@ -194,8 +205,25 @@ jobs:
       # `quadraui-node-build.yml` runs for the build-from-source path, and
       # `quadraui-py-wheels.yml`'s "import the built wheel" step for the
       # same reason on the Python side.
+      #
+      # `linux-x64-gnu-gtk` runs under a virtual display with test files
+      # serialized (`--test-concurrency=1`): `quadraui-node-build.yml`'s own
+      # `linux-addon-smoke` (gtk mode) job found concurrent GTK app
+      # registration against one display crashes (SIGBUS/SIGSEGV), and
+      # `GSK_RENDERER=cairo` avoids needing a working GL stack in CI --
+      # mirrors that job's own "Run the smoke script (gtk)" step.
       - name: npm test
-        run: npm test
+        shell: bash
+        env:
+          GSK_RENDERER: cairo
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.platform }}" = "linux-x64-gnu-gtk" ]; then
+            xvfb-run -a --server-args="-screen 0 1280x800x24" \
+              dbus-run-session -- npm test -- --test-concurrency=1
+          else
+            npm test
+          fi
       - name: Run every example headlessly
         shell: bash
         run: |
