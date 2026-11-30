@@ -212,6 +212,9 @@ jobs:
       # registration against one display crashes (SIGBUS/SIGSEGV), and
       # `GSK_RENDERER=cairo` avoids needing a working GL stack in CI --
       # mirrors that job's own "Run the smoke script (gtk)" step.
+      # `tests/native_loader_fallback.test.ts` expects whatever the plain
+      # addon itself reports, so on this leg (GTK build at the plain name,
+      # no GTK-free sibling) its fallback scenarios expect `"gtk"`.
       - name: npm test
         shell: bash
         env:

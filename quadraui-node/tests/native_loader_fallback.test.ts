@@ -17,6 +17,15 @@
 // mid-`dlopen()` on it in a sibling process. Copying it once up front
 // means every scenario below mutates only its own private copy.
 //
+// The fallback target is whatever addon sits at the plain
+// `quadraui-node.linux-x64-gnu.node` name. Normally that is the GTK-free
+// build (`nativeBackend()` reports `null`), but the release workflow's
+// `linux-x64-gnu-gtk` leg builds its GTK addon under that plain name with
+// no GTK-free sibling, so there the fallback reports `"gtk"`. The fallback
+// scenarios therefore expect whatever the plain addon reports when loaded
+// directly, and the "expected null" check runs only when a GTK-free addon
+// is actually present.
+//
 // Runs only on `linux`/`x64` -- the one platform/arch `loadNative()`
 // branches on; every other host reaches `../index.js` unconditionally, so
 // there is no fallback path to cover there.
@@ -36,6 +45,24 @@ const PLAIN_BINARY = path.join(PKG_ROOT, "quadraui-node.linux-x64-gnu.node");
 
 let sandbox: string;
 let sandboxGtkCandidate: string;
+let plainBackend: string;
+
+// What the plain addon reports when `require()`d directly, bypassing
+// `loadNative()` -- the value every fallback scenario must reproduce.
+function rawBackendInChildProcess(nodeFile: string): string {
+  const result = spawnSync(
+    process.execPath,
+    ["-e", `console.log(String(require(${JSON.stringify(nodeFile)}).QuiApp.nativeBackend()));`],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  assert.equal(
+    result.status,
+    0,
+    `loading ${nodeFile} directly failed (status ${result.status}, signal ${result.signal}): ` +
+      `stdout=${result.stdout ?? ""} stderr=${result.stderr ?? ""}`,
+  );
+  return (result.stdout ?? "").trim();
+}
 
 before(() => {
   if (skip) return;
@@ -45,6 +72,7 @@ before(() => {
   fs.copyFileSync(path.join(PKG_ROOT, "dist", "index.js"), path.join(sandbox, "dist", "index.js"));
   fs.copyFileSync(PLAIN_BINARY, path.join(sandbox, "quadraui-node.linux-x64-gnu.node"));
   sandboxGtkCandidate = path.join(sandbox, "quadraui-node-gtk.linux-x64-gnu.node");
+  plainBackend = rawBackendInChildProcess(PLAIN_BINARY);
 });
 
 after(() => {
@@ -75,8 +103,8 @@ test(
     const reported = nativeBackendInChildProcess();
     assert.equal(
       reported,
-      "null",
-      `nativeBackend() reported ${JSON.stringify(reported)}; expected the fallback addon (null) once the GTK candidate fails to load`,
+      plainBackend,
+      `nativeBackend() reported ${JSON.stringify(reported)}; expected the fallback addon (${plainBackend}) once the GTK candidate fails to load`,
     );
   },
 );
@@ -87,7 +115,7 @@ test(
   () => {
     fs.rmSync(sandboxGtkCandidate, { force: true });
     const reported = nativeBackendInChildProcess();
-    assert.equal(reported, "null");
+    assert.equal(reported, plainBackend);
   },
 );
 
@@ -100,7 +128,7 @@ test(
     // non-addon content above (an empty ELF has nothing to `dlopen`).
     fs.writeFileSync(sandboxGtkCandidate, Buffer.alloc(0));
     const reported = nativeBackendInChildProcess();
-    assert.equal(reported, "null");
+    assert.equal(reported, plainBackend);
   },
 );
 
@@ -118,5 +146,18 @@ test(
     fs.copyFileSync(realGtkBinary, sandboxGtkCandidate);
     const reported = nativeBackendInChildProcess();
     assert.equal(reported, "gtk");
+  },
+);
+
+test(
+  "the plain linux-x64-gnu addon is the GTK-free fallback when a GTK sibling ships beside it",
+  {
+    skip:
+      skip ||
+      (!hasRealGtkBinary &&
+        "no quadraui-node-gtk.linux-x64-gnu.node beside the plain addon, so the plain addon may itself be the GTK build"),
+  },
+  () => {
+    assert.equal(plainBackend, "null");
   },
 );
