@@ -203,37 +203,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo package (default features, full build verification)
-        run: cargo package -p quadraui --locked
-      # quadraui-binding-core publishes to crates.io on every release
-      # (release.yml, right after `cargo publish -p quadraui`), so its own
-      # manifest needs the same build-verification proof as quadraui's own
-      # step above — a non-publishable manifest (a path dependency missing
-      # a `version`, bad `keywords`/`categories`, …) fails here, on the PR,
-      # rather than at release time after quadraui has already published.
-      - name: cargo package -p quadraui-binding-core (build verification)
-        run: cargo package -p quadraui-binding-core --locked
-      # quadraui-lua publishes to crates.io third, right after
-      # quadraui-binding-core (release.yml), so it needs the same
-      # build-verification proof as the two steps above — same reasoning,
-      # one dependency hop further out: `cargo package` here resolves
-      # *both* its path dependencies (`quadraui`, `quadraui-binding-core`)
-      # off the registry, so this step only goes green once
-      # quadraui-binding-core's own one-time crates.io bootstrap publish
-      # (see release.yml's header comment) has actually happened — before
-      # that, it fails with "no matching package named
-      # `quadraui-binding-core` found", not a problem with this crate's own
-      # manifest. Probes the sparse index first and skips with a warning
-      # rather than failing the job while that bootstrap is still pending,
-      # so this job stays green on every other PR in the meantime; once
-      # the probe finds the index entry, every run verifies for real.
-      - name: cargo package -p quadraui-lua (build verification)
-        run: |
-          if curl -sf "https://index.crates.io/qu/ad/quadraui-binding-core" >/dev/null; then
-            cargo package -p quadraui-lua --locked
-          else
-            echo "::warning::quadraui-binding-core is not yet published on crates.io (https://index.crates.io/qu/ad/quadraui-binding-core returned 404) -- skipping quadraui-lua's cargo package build verification until an operator completes its one-time bootstrap publish (see release.yml's header comment). quadraui-lua's manifest is still covered by check-binding-versions and cargo metadata/fmt elsewhere."
-          fi
+      # quadraui, quadraui-binding-core and quadraui-lua publish to
+      # crates.io together, in that order, on every release (release.yml).
+      # Packaging all three in one `cargo package` call verifies each
+      # tarball against its siblings' tarballs from this same commit,
+      # exactly what the release publishes, instead of against whatever
+      # older versions crates.io already holds. Packaged one at a time, a
+      # PR that adds a `quadraui` API and uses it from
+      # `quadraui-binding-core` fails here although the release itself
+      # would succeed. A non-publishable manifest (a path dependency
+      # missing a `version`, bad `keywords`/`categories`, ...) still fails
+      # here, on the PR, rather than at release time.
+      - name: cargo package (quadraui + quadraui-binding-core + quadraui-lua, build verification)
+        run: cargo package -p quadraui -p quadraui-binding-core -p quadraui-lua --locked
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
