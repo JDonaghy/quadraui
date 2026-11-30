@@ -1160,28 +1160,14 @@ impl<A: AppLogic> ErasedShellDriver for TuiDriver<A> {
     }
 }
 
-/// Advances `driver` by one step: dispatches every currently queued event,
-/// oldest first, or — if none is queued — pumps any posted user events and
-/// then ticks. Returns whether the app is still running (`false` once
-/// `driver.exited()`). The "drain the queue, else pump-and-tick" order every
-/// binding's own `step`/`step_once` surface needs identically; the one thing
-/// that differs between a headless app and a shell app — where a pending
-/// callback error is recorded, and in what shape it is re-raised — stays
-/// with the caller.
-///
-/// Draining the *whole* queue, not just its oldest entry, is what makes a
-/// `pushEvent`/`pushKeyEvent` burst behave like a real terminal read: the
-/// live runner's own `TuiRunner::run_one` hands every `UiEvent` a single
-/// `Backend::poll_events()` batch produced to `dispatch_event` in order,
-/// inside one `step`/`pump` call, before that call ever returns — a queue
-/// a host filled with several events ahead of one `step()` call (typing
-/// several characters, a paste, a key-repeat burst) must see the same
-/// in-order, same-call delivery, or the events past the first one sit
-/// stranded until some later call happens to run with the queue still
-/// non-empty, and are lost outright if none ever does. Stops early if a
-/// dispatch exits the app, mirroring `TuiRunner::run_one`'s own early
-/// return on `EventOutcome::Exit` — nothing queued after an exit is ever
-/// delivered.
+/// Advances `driver` by one step: dispatches every queued event in order
+/// (stopping early if one exits the app), or — if none is queued — pumps
+/// posted user events and then ticks. Returns whether the app is still
+/// running. Draining the whole queue matches `TuiRunner::run_one`, which
+/// dispatches a whole `poll_events()` batch per call, so a `pushEvent` burst
+/// (fast typing, paste, key repeat) is never stranded behind one `step()`.
+/// Where a pending callback error is recorded, and how it is re-raised,
+/// stays with the caller.
 ///
 /// The idle ("nothing queued") branch always renders once at the end, even
 /// when neither `pump_user_events` nor `tick` asked for a
