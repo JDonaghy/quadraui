@@ -444,6 +444,72 @@ fn tab_at_a_forms_last_field_moves_focus_on_past_the_form() {
     assert_eq!(driver.app().draft, "a");
 }
 
+#[derive(Default)]
+struct BlurOnEscape {
+    draft: String,
+}
+
+#[derive(Clone)]
+enum BlurMsg {
+    Edit(String),
+    Blur,
+}
+
+impl View for BlurOnEscape {
+    type Msg = BlurMsg;
+    fn view(&self) -> Node<BlurMsg> {
+        form([text_field("draft", &self.draft)
+            .label("New")
+            .on_change(BlurMsg::Edit)])
+        .id("form")
+    }
+    fn update(&mut self, msg: BlurMsg) -> Command {
+        match msg {
+            BlurMsg::Edit(text) => self.draft = text,
+            BlurMsg::Blur => return Command::Blur,
+        }
+        Command::None
+    }
+    fn on_event(&self, event: &UiEvent) -> Option<BlurMsg> {
+        matches!(
+            event,
+            UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Escape),
+                ..
+            }
+        )
+        .then_some(BlurMsg::Blur)
+    }
+}
+
+/// `Command::Blur` clears keyboard focus — the way a view reaches past
+/// `View::update`'s default Escape-quits behavior to blur a field
+/// instead, e.g. the URL/params fields a form-heavy app wants Escape to
+/// leave rather than close the whole app.
+#[test]
+fn command_blur_clears_focus_without_quitting() {
+    let mut driver = TuiDriver::new(Run::new(BlurOnEscape::default()), 30, 6);
+    let (x, y) = driver.find("New").expect("field label on screen");
+    driver.click(x + 10.0, y);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&WidgetId::new("form")),
+        "the click focused the field inside the form"
+    );
+
+    assert_eq!(driver.press(Key::Named(NamedKey::Escape)), Reaction::Redraw);
+
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        None,
+        "Escape ran Command::Blur, clearing focus"
+    );
+    assert!(
+        !driver.exited(),
+        "on_event claimed Escape, so the default quit-on-Escape never ran"
+    );
+}
+
 struct Padded;
 
 impl View for Padded {

@@ -38,6 +38,15 @@ field. In Rust a widget asks for focus from its event handler through
 A modal overlay, such as a dialog, holds focus until it closes; see
 [Popups](popups.md).
 
+## Clearing focus
+
+Returning `Command::Blur` from `View::update` clears keyboard focus — the
+way a view reaches past the default Escape-quits-the-app behaviour
+(`View::quits_on`) to blur a field instead: claim Escape from `on_event`
+and answer it with a message `update` turns into `Command::Blur`. Writing
+an `AppLogic` directly (not through `View`) calls `Backend::set_focus(None)`
+from `handle`.
+
 ## If you know...
 
 - **The web:** focus stops are `tabindex`, already set on every widget.
