@@ -215,7 +215,7 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.12.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`0.13.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
 `@quadraui/node` on npm at the same minor version. The docs site tracks
 `develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
@@ -261,7 +261,7 @@ tracker.
 
 ```toml
 [dependencies]
-quadraui = { version = "0.12", features = ["tui", "gtk"] }
+quadraui = { version = "0.13", features = ["tui", "gtk"] }
 ```
 
 **Python and Node.js** — `pip install quadraui` and

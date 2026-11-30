@@ -61,6 +61,72 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-30
+### Added
+- `CellGrid` now has a host-set keyboard edit mode, `CellGrid::edit_mode:
+  CellEditMode` (#3140). In the default `CellEditMode::Enter` — what typing
+  over a cell starts — every arrow key commits the edit and moves the grid
+  cursor, exactly as before. In `CellEditMode::Edit` — what F2, a
+  double-click or a formula-bar click starts — Left and Right move the caret
+  inside the text instead (Shift extends the text selection), while Up,
+  Down, Enter, Tab and Escape still commit or cancel. F2 pressed during an
+  edit is no longer consumed by the grid, so a host's own key handling sees
+  it and can switch modes. The field defaults to `CellEditMode::Enter` and
+  `#[serde(default)]`s, so an existing caller and an existing payload both
+  keep their current behaviour.
+- `BoardModel::has_focus` and `Chat::has_focus` (#3155): both primitives now
+  carry a keyboard-focus field, matching `ListView::has_focus` and
+  `compose::Sidebar::has_focus`'s existing convention. A host sets it to
+  distinguish "this panel holds keyboard focus" from "something is
+  selected" — `Board`'s selected-card highlight and `Chat`'s composer
+  focus ring (`TextInput::has_focus`) now paint only while the panel
+  itself has focus, on both TUI and GTK/macOS/Win. `BoardModel::has_focus`
+  deserializes to `true` when a wire payload omits it, so an existing
+  Python/Node board keeps its current unconditional highlight until the
+  app sends `has_focus` explicitly; in Rust it is a required struct
+  field, so every in-repo construction site is updated in this same
+  change (breaking for any external Rust caller building a `BoardModel`
+  literal).
+- `quadraui-lua`: `LuaUi::with_lua(lua, host)` installs the `ui` global onto a
+  caller-supplied `mlua::Lua` instead of always building one with
+  `Lua::new()`'s full standard library -- a host that needs its own
+  restricted `StdLib`/hook/escape setup (e.g. `quadra-lua`'s sandbox) no
+  longer has to reconstruct the `ui` global itself to get one. `LuaUi::new`
+  is unchanged and now just calls `Self::with_lua(Lua::new(), host)` (#3156).
+- `app::Command::Blur` (#3172): a `View::update` can now return
+  `Command::Blur` to clear keyboard focus programmatically — e.g. Escape on
+  a text field that should lose focus without quitting the whole app. A
+  view opts in from `View::on_event`, which runs before `View::quits_on`'s
+  default Escape-quits check, so claiming the key this way bypasses it.
+  `Run` applies the command with `Backend::set_focus(None)`.
+
+### Fixed
+- `quadraui::gtk::run_with` (and `run`, and `quadraui::app::run_native` on
+  the `gtk` feature) no longer hands the app's own command-line flags to
+  GLib, which rejected them with "Unknown option" before a window opened
+  (#3138). GLib sees the program name, the positional file/URL arguments
+  and its own `--gapplication-*` options; any other `-`-prefixed argument,
+  such as the hero counter's `--gui`, stays for the app to read.
+- Tab/Shift+Tab now reach a focused `CellGrid` for its own cell-to-cell
+  navigation in a binding instead of being claimed first by the generic
+  focus-cycling step (#3162): `quadraui-binding-core`'s
+  `InteractionEngine::tab_stops` (the `extra_tab_stops` a binding supplies
+  to `preprocess_event`) now excludes a focused non-empty `CellGrid`, the
+  same way it already excludes a focused leaf with open per-child focus
+  stops.
+- `TuiRunner::step`/`pump` now re-render between events when a native
+  `Backend::poll_events`/`wait_events` batch hands back more than one
+  (fast typing, a paste, key repeat): each event used to apply against
+  the same frame/hit map `AppLogic::render` built *before* the batch
+  started, so a burst of keys landed as if every keystroke had edited
+  the same stale value (#3167).
+- The TUI focus ring on a `TreeView` no longer frames the widget's full
+  bounds (#3168): `TreeView::focus_ring` narrows it to the selected row's
+  own rect, so a tree with no margin reserved around it (e.g. one wired
+  straight below a `SidebarPanel` filter row) gets a style-only underline
+  on that row instead of a border box that overwrote the row's own text
+  and shifted every row below it one column to the right.
+
 ## [0.12.2] - 2026-11-28
 ### Fixed
 - A `SectionSize::Content` section of a `MultiSectionView` (and so a

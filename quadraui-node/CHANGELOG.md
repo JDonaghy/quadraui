@@ -15,6 +15,8 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+
+## [0.13.0] - 2026-11-30
 ### Added
 
 - `QuiApp.setFocus(id)` moves keyboard focus to the widget `id` names,
