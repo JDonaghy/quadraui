@@ -3330,6 +3330,49 @@ impl crate::interactive::Interactive for TreeView {
         }
     }
 
+    /// Around the selected row's own bounds, not the whole tree's — a
+    /// host drawing the generic ring at [`crate::interactive::FocusIndicator::Bounds`]
+    /// (the default) would frame the tree's full rect, which on a cell
+    /// grid lands the border glyphs directly on row content unless the
+    /// tree reserves a margin for them (see `tree::paint_cells`'s
+    /// "`TreeStyle::bordered`" doc section for that other, opt-in way to
+    /// carry a whole-bounds ring safely). Narrowing to one row's bounds
+    /// means a 1-cell-tall row gets [`crate::tui::draw_focus_ring`]'s
+    /// underline instead of a box, leaving every glyph alone.
+    ///
+    /// [`crate::interactive::FocusIndicator::Own`] — no host ring — when
+    /// nothing is selected or the selection has scrolled out of view,
+    /// rather than falling back to `Bounds` and reintroducing the same
+    /// overwrite.
+    fn focus_ring(&self, layout: &Self::Layout) -> crate::interactive::FocusIndicator {
+        // Resolve the same `live` descriptor `Self::layout` built `layout`
+        // from (internal `TreeViewState` selection wins until the app's
+        // own `selected_path` catches up — see `Self::live`'s doc), so the
+        // ring tracks whichever row is actually highlighted.
+        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
+            match self.live(state) {
+                std::borrow::Cow::Owned(live) => Some(live),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        });
+        let live = live.as_ref().unwrap_or(self);
+        let (rows, selected_path) = match &layout.window {
+            Some(w) => (&w.live.rows, w.live.selected_path.as_ref()),
+            None => (&live.rows, live.selected_path.as_ref()),
+        };
+        selected_path
+            .and_then(|path| {
+                layout
+                    .layout
+                    .visible_rows
+                    .iter()
+                    .find(|vis_row| rows.get(vis_row.row_idx).is_some_and(|r| &r.path == path))
+            })
+            .map(|vis_row| crate::interactive::FocusIndicator::At(vis_row.bounds))
+            .unwrap_or(crate::interactive::FocusIndicator::Own)
+    }
+
     /// Every row's chevron and body, in the order
     /// [`TreeViewLayout::hit_test`] resolves them, then the scrollbar.
     fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {

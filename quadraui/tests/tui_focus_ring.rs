@@ -90,7 +90,7 @@ impl AppLogic for Counter {
     }
 }
 
-fn row(driver: &TuiDriver<Counter>, y: u16) -> String {
+fn row<A: AppLogic>(driver: &TuiDriver<A>, y: u16) -> String {
     driver
         .screen()
         .lines()
@@ -99,7 +99,7 @@ fn row(driver: &TuiDriver<Counter>, y: u16) -> String {
         .to_string()
 }
 
-fn underlined(driver: &TuiDriver<Counter>, x: u16, y: u16) -> bool {
+fn underlined<A: AppLogic>(driver: &TuiDriver<A>, x: u16, y: u16) -> bool {
     driver
         .style_at(x, y)
         .is_some_and(|s| s.modifiers.contains(Modifier::UNDERLINED))
@@ -203,4 +203,127 @@ fn a_frame_tree_app_shows_the_ring_on_the_clicked_button() {
 
     assert_eq!(driver.app().count, 1);
     assert!(underlined(&driver, x as u16, y as u16));
+}
+
+// ── A focused `Tree` immediately below a filter row (a `SidebarPanel`
+// shape: no gap, no reserved margin) ───────────────────────────────────
+
+const SB_COLS: u16 = 40;
+const SB_ROWS: u16 = 6;
+const SB_FILTER: Rect = Rect::new(0.0, 0.0, 40.0, 1.0);
+const SB_TREE: Rect = Rect::new(0.0, 1.0, 40.0, 5.0);
+
+/// A filter `TextInput` row with a `TreeView` painted flush beneath it —
+/// the same unpadded stack a `SidebarPanel` body hands its content.
+struct SidebarTree;
+
+impl SidebarTree {
+    fn tree() -> quadraui::TreeView {
+        quadraui::TreeView {
+            id: WidgetId::new("tree"),
+            rows: vec![
+                quadraui::TreeRow {
+                    path: vec![0],
+                    indent: 0,
+                    icon: None,
+                    text: quadraui::StyledText::plain("echo"),
+                    badge: None,
+                    is_expanded: Some(false),
+                    decoration: Default::default(),
+                    edit: None,
+                },
+                quadraui::TreeRow {
+                    path: vec![0, 0],
+                    indent: 1,
+                    icon: None,
+                    text: quadraui::StyledText::plain("GET ping"),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Default::default(),
+                    edit: None,
+                },
+            ],
+            selection_mode: quadraui::SelectionMode::Single,
+            selected_path: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            style: quadraui::TreeStyle::default(),
+            has_focus: false,
+        }
+    }
+
+    fn view(&self) -> ScreenLayout {
+        let mut ui = ScreenLayout::new();
+        ui.push(Surface::Widget {
+            rect: SB_FILTER,
+            widget: Box::new(quadraui::TextInput::new(WidgetId::new("filter"))),
+        });
+        ui.push(Surface::Widget {
+            rect: SB_TREE,
+            widget: Box::new(Self::tree()),
+        });
+        ui
+    }
+}
+
+impl AppLogic for SidebarTree {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        self.view().draw(backend);
+    }
+
+    fn frame_tree(&self, _area: ()) -> FrameTree {
+        self.view().into_frame_tree()
+    }
+
+    fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+        self.view().tab_stops()
+    }
+
+    fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+        Reaction::Redraw
+    }
+}
+
+/// Clicking the tree's first row (right under the filter row, no
+/// reserved gap) focuses and selects it. The row's own glyphs and the
+/// row below's column must survive — the host-drawn ring narrows to the
+/// selected row and becomes an underline there rather than a box with no
+/// padding to land in.
+#[test]
+fn a_focused_tree_row_under_a_filter_row_keeps_its_row_and_column() {
+    let mut driver = TuiDriver::new(SidebarTree, SB_COLS, SB_ROWS);
+    driver.render();
+
+    let row1_before = row(&driver, 2);
+    let (x, y) = driver.find("echo").expect("the tree paints its first row");
+
+    driver.click(x, y);
+    driver.render();
+
+    assert!(
+        row(&driver, 1).contains("echo"),
+        "the focused row's own label must survive:\n{}",
+        driver.screen()
+    );
+    assert_eq!(
+        row(&driver, 2),
+        row1_before,
+        "the row below must keep its column — no left-border shift:\n{}",
+        driver.screen()
+    );
+    for y in 1..3 {
+        assert!(
+            !row(&driver, y).contains(['╭', '╮', '╰', '╯', '│']),
+            "row {y} carries ring glyphs over tree content with no padding to hide them in:\n{}",
+            driver.screen()
+        );
+    }
+    assert!(
+        (0..SB_COLS).any(|x| underlined(&driver, x, 1)),
+        "the focused row shows a style-only ring (an underline), not a box:\n{}",
+        driver.screen()
+    );
 }
