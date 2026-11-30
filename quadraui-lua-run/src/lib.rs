@@ -174,7 +174,7 @@ impl AppLogic for App {
             if is_cancel_key(&event) {
                 self.contract.cancel_from_host();
             } else {
-                self.budget.reset();
+                self.budget.reset(self.ui.lua());
                 self.ui.dispatch_event(&event);
             }
         }
@@ -243,7 +243,7 @@ pub fn load(
     let lua = sandbox.into_lua();
     let ui = LuaUi::with_lua(lua, host).map_err(|err| format!("installing ui: {err}"))?;
 
-    budget.reset();
+    budget.reset(ui.lua());
     if let Err(err) = ui.lua().load(script).set_name(chunk_name).exec() {
         return Err(err.to_string());
     }

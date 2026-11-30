@@ -1,9 +1,19 @@
 //! The sandboxed `mlua::Lua` a screen script runs inside: a stripped
-//! standard library (`string`/`table`/`math`/`utf8`/`coroutine` only, no
-//! `io`/`os`/`require`/`load`/`dofile`/`debug`/FFI), an instruction-count
-//! limit that guards both the script's own top-level execution and every
-//! callback it registers, and the two opt-in escapes
+//! standard library (`string`/`table`/`math`/`utf8` only, no
+//! `io`/`os`/`require`/`load`/`dofile`/`debug`/`coroutine`/FFI), an
+//! instruction-count limit that guards both the script's own top-level
+//! execution and every callback it registers, and the two opt-in escapes
 //! (`--allow-read`/`--allow-require`) the CLI wires up explicitly.
+//!
+//! `coroutine` is deliberately left out: mlua 0.9's `Lua::set_hook`
+//! installs the instruction-budget hook's Rust-side bookkeeping on a
+//! single thread at a time, so the first time the hook fires inside a
+//! `coroutine.create`/`coroutine.wrap` thread it disarms itself for that
+//! thread instead of enforcing the budget. Making the budget hold across
+//! coroutines would mean re-arming it on every resume/yield boundary,
+//! including through the real `coroutine.resume`, which this sandbox
+//! does not intercept -- dropping the library entirely is the
+//! correctness-preserving choice until that machinery exists.
 //!
 //! [`Sandbox::build`] hands the result to
 //! [`quadraui_lua::LuaUi::with_lua`] -- this module never touches `ui`,
@@ -28,11 +38,15 @@ use mlua::{HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Value as LuaValue
 /// the bound this actually has to clear.
 pub const INSTRUCTION_BUDGET: u64 = 2_000_000;
 
-/// How often (in VM instructions) the budget hook actually runs. Checking
-/// every single instruction would make the hook itself the dominant cost
-/// of running any script; checking every 200 keeps the overhead
-/// negligible while still aborting a runaway loop within a couple hundred
-/// instructions of the budget running out.
+/// How often (in VM instructions) the budget hook actually runs while the
+/// budget has not yet run out. Checking every single instruction would
+/// make the hook itself the dominant cost of running any script; checking
+/// every 200 keeps the overhead negligible while still aborting a runaway
+/// loop within a couple hundred instructions of the budget running out.
+///
+/// Once the budget *has* run out, [`arm_sticky_hook`] switches to firing
+/// every instruction instead -- see its doc for why a 200-instruction
+/// gap would let a `pcall` swallow the limit error indefinitely.
 const HOOK_EVERY_N_INSTRUCTIONS: u32 = 200;
 
 /// The two opt-in filesystem escapes a script gets, both off by default.
@@ -54,11 +68,13 @@ pub struct SandboxOptions {
 pub struct Sandbox {
     lua: Lua,
     budget: Rc<Cell<u64>>,
+    exhausted: Rc<Cell<bool>>,
 }
 
 impl Sandbox {
-    /// Builds the restricted `Lua`: `StdLib::STRING | TABLE | MATH | UTF8
-    /// | COROUTINE` (no `io`, `os`, `package`, `debug`, FFI), with
+    /// Builds the restricted `Lua`: `StdLib::STRING | TABLE | MATH | UTF8`
+    /// (no `io`, `os`, `package`, `debug`, `coroutine`, FFI -- see the
+    /// module doc for why `coroutine` is left out), with
     /// `load`/`dofile`/`loadfile`/`loadstring` removed from the globals
     /// the base library always installs (the one piece `StdLib` itself
     /// has no flag for), `print` redirected to stderr (so a script that
@@ -67,7 +83,7 @@ impl Sandbox {
     /// hook installed, and `fs.read`/`require` wired up when `options`
     /// turns either escape on.
     pub fn build(options: &SandboxOptions) -> mlua::Result<Self> {
-        let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
+        let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
         let lua = Lua::new_with(libs, LuaOptions::default())?;
 
         for name in ["load", "loadstring", "dofile", "loadfile"] {
@@ -84,21 +100,8 @@ impl Sandbox {
         lua.globals().set("print", print_fn)?;
 
         let budget = Rc::new(Cell::new(INSTRUCTION_BUDGET));
-        let hook_budget = Rc::clone(&budget);
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(HOOK_EVERY_N_INSTRUCTIONS),
-            move |_lua, _debug| {
-                let remaining = hook_budget.get();
-                if remaining == 0 {
-                    return Err(mlua::Error::RuntimeError(
-                        "instruction limit exceeded: this sandboxed script ran too long"
-                            .to_string(),
-                    ));
-                }
-                hook_budget.set(remaining - 1);
-                Ok(())
-            },
-        );
+        let exhausted = Rc::new(Cell::new(false));
+        install_normal_hook(&lua, &budget, &exhausted);
 
         if let Some(dir) = &options.allow_read {
             install_fs_read(&lua, dir)?;
@@ -107,7 +110,11 @@ impl Sandbox {
             install_require(&lua, dir)?;
         }
 
-        Ok(Self { lua, budget })
+        Ok(Self {
+            lua,
+            budget,
+            exhausted,
+        })
     }
 
     /// The sandboxed `Lua`, for handing to
@@ -117,22 +124,30 @@ impl Sandbox {
         &self.lua
     }
 
-    /// Resets the instruction budget to [`INSTRUCTION_BUDGET`]. Call this
-    /// immediately before every top-level entry into the script: the
-    /// initial `exec`, and before dispatching each event into it -- so
-    /// the limit bounds *that one call*, never the cumulative instruction
-    /// count of a long-running interactive session.
+    /// Resets the instruction budget to [`INSTRUCTION_BUDGET`] and, if a
+    /// previous call ran the budget out, re-arms the normal
+    /// 200-instruction hook in place of [`arm_sticky_hook`]'s
+    /// every-instruction one. Call this immediately before every
+    /// top-level entry into the script: the initial `exec`, and before
+    /// dispatching each event into it -- so the limit bounds *that one
+    /// call*, never the cumulative instruction count of a long-running
+    /// interactive session.
     pub fn reset_budget(&self) {
         self.budget.set(INSTRUCTION_BUDGET);
+        self.exhausted.set(false);
+        install_normal_hook(&self.lua, &self.budget, &self.exhausted);
     }
 
-    /// A cheap handle to the same budget cell [`Self::reset_budget`]
+    /// A cheap handle to the same budget state [`Self::reset_budget`]
     /// resets, kept independently of `self` -- `mlua::Lua` has no public
     /// `Clone`, so a caller that needs to move the `Lua` itself into
     /// [`quadraui_lua::LuaUi::with_lua`] ([`Self::into_lua`]) takes this
     /// handle first.
     pub fn budget(&self) -> Budget {
-        Budget(Rc::clone(&self.budget))
+        Budget {
+            budget: Rc::clone(&self.budget),
+            exhausted: Rc::clone(&self.exhausted),
+        }
     }
 
     /// Unwraps the sandboxed `Lua`, consuming `self`. Take
@@ -146,14 +161,74 @@ impl Sandbox {
 /// A cheap, independent handle to a [`Sandbox`]'s instruction budget --
 /// see [`Sandbox::budget`].
 #[derive(Clone)]
-pub struct Budget(Rc<Cell<u64>>);
+pub struct Budget {
+    budget: Rc<Cell<u64>>,
+    exhausted: Rc<Cell<bool>>,
+}
 
 impl Budget {
-    /// Resets the budget to [`INSTRUCTION_BUDGET`] -- see
-    /// [`Sandbox::reset_budget`]'s doc for when to call this.
-    pub fn reset(&self) {
-        self.0.set(INSTRUCTION_BUDGET);
+    /// Resets the budget to [`INSTRUCTION_BUDGET`] on `lua` -- see
+    /// [`Sandbox::reset_budget`]'s doc for when to call this. Needs
+    /// `lua` (unlike [`Sandbox::reset_budget`], which already holds its
+    /// own) to reinstall the normal hook in place of whatever
+    /// [`arm_sticky_hook`] left armed if the previous call ran out.
+    pub fn reset(&self, lua: &Lua) {
+        self.budget.set(INSTRUCTION_BUDGET);
+        self.exhausted.set(false);
+        install_normal_hook(lua, &self.budget, &self.exhausted);
     }
+}
+
+/// The error the budget hook raises, both while counting down
+/// ([`install_normal_hook`]) and once it is exhausted
+/// ([`arm_sticky_hook`]).
+fn limit_error() -> mlua::Error {
+    mlua::Error::RuntimeError(
+        "instruction limit exceeded: this sandboxed script ran too long".to_string(),
+    )
+}
+
+/// Installs the budget-counting hook: fires every
+/// [`HOOK_EVERY_N_INSTRUCTIONS`], decrementing `budget` each time, until
+/// it reaches zero -- then sets `exhausted` and switches to
+/// [`arm_sticky_hook`] before raising [`limit_error`] for the first time.
+fn install_normal_hook(lua: &Lua, budget: &Rc<Cell<u64>>, exhausted: &Rc<Cell<bool>>) {
+    let budget = Rc::clone(budget);
+    let exhausted = Rc::clone(exhausted);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_EVERY_N_INSTRUCTIONS),
+        move |lua, _debug| {
+            let remaining = budget.get();
+            if remaining == 0 {
+                exhausted.set(true);
+                arm_sticky_hook(lua);
+                return Err(limit_error());
+            }
+            budget.set(remaining - 1);
+            Ok(())
+        },
+    );
+}
+
+/// Replaces the budget hook with one that raises [`limit_error`] on
+/// *every* VM instruction, unconditionally, until the next
+/// [`Sandbox::reset_budget`]/[`Budget::reset`] replaces it with
+/// [`install_normal_hook`]'s again.
+///
+/// Needed because a `pcall` around the code that first hits the limit
+/// only catches *that one* error -- with the normal 200-instruction gap,
+/// the script would then run up to 200 more instructions (easily enough
+/// for `while true do pcall(runaway) end` to call `pcall` again) before
+/// the hook fires a second time, so the limit would never actually stop
+/// it. Firing on literally the next instruction, caught or not, means
+/// the first bit of code to run *outside* any `pcall` that could catch
+/// it -- the loop around the `pcall`, the caller of the callback that
+/// hit the limit -- raises again immediately and unwinds for good.
+fn arm_sticky_hook(lua: &Lua) {
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(1),
+        |_lua, _debug| Err(limit_error()),
+    );
 }
 
 /// `tostring(value)` through Lua's own semantics (respecting a
@@ -304,10 +379,56 @@ mod tests {
     }
 
     #[test]
+    fn coroutine_is_unavailable() {
+        let sandbox = sandbox();
+        let err = sandbox
+            .lua()
+            .load("coroutine.create(function() end)")
+            .exec();
+        assert!(
+            err.is_err(),
+            "coroutine must stay out of the sandbox -- see the module doc for why"
+        );
+    }
+
+    #[test]
     fn runaway_loop_raises_within_the_budget() {
         let sandbox = sandbox();
         let err = sandbox.lua().load("while true do end").exec();
         assert!(err.is_err(), "a runaway loop must not hang the sandbox");
+    }
+
+    /// A `pcall` around the code that first hits the limit catches that
+    /// one error, but must not be able to catch every subsequent one --
+    /// without the sticky every-instruction hook this hangs forever.
+    #[test]
+    fn pcall_cannot_swallow_the_instruction_limit() {
+        let sandbox = sandbox();
+        let err = sandbox
+            .lua()
+            .load("while true do pcall(function() while true do end end) end")
+            .exec();
+        assert!(
+            err.is_err(),
+            "a pcall around the runaway loop must not let it outrun the instruction limit"
+        );
+    }
+
+    /// After [`Sandbox::reset_budget`] clears the sticky state a fresh
+    /// top-level call must get the normal, non-sticky budget again --
+    /// not an immediate error left over from the previous exhausted run.
+    #[test]
+    fn reset_budget_clears_the_sticky_state() {
+        let sandbox = sandbox();
+        let err = sandbox.lua().load("while true do end").exec();
+        assert!(err.is_err(), "the first call should still hit the limit");
+
+        sandbox.reset_budget();
+        sandbox
+            .lua()
+            .load("assert(1 + 1 == 2)")
+            .exec()
+            .expect("a fresh call after reset_budget must not inherit the sticky error");
     }
 
     #[test]
