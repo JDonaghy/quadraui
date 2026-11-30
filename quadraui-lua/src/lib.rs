@@ -471,10 +471,21 @@ pub struct LuaUi {
 }
 
 impl LuaUi {
-    /// Builds a fresh Lua runtime with the `ui` global installed, backed
-    /// by `host`.
+    /// Builds a fresh `mlua::Lua::new()` runtime (the full `ALL_SAFE`
+    /// standard library) with the `ui` global installed, backed by
+    /// `host`. Equivalent to `Self::with_lua(Lua::new(), host)`.
     pub fn new(host: Rc<dyn LuaUiHost>) -> mlua::Result<Self> {
-        let lua = Lua::new();
+        Self::with_lua(Lua::new(), host)
+    }
+
+    /// Like [`Self::new`], but installs the `ui` global onto a
+    /// caller-supplied `Lua` instead of building one with the default
+    /// standard library. The caller owns everything about how `lua` was
+    /// constructed -- a restricted `StdLib` subset, a hook already
+    /// installed, a script already loaded into it -- this crate only ever
+    /// adds its own `ui` global on top, the same thing [`Self::new`]
+    /// itself does to a fresh `Lua::new()`.
+    pub fn with_lua(lua: Lua, host: Rc<dyn LuaUiHost>) -> mlua::Result<Self> {
         let state = Rc::new(State {
             schema: RefCell::new(SchemaCache::build()),
             store: RefCell::new(Store::new()),
