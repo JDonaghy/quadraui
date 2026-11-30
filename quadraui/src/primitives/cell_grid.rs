@@ -2523,16 +2523,25 @@ impl Interactive for CellGrid {
     /// A non-empty sheet's `FocusSpec::Stop` is a deliberate keyboard
     /// trap, the same way a real spreadsheet's grid is: `Self::handle`'s
     /// idle path claims `Tab`/`Shift+Tab` for cell-to-cell movement
-    /// (`Self::navigate_tab`), ahead of a host's own Tab-cycling step, so
-    /// neither key ever moves focus off the grid. A host that wants an
-    /// escape hatch needs its own key (Escape, Ctrl+Tab, …) routed
-    /// before this widget sees the event.
+    /// (`Self::navigate_tab`), so neither key ever moves focus off the
+    /// grid. A host that wants an escape hatch needs its own key
+    /// (Escape, Ctrl+Tab, …) routed before this widget sees the event.
+    /// See [`Self::traps_tab_key`] for how a host keeps that key reaching
+    /// this widget at all.
     fn focus(&self) -> FocusSpec {
         if self.row_count == 0 || self.col_count == 0 {
             FocusSpec::None
         } else {
             FocusSpec::Stop
         }
+    }
+
+    /// Same condition as [`Self::focus`]'s `FocusSpec::Stop` — a
+    /// non-empty sheet traps Tab/Shift+Tab for its own cell-to-cell
+    /// navigation. See [`Interactive::traps_tab_key`]'s own doc for why
+    /// a host needs this bit at all.
+    fn traps_tab_key(&self) -> bool {
+        self.row_count != 0 && self.col_count != 0
     }
 
     /// Handles `event`, latching the scroll a
