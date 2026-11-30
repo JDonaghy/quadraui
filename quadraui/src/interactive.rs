@@ -438,34 +438,6 @@ pub trait Interactive: Primitive {
         FocusSpec::None
     }
 
-    /// Whether this widget's own [`Self::handle`] treats a plain
-    /// Tab/Shift+Tab key press as input while it holds focus — a
-    /// keyboard trap like [`crate::CellGrid`]'s cell-to-cell navigation —
-    /// rather than letting the key move focus to another stop.
-    ///
-    /// Default `false`: Tab/Shift+Tab move focus away, correct for every
-    /// [`FocusSpec::Stop`] widget that doesn't have its own arm for the
-    /// key (a `Button`, a single-line `TextInput`).
-    ///
-    /// The widget-contract runtime ([`crate::runtime::preprocess_event`])
-    /// never needs this: its own Tab/Shift+Tab step always tries
-    /// [`Self::handle`] on the focused widget first and only cycles focus
-    /// once that returns [`crate::compose::Handled::Ignored`]. A host
-    /// that instead derives its own [`AppLogic::extra_tab_stops`] from
-    /// [`DynWidget::focus`] rather than dispatching the key first —
-    /// `quadraui-binding-core`'s `InteractionEngine` is the one in this
-    /// workspace — reads this to exclude the focused widget from that
-    /// list while it's `true`, the same way it already excludes one with
-    /// open [`FocusSpec::Children`] stops: the key reaches
-    /// [`Self::handle`] through the engine's own focused-widget dispatch
-    /// instead of being claimed by Tab-cycling first.
-    ///
-    /// [`AppLogic::extra_tab_stops`]: crate::AppLogic::extra_tab_stops
-    /// [`DynWidget::focus`]: crate::primitive::DynWidget::focus
-    fn traps_tab_key(&self) -> bool {
-        false
-    }
-
     /// Handle one [`RoutedEvent`] against `layout` (as produced by
     /// [`Primitive::layout`]), reading/updating `state` and reaching
     /// through `cx` for focus/capture/cursor/emit.

@@ -287,25 +287,27 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
 /// Whether `id` is a generic leaf in `hits` that keeps a plain Tab/
 /// Shift-Tab for itself while it holds focus, rather than letting this
 /// engine's own cycle claim the key first: either it has per-child focus
-/// stops ([`quadraui::FocusSpec::Children`]) still open, or it reports
-/// [`quadraui::primitive::DynWidget::traps_tab_key`] (e.g.
-/// [`quadraui::CellGrid`]'s cell-to-cell navigation).
+/// stops ([`quadraui::FocusSpec::Children`]) still open, or it is a
+/// [`quadraui::CellGrid`] that is a focus stop (a non-empty sheet), whose
+/// own `Interactive::handle` claims Tab/Shift-Tab for cell-to-cell
+/// navigation — a deliberate keyboard trap, see `CellGrid::focus`.
 fn keeps_tab_key_while_focused(hits: &[PaintedHit], id: WidgetId) -> bool {
-    dyn_widget_hit(hits, id).is_some_and(|(_, widget)| {
-        matches!(widget.focus(), quadraui::FocusSpec::Children(_)) || widget.traps_tab_key()
+    dyn_widget_hit(hits, id).is_some_and(|(_, widget)| match widget.focus() {
+        quadraui::FocusSpec::Children(_) => true,
+        quadraui::FocusSpec::Stop => widget.as_any().is::<quadraui::CellGrid>(),
+        _ => false,
     })
 }
 
 /// [`tab_stops_from_hits`], less `focused` when
 /// [`keeps_tab_key_while_focused`] names it: while such a leaf holds
 /// focus, Tab goes to the leaf itself — to walk its own per-child stops,
-/// or for whatever its own `Interactive::handle` does with the raw key —
-/// rather than to the host's cycle, which would step straight past it
-/// (per-child stops) or never reach it at all
-/// ([`quadraui::primitive::DynWidget::traps_tab_key`]). Tab past a
+/// or for a [`quadraui::CellGrid`]'s cell-to-cell navigation — rather
+/// than to the host's cycle, which would step straight past it
+/// (per-child stops) or never reach it at all (a grid). Tab past a
 /// per-child leaf's last child (or Shift-Tab past its first) moves on
-/// through [`tab_past_child_stops`]; a `traps_tab_key` leaf has no such
-/// escape — see that method's own doc.
+/// through [`tab_past_child_stops`]; a grid has no such escape — the key
+/// stays its own input for as long as it holds focus.
 fn stops_around_focused_children(
     hits: &[PaintedHit],
     focused: Option<WidgetId>,
@@ -2241,13 +2243,12 @@ impl InteractionEngine {
     /// non-empty, *before* the key ever reaches [`Self::handle`].
     ///
     /// Leaves out the focused leaf when it has per-child focus stops
-    /// ([`quadraui::FocusSpec::Children`], a form's fields) or reports
-    /// [`quadraui::primitive::DynWidget::traps_tab_key`] (a [`CellGrid`]
-    /// with cells loaded) — see [`stops_around_focused_children`]. Tab
-    /// then reaches the leaf itself: a per-child leaf walks its own
-    /// children, past either end of which [`Self::handle`] moves focus
-    /// on to the next stop instead; a `traps_tab_key` leaf has no such
-    /// end — the key stays its own input for as long as it holds focus.
+    /// ([`quadraui::FocusSpec::Children`], a form's fields) or is a
+    /// [`CellGrid`] with cells loaded — see
+    /// [`stops_around_focused_children`]. Tab then reaches the leaf
+    /// itself: a per-child leaf walks its own children, past either end
+    /// of which [`Self::handle`] moves focus on to the next stop
+    /// instead; a grid has no such end — the key stays its own input for as long as it holds focus.
     ///
     /// [`CellGrid`]: quadraui::CellGrid
     pub fn tab_stops(&self) -> Vec<(WidgetId, Rect)> {
