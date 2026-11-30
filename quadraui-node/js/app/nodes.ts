@@ -16,20 +16,30 @@
 import type {
   ButtonIconPosition,
   ButtonVariant,
+  Cell as CellDescriptor,
+  CellEditMode,
+  CellEditState,
   Color,
   Column as ColumnDescriptor,
   ControlWidth,
+  CursorShape,
   DataRow as DataRowDescriptor,
+  EditorHit,
+  EditorSelection,
+  EditorStyledSpan,
   FormSpacing,
   Icon,
   LabelAlign,
   LabelPosition,
   LayoutScrollPayload,
   ListItem as ListItemDescriptor,
+  Modifiers,
   MouseButton,
   PaddingValue,
   Point,
+  PointerKind,
   RowAlign,
+  ScrollAxis,
   SectionSize,
   SelectionMode,
   StatusBarSegment,
@@ -611,6 +621,291 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_click: onClick as AnyCallback | undefined,
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);
+}
+
+// --- cell grid / editor ------------------------------------------------------
+
+/** One `CellGrid` cell: a wire `Cell`, or a bare string for an unstyled one. */
+export type CellGridCell = CellDescriptor | string;
+
+/** An absolute `[row, col]` sheet position. */
+export type CellPos = [number, number];
+
+export interface CellGridOptions extends LayoutOptions {
+  id?: string;
+  /** Total rows in the sheet; defaults to `cells.length` (every row loaded). */
+  rowCount?: number;
+  /** Total columns in the sheet; defaults to the longest row of `cells`. */
+  colCount?: number;
+  /** Row height in surface-native units: cells on TUI, pixels on a pixel backend. Defaults to `1` (one terminal row). */
+  rowHeight?: number;
+  /** Column width in surface-native units, for any column with no `colWidths` entry. Defaults to `12`. */
+  colWidth?: number;
+  /** Per-column width overrides, keyed by absolute column index. */
+  colWidths?: Record<number, number>;
+  /** Per-row height overrides, keyed by absolute row index. */
+  rowHeights?: Record<number, number>;
+  /** Column header labels, keyed by absolute column index. */
+  colLabels?: Record<number, string>;
+  /** Row header labels, keyed by absolute row index. */
+  rowLabels?: Record<number, string>;
+  showColHeaders?: boolean;
+  showRowHeaders?: boolean;
+  showScrollbar?: boolean;
+  columnSeparators?: boolean;
+  striped?: boolean;
+  frozenRows?: number;
+  frozenCols?: number;
+  /** The absolute row/column `cells[0][0]` sits at, when `cells` holds only a loaded window of the sheet. */
+  loadedRowStart?: number;
+  loadedColStart?: number;
+  /** The active cell -- usually `onNavigate`'s last `cursor`. */
+  cursor?: CellPos;
+  /** The other corner of a rectangular selection -- usually `onNavigate`'s last `selectionAnchor`. */
+  selectionAnchor?: CellPos | null;
+  rowScroll?: number;
+  colScroll?: number;
+  /** The in-progress inline edit of `cursor` -- `onEditStart`/`onEditChange`'s last `edit`, `null` after a commit or cancel. */
+  editing?: CellEditState | null;
+  editMode?: CellEditMode;
+  hasFocus?: boolean;
+  onNavigate?: (cursor: CellPos, selectionAnchor: CellPos | null, rowScroll: number, colScroll: number) => void;
+  onCursorMove?: (row: number, col: number) => void;
+  onCellsRequested?: (rowStart: number, colStart: number, rows: number, cols: number) => void;
+  onEditRequest?: (row: number, col: number) => void;
+  onEditStart?: (row: number, col: number, edit: CellEditState) => void;
+  onEditChange?: (row: number, col: number, edit: CellEditState) => void;
+  onEditCommit?: (row: number, col: number, text: string) => void;
+  onEditCancel?: (row: number, col: number) => void;
+}
+
+function numberKeyed<T>(map: Record<number, T> | undefined): Record<string, T> | undefined {
+  if (map === undefined) return undefined;
+  const out: Record<string, T> = {};
+  for (const [key, value] of Object.entries(map)) out[String(key)] = value;
+  return out;
+}
+
+/**
+ * A `CellGrid` spreadsheet. Navigation and inline editing run inside the
+ * widget itself; this builder only reports what they did. The grid's
+ * cursor, selection, scroll and in-progress edit are app state, sent back on
+ * every render through `cursor`/`selectionAnchor`/`rowScroll`/`colScroll`/
+ * `editing` -- keep whatever the callbacks below last reported, or the next
+ * render puts the grid back where it was.
+ *
+ * `onNavigate(cursor, selectionAnchor, rowScroll, colScroll)` fires on
+ * `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
+ * key); `onEditStart(row, col, edit)` on `CellEditStarted` (typing a
+ * character, F2, Enter); `onEditChange(row, col, edit)` on
+ * `CellEditChanged` (each keystroke of the edit); `onEditCommit(row, col,
+ * text)` on `CellEditCommitted` (Enter, Tab or an arrow while editing);
+ * `onEditCancel(row, col)` on `CellEditCancelled` (Escape).
+ * `onCellsRequested(rowStart, colStart, rows, cols)` fires on
+ * `CellsRequested` when `cells` holds only a window of the sheet and a move
+ * brings unloaded cells into view; answer it by rendering that block with
+ * `loadedRowStart`/`loadedColStart`. `onCursorMove` and `onEditRequest`
+ * answer `CursorMoved` and `CellEditRequested`.
+ */
+export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {}): Node {
+  const {
+    id = null,
+    rowCount,
+    colCount,
+    rowHeight = 1,
+    colWidth = 12,
+    colWidths,
+    rowHeights,
+    colLabels,
+    rowLabels,
+    showColHeaders,
+    showRowHeaders,
+    showScrollbar,
+    columnSeparators,
+    striped,
+    frozenRows,
+    frozenCols,
+    loadedRowStart,
+    loadedColStart,
+    cursor,
+    selectionAnchor,
+    rowScroll,
+    colScroll,
+    editing,
+    editMode,
+    hasFocus,
+    onNavigate,
+    onCursorMove,
+    onCellsRequested,
+    onEditRequest,
+    onEditStart,
+    onEditChange,
+    onEditCommit,
+    onEditCancel,
+  } = options;
+
+  const wireCells: CellDescriptor[][] = cells.map((row) =>
+    row.map((cell) => (typeof cell === "string" ? { text: cell } : cell)),
+  );
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      cells: wireCells,
+      row_count: rowCount ?? wireCells.length,
+      col_count: colCount ?? wireCells.reduce((widest, row) => Math.max(widest, row.length), 0),
+      default_row_height: rowHeight,
+      default_col_width: colWidth,
+    };
+    const optional: Record<string, unknown> = {
+      col_widths: numberKeyed(colWidths),
+      row_heights: numberKeyed(rowHeights),
+      col_labels: numberKeyed(colLabels),
+      row_labels: numberKeyed(rowLabels),
+      show_col_headers: showColHeaders,
+      show_row_headers: showRowHeaders,
+      show_scrollbar: showScrollbar,
+      column_separators: columnSeparators,
+      striped,
+      frozen_rows: frozenRows,
+      frozen_cols: frozenCols,
+      loaded_row_start: loadedRowStart,
+      loaded_col_start: loadedColStart,
+      cursor,
+      selection_anchor: selectionAnchor,
+      row_scroll: rowScroll,
+      col_scroll: colScroll,
+      editing,
+      edit_mode: editMode,
+      has_focus: hasFocus,
+    };
+    for (const [key, value] of Object.entries(optional)) {
+      if (value !== undefined) payload[key] = value;
+    }
+    return { id: nodeId, cell_grid: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_navigate: onNavigate as AnyCallback | undefined,
+    on_cursor_move: onCursorMove as AnyCallback | undefined,
+    on_cells_requested: onCellsRequested as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_edit_start: onEditStart as AnyCallback | undefined,
+    on_edit_change: onEditChange as AnyCallback | undefined,
+    on_edit_commit: onEditCommit as AnyCallback | undefined,
+    on_edit_cancel: onEditCancel as AnyCallback | undefined,
+  });
+  return sized({ kind: "cell_grid", id, callbacks, children: {}, build }, options);
+}
+
+/** A buffer position in an {@link Editor}: zero-based line and character column. */
+export interface EditorPos {
+  line: number;
+  col: number;
+}
+
+export interface EditorOptions extends LayoutOptions {
+  id?: string;
+  /**
+   * Syntax-highlight spans, indexed by buffer line: `highlights[n]` styles
+   * line `n` of `text` with byte-offset `{start_byte, end_byte, style}`
+   * ranges. The `Editor` kind paints whatever spans it is given and has no
+   * language-aware highlighter of its own, so these come from the app's
+   * highlighter.
+   */
+  highlights?: EditorStyledSpan[][];
+  /** First buffer line shown; defaults to `0`. */
+  scrollTop?: number;
+  /** Character columns scrolled horizontally. */
+  scrollLeft?: number;
+  /** The cursor, in buffer coordinates; omitted, no cursor is painted. */
+  cursor?: EditorPos | null;
+  cursorShape?: CursorShape;
+  selection?: EditorSelection | null;
+  /** Paint a line-number gutter; defaults to `true`. */
+  lineNumbers?: boolean;
+  /** Highlight the cursor's line. */
+  cursorline?: boolean;
+  /** Tab stop width for expanding `\t`; defaults to `4`. */
+  tabstop?: number;
+  /** Whether this is the focused editor pane; defaults to `true`. */
+  isActive?: boolean;
+  /** Fires on `Pointer`: a press, drag or move over the text or gutter, resolved to a buffer hit. */
+  onPointer?: (hit: EditorHit, col: number, kind: PointerKind, mods: Modifiers) => void;
+  /** Fires on `Scrollbar`: a press or drag on a scrollbar, as a fraction of its track. */
+  onScrollbar?: (axis: ScrollAxis, fraction: number, kind: PointerKind, mods: Modifiers) => void;
+  /** Fires on `Wheel`. */
+  onWheel?: (dx: number, dy: number, mods: Modifiers) => void;
+}
+
+/**
+ * A read-mostly `Editor` viewport over `text`, one painted row per
+ * `\n`-separated line from `scrollTop` on. Highlighting is the
+ * `highlights` option's per-line spans. The `Editor` kind does not edit
+ * its buffer: `onPointer`/`onScrollbar`/`onWheel` report gestures resolved
+ * against its layout, and the app moves `cursor`/`scrollTop` in response.
+ */
+export function Editor(text: string, options: EditorOptions = {}): Node {
+  const {
+    id = null,
+    highlights,
+    scrollTop = 0,
+    scrollLeft,
+    cursor,
+    cursorShape = "Bar",
+    selection,
+    lineNumbers = true,
+    cursorline = false,
+    tabstop = 4,
+    isActive = true,
+    onPointer,
+    onScrollbar,
+    onWheel,
+  } = options;
+
+  const bufferLines = text.split("\n");
+  const digits = String(bufferLines.length).length;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const lines = bufferLines.slice(scrollTop).map((raw, offset) => {
+      const lineIdx = scrollTop + offset;
+      return {
+        raw_text: raw,
+        gutter_text: lineNumbers ? `${String(lineIdx + 1).padStart(digits)} ` : "",
+        spans: highlights?.[lineIdx] ?? [],
+        line_idx: lineIdx,
+        is_current_line: cursor != null && cursor.line === lineIdx,
+      };
+    });
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      rect: { x: 0, y: 0, width: 0, height: 0 },
+      lines,
+      scroll_top: scrollTop,
+      total_lines: bufferLines.length,
+      is_active: isActive,
+      show_active_bg: false,
+      has_git_diff: false,
+      has_breakpoints: false,
+      tabstop,
+      cursorline,
+      gutter_char_width: lineNumbers ? digits + 1 : 0,
+      max_col: bufferLines.reduce((widest, line) => Math.max(widest, [...line].length), 0),
+    };
+    if (scrollLeft !== undefined) payload.scroll_left = scrollLeft;
+    if (selection !== undefined) payload.selection = selection;
+    if (cursor != null && cursor.line >= scrollTop) {
+      payload.cursor = { pos: { view_line: cursor.line - scrollTop, col: cursor.col }, shape: cursorShape };
+    }
+    return { id: nodeId, editor: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_pointer: onPointer as AnyCallback | undefined,
+    on_scrollbar: onScrollbar as AnyCallback | undefined,
+    on_wheel: onWheel as AnyCallback | undefined,
+  });
+  return sized({ kind: "editor", id, callbacks, children: {}, build }, options);
 }
 
 // --- forms / form fields -----------------------------------------------
