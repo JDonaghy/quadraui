@@ -188,13 +188,16 @@ jobs:
       # tagging/releasing (e.g. a transient `gh release create` failure) —
       # re-running must finish the tag + release, not fail a second time on
       # a publish that already succeeded. The match is anchored to cargo's
-      # actual duplicate-version message (`crate version \`X.Y.Z\` is
-      # already uploaded`) with this run's own version interpolated in, not
-      # a bare substring like "already exists" — a generic match would also
-      # swallow an unrelated failure (e.g. a git/fs error whose text happens
-      # to contain "already exists") and go on to tag + release a version
-      # that was never actually published. Any other failure still fails
-      # the step.
+      # own duplicate-version messages with this run's own crate name and
+      # version interpolated in, not a bare substring like "already exists"
+      # — a generic match would also swallow an unrelated failure (e.g. a
+      # git/fs error whose text happens to contain "already exists") and go
+      # on to tag + release a version that was never actually published.
+      # Two cargo messages are tolerated: the server-side `crate version
+      # \`X.Y.Z\` is already uploaded`, and the newer client-side index
+      # check `crate <name>@X.Y.Z already exists on crates.io index` that
+      # current cargo reports when it refuses to even attempt the upload.
+      # Any other failure still fails the step.
       - name: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -206,7 +209,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded"; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui@${VERSION} already exists on crates\.io index"; then
               echo "::notice::quadraui ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing to tag + release."
             else
               exit "${status}"
@@ -265,7 +268,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded"; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-binding-core@${VERSION} already exists on crates\.io index"; then
               echo "::notice::quadraui-binding-core ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing to tag + release."
             else
               exit "${status}"
@@ -322,7 +325,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded"; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-lua@${VERSION} already exists on crates\.io index"; then
               echo "::notice::quadraui-lua ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing to tag + release."
             else
               exit "${status}"
