@@ -43,6 +43,12 @@ fragment step for this package (that mechanism, and
   `Editor` paints `text` with a line-number gutter, takes per-line
   `highlights` spans, and reports `onPointer`/`onScrollbar`/`onWheel`.
 
+### Fixed
+- `step()`/`run(n)` now dispatch every event queued by
+  `pushEvent`/`pushKeyEvent`, in order, before they return. Before this,
+  a burst of keys (fast typing, a paste, key repeat) lost every key except
+  the first, the way a real terminal read never does (#3167).
+
 ## [0.12.0] - 2026-11-28
 ### Added
 
