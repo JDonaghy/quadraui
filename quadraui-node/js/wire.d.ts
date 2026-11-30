@@ -136,6 +136,7 @@ export interface BoardColumn {
 export interface BoardModel {
   col_scroll_offset?: number; // Horizontal scroll: index of the first visible column.
   columns: BoardColumn[]; // Ordered list of columns rendered left-to-right.
+  has_focus?: boolean; // Whether this board currently holds keyboard focus.
   id: WidgetId; // Unique identifier for this board widget.
   selected_card_id?: WidgetId | null; // The currently selected card, if any (host-owned).
 }
@@ -251,6 +252,9 @@ export interface Cell {
 /** Horizontal alignment for one cell's text. */
 export type CellAlign = "Left" | "Center" | "Right" | "General";
 
+/** Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End. */
+export type CellEditMode = "Enter" | "Edit";
+
 /** Single-line inline edit state for `CellGrid::editing` — the text buffer, a byte-offset cursor into it, an optional byte-offset selection anchor, and a placeholder shown when `text` is empty. */
 export interface CellEditState {
   cursor?: number; // Byte offset into `text`.
@@ -270,6 +274,7 @@ export interface CellGrid {
   cursor?: [number, number]; // The active cell, as an absolute `(row, col)`.
   default_col_width: number; // Column width in surface-native units for any column with no `Self::col_widths` entry.
   default_row_height: number; // Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+  edit_mode?: CellEditMode; // Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
   editing?: CellEditState | null; // Active inline edit of `Self::cursor`, if any.
   frozen_cols?: number; // Leading columns that never scroll, clamped to `col_count`.
   frozen_rows?: number; // Leading rows that never scroll, clamped to `row_count` by `Self::layout`.

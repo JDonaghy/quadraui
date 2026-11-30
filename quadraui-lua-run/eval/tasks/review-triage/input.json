@@ -1,0 +1,38 @@
+{
+  "issue": 3155,
+  "pr_title": "feat(quadraui): add has_focus to BoardModel and Chat",
+  "review_leg": "review",
+  "verdict": "request-changes",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "blocking",
+      "title": "Wire stubs not regenerated",
+      "detail": "wire.pyi, wire.d.ts and bindings-wire-format.md never picked up BoardModel::has_focus; scripts/check_wire_types.sh fails on this branch."
+    },
+    {
+      "id": "F2",
+      "severity": "blocking",
+      "title": "has_focus deserializes to false when absent",
+      "detail": "Every existing Python/Node board payload omits the new key, so each one silently loses its selection highlight after upgrading."
+    },
+    {
+      "id": "F3",
+      "severity": "nit",
+      "title": "Two fixtures set has_focus: false",
+      "detail": "Every other BoardModel fixture uses true; these two look accidental and make the paint snapshots disagree."
+    },
+    {
+      "id": "F4",
+      "severity": "suggestion",
+      "title": "No TuiDriver test for Chat focus",
+      "detail": "Chat::has_focus is only covered by a unit test; a driver test would pin the focus-ring paint."
+    },
+    {
+      "id": "F5",
+      "severity": "nit",
+      "title": "Changelog fragment omits the wire default",
+      "detail": "changelog.d/3155.added.md should say what a payload without has_focus gets."
+    }
+  ]
+}

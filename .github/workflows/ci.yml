@@ -203,8 +203,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo package (default features, full build verification)
-        run: cargo package -p quadraui --locked
+      # quadraui, quadraui-binding-core and quadraui-lua publish to
+      # crates.io together, in that order, on every release (release.yml).
+      # Packaging all three in one `cargo package` call verifies each
+      # tarball against its siblings' tarballs from this same commit,
+      # exactly what the release publishes, instead of against whatever
+      # older versions crates.io already holds. Packaged one at a time, a
+      # PR that adds a `quadraui` API and uses it from
+      # `quadraui-binding-core` fails here although the release itself
+      # would succeed. A non-publishable manifest (a path dependency
+      # missing a `version`, bad `keywords`/`categories`, ...) still fails
+      # here, on the PR, rather than at release time.
+      - name: cargo package (quadraui + quadraui-binding-core + quadraui-lua, build verification)
+        run: cargo package -p quadraui -p quadraui-binding-core -p quadraui-lua --locked
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
@@ -511,10 +522,10 @@ jobs:
     # `check` job runs, but here it runs before the merge instead of after,
     # so a CHANGELOG still titled `## [Unreleased]` fails the PR instead of
     # `main`. Also verifies, via `check-binding-versions`, that
-    # quadraui-py/quadraui-node/quadraui-binding-core's own minor versions
-    # still agree with that same quadraui/Cargo.toml version — see
-    # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md` for why minor
-    # tracking (not an exact match) is the rule.
+    # quadraui-py/quadraui-node/quadraui-binding-core/quadraui-lua's own
+    # minor versions still agree with that same quadraui/Cargo.toml version
+    # — see `quadraui/docs/decisions/BINDING_VERSION_POLICY.md` for why
+    # minor tracking (not an exact match) is the rule.
     #
     # Deliberately NOT the same job as `changelog-check` above: that one
     # enforces (on every PR) that a `quadraui/src/**` change adds a line
@@ -554,7 +565,7 @@ jobs:
             --changelog CHANGELOG.md \
             --version "${VERSION}" \
             --out "${RUNNER_TEMP}/notes-preview.md"
-      - name: Verify quadraui-py/quadraui-node/quadraui-binding-core minor versions match quadraui's
+      - name: Verify quadraui-py/quadraui-node/quadraui-binding-core/quadraui-lua minor versions match quadraui's
         run: python3 scripts/release_decide.py check-binding-versions
 
   comment-lint:
@@ -746,11 +757,11 @@ jobs:
     # non-blocking state is indistinguishable from having no Windows CI.
     # #1292: this job's steps (build/test/clippy across tui+win+macos
     # compile checks, benches, pty smoke, terminal_engine, conformance
-    # matrix) take ~18-30 min on the windows-latest leg (longer on a cold
-    # rust-cache); 45 gives headroom without masking a real hang (see PR
+    # matrix) take ~33-43 min on the windows-latest leg (longer on a cold
+    # rust-cache); 75 gives headroom without masking a real hang (see PR
     # #1287/#1282's 4h+ stuck `Test (win feature, real Windows)` step this
     # issue exists to catch).
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       # One platform failing must not cancel the other — seeing both columns
       # is the entire reason this is a matrix rather than two hardcoded jobs.
@@ -1263,11 +1274,20 @@ jobs:
     # Skipped on a bump-shaped PR — see `bump-shape`'s own comment.
     if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
     # #1292: build/test/clippy under gtk+tui plus benches, the
-    # gtk_terminal example and the conformance matrix — normally well
-    # under 10 min with a warm cache.
-    timeout-minutes: 30
+    # gtk_terminal example and the conformance matrix — now ~25 min with
+    # a warm cache, so 45 leaves headroom.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      # This job builds gtk+tui, the control channel, benches and the
+      # conformance matrix into one target dir, which outgrows the hosted
+      # runner's free disk ("No space left on device" mid-clippy). The
+      # preinstalled SDKs below are never used here; removing them frees
+      # roughly 20 GB.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       # Toolchain is pinned in rust-toolchain.toml (see its header comment
       # for why); rustup's own override resolution honors that file
       # regardless of what this action installs as its "default".

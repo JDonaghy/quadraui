@@ -16,12 +16,15 @@ name: quadraui-node build
 # `quadraui-py-wheels.yml`'s "build artifact, then prove it is loadable"
 # shape for the pack half.
 #
-# One platform (`ubuntu-latest`), build-from-source only: this workflow is
-# the push/PR smoke test, not the release build. `quadraui-node-release.yml`
-# is the tag-triggered workflow that builds and publishes the prebuilt
-# `.node` binary for each of the three platforms `@quadraui/node` ships
-# (macOS arm64, Linux x86_64, Windows x86_64) and runs the same pack smoke
-# test on each of them before anything is published.
+# Build-from-source only, one leg per platform `@quadraui/node` ships, each
+# with that platform's own native feature (`macos` on `macos-latest`, `win`
+# on `windows-latest`, none yet on `ubuntu-latest` -- GTK is a follow-up
+# issue): this workflow is the push/PR smoke test, not the release build, so
+# a native build broken on either feature fails here before
+# `quadraui-node-release.yml` -- the tag-triggered workflow that builds and
+# publishes the prebuilt `.node` binary for each of these same three
+# platforms and runs the same pack smoke test on each of them before
+# anything is published -- ever reaches it.
 #
 # `build:dist` needs the napi-generated `index.d.ts` (`js/index.ts` imports
 # `../index.js`), which only a prior `napi build`/`build:debug`/`build` run
@@ -93,8 +96,8 @@ jobs:
             "${{ github.event.pull_request.head.sha }}"
 
   build:
-    name: npm test (plain build) + npm pack
-    runs-on: ubuntu-latest
+    name: npm test (plain build) + npm pack (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
     needs: bump-shape
     # Skipped on a bump-shaped PR — see `bump-shape`'s own comment above.
     # `!cancelled()` is load-bearing: without it, the default `if:
@@ -104,6 +107,40 @@ jobs:
     # Sized generously for a cold Rust + napi build; a healthy run is a
     # few minutes once dependencies are warm.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No native feature on this leg's own build -- it stays
+          # headless/TUI-only, same as it always has, so every step below
+          # keeps testing exactly that addon. The GTK-enabled sibling
+          # addon (`gtk-ext` feature) is built and smoke-tested
+          # separately, after this leg's own `npm test`/examples steps,
+          # by the steps below gated on `matrix.platform ==
+          # 'linux-x64-gnu'` -- seeing both `.node` files on disk at once
+          # only matters to `pack_smoke.ts` (packs whichever it finds),
+          # never to `npm test`'s own default-concurrency run, which races
+          # many real GTK app registrations against each other on one
+          # display if the GTK addon is already present when it starts.
+          # That step's own `QUADRAUI_DISABLE_GTK=1` (see `js/index.ts`'s
+          # `loadNative()` doc) is a second, redundant guard against the
+          # same hazard, for if this ordering ever changes.
+          - os: ubuntu-latest
+            platform: linux-x64-gnu
+          # Mirrors `quadraui-node-release.yml`'s own `darwin-arm64` leg:
+          # `--features macos` is what makes `startNative` open a real
+          # AppKit window instead of raising `NoNativeBackendError`, so a
+          # broken `macos` build fails here before that release workflow
+          # ever builds it again for real.
+          - os: macos-latest
+            platform: darwin-arm64
+            build_args: --features macos
+          # Mirrors `quadraui-node-release.yml`'s own `win32-x64-msvc` leg --
+          # same reasoning as the `macos` leg above, for the Direct2D/
+          # DirectWrite backend.
+          - os: windows-latest
+            platform: win32-x64-msvc
+            build_args: --features win
     defaults:
       run:
         working-directory: quadraui-node
@@ -119,7 +156,7 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
       - name: Build the native addon (plain/debug build)
-        run: npm run build:debug
+        run: npm run build:debug -- ${{ matrix.build_args }}
       - name: Compile js/ to dist/
         run: npm run build:dist
       - name: Type-check examples (tsc --strict --noEmit)
@@ -127,6 +164,13 @@ jobs:
       - name: Type-check the generated declarations (tsc --strict --noEmit)
         run: npm run typecheck:dist-types
       - name: npm test
+        # Belt-and-suspenders alongside the ordering comment on this
+        # matrix's own `linux-x64-gnu` entry: this step runs before the
+        # GTK-enabled addon is ever built below, so the env var is a
+        # no-op everywhere today, but it keeps this step safe against a
+        # future reorder too, rather than relying on ordering alone.
+        env:
+          QUADRAUI_DISABLE_GTK: "1"
         run: npm test
       - name: Run every example headlessly
         shell: bash
@@ -137,7 +181,191 @@ jobs:
             node "$example"
             echo "::endgroup::"
           done
-      - name: Install tmux for the live TUI check
+      - name: Install tmux for the live TUI check (Linux)
+        if: runner.os == 'Linux'
         run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+      - name: Install tmux for the live TUI check (macOS)
+        if: runner.os == 'macOS'
+        run: command -v tmux || brew install tmux
+      # Everything above this point ran against the GTK-free addon only --
+      # see the matrix's own comment on why that ordering matters. Only
+      # from here does `linux-x64-gnu` gain a second, GTK-enabled addon on
+      # disk (`quadraui-node-gtk.linux-x64-gnu.node`, built with the
+      # `gtk-ext` feature) -- `js/index.ts`'s `loadNative()` tries it
+      # first, so `npm run build:dist` above does not need rerunning
+      # (the loader reads this file at require() time, not at compile
+      # time). Mirrors `quadraui-py-wheels.yml`'s `linux-gtk` job: built
+      # natively (no cross toolchain), so its glibc floor is this
+      # runner's own -- the same floor GTK 4.10 already requires on every
+      # mainstream distro, per `quadraui-py/docs/LINUX_NATIVE_WHEELS.md`.
+      - name: Install GTK 4 development files (Linux)
+        if: matrix.platform == 'linux-x64-gnu'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
+      - name: Build the GTK-enabled addon variant (Linux)
+        # `napi build` always writes to the plain `quadraui-node.<platform>.node`
+        # name, so it would overwrite the GTK-free addon this leg's earlier
+        # `build:debug` step produced. Set that addon aside first and restore
+        # it after the `mv` below, leaving both addons on disk under their
+        # own names (plain = GTK-free, `-gtk` = GTK-enabled).
+        if: matrix.platform == 'linux-x64-gnu'
+        run: |
+          mv quadraui-node.linux-x64-gnu.node quadraui-node.linux-x64-gnu.node.bak
+          npx napi build --platform --no-js --features gtk-ext
+          mv quadraui-node.linux-x64-gnu.node quadraui-node-gtk.linux-x64-gnu.node
+          mv quadraui-node.linux-x64-gnu.node.bak quadraui-node.linux-x64-gnu.node
+      # Windows has no tmux, so `pack_smoke.ts` reports that step as
+      # skipped there -- same conditional `quadraui-node-release.yml` uses
+      # for its own matrix.
       - name: Pack all four packages, install into a clean project, run the hero counter
-        run: node scripts/pack_smoke.ts --live
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then node scripts/pack_smoke.ts; else node scripts/pack_smoke.ts --live; fi
+      # Feeds the `linux-addon-smoke` job below: two tarballs (root +
+      # `linux-x64-gnu`, now carrying both addons) it installs into clean
+      # containers with and without GTK 4 -- the same "prove the prebuilt
+      # artifact is loadable on a host that never built it" step
+      # `quadraui-py-wheels.yml`'s own `linux-smoke` job runs against its
+      # own wheels. Packed fresh here rather than reusing `pack_smoke.ts`'s
+      # own (deleted-on-exit) tarballs, since this step's artifact needs to
+      # outlive that script's temp directory.
+      - name: Pack the tarballs linux-addon-smoke installs
+        if: matrix.platform == 'linux-x64-gnu'
+        run: |
+          mkdir -p /tmp/node-smoke-tarballs
+          npm pack --pack-destination /tmp/node-smoke-tarballs
+          cp quadraui-node.linux-x64-gnu.node quadraui-node-gtk.linux-x64-gnu.node npm/linux-x64-gnu/
+          npm pack --pack-destination /tmp/node-smoke-tarballs ./npm/linux-x64-gnu
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'linux-x64-gnu'
+        with:
+          name: linux-addon-smoke-tarballs
+          path: /tmp/node-smoke-tarballs/*.tgz
+          if-no-files-found: error
+
+  linux-addon-smoke:
+    # Installs the `build` job's `linux-x64-gnu` tarballs (both addons)
+    # into a clean, from-scratch distro container, so the loader's own
+    # platform/addon selection is under test too, not just whatever is
+    # already on this repo's own `ubuntu-latest` runner -- mirrors
+    # `quadraui-py-wheels.yml`'s `linux-smoke` job against
+    # `quadraui-py/ci/linux_wheel_smoke.py`, one mode per matrix leg
+    # instead of a shared script (napi-rs's own per-platform package
+    # resolution needs no Python-style `pip`-tag-selection check, since
+    # `npm install` only ever has the one `@quadraui/node-linux-x64-gnu`
+    # package to pick for this `os`/`cpu`).
+    name: linux addon smoke (${{ matrix.mode }})
+    # Ubuntu 24.04's apt `nodejs` is 18.x, unlike every other leg in this
+    # workflow (Node 24) -- deliberate, not an oversight: `engines: >=18`
+    # means the oldest supported Node is what this job's own clean-install
+    # smoke should run under.
+    #
+    # `needs: build` orders this after the whole `build` matrix (there is
+    # no way to `needs:` a single leg of it), but intentionally does not
+    # gate on its overall result the way `!cancelled()` already overrides
+    # the default `if: success()` for the `bump-shape` skip below: this
+    # job only needs the `linux-x64-gnu` leg's own artifact, and a failure
+    # on the unrelated `darwin-arm64`/`win32-x64-msvc` legs (which upload
+    # nothing here) must not block it. If the Linux leg itself failed
+    # before uploading, `actions/download-artifact` below fails this job
+    # with a clear "artifact not found" error instead.
+    needs: [bump-shape, build]
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: gtk
+            image: ubuntu:24.04
+            install: >-
+              apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y
+              --no-install-recommends nodejs npm libgtk-4-1 xvfb dbus fonts-dejavu-core
+          - mode: missing-gtk
+            image: ubuntu:24.04
+            install: >-
+              apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y
+              --no-install-recommends nodejs npm
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install distro packages
+        run: ${{ matrix.install }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-addon-smoke-tarballs
+          path: tarballs
+      - name: Install the tarballs into a clean project
+        run: |
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/tarballs/quadraui-node-[0-9]*.tgz "$GITHUB_WORKSPACE"/tarballs/quadraui-node-linux-x64-gnu-*.tgz
+      - name: Write the smoke script
+        run: |
+          cat > /tmp/smoke/smoke.cjs <<'EOF'
+          const assert = require("node:assert/strict");
+          const { QuiApp, NoNativeBackendError } = require("@quadraui/node");
+
+          function sleep(ms) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+          }
+
+          const mode = process.argv[2];
+          const nativeBackend = QuiApp.nativeBackend();
+          console.log(`native backend: ${nativeBackend}`);
+
+          const app = new QuiApp(40, 5);
+          app.setRender(() => ({ button: { id: "smoke:ok", label: "OK" } }));
+          assert.ok(app.screenContains("OK"), "headless render failed");
+          console.log("ok: headless render");
+
+          if (mode === "gtk") {
+            assert.equal(nativeBackend, "gtk", "expected the GTK addon to load");
+            // `QUADRAUI_GTK_SMOKE_MS` is `GtkRunner::new_with`'s own
+            // headless self-check (`quadraui/src/gtk/run.rs`): it closes
+            // the window this many ms after it is presented, so `step()`
+            // below eventually reports the session exited instead of
+            // hanging forever waiting for a user who isn't there.
+            process.env.QUADRAUI_GTK_SMOKE_MS = "1500";
+            const live = new QuiApp(40, 20);
+            let renders = 0;
+            live.setRender(() => {
+              renders++;
+              return { button: { id: "smoke:ok", label: "OK", focused: true } };
+            });
+            live.setHandler(() => {});
+            live.startNative("quadraui-node linux addon smoke");
+            const deadline = Date.now() + 10_000;
+            while (Date.now() < deadline && live.step()) {
+              sleep(50);
+            }
+            assert.ok(renders > 0, "startNative painted no frames");
+            console.log(`ok: startNative painted ${renders} frame(s) in a GTK window`);
+          } else if (mode === "missing-gtk") {
+            assert.equal(nativeBackend, null, "expected no native backend loaded");
+            assert.throws(
+              () => app.startNative(),
+              (err) => {
+                assert.ok(err instanceof NoNativeBackendError);
+                assert.match(err.message, /GTK 4/);
+                return true;
+              },
+            );
+            console.log("ok: startNative's NoNativeBackendError names GTK 4");
+          } else {
+            throw new Error(`unknown mode ${mode}`);
+          }
+          EOF
+      - name: Run the smoke script (gtk)
+        if: matrix.mode == 'gtk'
+        working-directory: /tmp/smoke
+        env:
+          GSK_RENDERER: cairo
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 &
+          export DISPLAY=:99
+          sleep 2
+          dbus-run-session -- node smoke.cjs gtk
+      - name: Run the smoke script (missing-gtk)
+        if: matrix.mode == 'missing-gtk'
+        working-directory: /tmp/smoke
+        run: node smoke.cjs missing-gtk

@@ -376,7 +376,7 @@ class VersionCommandTests(unittest.TestCase):
 
 
 class BindingVersionFixtureRepo:
-    """The crate manifest + four binding manifests `check-binding-versions`
+    """The crate manifest + five binding manifests `check-binding-versions`
     reads, written directly — the same "only the files the command under
     test touches" shape `LockFixtureRepo` uses.
 
@@ -391,6 +391,7 @@ class BindingVersionFixtureRepo:
         py_pyproject: str = "0.10.3",
         py_cargo: str = "0.10.3",
         binding_core: str = "0.10.0",
+        lua: str = "0.10.4",
         node: str = "0.10.2",
     ) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -399,6 +400,7 @@ class BindingVersionFixtureRepo:
             "quadraui",
             "quadraui-py",
             "quadraui-binding-core",
+            "quadraui-lua",
             "quadraui-node",
         ):
             (self.root / rel_dir).mkdir(parents=True)
@@ -406,6 +408,7 @@ class BindingVersionFixtureRepo:
         self.write_py_pyproject(py_pyproject)
         self.write_py_cargo(py_cargo)
         self.write_binding_core(binding_core)
+        self.write_lua(lua)
         self.write_node(node)
 
     def write_crate(self, version: str) -> None:
@@ -426,9 +429,64 @@ class BindingVersionFixtureRepo:
             encoding="utf-8",
         )
 
-    def write_binding_core(self, version: str) -> None:
+    def write_binding_core(
+        self, version: str, *, dep_version: str | None = None
+    ) -> None:
+        """Write `quadraui-binding-core/Cargo.toml`, including the
+        `quadraui` path dependency's own `version` requirement (mirrors the
+        real manifest: this crate also publishes to crates.io, so its
+        `quadraui` dependency can't be a bare `path` with no `version`).
+        Defaults that requirement's minor to `version`'s own minor, same as
+        `[package] version`, since the two should agree unless a test is
+        deliberately exercising drift between them.
+        """
+        resolved_dep_version = (
+            dep_version
+            if dep_version is not None
+            else ".".join(version.split(".")[:2])
+        )
         (self.root / "quadraui-binding-core" / "Cargo.toml").write_text(
-            f'[package]\nname = "quadraui-binding-core"\nversion = "{version}"\n',
+            "[package]\n"
+            'name = "quadraui-binding-core"\n'
+            f'version = "{version}"\n'
+            "\n[dependencies]\n"
+            f'quadraui = {{ path = "../quadraui", version = "{resolved_dep_version}" }}\n',
+            encoding="utf-8",
+        )
+
+    def write_lua(
+        self,
+        version: str,
+        *,
+        quadraui_dep_version: str | None = None,
+        binding_core_dep_version: str | None = None,
+    ) -> None:
+        """Write `quadraui-lua/Cargo.toml`, including both path
+        dependencies' own `version` requirements (mirrors the real
+        manifest: this crate also publishes to crates.io, so neither
+        `quadraui` nor `quadraui-binding-core` can be a bare `path` with no
+        `version`). Defaults both requirements' minors to `version`'s own
+        minor, same as `[package] version`, since they should agree unless
+        a test is deliberately exercising drift.
+        """
+        resolved_quadraui_dep = (
+            quadraui_dep_version
+            if quadraui_dep_version is not None
+            else ".".join(version.split(".")[:2])
+        )
+        resolved_binding_core_dep = (
+            binding_core_dep_version
+            if binding_core_dep_version is not None
+            else ".".join(version.split(".")[:2])
+        )
+        (self.root / "quadraui-lua" / "Cargo.toml").write_text(
+            "[package]\n"
+            'name = "quadraui-lua"\n'
+            f'version = "{version}"\n'
+            "\n[dependencies]\n"
+            f'quadraui = {{ path = "../quadraui", version = "{resolved_quadraui_dep}" }}\n'
+            'quadraui-binding-core = { path = "../quadraui-binding-core", '
+            f'version = "{resolved_binding_core_dep}" }}\n',
             encoding="utf-8",
         )
 
@@ -489,6 +547,67 @@ class CheckBindingVersionsCommandTests(unittest.TestCase):
             result = run_check_binding_versions(repo.root)
             self.assertEqual(result.returncode, 1)
             self.assertIn("quadraui-binding-core/Cargo.toml", result.stderr)
+
+    def test_fails_when_binding_core_quadraui_dependency_requirement_disagrees(self):
+        """Safety net for `scripts/release.py prepare`'s own rewrite: even
+        when `quadraui-binding-core`'s `[package] version` tracks the
+        crate's minor, a stale `quadraui` path dependency `version`
+        requirement is caught here rather than only surfacing as a `cargo
+        publish`-time resolver error."""
+        with BindingVersionFixtureRepo() as repo:
+            repo.write_binding_core("0.10.0", dep_version="0.9")
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-binding-core/Cargo.toml", result.stderr)
+            self.assertIn("quadraui` path", result.stderr)
+            self.assertIn("0.9", result.stderr)
+
+    def test_fails_when_binding_core_has_no_quadraui_dependency_line(self):
+        with BindingVersionFixtureRepo() as repo:
+            (repo.root / "quadraui-binding-core" / "Cargo.toml").write_text(
+                '[package]\nname = "quadraui-binding-core"\nversion = "0.10.0"\n',
+                encoding="utf-8",
+            )
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-binding-core/Cargo.toml", result.stderr)
+            self.assertIn("no", result.stderr)
+
+    def test_fails_when_lua_cargo_toml_minor_disagrees(self):
+        with BindingVersionFixtureRepo() as repo:
+            repo.write_lua("0.1.0")
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-lua/Cargo.toml", result.stderr)
+
+    def test_fails_when_lua_quadraui_dependency_requirement_disagrees(self):
+        with BindingVersionFixtureRepo() as repo:
+            repo.write_lua("0.10.4", quadraui_dep_version="0.9")
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-lua/Cargo.toml", result.stderr)
+            self.assertIn("quadraui` path", result.stderr)
+            self.assertIn("0.9", result.stderr)
+
+    def test_fails_when_lua_binding_core_dependency_requirement_disagrees(self):
+        with BindingVersionFixtureRepo() as repo:
+            repo.write_lua("0.10.4", binding_core_dep_version="0.9")
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-lua/Cargo.toml", result.stderr)
+            self.assertIn("quadraui-binding-core` path", result.stderr)
+            self.assertIn("0.9", result.stderr)
+
+    def test_fails_when_lua_has_no_quadraui_dependency_line(self):
+        with BindingVersionFixtureRepo() as repo:
+            (repo.root / "quadraui-lua" / "Cargo.toml").write_text(
+                '[package]\nname = "quadraui-lua"\nversion = "0.10.4"\n',
+                encoding="utf-8",
+            )
+            result = run_check_binding_versions(repo.root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("quadraui-lua/Cargo.toml", result.stderr)
+            self.assertIn("no", result.stderr)
 
     def test_fails_when_node_package_json_minor_disagrees(self):
         with BindingVersionFixtureRepo() as repo:

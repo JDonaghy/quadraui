@@ -1,0 +1,55 @@
+[package]
+name = "quadraui-lua-run"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "quadra-lua: runs a sandboxed Lua script as a disposable, structured UI -- JSON in on stdin, a decision out on stdout"
+readme = "../README.md"
+keywords = ["lua", "tui", "cli", "sandbox", "agent"]
+categories = ["command-line-interface"]
+rust-version = "1.92.0"
+# Not published to crates.io yet: #3157 decides whether this binary ships
+# at all (see the issue that added this crate), and publishing is a
+# separate, later follow-up once that experiment lands. `publish = false`
+# keeps it out of `scripts/release.py`/`release.yml`'s crate publish step,
+# and means its path dependencies below carry no `version` requirement.
+publish = false
+
+[[bin]]
+name = "quadra-lua"
+path = "src/main.rs"
+
+[dependencies]
+# `tui` for the interactive runtime (`quadraui::tui::testing::TuiDriver` in
+# dev-dependencies drives the same `AppLogic` headlessly in tests); no other
+# backend feature -- TUI only in v1, per the issue.
+quadraui = { path = "../quadraui", features = ["tui"] }
+# The retained Lua binding this binary is a consumer of: `ui.widget`,
+# `handle:on`/`:set`, the event router and the store. This crate owns the
+# sandbox (`sandbox.rs` builds the restricted `Lua` and hands it to
+# `LuaUi::with_lua`), the JSON contract (`contract.rs`: `app.input`/
+# `app.submit`/`app.cancel`) and the loop (`main.rs`); `quadraui-lua` itself
+# stays host-agnostic and loop-free.
+quadraui-lua = { path = "../quadraui-lua", default-features = false, features = ["lua54", "vendored"] }
+# The kind registry + derived wire schema `reference.rs` generates
+# `--api-reference`/`--lua-stubs` from -- the same source
+# `quadraui-lua`'s own schema validation reads, so a kind this binary
+# documents can never drift from a kind it actually accepts.
+quadraui-binding-core = { path = "../quadraui-binding-core", default-features = false, features = ["schema"] }
+mlua = { version = "0.9", default-features = false, features = ["serialize"] }
+serde_json = "1.0"
+# `--allow-read <dir>`/`--allow-require <dir>` confine `fs.read`/`require`
+# to a canonical, symlink-resolved directory -- `canonicalize` plus a
+# prefix check, no extra crate needed.
+#
+# The stdout/`/dev/tty` swap ([`main`]'s own doc) needs a raw `dup2`:
+# `std::os::unix::io` has no portable way to replace what file descriptor
+# 1 points at without one, and `libc` is already a transitive dependency
+# of this workspace's own TUI stack (`quadraui`'s `tui` feature pulls it
+# in on Unix).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+quadraui = { path = "../quadraui", features = ["tui"] }

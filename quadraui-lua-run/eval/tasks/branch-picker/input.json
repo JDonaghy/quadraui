@@ -1,0 +1,10 @@
+{
+  "current": "issue-3157-experiment-can-agents-reliably-author-qu",
+  "branches": [
+    {"name": "develop", "last_commit": "34fb9b45 feat(quadraui-node): CellGrid and Editor app-layer builders"},
+    {"name": "main", "last_commit": "0ea21b21 fix(quadraui): keep binding-core's dependency in step"},
+    {"name": "release/0.12", "last_commit": "72c70e5c 0.12 ergonomics"},
+    {"name": "release/0.13", "last_commit": "f8467c18 close the coroutine and pcall gaps"},
+    {"name": "issue-3161-node-app-layer-cellgrid", "last_commit": "a2b75556 package quadraui-lua together"}
+  ]
+}

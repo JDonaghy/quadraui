@@ -35,6 +35,12 @@ crate-type = ["cdylib", "rlib"]
 gtk = ["quadraui/gtk", "quadraui-binding-core/gtk"]
 macos = ["quadraui/macos", "quadraui-binding-core/macos", "dep:objc2"]
 win = ["quadraui/win", "quadraui-binding-core/win"]
+# Just `gtk`, renamed: unlike `quadraui-py`'s own `gtk-ext` (which also
+# renames the PyO3 extension module), a `.node` file needs no module-name
+# convention -- this exists only so the Linux workflows opt into the same
+# feature name as `quadraui-py/Cargo.toml`'s `gtk-ext`. See `js/index.ts`'s
+# loader for the two-addon shape this builds.
+gtk-ext = ["gtk"]
 
 [dependencies]
 # `tui` is unconditional (not under `[features]`) because it already gates

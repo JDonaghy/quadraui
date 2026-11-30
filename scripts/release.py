@@ -54,15 +54,20 @@ Two subcommands:
      above it;
   9. deletes every fragment file `changelog.d/*.md` (except `README.md`)
      it just assembled;
-  10. unconditionally (no flag) bumps `quadraui-binding-core/Cargo.toml`'s
-      `[package] version` and `quadraui-node/package.json`'s `"version"` to
-      the same `X.Y.Z`, but only when each one's own minor doesn't already
-      match `X.Y` — leaving a binding's independent patch number alone
-      otherwise. `BINDING_VERSION_POLICY.md` requires every binding's minor
-      to track the crate's at all times, and `release_decide.py
+  10. unconditionally (no flag) bumps `quadraui-binding-core/Cargo.toml`'s,
+      `quadraui-lua/Cargo.toml`'s, and `quadraui-node/package.json`'s
+      `[package] version`/`"version"` to the same `X.Y.Z`, but only when
+      each one's own minor doesn't already match `X.Y` — leaving a
+      binding's independent patch number alone otherwise.
+      `BINDING_VERSION_POLICY.md` requires every binding's minor to track
+      the crate's at all times, and `release_decide.py
       check-binding-versions` enforces it on every `develop` -> `main`
       promotion regardless of which `prepare` flags produced that
       promotion's bump commit, so this step is not gated behind `--with-py`.
+      `quadraui-lua/Cargo.toml`'s own `quadraui` and `quadraui-binding-core`
+      path dependencies each carry a `version` requirement that moves to
+      the same minor alongside its `[package] version`, the same way
+      `quadraui-binding-core/Cargo.toml`'s `quadraui` path dependency does.
       When `quadraui-node/package.json` is bumped this way, its
       `CHANGELOG.md` is retitled the same as step 8 (no fragments — this
       package has no `changelog.d/` step) and
@@ -418,6 +423,49 @@ def minor_pair(version: str) -> tuple[int, int]:
     return (major, minor)
 
 
+def set_path_dependency_version(
+    text: str, path_fragment: str, new_minor: str, *, label: str
+) -> str:
+    """Rewrite the path dependency whose `path = "<path_fragment>"` appears
+    in `text` (e.g. `quadraui = { path = "../quadraui", version = "X.Y",
+    ... }`) so its `version` requirement reads `new_minor`.
+
+    `cargo publish`'s own verify build (and any real consumer outside this
+    workspace) resolves a published path dependency off the registry
+    rather than the local `path`, so the requirement must track the
+    dependency crate's own minor the same way the dependent's `[package]
+    version` line tracks `quadraui/Cargo.toml`'s. Left behind, it is a
+    `cargo update --offline` resolver error the moment the dependency's new
+    version stops satisfying the stale requirement (`failed to select a
+    version for the requirement \\`quadraui = "^X.Y"\\` ... candidate
+    versions found which didn't match`) -- the same failure mode
+    `PrepareWorkspaceResolutionTests` covers for a workspace member that
+    pins this dependency's version. Shared by every binding that carries
+    more than one such dependency (`quadraui-binding-core`'s `quadraui`
+    dependency, `quadraui-lua`'s `quadraui` and `quadraui-binding-core`
+    dependencies), one `path_fragment` at a time.
+    """
+    needle = f'path = "{path_fragment}"'
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if needle not in line:
+            continue
+        new_line, count = re.subn(
+            r'(version\s*=\s*)"[^"]+"', rf'\1"{new_minor}"', line, count=1
+        )
+        if count != 1:
+            raise ReleaseError(
+                f'`{{ path = "{path_fragment}", ... }}` dependency line in '
+                f"{label} has no `version = \"...\"` field"
+            )
+        lines[i] = new_line
+        return "".join(lines)
+    raise ReleaseError(
+        f'could not find a `{{ path = "{path_fragment}", version = "..." }}` '
+        f"dependency line in {label}"
+    )
+
+
 def pre_1_0_status_string(version: str) -> str:
     """The `` `X.Y.x` `` pre-1.0 status marker for `version`, e.g. "0.3.1"
     -> "0.3.x". Mirrors `tests/readme_truth.rs`'s `major_minor_x()`."""
@@ -625,6 +673,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     node_package_json_path = repo_dir / "quadraui-node" / "package.json"
     node_changelog_path = repo_dir / "quadraui-node" / "CHANGELOG.md"
     node_package_lock_path = repo_dir / "quadraui-node" / "package-lock.json"
+    lua_cargo_toml_path = repo_dir / "quadraui-lua" / "Cargo.toml"
 
     try:
         if not git_is_clean(repo_dir):
@@ -749,6 +798,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         # doesn't exist in this checkout (mirrors `cmd_promote`'s own
         # `.exists()` guards for the same two files).
         target_minor = minor_pair(args.version)
+        target_minor_str = f"{target_minor[0]}.{target_minor[1]}"
 
         bump_binding_core = False
         if binding_core_cargo_toml_path.exists():
@@ -758,13 +808,24 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             )
             bump_binding_core = minor_pair(binding_core_current) != target_minor
             if bump_binding_core:
+                binding_core_text = set_version_line(
+                    binding_core_text,
+                    args.version,
+                    label="quadraui-binding-core/Cargo.toml",
+                )
+                # The `[package] version` bump above moves this crate's own
+                # version; its `quadraui` path dependency's `version`
+                # requirement is a separate string that `cargo update`
+                # never touches on its own, so it has to move here too --
+                # see `set_path_dependency_version`'s doc.
+                binding_core_text = set_path_dependency_version(
+                    binding_core_text,
+                    "../quadraui",
+                    target_minor_str,
+                    label="quadraui-binding-core/Cargo.toml",
+                )
                 binding_core_cargo_toml_path.write_text(
-                    set_version_line(
-                        binding_core_text,
-                        args.version,
-                        label="quadraui-binding-core/Cargo.toml",
-                    ),
-                    encoding="utf-8",
+                    binding_core_text, encoding="utf-8"
                 )
                 lock_packages = (*lock_packages, "quadraui-binding-core")
 
@@ -802,6 +863,39 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                         ),
                         encoding="utf-8",
                     )
+
+        # Same lockstep as `quadraui-binding-core` above, one dependency hop
+        # further out: `quadraui-lua` publishes to crates.io too
+        # (`release.yml`, right after `quadraui-binding-core`), and its own
+        # `quadraui` and `quadraui-binding-core` path dependencies each
+        # carry a `version` requirement that must track those crates' own
+        # minor the same way `quadraui-binding-core`'s `quadraui` dependency
+        # does.
+        bump_lua = False
+        if lua_cargo_toml_path.exists():
+            lua_text = lua_cargo_toml_path.read_text(encoding="utf-8")
+            lua_current = read_version_line(
+                lua_text, label="quadraui-lua/Cargo.toml"
+            )
+            bump_lua = minor_pair(lua_current) != target_minor
+            if bump_lua:
+                lua_text = set_version_line(
+                    lua_text, args.version, label="quadraui-lua/Cargo.toml"
+                )
+                lua_text = set_path_dependency_version(
+                    lua_text,
+                    "../quadraui",
+                    target_minor_str,
+                    label="quadraui-lua/Cargo.toml",
+                )
+                lua_text = set_path_dependency_version(
+                    lua_text,
+                    "../quadraui-binding-core",
+                    target_minor_str,
+                    label="quadraui-lua/Cargo.toml",
+                )
+                lua_cargo_toml_path.write_text(lua_text, encoding="utf-8")
+                lock_packages = (*lock_packages, "quadraui-lua")
 
         refresh_lock(repo_dir, lock_packages)
         verify_lock_diff_is_version_lines_only(repo_dir)
@@ -869,6 +963,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 paths_to_add.append("quadraui-node/CHANGELOG.md")
             if node_package_lock_path.exists():
                 paths_to_add.append("quadraui-node/package-lock.json")
+        if bump_lua:
+            paths_to_add.append("quadraui-lua/Cargo.toml")
         run_git(["add", *paths_to_add], repo_dir)
 
         commit_subject = (
@@ -913,6 +1009,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         for name, bumped in (
             ("quadraui-binding-core/Cargo.toml", bump_binding_core),
             ("quadraui-node/package.json", bump_node),
+            ("quadraui-lua/Cargo.toml", bump_lua),
         )
         if bumped
     ]

@@ -1746,6 +1746,7 @@ mod tests {
             columns: Vec::new(),
             selected_card_id: None,
             col_scroll_offset: 0,
+            has_focus: true,
         };
         let cc = CommandCenter {
             id: "cc".into(),
@@ -2145,7 +2146,7 @@ mod tests {
     /// widget itself declares.
     #[test]
     fn surface_widget_dispatches_through_draw_dyn_and_takes_its_tab_stop_from_focus() {
-        use crate::primitives::cell_grid::{Cell, CellGrid};
+        use crate::primitives::cell_grid::{Cell, CellEditMode, CellGrid};
         use crate::testing::RecordingBackend;
 
         let rect = Rect::new(0.0, 0.0, 20.0, 5.0);
@@ -2173,6 +2174,7 @@ mod tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         };
@@ -2214,7 +2216,7 @@ mod tests {
     /// without — there is no id to route an event to.
     #[test]
     fn into_frame_tree_keeps_only_widgets_with_an_id() {
-        use crate::primitives::cell_grid::{Cell, CellGrid};
+        use crate::primitives::cell_grid::{Cell, CellEditMode, CellGrid};
         use crate::types::WidgetId as Id;
 
         let widget_rect = Rect::new(0.0, 0.0, 20.0, 5.0);
@@ -2242,6 +2244,7 @@ mod tests {
             has_focus: false,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         };
@@ -2270,7 +2273,7 @@ mod tests {
     #[test]
     #[cfg(feature = "tui")]
     fn surface_widget_paints_real_cell_text_through_tui_backend() {
-        use crate::primitives::cell_grid::{Cell, CellGrid};
+        use crate::primitives::cell_grid::{Cell, CellEditMode, CellGrid};
         use crate::runner::{AppLogic, Reaction};
         use crate::tui::testing::TuiDriver;
 
@@ -2298,6 +2301,7 @@ mod tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         };
@@ -2403,7 +2407,7 @@ mod tests {
     /// `Surface::Widget` alike.
     #[test]
     fn two_different_surface_widgets_get_distinct_zones_tab_stops_and_layouts() {
-        use crate::primitives::cell_grid::CellGrid;
+        use crate::primitives::cell_grid::{CellEditMode, CellGrid};
         use crate::testing::RecordingBackend;
 
         let grid_rect = Rect::new(0.0, 0.0, 20.0, 5.0);
@@ -2431,6 +2435,7 @@ mod tests {
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         };

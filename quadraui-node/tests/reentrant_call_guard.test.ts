@@ -44,6 +44,7 @@ const RESTRICTED_METHOD_CALLS: Array<[string, unknown[]]> = [
   ["setTrayTooltip", ["hint"]],
   ["setTrayMenu", [[{ id: "a", label: "A" }]]],
   ["setCursor", ["default", null]],
+  ["setFocus", ["demo:ok"]],
   ["setTheme", [{ fg: "#ffffff" }]],
   ["defineStyle", ["card", { bg: "#445566" }]],
   ["addRecentDocument", ["/tmp/does-not-exist-quadraui-test"]],

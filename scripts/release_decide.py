@@ -65,14 +65,19 @@ host.
 `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`: a binding's *minor*
 version must equal `quadraui/Cargo.toml`'s minor version; its patch version
 is independent and may move on its own. It reads
-`quadraui-py/pyproject.toml`, `quadraui-py/Cargo.toml`, and
-`quadraui-binding-core/Cargo.toml` (all plain `version = "X.Y.Z"` TOML
-lines, reusing `manifest_version` below) plus `quadraui-node/package.json`'s
-`"version"` field, and fails naming every file whose minor disagrees.
-`ci.yml`'s `changelog-version-check` job runs it on the same `develop` ->
-`main` promotion PR this module's other release-commit checks gate, so a
-binding left behind by a crate minor bump fails before `main` moves, not
-after.
+`quadraui-py/pyproject.toml`, `quadraui-py/Cargo.toml`,
+`quadraui-binding-core/Cargo.toml`, and `quadraui-lua/Cargo.toml` (all plain
+`version = "X.Y.Z"` TOML lines, reusing `manifest_version` below) plus
+`quadraui-node/package.json`'s `"version"` field, and fails naming every
+file whose minor disagrees. It also checks every path dependency that
+carries its own crates.io `version` requirement (`quadraui-binding-core`'s
+`quadraui` dependency, and `quadraui-lua`'s `quadraui` and
+`quadraui-binding-core` dependencies) against that same minor, since each
+of those path targets also publishes itself — a dependency's `version`
+requirement that drifts fails to resolve at publish time. `ci.yml`'s
+`changelog-version-check` job runs it on the same `develop` -> `main`
+promotion PR this module's other release-commit checks gate, so a binding
+left behind by a crate minor bump fails before `main` moves, not after.
 """
 from __future__ import annotations
 
@@ -283,18 +288,51 @@ def package_json_version(text: str) -> str | None:
 
 
 # Binding manifests `check-binding-versions` reads, each paired with the
-# function that extracts its `version` field. `quadraui-py/pyproject.toml`
-# and `quadraui-py/Cargo.toml` are both plain TOML with a top-level
+# function that extracts its `version` field. `quadraui-py/pyproject.toml`,
+# `quadraui-py/Cargo.toml`, `quadraui-binding-core/Cargo.toml`, and
+# `quadraui-lua/Cargo.toml` are all plain TOML with a top-level
 # `version = "X.Y.Z"` line, the same shape `manifest_version` already
-# parses for `quadraui/Cargo.toml` itself; `quadraui-binding-core/Cargo.toml`
-# is the same shape again. `quadraui-node/package.json` is JSON, so it
-# needs `package_json_version` instead.
+# parses for `quadraui/Cargo.toml` itself. `quadraui-node/package.json` is
+# JSON, so it needs `package_json_version` instead.
 BINDING_MANIFESTS: tuple[tuple[str, Callable[[str], str | None]], ...] = (
     ("quadraui-py/pyproject.toml", manifest_version),
     ("quadraui-py/Cargo.toml", manifest_version),
     ("quadraui-binding-core/Cargo.toml", manifest_version),
+    ("quadraui-lua/Cargo.toml", manifest_version),
     ("quadraui-node/package.json", package_json_version),
 )
+
+
+# Path dependencies that carry their own crates.io `version` requirement
+# alongside their `path`, because the crate on the other end of that path
+# also publishes itself (see each crate's own Cargo.toml comment for why a
+# bare `path` dependency with no `version` would make it unpublishable):
+# (the dependent's own entry in `BINDING_MANIFESTS` above, the dependency's
+# `path = "..."` fragment to find). Each one's `version` requirement must
+# track the same crate minor as `BINDING_MANIFESTS` itself checks, since
+# every crate named here moves its minor in lockstep with `quadraui`'s own.
+PATH_DEPENDENCY_CHECKS: tuple[tuple[str, str], ...] = (
+    ("quadraui-binding-core/Cargo.toml", "../quadraui"),
+    ("quadraui-lua/Cargo.toml", "../quadraui"),
+    ("quadraui-lua/Cargo.toml", "../quadraui-binding-core"),
+)
+
+
+def path_dependency_version(cargo_toml_text: str, path_fragment: str) -> str | None:
+    """Return the `version` requirement on the path dependency whose
+    `path = "<path_fragment>"` appears in `cargo_toml_text`
+    (`quadraui = { path = "../quadraui", version = "X.Y", ... }`), or
+    `None` if no line names that path.
+
+    Reads the one line that names `path = "<path_fragment>"`, so it never
+    confuses this with the `[package]` version `manifest_version` reads, or
+    with any other dependency table's own `version` field.
+    """
+    for line in cargo_toml_text.splitlines():
+        if f'path = "{path_fragment}"' in line:
+            match = re.search(r'version\s*=\s*"([^"]+)"', line)
+            return match.group(1) if match else None
+    return None
 
 
 def cmd_check_binding_versions(args: argparse.Namespace) -> int:
@@ -314,19 +352,61 @@ def cmd_check_binding_versions(args: argparse.Namespace) -> int:
     crate_minor = minor_version(crate_version)
 
     mismatches: list[tuple[str, str]] = []
+    texts_by_path: dict[str, str] = {}
     for rel_path, read_version in BINDING_MANIFESTS:
         path = repo_dir / rel_path
         if not path.is_file():
             print(f"::error::{path} does not exist", file=sys.stderr)
             return 1
-        version = read_version(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        texts_by_path[rel_path] = text
+        version = read_version(text)
         if version is None:
             print(f"::error::{path} has no readable version", file=sys.stderr)
             return 1
         if minor_version(version) != crate_minor:
             mismatches.append((rel_path, version))
 
-    if mismatches:
+    # Each entry's own crate also publishes to crates.io, so its path
+    # dependency carries its own `version` requirement alongside the
+    # `path` -- a second place the crate's minor has to be reflected,
+    # independent of the `[package] version` line `BINDING_MANIFESTS`
+    # already checks above. Catching drift here, on the bump PR, is the
+    # safety net for `scripts/release.py prepare`'s own version-rewrite
+    # steps: if one of those ever regresses, this fails loudly instead of
+    # only surfacing as a `cargo publish`-time resolver error. Collected
+    # into `dep_errors` rather than returned immediately, so every one is
+    # reported alongside any `mismatches` below in one pass -- the same
+    # "every mismatching binding at once" shape the loop above already
+    # gives `mismatches` itself.
+    dep_errors: list[str] = []
+    for rel_path, path_fragment in PATH_DEPENDENCY_CHECKS:
+        text = texts_by_path.get(rel_path)
+        if text is None:
+            continue  # already reported missing above
+        dep_name = path_fragment.removeprefix("../")
+        dep_version = path_dependency_version(text, path_fragment)
+        if dep_version is None:
+            dep_errors.append(
+                f"{rel_path} has no "
+                f'`{dep_name} = {{ path = "{path_fragment}", version = "..." }}` '
+                "dependency line"
+            )
+        elif minor_version(dep_version) != crate_minor:
+            dep_errors.append(
+                f"{rel_path}'s `{dep_name}` path dependency declares version "
+                f"requirement {dep_version!r} (minor "
+                f"{minor_version(dep_version)}), which disagrees with "
+                f"quadraui/Cargo.toml's version {crate_version} (minor "
+                f"{crate_minor}). `scripts/release.py prepare` bumps this "
+                f"requirement alongside {rel_path}'s own package version for "
+                f"the manifests it already knows about (see that script's "
+                f'own `BINDING_MANIFESTS`-shaped tables) -- bump it by hand '
+                f'to `"{crate_minor}"` if it drifted some other way, or if '
+                "this manifest isn't one of those yet."
+            )
+
+    if mismatches or dep_errors:
         for rel_path, version in mismatches:
             print(
                 f"::error::{rel_path} declares version {version} (minor "
@@ -339,6 +419,8 @@ def cmd_check_binding_versions(args: argparse.Namespace) -> int:
                 "may move independently of the crate's.",
                 file=sys.stderr,
             )
+        for dep_error in dep_errors:
+            print(f"::error::{dep_error}", file=sys.stderr)
         return 1
 
     print(f"Binding versions agree with quadraui's minor version ({crate_minor}).")

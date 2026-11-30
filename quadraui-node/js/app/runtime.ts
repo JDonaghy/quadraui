@@ -315,6 +315,21 @@ const CONTAINER_EVENT_MAP: Record<
   StatusBar: {
     SegmentClicked: ["on_segment_click", (p) => [p.id]],
   },
+  CellGrid: {
+    Navigated: ["on_navigate", (p) => [p.cursor, p.selection_anchor ?? null, p.row_scroll, p.col_scroll]],
+    CursorMoved: ["on_cursor_move", (p) => [p.row, p.col]],
+    CellsRequested: ["on_cells_requested", (p) => [p.row_start, p.col_start, p.rows, p.cols]],
+    CellEditRequested: ["on_edit_request", (p) => [p.row, p.col]],
+    CellEditStarted: ["on_edit_start", (p) => [p.row, p.col, p.edit]],
+    CellEditChanged: ["on_edit_change", (p) => [p.row, p.col, p.edit]],
+    CellEditCommitted: ["on_edit_commit", (p) => [p.row, p.col, p.text]],
+    CellEditCancelled: ["on_edit_cancel", (p) => [p.row, p.col]],
+  },
+  Editor: {
+    Pointer: ["on_pointer", (p) => [p.hit, p.col, p.kind, p.mods]],
+    Scrollbar: ["on_scrollbar", (p) => [p.axis, p.fraction, p.kind, p.mods]],
+    Wheel: ["on_wheel", (p) => [p.dx, p.dy, p.mods]],
+  },
 };
 
 /**

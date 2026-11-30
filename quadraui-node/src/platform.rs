@@ -713,6 +713,25 @@ impl QuiApp {
             .map_err(|err| invalid_descriptor_error(format!("setCursor: {err}")))?;
         self.guarded(env, |app| Ok(app.driver.parts_mut().0.set_cursor(shape)))
     }
+
+    /// Moves keyboard focus to the widget `id` names -- [`Backend::set_focus`].
+    /// Returns whether this actually changed anything, same shape as
+    /// [`Self::set_cursor`]. An `id` that isn't a tab stop this frame still
+    /// takes effect immediately, but is corrected back to "nothing focused"
+    /// by the next render's own resync.
+    ///
+    /// Calling this from inside the registered event handler or render
+    /// callback raises `ReentrantCallError` -- call
+    /// [`QuiAppActions::set_focus`] (via `QuiApp::actions()`) from a
+    /// handler instead; that one has no return value for the same reason
+    /// [`Self::set_cursor`]'s own doc gives for `QuiAppActions::set_cursor`.
+    #[napi(js_name = "setFocus")]
+    pub fn set_focus(&mut self, env: Env, id: String) -> Result<bool> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            Ok(app.driver.parts_mut().0.set_focus(Some(WidgetId::new(id))))
+        })
+    }
 }
 
 /// The standard, per-app filesystem location named by `kind` (one of

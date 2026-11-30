@@ -23,8 +23,8 @@
 use quadraui::primitives::cell_grid::CellEditState;
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
-    AppLogic, Backend, Cell, CellGrid, CellGridEvent, DrawsPrimitives, FrameTree, Modifiers,
-    NamedKey, Reaction, Rect, UiEvent, WidgetId,
+    AppLogic, Backend, Cell, CellEditMode, CellGrid, CellGridEvent, DrawsPrimitives, FrameTree,
+    Key, Modifiers, NamedKey, Reaction, Rect, UiEvent, WidgetId,
 };
 
 const GRID_RECT: Rect = Rect::new(0.0, 0.0, 40.0, 10.0);
@@ -36,6 +36,15 @@ const GRID_RECT: Rect = Rect::new(0.0, 0.0, 40.0, 10.0);
 struct CellGridDriverApp {
     id: WidgetId,
     grid: CellGrid,
+    /// The mode this host puts a `CellEditRequested` edit into — a real
+    /// host picks it from *how* the edit started (typing over a cell is
+    /// `Enter`, F2 / a double-click / a formula-bar click is `Edit`).
+    requested_edit_mode: CellEditMode,
+    /// Every `CellEditCommitted` text the host applied, newest last.
+    commits: Vec<String>,
+    /// Keys that bubbled out of the routing engine to this
+    /// `AppLogic::handle` because no widget claimed them.
+    bubbled_keys: Vec<Key>,
 }
 
 impl CellGridDriverApp {
@@ -53,7 +62,29 @@ impl CellGridDriverApp {
         grid.col_count = 20;
         grid.default_col_width = 4.0;
         grid.cells = cells;
-        Self { id, grid }
+        Self {
+            id,
+            grid,
+            requested_edit_mode: CellEditMode::Enter,
+            commits: Vec::new(),
+            bubbled_keys: Vec::new(),
+        }
+    }
+
+    /// Replace one cell's text, so a test can edit a known buffer.
+    fn with_cell_text(mut self, row: usize, col: usize, text: &str) -> Self {
+        self.grid.cells[row][col].text = text.to_string();
+        self
+    }
+
+    /// Start every `CellEditRequested` edit in `mode`.
+    fn with_requested_edit_mode(mut self, mode: CellEditMode) -> Self {
+        self.requested_edit_mode = mode;
+        self
+    }
+
+    fn edit_cursor(&self) -> Option<usize> {
+        self.grid.editing.as_ref().map(|e| e.cursor)
     }
 }
 
@@ -71,6 +102,10 @@ impl AppLogic for CellGridDriverApp {
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+        if let UiEvent::KeyPressed { key, .. } = &event {
+            self.bubbled_keys.push(key.clone());
+            return Reaction::Continue;
+        }
         let UiEvent::CellGrid(id, cell_event) = &event else {
             return Reaction::Continue;
         };
@@ -109,6 +144,7 @@ impl AppLogic for CellGridDriverApp {
                     selection_anchor: None,
                     placeholder: None,
                 });
+                self.grid.edit_mode = self.requested_edit_mode;
             }
             CellGridEvent::CellEditStarted { edit, .. }
             | CellGridEvent::CellEditChanged { edit, .. } => {
@@ -118,10 +154,13 @@ impl AppLogic for CellGridDriverApp {
                 if let Some(cell) = self.grid.cells.get_mut(*row).and_then(|r| r.get_mut(*col)) {
                     cell.text = text.clone();
                 }
+                self.commits.push(text.clone());
                 self.grid.editing = None;
+                self.grid.edit_mode = CellEditMode::Enter;
             }
             CellGridEvent::CellEditCancelled { .. } => {
                 self.grid.editing = None;
+                self.grid.edit_mode = CellEditMode::Enter;
             }
             _ => {}
         }
@@ -196,6 +235,117 @@ fn typing_starts_an_edit_and_enter_commits_it_and_moves_down() {
     assert!(driver.app().grid.editing.is_none());
     assert_eq!(driver.app().grid.cells[0][0].text, "x");
     assert_eq!(driver.app().grid.cursor, (1, 0));
+}
+
+/// In `CellEditMode::Edit` — the mode F2, a double-click or a
+/// formula-bar click starts an edit in — Left moves the caret inside the
+/// buffer instead of committing, so a character typed after two Lefts
+/// lands mid-text and the grid cursor never leaves the edited cell until
+/// Enter commits.
+#[test]
+fn edit_mode_left_arrow_moves_caret_instead_of_committing() {
+    let app = CellGridDriverApp::new()
+        .with_cell_text(2, 2, "abcd")
+        .with_requested_edit_mode(CellEditMode::Edit);
+    let mut driver = TuiDriver::new(app, 60, 15);
+
+    let (x, y) = driver.find("abcd").expect("cell C3 visible");
+    driver.click(x, y);
+    assert_eq!(driver.app().grid.cursor, (2, 2));
+
+    driver.press_named(NamedKey::F(2));
+    assert_eq!(
+        driver.app().edit_cursor(),
+        Some(4),
+        "F2 seeds the caret at the end"
+    );
+
+    driver.press_named(NamedKey::Left);
+    driver.press_named(NamedKey::Left);
+    assert_eq!(
+        driver.app().edit_cursor(),
+        Some(2),
+        "both Lefts moved the caret"
+    );
+    assert!(
+        driver.app().grid.editing.is_some(),
+        "neither Left committed"
+    );
+    assert!(driver.app().commits.is_empty(), "neither Left committed");
+    assert_eq!(
+        driver.app().grid.cursor,
+        (2, 2),
+        "the grid cursor stays on the edited cell"
+    );
+
+    driver.type_char('X');
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().commits, vec!["abXcd".to_string()]);
+    assert_eq!(driver.app().grid.cells[2][2].text, "abXcd");
+    assert!(driver.app().grid.editing.is_none());
+    assert_eq!(
+        driver.app().grid.cursor,
+        (3, 2),
+        "only the Enter moved the cursor"
+    );
+}
+
+/// The default `CellEditMode::Enter` — what typing over a cell starts —
+/// still commits on Left and moves the grid cursor one column left.
+#[test]
+fn enter_mode_left_arrow_still_commits_and_moves() {
+    let mut driver = TuiDriver::new(CellGridDriverApp::new(), 60, 15);
+    let (x, y) = driver.find("C3").expect("cell C3 visible");
+    driver.click(x, y);
+
+    driver.type_char('q');
+    assert_eq!(driver.app().grid.edit_mode, CellEditMode::Enter);
+    assert!(
+        driver.app().grid.editing.is_some(),
+        "typing started an edit"
+    );
+
+    driver.press_named(NamedKey::Left);
+    assert_eq!(driver.app().commits, vec!["q".to_string()]);
+    assert_eq!(driver.app().grid.cells[2][2].text, "q");
+    assert!(driver.app().grid.editing.is_none());
+    assert_eq!(
+        driver.app().grid.cursor,
+        (2, 1),
+        "Left moved one column left"
+    );
+}
+
+/// F2 during an edit is the host's cue to switch modes, so it bubbles
+/// out of the routing engine as a plain key press instead of dying
+/// inside the grid's inline editor — and it leaves the edit running.
+#[test]
+fn f2_during_an_edit_reaches_the_host_instead_of_being_swallowed() {
+    let mut driver = TuiDriver::new(CellGridDriverApp::new(), 60, 15);
+    let (x, y) = driver.find("A1").expect("cell A1 visible");
+    driver.click(x, y);
+
+    // F2 with nothing being edited is the grid's own: it answers with a
+    // `CellEditRequested` and the key never bubbles.
+    driver.press_named(NamedKey::F(2));
+    assert!(driver.app().grid.editing.is_some(), "F2 started an edit");
+    assert!(
+        driver.app().bubbled_keys.is_empty(),
+        "F2 outside an edit is claimed by the grid"
+    );
+
+    driver.press_named(NamedKey::F(2));
+    assert_eq!(
+        driver.app().bubbled_keys,
+        vec![Key::Named(NamedKey::F(2))],
+        "F2 during an edit reaches the host"
+    );
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.text.as_str()),
+        Some("A1"),
+        "the edit is still running, unchanged"
+    );
+    assert!(driver.app().commits.is_empty(), "F2 did not commit");
 }
 
 #[test]

@@ -1,0 +1,9 @@
+{
+  "window": "last 20 develop CI runs",
+  "tests": [
+    {"name": "tui_toast_fades_after_timeout", "failures": 3, "runs": 20, "last_error": "assertion failed: !driver.screen_contains(\"Saved\")"},
+    {"name": "gtk_drag_split_resizes_panes", "failures": 7, "runs": 20, "last_error": "timed out waiting for GtkPaned position"},
+    {"name": "win_menu_open_on_alt", "failures": 1, "runs": 20, "last_error": "WM_SYSKEYDOWN never arrived"},
+    {"name": "node_native_backend_starts", "failures": 4, "runs": 20, "last_error": "child process exited with SIGSEGV"}
+  ]
+}

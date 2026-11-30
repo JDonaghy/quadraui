@@ -1,0 +1,31 @@
+{
+  "width": 120,
+  "height": 30,
+  "scenarios": [
+    {
+      "name": "drop F4, defer F5",
+      "steps": [
+        {"click_text": {"text": "drop", "row": "F4"}},
+        {"click_text": {"text": "defer", "row": "F5"}},
+        {"click_text": "Submit"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"keep": ["F1", "F2", "F3"], "drop": ["F4"], "defer": ["F5"]}
+      }
+    },
+    {
+      "name": "submit with no changes keeps everything",
+      "steps": [{"click_text": "Submit"}],
+      "expect": {
+        "status": "submitted",
+        "value": {"keep": ["F1", "F2", "F3", "F4", "F5"], "drop": [], "defer": []}
+      }
+    },
+    {
+      "name": "Esc cancels",
+      "steps": [{"key": "Escape"}],
+      "expect": {"status": "cancelled"}
+    }
+  ]
+}

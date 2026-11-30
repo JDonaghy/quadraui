@@ -55,6 +55,7 @@ fn model() -> BoardModel {
         ],
         selected_card_id: None,
         col_scroll_offset: 0,
+        has_focus: true,
     }
 }
 
@@ -129,6 +130,55 @@ fn keys_route_through_the_focused_board() {
             BoardAction::OpenIssue(WidgetId::new("card:2")),
             BoardAction::JumpToBottom,
         ]
+    );
+}
+
+/// A card can be `selected_card_id` without the board holding keyboard
+/// focus (the host's focus moved to a different panel) — the selection
+/// highlight (accent border) is painted only while `has_focus` is true,
+/// mirroring `ListView::has_focus`.
+#[test]
+fn unfocused_board_suppresses_the_selection_highlight() {
+    let mut focused = model();
+    focused.has_focus = true;
+    focused.selected_card_id = Some(WidgetId::new("card:1"));
+    let driver = one_widget::driver(focused, AREA, COLS, ROWS, apply);
+    let title = driver
+        .find_bounds("First card")
+        .expect("selected card title painted");
+    let border_x = title.x as u16 - 1;
+    let border_y = title.y as u16 - 1;
+    let focused_border = driver
+        .style_at(border_x, border_y)
+        .expect("selected card's border cell");
+
+    let mut unfocused = model();
+    unfocused.has_focus = false;
+    unfocused.selected_card_id = Some(WidgetId::new("card:1"));
+    let driver = one_widget::driver(unfocused, AREA, COLS, ROWS, apply);
+    let unfocused_border = driver
+        .style_at(border_x, border_y)
+        .expect("selected card's border cell");
+
+    // A non-selected card never gets the accent border regardless of
+    // focus — its colour is the baseline the unfocused selected card
+    // must match.
+    let other_title = driver
+        .find_bounds("Third card")
+        .expect("other card title painted");
+    let plain_border = driver
+        .style_at(other_title.x as u16 - 1, other_title.y as u16 - 1)
+        .expect("other card's border cell");
+
+    assert_ne!(
+        focused_border.fg, unfocused_border.fg,
+        "a focused board's selected card must paint a different border colour \
+         than an unfocused one"
+    );
+    assert_eq!(
+        unfocused_border.fg, plain_border.fg,
+        "an unfocused board's selected card border must match an ordinary, \
+         non-selected card's border"
     );
 }
 

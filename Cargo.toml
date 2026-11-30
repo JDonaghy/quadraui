@@ -5,6 +5,8 @@ members = [
     "quadraui-ffi",
     "quadraui-py",
     "quadraui-node",
+    "quadraui-lua",
+    "quadraui-lua-run",
     "quadraui-gallery",
     "quadraui-mcp",
     "kubeui-core",

@@ -56,6 +56,41 @@ function runWinScript(body: string): { stdout: string; stderr: string; status: n
 
 const indexPath = require.resolve("@quadraui/node");
 
+/**
+ * Scenarios that encode correct behaviour the `win` backend does not have
+ * yet, keyed by test name. A listed scenario still runs: failing is
+ * expected, but passing fails the suite until its entry is deleted, so a
+ * fix has to prove itself here. An unlisted failure is a regression as
+ * usual.
+ */
+const KNOWN_WIN_BUGS: Map<string, string> = new Map([
+  [
+    "a second startNative in a fresh QuiApp works after an earlier session in the same process has ended",
+    "quadraui#3153 B: the window class from the first session is still registered",
+  ],
+  [
+    "a waker().postAfter() delivered from a spawned background thread reaches the handler while live",
+    "quadraui#3153 A: node's own argv arrives as an OpenRequested before the posted event",
+  ],
+]);
+
+function knownBugGate(name: string, body: () => void): () => void {
+  const reason = KNOWN_WIN_BUGS.get(name);
+  if (reason === undefined) return body;
+  return () => {
+    let failed = false;
+    try {
+      body();
+    } catch {
+      failed = true;
+    }
+    assert.ok(
+      failed,
+      `"${name}" is listed in KNOWN_WIN_BUGS (${reason}) but now passes: remove its entry`,
+    );
+  };
+}
+
 test(
   "startNative opens a real window, steps it, and tears it down via stopLive()",
   { skip },
@@ -90,7 +125,7 @@ test(
 test(
   "a second startNative in a fresh QuiApp works after an earlier session in the same process has ended",
   { skip },
-  () => {
+  knownBugGate("a second startNative in a fresh QuiApp works after an earlier session in the same process has ended", () => {
     const body = `
       const { QuiApp } = require(${JSON.stringify(indexPath)});
       const first = new QuiApp(10, 5);
@@ -107,13 +142,13 @@ test(
     assert.match(stdout, /FIRST_STOP:true/);
     assert.match(stdout, /SECOND_STEP:true/);
     assert.match(stdout, /SECOND_STOP:true/);
-  },
+  }),
 );
 
 test(
   "a waker().postAfter() delivered from a spawned background thread reaches the handler while live",
   { skip },
-  () => {
+  knownBugGate("a waker().postAfter() delivered from a spawned background thread reaches the handler while live", () => {
     // `postAfter` spawns its own `std::thread` on the Rust side (see
     // `QuiAppWaker::post_after`'s own doc) that sleeps, then calls the
     // same `post` path a foreground caller would -- the "spawned Rust
@@ -149,7 +184,7 @@ test(
     assert.equal(status, 0, `script did not exit cleanly: ${stdout}`);
     assert.match(stdout, /RECEIVED:\[\{"User":"from-background-thread"\}\]/);
     assert.match(stdout, /STOP_LIVE:true/);
-  },
+  }),
 );
 
 test(

@@ -241,6 +241,7 @@ fn board() -> BoardModel {
         ],
         selected_card_id: None,
         col_scroll_offset: 0,
+        has_focus: true,
     }
 }
 

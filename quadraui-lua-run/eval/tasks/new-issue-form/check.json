@@ -1,0 +1,31 @@
+{
+  "width": 100,
+  "height": 20,
+  "scenarios": [
+    {
+      "name": "empty title is rejected, then a valid one goes through",
+      "steps": [
+        {"click_text": "Create"},
+        {"expect_screen": "Title is required"},
+        {"click_text": "Issue title"},
+        {"type": "Fix tab order"},
+        {"click_text": "high"},
+        {"click_text": "Create"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"title": "Fix tab order", "repo": "quadraui", "priority": "high"}
+      }
+    },
+    {
+      "name": "too-long title is rejected",
+      "steps": [
+        {"click_text": "Issue title"},
+        {"type": "This title is deliberately far longer than sixty characters in total"},
+        {"click_text": "Create"},
+        {"expect_screen": "Title is too long"}
+      ],
+      "expect": {"status": "no_outcome"}
+    }
+  ]
+}

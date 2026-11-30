@@ -100,21 +100,56 @@ jobs:
           # `aarch64-apple-darwin` binary this matrix wants, with no
           # cross-compilation toolchain needed. Same `macos-latest` leg
           # `quadraui-py-wheels.yml` uses, one target narrower: this matrix
-          # ships `aarch64` only, no Intel Mac leg.
+          # ships `aarch64` only, no Intel Mac leg. `--features macos` ships
+          # the real AppKit/Core Graphics `startNative` backend (objc2,
+          # system frameworks only, same as `quadraui-py-wheels.yml`'s own
+          # `macos` `CARGO_FEATURES` entry) -- without it every `@quadraui/
+          # node-darwin-arm64` install would raise `NoNativeBackendError` on
+          # every `startNative` call.
           - os: macos-latest
             platform: darwin-arm64
+            build_args: --features macos
           # The Linux binary is linked against `@napi-rs/cross-toolchain`'s
           # glibc 2.17 sysroot (`--use-napi-cross`), not the runner's own
           # glibc: built natively on `ubuntu-latest` (glibc 2.39) it would
           # refuse to load on every older distro, including Debian 12 -- the
           # base of the official `node` container images -- Ubuntu 22.04 and
           # RHEL 9. 2.17 is the same floor the `manylinux: auto` wheel in
-          # `quadraui-py-wheels.yml` ships.
+          # `quadraui-py-wheels.yml` ships. No native feature here: this is
+          # the GTK-free addon `js/index.ts`'s `loadNative()` falls back to;
+          # the GTK-enabled sibling is the next leg below.
           - os: ubuntu-latest
             platform: linux-x64-gnu
             build_args: --target x86_64-unknown-linux-gnu --use-napi-cross
+          # The GTK-enabled sibling addon for `linux-x64-gnu`, built
+          # *natively* on `ubuntu-24.04` rather than cross-compiled with
+          # `--use-napi-cross`'s glibc 2.17 sysroot -- mirrors
+          # `quadraui-py-wheels.yml`'s own `linux-gtk` job: `quadraui`'s
+          # `gtk4` dependency enables `v4_10` (`GtkFileDialog`/
+          # `GtkAlertDialog`), so the build needs GTK >= 4.10 headers and
+          # pkg-config metadata no cross sysroot carries, and GTK 4.10
+          # already limits this addon's own reach to hosts no older than
+          # the glibc this floor settles for -- see
+          # `quadraui-py/docs/LINUX_NATIVE_WHEELS.md`'s "Why not a
+          # manylinux image" section for the full reasoning, which applies
+          # unchanged here. `platform: linux-x64-gnu-gtk` is this leg's own
+          # matrix label, not a real napi-rs target triple -- the addon
+          # `napi build --platform` actually produces is still named after
+          # the real `linux-x64-gnu` host triple it built on (identical
+          # filename to the leg above), so `publish`'s own "Collect
+          # binaries" step renames and relocates it by hand rather than
+          # through `napi artifacts`, which only ever expects one file per
+          # real target triple.
+          - os: ubuntu-24.04
+            platform: linux-x64-gnu-gtk
+            build_args: --features gtk-ext
+          # `--features win` ships the real Direct2D/DirectWrite
+          # `startNative` backend (system DLLs only), mirroring
+          # `quadraui-py-wheels.yml`'s own `win` `CARGO_FEATURES` entry --
+          # same reasoning as the `macos` leg above.
           - os: windows-latest
             platform: win32-x64-msvc
+            build_args: --features win
     runs-on: ${{ matrix.os }}
     # Sized generously for a cold Rust + napi build; a healthy run is a few
     # minutes once dependencies are warm.
@@ -138,6 +173,20 @@ jobs:
       - name: Add the Linux cross target
         if: matrix.platform == 'linux-x64-gnu'
         run: rustup target add x86_64-unknown-linux-gnu
+      - name: Install GTK 4 development files (linux-x64-gnu-gtk)
+        if: matrix.platform == 'linux-x64-gnu-gtk'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
+      # This leg's own `npm test` below needs a display -- its addon is
+      # compiled with `gtk-ext` and carries the plain `quadraui-node.
+      # linux-x64-gnu.node` name (see this leg's own matrix comment), so
+      # `QuiApp.nativeBackend()` reports `"gtk"` and `tests/
+      # live_runner_gtk.test.ts` (normally skipped) runs its real
+      # `startNative()` scenarios for real instead.
+      - name: Install Xvfb for this leg's own npm test (linux-x64-gnu-gtk)
+        if: matrix.platform == 'linux-x64-gnu-gtk'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb dbus fonts-dejavu-core
       - name: Build the native addon (release)
         run: npm run build -- ${{ matrix.build_args }}
       - name: Check the Linux binary loads on glibc 2.17
@@ -156,8 +205,28 @@ jobs:
       # `quadraui-node-build.yml` runs for the build-from-source path, and
       # `quadraui-py-wheels.yml`'s "import the built wheel" step for the
       # same reason on the Python side.
+      #
+      # `linux-x64-gnu-gtk` runs under a virtual display with test files
+      # serialized (`--test-concurrency=1`): `quadraui-node-build.yml`'s own
+      # `linux-addon-smoke` (gtk mode) job found concurrent GTK app
+      # registration against one display crashes (SIGBUS/SIGSEGV), and
+      # `GSK_RENDERER=cairo` avoids needing a working GL stack in CI --
+      # mirrors that job's own "Run the smoke script (gtk)" step.
+      # `tests/native_loader_fallback.test.ts` expects whatever the plain
+      # addon itself reports, so on this leg (GTK build at the plain name,
+      # no GTK-free sibling) its fallback scenarios expect `"gtk"`.
       - name: npm test
-        run: npm test
+        shell: bash
+        env:
+          GSK_RENDERER: cairo
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.platform }}" = "linux-x64-gnu-gtk" ]; then
+            xvfb-run -a --server-args="-screen 0 1280x800x24" \
+              dbus-run-session -- npm test -- --test-concurrency=1
+          else
+            npm test
+          fi
       - name: Run every example headlessly
         shell: bash
         run: |
@@ -241,6 +310,19 @@ jobs:
         run: npm run build:debug
       - name: Discard this job's own (unshipped) debug binary
         run: rm -f *.node
+      # `artifacts/linux-x64-gnu-gtk/`'s own `.node` file is named after
+      # the real host triple it built on (`quadraui-node.linux-x64-gnu.node`
+      # -- see that matrix leg's own comment), identical to
+      # `artifacts/linux-x64-gnu/`'s file of the same name. `napi
+      # artifacts` below matches purely on that filename pattern, with no
+      # way to tell the two directories apart, so it is pulled out (and
+      # renamed to its own published name) before that runs, rather than
+      # left for `napi artifacts` to collide on.
+      - name: Set aside the GTK-enabled Linux addon
+        run: |
+          mkdir -p npm/linux-x64-gnu
+          cp artifacts/linux-x64-gnu-gtk/quadraui-node.linux-x64-gnu.node npm/linux-x64-gnu/quadraui-node-gtk.linux-x64-gnu.node
+          rm -rf artifacts/linux-x64-gnu-gtk
       - name: Collect binaries into their per-platform packages
         run: npm run artifacts
       # The checked-in `npm/<platform>/package.json` files carry a stale

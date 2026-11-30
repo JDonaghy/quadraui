@@ -2532,6 +2532,30 @@ impl QuiAppActions {
             .push_back(DeferredAction::Cursor(shape));
         Ok(())
     }
+
+    /// Queues a [`DeferredAction::SetFocus`] -- moves keyboard focus to
+    /// the widget `id` names, same as the direct `QuiApp.setFocus`
+    /// (`platform.rs`'s `QuiApp::set_focus`). The sanctioned way for
+    /// application code to move focus (e.g. a sidebar filter's `Down`
+    /// sending it into a tree) during a live `startTui`/`startNative`
+    /// session: `app.pushEvent` raises `LiveRunnerActiveError` once one is
+    /// running, and the direct `QuiApp.setFocus` can't be called from
+    /// inside a handler at all (dispatch already holds this `QuiApp`'s
+    /// one `&mut dyn Backend`), but this queues the move the same way
+    /// every other `QuiAppActions` method does, applied once the current
+    /// dispatch returns. Unlike the direct method, this has no return
+    /// value: whether it actually changed anything is only observable
+    /// synchronously. An `id` this frame has no tab stop for still takes
+    /// effect immediately, but is corrected back to "nothing focused" by
+    /// the next render's own resync -- the same outcome a click on a
+    /// since-removed widget has.
+    #[napi(js_name = "setFocus")]
+    pub fn set_focus(&self, id: String) -> Result<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetFocus(WidgetId::new(id)));
+        Ok(())
+    }
 }
 
 /// A thread-safe handle, returned by [`QuiApp::waker`], that a background
@@ -3180,7 +3204,12 @@ impl QuiApp {
     ///
     /// Raises `LiveRunnerActiveError` if a live session is already
     /// running. Raises `NoNativeBackendError` if this binary was built
-    /// with none of the `gtk`/`macos`/`win` features. On the `gtk` feature,
+    /// with none of the `gtk`/`macos`/`win` features; on `target_os =
+    /// "linux"` that message names GTK >= 4.10 specifically rather than
+    /// the generic feature list, since GTK is Linux's only native backend
+    /// -- this is the error a `@quadraui/node-linux-x64-gnu` install
+    /// raises once `js/index.ts`'s loader has fallen back to its GTK-free
+    /// addon. On the `gtk` feature,
     /// raises `NoDisplayError` if no display is reachable (no
     /// `DISPLAY`/`WAYLAND_DISPLAY`) or `InvalidAppIdError` if `appId` is
     /// given and is not a valid `GApplication` id -- both checked before
@@ -3410,7 +3439,33 @@ impl QuiApp {
                 ))
             }
 
-            #[cfg(not(any(feature = "gtk", feature = "macos", feature = "win")))]
+            // On Linux this is the shape of the `@quadraui/node-linux-x64-gnu`
+            // package's GTK-free addon: either the real `js/index.ts` loader
+            // fallback (its own GTK-enabled addon failed to load -- missing
+            // `libgtk-4.so.1`, a GTK older than it was built against) or a
+            // from-source build with no `gtk-ext`/`gtk` feature. GTK is the
+            // only native backend this crate has for Linux, so the message
+            // names it and its version floor directly rather than the
+            // generic `gtk`/`macos`/`win` list the other `target_os`
+            // keeps below -- there is no other feature a Linux build could
+            // have enabled instead.
+            #[cfg(all(
+                not(any(feature = "gtk", feature = "macos", feature = "win")),
+                target_os = "linux"
+            ))]
+            {
+                let _ = (&app, &title, &app_id, &icon_name, single_instance);
+                Err(no_native_backend_error(
+                    "startNative needs the system GTK 4 libraries (>= 4.10), which this build \
+                     of @quadraui/node could not load -- install libgtk-4-1 (Debian/Ubuntu), \
+                     gtk4 (Fedora/Arch), or use startTui() instead",
+                ))
+            }
+
+            #[cfg(all(
+                not(any(feature = "gtk", feature = "macos", feature = "win")),
+                not(target_os = "linux")
+            ))]
             {
                 let _ = (&app, &title, &app_id, &icon_name, single_instance);
                 Err(no_native_backend_error(

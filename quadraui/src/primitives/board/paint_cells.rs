@@ -68,11 +68,12 @@ pub(crate) fn paint(
         // ── Cards ────────────────────────────────────────────────────────
         for card_layout in &col_layout.cards {
             let card = &col.cards[card_layout.card_index];
-            let is_selected = model
-                .selected_card_id
-                .as_ref()
-                .map(|id| id == &card.id)
-                .unwrap_or(false);
+            let is_selected = model.has_focus
+                && model
+                    .selected_card_id
+                    .as_ref()
+                    .map(|id| id == &card.id)
+                    .unwrap_or(false);
 
             let bx = card_layout.bounds.x.round() as u16;
             let by = card_layout.bounds.y.round() as u16;

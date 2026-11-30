@@ -295,7 +295,7 @@ impl fmt::Display for A11ySnapshot {
 mod tests {
     use super::*;
     use crate::a11y::{frame_to_tree, A11yNodeId};
-    use crate::primitives::cell_grid::{Cell, CellGrid, CellGridEvent};
+    use crate::primitives::cell_grid::{Cell, CellEditMode, CellGrid, CellGridEvent};
     use crate::primitives::list::{ListItem, ListView};
     use crate::primitives::toolbar::{Toolbar, ToolbarButton};
     use crate::types::{Decoration, StyledText};
@@ -552,6 +552,7 @@ window \"quadraui\" [focused]
             has_focus: true,
             show_scrollbar: false,
             editing: None,
+            edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
         };

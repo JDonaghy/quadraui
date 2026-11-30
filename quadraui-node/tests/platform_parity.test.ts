@@ -515,3 +515,29 @@ test("actions().setCursor queued from a handler does not raise", () => {
   app.pushKeyEvent("a".codePointAt(0));
   app.run(1);
 });
+
+test("setFocus reports whether it actually changed anything", () => {
+  const app = new QuiApp(10, 10);
+  app.setRender(() => ({ button: { id: "demo:ok", label: "OK" } }));
+  app.screen();
+  assert.equal(app.setFocus("demo:ok"), true, "moving onto a fresh id must report a change");
+  assert.equal(app.setFocus("demo:ok"), false, "setting the same id again must report no change");
+});
+
+test("actions().setFocus queued from a handler does not raise", () => {
+  // Same shape as `actions().setCursor`'s own parity test above --
+  // `QuiAppActions.setFocus` has no return value either (see that
+  // method's own doc), so this only proves the deferred path
+  // `QuiApp.pushEvent`'s `LiveRunnerActiveError` otherwise leaves
+  // application code with no live-session-safe way to reach is
+  // reachable from a handler at all.
+  const app = new QuiApp(10, 10);
+  app.setRender(() => ({ button: { id: "demo:ok", label: "OK" } }));
+  app.screen();
+  const actions = app.actions();
+  app.setHandler(() => {
+    actions.setFocus("demo:ok");
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.run(1);
+});

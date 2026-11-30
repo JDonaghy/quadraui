@@ -211,6 +211,10 @@ impl<V: View> AppLogic for Run<V> {
         frame.stale = true;
         match self.view.update(message) {
             Command::Exit => Reaction::Exit,
+            Command::Blur => {
+                backend.set_focus(None);
+                Reaction::Redraw
+            }
             _ => Reaction::Redraw,
         }
     }

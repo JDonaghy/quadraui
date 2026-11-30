@@ -4,16 +4,30 @@ name = "quadraui-binding-core"
 # both the crate's and every binding leaf's own patch — see
 # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`. Checked in CI by
 # `scripts/release_decide.py check-binding-versions`.
-version = "0.12.0"
+version = "0.13.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Every binding leaf (quadraui-py, quadraui-ffi, quadraui-node) lives in this
-# workspace and reaches this crate via a path dependency, so no registry
-# publish is needed. If a leaf is ever extracted into its own repo, see
-# `quadraui/docs/decisions/BINDING_CORE_PUBLISH_POLICY.md` for the two
-# options (crates.io publish vs. a pinned git dependency) and flip this then.
-publish = false
+# Published to crates.io with every `quadraui` release (`release.yml`,
+# right after `cargo publish -p quadraui` succeeds) so a binding leaf that
+# lives outside this workspace — `quadraui-lua`'s first consumer vimcode,
+# per `quadraui/docs/decisions/BINDING_CORE_PUBLISH_POLICY.md` — can depend
+# on it from crates.io instead of a pinned git rev. The in-workspace
+# leaves (`quadraui-py`, `quadraui-ffi`, `quadraui-node`) keep reaching it
+# via the path dependency below; this publish is for the leaves that can't.
+documentation = "https://docs.rs/quadraui-binding-core"
+# `readme` points *above* this crate's own dir on purpose, the same
+# "canonical copy lives one level up" shape `quadraui/Cargo.toml`'s own
+# `readme` field uses: the authoritative README documents the whole
+# workspace, not just this crate, and cargo copies whatever it resolves to
+# into the package root at pack time regardless of where it actually lives.
+readme = "../README.md"
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["gui", "tui", "bindings", "widgets", "engine"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time.
+categories = ["gui", "api-bindings"]
 description = """\
 Language-neutral interaction wiring (hit testing, semantic event synthesis, \
 text-input/drag controllers, the retained descriptor model, the event -> \
@@ -41,7 +55,17 @@ schema = ["quadraui/schema", "dep:schemars"]
 # `tui` is unconditional for the same reason `quadraui-py` pulls it in
 # unconditionally: this crate's render/paint path drives `quadraui::Backend`
 # directly and has no language-specific feature of its own to gate it behind.
-quadraui = { path = "../quadraui", features = ["tui"] }
+# `version` alongside `path` is required now that this crate itself
+# publishes to crates.io: `cargo publish`'s own verify build (and any real
+# consumer outside this workspace) resolves this dependency off the
+# registry, not the local path, so a bare `path` dependency with no
+# `version` would make this crate unpublishable. This requirement's minor
+# must stay the same as `quadraui/Cargo.toml`'s own version and the
+# `[package] version` above -- `scripts/release.py prepare` bumps all three
+# together on a minor release, and `scripts/release_decide.py
+# check-binding-versions` fails the bump PR if this line ever drifts from
+# the other two.
+quadraui = { path = "../quadraui", version = "0.13", features = ["tui"] }
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature
 # `quadraui::primitive::Primitive::paint_cells` takes — same version as

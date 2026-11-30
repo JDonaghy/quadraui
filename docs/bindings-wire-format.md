@@ -485,6 +485,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`CardBadge`](#wire-cardbadge)
 - [`Cell`](#wire-cell)
 - [`CellAlign`](#wire-cellalign)
+- [`CellEditMode`](#wire-celleditmode)
 - [`CellEditState`](#wire-celleditstate)
 - [`CellGrid`](#wire-cellgrid)
 - [`CellGridEvent`](#wire-cellgridevent)
@@ -1256,6 +1257,7 @@ Top-level model for a `Board` widget.
 | --- | --- | --- | --- |
 | `col_scroll_offset` | `number` | no | Horizontal scroll: index of the first visible column. |
 | `columns` | `BoardColumn[]` | yes | Ordered list of columns rendered left-to-right. |
+| `has_focus` | `boolean` | no | Whether this board currently holds keyboard focus. |
 | `id` | `WidgetId` | yes | Unique identifier for this board widget. |
 | `selected_card_id` | `WidgetId \| null` | no | The currently selected card, if any (host-owned). |
 
@@ -1448,6 +1450,13 @@ Horizontal alignment for one cell's text.
 
 Alias for `"Left" | "Center" | "Right" | "General"`.
 
+<a id="wire-celleditmode"></a>
+#### `CellEditMode`
+
+Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End.
+
+Alias for `"Enter" | "Edit"`.
+
 <a id="wire-celleditstate"></a>
 #### `CellEditState`
 
@@ -1476,6 +1485,7 @@ Declarative description of a `CellGrid` widget.
 | `cursor` | `[number, number]` | no | The active cell, as an absolute `(row, col)`. |
 | `default_col_width` | `number` | yes | Column width in surface-native units for any column with no `Self::col_widths` entry. |
 | `default_row_height` | `number` | yes | Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
+| `edit_mode` | `CellEditMode` | no | Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section. |
 | `editing` | `CellEditState \| null` | no | Active inline edit of `Self::cursor`, if any. |
 | `frozen_cols` | `number` | no | Leading columns that never scroll, clamped to `col_count`. |
 | `frozen_rows` | `number` | no | Leading rows that never scroll, clamped to `row_count` by `Self::layout`. |

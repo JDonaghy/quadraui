@@ -284,24 +284,36 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
         .collect()
 }
 
-/// Whether `id` is a generic leaf in `hits` whose focus is per-child
-/// ([`quadraui::FocusSpec::Children`]).
-fn has_child_focus_stops(hits: &[PaintedHit], id: WidgetId) -> bool {
-    dyn_widget_hit(hits, id)
-        .is_some_and(|(_, widget)| matches!(widget.focus(), quadraui::FocusSpec::Children(_)))
+/// Whether `id` is a generic leaf in `hits` that keeps a plain Tab/
+/// Shift-Tab for itself while it holds focus, rather than letting this
+/// engine's own cycle claim the key first: either it has per-child focus
+/// stops ([`quadraui::FocusSpec::Children`]) still open, or it is a
+/// [`quadraui::CellGrid`] that is a focus stop (a non-empty sheet), whose
+/// own `Interactive::handle` claims Tab/Shift-Tab for cell-to-cell
+/// navigation — a deliberate keyboard trap, see `CellGrid::focus`.
+fn keeps_tab_key_while_focused(hits: &[PaintedHit], id: WidgetId) -> bool {
+    dyn_widget_hit(hits, id).is_some_and(|(_, widget)| match widget.focus() {
+        quadraui::FocusSpec::Children(_) => true,
+        quadraui::FocusSpec::Stop => widget.as_any().is::<quadraui::CellGrid>(),
+        _ => false,
+    })
 }
 
-/// [`tab_stops_from_hits`], less `focused` when it is a generic leaf with
-/// per-child focus stops: while such a leaf holds focus, Tab goes to the
-/// leaf so it walks its own children, rather than to the host's cycle,
-/// which would step straight past them. Tab past its last child (or
-/// Shift-Tab past its first) moves on through [`tab_past_child_stops`].
+/// [`tab_stops_from_hits`], less `focused` when
+/// [`keeps_tab_key_while_focused`] names it: while such a leaf holds
+/// focus, Tab goes to the leaf itself — to walk its own per-child stops,
+/// or for a [`quadraui::CellGrid`]'s cell-to-cell navigation — rather
+/// than to the host's cycle, which would step straight past it
+/// (per-child stops) or never reach it at all (a grid). Tab past a
+/// per-child leaf's last child (or Shift-Tab past its first) moves on
+/// through [`tab_past_child_stops`]; a grid has no such escape — the key
+/// stays its own input for as long as it holds focus.
 fn stops_around_focused_children(
     hits: &[PaintedHit],
     focused: Option<WidgetId>,
 ) -> Vec<(WidgetId, Rect)> {
     let mut stops = tab_stops_from_hits(hits);
-    if let Some(focused) = focused.filter(|id| has_child_focus_stops(hits, *id)) {
+    if let Some(focused) = focused.filter(|id| keeps_tab_key_while_focused(hits, *id)) {
         stops.retain(|(id, _)| *id != focused);
     }
     stops
@@ -2231,10 +2243,14 @@ impl InteractionEngine {
     /// non-empty, *before* the key ever reaches [`Self::handle`].
     ///
     /// Leaves out the focused leaf when it has per-child focus stops
-    /// ([`quadraui::FocusSpec::Children`], a form's fields) — see
+    /// ([`quadraui::FocusSpec::Children`], a form's fields) or is a
+    /// [`CellGrid`] with cells loaded — see
     /// [`stops_around_focused_children`]. Tab then reaches the leaf
-    /// itself, which walks its own children; past either end,
-    /// [`Self::handle`] moves focus on to the next stop instead.
+    /// itself: a per-child leaf walks its own children, past either end
+    /// of which [`Self::handle`] moves focus on to the next stop
+    /// instead; a grid has no such end — the key stays its own input for as long as it holds focus.
+    ///
+    /// [`CellGrid`]: quadraui::CellGrid
     pub fn tab_stops(&self) -> Vec<(WidgetId, Rect)> {
         if self.overlays.iter().any(|o| {
             matches!(
@@ -4604,6 +4620,68 @@ mod tests {
         );
     }
 
+    /// A plain Tab on a focused `cell_grid` moves the cursor to the next
+    /// cell instead of cycling keyboard focus off the grid — regression
+    /// coverage for the engine's `extra_tab_stops` (`Self::tab_stops`)
+    /// excluding a focused [`quadraui::CellGrid`] the same way it already
+    /// excludes a focused leaf with open per-child focus stops, so
+    /// `quadraui::runtime::preprocess_event`'s Tab/Shift+Tab cycling step
+    /// never claims the key before `Self::handle`'s own
+    /// `dispatch_dyn_widget_key` routes it to the grid. Driven through
+    /// [`TuiDriver::press_named`] (not `self.engine.handle` directly) so
+    /// this exercises the exact pipeline a real running app's keystroke
+    /// takes, `preprocess_event` included.
+    #[test]
+    fn cell_grid_tab_moves_cursor_instead_of_cycling_focus() {
+        let logic = CellGridLogic {
+            grid: RefCell::new(small_window_cell_grid()),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 20, 10);
+        driver.render();
+
+        driver.click(9.0, 1.5);
+        driver.render();
+        assert_eq!(
+            driver.backend().focus_tree().focused_id(),
+            Some(&WidgetId::new("cg")),
+            "the click should have focused the cell_grid leaf"
+        );
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.press_named(NamedKey::Tab);
+        driver.render();
+
+        assert_eq!(
+            driver.backend().focus_tree().focused_id(),
+            Some(&WidgetId::new("cg")),
+            "Tab on a focused cell_grid must not cycle focus off it"
+        );
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::CellGrid(
+                    id,
+                    CellGridEvent::Navigated {
+                        cursor: (0, 1),
+                        ..
+                    }
+                ) if *id == WidgetId::new("cg")
+            )),
+            "Tab should reach the grid's own handle and move the cursor to (0, 1): {:?}",
+            dispatched
+        );
+        assert!(
+            !dispatched
+                .iter()
+                .any(|(ev, _)| matches!(ev, UiEvent::FocusChanged(_))),
+            "Tab must not be claimed by the generic focus-cycling step: {:?}",
+            dispatched
+        );
+    }
+
     /// The loaded `cells` window (2 rows) doesn't cover what a 10-cell-tall
     /// viewport needs — the engine's generic `DynWidget::data_requested` call
     /// catches this on the very first routed event, with no scroll
@@ -6194,6 +6272,7 @@ mod tests {
                 ],
                 selected_card_id: None,
                 col_scroll_offset: 0,
+                has_focus: true,
             };
             let mut driver = leaf("board", "board", Rc::new(board), 50, 13);
             let (x, y) = driver.find("Third card").expect("card painted");

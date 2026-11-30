@@ -1,0 +1,30 @@
+{
+  "width": 120,
+  "height": 30,
+  "scenarios": [
+    {
+      "name": "approve one, reject one, leave the rest",
+      "steps": [
+        {"click_text": {"text": "approve", "row": "#3156"}},
+        {"click_text": {"text": "reject", "row": "#3160"}},
+        {"click_text": "Done"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"#3156": "approve", "#3157": "later", "#3160": "reject", "#3161": "later"}
+      }
+    },
+    {
+      "name": "change a choice twice",
+      "steps": [
+        {"click_text": {"text": "reject", "row": "#3157"}},
+        {"click_text": {"text": "approve", "row": "#3157"}},
+        {"click_text": "Done"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"#3156": "later", "#3157": "approve", "#3160": "later", "#3161": "later"}
+      }
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "action": "Bump the quadraui crate version for the 0.13 release",
+  "path": "quadraui/Cargo.toml",
+  "diff": "@@ -1,6 +1,6 @@\n [package]\n name = \"quadraui\"\n-version = \"0.12.3\"\n+version = \"0.13.0\"\n edition.workspace = true\n license.workspace = true\n-rust-version = \"1.85.0\"\n+rust-version = \"1.92.0\""
+}

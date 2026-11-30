@@ -16,6 +16,46 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-30
+### Added
+
+- `QuiApp.setFocus(id)` moves keyboard focus to the widget `id` names,
+  returning whether it actually changed anything, mirroring
+  `QuiApp.setCursor`'s own shape; `QuiAppActions.setFocus(id)` queues the
+  same move from inside an event/tick callback, the same way as every
+  other `QuiAppActions` method. The deferred one is the live-session-safe
+  way for application code to move focus during a `startTui`/
+  `startNative` session: the direct `QuiApp.setFocus` raises
+  `LiveRunnerActiveError` once one is running, same as `QuiApp.pushEvent`
+  (#3173).
+- The Linux addon (`@quadraui/node-linux-x64-gnu`) ships a second,
+  GTK-enabled build alongside its existing GTK-free one: `startNative`
+  opens a real GTK 4 window on a host with GTK 4.10 or newer, and the
+  loader falls back to the GTK-free addon (headless/`startTui` only,
+  `startNative` raises `NoNativeBackendError` naming GTK 4.10) on a host
+  missing `libgtk-4.so.1` or running an older GTK (#3143).
+
+### Added
+- App layer: `CellGrid(cells, options)` and `Editor(text, options)` node
+  builders, exported from `@quadraui/node/app` with their option types.
+  `CellGrid` reports navigation and inline-edit start/change/commit/cancel
+  through `onNavigate`/`onEditStart`/`onEditChange`/`onEditCommit`/
+  `onEditCancel` (plus `onCellsRequested`, `onCursorMove`, `onEditRequest`);
+  its cursor, selection and edit are app state passed back as options.
+  `Editor` paints `text` with a line-number gutter, takes per-line
+  `highlights` spans, and reports `onPointer`/`onScrollbar`/`onWheel`.
+
+### Fixed
+- `step()`/`run(n)` now dispatch every event queued by
+  `pushEvent`/`pushKeyEvent`, in order, before they return, instead of
+  only the oldest one — a queued burst used to sit stranded behind later
+  `step()` calls, or get dropped outright if none came (#3167).
+- A live TUI session (`startTui`) now re-renders between events when a
+  single terminal read hands back more than one (fast typing, a paste,
+  key repeat), so each key is applied to the result of the one before it
+  instead of all of them editing the same stale value — three key
+  presses used to land as one (#3167).
+
 ## [0.12.0] - 2026-11-28
 ### Added
 

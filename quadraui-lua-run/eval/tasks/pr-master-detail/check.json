@@ -1,0 +1,20 @@
+{
+  "width": 140,
+  "height": 20,
+  "scenarios": [
+    {
+      "name": "look at one, go back, merge another",
+      "steps": [
+        {"click_text": "#3172"},
+        {"key": "Enter"},
+        {"expect_screen": "about 50 minutes"},
+        {"click_text": "Back"},
+        {"click_text": "#3171"},
+        {"key": "Enter"},
+        {"expect_screen": "sticky every-instruction hook"},
+        {"click_text": "Merge"}
+      ],
+      "expect": {"status": "submitted", "value": {"merge": 3171}}
+    }
+  ]
+}
