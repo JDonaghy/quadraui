@@ -2532,6 +2532,30 @@ impl QuiAppActions {
             .push_back(DeferredAction::Cursor(shape));
         Ok(())
     }
+
+    /// Queues a [`DeferredAction::SetFocus`] -- moves keyboard focus to
+    /// the widget `id` names, same as the direct `QuiApp.setFocus`
+    /// (`platform.rs`'s `QuiApp::set_focus`). The sanctioned way for
+    /// application code to move focus (e.g. a sidebar filter's `Down`
+    /// sending it into a tree) during a live `startTui`/`startNative`
+    /// session: `app.pushEvent` raises `LiveRunnerActiveError` once one is
+    /// running, and the direct `QuiApp.setFocus` can't be called from
+    /// inside a handler at all (dispatch already holds this `QuiApp`'s
+    /// one `&mut dyn Backend`), but this queues the move the same way
+    /// every other `QuiAppActions` method does, applied once the current
+    /// dispatch returns. Unlike the direct method, this has no return
+    /// value: whether it actually changed anything is only observable
+    /// synchronously. An `id` this frame has no tab stop for still takes
+    /// effect immediately, but is corrected back to "nothing focused" by
+    /// the next render's own resync -- the same outcome a click on a
+    /// since-removed widget has.
+    #[napi(js_name = "setFocus")]
+    pub fn set_focus(&self, id: String) -> Result<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetFocus(WidgetId::new(id)));
+        Ok(())
+    }
 }
 
 /// A thread-safe handle, returned by [`QuiApp::waker`], that a background

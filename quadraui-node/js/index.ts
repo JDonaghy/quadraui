@@ -338,6 +338,7 @@ const REENTRANT_RESTRICTED_METHODS: ReadonlySet<string> = new Set([
   "setTrayTooltip",
   "setTrayMenu",
   "setCursor",
+  "setFocus",
   "setTheme",
   "defineStyle",
   "addRecentDocument",

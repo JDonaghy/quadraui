@@ -17,6 +17,15 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `QuiApp.setFocus(id)` moves keyboard focus to the widget `id` names,
+  returning whether it actually changed anything, mirroring
+  `QuiApp.setCursor`'s own shape; `QuiAppActions.setFocus(id)` queues the
+  same move from inside an event/tick callback, the same way as every
+  other `QuiAppActions` method. The deferred one is the live-session-safe
+  way for application code to move focus during a `startTui`/
+  `startNative` session: the direct `QuiApp.setFocus` raises
+  `LiveRunnerActiveError` once one is running, same as `QuiApp.pushEvent`
+  (#3173).
 - The Linux addon (`@quadraui/node-linux-x64-gnu`) ships a second,
   GTK-enabled build alongside its existing GTK-free one: `startNative`
   opens a real GTK 4 window on a host with GTK 4.10 or newer, and the

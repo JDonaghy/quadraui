@@ -86,6 +86,17 @@ pub enum DeferredAction {
     // Boxed: `StyleOverride` covers every `Theme`/`Style` token, so storing
     // it inline would dominate the enum's size.
     DefineStyle(String, Box<StyleOverride>),
+    /// Moves keyboard focus to the named widget -- [`Backend::set_focus`]'s
+    /// live-session-safe counterpart for a binding's own scripted handler,
+    /// which only ever sees the event, never the `&mut dyn Backend` a
+    /// Rust `AppLogic::handle` gets directly. Queuing it here and applying
+    /// it from [`apply_deferred_action`], right after the handler returns
+    /// but with the same `backend` still in scope, is what lets
+    /// application script code move focus (not just respond to a click/Tab
+    /// the runtime's own routing already handles) during a live
+    /// `startTui`/`startNative`/`run_tui`/`run_native` session, where the
+    /// binding's own event-push entry point is unavailable.
+    SetFocus(WidgetId),
 }
 
 /// The `"context_menu"` `show_overlay` descriptor: the menu's items.
@@ -506,6 +517,16 @@ pub fn apply_deferred_action(
             host.style_sets.define(name, *overrides);
             backend.request_frame_in(Duration::ZERO);
         }
+        DeferredAction::SetFocus(id) => {
+            // `Backend::set_focus`'s bool return reports whether this
+            // changed anything -- there is no caller left by the time
+            // this queued action applies to report that to. An `id` that
+            // isn't actually a tab stop this frame takes effect
+            // immediately but is corrected back to "nothing focused" by
+            // `FocusTree::sync` on the next render, the same way focus
+            // on a widget that was removed from the tree is.
+            backend.set_focus(Some(id));
+        }
     }
     Ok(())
 }
@@ -652,5 +673,25 @@ mod tests {
             .style_sets
             .get("accent", &quadraui::Theme::default())
             .is_some());
+    }
+
+    #[test]
+    fn set_focus_moves_focus_on_the_backend() {
+        let mut backend = backend();
+        let mut engine = InteractionEngine::default();
+        let mut host = BindingHost::default();
+        assert_eq!(backend.focus_tree().focused(), None);
+        apply_deferred_action(
+            DeferredAction::SetFocus(WidgetId::new("tree")),
+            &mut backend,
+            &mut engine,
+            &mut host,
+            "test",
+        )
+        .expect("moving focus cannot fail");
+        assert_eq!(
+            backend.focus_tree().focused(),
+            Some(&(WidgetId::new("tree"), None))
+        );
     }
 }
