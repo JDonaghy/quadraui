@@ -13,7 +13,79 @@
 // load this one compiled module and share one set of error classes. The
 // in-repo tests and examples import the package by its own name and run
 // against that same `dist/` build.
-import native = require("../index.js");
+declare function require(id: string): unknown;
+
+type NativeModule = typeof import("../index.js");
+
+/**
+ * On the `linux-x64-gnu` platform package only, tries the GTK-enabled addon
+ * variant before falling back to `../index.js`'s own generated loader --
+ * mirrors `quadraui-py/python/quadraui/_ext.py`'s `_quadraui_gtk` /
+ * `_quadraui` load-with-fallback (see `quadraui-py/docs/
+ * LINUX_NATIVE_WHEELS.md`). `@quadraui/node-linux-x64-gnu` ships two
+ * addons built from this same crate: the generated loader's own
+ * `quadraui-node.linux-x64-gnu.node` (no native feature -- always
+ * loadable, `startTui`/the headless driver only) and
+ * `quadraui-node-gtk.linux-x64-gnu.node` (the `gtk-ext` feature --
+ * `startNative` opens a real GTK 4 window), dynamically linked against the
+ * system `libgtk-4.so.1` and its own stack. Loading the GTK build fails on
+ * a host missing those libraries, or whose GTK is older than the one it
+ * was built against -- `require()` reports that as a thrown error, caught
+ * below -- so this never reaches a host without a working GTK 4 >= 4.10.
+ *
+ * Tried first as a local file (the in-repo dev-build layout `npm run
+ * build:debug -- --features gtk-ext` produces, one directory up from this
+ * compiled module, alongside `../index.js`'s own local-file candidate),
+ * then as a file inside the installed `@quadraui/node-linux-x64-gnu`
+ * optional-dependency package -- the two places `../index.js`'s own
+ * generated `requireNative()` tries its GTK-free sibling, in the same
+ * order. Every other platform, and a `linux-x64-gnu` host where both GTK
+ * candidates are absent or fail to load, reaches `../index.js` unchanged --
+ * exactly `native`'s value before this module had a GTK story at all.
+ *
+ * Only one of the two addons is ever loaded into this process: each
+ * carries its own copy of every class this crate exports (`QuiApp`, every
+ * `QuadrauiError` tag, ...), so loading both and mixing instances across
+ * them would break `instanceof` -- never a risk here, since this function
+ * returns the first one that loads and nothing downstream ever touches
+ * the other.
+ *
+ * `QUADRAUI_DISABLE_GTK=1` (any value but `""`/`"0"`) skips the GTK
+ * candidates entirely, mirroring `quadraui-py`'s own env var of the same
+ * name (`_ext.py`) -- for a process that never calls `startNative()` and
+ * would rather not pay for loading the larger, GTK-linked addon, or for a
+ * test runner that spawns many processes and wants every one of them on
+ * the small, dependency-free addon rather than racing real GTK app
+ * registration against each other on one shared display. Set on
+ * `quadraui-node-build.yml`'s own `npm test` step, which otherwise has no
+ * other way to stay GTK-free once that matrix's `linux-x64-gnu` leg
+ * builds the GTK-enabled sibling addon too (after that step, by design --
+ * see that leg's own comment); the dedicated GTK smoke job later in the
+ * same workflow leaves it unset.
+ */
+function loadNative(): NativeModule {
+  const disableGtk = process.env.QUADRAUI_DISABLE_GTK;
+  const gtkDisabled = disableGtk !== undefined && disableGtk !== "" && disableGtk !== "0";
+  if (!gtkDisabled && process.platform === "linux" && process.arch === "x64") {
+    for (const candidate of [
+      "../quadraui-node-gtk.linux-x64-gnu.node",
+      "@quadraui/node-linux-x64-gnu/quadraui-node-gtk.linux-x64-gnu.node",
+    ]) {
+      try {
+        return require(candidate) as NativeModule;
+      } catch {
+        // Not present at this candidate (wrong platform/arch, a dev build
+        // with no `gtk-ext` feature, or no `@quadraui/node-linux-x64-gnu`
+        // installed at all), or present but failed to load (missing
+        // `libgtk-4.so.1`, a GTK older than 4.10) -- try the next
+        // candidate, then fall through to the GTK-free loader below.
+      }
+    }
+  }
+  return require("../index.js") as NativeModule;
+}
+
+const native = loadNative();
 
 // ─── Error subclasses ───────────────────────────────────────────────────
 //

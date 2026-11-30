@@ -35,6 +35,16 @@ crate-type = ["cdylib", "rlib"]
 gtk = ["quadraui/gtk", "quadraui-binding-core/gtk"]
 macos = ["quadraui/macos", "quadraui-binding-core/macos", "dep:objc2"]
 win = ["quadraui/win", "quadraui-binding-core/win"]
+# `gtk` plus nothing else to rename on the napi-rs side: unlike
+# `quadraui-py`'s own `gtk-ext` (which also renames the PyO3 extension
+# module, since Python's `PyInit_<name>` loading convention ties an
+# extension's exported init symbol to the file name it is imported under),
+# a Node native addon is just a `.node` file `require()`d by whatever path
+# names it -- no module-name convention to satisfy. This feature exists so
+# the Linux release/build workflows have the same name to opt into as
+# `quadraui-py/Cargo.toml`'s own `gtk-ext` when building the GTK-enabled
+# `.node` variant alongside the GTK-free one; see `js/index.ts`'s loader.
+gtk-ext = ["gtk"]
 
 [dependencies]
 # `tui` is unconditional (not under `[features]`) because it already gates

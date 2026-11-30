@@ -15,6 +15,14 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- The Linux addon (`@quadraui/node-linux-x64-gnu`) ships a second,
+  GTK-enabled build alongside its existing GTK-free one: `startNative`
+  opens a real GTK 4 window on a host with GTK 4.10 or newer, and the
+  loader falls back to the GTK-free addon (headless/`startTui` only,
+  `startNative` raises `NoNativeBackendError` naming GTK 4.10) on a host
+  missing `libgtk-4.so.1` or running an older GTK (#3143).
 
 ## [0.12.0] - 2026-11-28
 ### Added

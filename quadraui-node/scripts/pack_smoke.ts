@@ -74,6 +74,18 @@ const binaryName = `${manifest.napi.binaryName}.${host}.node`;
 const binary = path.join(PKG, binaryName);
 if (!fs.existsSync(binary)) fail(`${binaryName} not found: run \`npm run build:debug\` (or \`npm run build\`) in quadraui-node first`);
 
+// On `linux-x64-gnu`, a sibling `quadraui-node-gtk.linux-x64-gnu.node` --
+// built with the `gtk-ext` feature, see `js/index.ts`'s `loadNative()` --
+// is optional here: present when the caller already built it (the
+// dedicated GTK leg in `quadraui-node-build.yml`/`quadraui-node-
+// release.yml`), absent on every other run (a plain `npm run build:debug`
+// with no `--features gtk-ext`, every non-Linux host). When present, it
+// is staged into the `linux-x64-gnu` platform tarball alongside the
+// GTK-free binary below, and its presence in that tarball is asserted.
+const gtkBinaryName = host === "linux-x64-gnu" ? "quadraui-node-gtk.linux-x64-gnu.node" : undefined;
+const gtkBinary = gtkBinaryName ? path.join(PKG, gtkBinaryName) : undefined;
+const hasGtkBinary = gtkBinary !== undefined && fs.existsSync(gtkBinary);
+
 // --- pack ------------------------------------------------------------------
 
 const root = pack(PKG, tarballs);
@@ -86,12 +98,19 @@ for (const platform of fs.readdirSync(path.join(PKG, "npm"))) {
   // A copy, so dropping this host's binary in never touches the checkout.
   const staged = path.join(work, "platform", platform);
   fs.cpSync(path.join(PKG, "npm", platform), staged, { recursive: true });
-  if (platform === host) fs.copyFileSync(binary, path.join(staged, binaryName));
+  if (platform === host) {
+    fs.copyFileSync(binary, path.join(staged, binaryName));
+    if (hasGtkBinary) fs.copyFileSync(gtkBinary!, path.join(staged, gtkBinaryName!));
+  }
   const packed = pack(staged, tarballs);
   platformTarballs[platform] = packed.tarball;
   console.log(`packed ${path.basename(packed.tarball)} (${packed.files.length} files)`);
+  if (platform === host && hasGtkBinary && !packed.files.includes(gtkBinaryName!)) {
+    fail(`${path.basename(packed.tarball)} does not contain ${gtkBinaryName}`);
+  }
 }
 if (!platformTarballs[host]) fail(`no npm/${host} platform package in quadraui-node/npm`);
+if (hasGtkBinary) console.log(`${gtkBinaryName} packed alongside ${binaryName}`);
 
 // --- install into a clean project -----------------------------------------
 
@@ -123,16 +142,31 @@ function node(file: string): string {
 // packages' `.node` file is expected to be compiled with -- see
 // `quadraui-node-build.yml`/`quadraui-node-release.yml`'s own `--features`
 // per matrix leg. `null` means "no native feature": `startNative` still
-// raises `NoNativeBackendError` there, by design -- GTK is a follow-up
-// issue, so `linux-x64-gnu` stays headless/TUI-only. A host outside this
-// map (a local dev machine on, say, `darwin-x64`) skips the check instead
-// of failing it -- this assertion is about catching a broken/missing
-// `--features` flag on the three legs that actually ship a native feature,
-// not about dictating what every local build must be compiled with.
+// raises `NoNativeBackendError` there. `linux-x64-gnu` reads the ground
+// truth off whichever addon(s) this run actually built rather than a
+// hardcoded guess: `hasGtkBinary` means `js/index.ts`'s `loadNative()`
+// tries (and, on this host, succeeds at) its GTK-named sibling first --
+// the two-addon shape `quadraui-node-build.yml`'s own `linux-x64-gnu` leg
+// builds -- and otherwise this reads `binary`'s *own* build-time report
+// directly (bypassing the loader, straight off the `.node` file), since a
+// dedicated `linux-x64-gnu-gtk` release leg (`quadraui-node-release.yml`)
+// builds a single addon already compiled with `gtk-ext`, named plainly,
+// with no sibling to try first. A host outside this map (a local dev
+// machine on, say, `darwin-x64`) skips the check instead of failing it --
+// this assertion is about catching a broken/missing `--features` flag on
+// the legs that actually ship a native feature, not about dictating what
+// every local build must be compiled with.
+function rawNativeBackend(nodeFile: string): string | null | undefined {
+  try {
+    return (require(nodeFile) as { QuiApp: { nativeBackend(): string | null } }).QuiApp.nativeBackend();
+  } catch {
+    return undefined;
+  }
+}
 const expectedNativeBackend: Record<string, string | null> = {
   "darwin-arm64": "macos",
   "win32-x64-msvc": "win",
-  "linux-x64-gnu": null,
+  "linux-x64-gnu": hasGtkBinary ? "gtk" : rawNativeBackend(binary) ?? null,
 };
 
 if (host in expectedNativeBackend) {
