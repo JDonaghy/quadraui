@@ -473,6 +473,54 @@ test("actions().showOverlay/dismissOverlay open and close every kind from a hand
   }
 });
 
+test("actions().setFocus moves real backend focus from inside a handler, live-session-safe", () => {
+  // `pushEvent` itself raises `LiveRunnerActiveError` once `startTui`/
+  // `startNative` is live, so `actions().setFocus` is the only way
+  // application code reaches the same keyboard-focus move during a live
+  // session -- see `quadraui-node/src/lib.rs`'s `QuiAppActions::set_focus`.
+  // This test exercises the headless queue/apply path `startTui`/
+  // `startNative` share; the live session itself is `tests/live_runner*`'s
+  // own territory.
+  const app = new QuiApp(30, 6);
+  app.setRender(() => ({
+    column: [
+      { id: "btn:a", button: { id: "btn:a", label: "A" } },
+      { id: "btn:b", button: { id: "btn:b", label: "B" } },
+    ],
+  }));
+  // Force the first paint so both buttons are already tab stops before
+  // `setFocus` below -- same reason `layout_containers.test.ts`'s own
+  // scrollbar tests force one.
+  app.screen();
+  const actions = app.actions();
+  const received: unknown[] = [];
+  app.setHandler((event: unknown) => {
+    received.push(event);
+    const keyPressed = (event as Record<string, unknown> | null)?.KeyPressed as
+      | { key?: { Char?: string } }
+      | undefined;
+    if (keyPressed?.key?.Char === "m") {
+      actions.setFocus("btn:b");
+    }
+  });
+
+  // Nothing is focused yet, so this raw `KeyPressed` reaches the handler
+  // unclaimed -- exactly the "application code decides to move focus in
+  // response to an event" shape `setFocus` exists for.
+  app.pushKeyEvent("m".codePointAt(0)!);
+  app.run(1);
+
+  received.length = 0;
+  app.pushEvent({ KeyPressed: { key: { Named: "Enter" }, modifiers: {}, repeat: false } });
+  app.run(1);
+
+  const activations = (received as any[])
+    .filter((event) => typeof event === "object" && event !== null && "ButtonActivated" in event)
+    .map((event) => (event as any).ButtonActivated);
+  assert.ok(activations.length > 0, `Enter must activate the newly focused button: ${JSON.stringify(received)}`);
+  assert.equal(activations[0].widget, "btn:b", JSON.stringify(received));
+});
+
 test("actions() raises if called re-entrantly from inside a handler", () => {
   const app = new QuiApp(10, 5);
   let threw = false;
