@@ -1246,10 +1246,6 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// [`Interactive::focus`].
     fn focus(&self) -> FocusSpec;
 
-    /// Whether this widget traps a plain Tab/Shift+Tab while it holds
-    /// focus — see [`Interactive::traps_tab_key`].
-    fn traps_tab_key(&self) -> bool;
-
     /// This widget's addressable sub-parts for `layout`, in widget-local
     /// coordinates — see [`Interactive::sub_regions`]. Returns an empty
     /// `Vec` when `layout` isn't this widget's own layout type, matching
@@ -1439,10 +1435,6 @@ where
 
     fn focus(&self) -> FocusSpec {
         Interactive::focus(self)
-    }
-
-    fn traps_tab_key(&self) -> bool {
-        Interactive::traps_tab_key(self)
     }
 
     fn sub_regions(
@@ -1702,10 +1694,6 @@ where
 
     fn focus(&self) -> FocusSpec {
         self.widget.focus()
-    }
-
-    fn traps_tab_key(&self) -> bool {
-        self.widget.traps_tab_key()
     }
 
     fn handle(
