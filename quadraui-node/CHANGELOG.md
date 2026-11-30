@@ -43,6 +43,17 @@ fragment step for this package (that mechanism, and
   `Editor` paints `text` with a line-number gutter, takes per-line
   `highlights` spans, and reports `onPointer`/`onScrollbar`/`onWheel`.
 
+### Fixed
+- `step()`/`run(n)` now dispatch every event queued by
+  `pushEvent`/`pushKeyEvent`, in order, before they return, instead of
+  only the oldest one — a queued burst used to sit stranded behind later
+  `step()` calls, or get dropped outright if none came (#3167).
+- A live TUI session (`startTui`) now re-renders between events when a
+  single terminal read hands back more than one (fast typing, a paste,
+  key repeat), so each key is applied to the result of the one before it
+  instead of all of them editing the same stale value — three key
+  presses used to land as one (#3167).
+
 ## [0.12.0] - 2026-11-28
 ### Added
 

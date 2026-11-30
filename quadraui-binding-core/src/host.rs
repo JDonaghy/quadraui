@@ -1160,13 +1160,14 @@ impl<A: AppLogic> ErasedShellDriver for TuiDriver<A> {
     }
 }
 
-/// Advances `driver` by one step: dispatches the oldest queued event, or —
-/// if none is queued — pumps any posted user events and then ticks. Returns
-/// whether the app is still running (`false` once `driver.exited()`). The
-/// "drain the queue, else pump-and-tick" order every binding's own
-/// `step`/`step_once` surface needs identically; the one thing that differs
-/// between a headless app and a shell app — where a pending callback error
-/// is recorded, and in what shape it is re-raised — stays with the caller.
+/// Advances `driver` by one step: dispatches every queued event in order
+/// (stopping early if one exits the app), or — if none is queued — pumps
+/// posted user events and then ticks. Returns whether the app is still
+/// running. Draining the whole queue matches `TuiRunner::run_one`, which
+/// dispatches a whole `poll_events()` batch per call, so a `pushEvent` burst
+/// (fast typing, paste, key repeat) is never stranded behind one `step()`.
+/// Where a pending callback error is recorded, and how it is re-raised,
+/// stays with the caller.
 ///
 /// The idle ("nothing queued") branch always renders once at the end, even
 /// when neither `pump_user_events` nor `tick` asked for a
@@ -1203,19 +1204,21 @@ pub fn step_driver(
     if driver.exited() {
         return false;
     }
-    match pending_events.pop_front() {
-        Some(event) => {
-            driver.dispatch(event);
+    if pending_events.is_empty() {
+        let reaction = driver.pump_user_events();
+        let reaction = if driver.exited() {
+            reaction
+        } else {
+            reaction.merge(driver.tick())
+        };
+        if !driver.exited() && reaction != Reaction::Redraw {
+            driver.render();
         }
-        None => {
-            let reaction = driver.pump_user_events();
-            let reaction = if driver.exited() {
-                reaction
-            } else {
-                reaction.merge(driver.tick())
-            };
-            if !driver.exited() && reaction != Reaction::Redraw {
-                driver.render();
+    } else {
+        while let Some(event) = pending_events.pop_front() {
+            driver.dispatch(event);
+            if driver.exited() {
+                break;
             }
         }
     }

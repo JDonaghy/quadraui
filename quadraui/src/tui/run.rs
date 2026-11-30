@@ -592,6 +592,19 @@ impl<A: AppLogic> TuiRunner<A> {
         self.run_one(Some(timeout))
     }
 
+    /// Paint one frame (clearing first on `full_repaint`), flush its
+    /// Kitty-graphics bytes, and clear [`Self::needs_redraw`].
+    fn redraw_now(&mut self, full_repaint: bool) -> io::Result<()> {
+        let mut guard = self.terminal.borrow_mut();
+        if full_repaint {
+            guard.clear()?;
+        }
+        render_frame(&mut guard, &mut self.backend, &self.app)?;
+        flush_kitty_graphics_writes(&mut self.backend, guard.backend_mut())?;
+        self.needs_redraw = false;
+        Ok(())
+    }
+
     fn run_one(&mut self, block_for: Option<Duration>) -> io::Result<StepOutcome> {
         if self.finished {
             return Ok(StepOutcome::Exited);
@@ -603,20 +616,7 @@ impl<A: AppLogic> TuiRunner<A> {
         let full_repaint = self.backend.take_full_repaint_requested();
         self.needs_redraw |= full_repaint;
         if self.needs_redraw {
-            let mut guard = self.terminal.borrow_mut();
-            if full_repaint {
-                guard.clear()?;
-            }
-            render_frame(&mut guard, &mut self.backend, &self.app)?;
-            // After `terminal.draw` returns inside `render_frame`
-            // above: flush this frame's queued Kitty-graphics escape
-            // bytes to the real terminal — see
-            // `flush_kitty_graphics_writes`'s doc for why this is a
-            // sibling call rather than a step inside `render_frame`
-            // itself.
-            flush_kitty_graphics_writes(&mut self.backend, guard.backend_mut())?;
-            drop(guard);
-            self.needs_redraw = false;
+            self.redraw_now(full_repaint)?;
         }
 
         // `step` (`block_for: None`) never blocks — `Backend::poll_events`
@@ -645,19 +645,17 @@ impl<A: AppLogic> TuiRunner<A> {
             if let Some(outcome) = self.handle_native_event(event)? {
                 return Ok(outcome);
             }
+            // A batch's later events must see the state this one produced
+            // (e.g. a binding's controlled `TextInput` value), as in
+            // `TuiDriver::dispatch`.
+            if self.needs_redraw {
+                self.redraw_now(false)?;
+            }
         }
 
-        // The input fd (stdin — a real terminal or pty slave) is
-        // permanently gone, detected by `Backend::poll_events`'s
-        // `stdin_hung_up` guard / `Backend::wait_events`'s
-        // `wait_for_stdin_ready` guard before either ever delegates a
-        // blocking call into crossterm (see those functions' docs for why
-        // — crossterm's unix event source busy-spins forever once
-        // entered against a hung-up fd, with no way for this loop to
-        // interrupt it). There is no native event left to dispatch and
-        // never will be again, so exit the same clean way
-        // `Reaction::Exit` does, rather than looping back into another
-        // `wait_events`/`poll_events` call forever.
+        // Stdin is permanently gone (see `Backend::poll_events`'s
+        // `stdin_hung_up` guard): no native event will ever arrive again,
+        // so exit cleanly instead of polling forever.
         if self.backend.input_gone() {
             return Ok(self.finish());
         }
