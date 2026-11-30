@@ -1,0 +1,17 @@
+{
+  "epic": 3151,
+  "milestone": "quadraui-lua",
+  "question": "Which order should the remaining quadraui-lua issues run in?",
+  "options": [
+    {
+      "key": "A",
+      "order": [3147, 3148, 3149, 3156],
+      "rationale": "Binding first, then the example host, then publish the crate, then the CLI runtime. Publishing early lets vimcode try the binding while the runtime is still being designed."
+    },
+    {
+      "key": "B",
+      "order": [3147, 3156, 3148, 3149],
+      "rationale": "Binding first, then the CLI runtime so the go/no-go eval (#3157) can start sooner; the example host and the publish wait until the runtime has shaped the binding's API."
+    }
+  ]
+}

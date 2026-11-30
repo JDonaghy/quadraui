@@ -1,0 +1,7 @@
+{
+  "prs": [
+    {"number": 3170, "title": "feat(quadraui-node): CellGrid and Editor app-layer builders", "checks": "passing", "review": "approved", "body": "Adds app-layer builders for CellGrid and Editor, mirroring the Python ones."},
+    {"number": 3171, "title": "fix(quadraui-lua-run): close the coroutine and pcall instruction-limit gaps", "checks": "passing", "review": "approved", "body": "Arms a sticky every-instruction hook once the budget runs out so pcall cannot outrun it."},
+    {"number": 3172, "title": "ci: raise the tui+win and gtk job timeouts", "checks": "failing", "review": "pending", "body": "The gtk job now needs about 50 minutes on a cold cache."}
+  ]
+}

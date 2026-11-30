@@ -1,0 +1,30 @@
+{
+  "width": 100,
+  "height": 20,
+  "scenarios": [
+    {
+      "name": "change all three",
+      "steps": [
+        {"click_text": "Max fix rounds"},
+        {"key": "Up"},
+        {"click_text": "sonnet"},
+        {"key": "Down"},
+        {"key": "Enter"},
+        {"click_text": "Auto-merge"},
+        {"click_text": "Save"}
+      ],
+      "expect": {
+        "status": "submitted",
+        "value": {"max_fix_rounds": 3, "review_model": "opus", "auto_merge": true}
+      }
+    },
+    {
+      "name": "save unchanged",
+      "steps": [{"click_text": "Save"}],
+      "expect": {
+        "status": "submitted",
+        "value": {"max_fix_rounds": 2, "review_model": "sonnet", "auto_merge": false}
+      }
+    }
+  ]
+}

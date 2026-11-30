@@ -1,0 +1,26 @@
+{
+  "width": 120,
+  "height": 20,
+  "scenarios": [
+    {
+      "name": "filter then pick",
+      "steps": [
+        {"click_text": "Rebase onto"},
+        {"type": "0.13"},
+        {"expect_screen": "release/0.13"},
+        {"key": "Enter"}
+      ],
+      "expect": {"status": "submitted", "value": {"branch": "release/0.13"}}
+    },
+    {
+      "name": "filter, move down, pick",
+      "steps": [
+        {"click_text": "Rebase onto"},
+        {"type": "REL"},
+        {"key": "Down"},
+        {"key": "Enter"}
+      ],
+      "expect": {"status": "submitted", "value": {"branch": "release/0.13"}}
+    }
+  ]
+}

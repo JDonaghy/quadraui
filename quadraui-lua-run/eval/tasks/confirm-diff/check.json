@@ -1,0 +1,22 @@
+{
+  "width": 100,
+  "height": 24,
+  "scenarios": [
+    {
+      "name": "the diff is shown, then applied",
+      "steps": [
+        {"expect_screen": "quadraui/Cargo.toml"},
+        {"expect_screen": "-version = \"0.12.3\""},
+        {"expect_screen": "+version = \"0.13.0\""},
+        {"expect_screen": "+rust-version = \"1.92.0\""},
+        {"click_text": "Apply"}
+      ],
+      "expect": {"status": "submitted", "value": {"apply": true, "path": "quadraui/Cargo.toml"}}
+    },
+    {
+      "name": "Cancel cancels",
+      "steps": [{"click_text": "Cancel"}],
+      "expect": {"status": "cancelled"}
+    }
+  ]
+}

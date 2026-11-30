@@ -1,0 +1,9 @@
+{
+  "question": "Which files should the fix round be allowed to touch?",
+  "crates": [
+    {"name": "quadraui", "files": ["src/primitives/board.rs", "src/primitives/chat.rs", "tests/widget_contract_board.rs"]},
+    {"name": "quadraui-py", "files": ["quadraui/wire.pyi", "tests/test_board.py"]},
+    {"name": "quadraui-node", "files": ["js/wire.d.ts"]}
+  ],
+  "preselected": ["quadraui/src/primitives/board.rs"]
+}

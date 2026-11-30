@@ -1,0 +1,26 @@
+{
+  "date": "2026-11-30",
+  "repo": "quadraui",
+  "needs_decision": [
+    {
+      "id": "#3156",
+      "title": "quadra-lua: sandboxed Lua-script-as-UI runtime",
+      "question": "Review passed after one fix round; merge to develop?"
+    },
+    {
+      "id": "#3157",
+      "title": "Experiment: can agents author quadra-lua screens?",
+      "question": "Harness is ready; spend model budget on the sonnet/opus evaluation now?"
+    },
+    {
+      "id": "#3160",
+      "title": "Node: native Windows window in the npm prebuilt",
+      "question": "Two win live-runner scenarios are parked behind a known-bug gate; accept the gate for this release?"
+    },
+    {
+      "id": "#3161",
+      "title": "Node app layer: CellGrid and Editor builders",
+      "question": "Scoped review asked for a TUI driver test; add it in this PR or file a follow-up?"
+    }
+  ]
+}
