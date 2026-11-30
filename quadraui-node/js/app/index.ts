@@ -9,7 +9,7 @@
 // TypeScript idioms where the two languages differ -- see each divergence
 // called out below.
 //
-// **Nodes.** `Split`, `Column`, `Tree`, `Table`, `Button`, and friends
+// **Nodes.** `Split`, `Column`, `Tree`, `Table`, `CellGrid`, `Editor`, `Button`, and friends
 // (`./nodes.ts`) are small functions that build a `Node` -- the same
 // information a raw `{tree: {...}}` wire object carries, plus whichever
 // `on*` callbacks that element's constructor accepts. A `view()` returns a
@@ -100,6 +100,8 @@ export {
   Tree,
   Table,
   List,
+  CellGrid,
+  Editor,
   StatusBar,
   TextDisplay,
   Text,
@@ -131,6 +133,11 @@ export type {
   TreeOptions,
   TableOptions,
   ListOptions,
+  CellGridOptions,
+  CellGridCell,
+  CellPos,
+  EditorOptions,
+  EditorPos,
   StatusBarOptions,
   TextDisplayOptions,
   ButtonOptions,

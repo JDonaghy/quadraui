@@ -24,6 +24,16 @@ fragment step for this package (that mechanism, and
   `startNative` raises `NoNativeBackendError` naming GTK 4.10) on a host
   missing `libgtk-4.so.1` or running an older GTK (#3143).
 
+### Added
+- App layer: `CellGrid(cells, options)` and `Editor(text, options)` node
+  builders, exported from `@quadraui/node/app` with their option types.
+  `CellGrid` reports navigation and inline-edit start/change/commit/cancel
+  through `onNavigate`/`onEditStart`/`onEditChange`/`onEditCommit`/
+  `onEditCancel` (plus `onCellsRequested`, `onCursorMove`, `onEditRequest`);
+  its cursor, selection and edit are app state passed back as options.
+  `Editor` paints `text` with a line-number gutter, takes per-line
+  `highlights` spans, and reports `onPointer`/`onScrollbar`/`onWheel`.
+
 ## [0.12.0] - 2026-11-28
 ### Added
 
