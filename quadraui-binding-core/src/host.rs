@@ -1160,13 +1160,28 @@ impl<A: AppLogic> ErasedShellDriver for TuiDriver<A> {
     }
 }
 
-/// Advances `driver` by one step: dispatches the oldest queued event, or —
-/// if none is queued — pumps any posted user events and then ticks. Returns
-/// whether the app is still running (`false` once `driver.exited()`). The
-/// "drain the queue, else pump-and-tick" order every binding's own
-/// `step`/`step_once` surface needs identically; the one thing that differs
-/// between a headless app and a shell app — where a pending callback error
-/// is recorded, and in what shape it is re-raised — stays with the caller.
+/// Advances `driver` by one step: dispatches every currently queued event,
+/// oldest first, or — if none is queued — pumps any posted user events and
+/// then ticks. Returns whether the app is still running (`false` once
+/// `driver.exited()`). The "drain the queue, else pump-and-tick" order every
+/// binding's own `step`/`step_once` surface needs identically; the one thing
+/// that differs between a headless app and a shell app — where a pending
+/// callback error is recorded, and in what shape it is re-raised — stays
+/// with the caller.
+///
+/// Draining the *whole* queue, not just its oldest entry, is what makes a
+/// `pushEvent`/`pushKeyEvent` burst behave like a real terminal read: the
+/// live runner's own `TuiRunner::run_one` hands every `UiEvent` a single
+/// `Backend::poll_events()` batch produced to `dispatch_event` in order,
+/// inside one `step`/`pump` call, before that call ever returns — a queue
+/// a host filled with several events ahead of one `step()` call (typing
+/// several characters, a paste, a key-repeat burst) must see the same
+/// in-order, same-call delivery, or the events past the first one sit
+/// stranded until some later call happens to run with the queue still
+/// non-empty, and are lost outright if none ever does. Stops early if a
+/// dispatch exits the app, mirroring `TuiRunner::run_one`'s own early
+/// return on `EventOutcome::Exit` — nothing queued after an exit is ever
+/// delivered.
 ///
 /// The idle ("nothing queued") branch always renders once at the end, even
 /// when neither `pump_user_events` nor `tick` asked for a
@@ -1203,19 +1218,21 @@ pub fn step_driver(
     if driver.exited() {
         return false;
     }
-    match pending_events.pop_front() {
-        Some(event) => {
-            driver.dispatch(event);
+    if pending_events.is_empty() {
+        let reaction = driver.pump_user_events();
+        let reaction = if driver.exited() {
+            reaction
+        } else {
+            reaction.merge(driver.tick())
+        };
+        if !driver.exited() && reaction != Reaction::Redraw {
+            driver.render();
         }
-        None => {
-            let reaction = driver.pump_user_events();
-            let reaction = if driver.exited() {
-                reaction
-            } else {
-                reaction.merge(driver.tick())
-            };
-            if !driver.exited() && reaction != Reaction::Redraw {
-                driver.render();
+    } else {
+        while let Some(event) = pending_events.pop_front() {
+            driver.dispatch(event);
+            if driver.exited() {
+                break;
             }
         }
     }
