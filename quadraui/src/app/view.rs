@@ -95,4 +95,11 @@ pub enum Command {
     None,
     /// Close the app: the runner returns.
     Exit,
+    /// Clear keyboard focus and redraw — the programmatic blur a view
+    /// reaches for from `update`, e.g. Escape on a text field it leaves
+    /// focused rather than quitting. A message built this way claims the
+    /// event before [`View::quits_on`] is ever asked, so its default
+    /// Escape-quits behavior is already bypassed. The runner applies it
+    /// with `Backend::set_focus(None)`.
+    Blur,
 }
