@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field
+from typing import List as _List
+from typing import Tuple as _Tuple
 from typing import TYPE_CHECKING, Any, Callable, Dict, Literal, Optional, Sequence, Union
 
 # `list[...]` (lowercase, PEP 585) rather than `typing.List` throughout this
@@ -854,7 +856,7 @@ def Tree(
     return _sized(Node("tree", id, callbacks, {}, build), size, min, max)
 
 
-SortSpec = Union[tuple, list, None]
+SortSpec = Union[_Tuple[int, Union[bool, str]], _List[Any], None]
 
 
 def _sort_wire(sort: SortSpec) -> Optional[list[Any]]:
