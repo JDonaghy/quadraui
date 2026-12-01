@@ -244,6 +244,13 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
         "ItemClicked": ("on_click", lambda p: (p["idx"], p["button"])),
     },
+    "TreeTableController": {
+        "RowSelected": ("on_select", lambda p: (p["id"],)),
+        "RowActivated": ("on_activate", lambda p: (p["id"],)),
+        "ToggleExpand": ("on_toggle_expand", lambda p: (p["id"], p["expand"])),
+        "ChildrenRequested": ("on_children_requested", lambda p: (p["id"],)),
+        "SortChanged": ("on_header_click", lambda p: (p["col"],)),
+    },
     "TabBar": {
         "TabClosed": ("on_close", lambda p: (p["index"],)),
         "TabActivated": ("on_activate", lambda p: (p["index"],)),

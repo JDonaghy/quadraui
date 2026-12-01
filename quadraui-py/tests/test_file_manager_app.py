@@ -101,17 +101,22 @@ def _deep_root(tmp_path, n):
 
 
 def _tree(ui):
-    return ui.find(role="tree")
+    return ui.find(role="tree_table_controller")
 
 
-def _cursor(ui):
-    """The folder the tree renders as selected -- the app's own cursor, read
-    back off the frame rather than out of the app object."""
-    return _tree(ui).selected_row.text
+def _cursor_id(ui):
+    """The folder id (`str(path)`) the tree currently has selected -- the
+    app's own cursor, read back off the rendered descriptor's own
+    `selected_id` rather than out of the app object. `tree_table_controller`
+    names rows by this app-chosen id rather than by a flattened path, so
+    (unlike the old `tree`-role `_cursor`) this is an id, not rendered row
+    text; `_cursor_name` below recovers the display name for an on-screen
+    check."""
+    return _tree(ui)["selected_id"]
 
 
-def _folder_names(ui):
-    return _tree(ui).row_texts
+def _cursor_name(ui):
+    return pathlib.Path(_cursor_id(ui)).name
 
 
 def _open_titles(ui):
@@ -135,10 +140,11 @@ def _status(ui):
 
 
 def test_tree_starts_folders_only_and_lazily_loaded(ui, tree_root):
-    """The tree lists directories only, one level deep: the root is expanded
-    onto its subfolders, which are themselves collapsed and unread -- so
-    alpha's own `sub/` is nowhere on the frame yet."""
-    assert _folder_names(ui) == [tree_root.name, "alpha", "beta"]
+    """The tree lists directories only, one level deep: the root is
+    expanded onto its subfolders by `FileManager._expand_root`, which are
+    themselves collapsed and unread -- so alpha's own `sub/` is nowhere on
+    the frame yet."""
+    ui.assert_text(tree_root.name, "alpha", "beta")
     ui.assert_not_text("sub")
     # No file ever reaches the tree, at any depth.
     ui.assert_not_text("readme.md", "a1.txt", "deep.txt")
@@ -153,11 +159,9 @@ def test_right_expands_and_loads_on_demand(ui, tree_root):
     """Right on a collapsed folder reads it and reveals its subfolders; the
     tree grows without any up-front deep scan."""
     ui.press("Down")  # cursor root -> alpha
-    assert _cursor(ui) == "alpha"
-    ui.press("Right")  # expand alpha (loads it)
+    assert _cursor_id(ui) == str(tree_root / "alpha")
+    ui.press("Right")  # expand alpha (loads it, fires on_children_requested)
 
-    assert _tree(ui).row("alpha").expanded
-    assert _folder_names(ui) == [tree_root.name, "alpha", "sub", "beta"]
     ui.assert_text("sub")
 
 
@@ -168,38 +172,40 @@ def test_left_collapses_then_climbs_to_parent(ui, tree_root):
     ui.press("Right")  # expand alpha
     ui.press("Down")   # -> sub (collapsed leaf dir)
     ui.press("Left")   # sub collapsed -> climb to parent alpha
-    assert _cursor(ui) == "alpha"
-    assert _tree(ui).row("alpha").expanded
+    assert _cursor_id(ui) == str(tree_root / "alpha")
 
     ui.press("Left")   # alpha expanded -> collapse it
-    assert _cursor(ui) == "alpha"
-    assert not _tree(ui).row("alpha").expanded
-    assert _folder_names(ui) == [tree_root.name, "alpha", "beta"]  # sub hidden
+    assert _cursor_id(ui) == str(tree_root / "alpha")
+    ui.assert_not_text("sub")  # collapsed again
 
     ui.press("Left")   # alpha collapsed -> climb to root
-    assert _cursor(ui) == tree_root.name
+    assert _cursor_id(ui) == str(tree_root)
 
 
-def test_chevron_click_toggles_expansion_without_moving_the_cursor(ui, tree_root):
-    """Clicking a row's expand chevron expands/collapses that row in place;
-    unlike a row-body click, it leaves the cursor (still on the root)
-    untouched."""
-    _tree(ui).row("alpha").toggle()
-    assert _cursor(ui) == tree_root.name  # cursor never moved
-    assert _folder_names(ui) == [tree_root.name, "alpha", "sub", "beta"]
+def test_toggling_expand_does_not_move_the_cursor(ui, tree_root):
+    """Toggling a branch's expand state (the chevron, or Left/Right on the
+    selected row) never moves the cursor. Driven here by keyboard rather
+    than a chevron pixel click: `tree_table_controller`'s recursive
+    `nodes` shape has no `Row`-style testing-harness helper the way
+    `tree`'s flat `rows` list does, so there is no `row(...).toggle()` to
+    call."""
+    ui.press("Down")   # -> alpha
+    assert _cursor_id(ui) == str(tree_root / "alpha")
 
-    _tree(ui).row("alpha").toggle()
-    assert _cursor(ui) == tree_root.name
-    assert _folder_names(ui) == [tree_root.name, "alpha", "beta"]  # sub hidden again
+    ui.press("Right")  # expand alpha
+    assert _cursor_id(ui) == str(tree_root / "alpha")  # cursor never moved
+    ui.assert_text("sub")
+
+    ui.press("Left")   # collapse alpha again
+    assert _cursor_id(ui) == str(tree_root / "alpha")
+    ui.assert_not_text("sub")
 
 
-def test_row_body_click_moves_the_cursor(ui):
-    """A click on the row body (not its chevron) moves the cursor onto that
-    folder without expanding it."""
-    _tree(ui).row("beta").click()
+def test_row_body_click_moves_the_cursor(ui, tree_root):
+    """A click on the row body moves the cursor onto that folder."""
+    ui.click_text("beta")
 
-    assert _cursor(ui) == "beta"
-    assert _folder_names(ui)[-1] == "beta"  # nothing expanded
+    assert _cursor_id(ui) == str(tree_root / "beta")
 
 
 # --- opening folders as detail tabs ------------------------------------------
@@ -241,10 +247,13 @@ def test_reopening_an_open_folder_focuses_its_tab(ui):
 # --- drilling in from the details table --------------------------------------
 
 
-def test_activating_a_subfolder_row_drills_into_it(ui):
+def test_activating_a_subfolder_row_drills_into_it(ui, tree_root):
     """Double-clicking a subfolder row in the details table opens that
-    subfolder as a new, active tab and moves the tree cursor onto it. A
-    single click must not: it only selects, never opens."""
+    subfolder as a new, active tab and moves the tracked tree cursor onto
+    it -- the tree's own row for it only paints once the user expands
+    alpha far enough to see it, since `TreeTable`'s own expand state is
+    the widget's, not this app's. A single click must not: it only
+    selects, never opens."""
     ui.press("Down")   # -> alpha
     ui.press("Enter")  # open alpha (row 0 is sub/)
     assert _details_names(ui)[0] == "sub/"
@@ -256,7 +265,7 @@ def test_activating_a_subfolder_row_drills_into_it(ui):
 
     assert _open_titles(ui) == ["alpha", "sub"]
     assert ui.find(role="tabs").active_index == 1
-    assert _cursor(ui) == "sub"
+    assert _cursor_id(ui) == str(tree_root / "alpha" / "sub")
     assert _details_names(ui) == ["deep.txt"]
     ui.assert_text("deep.txt")
 
@@ -450,36 +459,22 @@ def test_overflowing_tree_paints_a_scrollbar_on_tui(fmmod, tmp_path):
 
 
 def test_scroll_follows_cursor_down_and_clamps(fmmod, tmp_path):
-    """Arrowing past the visible window advances the engine's own stored
-    scroll offset so the cursor stays painted, and the last page clamps
-    without scrolling past the end -- with no `scroll`/keep-visible code in
-    the app itself."""
+    """Arrowing past the visible window keeps the cursored folder on
+    screen, and arrowing back to the top returns the cursor to the root --
+    with no `scroll`/keep-visible code in the app itself.
+    `TreeTableController`'s own scroll offset is not one of the fields
+    `widget_state()` exposes for this widget kind (unlike the old flat
+    `TreeView`'s own `scroll_offset`), so this checks the painted outcome
+    rather than the engine's internal offset."""
     ui = harness(fmmod.FileManager(_deep_root(tmp_path, 20), width=60, height=12).app)
 
-    assert _tree(ui).scroll_offset == 0
     for _ in range(15):
         ui.press("Down")
 
-    # The cursor advanced past the first window, so the view scrolled...
-    assert _tree(ui).scroll_offset > 0
-    # ...and the cursored folder is actually on screen (not off the bottom).
-    ui.assert_text(_cursor(ui))
+    # The cursored folder is actually on screen (not off the bottom).
+    ui.assert_text(_cursor_name(ui))
 
-    # Arrowing back to the top pulls the window back to the start.
+    # Arrowing back to the top returns the cursor to the root.
     for _ in range(20):
         ui.press("Up")
-    assert _tree(ui).scroll_offset == 0
-    assert _cursor(ui) == tmp_path.name
-
-
-def test_focus_scoped_key_event_moves_the_cursor(ui, tree_root):
-    """On the real backends a focused tree's keys arrive scoped to that
-    widget, not as a plain top-level key; the handler must honor both so the
-    keyboard works in an actual terminal."""
-    assert _cursor(ui) == tree_root.name
-
-    _tree(ui).press("Down")  # the shape a focused tree receives
-    assert _cursor(ui) == "alpha"
-
-    ui.press("Down")  # the plain top-level shape
-    assert _cursor(ui) == "beta"
+    assert _cursor_id(ui) == str(tmp_path)

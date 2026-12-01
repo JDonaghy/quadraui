@@ -309,6 +309,13 @@ const CONTAINER_EVENT_MAP: Record<
     ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
     ItemClicked: ["on_click", (p) => [p.idx, p.button]],
   },
+  TreeTableController: {
+    RowSelected: ["on_select", (p) => [p.id]],
+    RowActivated: ["on_activate", (p) => [p.id]],
+    ToggleExpand: ["on_toggle_expand", (p) => [p.id, p.expand]],
+    ChildrenRequested: ["on_children_requested", (p) => [p.id]],
+    SortChanged: ["on_header_click", (p) => [p.col]],
+  },
   TabBar: {
     TabClosed: ["on_close", (p) => [p.index]],
     TabActivated: ["on_activate", (p) => [p.index]],
