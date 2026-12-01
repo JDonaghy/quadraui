@@ -3,13 +3,10 @@
 //! A burst of `mouseMoved:`/`mouseDragged:` events delivered between two
 //! paints must collapse to exactly one `AppLogic::handle` dispatch and
 //! one repaint, carrying the final pointer position — not one dispatch
-//! per raw move. [`MacDriver::note_mouse_moved`]/
-//! [`MacDriver::flush_pending_mouse_move`] exercise the same
-//! [`quadraui::macos::testing`]-internal `MouseMoveCoalescer` the live
-//! `QuadraView` responder (`mouseMoved:`/`mouseDragged:` → `drawRect:`)
-//! uses, so this is the exact "note many, dispatch once" contract
-//! production hover coalescing relies on — see that type's doc in
-//! `quadraui/src/macos/events.rs`.
+//! per raw move. [`MacDriver::mouse_move_burst`] runs the burst through
+//! the same `MouseMoveCoalescer` the live `QuadraView` responder
+//! (`mouseMoved:`/`mouseDragged:` → `drawRect:`) uses — see that type's
+//! doc in `quadraui/src/platform/pointer_coalesce.rs`.
 #![cfg(all(feature = "macos", target_os = "macos"))]
 
 use std::cell::{Cell, RefCell};
@@ -71,10 +68,10 @@ fn a_hundred_noted_moves_dispatch_and_repaint_exactly_once() {
     let dispatch_before = counters.dispatch_calls.get();
     let render_before = counters.render_calls.get();
 
-    for i in 0..100 {
-        driver.note_mouse_moved(10.0 + i as f32 * 0.4, 20.0 + i as f32 * 0.2);
-    }
-    let reaction = driver.flush_pending_mouse_move();
+    let burst: Vec<(f32, f32)> = (0..100)
+        .map(|i| (10.0 + i as f32 * 0.4, 20.0 + i as f32 * 0.2))
+        .collect();
+    let reaction = driver.mouse_move_burst(&burst);
 
     assert_eq!(reaction, Reaction::Redraw);
     assert_eq!(
@@ -101,10 +98,9 @@ fn a_hundred_noted_moves_dispatch_and_repaint_exactly_once() {
     );
 }
 
-/// Flushing with nothing noted since the last flush is a no-op: no
-/// dispatch, no repaint.
+/// An empty burst is a no-op: no dispatch, no repaint.
 #[test]
-fn flushing_with_nothing_pending_is_a_no_op() {
+fn an_empty_burst_is_a_no_op() {
     let counters = Counters::default();
     let mut driver = MacDriver::new(
         CountingApp {
@@ -117,18 +113,17 @@ fn flushing_with_nothing_pending_is_a_no_op() {
     let dispatch_before = counters.dispatch_calls.get();
     let render_before = counters.render_calls.get();
 
-    let reaction = driver.flush_pending_mouse_move();
+    let reaction = driver.mouse_move_burst(&[]);
 
     assert_eq!(reaction, Reaction::Continue);
     assert_eq!(counters.dispatch_calls.get(), dispatch_before);
     assert_eq!(counters.render_calls.get(), render_before);
 }
 
-/// A second flush right after one that already drained the pending move
-/// is itself a no-op — the coalescer doesn't replay the same position
-/// twice.
+/// Two consecutive bursts dispatch once each, and the second carries its
+/// own last position rather than replaying the first burst's.
 #[test]
-fn flushing_twice_in_a_row_dispatches_only_once() {
+fn consecutive_bursts_dispatch_once_each() {
     let counters = Counters::default();
     let mut driver = MacDriver::new(
         CountingApp {
@@ -137,18 +132,14 @@ fn flushing_twice_in_a_row_dispatches_only_once() {
         100,
         100,
     );
-
-    driver.note_mouse_moved(5.0, 6.0);
     let dispatch_before = counters.dispatch_calls.get();
 
-    let first = driver.flush_pending_mouse_move();
-    let second = driver.flush_pending_mouse_move();
-
-    assert_eq!(first, Reaction::Redraw);
     assert_eq!(
-        second,
-        Reaction::Continue,
-        "nothing new was noted before the second flush"
+        driver.mouse_move_burst(&[(1.0, 2.0), (5.0, 6.0)]),
+        Reaction::Redraw
     );
-    assert_eq!(counters.dispatch_calls.get() - dispatch_before, 1);
+    assert_eq!(driver.mouse_move_burst(&[(7.0, 8.0)]), Reaction::Redraw);
+
+    assert_eq!(counters.dispatch_calls.get() - dispatch_before, 2);
+    assert_eq!(*counters.last_move.borrow(), Some(Point::new(7.0, 8.0)));
 }
