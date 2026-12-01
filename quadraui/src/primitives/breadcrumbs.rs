@@ -584,6 +584,23 @@ impl Breadcrumbs {
         }
     }
 
+    /// The crumb index the focus ring paints on, or `None` when
+    /// [`Self::has_focus`] is unset. Mirrors [`Self::a11y_focus_key`]'s
+    /// own resolution: [`Self::focused_index`] when it names a crumb,
+    /// else the last crumb — so a sighted keyboard user sees the ring on
+    /// the current folder from the first Tab, not only once an arrow key
+    /// has moved it.
+    fn painted_focus_index(&self) -> Option<usize> {
+        if !self.has_focus || self.crumbs.is_empty() {
+            return None;
+        }
+        Some(
+            self.focused_index
+                .filter(|&i| i < self.crumbs.len())
+                .unwrap_or(self.crumbs.len() - 1),
+        )
+    }
+
     /// The text painted for `token` — [`VisibleToken::display_text`]
     /// when set, else the crumb's own text, prefixed with its icon glyph
     /// (resolved per `nerd_fonts_enabled`) and a space when it has one.
@@ -968,6 +985,7 @@ impl crate::primitive::Primitive for Breadcrumbs {
         surface.surface_fill_rect(layout.area, theme.surface_bg);
 
         let sep_text = self.sep_display();
+        let painted_focus = self.painted_focus_index();
         for token in &layout.layout.tokens {
             let bounds = translate(layout.area, token.bounds);
             if let Some(sep) = token.separator_bounds {
@@ -979,8 +997,8 @@ impl crate::primitive::Primitive for Breadcrumbs {
             }
             let hovered = pointer.hovered == Some(token.token);
             let pressed = pointer.pressed == Some(token.token);
-            let focused_ring = self.has_focus
-                && matches!(token.token, BreadcrumbsSubPart::Crumb(i) if Some(i) == self.focused_index);
+            let focused_ring =
+                matches!(token.token, BreadcrumbsSubPart::Crumb(i) if Some(i) == painted_focus);
             if pressed || hovered {
                 let bg = if pressed {
                     theme.list_pressed_bg(theme.surface_bg)
@@ -1025,6 +1043,7 @@ impl crate::primitive::Primitive for Breadcrumbs {
 
         let pointer = BreadcrumbsPointer::from_env(self, env);
         let sep_text = self.sep_display();
+        let painted_focus = self.painted_focus_index();
         for token in &layout.layout.tokens {
             let Some(bounds) = clip_to_area(area, translate(area, token.bounds)) else {
                 continue;
@@ -1039,8 +1058,8 @@ impl crate::primitive::Primitive for Breadcrumbs {
             }
             let hovered = pointer.hovered == Some(token.token);
             let pressed = pointer.pressed == Some(token.token);
-            let focused_ring = self.has_focus
-                && matches!(token.token, BreadcrumbsSubPart::Crumb(i) if Some(i) == self.focused_index);
+            let focused_ring =
+                matches!(token.token, BreadcrumbsSubPart::Crumb(i) if Some(i) == painted_focus);
             let row_bg = if pressed {
                 theme.list_pressed_bg(bg)
             } else if hovered {
@@ -1468,6 +1487,20 @@ mod tests {
         assert_eq!(b.a11y_focus_key(), Some("crumb.2".to_string()));
         b.focused_index = Some(0);
         assert_eq!(b.a11y_focus_key(), Some("crumb.0".to_string()));
+    }
+
+    #[test]
+    fn painted_focus_index_matches_a11y_focus_key() {
+        // A sighted keyboard user sees the ring on the current folder
+        // from the first Tab, not only once an arrow key has set
+        // `focused_index` explicitly -- the same default
+        // `a11y_focus_key` resolves to.
+        let mut b = bar(&["a", "b", "c"]);
+        assert_eq!(b.painted_focus_index(), None, "unfocused bar has no ring");
+        b.has_focus = true;
+        assert_eq!(b.painted_focus_index(), Some(2));
+        b.focused_index = Some(0);
+        assert_eq!(b.painted_focus_index(), Some(0));
     }
 
     // ── `Interactive` ────────────────────────────────────────────────
