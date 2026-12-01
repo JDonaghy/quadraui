@@ -134,7 +134,9 @@ BODY_SPLIT_RATIO = 0.3
 
 # Untitled -- the details table on the right already has its own "Name"
 # header, and giving the tree pane the same title would make a header
-# click ambiguous about which pane it means.
+# click ambiguous about which pane it means. The header row itself still
+# paints (as a blank row) and is still clickable -- it sorts the tree,
+# same as any other `TreeTable` header.
 TREE_COLUMNS: "list[Column]" = [{"title": "", "width": {"Flex": 1.0}}]
 FOLDER_ICON: "Icon" = {"glyph": "\U0001f4c1", "fallback": "/", "color": None}
 FILE_ICON: "Icon" = {"glyph": "\U0001f4c4", "fallback": " ", "color": None}
@@ -158,7 +160,11 @@ def tree_node(node: Node, by_id: Dict[str, Node]) -> "TreeTableControllerNode":
     branch with no `children` key of its own -- expanding it for the
     first time is what fires `on_children_requested` below."""
     by_id[_node_id(node)] = node
-    payload: dict[str, object] = {"id": _node_id(node), "cells": [_styled_text(node.name)], "icon": FOLDER_ICON}
+    payload: "TreeTableControllerNode" = {
+        "id": _node_id(node),
+        "cells": [_styled_text(node.name)],
+        "icon": FOLDER_ICON,
+    }
     if node.children is None:
         payload["has_children"] = True
     else:
@@ -166,7 +172,7 @@ def tree_node(node: Node, by_id: Dict[str, Node]) -> "TreeTableControllerNode":
         if subdirs:
             payload["has_children"] = True
             payload["children"] = [tree_node(child, by_id) for child in subdirs]
-    return payload  # type: ignore[return-value]
+    return payload
 
 _SIZE_UNITS = ("B", "KB", "MB", "GB", "TB")
 
