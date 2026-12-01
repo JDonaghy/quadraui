@@ -81,6 +81,9 @@ test("Image passes through an already-tagged source object", () => {
 });
 
 test("Image fallback text renders when no real pixels are available", () => {
+  // The headless test backend never confirms Kitty-protocol graphics
+  // support, so an `Image` always paints `fallbackText` here -- the same
+  // forced-legacy-caps path a real terminal falls back to.
   const app = new App(40, 20, { view: () => Image("assets/logo.png", { id: "img:1", fallbackText: "[LOGO]" }) });
   assert.ok(app.screenContains("[LOGO]"));
 });
