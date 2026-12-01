@@ -51,7 +51,9 @@ use serde::{Deserialize, Serialize};
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive};
 use crate::behaviour::nav::{Edge, HorizontalDir, HorizontalNav, NavOutcome, NavRow, TreeNavCore};
 use crate::compose::widget_host::{self, ChildHost};
-use crate::interactive::{EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget};
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
+};
 use crate::primitive::{LayoutCtx, PaintEnv, Primitive};
 use crate::primitives::data_table::{Column, DataRow, DataTable, SortDirection};
 use crate::primitives::tree_table::{
@@ -261,6 +263,9 @@ pub struct TreeTableController {
     selected_id: Option<NodeId>,
     sort: Option<(usize, bool)>,
     folders_first: bool,
+    /// Whether `j`/`k` navigate alongside the arrow keys — forwarded to
+    /// the flattened [`TreeTable::vim_keys`].
+    vim_keys: bool,
     /// The widget's own gesture state; its navigation core carries the
     /// scroll position the descriptor is flattened with.
     state: TreeTableState,
@@ -283,6 +288,7 @@ impl TreeTableController {
             selected_id: None,
             sort: None,
             folders_first: false,
+            vim_keys: true,
             state: TreeTableState::default(),
             has_focus: true,
             show_scrollbar: true,
@@ -422,7 +428,7 @@ impl TreeTableController {
             tree.push(node);
         }
         TreeTable {
-            vim_keys: true,
+            vim_keys: self.vim_keys,
             table: DataTable {
                 selection_mode: Default::default(),
                 selected_indices: Vec::new(),
@@ -798,6 +804,28 @@ impl TreeTableController {
         TreeTableControllerEvent::ToggleExpand { id, expand }
     }
 
+    /// A node in [`Self::expanded`] whose children haven't loaded and
+    /// haven't been requested yet — the gap between a node the app
+    /// expanded through its own `expanded` field (adopted straight into
+    /// [`Self::expanded`] by [`TreeTableModelState::sync`], bypassing
+    /// [`Self::set_expanded`]'s own request bookkeeping) and the chevron
+    /// click/key path, which always goes through [`Self::set_expanded`]
+    /// and requests as it expands. [`TreeTableModel::data_requested`]
+    /// closes it by calling [`Self::set_expanded`] on the id this
+    /// returns, the same as a real toggle would.
+    fn pending_lazy_expansion(&self) -> Option<NodeId> {
+        self.expanded
+            .iter()
+            .find(|id| {
+                !self.requested.contains(*id)
+                    && self
+                        .node(id)
+                        .map(|n| n.has_children && n.children.is_none())
+                        .unwrap_or(false)
+            })
+            .cloned()
+    }
+
     // ── Internal: id/path translation, flatten, hit dispatch ─────────
 
     /// Point [`TreeNavCore`]'s own selection at wherever `self.selected_id`
@@ -935,6 +963,16 @@ pub struct TreeTableModel {
     pub nodes: Vec<TreeTableNodeData>,
     #[serde(default)]
     pub selected_id: Option<NodeId>,
+    /// Nodes expanded whenever the app changes this set; between changes
+    /// the user's own expand/collapse (chevron, Left/Right/Space) stands
+    /// — the same "app wins only when it moves" rule [`Self::selected_id`]
+    /// follows. A lazy branch named here that the widget hasn't already
+    /// requested children for fires
+    /// [`TreeTableModelEvent::ChildrenRequested`] the next time the host
+    /// asks [`crate::interactive::Interactive::data_requested`], the same
+    /// request a chevron click on it would make.
+    #[serde(default)]
+    pub expanded: Vec<NodeId>,
     #[serde(default = "default_true")]
     pub has_focus: bool,
     #[serde(default = "default_true")]
@@ -945,6 +983,17 @@ pub struct TreeTableModel {
     /// sorts.
     #[serde(default)]
     pub folders_first: bool,
+    /// `j`/`k` navigate alongside the arrow keys.
+    #[serde(default = "default_true")]
+    pub vim_keys: bool,
+    /// The column sorted and its direction, painting the header's
+    /// indicator — seeded whenever the app changes it, the same
+    /// "app wins only when it moves" rule [`Self::selected_id`] follows;
+    /// a header click still re-sorts and reports
+    /// [`TreeTableModelEvent::SortChanged`] on top of it. `None` = no
+    /// indicator shown yet.
+    #[serde(default)]
+    pub sort: Option<(usize, SortDirection)>,
     /// `nodes` already arrive in the app's own order for the current
     /// sort: a header click still toggles the sort indicator and reports
     /// [`TreeTableModelEvent::SortChanged`], but the widget does not
@@ -955,24 +1004,39 @@ pub struct TreeTableModel {
 
 /// [`Interactive::State`] for [`TreeTableModel`]: the controller holding
 /// the user's expand, selection, scroll and sort state, created on the
-/// first event, and the descriptor `selected_id` it last adopted.
+/// first event, and the descriptor `selected_id`/`expanded`/`sort` it
+/// last adopted.
 #[derive(Default)]
 pub struct TreeTableModelState {
     controller: Option<TreeTableController>,
     adopted_selection: Option<Option<NodeId>>,
+    adopted_expanded: Option<HashSet<NodeId>>,
+    adopted_sort: Option<Option<(usize, SortDirection)>>,
 }
 
 impl TreeTableModelState {
     /// The controller, brought up to date with `model`: its nodes (sorted
     /// by the current header sort unless the app sorts them), its flags,
-    /// a changed `selected_id`, and the pending child requests still
-    /// unanswered.
+    /// a changed `selected_id`/`expanded`/`sort`, and the pending child
+    /// requests still unanswered.
     fn sync(&mut self, model: &TreeTableModel) -> &mut TreeTableController {
         let selection = model.selection(self).cloned();
         let adopted = Some(model.selected_id.clone());
+        let expanded: HashSet<NodeId> = model.expanded.iter().cloned().collect();
+        let adopt_expanded = self.adopted_expanded.as_ref() != Some(&expanded);
+        let adopt_sort = self.adopted_sort.as_ref() != Some(&model.sort);
         let ctl = self
             .controller
             .get_or_insert_with(|| TreeTableController::with_id(model.id));
+        if adopt_sort {
+            ctl.sort = model.sort.map(|(col, dir)| (col, dir == SortDirection::Ascending));
+        }
+        if adopt_expanded {
+            ctl.expanded = expanded.clone();
+        }
+        self.adopted_expanded = Some(expanded);
+        self.adopted_sort = Some(model.sort);
+        ctl.vim_keys = model.vim_keys;
         ctl.id = model.id;
         ctl.roots = model.ordered_nodes(ctl.sort);
         ctl.selected_id = selection;
@@ -1013,13 +1077,18 @@ impl TreeTableModel {
     }
 
     /// The flat [`TreeTable`] this model shows for `state` (no state yet:
-    /// every branch collapsed, unsorted, scrolled to the top).
+    /// `expanded`/`sort`/`vim_keys` straight from the descriptor, nothing
+    /// the widget hasn't been told about yet, scrolled to the top).
     fn flatten(&self, state: Option<&TreeTableModelState>) -> TreeTable {
         let fresh;
         let ctl = match state.and_then(|s| s.controller.as_ref()) {
             Some(ctl) => ctl,
             None => {
-                fresh = TreeTableController::with_id(self.id);
+                let mut c = TreeTableController::with_id(self.id);
+                c.expanded = self.expanded.iter().cloned().collect();
+                c.sort = self.sort.map(|(col, dir)| (col, dir == SortDirection::Ascending));
+                c.vim_keys = self.vim_keys;
+                fresh = c;
                 &fresh
             }
         };
@@ -1148,6 +1217,26 @@ impl Interactive for TreeTableModel {
         match event {
             Some(event) => Handled::Event(event),
             None => Handled::Consumed,
+        }
+    }
+
+    /// A node the app's own `expanded` was adopted onto
+    /// ([`TreeTableModelState::sync`]) whose children haven't loaded or
+    /// been requested yet — the once-per-node
+    /// [`TreeTableModelEvent::ChildrenRequested`] a chevron/key expand on
+    /// the same node would already have fired.
+    fn data_requested(
+        &self,
+        state: &mut TreeTableModelState,
+        _layout: &Self::Layout,
+    ) -> Option<UiEvent> {
+        let ctl = state.controller.as_mut()?;
+        let id = ctl.pending_lazy_expansion()?;
+        match ctl.set_expanded(id, true) {
+            TreeTableControllerEvent::ChildrenRequested { id } => {
+                Some(TreeTableModelEvent::ChildrenRequested { id }.into_ui_event(self.id))
+            }
+            _ => None,
         }
     }
 
@@ -1801,10 +1890,13 @@ mod tests {
                 columns: columns(),
                 nodes,
                 selected_id: None,
+                expanded: Vec::new(),
                 has_focus: true,
                 show_scrollbar: false,
                 bordered: false,
                 folders_first: false,
+                vim_keys: true,
+                sort: None,
                 sort_override: false,
             }
         }
@@ -1916,6 +2008,120 @@ mod tests {
             let m = model(vec![leaf("a", "a")]);
             let mut state = TreeTableModelState::default();
             assert_eq!(run(&m, &mut state, key(Key::Char('x'))), Handled::Ignored);
+        }
+
+        // ── `expanded` ──────────────────────────────────────────────────
+
+        #[test]
+        fn expanded_field_shows_already_loaded_children_before_any_event() {
+            let mut m = model(vec![branch("src", "src", vec![leaf("main", "main.rs")])]);
+            m.expanded = vec!["src".into()];
+            assert_eq!(
+                shown(&m, &TreeTableModelState::default()),
+                vec!["src", "main.rs"]
+            );
+        }
+
+        #[test]
+        fn the_user_collapse_stands_until_the_app_changes_expanded() {
+            let mut m = model(vec![branch("src", "src", vec![leaf("main", "main.rs")])]);
+            m.selected_id = Some("src".into());
+            m.expanded = vec!["src".into()];
+            let mut state = TreeTableModelState::default();
+            assert_eq!(shown(&m, &state), vec!["src", "main.rs"]);
+
+            let _ = run(&m, &mut state, key(Key::Char(' ')));
+            assert_eq!(shown(&m, &state), vec!["src"]);
+
+            // A later sync with the same `expanded` doesn't snap the user's
+            // collapse back open.
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(shown(&m, &state), vec!["src"]);
+
+            // Only a changed `expanded` re-opens it.
+            m.expanded = vec!["src".into(), "nope".into()];
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(shown(&m, &state), vec!["src", "main.rs"]);
+        }
+
+        #[test]
+        fn expanded_field_requests_children_for_a_lazy_node_without_a_chevron_click() {
+            let mut m = model(vec![lazy("remote", "remote/")]);
+            m.expanded = vec!["remote".into()];
+            let mut state = TreeTableModelState::default();
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            let lay = layout(&m, &state);
+            assert_eq!(
+                Interactive::data_requested(&m, &mut state, &lay),
+                Some(crate::UiEvent::TreeTableModel(
+                    m.id,
+                    TreeTableModelEvent::ChildrenRequested {
+                        id: "remote".into()
+                    }
+                ))
+            );
+            // Already requested once -- asking again is a no-op, not a
+            // second `ChildrenRequested`.
+            assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
+        }
+
+        // ── `vim_keys` ──────────────────────────────────────────────────
+
+        #[test]
+        fn vim_keys_false_disables_the_j_k_shortcuts() {
+            let m_no_vim = {
+                let mut m = model(vec![leaf("a", "a"), leaf("b", "b")]);
+                m.vim_keys = false;
+                m
+            };
+            let mut state = TreeTableModelState::default();
+            assert_eq!(
+                run(&m_no_vim, &mut state, key(Key::Char('j'))),
+                Handled::Ignored
+            );
+
+            let m_vim = {
+                let mut m = model(vec![leaf("a", "a"), leaf("b", "b")]);
+                m.vim_keys = true;
+                m
+            };
+            let mut state = TreeTableModelState::default();
+            assert_eq!(
+                run(&m_vim, &mut state, key(Key::Char('j'))),
+                Handled::Event(TreeTableModelEvent::RowSelected { id: "a".into() })
+            );
+        }
+
+        // ── `sort` ──────────────────────────────────────────────────────
+
+        #[test]
+        fn the_user_sort_stands_until_the_app_changes_sort() {
+            let mut m = model(vec![leaf("b", "b"), leaf("a", "a")]);
+            m.sort = Some((0, SortDirection::Ascending));
+            let mut state = TreeTableModelState::default();
+            assert_eq!(shown(&m, &state), vec!["a", "b"]);
+
+            assert_eq!(
+                run(&m, &mut state, header_click()),
+                Handled::Event(TreeTableModelEvent::SortChanged {
+                    col: 0,
+                    ascending: false
+                })
+            );
+            assert_eq!(shown(&m, &state), vec!["b", "a"]);
+
+            // The app re-syncs the same `sort`: the user's own click stands.
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(shown(&m, &state), vec!["b", "a"]);
+
+            // Only a changed `sort` wins over it -- reasserting the same
+            // value the widget already settled on is a no-op, so flip it
+            // first to prove the next, genuinely different value sticks.
+            m.sort = Some((0, SortDirection::Descending));
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            m.sort = Some((0, SortDirection::Ascending));
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(shown(&m, &state), vec!["a", "b"]);
         }
     }
 }

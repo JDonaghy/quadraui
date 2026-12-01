@@ -41,7 +41,10 @@ test("every field reaches the descriptor", () => {
   const nodes = [node("dir", "dir", { hasChildren: true })];
   const h = ui(nodes, {
     selectedId: "dir",
+    expanded: ["dir"],
     foldersFirst: true,
+    vimKeys: false,
+    sort: [0, true],
     hasFocus: true,
     bordered: true,
     showScrollbar: false,
@@ -49,7 +52,10 @@ test("every field reaches the descriptor", () => {
   });
   const p = payload(h);
   assert.equal(p.get("selected_id"), "dir");
+  assert.deepEqual(p.get("expanded"), ["dir"]);
   assert.equal(p.get("folders_first"), true);
+  assert.equal(p.get("vim_keys"), false);
+  assert.deepEqual(p.get("sort"), [0, "Ascending"]);
   assert.equal(p.get("has_focus"), true);
   assert.equal(p.get("bordered"), true);
   assert.equal(p.get("show_scrollbar"), false);
@@ -57,9 +63,67 @@ test("every field reaches the descriptor", () => {
   assert.deepEqual(p.get("nodes"), nodes);
 });
 
+test("expanded shows an already-loaded branch's children with no chevron click", () => {
+  const nodes = [node("dir", "dir", { hasChildren: true, children: [node("child", "child item")] })];
+  const h = ui(nodes, { expanded: ["dir"], hasFocus: true });
+  assert.ok(h.contains("child item"));
+});
+
+test("the user's collapse stands until the app changes expanded", () => {
+  const nodes = [node("dir", "dir", { hasChildren: true, children: [node("child", "child item")] })];
+  const h = ui(nodes, { selectedId: "dir", expanded: ["dir"], hasFocus: true });
+  assert.ok(h.contains("child item"));
+
+  h.clickText("dir");
+  h.press(" "); // collapses
+  assert.ok(!h.contains("child item"));
+});
+
+test("expanded names a lazy node and requests its children with no chevron click", () => {
+  const requested: string[] = [];
+  const nodes = [node("dir", "dir", { hasChildren: true })];
+  const h = ui(nodes, {
+    selectedId: "dir",
+    expanded: ["dir"],
+    hasFocus: true,
+    onChildrenRequested: (id: string) => requested.push(id),
+  });
+  h.clickText("dir"); // any claimed event syncs `expanded` and asks for the children it names
+  assert.deepEqual(requested, ["dir"]);
+});
+
+test("vimKeys false disables the j/k shortcuts", () => {
+  const selected: string[] = [];
+  const nodes = [node("a", "alpha"), node("b", "beta")];
+  const h = ui(nodes, {
+    selectedId: "a",
+    vimKeys: false,
+    hasFocus: true,
+    onSelect: (id: string) => selected.push(id),
+  });
+  h.clickText("alpha");
+  selected.length = 0;
+  h.press("j");
+  assert.deepEqual(selected, [], "vimKeys: false leaves j/k to the app's own shortcuts");
+  h.press("Down");
+  assert.deepEqual(selected, ["b"], "the arrow keys still navigate");
+});
+
+test("sort seeds the header's indicator and a header click wins over it", () => {
+  const nodes = [node("b", "beta"), node("a", "alpha")];
+  const clicked: number[] = [];
+  const h = ui(nodes, { sort: [0, true], hasFocus: true, onHeaderClick: (col: number) => clicked.push(col) });
+  const [[, alphaY]] = h.locateAll("alpha");
+  const [[, betaY]] = h.locateAll("beta");
+  assert.ok(alphaY < betaY, "seeded ascending sort puts alpha above beta");
+
+  h.clickText("Name");
+  assert.deepEqual(clicked, [0]);
+});
+
 test("expanding a lazy node fires onChildrenRequested and children render indented", () => {
   const requested: string[] = [];
-  const state = { nodes: [node("dir", "dir", { hasChildren: true })] };
+  const state = { nodes: [node("dir", "dir folder", { hasChildren: true })] };
 
   const view = () =>
     TreeTable(COLUMNS, state.nodes, {
@@ -70,16 +134,18 @@ test("expanding a lazy node fires onChildrenRequested and children render indent
     });
 
   const h = harness(new App(40, 12, { view }));
-  h.clickText("dir"); // focus-click the row so the widget routes keys
+  h.clickText("dir folder"); // focus-click the row so the widget routes keys
   h.press(" ");
   assert.deepEqual(requested, ["dir"]);
   assert.ok(h.contains("…")); // the pending-children placeholder row
 
-  state.nodes = [node("dir", "dir", { hasChildren: true, children: [node("child", "child")] })];
+  state.nodes = [
+    node("dir", "dir folder", { hasChildren: true, children: [node("child", "child item")] }),
+  ];
   h.refresh();
-  assert.ok(h.contains("child"));
-  const [[parentX]] = h.locateAll("dir");
-  const [[childX]] = h.locateAll("child");
+  assert.ok(h.contains("child item"));
+  const [[parentX]] = h.locateAll("dir folder");
+  const [[childX]] = h.locateAll("child item");
   assert.ok(childX > parentX);
 });
 

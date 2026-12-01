@@ -4462,13 +4462,16 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | --- | --- | --- | --- |
 | `bordered` | `boolean` | no |  |
 | `columns` | `Column[]` | no |  |
+| `expanded` | `string[]` | no | Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
 | `has_focus` | `boolean` | no |  |
 | `id` | `WidgetId` | yes |  |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
 | `selected_id` | `string \| null` | no |  |
 | `show_scrollbar` | `boolean` | no |  |
+| `sort` | `[number, SortDirection] \| null` | no | The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it. |
 | `sort_override` | `boolean` | no | `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself. |
+| `vim_keys` | `boolean` | no | `j`/`k` navigate alongside the arrow keys. |
 
 <a id="wire-treetablecontrollernode"></a>
 #### `TreeTableControllerNode`
