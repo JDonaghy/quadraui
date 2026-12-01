@@ -120,6 +120,8 @@ export {
   Select,
   Password,
   TextArea,
+  TextField,
+  Image,
 } from "./nodes";
 
 export type { Node, Renderable, ComponentLike, LayoutOptions, SizeSpec } from "./nodes";
@@ -159,6 +161,9 @@ export type {
   SelectOptions,
   PasswordOptions,
   TextAreaOptions,
+  TextFieldOptions,
+  ImageOptions,
+  ImageSourceSpec,
 } from "./nodes";
 export type { ComponentState } from "./component";
 export type { AppOptions, HotReloadOptions } from "./runtime";

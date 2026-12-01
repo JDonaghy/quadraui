@@ -923,11 +923,24 @@ export class App {
     if ("KeyPressed" in obj) {
       const payload = obj.KeyPressed as { key: unknown };
       const name = rawKeyName(payload.key);
-      if (this._focusedId !== null && isActivateKey(name)) {
-        const callback = this._registry[this._focusedId]?.on_click;
-        if (callback !== undefined) {
-          callback();
-          return true;
+      if (this._focusedId !== null) {
+        const focusedCallbacks = this._registry[this._focusedId];
+        if (isActivateKey(name)) {
+          const callback = focusedCallbacks?.on_click;
+          if (callback !== undefined) {
+            callback();
+            return true;
+          }
+        } else if (name === "Escape") {
+          // `TextField` has no Escape behaviour of its own (an unclaimed
+          // key bubbles here as a bare `KeyPressed`), so a registered
+          // `onCancel` is claimed here, ahead of the default quit keys --
+          // see `TextField`'s own doc.
+          const callback = focusedCallbacks?.on_cancel;
+          if (callback !== undefined) {
+            callback();
+            return true;
+          }
         }
       }
       return false;

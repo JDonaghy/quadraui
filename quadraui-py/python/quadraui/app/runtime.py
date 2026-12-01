@@ -733,11 +733,23 @@ class App:
 
         if "KeyPressed" in event:
             name = _raw_key_name(event["KeyPressed"]["key"])
-            if self._focused_id is not None and _is_activate_key(name):
-                callback = self._registry.get(self._focused_id, {}).get("on_click")
-                if callback is not None:
-                    callback()
-                    return True
+            if self._focused_id is not None:
+                focused_callbacks = self._registry.get(self._focused_id, {})
+                if _is_activate_key(name):
+                    callback = focused_callbacks.get("on_click")
+                    if callback is not None:
+                        callback()
+                        return True
+                elif name == "Escape":
+                    # `TextField` has no Escape behaviour of its own (an
+                    # unclaimed key bubbles here as a bare `KeyPressed`),
+                    # so a registered `on_cancel` is claimed here, ahead
+                    # of the default quit keys -- see `TextField`'s own
+                    # doc.
+                    callback = focused_callbacks.get("on_cancel")
+                    if callback is not None:
+                        callback()
+                        return True
             return False
 
         # The semantic activation a standalone `button` leaf's own press

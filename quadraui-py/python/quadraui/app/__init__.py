@@ -91,6 +91,7 @@ from .nodes import (
     Checkbox,
     Column,
     Form,
+    Image,
     List,
     Node,
     Password,
@@ -111,6 +112,7 @@ from .nodes import (
     TextAreaField,
     Text,
     TextDisplay,
+    TextField,
     TextInputField,
     ToggleField,
     Toolbar,
@@ -154,4 +156,6 @@ __all__ = [
     "Select",
     "Password",
     "TextArea",
+    "TextField",
+    "Image",
 ]
