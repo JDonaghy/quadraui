@@ -1029,7 +1029,9 @@ impl TreeTableModelState {
             .controller
             .get_or_insert_with(|| TreeTableController::with_id(model.id));
         if adopt_sort {
-            ctl.sort = model.sort.map(|(col, dir)| (col, dir == SortDirection::Ascending));
+            ctl.sort = model
+                .sort
+                .map(|(col, dir)| (col, dir == SortDirection::Ascending));
         }
         if adopt_expanded {
             ctl.expanded = expanded.clone();
@@ -1086,7 +1088,9 @@ impl TreeTableModel {
             None => {
                 let mut c = TreeTableController::with_id(self.id);
                 c.expanded = self.expanded.iter().cloned().collect();
-                c.sort = self.sort.map(|(col, dir)| (col, dir == SortDirection::Ascending));
+                c.sort = self
+                    .sort
+                    .map(|(col, dir)| (col, dir == SortDirection::Ascending));
                 c.vim_keys = self.vim_keys;
                 fresh = c;
                 &fresh
