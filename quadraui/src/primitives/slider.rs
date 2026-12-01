@@ -195,11 +195,13 @@ impl crate::primitive::Primitive for Slider {
                         cells as f32,
                         area.height.min(1.0),
                     )),
+                    ..Default::default()
                 }
             }
             _ => BareFieldLayout {
                 area: rect,
                 track: Some(crate::primitives::form::bare_pixel_slider_track(rect)),
+                ..Default::default()
             },
         }
     }
@@ -363,6 +365,7 @@ mod tests {
         BareFieldLayout {
             area: Rect::new(0.0, 0.0, 20.0, 1.0),
             track: Some(Rect::new(2.0, 0.0, 10.0, 1.0)),
+            ..Default::default()
         }
     }
 
