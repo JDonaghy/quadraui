@@ -227,6 +227,35 @@ def test_watcher_thread_wakes_the_event_loop_on_an_edit(quadraui_harness, tmp_pa
     assert unclaimed == [], "the reload wake must not reach on_event"
 
 
+def test_poll_thread_keeps_reposting_while_a_change_sits_unacknowledged(tmp_path):
+    """A posted wake can be dropped or coalesced away by a backend before the
+    app ever sees it, or a caller's `reload_if_changed()` can simply not run
+    right then. Either way the file's stamp never advances on its own, so the
+    poll thread must keep calling `on_change()` every tick the change is
+    still there -- not just once -- or the watch goes mute for the rest of
+    the session. Acknowledging the change (`watcher.snapshot()`, what a real
+    `reload()` does) is what actually silences it again."""
+    from quadraui.app import hot_reload as _hr
+
+    fixture = _Module(tmp_path, COUNTER_V1)
+    watcher = _hr.ModuleWatcher([fixture.module])
+    calls = []
+    poller = _hr._PollThread(watcher, 0.01, lambda: calls.append(1))
+    try:
+        fixture.write(COUNTER_V2)
+        deadline = time.monotonic() + 5
+        while len(calls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) >= 3, "must keep reposting on every tick, not go silent after the first"
+
+        watcher.snapshot()
+        calls.clear()
+        time.sleep(0.05)
+        assert calls == [], "acknowledging the change must stop the reposting"
+    finally:
+        poller.stop()
+
+
 def test_a_script_run_as_main_is_rejected_with_a_clear_error():
     with pytest.raises(ValueError, match="__main__"):
         App(10, 3, view=lambda: None).enable_hot_reload(sys.modules["__main__"], interval=None)
