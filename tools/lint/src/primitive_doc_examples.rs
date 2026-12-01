@@ -70,6 +70,7 @@ const EXEMPT: &[&str] = &["layout_metrics", "row_stack"];
 const PRIMITIVES: &[(&str, &str)] = &[
     ("activity_bar", "ActivityBar"),
     ("board", "BoardModel"),
+    ("breadcrumbs", "Breadcrumbs"),
     ("button", "Button"),
     ("canvas", "Canvas"),
     ("cell_grid", "CellGrid"),

@@ -157,6 +157,21 @@ class BottomPanelTabDescriptor(TypedDict):
     id: str
     label: NotRequired[Optional[str]]
 
+class Breadcrumbs(TypedDict):
+    """Declarative description of a breadcrumb bar."""
+    crumbs: List[Crumb]
+    focused_index: NotRequired[Optional[int]]  # Index into `Self::crumbs` of the keyboard-focused crumb, for the host to paint the focus ring on — the same app-threaded-back convention `crate::TabChrome::focused_index` uses.
+    has_focus: NotRequired[bool]  # Whether this bar currently holds keyboard focus.
+    id: WidgetId
+    overflow: NotRequired[BreadcrumbsOverflow]  # Which crumbs collapse into the `…` token when the strip doesn't fit.
+    separator: NotRequired[str]  # Themed glyph painted between crumbs, surrounded by one space on each side at paint time.
+
+# Events a `Breadcrumbs` bar's `Interactive::handle` can produce.
+BreadcrumbsEvent = Union[Literal['EditRequested'], _BreadcrumbsEventDict]
+
+# Which crumbs `Breadcrumbs::layout` collapses into the `…` token when the strip doesn't fit `bar_width`. The last crumb is never elided under either variant.
+BreadcrumbsOverflow = Literal['Left', 'Middle']
+
 class Button(TypedDict):
     """Declarative description of a standalone button."""
     disabled: NotRequired[bool]  # When `true`, `Button::handle_key` and `Button::click` both return `None` — same "disabled means inert, not hidden" contract every other primitive's `disabled` flag follows.
@@ -430,6 +445,11 @@ ContextMenuPlacement = Literal['AnchorPoint', 'Below', 'Above']
 
 # How a `FormField`'s control column (the checkbox / input / slider / dropdown etc., as opposed to its label) is sized. Set on `Form::control_width` as the form-wide default, or on `FormField::control_width` to override a single field. Every non-item-based field kind (`Toggle`, `TextInput`, `PasswordInput`, `TextArea`, `ReadOnly`, `Slider`, `ColorPicker`, `Dropdown`, `ComboBox`, `DatePicker`, `Button`) starts its control at the same column, right after the shared label column, in every mode but `ControlWidth::ContentEnd`, which places it against the row's right edge instead.
 ControlWidth = Union[Literal['Fill', 'Content', 'ContentEnd'], _ControlWidthDict]
+
+class Crumb(TypedDict):
+    """One crumb in a `Breadcrumbs` bar."""
+    icon: NotRequired[Optional[Icon]]
+    text: str
 
 class CursorPos(TypedDict):
     """Cursor position within the visible window area (view-line + char column)."""
@@ -950,6 +970,7 @@ LayoutLeafNode = TypedDict(
         "a11y": NotRequired[Optional[LeafA11y]],
         "activity_bar": NotRequired[ActivityBar],
         "board": NotRequired[BoardModel],
+        "breadcrumbs": NotRequired[Breadcrumbs],
         "button": NotRequired[Button],
         "canvas": NotRequired[Canvas],
         "cell_grid": NotRequired[CellGrid],
@@ -1457,6 +1478,7 @@ class RenderFrameDict(TypedDict):
     """A flat render frame: one optional descriptor per widget kind."""
     activity_bar: NotRequired[Optional[ActivityBar]]
     board: NotRequired[Optional[BoardModel]]
+    breadcrumbs: NotRequired[Optional[Breadcrumbs]]
     button: NotRequired[Optional[Button]]
     canvas: NotRequired[Optional[Canvas]]
     cell_grid: NotRequired[Optional[CellGrid]]
@@ -2225,7 +2247,7 @@ Weekday = Literal['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 WidgetId = str
 
 # Every leaf widget kind key a layout-tree leaf node may carry.
-WidgetKind = Literal['activity_bar', 'board', 'button', 'canvas', 'cell_grid', 'chart', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
+WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
 
 class WidgetStateSnapshot(TypedDict):
     """What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps."""
@@ -2269,6 +2291,26 @@ class _BottomPanelEventDict(TypedDict):
     TabActivated: NotRequired[str]  # User switched to a different tab.
     TabClosed: NotRequired[str]  # User clicked the `×` close button on a closable tab.
     Resized: NotRequired[float]  # User dragged the resize grip (forwarded from `ShellEvent::BottomPanelResized`).
+
+class _BreadcrumbsEventCrumbClicked(TypedDict):
+    index: int
+
+class _BreadcrumbsEventCrumbMenuRequested(TypedDict):
+    index: int
+    position: Point
+
+class _BreadcrumbsEventDict(TypedDict):
+    CrumbClicked: NotRequired[_BreadcrumbsEventCrumbClicked]  # A crumb was clicked (or activated via Enter/Space while focused).
+    OverflowClicked: NotRequired[_BreadcrumbsEventOverflowClicked]  # The collapsed `…` token was clicked.
+    CrumbMenuRequested: NotRequired[_BreadcrumbsEventCrumbMenuRequested]  # A right-click landed on a crumb — the host should open an Explorer-style sibling menu for it.
+    FocusMoved: NotRequired[_BreadcrumbsEventFocusMoved]  # Left/Right/Home/End moved the keyboard-focused crumb.
+
+class _BreadcrumbsEventFocusMoved(TypedDict):
+    index: int
+
+class _BreadcrumbsEventOverflowClicked(TypedDict):
+    anchor: Rect
+    hidden: List[int]
 
 class _CanvasEventRegionClicked(TypedDict):
     button: MouseButton
@@ -3439,6 +3481,7 @@ class _UiEventDict(TypedDict):
     TreeTable: NotRequired[Tuple[WidgetId, TreeTableEvent]]  # A `crate::TreeTable` chevron/row/header/column interaction — see `TreeTableEvent`'s own variants, in particular `TreeTableEvent::ToggleExpanded` for the branch-expand chevron click `DataTableEvent` has no counterpart for.
     TreeTableController: NotRequired[Tuple[WidgetId, TreeTableControllerWireEvent]]  # A `TreeTableModel` (wire kind `"tree_table_controller"`) row, chevron or header interaction, naming rows by the app's node ids.
     CellGrid: NotRequired[Tuple[WidgetId, CellGridEvent]]  # A `crate::CellGrid` cell was clicked, moving the cursor to its absolute `(row, col)` — see `CellGridEvent::CursorMoved`.
+    Breadcrumbs: NotRequired[Tuple[WidgetId, BreadcrumbsEvent]]  # A `crate::Breadcrumbs` crumb/overflow/empty-space click or keyboard-focus move — see `BreadcrumbsEvent`'s own variants.
     MultiSectionView: NotRequired[Tuple[WidgetId, MultiSectionViewEvent]]  # A `crate::MultiSectionView` header, divider, scrollbar or aux input was used, or one of its section bodies reported an event — see `crate::MultiSectionViewEvent`.
     Chat: NotRequired[Tuple[WidgetId, ChatEvent]]  # A `crate::Chat` was submitted, cancelled or clicked, or one of its controlled fields changed — see `crate::ChatEvent`.
     Sidebar: NotRequired[Tuple[WidgetId, SidebarAction]]  # A `crate::Sidebar` section, row or form field was used, or one of its controlled fields changed — see `crate::SidebarAction`.

@@ -518,6 +518,9 @@ widget_kinds! {
     "slider" => crate::Slider,
     "select" => crate::Select,
     "markdown" => crate::Markdown,
+    // Ungated like `TabBar`/`Button`: `Breadcrumbs`'s `Primitive`/
+    // `Interactive` impls carry no feature gate.
+    "breadcrumbs" => crate::Breadcrumbs,
     "message_list" => crate::MessageList,
     "password" => crate::PasswordInput,
     "textarea" => crate::TextArea,
@@ -1069,6 +1072,30 @@ mod tests {
         )
         .expect("button decodes");
         assert_eq!(button.id().map(|id| id.as_str()), Some("dialog:ok"));
+    }
+
+    #[test]
+    fn decodes_the_breadcrumbs_kind() {
+        let widget = decode_widget(
+            "breadcrumbs",
+            serde_json::json!({
+                "id": "path:address",
+                "crumbs": [{"text": "Documents"}, {"text": "quadraui"}],
+            }),
+        )
+        .expect("breadcrumbs decodes");
+        assert_eq!(widget.id().map(|id| id.as_str()), Some("path:address"));
+    }
+
+    #[test]
+    fn rejects_a_malformed_breadcrumbs_payload() {
+        // `crumbs` must be an array -- a string value has no sensible
+        // decode and should surface as `KindError::Decode`, not panic.
+        let payload = serde_json::json!({"id": "path:address", "crumbs": "not-an-array"});
+        match decode_widget("breadcrumbs", payload) {
+            Err(KindError::Decode { kind, .. }) => assert_eq!(kind, "breadcrumbs"),
+            other => panic!("expected Err(KindError::Decode), got {}", describe(other)),
+        }
     }
 
     #[test]

@@ -470,6 +470,9 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`BottomPanelConfigDescriptor`](#wire-bottompanelconfigdescriptor)
 - [`BottomPanelEvent`](#wire-bottompanelevent)
 - [`BottomPanelTabDescriptor`](#wire-bottompaneltabdescriptor)
+- [`Breadcrumbs`](#wire-breadcrumbs)
+- [`BreadcrumbsEvent`](#wire-breadcrumbsevent)
+- [`BreadcrumbsOverflow`](#wire-breadcrumbsoverflow)
 - [`Button`](#wire-button)
 - [`ButtonIconPosition`](#wire-buttoniconposition)
 - [`ButtonMask`](#wire-buttonmask)
@@ -511,6 +514,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ContextMenuOverlayDescriptor`](#wire-contextmenuoverlaydescriptor)
 - [`ContextMenuPlacement`](#wire-contextmenuplacement)
 - [`ControlWidth`](#wire-controlwidth)
+- [`Crumb`](#wire-crumb)
 - [`CursorPos`](#wire-cursorpos)
 - [`CursorShape`](#wire-cursorshape)
 - [`DataRow`](#wire-datarow)
@@ -746,6 +750,11 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_AuxHitDict`](#wire-_auxhitdict)
 - [`_BoardActionDict`](#wire-_boardactiondict)
 - [`_BottomPanelEventDict`](#wire-_bottompaneleventdict)
+- [`_BreadcrumbsEventCrumbClicked`](#wire-_breadcrumbseventcrumbclicked)
+- [`_BreadcrumbsEventCrumbMenuRequested`](#wire-_breadcrumbseventcrumbmenurequested)
+- [`_BreadcrumbsEventDict`](#wire-_breadcrumbseventdict)
+- [`_BreadcrumbsEventFocusMoved`](#wire-_breadcrumbseventfocusmoved)
+- [`_BreadcrumbsEventOverflowClicked`](#wire-_breadcrumbseventoverflowclicked)
 - [`_CanvasEventRegionClicked`](#wire-_canvaseventregionclicked)
 - [`_CanvasEventRegionDoubleClicked`](#wire-_canvaseventregiondoubleclicked)
 - [`_CanvasEventRegionHovered`](#wire-_canvaseventregionhovered)
@@ -1292,6 +1301,34 @@ One tab of `run_shell`'s tabbed bottom panel.
 | `id` | `string` | yes |  |
 | `label` | `string \| null` | no |  |
 
+<a id="wire-breadcrumbs"></a>
+#### `Breadcrumbs`
+
+Declarative description of a breadcrumb bar.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `crumbs` | `Crumb[]` | yes |  |
+| `focused_index` | `number \| null` | no | Index into `Self::crumbs` of the keyboard-focused crumb, for the host to paint the focus ring on — the same app-threaded-back convention `crate::TabChrome::focused_index` uses. |
+| `has_focus` | `boolean` | no | Whether this bar currently holds keyboard focus. |
+| `id` | `WidgetId` | yes |  |
+| `overflow` | `BreadcrumbsOverflow` | no | Which crumbs collapse into the `…` token when the strip doesn't fit. |
+| `separator` | `string` | no | Themed glyph painted between crumbs, surrounded by one space on each side at paint time. |
+
+<a id="wire-breadcrumbsevent"></a>
+#### `BreadcrumbsEvent`
+
+Events a `Breadcrumbs` bar's `Interactive::handle` can produce.
+
+Alias for `"EditRequested" | _BreadcrumbsEventDict`.
+
+<a id="wire-breadcrumbsoverflow"></a>
+#### `BreadcrumbsOverflow`
+
+Which crumbs `Breadcrumbs::layout` collapses into the `…` token when the strip doesn't fit `bar_width`. The last crumb is never elided under either variant.
+
+Alias for `"Left" | "Middle"`.
+
 <a id="wire-button"></a>
 #### `Button`
 
@@ -1763,6 +1800,16 @@ Alias for `"AnchorPoint" | "Below" | "Above"`.
 How a `FormField`'s control column (the checkbox / input / slider / dropdown etc., as opposed to its label) is sized. Set on `Form::control_width` as the form-wide default, or on `FormField::control_width` to override a single field. Every non-item-based field kind (`Toggle`, `TextInput`, `PasswordInput`, `TextArea`, `ReadOnly`, `Slider`, `ColorPicker`, `Dropdown`, `ComboBox`, `DatePicker`, `Button`) starts its control at the same column, right after the shared label column, in every mode but `ControlWidth::ContentEnd`, which places it against the row's right edge instead.
 
 Alias for `("Fill" | "Content" | "ContentEnd") | _ControlWidthDict`.
+
+<a id="wire-crumb"></a>
+#### `Crumb`
+
+One crumb in a `Breadcrumbs` bar.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `icon` | `Icon \| null` | no |  |
+| `text` | `string` | yes |  |
 
 <a id="wire-cursorpos"></a>
 #### `CursorPos`
@@ -2624,6 +2671,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `a11y` | `LeafA11y \| null` | no |  |
 | `activity_bar` | `ActivityBar` | no |  |
 | `board` | `BoardModel` | no |  |
+| `breadcrumbs` | `Breadcrumbs` | no |  |
 | `button` | `Button` | no |  |
 | `canvas` | `Canvas` | no |  |
 | `cell_grid` | `CellGrid` | no |  |
@@ -3392,6 +3440,7 @@ A flat render frame: one optional descriptor per widget kind.
 | --- | --- | --- | --- |
 | `activity_bar` | `ActivityBar \| null` | no |  |
 | `board` | `BoardModel \| null` | no |  |
+| `breadcrumbs` | `Breadcrumbs \| null` | no |  |
 | `button` | `Button \| null` | no |  |
 | `canvas` | `Canvas \| null` | no |  |
 | `cell_grid` | `CellGrid \| null` | no |  |
@@ -4618,7 +4667,7 @@ Alias for `string`.
 
 Every leaf widget kind key a layout-tree leaf node may carry.
 
-Alias for `"activity_bar" | "board" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
+Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
 
 <a id="wire-widgetstatesnapshot"></a>
 #### `WidgetStateSnapshot`
@@ -4706,6 +4755,48 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `TabActivated` | `string` | User switched to a different tab. |
 | `TabClosed` | `string` | User clicked the `×` close button on a closable tab. |
 | `Resized` | `number` | User dragged the resize grip (forwarded from `ShellEvent::BottomPanelResized`). |
+
+<a id="wire-_breadcrumbseventcrumbclicked"></a>
+#### `_BreadcrumbsEventCrumbClicked`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+
+<a id="wire-_breadcrumbseventcrumbmenurequested"></a>
+#### `_BreadcrumbsEventCrumbMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
+<a id="wire-_breadcrumbseventdict"></a>
+#### `_BreadcrumbsEventDict`
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `CrumbClicked` | `_BreadcrumbsEventCrumbClicked` | A crumb was clicked (or activated via Enter/Space while focused). |
+| `OverflowClicked` | `_BreadcrumbsEventOverflowClicked` | The collapsed `…` token was clicked. |
+| `CrumbMenuRequested` | `_BreadcrumbsEventCrumbMenuRequested` | A right-click landed on a crumb — the host should open an Explorer-style sibling menu for it. |
+| `FocusMoved` | `_BreadcrumbsEventFocusMoved` | Left/Right/Home/End moved the keyboard-focused crumb. |
+
+<a id="wire-_breadcrumbseventfocusmoved"></a>
+#### `_BreadcrumbsEventFocusMoved`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+
+<a id="wire-_breadcrumbseventoverflowclicked"></a>
+#### `_BreadcrumbsEventOverflowClicked`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `anchor` | `Rect` | yes |  |
+| `hidden` | `number[]` | yes |  |
 
 <a id="wire-_canvaseventregionclicked"></a>
 #### `_CanvasEventRegionClicked`
@@ -6950,6 +7041,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `TreeTable` | `[WidgetId, TreeTableEvent]` | A `crate::TreeTable` chevron/row/header/column interaction — see `TreeTableEvent`'s own variants, in particular `TreeTableEvent::ToggleExpanded` for the branch-expand chevron click `DataTableEvent` has no counterpart for. |
 | `TreeTableController` | `[WidgetId, TreeTableControllerWireEvent]` | A `TreeTableModel` (wire kind `"tree_table_controller"`) row, chevron or header interaction, naming rows by the app's node ids. |
 | `CellGrid` | `[WidgetId, CellGridEvent]` | A `crate::CellGrid` cell was clicked, moving the cursor to its absolute `(row, col)` — see `CellGridEvent::CursorMoved`. |
+| `Breadcrumbs` | `[WidgetId, BreadcrumbsEvent]` | A `crate::Breadcrumbs` crumb/overflow/empty-space click or keyboard-focus move — see `BreadcrumbsEvent`'s own variants. |
 | `MultiSectionView` | `[WidgetId, MultiSectionViewEvent]` | A `crate::MultiSectionView` header, divider, scrollbar or aux input was used, or one of its section bodies reported an event — see `crate::MultiSectionViewEvent`. |
 | `Chat` | `[WidgetId, ChatEvent]` | A `crate::Chat` was submitted, cancelled or clicked, or one of its controlled fields changed — see `crate::ChatEvent`. |
 | `Sidebar` | `[WidgetId, SidebarAction]` | A `crate::Sidebar` section, row or form field was used, or one of its controlled fields changed — see `crate::SidebarAction`. |

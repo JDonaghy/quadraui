@@ -426,7 +426,7 @@ Pick the backends you ship; `terminal` is independent of them.
 
 ## What's in the box
 
-**59 primitive modules**, one each under `quadraui/src/primitives/`.
+**60 primitive modules**, one each under `quadraui/src/primitives/`.
 Each is a widget: a declarative description that implements `Primitive`
 and `Interactive`, painted on every backend by that one implementation.
 The exceptions are the two shared-math modules `layout_metrics` and
