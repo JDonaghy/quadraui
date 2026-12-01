@@ -95,6 +95,27 @@ pub(crate) fn step_for_key(selected: usize, len: usize, key: &Key) -> Option<usi
     (next != selected).then_some(next)
 }
 
+/// The option a wheel notch over the open option list moves a choice at
+/// `selected` among `len` options to, clamped (never wrapping). `None`
+/// for a sub-row gesture, an empty list, or a move already at that end.
+///
+/// Neither [`Select`] nor a `Form`'s `Dropdown` row keeps a highlighted
+/// row separate from the committed selection (see [`FieldKind::Dropdown`]'s
+/// doc), so there is no independent "scroll the view without choosing"
+/// state to scroll instead — the wheel moves the same selection Up/Down
+/// already does, which is also what keeps options past
+/// [`super::form::MAX_DROPDOWN_OPTION_ROWS`] reachable with the mouse.
+/// Shared by [`Select`] and a `Form`'s `Dropdown` row.
+pub(crate) fn wheel_step(selected: usize, len: usize, dy: f32) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let delta = crate::primitives::scrollbar::wheel_row_delta(dy, 1.0);
+    if delta == 0 {
+        return None;
+    }
+    let next = (selected as isize + delta).clamp(0, last as isize) as usize;
+    (next != selected).then_some(next)
+}
+
 /// What a [`Select`]'s [`crate::interactive::Interactive::handle`]
 /// resolves one gesture to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,7 +254,9 @@ impl crate::interactive::Interactive for Select {
     /// focus. Enter and Space stay the app's, since there is no open step
     /// for them to perform. A press on [`Self::popups`]'s open list
     /// ([`RoutedEvent::PopupEvent`]) commits that row directly, the same
-    /// way Up/Down already commits; dismissing it
+    /// way Up/Down already commits; a wheel notch over it moves the
+    /// choice the same way Up/Down does, so an option past the popup's
+    /// visible window is still reachable with the mouse; dismissing it
     /// ([`RoutedEvent::PopupDismissed`]) has nothing to roll back, so it
     /// is just swallowed.
     fn handle(
@@ -285,6 +308,12 @@ impl crate::interactive::Interactive for Select {
                         Handled::Ignored => Handled::Consumed,
                         other => other,
                     },
+                    RoutedEvent::Wheel { dy, .. } => {
+                        match self.choose(wheel_step(self.selected_idx, self.options.len(), *dy)) {
+                            Handled::Ignored => Handled::Consumed,
+                            other => other,
+                        }
+                    }
                     _ => Handled::Consumed,
                 }
             }
@@ -478,5 +507,56 @@ mod tests {
         // The already-selected row's own press is a no-op, same as every
         // other `choose` path.
         assert_eq!(handle(row_click(0)), Handled::Consumed);
+    }
+
+    /// A wheel notch over the open list moves the choice the same way
+    /// Up/Down already does, clamped at either end — the mouse-only path
+    /// to an option past the popup's visible window.
+    #[test]
+    fn a_wheel_notch_over_the_popup_moves_the_choice_and_clamps() {
+        use crate::interactive::EventCx;
+
+        let (id, mut select) = focused_three();
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 80.0, 1.0),
+            track: None,
+            cells: false,
+            row_height: 20.0,
+        };
+        let wheel = |dy: f32| RoutedEvent::PopupEvent {
+            popup: crate::primitives::form::DROPDOWN_OPTIONS,
+            event: Box::new(RoutedEvent::Wheel {
+                dx: 0.0,
+                dy,
+                local: crate::event::Point::new(0.0, 0.0),
+                mods: Default::default(),
+            }),
+        };
+        let handle = |select: &Select, event: RoutedEvent| -> Handled<SelectAction> {
+            crate::compose::widget_host::with_cx(
+                id,
+                crate::primitive::Units::Pixels,
+                |cx: &mut EventCx| select.handle(&mut (), &event, &layout, cx),
+            )
+            .0
+        };
+
+        assert_eq!(
+            handle(&select, wheel(-1.0)),
+            Handled::Event(SelectAction::Changed(1))
+        );
+        select.selected_idx = 1;
+        assert_eq!(
+            handle(&select, wheel(-1.0)),
+            Handled::Event(SelectAction::Changed(2))
+        );
+        select.selected_idx = 2;
+        // Already at the last option: scrolling further the same way is
+        // a no-op, same as Down at the end.
+        assert_eq!(handle(&select, wheel(-1.0)), Handled::Consumed);
+        assert_eq!(
+            handle(&select, wheel(1.0)),
+            Handled::Event(SelectAction::Changed(1))
+        );
     }
 }

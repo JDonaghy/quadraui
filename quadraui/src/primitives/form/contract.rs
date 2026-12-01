@@ -1289,31 +1289,43 @@ fn handle_dropdown_key(form: &Form, key: &Key) -> Option<Handled<FormEvent>> {
     }))
 }
 
-/// `field`'s [`FieldKind::Dropdown`] answer to a press resolved against
-/// its open option-list popup ([`Form::popups`]): the row the press
-/// landed on's index, carried in [`RoutedEvent::Pointer`]'s `sub` by
-/// [`DropdownOptionsPopup::sub_regions`][super::DropdownOptionsPopup],
-/// committed exactly as an Up/Down key already does. `None` for
-/// anything else (a disabled field, a field no longer a `Dropdown`, a
-/// non-pick event over the popup) falls back to swallowing the event.
+/// `field`'s [`FieldKind::Dropdown`] answer to a press or a wheel notch
+/// resolved against its open option-list popup ([`Form::popups`]): a
+/// press commits the row it landed on, carried in
+/// [`RoutedEvent::Pointer`]'s `sub` by
+/// [`DropdownOptionsPopup::sub_regions`][super::DropdownOptionsPopup]; a
+/// wheel notch moves the selection the same way Up/Down already does
+/// ([`crate::primitives::select::wheel_step`]), so an option past the
+/// popup's visible window is still reachable with the mouse. Both commit
+/// exactly as an Up/Down key already does. `None` for anything else (a
+/// disabled field, a field no longer a `Dropdown`, a non-pick/wheel event
+/// over the popup, a wheel notch too small to move) falls back to
+/// swallowing the event.
 fn dropdown_row_pick(field: &super::FormField, event: &RoutedEvent) -> Option<Handled<FormEvent>> {
     if field.disabled {
         return None;
     }
-    let FieldKind::Dropdown { .. } = &field.kind else {
-        return None;
-    };
-    let RoutedEvent::Pointer {
-        kind: PointerKind::Down(MouseButton::Left),
-        sub: Some(SubTarget(idx)),
-        ..
-    } = event
+    let FieldKind::Dropdown {
+        options,
+        selected_idx,
+    } = &field.kind
     else {
         return None;
     };
+    let idx = match event {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: Some(SubTarget(idx)),
+            ..
+        } => *idx as usize,
+        RoutedEvent::Wheel { dy, .. } => {
+            crate::primitives::select::wheel_step(*selected_idx, options.len(), *dy)?
+        }
+        _ => return None,
+    };
     Some(Handled::Event(FormEvent::DropdownChanged {
         id: field.id,
-        selected_idx: *idx as usize,
+        selected_idx: idx,
     }))
 }
 
@@ -2337,19 +2349,20 @@ impl Form {
                 Handled::Consumed
             }
             RoutedEvent::Key(key) => self.handle_routed_key(state, key, rows, cx),
-            // A press on the focused `Dropdown` field's open-option-list
-            // popup ([`Self::popups`]) commits that row, exactly as
-            // Up/Down already does — there's still no separate open/
-            // confirm step (see `FieldKind::Dropdown`'s doc), this is
-            // just a second way to reach the same commit.
+            // A press, or a wheel notch, on the focused `Dropdown`
+            // field's open-option-list popup ([`Self::popups`]) commits
+            // a row exactly as Up/Down already does — there's still no
+            // separate open/confirm step (see `FieldKind::Dropdown`'s
+            // doc), this is just a second way to reach the same commit.
             RoutedEvent::PopupEvent { popup, event } if *popup == DROPDOWN_OPTIONS => self
                 .focused_field
                 .and_then(|id| self.fields.iter().find(|f| f.id == id))
                 .and_then(|field| dropdown_row_pick(field, event))
                 .unwrap_or(Handled::Consumed),
-            // An outside press or Escape just closes the list — there's
-            // nothing to roll back to, since a row pick (like Up/Down)
-            // already committed on contact.
+            // An outside press closes the list — Escape is left unclaimed
+            // ([`dropdown_options_popup`]'s doc) so it reaches the app
+            // instead. Either way there's nothing to roll back to, since
+            // a row pick (like Up/Down) already committed on contact.
             RoutedEvent::PopupDismissed { popup, .. } if *popup == DROPDOWN_OPTIONS => {
                 Handled::Consumed
             }
