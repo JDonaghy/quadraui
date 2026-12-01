@@ -125,7 +125,11 @@ impl crate::primitive::Primitive for TextArea {
             crate::primitive::Units::Cells => crate::primitive::cell_grid_rect(rect),
             _ => rect,
         };
-        BareFieldLayout { area, track: None }
+        BareFieldLayout {
+            area,
+            track: None,
+            ..Default::default()
+        }
     }
 
     fn paint(
@@ -209,6 +213,7 @@ mod tests {
         let layout = BareFieldLayout {
             area: Rect::new(0.0, 0.0, 12.0, 3.0),
             track: None,
+            ..Default::default()
         };
         crate::compose::widget_host::with_cx(area.id, crate::primitive::Units::Cells, |cx| {
             area.handle(state, &event, &layout, cx)

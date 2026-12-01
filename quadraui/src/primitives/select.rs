@@ -132,11 +132,22 @@ impl crate::primitive::Primitive for Select {
     }
 
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> BareFieldLayout {
-        let area = match ctx.units() {
-            crate::primitive::Units::Cells => crate::primitive::cell_grid_rect(rect),
-            _ => rect,
+        let cells = matches!(ctx.units(), crate::primitive::Units::Cells);
+        let area = if cells {
+            crate::primitive::cell_grid_rect(rect)
+        } else {
+            rect
         };
-        BareFieldLayout { area, track: None }
+        BareFieldLayout {
+            area,
+            track: None,
+            cells,
+            row_height: if ctx.line_height > 0.0 {
+                ctx.line_height
+            } else {
+                1.0
+            },
+        }
     }
 
     fn paint(
@@ -181,6 +192,31 @@ impl crate::interactive::Interactive for Select {
         crate::interactive::FocusSpec::Stop
     }
 
+    const OPENS_POPUPS: bool = true;
+
+    /// The full option list, below the control, while [`Select::focused`]
+    /// — on a pixel backend only (see [`BareFieldLayout::cells`]'s doc; on
+    /// a cell grid `cell_paint::draw_field_dropdown` already paints the
+    /// same list past this layout's own one-row `area`).
+    fn popups(&self, _state: &(), layout: &BareFieldLayout) -> Vec<crate::popup::Popup> {
+        if layout.cells || self.disabled || !self.focused || self.options.is_empty() {
+            return Vec::new();
+        }
+        let options: Vec<StyledText> = self
+            .options
+            .iter()
+            .map(|o| StyledText::plain(o.clone()))
+            .collect();
+        let anchor = Rect::new(0.0, 0.0, layout.area.width, layout.area.height);
+        vec![crate::primitives::form::dropdown_options_popup(
+            dropdown_popup_id(self.id),
+            &options,
+            self.selected_idx,
+            anchor,
+            layout.row_height,
+        )]
+    }
+
     fn a11y_actions(&self, _state: &()) -> Vec<crate::a11y::A11yAction> {
         if self.disabled {
             Vec::new()
@@ -195,7 +231,11 @@ impl crate::interactive::Interactive for Select {
     /// Up/Down move and commit the choice; a left press (or the
     /// assistive-technology click) advances to the next option and takes
     /// focus. Enter and Space stay the app's, since there is no open step
-    /// for them to perform.
+    /// for them to perform. A press on [`Self::popups`]'s open list
+    /// ([`RoutedEvent::PopupEvent`]) commits that row directly, the same
+    /// way Up/Down already commits; dismissing it
+    /// ([`RoutedEvent::PopupDismissed`]) has nothing to roll back, so it
+    /// is just swallowed.
     fn handle(
         &self,
         _state: &mut (),
@@ -233,9 +273,36 @@ impl crate::interactive::Interactive for Select {
                 cx.request_focus(None);
                 Handled::Consumed
             }
+            RoutedEvent::PopupEvent { popup, event }
+                if *popup == crate::primitives::form::DROPDOWN_OPTIONS =>
+            {
+                match event.as_ref() {
+                    RoutedEvent::Pointer {
+                        kind: PointerKind::Down(crate::MouseButton::Left),
+                        sub: Some(crate::interactive::SubTarget(idx)),
+                        ..
+                    } => match self.choose(Some(*idx as usize)) {
+                        Handled::Ignored => Handled::Consumed,
+                        other => other,
+                    },
+                    _ => Handled::Consumed,
+                }
+            }
+            RoutedEvent::PopupDismissed { popup, .. }
+                if *popup == crate::primitives::form::DROPDOWN_OPTIONS =>
+            {
+                Handled::Consumed
+            }
             _ => Handled::Ignored,
         }
     }
+}
+
+/// The id [`Select::popups`] gives its open-option-list content —
+/// distinct from `id` itself so an a11y tree built from both never
+/// collides two nodes under one key.
+fn dropdown_popup_id(id: WidgetId) -> WidgetId {
+    WidgetId::new(format!("{}__dropdown-options", id.as_str()))
 }
 
 #[cfg(test)]
@@ -255,6 +322,7 @@ mod tests {
         let layout = BareFieldLayout {
             area: Rect::new(0.0, 0.0, 10.0, 1.0),
             track: None,
+            ..Default::default()
         };
         crate::compose::widget_host::with_cx(select.id, crate::primitive::Units::Cells, |cx| {
             select.handle(&mut (), &event, &layout, cx)
@@ -332,5 +400,83 @@ mod tests {
                 }
             )]
         );
+    }
+
+    fn focused_three() -> (WidgetId, Select) {
+        let id = WidgetId::new("env");
+        let mut select = Select::new(id, vec!["local".into(), "staging".into(), "prod".into()]);
+        select.focused = true;
+        (id, select)
+    }
+
+    fn popups_at(select: &Select, ctx: &crate::primitive::LayoutCtx) -> Vec<crate::popup::Popup> {
+        use crate::interactive::Interactive;
+        let layout =
+            crate::primitive::Primitive::layout(select, ctx, Rect::new(0.0, 0.0, 80.0, 1.0));
+        Interactive::popups(select, &(), &layout)
+    }
+
+    /// A focused select opens its option-list popup, sized to its three
+    /// choices at the layout's own row pitch — on a pixel backend only;
+    /// unfocused, disabled or on a cell grid, there is nothing to open.
+    #[test]
+    fn a_focused_select_opens_its_option_list_on_pixel_but_not_on_cells() {
+        let (_, select) = focused_three();
+        let pixel_ctx = crate::primitive::LayoutCtx::new(20.0, 10.0, false);
+        let popups = popups_at(&select, &pixel_ctx);
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].size.height, 3.0 * 20.0);
+
+        let cell_ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, false);
+        assert!(popups_at(&select, &cell_ctx).is_empty());
+
+        let mut unfocused = select.clone();
+        unfocused.focused = false;
+        assert!(popups_at(&unfocused, &pixel_ctx).is_empty());
+    }
+
+    /// A press on the open list's 2nd or 3rd row jumps straight to it —
+    /// the same commit a left press on the control would reach only by
+    /// cycling through every option in between.
+    #[test]
+    fn a_press_on_the_second_or_third_row_commits_it() {
+        use crate::interactive::{EventCx, PointerKind, SubTarget};
+
+        let (id, select) = focused_three();
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 80.0, 1.0),
+            track: None,
+            cells: false,
+            row_height: 20.0,
+        };
+        let row_click = |idx: u64| RoutedEvent::PopupEvent {
+            popup: crate::primitives::form::DROPDOWN_OPTIONS,
+            event: Box::new(RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                sub: Some(SubTarget(idx)),
+                local: crate::event::Point::new(0.0, 0.0),
+                mods: Default::default(),
+            }),
+        };
+        let handle = |event: RoutedEvent| -> Handled<SelectAction> {
+            crate::compose::widget_host::with_cx(
+                id,
+                crate::primitive::Units::Pixels,
+                |cx: &mut EventCx| select.handle(&mut (), &event, &layout, cx),
+            )
+            .0
+        };
+
+        assert_eq!(
+            handle(row_click(1)),
+            Handled::Event(SelectAction::Changed(1))
+        );
+        assert_eq!(
+            handle(row_click(2)),
+            Handled::Event(SelectAction::Changed(2))
+        );
+        // The already-selected row's own press is a no-op, same as every
+        // other `choose` path.
+        assert_eq!(handle(row_click(0)), Handled::Consumed);
     }
 }

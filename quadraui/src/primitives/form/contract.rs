@@ -312,6 +312,7 @@ use crate::event::{Key, MouseButton, NamedKey, Point, Rect};
 use crate::interactive::{
     EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
 };
+use crate::popup::Popup;
 use crate::primitive::{LayoutCtx, PaintState, Primitive, Size};
 use crate::primitives::combo_box::ComboBoxEvent;
 use crate::primitives::date_picker::DatePickerEvent;
@@ -321,8 +322,8 @@ use crate::types::{Modifiers, WidgetId};
 use crate::Handled;
 
 use super::{
-    focusable_items, FieldKind, Form, FormEvent, FormHit, FormLayout, LabelPosition,
-    VisibleFormField,
+    dropdown_options_popup, focusable_items, FieldKind, Form, FormEvent, FormHit, FormLayout,
+    LabelPosition, VisibleFormField, DROPDOWN_OPTIONS,
 };
 
 /// [`Primitive::Layout`] for [`Form`]: the resolved [`FormLayout`] plus
@@ -345,6 +346,17 @@ pub struct FormPrimitiveLayout {
     /// Empty on a cell grid, where the cell painter draws the toolbar
     /// row itself.
     pub toolbars: Vec<(usize, crate::primitives::toolbar::ToolbarPrimitiveLayout)>,
+    /// Whether this was resolved against [`crate::primitive::Units::Cells`].
+    /// [`Form::popups`] only opens its focused `Dropdown` field's
+    /// pixel-backend option-list popup when this is `false` — on a cell
+    /// grid, [`FieldKind::Dropdown`]'s open list is already painted in
+    /// place by growing the field's own row
+    /// (`super::cell_layout`/`super::cell_paint`), so a floating copy
+    /// would double it.
+    pub(crate) cells: bool,
+    /// Row pitch a focused `Dropdown` field's open-option-list popup
+    /// sizes itself to; `0.0` on a cell grid, which never reads it.
+    pub(crate) row_height: f32,
 }
 
 impl FormPrimitiveLayout {
@@ -438,6 +450,8 @@ impl Form {
                     area: rect,
                     layout: super::cell_layout::tui_form_layout(self, cell_area(rect)),
                     toolbars: Vec::new(),
+                    cells: true,
+                    row_height: 0.0,
                 };
             }
         }
@@ -467,6 +481,8 @@ impl Form {
             area: rect,
             layout,
             toolbars,
+            cells: false,
+            row_height: row_h,
         }
     }
 }
@@ -1270,6 +1286,34 @@ fn handle_dropdown_key(form: &Form, key: &Key) -> Option<Handled<FormEvent>> {
     Some(Handled::Event(FormEvent::DropdownChanged {
         id: focused_id,
         selected_idx: new_idx,
+    }))
+}
+
+/// `field`'s [`FieldKind::Dropdown`] answer to a press resolved against
+/// its open option-list popup ([`Form::popups`]): the row the press
+/// landed on's index, carried in [`RoutedEvent::Pointer`]'s `sub` by
+/// [`DropdownOptionsPopup::sub_regions`][super::DropdownOptionsPopup],
+/// committed exactly as an Up/Down key already does. `None` for
+/// anything else (a disabled field, a field no longer a `Dropdown`, a
+/// non-pick event over the popup) falls back to swallowing the event.
+fn dropdown_row_pick(field: &super::FormField, event: &RoutedEvent) -> Option<Handled<FormEvent>> {
+    if field.disabled {
+        return None;
+    }
+    let FieldKind::Dropdown { .. } = &field.kind else {
+        return None;
+    };
+    let RoutedEvent::Pointer {
+        kind: PointerKind::Down(MouseButton::Left),
+        sub: Some(SubTarget(idx)),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(Handled::Event(FormEvent::DropdownChanged {
+        id: field.id,
+        selected_idx: *idx as usize,
     }))
 }
 
@@ -2134,6 +2178,49 @@ impl Interactive for Form {
         crate::interactive::FocusIndicator::Own
     }
 
+    const OPENS_POPUPS: bool = true;
+
+    /// The focused field's open option list, while it is a non-empty
+    /// [`FieldKind::Dropdown`] — on a pixel backend only. On a cell
+    /// grid ([`FormPrimitiveLayout::cells`]) the field's own row has
+    /// already grown to show every option in place
+    /// (`super::cell_layout`'s doc, "A focused `Dropdown` grows..."),
+    /// so a floating popup here would paint it twice.
+    fn popups(&self, _state: &FormState, layout: &FormPrimitiveLayout) -> Vec<Popup> {
+        if layout.cells {
+            return Vec::new();
+        }
+        let Some(id) = self.focused_field else {
+            return Vec::new();
+        };
+        let Some(field) = self.fields.iter().find(|f| f.id == id) else {
+            return Vec::new();
+        };
+        if field.disabled {
+            return Vec::new();
+        }
+        let FieldKind::Dropdown {
+            options,
+            selected_idx,
+        } = &field.kind
+        else {
+            return Vec::new();
+        };
+        if options.is_empty() {
+            return Vec::new();
+        }
+        let Some(vf) = layout.visible_field(&id) else {
+            return Vec::new();
+        };
+        vec![dropdown_options_popup(
+            id,
+            options,
+            *selected_idx,
+            vf.bounds,
+            layout.row_height,
+        )]
+    }
+
     /// Routes every event to the one behaviour implementation above:
     /// a press through [`click_field`], a drag through
     /// [`slider_drag_to`], a wheel notch through
@@ -2250,6 +2337,22 @@ impl Form {
                 Handled::Consumed
             }
             RoutedEvent::Key(key) => self.handle_routed_key(state, key, rows, cx),
+            // A press on the focused `Dropdown` field's open-option-list
+            // popup ([`Self::popups`]) commits that row, exactly as
+            // Up/Down already does — there's still no separate open/
+            // confirm step (see `FieldKind::Dropdown`'s doc), this is
+            // just a second way to reach the same commit.
+            RoutedEvent::PopupEvent { popup, event } if *popup == DROPDOWN_OPTIONS => self
+                .focused_field
+                .and_then(|id| self.fields.iter().find(|f| f.id == id))
+                .and_then(|field| dropdown_row_pick(field, event))
+                .unwrap_or(Handled::Consumed),
+            // An outside press or Escape just closes the list — there's
+            // nothing to roll back to, since a row pick (like Up/Down)
+            // already committed on contact.
+            RoutedEvent::PopupDismissed { popup, .. } if *popup == DROPDOWN_OPTIONS => {
+                Handled::Consumed
+            }
             // A lone space delivered as text rather than as a key still
             // activates a focused item row or plain `Toggle` — the one
             // text character with activation semantics. Any other text,
