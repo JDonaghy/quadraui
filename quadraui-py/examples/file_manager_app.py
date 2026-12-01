@@ -55,7 +55,7 @@ from typing import TYPE_CHECKING, Dict, Tuple
 
 from quadraui.app import (
     App,
-    Column,
+    Column as VStack,
     Node as AppNode,
     SidebarPanel,
     Split,
@@ -184,9 +184,13 @@ def tree_node(node: Node, by_id: Dict[str, Node], name_filter: str = "") -> "Tre
 
     `name_filter`, lower-cased, hides a subfolder whose own name doesn't
     contain it -- the live filter the `fm:filter` `TextField` above the
-    tree pane drives through `FileManager._on_filter_change`. It never
-    hides `node` itself, only its children, so filtering the root's own
-    subfolders can't make the tree pane empty outright."""
+    tree pane drives through `FileManager._on_filter_change`. It applies
+    at every depth (each recursive call passes it on), so a non-matching
+    folder hides its whole subtree, matching descendants included, and an
+    expanded matching folder still hides any of its own children that
+    don't match. It never hides `node` itself, only its children, so
+    filtering the root's own subfolders can't make the tree pane empty
+    outright."""
     by_id[_node_id(node)] = node
     payload: "TreeTableControllerNode" = {
         "id": _node_id(node),
@@ -512,7 +516,7 @@ class FileManager:
             on_cancel=self._on_filter_cancel,
             size="content",
         )
-        tree_pane = Column(filter_field, tree)
+        tree_pane = VStack(filter_field, tree)
         body = Split(tree_pane, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
         chrome = SidebarPanel(body, id="fm:chrome", toolbar=TOOLBAR)
         h = max(self.height, 2)
