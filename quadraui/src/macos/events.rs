@@ -131,6 +131,49 @@ pub fn ns_mouse_moved(x: f64, y: f64, buttons: ButtonMask) -> UiEvent {
     crate::event::mouse_moved(x as f32, y as f32, buttons)
 }
 
+/// Coalesces a burst of `mouseMoved:`/`mouseDragged:` positions into the
+/// single latest one, so a caller fed many moves between two paints
+/// dispatches exactly once instead of once per move.
+///
+/// AppKit's run loop sends every queued `mouseMoved:`/`mouseDragged:`
+/// through the responder chain as soon as it is dequeued, well before the
+/// next `drawRect:` — a fast mouse or trackpad can queue several per
+/// frame. Running the full event-dispatch pipeline (hit-test,
+/// `app.handle`) for each one does work the very next move in the same
+/// batch immediately discards, while competing with AppKit's own chance
+/// to reach `drawRect:` for the CPU — the user-visible symptom is a hover
+/// highlight that trails behind the pointer instead of tracking it.
+///
+/// [`Self::note`] just overwrites the pending position; [`Self::take_pending`]
+/// hands back the latest one exactly once (`None` once drained), so a
+/// caller that notes N moves and flushes once ends up dispatching a
+/// single [`UiEvent::MouseMoved`] carrying the final position. Two call
+/// sites share this one type rather than each re-deriving the same
+/// "overwrite, then drain once" logic: the live responder
+/// (`super::run::QuadraView::flush_pending_mouse_move`, flushed from
+/// `drawRect:` right before painting) and the headless test driver
+/// (`super::testing::MacDriver::flush_pending_mouse_move`).
+#[derive(Debug, Default)]
+pub(crate) struct MouseMoveCoalescer {
+    pending: Option<(f64, f64, ButtonMask)>,
+}
+
+impl MouseMoveCoalescer {
+    /// Record a move, discarding whatever position was pending before it.
+    pub(crate) fn note(&mut self, x: f64, y: f64, buttons: ButtonMask) {
+        self.pending = Some((x, y, buttons));
+    }
+
+    /// Hand back the latest noted move as a [`UiEvent::MouseMoved`],
+    /// clearing it. `None` when nothing is pending — a flush with no
+    /// move noted since the last one is a no-op for the caller.
+    pub(crate) fn take_pending(&mut self) -> Option<UiEvent> {
+        self.pending
+            .take()
+            .map(|(x, y, buttons)| ns_mouse_moved(x, y, buttons))
+    }
+}
+
 /// Build a [`UiEvent::Scroll`] from `scrollWheel:` deltas. Negates
 /// `dy` so the result follows quadraui's "positive y = up" convention.
 pub fn ns_scroll(dx: f64, dy: f64, x: f64, y: f64) -> UiEvent {
@@ -989,5 +1032,59 @@ mod tests {
             }
             other => panic!("expected UiEvent::FilesDropped, got {other:?}"),
         }
+    }
+
+    // ── MouseMoveCoalescer ───────────────────────────────────────────
+
+    #[test]
+    fn coalescer_starts_with_nothing_pending() {
+        let mut coalescer = MouseMoveCoalescer::default();
+        assert!(coalescer.take_pending().is_none());
+    }
+
+    #[test]
+    fn coalescer_drains_once_then_reports_empty() {
+        let mut coalescer = MouseMoveCoalescer::default();
+        coalescer.note(10.0, 20.0, ButtonMask::default());
+
+        let drained = coalescer.take_pending();
+        assert_eq!(
+            drained,
+            Some(ns_mouse_moved(10.0, 20.0, ButtonMask::default()))
+        );
+        assert!(
+            coalescer.take_pending().is_none(),
+            "a second flush with nothing newly noted must be a no-op"
+        );
+    }
+
+    /// A burst of N notes between two flushes collapses to exactly the
+    /// last one — the whole point of coalescing.
+    #[test]
+    fn coalescer_collapses_a_burst_to_the_latest_position() {
+        let mut coalescer = MouseMoveCoalescer::default();
+        for i in 0..100 {
+            coalescer.note(i as f64, (i * 2) as f64, ButtonMask::default());
+        }
+        let drained = coalescer.take_pending();
+        assert_eq!(
+            drained,
+            Some(ns_mouse_moved(99.0, 198.0, ButtonMask::default())),
+            "only the final noted position should survive the burst"
+        );
+    }
+
+    #[test]
+    fn coalescer_preserves_the_held_button_mask() {
+        let mut coalescer = MouseMoveCoalescer::default();
+        let buttons = ButtonMask {
+            left: true,
+            ..ButtonMask::default()
+        };
+        coalescer.note(1.0, 2.0, buttons);
+        assert_eq!(
+            coalescer.take_pending(),
+            Some(ns_mouse_moved(1.0, 2.0, buttons))
+        );
     }
 }
