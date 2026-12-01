@@ -150,8 +150,10 @@ fn right_clicking_a_crumb_emits_crumb_menu_requested() {
 }
 
 /// Focus, Left/Left, Enter activates the crumb two to the left of the
-/// last — the bar is wide enough here that every crumb fits, so the
-/// scenario is purely about keyboard navigation, not overflow.
+/// last. The bar is too narrow for all 8 crumbs (`a`-`d` collapse into
+/// `…`), but keyboard navigation moves by index regardless of what's
+/// painted, so the scenario still only exercises Left/Right/Enter, not
+/// overflow.
 #[test]
 fn focus_left_left_enter_activates_two_crumbs_left_of_the_last() {
     let area = Rect::new(1.0, 1.0, 17.0, 1.0);

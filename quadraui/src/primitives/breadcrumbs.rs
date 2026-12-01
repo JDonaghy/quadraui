@@ -102,10 +102,10 @@ pub struct Breadcrumbs {
 }
 
 fn default_separator() -> String {
-    ELLIPSIS_SEP.to_string()
+    DEFAULT_SEPARATOR.to_string()
 }
 
-const ELLIPSIS_SEP: &str = "›";
+const DEFAULT_SEPARATOR: &str = "›";
 
 impl Default for Breadcrumbs {
     fn default() -> Self {
@@ -418,129 +418,136 @@ impl Breadcrumbs {
             };
         }
 
+        // Everything fits without collapsing anything — render the full
+        // strip plain, under either overflow style. Checking this first
+        // (rather than letting `Middle` unconditionally reserve room for
+        // `…`) means a strip that just barely fits never collapses a
+        // crumb for no reason.
+        let total_w = sep_w * last_idx as f32 + (0..=last_idx).map(crumb_w).sum::<f32>();
+        if total_w <= bar_width {
+            let (tokens, hit_regions, cursor_x) =
+                build_plain_tokens(last_idx, sep_w, bar_height, crumb_w);
+            let empty_space = if cursor_x < bar_width {
+                let r = Rect::new(cursor_x, 0.0, bar_width - cursor_x, bar_height);
+                Some(r)
+            } else {
+                None
+            };
+            let mut hit_regions = hit_regions;
+            if let Some(r) = empty_space {
+                hit_regions.push((r, BreadcrumbsHit::Empty));
+            }
+            return BreadcrumbsLayout {
+                bar_width,
+                bar_height,
+                tokens,
+                hidden: Vec::new(),
+                empty_space,
+                hit_regions,
+            };
+        }
+
         let (tokens, hidden, mut hit_regions, cursor_x) = match self.overflow {
             BreadcrumbsOverflow::Left => {
-                let mut keep_from = last_idx;
-                let mut used = last_w;
-                while keep_from > 0 {
-                    let candidate = keep_from - 1;
-                    let add = sep_w + crumb_w(candidate);
-                    if used + add <= bar_width {
-                        used += add;
-                        keep_from = candidate;
-                    } else {
-                        break;
-                    }
-                }
-                if keep_from > 0 {
-                    while keep_from < last_idx && used + sep_w + ellipsis_w > bar_width {
-                        used -= sep_w + crumb_w(keep_from);
-                        keep_from += 1;
-                    }
-                }
+                let (keep_from, show_overflow) =
+                    left_anchor_fit(bar_width, last_idx, crumb_w, sep_w, ellipsis_w);
+                build_right_anchored_tokens(
+                    keep_from,
+                    show_overflow,
+                    last_idx,
+                    sep_w,
+                    ellipsis_w,
+                    bar_height,
+                    crumb_w,
+                )
+            }
+            BreadcrumbsOverflow::Middle => {
+                let w0 = crumb_w(0);
+                let minimal_middle = w0 + 2.0 * sep_w + ellipsis_w + last_w;
+                if last_idx >= 2 && minimal_middle <= bar_width {
+                    let mut tokens = Vec::new();
+                    let mut hit_regions = Vec::new();
+                    let mut cursor_x = 0.0f32;
 
-                let mut tokens = Vec::new();
-                let mut hit_regions = Vec::new();
-                let mut cursor_x = 0.0f32;
-                let hidden: Vec<usize> = (0..keep_from).collect();
-                if !hidden.is_empty() {
-                    let bounds = Rect::new(cursor_x, 0.0, ellipsis_w, bar_height);
+                    let bounds0 = Rect::new(cursor_x, 0.0, w0, bar_height);
+                    cursor_x += w0;
                     tokens.push(VisibleToken {
-                        token: BreadcrumbsSubPart::Overflow,
-                        bounds,
+                        token: BreadcrumbsSubPart::Crumb(0),
+                        bounds: bounds0,
                         separator_bounds: None,
                         display_text: None,
                     });
-                    hit_regions.push((bounds, BreadcrumbsHit::Overflow));
-                    cursor_x += ellipsis_w;
-                }
-                for idx in keep_from..=last_idx {
-                    let separator_bounds = if idx == keep_from && hidden.is_empty() {
-                        None
-                    } else {
-                        let r = Rect::new(cursor_x, 0.0, sep_w, bar_height);
-                        cursor_x += sep_w;
-                        Some(r)
-                    };
-                    let w = crumb_w(idx);
-                    let bounds = Rect::new(cursor_x, 0.0, w, bar_height);
-                    cursor_x += w;
-                    tokens.push(VisibleToken {
-                        token: BreadcrumbsSubPart::Crumb(idx),
-                        bounds,
-                        separator_bounds,
-                        display_text: None,
-                    });
-                    hit_regions.push((bounds, BreadcrumbsHit::Crumb(idx)));
-                }
-                (tokens, hidden, hit_regions, cursor_x)
-            }
-            BreadcrumbsOverflow::Middle => {
-                let mut tokens = Vec::new();
-                let mut hit_regions = Vec::new();
-                let mut cursor_x = 0.0f32;
+                    hit_regions.push((bounds0, BreadcrumbsHit::Crumb(0)));
 
-                let w0 = crumb_w(0);
-                let bounds0 = Rect::new(cursor_x, 0.0, w0, bar_height);
-                cursor_x += w0;
-                tokens.push(VisibleToken {
-                    token: BreadcrumbsSubPart::Crumb(0),
-                    bounds: bounds0,
-                    separator_bounds: None,
-                    display_text: None,
-                });
-                hit_regions.push((bounds0, BreadcrumbsHit::Crumb(0)));
-
-                let reserved = w0 + sep_w + ellipsis_w + sep_w + last_w;
-                let mut budget = (bar_width - reserved).max(0.0);
-                let mut right_from = last_idx;
-                while right_from > 1 {
-                    let candidate = right_from - 1;
-                    let cost = sep_w + crumb_w(candidate);
-                    if cost <= budget {
-                        budget -= cost;
-                        right_from = candidate;
-                    } else {
-                        break;
+                    let reserved = w0 + sep_w + ellipsis_w + sep_w + last_w;
+                    let mut budget = (bar_width - reserved).max(0.0);
+                    let mut right_from = last_idx;
+                    while right_from > 1 {
+                        let candidate = right_from - 1;
+                        let cost = sep_w + crumb_w(candidate);
+                        if cost <= budget {
+                            budget -= cost;
+                            right_from = candidate;
+                        } else {
+                            break;
+                        }
                     }
-                }
 
-                let hidden: Vec<usize> = if right_from > 1 {
-                    (1..right_from).collect()
+                    let hidden: Vec<usize> = if right_from > 1 {
+                        (1..right_from).collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !hidden.is_empty() {
+                        let sep = Rect::new(cursor_x, 0.0, sep_w, bar_height);
+                        cursor_x += sep_w;
+                        let bounds = Rect::new(cursor_x, 0.0, ellipsis_w, bar_height);
+                        cursor_x += ellipsis_w;
+                        tokens.push(VisibleToken {
+                            token: BreadcrumbsSubPart::Overflow,
+                            bounds,
+                            separator_bounds: Some(sep),
+                            display_text: None,
+                        });
+                        hit_regions.push((bounds, BreadcrumbsHit::Overflow));
+                    }
+
+                    let start = if hidden.is_empty() { 1 } else { right_from };
+                    for idx in start..=last_idx {
+                        let sep = Rect::new(cursor_x, 0.0, sep_w, bar_height);
+                        cursor_x += sep_w;
+                        let w = crumb_w(idx);
+                        let bounds = Rect::new(cursor_x, 0.0, w, bar_height);
+                        cursor_x += w;
+                        tokens.push(VisibleToken {
+                            token: BreadcrumbsSubPart::Crumb(idx),
+                            bounds,
+                            separator_bounds: Some(sep),
+                            display_text: None,
+                        });
+                        hit_regions.push((bounds, BreadcrumbsHit::Crumb(idx)));
+                    }
+                    (tokens, hidden, hit_regions, cursor_x)
                 } else {
-                    Vec::new()
-                };
-
-                if !hidden.is_empty() {
-                    let sep = Rect::new(cursor_x, 0.0, sep_w, bar_height);
-                    cursor_x += sep_w;
-                    let bounds = Rect::new(cursor_x, 0.0, ellipsis_w, bar_height);
-                    cursor_x += ellipsis_w;
-                    tokens.push(VisibleToken {
-                        token: BreadcrumbsSubPart::Overflow,
-                        bounds,
-                        separator_bounds: Some(sep),
-                        display_text: None,
-                    });
-                    hit_regions.push((bounds, BreadcrumbsHit::Overflow));
+                    // Even the minimal "first › … › last" skeleton
+                    // doesn't fit (or there's no middle crumb to collapse
+                    // at all, e.g. exactly 2 crumbs) — crumb 0 loses its
+                    // anchor and degrades into an ordinary hideable
+                    // leading crumb, i.e. this collapses to `Left`'s own
+                    // algorithm over the full strip.
+                    let (keep_from, show_overflow) =
+                        left_anchor_fit(bar_width, last_idx, crumb_w, sep_w, ellipsis_w);
+                    build_right_anchored_tokens(
+                        keep_from,
+                        show_overflow,
+                        last_idx,
+                        sep_w,
+                        ellipsis_w,
+                        bar_height,
+                        crumb_w,
+                    )
                 }
-
-                let start = if hidden.is_empty() { 1 } else { right_from };
-                for idx in start..=last_idx {
-                    let sep = Rect::new(cursor_x, 0.0, sep_w, bar_height);
-                    cursor_x += sep_w;
-                    let w = crumb_w(idx);
-                    let bounds = Rect::new(cursor_x, 0.0, w, bar_height);
-                    cursor_x += w;
-                    tokens.push(VisibleToken {
-                        token: BreadcrumbsSubPart::Crumb(idx),
-                        bounds,
-                        separator_bounds: Some(sep),
-                        display_text: None,
-                    });
-                    hit_regions.push((bounds, BreadcrumbsHit::Crumb(idx)));
-                }
-                (tokens, hidden, hit_regions, cursor_x)
             }
         };
 
@@ -596,6 +603,151 @@ impl Breadcrumbs {
             }
         }
     }
+}
+
+/// Lay out every crumb `0..=last_idx` plain, with no collapsing and no
+/// `…` token — the shape [`Breadcrumbs::layout`] returns once it has
+/// confirmed the whole strip fits `bar_width` as is. Returns the tokens,
+/// their hit regions, and the cursor position after the last one.
+fn build_plain_tokens<F: Fn(usize) -> f32>(
+    last_idx: usize,
+    sep_w: f32,
+    bar_height: f32,
+    crumb_w: F,
+) -> (Vec<VisibleToken>, Vec<(Rect, BreadcrumbsHit)>, f32) {
+    let mut tokens = Vec::new();
+    let mut hit_regions = Vec::new();
+    let mut cursor_x = 0.0f32;
+    for idx in 0..=last_idx {
+        let separator_bounds = if idx == 0 {
+            None
+        } else {
+            let r = Rect::new(cursor_x, 0.0, sep_w, bar_height);
+            cursor_x += sep_w;
+            Some(r)
+        };
+        let w = crumb_w(idx);
+        let bounds = Rect::new(cursor_x, 0.0, w, bar_height);
+        cursor_x += w;
+        tokens.push(VisibleToken {
+            token: BreadcrumbsSubPart::Crumb(idx),
+            bounds,
+            separator_bounds,
+            display_text: None,
+        });
+        hit_regions.push((bounds, BreadcrumbsHit::Crumb(idx)));
+    }
+    (tokens, hit_regions, cursor_x)
+}
+
+/// Compute the right-anchored overflow split [`BreadcrumbsOverflow::Left`]
+/// collapses to, and which [`BreadcrumbsOverflow::Middle`] degrades to
+/// once its own two-anchor skeleton can't fit `bar_width` either: crumbs
+/// `0..keep_from` collapse (or vanish outright), crumbs
+/// `keep_from..=last_idx` are kept verbatim.
+///
+/// Returns `(keep_from, show_overflow)`. `show_overflow` is `false` only
+/// when `keep_from == last_idx` and even "`…` › last" doesn't fit
+/// alongside the last crumb — the last crumb is never elided, so the
+/// `…` token is dropped instead, with no on-screen trace of the crumbs
+/// it would have named.
+fn left_anchor_fit<F: Fn(usize) -> f32>(
+    bar_width: f32,
+    last_idx: usize,
+    crumb_w: F,
+    sep_w: f32,
+    ellipsis_w: f32,
+) -> (usize, bool) {
+    let last_w = crumb_w(last_idx);
+    let mut keep_from = last_idx;
+    let mut used = last_w;
+    while keep_from > 0 {
+        let candidate = keep_from - 1;
+        let add = sep_w + crumb_w(candidate);
+        if used + add <= bar_width {
+            used += add;
+            keep_from = candidate;
+        } else {
+            break;
+        }
+    }
+
+    let mut show_overflow = keep_from > 0;
+    if show_overflow {
+        while keep_from < last_idx && used + sep_w + ellipsis_w > bar_width {
+            used -= sep_w + crumb_w(keep_from);
+            keep_from += 1;
+        }
+        if used + sep_w + ellipsis_w > bar_width {
+            // Only the last crumb remains and there still isn't room
+            // for "`…` › last" alongside it — drop the `…` token rather
+            // than lose the last crumb, which `last_w <= bar_width`
+            // (checked by `Breadcrumbs::layout`'s caller) guarantees fits
+            // on its own.
+            show_overflow = false;
+        }
+    }
+    (keep_from, show_overflow)
+}
+
+/// The tokens, hidden-index list, hit regions and final cursor position
+/// [`build_right_anchored_tokens`] resolves — the same four values
+/// [`Breadcrumbs::layout`]'s overflow match arms each produce.
+type OverflowLayout = (
+    Vec<VisibleToken>,
+    Vec<usize>,
+    Vec<(Rect, BreadcrumbsHit)>,
+    f32,
+);
+
+/// Build the tokens, hit regions and hidden-index list [`left_anchor_fit`]
+/// resolved to: an optional `…` token for `0..keep_from` when
+/// `show_overflow` is set, followed by crumbs `keep_from..=last_idx`
+/// verbatim.
+fn build_right_anchored_tokens<F: Fn(usize) -> f32>(
+    keep_from: usize,
+    show_overflow: bool,
+    last_idx: usize,
+    sep_w: f32,
+    ellipsis_w: f32,
+    bar_height: f32,
+    crumb_w: F,
+) -> OverflowLayout {
+    let mut tokens = Vec::new();
+    let mut hit_regions = Vec::new();
+    let mut cursor_x = 0.0f32;
+    let hidden: Vec<usize> = (0..keep_from).collect();
+    if show_overflow {
+        let bounds = Rect::new(cursor_x, 0.0, ellipsis_w, bar_height);
+        tokens.push(VisibleToken {
+            token: BreadcrumbsSubPart::Overflow,
+            bounds,
+            separator_bounds: None,
+            display_text: None,
+        });
+        hit_regions.push((bounds, BreadcrumbsHit::Overflow));
+        cursor_x += ellipsis_w;
+    }
+    for idx in keep_from..=last_idx {
+        let separator_bounds = if idx == keep_from && !show_overflow {
+            None
+        } else {
+            let r = Rect::new(cursor_x, 0.0, sep_w, bar_height);
+            cursor_x += sep_w;
+            Some(r)
+        };
+        let w = crumb_w(idx);
+        let bounds = Rect::new(cursor_x, 0.0, w, bar_height);
+        cursor_x += w;
+        tokens.push(VisibleToken {
+            token: BreadcrumbsSubPart::Crumb(idx),
+            bounds,
+            separator_bounds,
+            display_text: None,
+        });
+        hit_regions.push((bounds, BreadcrumbsHit::Crumb(idx)));
+    }
+    (tokens, hidden, hit_regions, cursor_x)
 }
 
 /// Events a [`Breadcrumbs`] bar's [`Interactive::handle`] can produce.
@@ -692,6 +844,28 @@ fn translate(area: Rect, local: Rect) -> Rect {
         local.width,
         local.height,
     )
+}
+
+/// Intersect `rect` (already in `area`-relative absolute space) with
+/// `area` itself, or `None` when they don't overlap at all.
+///
+/// [`Breadcrumbs::layout`] never resolves a token past `bar_width`, so
+/// this is a defensive clamp rather than something normal layouts rely
+/// on: [`crate::CellSurface`] has no clip-region concept of its own, so
+/// without this a token whose rect (through a future bug, or float
+/// rounding at the very edge) strayed past `area`'s right edge would
+/// paint straight over whatever widget the host placed next to this bar.
+#[cfg(feature = "tui")]
+fn clip_to_area(area: Rect, rect: Rect) -> Option<Rect> {
+    let x0 = rect.x.max(area.x);
+    let y0 = rect.y.max(area.y);
+    let x1 = (rect.x + rect.width).min(area.x + area.width);
+    let y1 = (rect.y + rect.height).min(area.y + area.height);
+    if x1 > x0 && y1 > y0 {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
 }
 
 /// [`crate::primitive::Primitive::Layout`] for [`Breadcrumbs`] — the
@@ -852,17 +1026,16 @@ impl crate::primitive::Primitive for Breadcrumbs {
         let pointer = BreadcrumbsPointer::from_env(self, env);
         let sep_text = self.sep_display();
         for token in &layout.layout.tokens {
-            let bounds = translate(area, token.bounds);
+            let Some(bounds) = clip_to_area(area, translate(area, token.bounds)) else {
+                continue;
+            };
             if bounds.width <= 0.0 {
                 continue;
             }
             if let Some(sep) = token.separator_bounds {
-                draw_text_row(
-                    cells,
-                    translate(area, sep),
-                    &sep_text,
-                    solid_style(theme.muted_fg, bg),
-                );
+                if let Some(sep) = clip_to_area(area, translate(area, sep)) {
+                    draw_text_row(cells, sep, &sep_text, solid_style(theme.muted_fg, bg));
+                }
             }
             let hovered = pointer.hovered == Some(token.token);
             let pressed = pointer.pressed == Some(token.token);
@@ -1099,6 +1272,84 @@ mod tests {
         assert!(layout.hidden.iter().all(|&i| i > 0 && i < 7));
     }
 
+    /// A one-cell-per-char measurer — the shape most of the "does this
+    /// actually fit" regression tests below reason about explicitly,
+    /// unlike [`measure_text`]'s scaled-up acceptance-scenario numbers.
+    fn char_cells(s: &str) -> f32 {
+        s.chars().count() as f32
+    }
+
+    #[test]
+    fn middle_overflow_with_a_wide_first_crumb_never_pushes_the_last_crumb_off_the_bar() {
+        // Crumb 0 alone (24 cells) is already wider than the 15-cell
+        // bar, so the two-anchor `Middle` skeleton ("first › … › last")
+        // can never fit either — it must degrade to `Left`'s own
+        // collapse instead of blindly placing crumb 0 at full width and
+        // leaving `src` laid out past the bar's right edge.
+        let b = bar(&["a-long-first-folder-name", "x", "src"])
+            .with_overflow(BreadcrumbsOverflow::Middle);
+        let layout = b.layout(15.0, 1.0, no_icon, char_cells);
+
+        let last = layout.tokens.last().expect("at least one token");
+        assert_eq!(
+            last.token,
+            BreadcrumbsSubPart::Crumb(2),
+            "`src` is never elided"
+        );
+        assert!(last.bounds.x + last.bounds.width <= 15.0 + f32::EPSILON);
+        assert!(layout.hidden.contains(&0), "the wide first crumb collapses");
+    }
+
+    #[test]
+    fn middle_overflow_with_exactly_two_crumbs_degrades_to_left() {
+        // `Middle`'s anchor-both-ends algorithm needs a middle crumb to
+        // collapse; with only 2 crumbs there is none, so this must
+        // behave exactly like `Left` rather than laying the pair out
+        // unconditionally and overflowing the bar.
+        let b = bar(&["aaaaaaaaaa", "b"]).with_overflow(BreadcrumbsOverflow::Middle);
+
+        // Wide enough for `… › b` (1 + 3 + 1 == 5) but not for both
+        // crumbs together.
+        let layout = b.layout(5.0, 1.0, no_icon, char_cells);
+        assert_eq!(layout.hidden, vec![0]);
+        let rendered: Vec<BreadcrumbsSubPart> = layout.tokens.iter().map(|t| t.token).collect();
+        assert_eq!(
+            rendered,
+            vec![BreadcrumbsSubPart::Overflow, BreadcrumbsSubPart::Crumb(1)]
+        );
+
+        // Too narrow even for `… › b` — the `…` token itself must be
+        // the one dropped, not `b`.
+        let layout = b.layout(3.0, 1.0, no_icon, char_cells);
+        assert_eq!(layout.tokens.len(), 1);
+        assert_eq!(layout.tokens[0].token, BreadcrumbsSubPart::Crumb(1));
+        assert_eq!(layout.hidden, vec![0]);
+    }
+
+    #[test]
+    fn left_overflow_drops_the_ellipsis_when_it_cannot_fit_beside_the_last_crumb() {
+        // The last crumb (4 cells) fits the 7-cell bar on its own, but
+        // "`…` › last" needs 8 (1 + 3 + 4) — one more than the bar has.
+        // The last crumb must still be the only thing shown; the `…`
+        // marker is dropped rather than clipping or hiding `last`.
+        let b = bar(&["firstfirstfirstfirst", "last"]);
+        let layout = b.layout(7.0, 1.0, no_icon, char_cells);
+
+        assert_eq!(layout.tokens.len(), 1);
+        let token = &layout.tokens[0];
+        assert_eq!(token.token, BreadcrumbsSubPart::Crumb(1));
+        assert!(
+            token.display_text.is_none(),
+            "`last` is shown whole, not truncated"
+        );
+        assert_eq!(token.separator_bounds, None);
+        assert_eq!(layout.hidden, vec![0]);
+        assert!(!layout
+            .tokens
+            .iter()
+            .any(|t| t.token == BreadcrumbsSubPart::Overflow));
+    }
+
     #[test]
     fn a_single_crumb_wider_than_the_bar_is_end_truncated_not_dropped() {
         let b = bar(&["a-very-long-folder-name-indeed"]);
@@ -1285,8 +1536,9 @@ mod tests {
         fn clicking_a_crumb_emits_crumb_clicked() {
             let b = bar(&["a", "b", "c", "d", "e", "f", "g", "h"]);
             let layout = layout_for(&b, 30.0);
-            // `g` is the fourth visible token's text column -- locate it
-            // via the resolved layout rather than a hardcoded coordinate.
+            // All 8 crumbs fit in 30 cells, so `g` is simply the
+            // seventh of eight visible tokens -- locate it via the
+            // resolved layout rather than a hardcoded coordinate.
             let g = layout
                 .layout
                 .tokens
@@ -1406,6 +1658,35 @@ mod tests {
                 "an empty bar is all empty space, so a click still requests edit"
             );
             assert_eq!(Interactive::focus(&b), crate::interactive::FocusSpec::None);
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    mod clip_to_area_tests {
+        use super::*;
+
+        #[test]
+        fn a_rect_fully_inside_area_is_unchanged() {
+            let area = Rect::new(10.0, 5.0, 20.0, 3.0);
+            let rect = Rect::new(12.0, 5.0, 4.0, 1.0);
+            assert_eq!(clip_to_area(area, rect), Some(rect));
+        }
+
+        #[test]
+        fn a_rect_straying_past_the_right_edge_is_narrowed() {
+            let area = Rect::new(0.0, 0.0, 10.0, 1.0);
+            let rect = Rect::new(8.0, 0.0, 10.0, 1.0);
+            assert_eq!(
+                clip_to_area(area, rect),
+                Some(Rect::new(8.0, 0.0, 2.0, 1.0))
+            );
+        }
+
+        #[test]
+        fn a_rect_entirely_past_the_right_edge_is_dropped() {
+            let area = Rect::new(0.0, 0.0, 10.0, 1.0);
+            let rect = Rect::new(12.0, 0.0, 4.0, 1.0);
+            assert_eq!(clip_to_area(area, rect), None);
         }
     }
 }
