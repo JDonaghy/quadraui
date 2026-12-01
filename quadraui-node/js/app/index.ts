@@ -132,6 +132,7 @@ export type {
   TabsOptions,
   TreeOptions,
   TableOptions,
+  TableSort,
   ListOptions,
   CellGridOptions,
   CellGridCell,

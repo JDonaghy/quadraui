@@ -231,6 +231,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "RowActivated": ("on_activate", lambda p: (p["idx"],)),
         "RowSelected": ("on_select", lambda p: (p["idx"],)),
         "HeaderClicked": ("on_header_click", lambda p: (p["col"],)),
+        "ColumnResized": ("on_column_resized", lambda p: (p["col"], p["width"])),
         "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
         "RowClicked": ("on_click", lambda p: (p["idx"], p["button"])),
@@ -751,6 +752,16 @@ class App:
 
         if "MessageDialogResolved" in event:
             return self._dispatch_message_dialog_resolved(event)
+
+        # A windowed widget asking for another slice of its rows: a
+        # top-level event keyed by the payload's own widget id.
+        if "RowsRequested" in event:
+            payload = event["RowsRequested"]
+            callback = self._registry.get(payload.get("id"), {}).get("on_rows_requested")
+            if callback is not None:
+                callback(payload["start"], payload["count"])
+                return True
+            return False
 
         for container, variants in _CONTAINER_EVENT_MAP.items():
             if container not in event:

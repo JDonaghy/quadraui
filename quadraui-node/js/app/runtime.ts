@@ -296,6 +296,7 @@ const CONTAINER_EVENT_MAP: Record<
     RowActivated: ["on_activate", (p) => [p.idx]],
     RowSelected: ["on_select", (p) => [p.idx]],
     HeaderClicked: ["on_header_click", (p) => [p.col]],
+    ColumnResized: ["on_column_resized", (p) => [p.col, p.width]],
     SelectionSet: ["on_selection", (p) => [p.indices]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
     RowClicked: ["on_click", (p) => [p.idx, p.button]],
@@ -947,6 +948,18 @@ export class App {
 
     if ("MessageDialogResolved" in obj) {
       return this._dispatchMessageDialogResolved(obj);
+    }
+
+    // A windowed widget asking for another slice of its rows: a top-level
+    // event keyed by the payload's own widget id.
+    if ("RowsRequested" in obj) {
+      const payload = obj.RowsRequested as { id: string; start: number; count: number };
+      const callback = this._registry[payload.id]?.on_rows_requested;
+      if (callback !== undefined) {
+        callback(payload.start, payload.count);
+        return true;
+      }
+      return false;
     }
 
     for (const [container, variants] of Object.entries(CONTAINER_EVENT_MAP)) {

@@ -16,6 +16,10 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+### Added
+
+- The `Table` app-layer node takes every `DataTable` field: `selected`, `sort` (`[col, ascending]`, exported as `TableSort`), `hasFocus`, `striped`, `bordered`, `columnOverrides`, `footer` and `window` (an `ItemsWindow`), plus `onSort(col, ascending)`, `onColumnResized(col, width)` and `onRowsRequested(start, count)` (`RowsRequested`) callbacks (#3087).
+
 ## [0.13.1] - 2026-11-30
 
 ### Fixed
