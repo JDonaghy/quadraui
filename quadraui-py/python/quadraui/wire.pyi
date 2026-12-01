@@ -864,6 +864,13 @@ class IconGrid(TypedDict):
     selected_idx: NotRequired[int]
     tile_size: NotRequired[Optional[Tuple[float, float]]]  # Optional caller-supplied tile size hint, in the layout caller's native units (cells on TUI, pixels on GUI — same convention as `crate::primitives::list::ListItemMeasure::height`).
 
+class IconGridEvent(TypedDict):
+    """Events an `IconGrid` emits back to the app. Not produced by `IconGrid::layout` itself — the grid's `Interactive` impl resolves them from routed input via `IconGridLayout::hit_test` / `icon_grid_move_selection` and they reach the app as `crate::UiEvent::IconGrid`, the same convention every other row-family primitive's `*Event` enum follows."""
+    SelectionChanged: NotRequired[_IconGridEventSelectionChanged]  # Keyboard/mouse moved selection to a different tile.
+    ItemActivated: NotRequired[_IconGridEventItemActivated]  # Enter (keyboard) or double-click (mouse) activated a tile.
+    ContextMenuRequested: NotRequired[_IconGridEventContextMenuRequested]  # The user asked for tile `idx`'s context menu — a right-click on it, or the Menu key / Shift+F10 on the selected tile.
+    SelectionSet: NotRequired[_IconGridEventSelectionSet]  # The full selection, as a de-duplicated, sorted set of indices.
+
 class IconGridItem(TypedDict):
     """One tile in an `IconGrid`."""
     decoration: NotRequired[Decoration]
@@ -2873,6 +2880,19 @@ class _Icon2(TypedDict):
     fallback: str
     glyph: str
 
+class _IconGridEventContextMenuRequested(TypedDict):
+    idx: int
+    position: Point
+
+class _IconGridEventItemActivated(TypedDict):
+    idx: int
+
+class _IconGridEventSelectionChanged(TypedDict):
+    idx: int
+
+class _IconGridEventSelectionSet(TypedDict):
+    indices: List[int]
+
 class _KeyBindingDict(TypedDict):
     Literal: str  # App-specific binding.
 
@@ -3478,6 +3498,7 @@ class _UiEventDict(TypedDict):
     TextDisplay: NotRequired[Tuple[WidgetId, TextDisplayEvent]]
     Chart: NotRequired[Tuple[WidgetId, ChartEvent]]
     DataTable: NotRequired[Tuple[WidgetId, DataTableEvent]]
+    IconGrid: NotRequired[Tuple[WidgetId, IconGridEvent]]  # An `crate::IconGrid` tile was selected, activated, or asked for its context menu — see `IconGridEvent`'s own variants.
     TreeTable: NotRequired[Tuple[WidgetId, TreeTableEvent]]  # A `crate::TreeTable` chevron/row/header/column interaction — see `TreeTableEvent`'s own variants, in particular `TreeTableEvent::ToggleExpanded` for the branch-expand chevron click `DataTableEvent` has no counterpart for.
     TreeTableController: NotRequired[Tuple[WidgetId, TreeTableControllerWireEvent]]  # A `TreeTableModel` (wire kind `"tree_table_controller"`) row, chevron or header interaction, naming rows by the app's node ids.
     CellGrid: NotRequired[Tuple[WidgetId, CellGridEvent]]  # A `crate::CellGrid` cell was clicked, moving the cursor to its absolute `(row, col)` — see `CellGridEvent::CursorMoved`.
