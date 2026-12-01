@@ -2155,13 +2155,16 @@ class TreeTableControllerDescriptor(TypedDict):
     """A hierarchical tree table as a contract widget — the wire kind `"tree_table_controller"`."""
     bordered: NotRequired[bool]
     columns: NotRequired[List[Column]]
+    expanded: NotRequired[List[str]]  # Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     folders_first: NotRequired[bool]  # Sort branches before leaves at every level when a header click sorts.
     has_focus: NotRequired[bool]
     id: WidgetId
     nodes: NotRequired[List[TreeTableControllerNode]]
     selected_id: NotRequired[Optional[str]]
     show_scrollbar: NotRequired[bool]
+    sort: NotRequired[Optional[Tuple[int, SortDirection]]]  # The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it.
     sort_override: NotRequired[bool]  # `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself.
+    vim_keys: NotRequired[bool]  # `j`/`k` navigate alongside the arrow keys.
 
 class TreeTableControllerNode(TypedDict):
     """One node in `TreeTableController`'s hierarchical model: an app-level row, not yet flattened into a `TreeTableNode`/`DataRow` pair."""

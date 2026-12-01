@@ -29,6 +29,7 @@ import type {
   EditorStyledSpan,
   FormSpacing,
   Icon,
+  ItemsWindow,
   LabelAlign,
   LabelPosition,
   LayoutScrollPayload,
@@ -42,6 +43,7 @@ import type {
   ScrollAxis,
   SectionSize,
   SelectionMode,
+  SortDirection,
   StatusBarSegment,
   StyledText,
   TabBarSegment as TabBarSegmentDescriptor,
@@ -50,6 +52,7 @@ import type {
   Toolbar as ToolbarDescriptor,
   TreeRow as TreeRowDescriptor,
   TreeStyle,
+  TreeTableControllerNode as TreeTableControllerNodeDescriptor,
   ValidationState,
   WidgetId,
 } from "../wire";
@@ -497,17 +500,60 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
   return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
 }
 
+/**
+ * A {@link Table}'s sorted column: `[col, ascending]`, or the wire
+ * `[col, "Ascending" | "Descending"]` pair.
+ */
+export type TableSort = [number, boolean] | [number, SortDirection];
+
 export interface TableOptions extends LayoutOptions {
   id?: string;
+  /** The cursor row (`selected_idx`). */
+  selected?: number;
+  /** The sorted column; paints the header's direction marker. */
+  sort?: TableSort;
+  hasFocus?: boolean;
+  /** Tint every other body row. */
+  striped?: boolean;
+  /** Reserve a 1-cell/pixel frame margin around the table. */
+  bordered?: boolean;
+  /** Per-column width overrides, usually `onColumnResized`'s widths. */
+  columnOverrides?: (number | null)[];
+  /** A pinned summary row laid out against the body's columns. */
+  footer?: DataRowDescriptor;
+  /** `rows` is the loaded slice `start..` of `total` real rows. */
+  window?: ItemsWindow;
   selectionMode?: SelectionMode;
   /** The multi-selection to paint -- usually `onSelection`'s last set. */
   selectedIndices?: number[];
   onActivate?: (idx: number) => void;
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
+  onSort?: (col: number, ascending: boolean) => void;
+  onColumnResized?: (col: number, width: number) => void;
+  onRowsRequested?: (start: number, count: number) => void;
   onSelection?: (indices: number[]) => void;
   onContextMenu?: (idx: number, position: Point) => void;
   onClick?: (idx: number, button: MouseButton) => void;
+}
+
+function sortWire(sort: TableSort | undefined): [number, SortDirection] | null {
+  if (sort === undefined) return null;
+  const [col, direction] = sort;
+  if (typeof direction === "boolean") return [col, direction ? "Ascending" : "Descending"];
+  if (direction !== "Ascending" && direction !== "Descending") {
+    throw new Error(`sort direction must be a boolean, "Ascending" or "Descending", not ${String(direction)}`);
+  }
+  return [col, direction];
+}
+
+/**
+ * The direction a click on header `col` asks for: a click on the column
+ * already sorted ascending flips it to descending; any other click sorts
+ * ascending.
+ */
+function nextSortAscending(sort: [number, SortDirection] | null, col: number): boolean {
+  return !(sort !== null && sort[0] === col && sort[1] === "Ascending");
 }
 
 /**
@@ -515,6 +561,14 @@ export interface TableOptions extends LayoutOptions {
  * or `RowActivated` (a mouse double-click and an Enter-to-activate both
  * mean "open this row"); `onSelect` on `RowSelected`; `onHeaderClick` on
  * `HeaderClicked`.
+ *
+ * `onSort(col, ascending)` also fires on a header click, with the direction
+ * that click asks for: descending when `col` is already sorted ascending,
+ * ascending otherwise -- re-sort the rows and pass the new `sort` back.
+ * `onColumnResized(col, width)` fires on a divider drag (`ColumnResized`);
+ * pass the widths back as `columnOverrides`. With `window` set, the table
+ * asks for more rows through `onRowsRequested(start, count)`
+ * (`RowsRequested`).
  *
  * With `selectionMode: "Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
  * Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
@@ -526,31 +580,179 @@ export interface TableOptions extends LayoutOptions {
 export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
   const {
     id = null,
+    selected,
+    sort,
+    hasFocus = false,
+    striped,
+    bordered,
+    columnOverrides,
+    footer,
+    window,
     selectionMode = "Single",
     selectedIndices,
     onActivate,
     onSelect,
     onHeaderClick,
+    onSort,
+    onColumnResized,
+    onRowsRequested,
     onSelection,
     onContextMenu,
     onClick,
   } = options;
+  const wireSort = sortWire(sort);
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
-    const table: Record<string, unknown> = { id: nodeId, columns, rows, selection_mode: selectionMode };
+    const table: Record<string, unknown> = {
+      id: nodeId,
+      columns,
+      rows,
+      selection_mode: selectionMode,
+      has_focus: hasFocus,
+    };
+    if (selected !== undefined) table.selected_idx = selected;
     if (selectedIndices !== undefined) table.selected_indices = selectedIndices;
+    if (wireSort !== null) table.sort = wireSort;
+    if (striped !== undefined) table.striped = striped;
+    if (bordered !== undefined) table.bordered = bordered;
+    if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
+    if (footer !== undefined) table.footer = footer;
+    if (window !== undefined) table.items_window = window;
     return { id: nodeId, data_table: table };
   }
+
+  const headerClick =
+    onSort === undefined
+      ? onHeaderClick
+      : (col: number): void => {
+          onHeaderClick?.(col);
+          onSort(col, nextSortAscending(wireSort, col));
+        };
 
   const callbacks = callbacksFrom({
     on_activate: onActivate as AnyCallback | undefined,
     on_select: onSelect as AnyCallback | undefined,
-    on_header_click: onHeaderClick as AnyCallback | undefined,
+    on_header_click: headerClick as AnyCallback | undefined,
+    on_column_resized: onColumnResized as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
+}
+
+export interface TreeTableOptions extends LayoutOptions {
+  id?: string;
+  /** Pins the selected node from app state. */
+  selectedId?: string;
+  /**
+   * Pins the set of expanded node ids from app state, the same way
+   * `selectedId` pins the selection: the user's own chevron/key expand and
+   * collapse stand until this set changes. A lazy node named here with no
+   * `children` of its own yet fires `onChildrenRequested` with no chevron
+   * click needed.
+   */
+  expanded?: string[];
+  /** Sorts branch nodes before leaves at every level a header click sorts. */
+  foldersFirst?: boolean;
+  /** `j`/`k` navigate alongside the arrow keys. Default `true`. */
+  vimKeys?: boolean;
+  /**
+   * Seeds the header's sort indicator as `[col, ascending]` (or `[col,
+   * "Ascending"/"Descending"]`), the same "app wins only when it changes"
+   * rule `selectedId` follows -- a header click still re-sorts on top of
+   * it.
+   */
+  sort?: TableSort;
+  hasFocus?: boolean;
+  bordered?: boolean;
+  showScrollbar?: boolean;
+  /**
+   * `nodes` already arrive in the app's own order for the current sort: a
+   * header click still toggles the sort indicator and reports a
+   * `SortChanged`, but the widget does not re-order the rows itself.
+   */
+  sortOverride?: boolean;
+  onToggleExpand?: (id: string, expand: boolean) => void;
+  onChildrenRequested?: (id: string) => void;
+  onSelect?: (id: string) => void;
+  onActivate?: (id: string) => void;
+  onHeaderClick?: (col: number) => void;
+}
+
+/**
+ * A `TreeTableControllerDescriptor` -- a hierarchical outline list
+ * (Finder's list view, a lazily-scanned directory tree) over the
+ * `TreeTableController` contract widget. Rows are named by each node's own
+ * app-chosen `id` (a file path works well as one) rather than by position,
+ * so a sort or a lazily-loaded branch never invalidates an id a caller is
+ * still holding on to; a node's own expand, selection, scroll and sort
+ * state lives in the widget itself, keyed by that id, and survives a
+ * re-render that resends the same ids unchanged.
+ *
+ * `onToggleExpand(id, expand)` fires on `ToggleExpand` (the chevron, or
+ * Left/Right/Space on the selected branch) once that node's children are
+ * already loaded. `onChildrenRequested(id)` fires once, the first time a
+ * `has_children` node with no `children` of its own is expanded -- answer
+ * it by re-rendering with that node's `children` filled in. `onSelect(id)`
+ * fires on `RowSelected` (a click or arrow-key navigation); `onActivate(id)`
+ * on `RowActivated` (Enter, or a double-click). `onHeaderClick(col)` fires
+ * on a header click (`SortChanged`); the widget already re-sorts `nodes` by
+ * that column's cell text at every level on its own unless
+ * `sortOverride: true`, so this is only needed to mirror the sort elsewhere
+ * in the app's own UI.
+ */
+export function TreeTable(
+  columns: ColumnDescriptor[],
+  nodes: TreeTableControllerNodeDescriptor[],
+  options: TreeTableOptions = {},
+): Node {
+  const {
+    id = null,
+    selectedId,
+    expanded,
+    foldersFirst,
+    vimKeys,
+    sort,
+    hasFocus = false,
+    bordered,
+    showScrollbar,
+    sortOverride,
+    onToggleExpand,
+    onChildrenRequested,
+    onSelect,
+    onActivate,
+    onHeaderClick,
+  } = options;
+  const wireSort = sortWire(sort);
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      columns,
+      nodes,
+      has_focus: hasFocus,
+    };
+    if (selectedId !== undefined) payload.selected_id = selectedId;
+    if (expanded !== undefined) payload.expanded = expanded;
+    if (foldersFirst !== undefined) payload.folders_first = foldersFirst;
+    if (vimKeys !== undefined) payload.vim_keys = vimKeys;
+    if (wireSort !== null) payload.sort = wireSort;
+    if (bordered !== undefined) payload.bordered = bordered;
+    if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
+    if (sortOverride !== undefined) payload.sort_override = sortOverride;
+    return { id: nodeId, tree_table_controller: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_toggle_expand: onToggleExpand as AnyCallback | undefined,
+    on_children_requested: onChildrenRequested as AnyCallback | undefined,
+    on_select: onSelect as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_header_click: onHeaderClick as AnyCallback | undefined,
+  });
+  return sized({ kind: "tree_table_controller", id, callbacks, children: {}, build }, options);
 }
 
 export interface ListOptions extends LayoutOptions {

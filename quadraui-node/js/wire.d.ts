@@ -2106,13 +2106,16 @@ export interface TreeTable {
 export interface TreeTableControllerDescriptor {
   bordered?: boolean;
   columns?: Column[];
+  expanded?: string[]; // Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
   folders_first?: boolean; // Sort branches before leaves at every level when a header click sorts.
   has_focus?: boolean;
   id: WidgetId;
   nodes?: TreeTableControllerNode[];
   selected_id?: string | null;
   show_scrollbar?: boolean;
+  sort?: [number, SortDirection] | null; // The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it.
   sort_override?: boolean; // `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself.
+  vim_keys?: boolean; // `j`/`k` navigate alongside the arrow keys.
 }
 
 /** One node in `TreeTableController`'s hierarchical model: an app-level row, not yet flattened into a `TreeTableNode`/`DataRow` pair. */

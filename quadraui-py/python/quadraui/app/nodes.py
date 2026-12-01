@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field
+from typing import List as _List
+from typing import Tuple as _Tuple
 from typing import TYPE_CHECKING, Any, Callable, Dict, Literal, Optional, Sequence, Union
 
 # `list[...]` (lowercase, PEP 585) rather than `typing.List` throughout this
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
         DataRow as DataRowDescriptor,
         FormSpacing,
         Icon,
+        ItemsWindow,
         LabelAlign,
         LabelPosition,
         ListItem as ListItemDescriptor,
@@ -50,6 +53,7 @@ if TYPE_CHECKING:
         Toolbar as ToolbarDescriptor,
         TreeRow as TreeRowDescriptor,
         TreeStyle,
+        TreeTableControllerNode as TreeTableControllerNodeDescriptor,
         ValidationState,
     )
 
@@ -64,6 +68,7 @@ __all__ = [
     "Tabs",
     "Tree",
     "Table",
+    "TreeTable",
     "List",
     "StatusBar",
     "TextDisplay",
@@ -853,16 +858,68 @@ def Tree(
     return _sized(Node("tree", id, callbacks, {}, build), size, min, max)
 
 
+SortSpec = Union[_Tuple[int, Union[bool, str]], _List[Any], None]
+
+
+def _sort_wire(sort: SortSpec) -> Optional[list[Any]]:
+    """`(col, ascending)` or `(col, "Ascending"/"Descending")` -> the wire
+    `[col, SortDirection]` pair `DataTable.sort` holds."""
+    if sort is None:
+        return None
+    col, direction = sort
+    if isinstance(direction, bool):
+        direction = "Ascending" if direction else "Descending"
+    if direction not in ("Ascending", "Descending"):
+        raise ValueError(f'sort direction must be a bool, "Ascending" or "Descending", not {direction!r}')
+    return [int(col), direction]
+
+
+def _next_sort_ascending(sort: Optional[list[Any]], col: int) -> bool:
+    """The direction a click on header `col` asks for: a click on the
+    column already sorted ascending flips it to descending; any other click
+    sorts ascending."""
+    return not (sort is not None and sort[0] == col and sort[1] == "Ascending")
+
+
+def _header_click_with_sort(
+    on_header_click: Optional[Callable[[int], None]],
+    on_sort: Optional[Callable[[int, bool], None]],
+    sort: Optional[list[Any]],
+) -> Optional[Callable[[int], None]]:
+    """The one `HeaderClicked` callback a `Table` registers: `on_header_click`
+    then `on_sort(col, ascending)`, whichever of the two were given."""
+    if on_sort is None:
+        return on_header_click
+
+    def header_click(col: int) -> None:
+        if on_header_click is not None:
+            on_header_click(col)
+        on_sort(col, _next_sort_ascending(sort, col))
+
+    return header_click
+
+
 def Table(
     columns: list["ColumnDescriptor"],
     rows: list["DataRowDescriptor"],
     *,
     id: Optional[str] = None,
+    selected: Optional[int] = None,
+    sort: SortSpec = None,
+    has_focus: bool = False,
+    striped: Optional[bool] = None,
+    bordered: Optional[bool] = None,
+    column_overrides: Optional[list[Optional[float]]] = None,
+    footer: Optional["DataRowDescriptor"] = None,
+    window: Optional["ItemsWindow"] = None,
     selection_mode: str = "Single",
     selected_indices: Optional[list[int]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
+    on_sort: Optional[Callable[[int, bool], None]] = None,
+    on_column_resized: Optional[Callable[[int, float], None]] = None,
+    on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
     on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_click: Optional[Callable[[int, str], None]] = None,
@@ -875,6 +932,21 @@ def Table(
     Enter-to-activate both mean "open this row"); `on_select` on
     `RowSelected`; `on_header_click` on `HeaderClicked`.
 
+    `selected` is the cursor row (`selected_idx`); `sort` is the sorted
+    column as `(col, ascending)` (or `(col, "Ascending"/"Descending")`) and
+    paints the header's direction marker. `on_sort(col, ascending)` fires on
+    a header click with the direction that click asks for: descending when
+    `col` is already sorted ascending, ascending otherwise -- re-sort the rows
+    and pass the new `sort` back. `striped` tints every other row,
+    `bordered` reserves a frame margin, `column_overrides` holds per-column
+    widths (usually the ones `on_column_resized(col, width)` reported on a
+    divider drag), and `footer` is a pinned summary row.
+
+    `window` (an `ItemsWindow`, `{"start": ..., "total": ...}`) says `rows`
+    is the loaded slice `start..` of `total` real rows; the table asks for
+    more through `on_rows_requested(start, count)` (`RowsRequested`) and the
+    app re-renders with that slice and `window={"start": start, ...}`.
+
     With `selection_mode="Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
     Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
     `on_selection(indices)` (`SelectionSet`); pass the set back as
@@ -882,26 +954,137 @@ def Table(
     on a right-click (`ContextMenuRequested`), and `on_click(idx, button)`
     on a middle or back/forward press (`RowClicked`)."""
 
+    sort_wire = _sort_wire(sort)
+
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         table: Dict[str, Any] = {
             "id": node_id,
             "columns": columns,
             "rows": rows,
             "selection_mode": selection_mode,
+            "has_focus": has_focus,
         }
+        if selected is not None:
+            table["selected_idx"] = selected
         if selected_indices is not None:
             table["selected_indices"] = selected_indices
+        if sort_wire is not None:
+            table["sort"] = sort_wire
+        if striped is not None:
+            table["striped"] = striped
+        if bordered is not None:
+            table["bordered"] = bordered
+        if column_overrides is not None:
+            table["column_overrides"] = column_overrides
+        if footer is not None:
+            table["footer"] = footer
+        if window is not None:
+            table["items_window"] = window
         return {"id": node_id, "data_table": table}
 
     callbacks = _callbacks(
         on_activate=on_activate,
         on_select=on_select,
-        on_header_click=on_header_click,
+        on_header_click=_header_click_with_sort(on_header_click, on_sort, sort_wire),
+        on_column_resized=on_column_resized,
+        on_rows_requested=on_rows_requested,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
         on_click=on_click,
     )
     return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
+
+
+def TreeTable(
+    columns: list["ColumnDescriptor"],
+    nodes: list["TreeTableControllerNodeDescriptor"],
+    *,
+    id: Optional[str] = None,
+    selected_id: Optional[str] = None,
+    expanded: Optional[list[str]] = None,
+    folders_first: Optional[bool] = None,
+    vim_keys: Optional[bool] = None,
+    sort: SortSpec = None,
+    has_focus: bool = False,
+    bordered: Optional[bool] = None,
+    show_scrollbar: Optional[bool] = None,
+    sort_override: Optional[bool] = None,
+    on_toggle_expand: Optional[Callable[[str, bool], None]] = None,
+    on_children_requested: Optional[Callable[[str], None]] = None,
+    on_select: Optional[Callable[[str], None]] = None,
+    on_activate: Optional[Callable[[str], None]] = None,
+    on_header_click: Optional[Callable[[int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `TreeTableControllerDescriptor` -- a hierarchical outline list
+    (Finder's list view, a lazily-scanned directory tree) over the
+    `TreeTableController` contract widget. Rows are named by each node's
+    own app-chosen `id` (a file path works well as one) rather than by
+    position, so a sort or a lazily-loaded branch never invalidates an id
+    a caller is still holding on to; a node's own expand, selection, scroll
+    and sort state lives in the widget itself, keyed by that id, and
+    survives a re-render that resends the same ids unchanged.
+
+    `on_toggle_expand(id, expand)` fires on `ToggleExpand` (the chevron,
+    or Left/Right/Space on the selected branch) once that node's children
+    are already loaded. `on_children_requested(id)` fires once, the first
+    time a `has_children` node with no `children` of its own is expanded
+    -- answer it by re-rendering with that node's `children` filled in
+    (that's also what a node named by `expanded` that has no `children`
+    yet fires, with no chevron click needed). `on_select(id)` fires on
+    `RowSelected` (a click or arrow-key navigation); `on_activate(id)` on
+    `RowActivated` (Enter, or a double-click). `on_header_click(col)`
+    fires on a header click (`SortChanged`); the widget already re-sorts
+    `nodes` by that column's cell text at every level on its own unless
+    `sort_override=True`, so this is only needed to mirror the sort
+    elsewhere in the app's own UI.
+
+    `selected_id` pins the selected node from app state. `expanded` pins
+    the set of expanded node ids from app state the same way -- the
+    user's own chevron/key expand and collapse stand until the app sends
+    a changed `expanded`. `folders_first` sorts branch nodes before
+    leaves at every level a header click sorts; `vim_keys` (default
+    `True`) lets `j`/`k` navigate alongside the arrow keys. `sort` seeds
+    the header's sort indicator as `(col, ascending)` (or `(col,
+    "Ascending"/"Descending")`) the same way `selected_id` seeds the
+    selection -- a header click still re-sorts on top of it.
+    """
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "columns": columns,
+            "nodes": nodes,
+            "has_focus": has_focus,
+        }
+        if selected_id is not None:
+            payload["selected_id"] = selected_id
+        if expanded is not None:
+            payload["expanded"] = expanded
+        if folders_first is not None:
+            payload["folders_first"] = folders_first
+        if vim_keys is not None:
+            payload["vim_keys"] = vim_keys
+        if sort is not None:
+            payload["sort"] = _sort_wire(sort)
+        if bordered is not None:
+            payload["bordered"] = bordered
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
+        if sort_override is not None:
+            payload["sort_override"] = sort_override
+        return {"id": node_id, "tree_table_controller": payload}
+
+    callbacks = _callbacks(
+        on_toggle_expand=on_toggle_expand,
+        on_children_requested=on_children_requested,
+        on_select=on_select,
+        on_activate=on_activate,
+        on_header_click=on_header_click,
+    )
+    return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
 
 
 def List(

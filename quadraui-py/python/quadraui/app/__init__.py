@@ -115,6 +115,7 @@ from .nodes import (
     ToggleField,
     Toolbar,
     Tree,
+    TreeTable,
 )
 from .runtime import App, key_name
 from .widget import Widget
@@ -134,6 +135,7 @@ __all__ = [
     "Tabs",
     "Tree",
     "Table",
+    "TreeTable",
     "List",
     "StatusBar",
     "TextDisplay",
