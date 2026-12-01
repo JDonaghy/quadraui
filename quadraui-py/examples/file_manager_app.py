@@ -24,6 +24,13 @@ dict either: rows striped, a totals footer, the cursor row echoed back as
 kept as a `column_overrides` width, and a right-click naming the entry in
 the status bar.
 
+Above the tree sits a standalone `TextField` (`fm:filter`, no `Form` around
+it, no raw `text_field` dict): `on_change` keeps a live substring filter on
+the tree's own subfolder names (`tree_node`'s own `name_filter`), and
+`on_cancel` -- Escape while it holds focus -- clears it, since
+`quadraui::TextField` has no Escape behaviour of its own for this layer's
+default quit keys to not steal otherwise.
+
 Interaction, and the headless/`--tui`/`--native` run modes, are close to
 `file_manager.py`'s own docstring -- see that module for the walkthrough of
 what each key/click does. `--dump` (the raw-descriptor inspection mode) is
@@ -46,7 +53,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Tuple
 
-from quadraui.app import App, Node as AppNode, SidebarPanel, Split, StatusBar, Tab, Table, Tabs, TextDisplay, Toolbar, TreeTable, key_name
+from quadraui.app import (
+    App,
+    Column,
+    Node as AppNode,
+    SidebarPanel,
+    Split,
+    StatusBar,
+    Tab,
+    Table,
+    Tabs,
+    TextDisplay,
+    TextField,
+    Toolbar,
+    TreeTable,
+    key_name,
+)
 
 if TYPE_CHECKING:
     from quadraui.wire import (
@@ -152,13 +174,19 @@ def _node_id(node: Node) -> str:
     return str(node.path)
 
 
-def tree_node(node: Node, by_id: Dict[str, Node]) -> "TreeTableControllerNode":
+def tree_node(node: Node, by_id: Dict[str, Node], name_filter: str = "") -> "TreeTableControllerNode":
     """`node` as a `TreeTableControllerNode`, recording it (and every
     descendant this call reaches) into `by_id` so a later callback can
     resolve the id a `TreeTable` event names back to its own `Node`. A
     folder whose own `children` have not been read yet (`None`) is a lazy
     branch with no `children` key of its own -- expanding it for the
-    first time is what fires `on_children_requested` below."""
+    first time is what fires `on_children_requested` below.
+
+    `name_filter`, lower-cased, hides a subfolder whose own name doesn't
+    contain it -- the live filter the `fm:filter` `TextField` above the
+    tree pane drives through `FileManager._on_filter_change`. It never
+    hides `node` itself, only its children, so filtering the root's own
+    subfolders can't make the tree pane empty outright."""
     by_id[_node_id(node)] = node
     payload: "TreeTableControllerNode" = {
         "id": _node_id(node),
@@ -168,10 +196,10 @@ def tree_node(node: Node, by_id: Dict[str, Node]) -> "TreeTableControllerNode":
     if node.children is None:
         payload["has_children"] = True
     else:
-        subdirs = node.subdirs()
+        subdirs = [c for c in node.subdirs() if not name_filter or name_filter in c.name.lower()]
         if subdirs:
             payload["has_children"] = True
-            payload["children"] = [tree_node(child, by_id) for child in subdirs]
+            payload["children"] = [tree_node(child, by_id, name_filter) for child in subdirs]
     return payload
 
 _SIZE_UNITS = ("B", "KB", "MB", "GB", "TB")
@@ -269,6 +297,9 @@ class FileManager:
         self.cursor: Node = self.root
         self.open: list[Node] = []
         self.message = ""
+        # Live, lower-cased substring filter on the tree pane's own
+        # subfolder names -- `fm:filter`'s `TextField` below.
+        self.filter = ""
         self.sort: DetailsSort = DEFAULT_SORT
         self.column_widths: list[float | None] = [None] * len(DETAILS_COLUMNS)
         self.detail_cursor: dict[Path, int] = {}
@@ -347,6 +378,16 @@ class FileManager:
         if node is not None:
             self.cursor = node
             self._open(node)
+
+    def _on_filter_change(self, value: str) -> None:
+        self.filter = value
+
+    def _on_filter_cancel(self) -> None:
+        """Escape while the filter box is focused: clear it, rather than
+        the default quit keys this layer would otherwise read it as (the
+        box has already claimed the key either way -- see `TextField`'s
+        own doc on why Escape needs an explicit `on_cancel` here)."""
+        self.filter = ""
 
     def _on_tree_toggle_expand(self, node_id: str, expand: bool) -> None:
         """Mirror the user's own chevron/key expand/collapse into
@@ -449,7 +490,7 @@ class FileManager:
 
     def _view(self) -> AppNode:
         by_id: Dict[str, Node] = {}
-        nodes = [tree_node(self.root, by_id)]
+        nodes = [tree_node(self.root, by_id, self.filter.lower())]
         self._by_id = by_id
         tree = TreeTable(
             TREE_COLUMNS,
@@ -463,7 +504,16 @@ class FileManager:
             on_activate=self._on_tree_activate,
             on_toggle_expand=self._on_tree_toggle_expand,
         )
-        body = Split(tree, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
+        filter_field = TextField(
+            self.filter,
+            id="fm:filter",
+            placeholder="Filter folders…",
+            on_change=self._on_filter_change,
+            on_cancel=self._on_filter_cancel,
+            size="content",
+        )
+        tree_pane = Column(filter_field, tree)
+        body = Split(tree_pane, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
         chrome = SidebarPanel(body, id="fm:chrome", toolbar=TOOLBAR)
         h = max(self.height, 2)
         return Split(

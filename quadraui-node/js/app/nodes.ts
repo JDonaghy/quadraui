@@ -29,6 +29,8 @@ import type {
   EditorStyledSpan,
   FormSpacing,
   Icon,
+  ImageFit,
+  ImageSource,
   ItemsWindow,
   LabelAlign,
   LabelPosition,
@@ -1680,4 +1682,112 @@ export interface ToolbarOptions {
 export function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
   const resolvedId = options.id ?? `auto:toolbar:${toolbarAutoIds++}`;
   return { id: resolvedId, buttons };
+}
+
+export interface TextFieldOptions extends LayoutOptions {
+  id?: string;
+  placeholder?: string;
+  /** `[cursor, anchor]`, both byte offsets into `value`; `anchor: null` is a bare caret, a non-`null` anchor a selected range. */
+  selection?: [number, number | null];
+  hasFocus?: boolean;
+  clearable?: boolean;
+  leadingIcon?: Icon;
+  /** Fires on `FormEvent::TextInputChanged` -- every keystroke. */
+  onChange?: (value: string) => void;
+  /** Fires on `FormEvent::TextInputCommitted` -- Enter while this leaf is focused. */
+  onSubmit?: (value: string) => void;
+  /**
+   * Fires on Escape while this leaf holds real keyboard focus.
+   * `quadraui::TextField` itself has no Escape behaviour of its own (it
+   * falls through unclaimed), so `./runtime.ts`'s own `_dispatch` claims
+   * it ahead of the default quit keys whenever a `TextField` registered
+   * one; nothing fires if `onCancel` is omitted and Escape continues on
+   * to `onEvent`/the default quit keys as before.
+   */
+  onCancel?: () => void;
+}
+
+/**
+ * A standalone, framed `TextField` leaf -- an address bar or a search box
+ * with no `Form` row around it. `onChange(newValue)` fires on every
+ * keystroke (`FormEvent::TextInputChanged`); `onSubmit(value)` fires once,
+ * on Enter (`FormEvent::TextInputCommitted`) -- the same pair
+ * {@link TextInputField}/{@link Password} already document.
+ */
+export function TextField(value: string, options: TextFieldOptions = {}): Node {
+  const { id = null, placeholder = "", selection, hasFocus = false, clearable, leadingIcon, onChange, onSubmit, onCancel } =
+    options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, value, placeholder, has_focus: hasFocus };
+    if (selection !== undefined) {
+      const [cursor, anchor] = selection;
+      payload.cursor = cursor;
+      payload.selection_anchor = anchor;
+    }
+    if (clearable !== undefined) payload.clearable = clearable;
+    if (leadingIcon !== undefined) payload.leading_icon = leadingIcon;
+    return { id: nodeId, text_field: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_change: onChange as AnyCallback | undefined,
+    on_submit: onSubmit as AnyCallback | undefined,
+    on_cancel: onCancel as AnyCallback | undefined,
+  });
+  return sized({ kind: "text_field", id, callbacks, children: {}, build }, options);
+}
+
+/**
+ * Where an {@link Image}'s encoded bytes come from: a filesystem path, raw
+ * encoded bytes already read into memory, or an already-tagged wire
+ * `ImageSource` (`{Path: ...}`/`{Bytes: [...]}`), passed through unchanged.
+ */
+export type ImageSourceSpec = ImageSource | string | Uint8Array;
+
+function imageSourceWire(source: ImageSourceSpec): ImageSource {
+  if (typeof source === "string") {
+    return { Path: source };
+  }
+  if (source instanceof Uint8Array) {
+    return { Bytes: Array.from(source) };
+  }
+  return source;
+}
+
+export interface ImageOptions extends LayoutOptions {
+  id?: string;
+  fit?: ImageFit;
+  fallbackText?: string;
+  /** The image's own natural pixel dimensions, if already known. */
+  intrinsicSize?: [number, number];
+}
+
+/**
+ * An `Image` leaf -- a preview thumbnail or a static picture, with no
+ * children and no events of its own (`quadraui::Image` is
+ * `non_interactive!`). `fit` is the CSS-`object-fit`-style mapping of the
+ * image's own pixels onto its target rect (`"Contain"`/`"Cover"`/`"Fill"`/
+ * `"None"`). `fallbackText` is painted in its place on every backend and
+ * every failure mode TUI can hit decoding real pixels (no `tui-images`
+ * feature, a terminal that hasn't confirmed Kitty-protocol graphics
+ * support, a real decode failure) -- it is what a forced-legacy terminal
+ * caps profile always renders instead of pixels, so it is worth setting
+ * even when the common case paints real graphics.
+ */
+export function Image(source: ImageSourceSpec, options: ImageOptions = {}): Node {
+  const { id = null, fit = "Contain", fallbackText = "", intrinsicSize } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      source: imageSourceWire(source),
+      fit,
+      fallback_text: fallbackText,
+    };
+    if (intrinsicSize !== undefined) payload.intrinsic_size = intrinsicSize;
+    return { id: nodeId, image: payload };
+  }
+
+  return sized({ kind: "image", id, callbacks: {}, children: {}, build }, options);
 }

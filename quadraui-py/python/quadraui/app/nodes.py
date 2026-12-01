@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         DataRow as DataRowDescriptor,
         FormSpacing,
         Icon,
+        ImageFit,
         ItemsWindow,
         LabelAlign,
         LabelPosition,
@@ -87,6 +88,8 @@ __all__ = [
     "Select",
     "Password",
     "TextArea",
+    "TextField",
+    "Image",
 ]
 
 # A renderable value: a `Node`, a `Component` (duck-typed -- `quadraui.app`
@@ -1448,3 +1451,116 @@ def TextArea(
 
     callbacks = _callbacks(on_change=on_change)
     return _sized(Node("textarea", id, callbacks, {}, build), size, min, max)
+
+
+def TextField(
+    value: str,
+    *,
+    id: Optional[str] = None,
+    placeholder: str = "",
+    selection: Optional[_Tuple[int, Optional[int]]] = None,
+    has_focus: bool = False,
+    clearable: Optional[bool] = None,
+    leading_icon: Optional["Icon"] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+    on_submit: Optional[Callable[[str], None]] = None,
+    on_cancel: Optional[Callable[[], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone, framed `TextField` leaf -- an address bar or a search
+    box with no `Form` row around it. `on_change(new_value)` fires on
+    every keystroke (`FormEvent::TextInputChanged`); `on_submit(value)`
+    fires once, on Enter (`FormEvent::TextInputCommitted`) -- the same
+    pair `TextInputField`/`Password` already document.
+
+    `selection` is `(cursor, anchor)`, both byte offsets into `value`:
+    `anchor=None` is a bare caret, a non-`None` anchor a selected range.
+    Leave it unset to let the field own the caret across frames the same
+    way every other editable leaf here does.
+
+    `on_cancel()` fires on Escape while this field holds real keyboard
+    focus -- `quadraui::TextField` itself has no Escape behaviour of its
+    own (it falls through unclaimed), so this layer's own dispatch
+    (`App._dispatch`) claims it ahead of the global quit keys whenever a
+    `TextField` registered one; nothing fires if `on_cancel` is omitted
+    and Escape continues on to `on_event`/the default quit keys as
+    before."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "value": value, "placeholder": placeholder, "has_focus": has_focus}
+        if selection is not None:
+            cursor, anchor = selection
+            payload["cursor"] = cursor
+            payload["selection_anchor"] = anchor
+        if clearable is not None:
+            payload["clearable"] = clearable
+        if leading_icon is not None:
+            payload["leading_icon"] = leading_icon
+        return {"id": node_id, "text_field": payload}
+
+    callbacks = _callbacks(on_change=on_change, on_submit=on_submit, on_cancel=on_cancel)
+    return _sized(Node("text_field", id, callbacks, {}, build), size, min, max)
+
+
+ImageSourceSpec = Union[str, bytes, bytearray, Dict[str, Any]]
+
+
+def _image_source_wire(source: ImageSourceSpec) -> Dict[str, Any]:
+    """`ImageSourceSpec` -> the wire `ImageSource` tagged dict: a plain
+    `str` is a filesystem `Path`, `bytes`/`bytearray` the raw encoded
+    `Bytes` of an image file already read into memory, and an
+    already-tagged dict (`{"Path": ...}`/`{"Bytes": [...]}`) passes
+    through unchanged, per this module's own doc on not re-validating a
+    `TypedDict` shape a type checker already knows."""
+    if isinstance(source, dict):
+        return source
+    if isinstance(source, (bytes, bytearray)):
+        return {"Bytes": list(source)}
+    if isinstance(source, str):
+        return {"Path": source}
+    raise TypeError(f"source must be a str, bytes/bytearray or a raw wire ImageSource dict, not {source!r}")
+
+
+def Image(
+    source: ImageSourceSpec,
+    *,
+    id: Optional[str] = None,
+    fit: "ImageFit" = "Contain",
+    fallback_text: str = "",
+    intrinsic_size: Optional[_Tuple[int, int]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """An `Image` leaf -- a preview thumbnail or a static picture, with no
+    children and no events of its own (`quadraui::Image` is
+    `non_interactive!`). `source` is a filesystem path, raw encoded bytes
+    already read into memory, or an already-tagged wire `ImageSource`
+    dict (`_image_source_wire`). `fit` is the CSS-`object-fit`-style
+    mapping of the image's own pixels onto its target rect
+    (`"Contain"`/`"Cover"`/`"Fill"`/`"None"`).
+
+    `fallback_text` is painted in its place on every backend and every
+    failure mode TUI can hit decoding real pixels (no `tui-images`
+    feature, a terminal that hasn't confirmed Kitty-protocol graphics
+    support, a real decode failure) -- it is what a forced-legacy
+    terminal caps profile always renders instead of pixels, so it is
+    worth setting even when the common case paints real graphics.
+    `intrinsic_size` is the image's own `(width, height)` in pixels, if
+    already known, so a backend can lay it out before it has decoded the
+    bytes itself."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "source": _image_source_wire(source),
+            "fit": fit,
+            "fallback_text": fallback_text,
+        }
+        if intrinsic_size is not None:
+            payload["intrinsic_size"] = list(intrinsic_size)
+        return {"id": node_id, "image": payload}
+
+    return _sized(Node("image", id, {}, {}, build), size, min, max)

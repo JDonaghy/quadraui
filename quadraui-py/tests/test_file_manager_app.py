@@ -478,3 +478,24 @@ def test_scroll_follows_cursor_down_and_clamps(fmmod, tmp_path):
     for _ in range(20):
         ui.press("Up")
     assert _cursor_id(ui) == str(tmp_path)
+
+
+# --- the tree filter: a standalone TextField, no raw dict --------------------
+
+
+def test_typing_in_the_filter_narrows_the_tree_to_matching_folder_names(ui):
+    ui.find(id="fm:filter").focus()
+    ui.type("alp")
+    ui.assert_text("alpha")
+    ui.assert_not_text("beta")
+
+
+def test_escape_in_the_filter_clears_it_instead_of_quitting_the_app(ui):
+    ui.find(id="fm:filter").focus()
+    ui.type("alp")
+    ui.assert_not_text("beta")
+
+    ui.press("Escape")
+    ui.assert_text("alpha")
+    ui.assert_text("beta")
+    assert ui.app.step() is True, "Escape in the filter must clear it, not trigger the default quit keys"
