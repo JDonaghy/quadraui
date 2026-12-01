@@ -122,8 +122,8 @@ use crate::power::PowerEventKind;
 use crate::types::{Modifiers, WidgetId};
 use crate::{
     ActivityBarEvent, BreadcrumbsEvent, CellGridEvent, ChartEvent, DataTableEvent, FormEvent,
-    ListViewEvent, PaletteEvent, StatusBarEvent, TabBarEvent, TerminalEvent, TextDisplayEvent,
-    ToolbarEvent, TreeEvent, TreeTableEvent,
+    IconGridEvent, ListViewEvent, PaletteEvent, StatusBarEvent, TabBarEvent, TerminalEvent,
+    TextDisplayEvent, ToolbarEvent, TreeEvent, TreeTableEvent,
 };
 
 // ─── Supporting types ───────────────────────────────────────────────────────
@@ -1221,6 +1221,9 @@ pub enum UiEvent {
     TextDisplay(WidgetId, TextDisplayEvent),
     Chart(WidgetId, ChartEvent),
     DataTable(WidgetId, DataTableEvent),
+    /// An [`crate::IconGrid`] tile was selected, activated, or asked for
+    /// its context menu — see [`IconGridEvent`]'s own variants.
+    IconGrid(WidgetId, IconGridEvent),
     /// A [`crate::TreeTable`] chevron/row/header/column interaction — see
     /// [`TreeTableEvent`]'s own variants, in particular
     /// [`TreeTableEvent::ToggleExpanded`] for the branch-expand chevron

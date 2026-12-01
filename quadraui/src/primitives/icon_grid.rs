@@ -15,11 +15,12 @@
 //! one item) wrapped into as many columns as fit the viewport, clipping
 //! the last partially-visible row the same way
 //! [`crate::ListView::layout`] clips its last row. The app owns
-//! `selected_idx` / `scroll_offset` / `has_focus` for the next frame;
-//! this module supplies the pure arithmetic ([`icon_grid_move_selection`])
-//! an app's keyboard handler calls to compute the next `selected_idx`
-//! from an [`IconGridNav`] key, and [`IconGridLayout::hit_test`] for
-//! mouse clicks.
+//! `scroll_offset` / `has_focus` and may set `selected_idx`; the grid's
+//! `Interactive` impl moves the selection itself (arrow keys through
+//! [`icon_grid_move_selection`], clicks through
+//! [`IconGridLayout::hit_test`]), keeps that move until the app sends a
+//! changed `selected_idx`, and reports every gesture as an
+//! [`IconGridEvent`] wrapped in [`crate::UiEvent::IconGrid`].
 //!
 //! # Selection model
 //!
@@ -387,16 +388,28 @@ pub fn icon_grid_move_selection(
 }
 
 /// Events an `IconGrid` emits back to the app. Not produced by
-/// [`IconGrid::layout`] itself — a host derives these from
-/// [`crate::UiEvent`] plus [`IconGridLayout::hit_test`] /
-/// [`icon_grid_move_selection`], the same convention every other
+/// [`IconGrid::layout`] itself — the grid's
+/// [`Interactive`](crate::interactive::Interactive) impl resolves them
+/// from routed input via [`IconGridLayout::hit_test`] /
+/// [`icon_grid_move_selection`] and they reach the app as
+/// [`crate::UiEvent::IconGrid`], the same convention every other
 /// row-family primitive's `*Event` enum follows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IconGridEvent {
     /// Keyboard/mouse moved selection to a different tile.
     SelectionChanged { idx: usize },
     /// Enter (keyboard) or double-click (mouse) activated a tile.
     ItemActivated { idx: usize },
+    /// The user asked for tile `idx`'s context menu — a right-click on
+    /// it, or the Menu key / Shift+F10 on the selected tile. `position`
+    /// is where to open the menu, in the coordinates the grid was laid
+    /// out in: the pointer for a right-click, the selected tile's centre
+    /// for a key.
+    ContextMenuRequested {
+        idx: usize,
+        position: crate::event::Point,
+    },
     /// The full selection, as a de-duplicated, sorted set of indices.
     /// Always exactly one entry today (single-selection only — see the
     /// module doc's "Selection model") — carries a `Vec` rather than a
@@ -626,6 +639,11 @@ pub struct IconGridPrimitiveLayout {
     pub nerd_fonts_enabled: bool,
     /// The grid-local layout itself.
     pub layout: IconGridLayout,
+    /// The selected tile this layout was resolved for: the grid's own
+    /// [`IconGridState`] selection while the descriptor still says what
+    /// it said when the grid last moved, else [`IconGrid::selected_idx`].
+    /// Paint highlights this tile.
+    pub selected_idx: usize,
 }
 
 #[cfg(any(
@@ -647,15 +665,14 @@ impl IconGridPrimitiveLayout {
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
-impl crate::primitive::Primitive for IconGrid {
-    type Layout = IconGridPrimitiveLayout;
-    type Event = IconGridEvent;
-
-    fn id(&self) -> Option<&WidgetId> {
-        Some(&self.id)
-    }
-
-    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+impl IconGrid {
+    /// [`crate::primitive::Primitive::layout`] for this descriptor as
+    /// given, with no [`IconGridState`] applied.
+    fn layout_resolved(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+    ) -> IconGridPrimitiveLayout {
         let (default_w, default_h) = default_tile_size(ctx);
         let (mut tile_w, mut tile_h) = self.tile_size.unwrap_or((default_w, default_h));
         if tile_w <= 0.0 {
@@ -679,6 +696,7 @@ impl crate::primitive::Primitive for IconGrid {
                 area: rect,
                 nerd_fonts_enabled: ctx.nerd_fonts_enabled,
                 layout,
+                selected_idx: self.selected_idx,
             };
         }
 
@@ -687,7 +705,39 @@ impl crate::primitive::Primitive for IconGrid {
             area: rect,
             nerd_fonts_enabled: ctx.nerd_fonts_enabled,
             layout,
+            selected_idx: self.selected_idx,
         }
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl crate::primitive::Primitive for IconGrid {
+    type Layout = IconGridPrimitiveLayout;
+    type Event = IconGridEvent;
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    /// The grid resolves its selection through its own
+    /// [`IconGridState`] first ([`IconGrid::live`]), so a keyboard move
+    /// the app has not echoed yet still highlights and scrolls to the
+    /// tile it landed on.
+    fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
+        let selected = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            state
+                .and_then(|s| s.downcast_ref::<IconGridState>())
+                .map(|s| self.resolved_selection(s))
+        });
+        let live = self.live_at(selected);
+        let mut out = live.layout_resolved(ctx, rect);
+        out.selected_idx = live.selected_idx;
+        out
     }
 
     fn paint(
@@ -713,7 +763,7 @@ impl crate::primitive::Primitive for IconGrid {
             use crate::primitive::PaintState;
             let paint_state = IconGridPaintState::default();
             native_surface_paint::paint(
-                self,
+                &self.live_at(Some(layout.selected_idx)),
                 layout.area,
                 &layout.layout,
                 layout.nerd_fonts_enabled,
@@ -781,7 +831,7 @@ impl crate::primitive::Primitive for IconGrid {
             if tw == 0 {
                 continue;
             }
-            let selected = tile.item_idx == self.selected_idx && self.has_focus;
+            let selected = tile.item_idx == layout.selected_idx && self.has_focus;
             let row_bg = if selected { sel_bg } else { bg };
 
             let glyph = if layout.nerd_fonts_enabled {
@@ -884,13 +934,171 @@ impl crate::primitive::Primitive for IconGrid {
     }
 }
 
-// A real keyboard-nav `handle` body (arrow keys driving `selected_idx`,
-// Enter activating the current tile) is a port issue of its own; this
-// impl's only job today is to report a real `FocusSpec::Stop` so the
-// generic `DynWidget`-seam tab-order walk and click-to-focus routing
-// (`quadraui-binding-core::engine`) see `IconGrid` as a tab stop, the same
-// as every other focusable leaf. Gated the same as the `Primitive` impl
-// above, which this impl requires.
+// ── `crate::interactive::Interactive` impl ──────────────────────────
+//
+// Arrow keys, Home/End and Page Up/Down move the selection through
+// `icon_grid_move_selection`; Enter (and the assistive-technology default
+// action) activates the selected tile; a left press selects the tile under
+// the pointer, a double-click activates it; a right press — or the Menu
+// key / Shift+F10 on the selected tile — asks for its context menu. Every
+// move is latched in `IconGridState` until the app echoes it or sets a
+// selection of its own, per `behaviour::row_window::HostLatch`.
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl crate::interactive::WidgetAction for IconGridEvent {
+    fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
+        crate::UiEvent::IconGrid(id, self)
+    }
+}
+
+/// [`crate::interactive::Interactive::State`] for [`IconGrid`]: the
+/// selection the grid's own keyboard/mouse moves landed on, held against
+/// the descriptor's [`IconGrid::selected_idx`].
+///
+/// `#[non_exhaustive]`: a future field add here is additive.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IconGridState {
+    /// The selected tile the last move landed on, against the descriptor
+    /// `selected_idx` it was made under — see
+    /// [`crate::behaviour::row_window::HostLatch`].
+    pub selected: crate::behaviour::row_window::HostLatch<usize>,
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl IconGrid {
+    /// The selected tile `state` resolves this descriptor to: the grid's
+    /// own move while the descriptor still says what it said when the
+    /// grid moved, else [`Self::selected_idx`]. Clamped into
+    /// [`Self::items`] (`0` when empty).
+    fn resolved_selection(&self, state: &IconGridState) -> usize {
+        let last = self.items.len().saturating_sub(1);
+        state.selected.get(&self.selected_idx).min(last)
+    }
+
+    /// This grid with `state`'s resolved selection applied — the
+    /// descriptor it lays out and paints as.
+    pub fn live(&self, state: Option<&IconGridState>) -> std::borrow::Cow<'_, Self> {
+        self.live_at(state.map(|s| self.resolved_selection(s)))
+    }
+
+    fn live_at(&self, selected: Option<usize>) -> std::borrow::Cow<'_, Self> {
+        match selected {
+            Some(selected_idx) if selected_idx != self.selected_idx => {
+                std::borrow::Cow::Owned(Self {
+                    selected_idx,
+                    ..self.clone()
+                })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// Move the selection to `target`, reporting
+    /// [`IconGridEvent::SelectionChanged`] when it actually moved.
+    fn select(
+        &self,
+        state: &mut IconGridState,
+        current: usize,
+        target: usize,
+    ) -> crate::Handled<IconGridEvent> {
+        if target == current {
+            return crate::Handled::Consumed;
+        }
+        state.selected.set(&self.selected_idx, target);
+        crate::Handled::Event(IconGridEvent::SelectionChanged { idx: target })
+    }
+
+    /// Where a keyboard-requested context menu opens: the centre of the
+    /// selected tile when it is on screen, else the grid's top-left.
+    fn keyboard_menu_anchor(layout: &IconGridPrimitiveLayout, idx: usize) -> crate::event::Point {
+        let area = layout.area;
+        match layout
+            .layout
+            .visible_tiles
+            .iter()
+            .find(|t| t.item_idx == idx)
+        {
+            Some(tile) => crate::event::Point::new(
+                area.x + tile.bounds.x + tile.bounds.width / 2.0,
+                area.y + tile.bounds.y + tile.bounds.height / 2.0,
+            ),
+            None => crate::event::Point::new(area.x, area.y),
+        }
+    }
+
+    fn handle_key(
+        &self,
+        state: &mut IconGridState,
+        key: &crate::event::Key,
+        modifiers: &crate::types::Modifiers,
+        layout: &IconGridPrimitiveLayout,
+    ) -> crate::Handled<IconGridEvent> {
+        use crate::event::{Key, NamedKey};
+        let total = self.items.len();
+        if total == 0 {
+            return crate::Handled::Ignored;
+        }
+        let current = layout.selected_idx.min(total - 1);
+        let accel = modifiers.ctrl || modifiers.alt || modifiers.cmd;
+        let nav = match key {
+            Key::Named(NamedKey::Left) => Some(IconGridNav::Left),
+            Key::Named(NamedKey::Right) => Some(IconGridNav::Right),
+            Key::Named(NamedKey::Up) => Some(IconGridNav::Up),
+            Key::Named(NamedKey::Down) => Some(IconGridNav::Down),
+            Key::Named(NamedKey::Home) => Some(IconGridNav::Home),
+            Key::Named(NamedKey::End) => Some(IconGridNav::End),
+            Key::Named(NamedKey::PageUp) => Some(IconGridNav::PageUp),
+            Key::Named(NamedKey::PageDown) => Some(IconGridNav::PageDown),
+            _ => None,
+        };
+        if let Some(nav) = nav.filter(|_| !accel) {
+            let grid = &layout.layout;
+            let page_rows = if grid.tile_height > 0.0 {
+                (grid.viewport_height / grid.tile_height).floor() as usize
+            } else {
+                1
+            };
+            let target = icon_grid_move_selection(current, total, grid.columns, page_rows, nav);
+            return self.select(state, current, target);
+        }
+        match key {
+            Key::Named(NamedKey::Enter) if !accel => {
+                crate::Handled::Event(IconGridEvent::ItemActivated { idx: current })
+            }
+            Key::Named(NamedKey::Menu) => {
+                crate::Handled::Event(IconGridEvent::ContextMenuRequested {
+                    idx: current,
+                    position: Self::keyboard_menu_anchor(layout, current),
+                })
+            }
+            Key::Named(NamedKey::F(10)) if modifiers.shift && !accel => {
+                crate::Handled::Event(IconGridEvent::ContextMenuRequested {
+                    idx: current,
+                    position: Self::keyboard_menu_anchor(layout, current),
+                })
+            }
+            _ => crate::Handled::Ignored,
+        }
+    }
+}
+
 #[cfg(any(
     feature = "gtk",
     feature = "tui",
@@ -898,21 +1106,77 @@ impl crate::primitive::Primitive for IconGrid {
     all(feature = "macos", target_os = "macos")
 ))]
 impl crate::interactive::Interactive for IconGrid {
-    type State = ();
-    type Action = crate::interactive::Never;
+    type State = IconGridState;
+    type Action = IconGridEvent;
 
+    /// One focus stop as a whole — the grid navigates between tiles with
+    /// its own arrow keys. `FocusSpec::None` when there is no tile for a
+    /// selection to land on.
     fn focus(&self) -> crate::interactive::FocusSpec {
-        crate::interactive::FocusSpec::Stop
+        if self.items.is_empty() {
+            crate::interactive::FocusSpec::None
+        } else {
+            crate::interactive::FocusSpec::Stop
+        }
     }
 
     fn handle(
         &self,
-        _state: &mut Self::State,
-        _event: &crate::interactive::RoutedEvent,
-        _layout: &Self::Layout,
-        _cx: &mut crate::interactive::EventCx,
+        state: &mut Self::State,
+        event: &crate::interactive::RoutedEvent,
+        layout: &Self::Layout,
+        cx: &mut crate::interactive::EventCx,
     ) -> crate::Handled<Self::Action> {
-        crate::Handled::Ignored
+        use crate::event::{MouseButton, Point};
+        use crate::interactive::{KeyEvent, PointerKind, RoutedEvent};
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(button),
+                local,
+                ..
+            } => {
+                let position = Point::new(layout.area.x + local.x, layout.area.y + local.y);
+                let hit = layout.layout.hit_test(local.x, local.y);
+                match (button, hit) {
+                    (MouseButton::Left, IconGridHit::Item(idx)) => {
+                        cx.request_focus(None);
+                        self.select(state, layout.selected_idx, idx)
+                    }
+                    (MouseButton::Left, IconGridHit::Empty) => {
+                        cx.request_focus(None);
+                        crate::Handled::Consumed
+                    }
+                    (MouseButton::Right, IconGridHit::Item(idx)) => {
+                        crate::Handled::Event(IconGridEvent::ContextMenuRequested { idx, position })
+                    }
+                    _ => crate::Handled::Ignored,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(MouseButton::Left),
+                local,
+                ..
+            } => match layout.layout.hit_test(local.x, local.y) {
+                IconGridHit::Item(idx) => {
+                    crate::Handled::Event(IconGridEvent::ItemActivated { idx })
+                }
+                IconGridHit::Empty => crate::Handled::Ignored,
+            },
+            RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
+                self.handle_key(state, key, modifiers, layout)
+            }
+            RoutedEvent::Action(crate::a11y::A11yAction::Click) if !self.items.is_empty() => {
+                crate::Handled::Event(IconGridEvent::ItemActivated {
+                    idx: layout.selected_idx.min(self.items.len() - 1),
+                })
+            }
+            _ => crate::Handled::Ignored,
+        }
+    }
+
+    fn state_summary(&self, state: &Self::State) -> crate::interactive::StateSummary {
+        crate::interactive::StateSummary::scroll(self.scroll_offset)
+            .with_selected_idx(Some(self.resolved_selection(state)))
     }
 }
 
