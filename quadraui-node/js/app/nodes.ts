@@ -646,8 +646,25 @@ export interface TreeTableOptions extends LayoutOptions {
   id?: string;
   /** Pins the selected node from app state. */
   selectedId?: string;
+  /**
+   * Pins the set of expanded node ids from app state, the same way
+   * `selectedId` pins the selection: the user's own chevron/key expand and
+   * collapse stand until this set changes. A lazy node named here with no
+   * `children` of its own yet fires `onChildrenRequested` with no chevron
+   * click needed.
+   */
+  expanded?: string[];
   /** Sorts branch nodes before leaves at every level a header click sorts. */
   foldersFirst?: boolean;
+  /** `j`/`k` navigate alongside the arrow keys. Default `true`. */
+  vimKeys?: boolean;
+  /**
+   * Seeds the header's sort indicator as `[col, ascending]` (or `[col,
+   * "Ascending"/"Descending"]`), the same "app wins only when it changes"
+   * rule `selectedId` follows -- a header click still re-sorts on top of
+   * it.
+   */
+  sort?: TableSort;
   hasFocus?: boolean;
   bordered?: boolean;
   showScrollbar?: boolean;
@@ -694,7 +711,10 @@ export function TreeTable(
   const {
     id = null,
     selectedId,
+    expanded,
     foldersFirst,
+    vimKeys,
+    sort,
     hasFocus = false,
     bordered,
     showScrollbar,
@@ -705,6 +725,7 @@ export function TreeTable(
     onActivate,
     onHeaderClick,
   } = options;
+  const wireSort = sortWire(sort);
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -714,7 +735,10 @@ export function TreeTable(
       has_focus: hasFocus,
     };
     if (selectedId !== undefined) payload.selected_id = selectedId;
+    if (expanded !== undefined) payload.expanded = expanded;
     if (foldersFirst !== undefined) payload.folders_first = foldersFirst;
+    if (vimKeys !== undefined) payload.vim_keys = vimKeys;
+    if (wireSort !== null) payload.sort = wireSort;
     if (bordered !== undefined) payload.bordered = bordered;
     if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
     if (sortOverride !== undefined) payload.sort_override = sortOverride;

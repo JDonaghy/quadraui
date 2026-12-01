@@ -1001,7 +1001,10 @@ def TreeTable(
     *,
     id: Optional[str] = None,
     selected_id: Optional[str] = None,
+    expanded: Optional[list[str]] = None,
     folders_first: Optional[bool] = None,
+    vim_keys: Optional[bool] = None,
+    sort: SortSpec = None,
     has_focus: bool = False,
     bordered: Optional[bool] = None,
     show_scrollbar: Optional[bool] = None,
@@ -1028,16 +1031,25 @@ def TreeTable(
     or Left/Right/Space on the selected branch) once that node's children
     are already loaded. `on_children_requested(id)` fires once, the first
     time a `has_children` node with no `children` of its own is expanded
-    -- answer it by re-rendering with that node's `children` filled in.
-    `on_select(id)` fires on `RowSelected` (a click or arrow-key
-    navigation); `on_activate(id)` on `RowActivated` (Enter, or a
-    double-click). `on_header_click(col)` fires on a header click
-    (`SortChanged`); the widget already re-sorts `nodes` by that column's
-    cell text at every level on its own unless `sort_override=True`, so
-    this is only needed to mirror the sort elsewhere in the app's own UI.
+    -- answer it by re-rendering with that node's `children` filled in
+    (that's also what a node named by `expanded` that has no `children`
+    yet fires, with no chevron click needed). `on_select(id)` fires on
+    `RowSelected` (a click or arrow-key navigation); `on_activate(id)` on
+    `RowActivated` (Enter, or a double-click). `on_header_click(col)`
+    fires on a header click (`SortChanged`); the widget already re-sorts
+    `nodes` by that column's cell text at every level on its own unless
+    `sort_override=True`, so this is only needed to mirror the sort
+    elsewhere in the app's own UI.
 
-    `selected_id` pins the selected node from app state; `folders_first`
-    sorts branch nodes before leaves at every level a header click sorts.
+    `selected_id` pins the selected node from app state. `expanded` pins
+    the set of expanded node ids from app state the same way -- the
+    user's own chevron/key expand and collapse stand until the app sends
+    a changed `expanded`. `folders_first` sorts branch nodes before
+    leaves at every level a header click sorts; `vim_keys` (default
+    `True`) lets `j`/`k` navigate alongside the arrow keys. `sort` seeds
+    the header's sort indicator as `(col, ascending)` (or `(col,
+    "Ascending"/"Descending")`) the same way `selected_id` seeds the
+    selection -- a header click still re-sorts on top of it.
     """
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
@@ -1049,8 +1061,14 @@ def TreeTable(
         }
         if selected_id is not None:
             payload["selected_id"] = selected_id
+        if expanded is not None:
+            payload["expanded"] = expanded
         if folders_first is not None:
             payload["folders_first"] = folders_first
+        if vim_keys is not None:
+            payload["vim_keys"] = vim_keys
+        if sort is not None:
+            payload["sort"] = _sort_wire(sort)
         if bordered is not None:
             payload["bordered"] = bordered
         if show_scrollbar is not None:

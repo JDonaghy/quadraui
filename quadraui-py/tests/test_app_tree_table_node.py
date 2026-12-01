@@ -43,7 +43,10 @@ def test_every_field_reaches_the_descriptor():
     ui = _ui(
         nodes,
         selected_id="dir",
+        expanded=["dir"],
         folders_first=True,
+        vim_keys=False,
+        sort=(0, True),
         has_focus=True,
         bordered=True,
         show_scrollbar=False,
@@ -51,7 +54,10 @@ def test_every_field_reaches_the_descriptor():
     )
     payload = _payload(ui)
     assert payload["selected_id"] == "dir"
+    assert payload["expanded"] == ["dir"]
     assert payload["folders_first"] is True
+    assert payload["vim_keys"] is False
+    assert payload["sort"] == [0, "Ascending"]
     assert payload["has_focus"] is True
     assert payload["bordered"] is True
     assert payload["show_scrollbar"] is False
@@ -65,7 +71,7 @@ def test_expanding_a_lazy_node_fires_on_children_requested_and_children_render_i
     re-rendering with that node's children filled in paints them, each
     one indented past its parent."""
     requested = []
-    state = {"nodes": [_node("dir", "dir", has_children=True)]}
+    state = {"nodes": [_node("dir", "dir folder", has_children=True)]}
 
     def view():
         return TreeTable(
@@ -78,17 +84,79 @@ def test_expanding_a_lazy_node_fires_on_children_requested_and_children_render_i
         )
 
     ui = harness(App(40, 12, view=view))
-    ui.click_text("dir")  # focus-click the row so the widget routes keys
+    ui.click_text("dir folder")  # focus-click the row so the widget routes keys
     ui.press(" ")
     assert requested == ["dir"]
     assert ui.contains("…")  # the pending-children placeholder row
 
-    state["nodes"] = [_node("dir", "dir", has_children=True, children=[_node("child", "child")])]
+    state["nodes"] = [
+        _node("dir", "dir folder", has_children=True, children=[_node("child", "child item")])
+    ]
     ui.refresh()
-    assert ui.contains("child")
-    [(parent_x, _parent_y)] = ui.locate_all("dir")
-    [(child_x, _child_y)] = ui.locate_all("child")
+    assert ui.contains("child item")
+    [(parent_x, _parent_y)] = ui.locate_all("dir folder")
+    [(child_x, _child_y)] = ui.locate_all("child item")
     assert child_x > parent_x
+
+
+def test_expanded_shows_an_already_loaded_branchs_children_with_no_chevron_click():
+    nodes = [_node("dir", "dir", has_children=True, children=[_node("child", "child item")])]
+    ui = _ui(nodes, expanded=["dir"], has_focus=True)
+    assert ui.contains("child item")
+
+
+def test_the_users_collapse_stands_until_the_app_changes_expanded():
+    nodes = [_node("dir", "dir", has_children=True, children=[_node("child", "child item")])]
+    ui = _ui(nodes, selected_id="dir", expanded=["dir"], has_focus=True)
+    assert ui.contains("child item")
+
+    ui.click_text("dir")
+    ui.press(" ")  # collapses
+    assert not ui.contains("child item")
+
+
+def test_expanded_names_a_lazy_node_and_requests_its_children_with_no_chevron_click():
+    requested = []
+    nodes = [_node("dir", "dir", has_children=True)]
+    ui = _ui(
+        nodes,
+        selected_id="dir",
+        expanded=["dir"],
+        has_focus=True,
+        on_children_requested=lambda node_id: requested.append(node_id),
+    )
+    ui.click_text("dir")  # any claimed event syncs `expanded` and asks for the children it names
+    assert requested == ["dir"]
+
+
+def test_vim_keys_false_disables_the_j_k_shortcuts():
+    selected = []
+    nodes = [_node("a", "alpha"), _node("b", "beta")]
+    ui = _ui(
+        nodes,
+        selected_id="a",
+        vim_keys=False,
+        has_focus=True,
+        on_select=lambda node_id: selected.append(node_id),
+    )
+    ui.click_text("alpha")
+    selected.clear()
+    ui.press("j")
+    assert selected == []
+    ui.press("Down")
+    assert selected == ["b"]
+
+
+def test_sort_seeds_the_headers_indicator_and_a_header_click_wins_over_it():
+    nodes = [_node("b", "beta"), _node("a", "alpha")]
+    clicked = []
+    ui = _ui(nodes, sort=(0, True), has_focus=True, on_header_click=lambda col: clicked.append(col))
+    [(_, alpha_y)] = ui.locate_all("alpha")
+    [(_, beta_y)] = ui.locate_all("beta")
+    assert alpha_y < beta_y, "seeded ascending sort puts alpha above beta"
+
+    ui.click_text("Name")
+    assert clicked == [0]
 
 
 def test_activate_fires_on_enter():
