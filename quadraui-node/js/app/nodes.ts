@@ -52,6 +52,7 @@ import type {
   Toolbar as ToolbarDescriptor,
   TreeRow as TreeRowDescriptor,
   TreeStyle,
+  TreeTableControllerNode as TreeTableControllerNodeDescriptor,
   ValidationState,
   WidgetId,
 } from "../wire";
@@ -639,6 +640,95 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_click: onClick as AnyCallback | undefined,
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
+}
+
+export interface TreeTableOptions extends LayoutOptions {
+  id?: string;
+  /** Pins the selected node from app state. */
+  selectedId?: string;
+  /** Sorts branch nodes before leaves at every level a header click sorts. */
+  foldersFirst?: boolean;
+  hasFocus?: boolean;
+  bordered?: boolean;
+  showScrollbar?: boolean;
+  /**
+   * `nodes` already arrive in the app's own order for the current sort: a
+   * header click still toggles the sort indicator and reports a
+   * `SortChanged`, but the widget does not re-order the rows itself.
+   */
+  sortOverride?: boolean;
+  onToggleExpand?: (id: string, expand: boolean) => void;
+  onChildrenRequested?: (id: string) => void;
+  onSelect?: (id: string) => void;
+  onActivate?: (id: string) => void;
+  onHeaderClick?: (col: number) => void;
+}
+
+/**
+ * A `TreeTableControllerDescriptor` -- a hierarchical outline list
+ * (Finder's list view, a lazily-scanned directory tree) over the
+ * `TreeTableController` contract widget. Rows are named by each node's own
+ * app-chosen `id` (a file path works well as one) rather than by position,
+ * so a sort or a lazily-loaded branch never invalidates an id a caller is
+ * still holding on to; a node's own expand, selection, scroll and sort
+ * state lives in the widget itself, keyed by that id, and survives a
+ * re-render that resends the same ids unchanged.
+ *
+ * `onToggleExpand(id, expand)` fires on `ToggleExpand` (the chevron, or
+ * Left/Right/Space on the selected branch) once that node's children are
+ * already loaded. `onChildrenRequested(id)` fires once, the first time a
+ * `has_children` node with no `children` of its own is expanded -- answer
+ * it by re-rendering with that node's `children` filled in. `onSelect(id)`
+ * fires on `RowSelected` (a click or arrow-key navigation); `onActivate(id)`
+ * on `RowActivated` (Enter, or a double-click). `onHeaderClick(col)` fires
+ * on a header click (`SortChanged`); the widget already re-sorts `nodes` by
+ * that column's cell text at every level on its own unless
+ * `sortOverride: true`, so this is only needed to mirror the sort elsewhere
+ * in the app's own UI.
+ */
+export function TreeTable(
+  columns: ColumnDescriptor[],
+  nodes: TreeTableControllerNodeDescriptor[],
+  options: TreeTableOptions = {},
+): Node {
+  const {
+    id = null,
+    selectedId,
+    foldersFirst,
+    hasFocus = false,
+    bordered,
+    showScrollbar,
+    sortOverride,
+    onToggleExpand,
+    onChildrenRequested,
+    onSelect,
+    onActivate,
+    onHeaderClick,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      columns,
+      nodes,
+      has_focus: hasFocus,
+    };
+    if (selectedId !== undefined) payload.selected_id = selectedId;
+    if (foldersFirst !== undefined) payload.folders_first = foldersFirst;
+    if (bordered !== undefined) payload.bordered = bordered;
+    if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
+    if (sortOverride !== undefined) payload.sort_override = sortOverride;
+    return { id: nodeId, tree_table_controller: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_toggle_expand: onToggleExpand as AnyCallback | undefined,
+    on_children_requested: onChildrenRequested as AnyCallback | undefined,
+    on_select: onSelect as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_header_click: onHeaderClick as AnyCallback | undefined,
+  });
+  return sized({ kind: "tree_table_controller", id, callbacks, children: {}, build }, options);
 }
 
 export interface ListOptions extends LayoutOptions {

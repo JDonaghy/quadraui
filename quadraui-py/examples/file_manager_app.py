@@ -3,23 +3,33 @@ cross-backend two-pane file manager (lazily-loaded folders-only tree on the
 left, one closable data-table tab per opened folder on the right, a live
 status bar), but every interactive leaf now carries its own `on_*`
 callback instead of `FileManager._handle` switching on widget id and event
-shape. Scroll, the split ratio, and the active tab remain framework-owned
-widget state -- nothing here reads or writes any of the three, same as
-the original.
+shape. Scroll, the split ratio, the active tab, and the tree's own
+expand/selection state are all framework-owned widget state -- nothing here
+reads or writes any of them directly.
 
-Each details tab is one `Table` node with no raw `data_table` dict: rows
-striped, a totals footer, the cursor row echoed back as `selected`, a header
-click re-sorting through `on_sort`, a divider drag kept as a
-`column_overrides` width, and a right-click naming the entry in the status
-bar.
+The folder tree is one `TreeTable` node with no raw `tree_table_controller`
+dict: a folder's own absolute path is its node id,
+a `has_children` branch with no `children` of its own is read lazily
+through `on_children_requested` the first time it is expanded, and
+expand/collapse, row navigation and the chevron all route through the
+widget's own key/mouse handling -- this app never flattens the tree or
+tracks a cursor row by hand. Each details tab is one `Table` node with no
+raw `data_table` dict either: rows striped, a totals footer, the cursor row
+echoed back as `selected`, a header click re-sorting through `on_sort`, a
+divider drag kept as a `column_overrides` width, and a right-click naming
+the entry in the status bar.
 
-Interaction, and the headless/`--tui`/`--native` run modes, are identical
-to `file_manager.py`'s own docstring; see that module for the walkthrough
-of what each key/click does. `--dump` (the raw-descriptor inspection mode)
-is not ported here -- it has nothing to do with the app layer this port
-exists to demonstrate, and re-adding its ~100 lines of inspection
-plumbing would undercut the shorter-and-with-no-manual-bookkeeping point
-of the port. Pass anything other than `--tui`/`--native` (including
+Interaction, and the headless/`--tui`/`--native` run modes, are close to
+`file_manager.py`'s own docstring -- see that module for the walkthrough of
+what each key/click does -- with one deliberate difference: `TreeTable`'s
+expand state lives entirely in the widget, keyed by node id, with no wire
+field an app can pre-seed, so the root folder is expanded once at startup
+with one real click-then-Right (`FileManager._expand_root`) rather than
+starting the tree on a single collapsed row. `--dump` (the raw-descriptor
+inspection mode) is not ported here -- it has nothing to do with the app
+layer this port exists to demonstrate, and re-adding its ~100 lines of
+inspection plumbing would undercut the shorter-and-with-no-manual-bookkeeping
+point of the port. Pass anything other than `--tui`/`--native` (including
 `--dump`) and this module falls back to the headless demo.
 
 One wire-level difference from the original: a details tab's own id is
@@ -33,9 +43,9 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Dict, Tuple
 
-from quadraui.app import App, Node as AppNode, SidebarPanel, Split, StatusBar, Tab, Table, Tabs, TextDisplay, Toolbar, Tree, key_name
+from quadraui.app import App, Node as AppNode, SidebarPanel, Split, StatusBar, Tab, Table, Tabs, TextDisplay, Toolbar, TreeTable, key_name
 
 if TYPE_CHECKING:
     from quadraui.wire import (
@@ -47,8 +57,7 @@ if TYPE_CHECKING:
         StatusBarSegment,
         StyledText,
         ToolbarButton,
-        TreeRow,
-        TreeStyle,
+        TreeTableControllerNode,
         UiEvent,
     )
 
@@ -56,7 +65,9 @@ if TYPE_CHECKING:
 @dataclass
 class Node:
     """One filesystem entry in the lazily-scanned model -- see
-    `file_manager.py`'s own `Node` for `children is None`'s meaning."""
+    `file_manager.py`'s own `Node` for `children is None`'s meaning. No
+    `expanded` field: the tree pane's own `TreeTable` node keeps that in
+    the widget itself, keyed by `str(path)` (see `tree_node`)."""
 
     name: str
     path: Path
@@ -64,7 +75,6 @@ class Node:
     size_bytes: int | None = None
     parent: "Node | None" = field(default=None, repr=False)
     children: list["Node"] | None = None
-    expanded: bool = False
     load_error: bool = False
 
     def subdirs(self) -> list["Node"]:
@@ -114,19 +124,16 @@ def ensure_loaded(node: Node) -> None:
 def build_root(root_path: Path) -> Node:
     root = Node(name=root_path.name or str(root_path), path=root_path, is_dir=root_path.is_dir())
     ensure_loaded(root)
-    root.expanded = True
     return root
 
 # Resent unchanged every frame, so the body split's ratio resolves as
 # uncontrolled from the second frame on -- see `Split`'s own doc.
 BODY_SPLIT_RATIO = 0.3
 
-TREE_STYLE: "TreeStyle" = {
-    "indent": 2,
-    "show_chevrons": True,
-    "chevron_expanded": "▾",
-    "chevron_collapsed": "▸",
-}
+# Untitled -- the details table on the right already has its own "Name"
+# header, and giving the tree pane the same title would make a header
+# click ambiguous about which pane it means.
+TREE_COLUMNS: "list[Column]" = [{"title": "", "width": {"Flex": 1.0}}]
 FOLDER_ICON: "Icon" = {"glyph": "\U0001f4c1", "fallback": "/", "color": None}
 FILE_ICON: "Icon" = {"glyph": "\U0001f4c4", "fallback": " ", "color": None}
 
@@ -135,30 +142,29 @@ def _styled_text(text: str) -> "StyledText":
     return {"spans": [{"text": text, "fg": None, "bg": None}]}
 
 
-def folder_rows(root: Node) -> tuple[list["TreeRow"], list[Node]]:
-    """Walk the expanded model into index-aligned `(rows, nodes)`, directories
-    only -- recomputed every frame."""
-    rows: list["TreeRow"] = []
-    nodes: list[Node] = []
+def _node_id(node: Node) -> str:
+    """`node`'s own `TreeTableControllerNode` id: its absolute path,
+    which is already the stable, app-chosen key `TreeTable` wants."""
+    return str(node.path)
 
-    def walk(node: Node, path: list[int], indent: int) -> None:
-        rows.append(
-            {
-                "path": path,
-                "indent": indent,
-                "icon": FOLDER_ICON,
-                "text": _styled_text(node.name),
-                "badge": None,
-                "is_expanded": node.expanded,
-            }
-        )
-        nodes.append(node)
-        if node.expanded:
-            for i, child in enumerate(node.subdirs()):
-                walk(child, path + [i], indent + 1)
 
-    walk(root, path=[], indent=0)
-    return rows, nodes
+def tree_node(node: Node, by_id: Dict[str, Node]) -> "TreeTableControllerNode":
+    """`node` as a `TreeTableControllerNode`, recording it (and every
+    descendant this call reaches) into `by_id` so a later callback can
+    resolve the id a `TreeTable` event names back to its own `Node`. A
+    folder whose own `children` have not been read yet (`None`) is a lazy
+    branch with no `children` key of its own -- expanding it for the
+    first time is what fires `on_children_requested` below."""
+    by_id[_node_id(node)] = node
+    payload: dict[str, object] = {"id": _node_id(node), "cells": [_styled_text(node.name)], "icon": FOLDER_ICON}
+    if node.children is None:
+        payload["has_children"] = True
+    else:
+        subdirs = node.subdirs()
+        if subdirs:
+            payload["has_children"] = True
+            payload["children"] = [tree_node(child, by_id) for child in subdirs]
+    return payload  # type: ignore[return-value]
 
 _SIZE_UNITS = ("B", "KB", "MB", "GB", "TB")
 
@@ -258,49 +264,25 @@ class FileManager:
         self.sort: DetailsSort = DEFAULT_SORT
         self.column_widths: list[float | None] = [None] * len(DETAILS_COLUMNS)
         self.detail_cursor: dict[Path, int] = {}
+        self._by_id: Dict[str, Node] = {}
         self.app = App(width, height, view=self._view, on_event=self._on_event)
         self.actions = self.app.actions
+        self._expand_root()
 
     # --- navigation helpers --------------------------------------------------
 
-    def _visible(self) -> tuple[list["TreeRow"], list[Node]]:
-        rows, nodes = folder_rows(self.root)
-        if self.cursor not in nodes:
-            node: Node | None = self.cursor
-            while node is not None and node not in nodes:
-                node = node.parent
-            self.cursor = node or self.root
-        return rows, nodes
-
-    def _move(self, delta: int) -> None:
-        rows, nodes = self._visible()
-        i = nodes.index(self.cursor)
-        self.cursor = nodes[max(0, min(len(nodes) - 1, i + delta))]
-
-    def _expand(self) -> None:
-        node = self.cursor
-        if not node.is_dir:
-            return
-        ensure_loaded(node)
-        subdirs = node.subdirs()
-        if not node.expanded and subdirs:
-            node.expanded = True
-        elif node.expanded and subdirs:
-            self.cursor = subdirs[0]
-
-    def _collapse(self) -> None:
-        node = self.cursor
-        if node.is_dir and node.expanded:
-            node.expanded = False
-        elif node.parent is not None:
-            self.cursor = node.parent
-
-    def _reveal(self, node: Node) -> None:
-        parent = node.parent
-        while parent is not None:
-            ensure_loaded(parent)
-            parent.expanded = True
-            parent = parent.parent
+    def _expand_root(self) -> None:
+        """`TreeTable`'s expand state lives in the widget itself, keyed by
+        node id, with no wire field an app can pre-seed -- so the root
+        folder is opened the same way a user would, with one real
+        click-then-Right against the tree's own first render, rather than
+        starting the pane on a single collapsed root row."""
+        self.app.push_event({"FocusChanged": "fm:tree"})
+        position = {"x": 6.0, "y": 1.0}
+        self.app.push_event({"MouseDown": {"button": "Left", "position": position, "modifiers": {}}})
+        self.app.push_event({"MouseUp": {"button": "Left", "position": position}})
+        self.app.push_event(_key_event(RIGHT_KEY))
+        self.app.step()
 
     def _open(self, node: Node | None = None) -> None:
         """Open `node` (default: the cursor) as a details tab, expanding it;
@@ -328,39 +310,42 @@ class FileManager:
         if 0 <= index < len(self.open):
             del self.open[index]
 
-    def _on_row_click(self, path: list[int], button: str) -> None:
-        if button != "Left":
-            return
-        rows, nodes = folder_rows(self.root)
-        for row, node in zip(rows, nodes):
-            if row["path"] == list(path):
-                self.cursor = node
-                ensure_loaded(node)
-                if node.subdirs():
-                    node.expanded = not node.expanded
-                return
+    def _on_tree_children_requested(self, node_id: str) -> None:
+        """A lazy branch (`has_children` with no `children` of its own) was
+        expanded for the first time: read its real subfolders and resend
+        them on the next render -- `TreeTable` paints a placeholder row
+        until then."""
+        node = self._by_id.get(node_id)
+        if node is not None:
+            ensure_loaded(node)
 
-    def _on_row_toggle_expand(self, path: list[int]) -> None:
-        rows, nodes = folder_rows(self.root)
-        for row, node in zip(rows, nodes):
-            if row["path"] == list(path):
-                ensure_loaded(node)
-                if node.subdirs():
-                    node.expanded = not node.expanded
-                return
+    def _on_tree_select(self, node_id: str) -> None:
+        node = self._by_id.get(node_id)
+        if node is not None:
+            self.cursor = node
+            self.message = ""
+
+    def _on_tree_activate(self, node_id: str) -> None:
+        node = self._by_id.get(node_id)
+        if node is not None:
+            self.cursor = node
+            self._open(node)
 
     def _activate_detail(self, folder: Node, idx: int) -> None:
         """A details-table row was activated (double-click or Enter): drill
         into a subfolder, or report a file's size. Bound to `folder`
         directly by `_details_pane`'s own closure -- no id parsing needed
-        to recover which tab this came from."""
+        to recover which tab this came from. The tree pane's own expand
+        state is the widget's, not this app's, so drilling in here moves
+        the tracked cursor (and the tree's pinned `selected_id`) but does
+        not force the folder's own tree row open -- the user expands it
+        the same way they would any other branch."""
         children = sorted_children(folder, self.sort)
         if not (0 <= idx < len(children)):
             return
         child = children[idx]
         if child.is_dir:
-            folder.expanded = True
-            self._reveal(child)
+            ensure_loaded(child)
             self.cursor = child
             self._open(child)
         else:
@@ -434,16 +419,18 @@ class FileManager:
         return StatusBar(left, right, id="fm:status")
 
     def _view(self) -> AppNode:
-        rows, nodes = self._visible()
-        selected_path = rows[nodes.index(self.cursor)]["path"]
-        tree = Tree(
-            rows,
+        by_id: Dict[str, Node] = {}
+        nodes = [tree_node(self.root, by_id)]
+        self._by_id = by_id
+        tree = TreeTable(
+            TREE_COLUMNS,
+            nodes,
             id="fm:tree",
-            selected_path=selected_path,
+            selected_id=_node_id(self.cursor),
             has_focus=True,
-            style=TREE_STYLE,
-            on_click=self._on_row_click,
-            on_toggle_expand=self._on_row_toggle_expand,
+            on_children_requested=self._on_tree_children_requested,
+            on_select=self._on_tree_select,
+            on_activate=self._on_tree_activate,
         )
         body = Split(tree, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
         chrome = SidebarPanel(body, id="fm:chrome", toolbar=TOOLBAR)
@@ -459,24 +446,21 @@ class FileManager:
         )
 
     def _on_event(self, event: "UiEvent") -> None:
-        """Only truly global input lands here: every click/row-activation
-        the view's own node callbacks above already claim never reaches
-        this at all (`App._dispatch` returns `True` for those)."""
+        """Only truly global input lands here: row navigation, expand and
+        collapse are the tree's own key handling now (claimed before this
+        is ever reached), and every click/row-activation the view's own
+        node callbacks above already claim never reaches this at all
+        (`App._dispatch` returns `True` for those). `o` is this app's own
+        extra "open" shortcut (`Enter` already opens through
+        `on_activate`); `r` refreshes the cursored folder."""
         name = key_name(event)
         if name is None:
             return
-        self.message = ""
-        if name == "Down":
-            self._move(1)
-        elif name == "Up":
-            self._move(-1)
-        elif name == "Right":
-            self._expand()
-        elif name == "Left":
-            self._collapse()
-        elif name in ("Enter", "o"):
+        if name == "o":
+            self.message = ""
             self._open()
         elif name == "r":
+            self.message = ""
             self._refresh()
 
 
@@ -519,13 +503,11 @@ def _run_headless(fm: FileManager) -> None:
         fm.app.step()
     print(fm.app.screen())
     open_names = [n.name for n in fm.open]
-    tree_state = fm.app.widget_state("fm:tree") or {}
     split_state = fm.app.widget_state("fm:split") or {}
     tabs_state = fm.app.widget_state("fm:tabs") or {}
     print(
         f"\ncursor={fm.cursor.name}  open_tabs={open_names}  "
         f"active_tab={tabs_state.get('active_tab')}  "
-        f"tree_scroll_offset={tree_state.get('scroll_offset')}  "
         f"split_ratio={split_state.get('ratio')}"
     )
 

@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         Toolbar as ToolbarDescriptor,
         TreeRow as TreeRowDescriptor,
         TreeStyle,
+        TreeTableControllerNode as TreeTableControllerNodeDescriptor,
         ValidationState,
     )
 
@@ -67,6 +68,7 @@ __all__ = [
     "Tabs",
     "Tree",
     "Table",
+    "TreeTable",
     "List",
     "StatusBar",
     "TextDisplay",
@@ -991,6 +993,80 @@ def Table(
         on_click=on_click,
     )
     return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
+
+
+def TreeTable(
+    columns: list["ColumnDescriptor"],
+    nodes: list["TreeTableControllerNodeDescriptor"],
+    *,
+    id: Optional[str] = None,
+    selected_id: Optional[str] = None,
+    folders_first: Optional[bool] = None,
+    has_focus: bool = False,
+    bordered: Optional[bool] = None,
+    show_scrollbar: Optional[bool] = None,
+    sort_override: Optional[bool] = None,
+    on_toggle_expand: Optional[Callable[[str, bool], None]] = None,
+    on_children_requested: Optional[Callable[[str], None]] = None,
+    on_select: Optional[Callable[[str], None]] = None,
+    on_activate: Optional[Callable[[str], None]] = None,
+    on_header_click: Optional[Callable[[int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `TreeTableControllerDescriptor` -- a hierarchical outline list
+    (Finder's list view, a lazily-scanned directory tree) over the
+    `TreeTableController` contract widget. Rows are named by each node's
+    own app-chosen `id` (a file path works well as one) rather than by
+    position, so a sort or a lazily-loaded branch never invalidates an id
+    a caller is still holding on to; a node's own expand, selection, scroll
+    and sort state lives in the widget itself, keyed by that id, and
+    survives a re-render that resends the same ids unchanged.
+
+    `on_toggle_expand(id, expand)` fires on `ToggleExpand` (the chevron,
+    or Left/Right/Space on the selected branch) once that node's children
+    are already loaded. `on_children_requested(id)` fires once, the first
+    time a `has_children` node with no `children` of its own is expanded
+    -- answer it by re-rendering with that node's `children` filled in.
+    `on_select(id)` fires on `RowSelected` (a click or arrow-key
+    navigation); `on_activate(id)` on `RowActivated` (Enter, or a
+    double-click). `on_header_click(col)` fires on a header click
+    (`SortChanged`); the widget already re-sorts `nodes` by that column's
+    cell text at every level on its own unless `sort_override=True`, so
+    this is only needed to mirror the sort elsewhere in the app's own UI.
+
+    `selected_id` pins the selected node from app state; `folders_first`
+    sorts branch nodes before leaves at every level a header click sorts.
+    """
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "columns": columns,
+            "nodes": nodes,
+            "has_focus": has_focus,
+        }
+        if selected_id is not None:
+            payload["selected_id"] = selected_id
+        if folders_first is not None:
+            payload["folders_first"] = folders_first
+        if bordered is not None:
+            payload["bordered"] = bordered
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
+        if sort_override is not None:
+            payload["sort_override"] = sort_override
+        return {"id": node_id, "tree_table_controller": payload}
+
+    callbacks = _callbacks(
+        on_toggle_expand=on_toggle_expand,
+        on_children_requested=on_children_requested,
+        on_select=on_select,
+        on_activate=on_activate,
+        on_header_click=on_header_click,
+    )
+    return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
 
 
 def List(
