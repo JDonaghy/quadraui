@@ -10,6 +10,10 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ## [Unreleased]
 
+### Added
+
+- `quadraui.app.Table` takes every `DataTable` field: `selected`, `sort` (`(col, ascending)`), `has_focus`, `striped`, `bordered`, `column_overrides`, `footer` and `window` (an `ItemsWindow`), plus `on_sort(col, ascending)` (a header click, with the direction it asks for), `on_column_resized(col, width)` and `on_rows_requested(start, count)` (`RowsRequested`) callbacks (#3087). `examples/file_manager_app.py` uses them for sortable, striped, totalled details tables.
+
 ## [0.13.1] - 2026-11-30
 ## [0.13.0] - 2026-11-30
 ## [0.12.2] - 2026-11-28

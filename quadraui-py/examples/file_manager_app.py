@@ -7,6 +7,12 @@ shape. Scroll, the split ratio, and the active tab remain framework-owned
 widget state -- nothing here reads or writes any of the three, same as
 the original.
 
+Each details tab is one `Table` node with no raw `data_table` dict: rows
+striped, a totals footer, the cursor row echoed back as `selected`, a header
+click re-sorting through `on_sort`, a divider drag kept as a
+`column_overrides` width, and a right-click naming the entry in the status
+bar.
+
 Interaction, and the headless/`--tui`/`--native` run modes, are identical
 to `file_manager.py`'s own docstring; see that module for the walkthrough
 of what each key/click does. `--dump` (the raw-descriptor inspection mode)
@@ -27,7 +33,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Tuple
 
 from quadraui.app import App, Node as AppNode, SidebarPanel, Split, StatusBar, Tab, Table, Tabs, TextDisplay, Toolbar, Tree, key_name
 
@@ -168,11 +174,32 @@ def _human_size(n: int | None) -> str:
     return f"{int(size)} {_SIZE_UNITS[i]}" if i == 0 else f"{size:.1f} {_SIZE_UNITS[i]}"
 
 
-def details_rows(folder: Node) -> list["DataRow"]:
-    """The data_table rows for one opened folder's contents, subfolders
-    first (sorted by `_sort_key` already), a trailing "/" marking a
+# A details table's sort: `(column, ascending)`. Column 0 keeps folders
+# ahead of files in either direction, the way a file manager lists them.
+DetailsSort = Tuple[int, bool]
+DEFAULT_SORT: DetailsSort = (0, True)
+
+
+def sorted_children(folder: Node, sort: DetailsSort = DEFAULT_SORT) -> list[Node]:
+    """`folder`'s children in the order its details table shows them."""
+    col, ascending = sort
+    children = list(folder.children or [])
+    if col == 1:
+        children.sort(key=lambda c: (c.size_bytes or 0, c.name.lower()), reverse=not ascending)
+    elif col == 2:
+        children.sort(key=lambda c: (c.is_dir, c.name.lower()), reverse=not ascending)
+    else:
+        dirs = sorted((c for c in children if c.is_dir), key=lambda c: c.name.lower(), reverse=not ascending)
+        files = sorted((c for c in children if not c.is_dir), key=lambda c: c.name.lower(), reverse=not ascending)
+        children = dirs + files
+    return children
+
+
+def details_rows(folder: Node, sort: DetailsSort = DEFAULT_SORT) -> list["DataRow"]:
+    """The data_table rows for one opened folder's contents, in `sort`
+    order (subfolders first by default), a trailing "/" marking a
     navigable row."""
-    children = folder.children or []
+    children = sorted_children(folder, sort)
     if not children:
         note = "(unreadable)" if folder.load_error else "(empty folder)"
         return [{"cells": [_styled_text(note), _styled_text(""), _styled_text("")]}]
@@ -183,6 +210,15 @@ def details_rows(folder: Node) -> list["DataRow"]:
         size = "" if child.is_dir else _human_size(child.size_bytes)
         rows.append({"cells": [_styled_text(name), _styled_text(size), _styled_text(kind)]})
     return rows
+
+
+def details_footer(folder: Node) -> "DataRow":
+    """The pinned totals row under a details table."""
+    children = folder.children or []
+    files = [c for c in children if not c.is_dir]
+    total = sum(c.size_bytes or 0 for c in files)
+    count = f"{len(children)} item{'s' if len(children) != 1 else ''}"
+    return {"cells": [_styled_text(count), _styled_text(_human_size(total) if files else ""), _styled_text("")]}
 
 DETAILS_COLUMNS: "list[Column]" = [
     {"title": "Name", "width": {"Flex": 2.0}, "align": "Left"},
@@ -219,6 +255,9 @@ class FileManager:
         self.cursor: Node = self.root
         self.open: list[Node] = []
         self.message = ""
+        self.sort: DetailsSort = DEFAULT_SORT
+        self.column_widths: list[float | None] = [None] * len(DETAILS_COLUMNS)
+        self.detail_cursor: dict[Path, int] = {}
         self.app = App(width, height, view=self._view, on_event=self._on_event)
         self.actions = self.app.actions
 
@@ -315,7 +354,7 @@ class FileManager:
         into a subfolder, or report a file's size. Bound to `folder`
         directly by `_details_pane`'s own closure -- no id parsing needed
         to recover which tab this came from."""
-        children = folder.children or []
+        children = sorted_children(folder, self.sort)
         if not (0 <= idx < len(children)):
             return
         child = children[idx]
@@ -336,26 +375,53 @@ class FileManager:
                 id="fm:empty",
             )
 
-        def _make_on_activate(folder: Node) -> Callable[[int], None]:
-            def on_activate(idx: int) -> None:
-                self._activate_detail(folder, idx)
-
-            return on_activate
-
         tabs = [
-            Tab(
-                Table(
-                    DETAILS_COLUMNS,
-                    details_rows(folder),
-                    id=f"fm:grid:{i}",
-                    on_activate=_make_on_activate(folder),
-                ),
-                title=folder.name,
-                closable=True,
-            )
+            Tab(self._details_table(i, folder), title=folder.name, closable=True)
             for i, folder in enumerate(self.open)
         ]
         return Tabs(tabs, id="fm:tabs", closable=True, on_close=self._close_tab)
+
+    def _details_table(self, index: int, folder: Node) -> AppNode:
+        """One details tab's table. Each callback closes over `folder`, so
+        no id parsing is needed to recover which tab an event came from."""
+
+        def on_activate(idx: int) -> None:
+            self._activate_detail(folder, idx)
+
+        def on_select(idx: int) -> None:
+            self.detail_cursor[folder.path] = idx
+
+        def on_context_menu(idx: int, _position: object) -> None:
+            children = sorted_children(folder, self.sort)
+            if 0 <= idx < len(children):
+                self.detail_cursor[folder.path] = idx
+                self.message = f"menu: {children[idx].name}"
+
+        return Table(
+            DETAILS_COLUMNS,
+            details_rows(folder, self.sort),
+            id=f"fm:grid:{index}",
+            selected=self.detail_cursor.get(folder.path),
+            sort=self.sort,
+            striped=True,
+            column_overrides=self.column_widths,
+            footer=details_footer(folder),
+            on_activate=on_activate,
+            on_select=on_select,
+            on_sort=self._on_sort,
+            on_column_resized=self._on_column_resized,
+            on_context_menu=on_context_menu,
+        )
+
+    def _on_sort(self, col: int, ascending: bool) -> None:
+        """A header click: re-sort every details table, dropping each
+        table's cursor since its row no longer means the same entry."""
+        self.sort = (col, ascending)
+        self.detail_cursor.clear()
+
+    def _on_column_resized(self, col: int, width: float) -> None:
+        if 0 <= col < len(self.column_widths):
+            self.column_widths[col] = width
 
     def _status_leaf(self) -> AppNode:
         node = self.cursor

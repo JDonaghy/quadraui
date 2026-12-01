@@ -272,6 +272,62 @@ def test_activating_a_file_row_reports_it_without_opening_a_tab(ui):
     assert "a1.txt" in _status(ui).text_of("left_segments")
 
 
+def test_details_table_is_striped_sorted_and_totalled(ui):
+    """A details table paints through the `Table` node's own fields: rows
+    striped, the Name column marked as the ascending sort, and a pinned
+    footer counting the folder's entries."""
+    ui.press("Down")   # -> alpha
+    ui.press("Enter")  # open alpha
+    table = ui.find(role="data_table")
+    assert table["striped"] is True
+    assert table["sort"] == [0, "Ascending"]
+    assert table["footer"]["cells"][0]["spans"][0]["text"] == "3 items"
+    ui.assert_text("▲", "3 items")
+
+
+def test_header_click_reverses_the_details_sort(ui):
+    """Clicking the sorted Name header flips it to descending -- folders
+    still ahead of files, each group reversed -- and activating a row then
+    opens the entry that row shows, not the one at that index before."""
+    ui.press("Down")   # -> alpha
+    ui.press("Enter")  # open alpha
+    assert _details_names(ui) == ["sub/", "a1.txt", "a2.txt"]
+
+    ui.click_text("Name")
+    assert _details_names(ui) == ["sub/", "a2.txt", "a1.txt"]
+    ui.assert_text("▼")
+
+    ui.find(role="data_table").row("a2.txt").double_click()
+    assert "a2.txt" in _status(ui).text_of("left_segments")
+
+
+def test_row_selection_is_echoed_back_as_the_details_cursor(ui):
+    ui.press("Down")   # -> alpha
+    ui.press("Enter")  # open alpha
+    ui.find(role="data_table").row("a1.txt").click()
+    table = ui.find(role="data_table")
+    assert table["selected_idx"] == 1
+    assert table.selected_row.text.startswith("a1.txt")
+
+
+def test_right_click_on_a_details_row_names_it(ui):
+    ui.press("Down")   # -> alpha
+    ui.press("Enter")  # open alpha
+    x, y = ui.locate_all("a2.txt")[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
+    ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
+    assert "menu: a2.txt" in _status(ui).text_of("left_segments")
+
+
+def test_column_resize_is_kept_as_a_column_override(ui):
+    ui.press("Down")   # -> alpha
+    ui.press("Enter")  # open alpha
+    grid = ui.find(role="data_table")
+    ui.dispatch({"DataTable": (grid.id, {"ColumnResized": {"col": 0, "width": 30.0}})})
+    assert ui.find(role="data_table")["column_overrides"] == [30.0, None, None]
+
+
 # --- tabs: click to switch, close to remove ----------------------------------
 
 
