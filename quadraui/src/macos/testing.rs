@@ -109,12 +109,6 @@ pub struct MacDriver<A: AppLogic> {
     surface: BitmapSurface,
     width: u32,
     height: u32,
-    /// Backs [`Self::note_mouse_moved`]/[`Self::flush_pending_mouse_move`]
-    /// — the same [`super::events::MouseMoveCoalescer`] the live
-    /// `QuadraView` responder uses, so a test exercises the exact
-    /// "note many, dispatch once" contract production hover coalescing
-    /// relies on.
-    mouse_move_coalescer: super::events::MouseMoveCoalescer,
 }
 
 impl<A: AppLogic> MacDriver<A> {
@@ -164,7 +158,6 @@ impl<A: AppLogic> MacDriver<A> {
             surface,
             width,
             height,
-            mouse_move_coalescer: super::events::MouseMoveCoalescer::default(),
         };
         driver.render();
         driver
@@ -278,30 +271,14 @@ impl<A: AppLogic> MacDriver<A> {
         })
     }
 
-    /// Note a hover-only pointer move without dispatching it — the
-    /// headless counterpart of the live `QuadraView`'s
-    /// `mouseMoved:`/`mouseDragged:` responders noting into their own
-    /// coalescer instead of calling `dispatch` directly (see
-    /// [`super::run::QuadraView::note_mouse_move`]'s doc). Unlike
-    /// [`Self::mouse_move`], this performs no dispatch and no repaint by
-    /// itself — call [`Self::flush_pending_mouse_move`] to actually apply
-    /// it. A test that notes many positions and flushes once exercises
-    /// the exact "one dispatch per batch" contract production coalescing
-    /// relies on.
-    pub fn note_mouse_moved(&mut self, x: f32, y: f32) {
-        self.mouse_move_coalescer
-            .note(x as f64, y as f64, ButtonMask::default());
-    }
-
-    /// Dispatch the latest [`Self::note_mouse_moved`]-noted position, if
-    /// any, exactly once — the headless counterpart of
-    /// [`super::run::QuadraView::flush_pending_mouse_move`]. A no-op
-    /// (`Reaction::Continue`, no repaint) when nothing is pending.
-    pub fn flush_pending_mouse_move(&mut self) -> Reaction {
-        let Some(ev) = self.mouse_move_coalescer.take_pending() else {
-            return Reaction::Continue;
-        };
-        self.dispatch(ev)
+    /// Deliver `points` as one burst of hover moves, coalesced as `mouseMoved:` is.
+    pub fn mouse_move_burst(&mut self, points: &[(f32, f32)]) -> Reaction {
+        let moves = crate::desktop::MouseMoveCoalescer::default();
+        points
+            .iter()
+            .for_each(|&(x, y)| moves.note(x.into(), y.into(), None));
+        let pending = moves.take_pending();
+        pending.map_or(Reaction::Continue, |ev| self.dispatch(ev))
     }
 
     /// Release the left mouse button at `(x, y)`.

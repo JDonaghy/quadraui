@@ -27,10 +27,7 @@
 //!   `applicationShouldTerminate:` (Cmd-Q / the app-menu Quit item) can
 //!   run the exact `UiEvent::WindowClose` veto decision
 //!   `QuadraView::windowShouldClose:` runs for the traffic-light button —
-//!   see that method's doc. `mouseMoved:`/`mouseDragged:` are the one
-//!   exception: they note their position into `mouse_move_coalescer`
-//!   instead of calling `handle` straight away — see
-//!   [`QuadraView::note_mouse_move`]'s doc.
+//!   see that method's doc.
 //!
 //!   These two hooks are **not** disjoint paths. *Two* separate routes
 //!   land back in `applicationShouldTerminate:` after the app has already
@@ -98,8 +95,8 @@ use objc2_foundation::{
 use super::backend::{mac_cursor_for_shape, MacBackend};
 use super::events::{
     ease_out_cubic, fold_wheel_momentum_remaining, ns_files_dropped, ns_key_to_uievent,
-    ns_mouse_down, ns_mouse_up, route_wheel_event, wheel_momentum_quantized_target,
-    MouseMoveCoalescer, WheelRouting, WHEEL_MOMENTUM_DURATION, WHEEL_MOMENTUM_TICK,
+    ns_mouse_down, ns_mouse_up, route_wheel_event, wheel_momentum_quantized_target, WheelRouting,
+    WHEEL_MOMENTUM_DURATION, WHEEL_MOMENTUM_TICK,
 };
 use super::text::make_font;
 // Reuses the tray icon's AppKit-decoder for the Dock/app-switcher
@@ -122,7 +119,7 @@ use crate::runtime::{self, ReactionSink, ResizeDebouncer, RESIZE_SETTLE};
 // `crate::runtime`.
 pub(crate) use crate::runtime::EventOutcome;
 use crate::transition::Transition;
-use crate::{ButtonMask, Point, RunError, ScrollDelta, UiEvent};
+use crate::{MouseButton, Point, RunError, ScrollDelta, UiEvent};
 
 /// Opaque stand-in for the C type `CGContext`. We only ever hold a
 /// `*mut OpaqueCGContext`, which we then cast to `core-graphics`'
@@ -637,10 +634,8 @@ pub(crate) struct QuadraViewIvars {
     cursor_tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     /// A frame skipped under re-entrant borrow contention — see [`app_closures`].
     paint_deferred: crate::desktop::DeferredPaint,
-    /// The latest `mouseMoved:`/`mouseDragged:` position not yet
-    /// dispatched — see [`Self::note_mouse_move`]'s doc and
-    /// [`MouseMoveCoalescer`]'s module-level doc.
-    mouse_move_coalescer: RefCell<MouseMoveCoalescer>,
+    /// Pointer moves not yet dispatched — see [`QuadraView::note_move`].
+    mouse_moves: crate::desktop::MouseMoveCoalescer,
 }
 
 define_class!(
@@ -668,13 +663,7 @@ define_class!(
     impl QuadraView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            // Flush any coalesced pointer move before painting, so this
-            // frame reflects the pointer's latest position rather than a
-            // stale one from earlier in the same batch of `mouseMoved:`/
-            // `mouseDragged:` calls — see [`Self::flush_pending_mouse_move`]'s
-            // doc.
-            self.flush_pending_mouse_move();
-
+            self.flush_moves();
             let bounds = self.bounds();
             let scale = self
                 .window()
@@ -877,99 +866,59 @@ define_class!(
             }
 
             let (x, y, flags) = self.locate(event);
-            let button = event.buttonNumber() as i64;
-            self.dispatch(ns_mouse_down(button, x, y, flags));
+            self.dispatch(ns_mouse_down(event.buttonNumber() as i64, x, y, flags));
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn objc_right_mouse_down(&self, event: &NSEvent) {
             let (x, y, flags) = self.locate(event);
-            let button = event.buttonNumber() as i64;
-            self.dispatch(ns_mouse_down(button, x, y, flags));
+            self.dispatch(ns_mouse_down(event.buttonNumber() as i64, x, y, flags));
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn objc_other_mouse_down(&self, event: &NSEvent) {
             let (x, y, flags) = self.locate(event);
-            let button = event.buttonNumber() as i64;
-            self.dispatch(ns_mouse_down(button, x, y, flags));
+            self.dispatch(ns_mouse_down(event.buttonNumber() as i64, x, y, flags));
         }
 
         #[unsafe(method(mouseUp:))]
         fn objc_mouse_up(&self, event: &NSEvent) {
             let (x, y, _flags) = self.locate(event);
-            let button = event.buttonNumber() as i64;
-            self.dispatch(ns_mouse_up(button, x, y));
+            self.dispatch(ns_mouse_up(event.buttonNumber() as i64, x, y));
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn objc_right_mouse_up(&self, event: &NSEvent) {
             let (x, y, _flags) = self.locate(event);
-            let button = event.buttonNumber() as i64;
-            self.dispatch(ns_mouse_up(button, x, y));
+            self.dispatch(ns_mouse_up(event.buttonNumber() as i64, x, y));
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn objc_other_mouse_up(&self, event: &NSEvent) {
             let (x, y, _flags) = self.locate(event);
-            let button = event.buttonNumber() as i64;
-            self.dispatch(ns_mouse_up(button, x, y));
+            self.dispatch(ns_mouse_up(event.buttonNumber() as i64, x, y));
         }
 
         // ── Mouse move / drag ────────────────────────────────────
-        //
-        // Each of these notes the move into `mouse_move_coalescer` instead
-        // of dispatching it straight away — see [`Self::note_mouse_move`]'s
-        // doc and [`MouseMoveCoalescer`]'s module-level doc for why. The
-        // noted position is actually dispatched exactly once, right before
-        // the next paint, by [`Self::flush_pending_mouse_move`] (called
-        // from `draw_rect:` and from [`Self::dispatch`] itself so a
-        // same-pass `MouseDown`/`MouseUp` still sees an up-to-date pointer
-        // position).
 
         #[unsafe(method(mouseMoved:))]
         fn objc_mouse_moved(&self, event: &NSEvent) {
-            let (x, y, _flags) = self.locate(event);
-            self.note_mouse_move(x, y, ButtonMask::default());
+            self.note_move(event, None);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn objc_mouse_dragged(&self, event: &NSEvent) {
-            let (x, y, _flags) = self.locate(event);
-            self.note_mouse_move(
-                x,
-                y,
-                ButtonMask {
-                    left: true,
-                    ..Default::default()
-                },
-            );
+            self.note_move(event, Some(MouseButton::Left));
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn objc_right_mouse_dragged(&self, event: &NSEvent) {
-            let (x, y, _flags) = self.locate(event);
-            self.note_mouse_move(
-                x,
-                y,
-                ButtonMask {
-                    right: true,
-                    ..Default::default()
-                },
-            );
+            self.note_move(event, Some(MouseButton::Right));
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn objc_other_mouse_dragged(&self, event: &NSEvent) {
-            let (x, y, _flags) = self.locate(event);
-            self.note_mouse_move(
-                x,
-                y,
-                ButtonMask {
-                    middle: true,
-                    ..Default::default()
-                },
-            );
+            self.note_move(event, Some(MouseButton::Middle));
         }
 
         // ── Scroll wheel + key down ──────────────────────────────
@@ -1407,7 +1356,7 @@ impl QuadraView {
             appearance_change_seen: Cell::new(false),
             cursor_tracking_area: RefCell::new(None),
             paint_deferred: Default::default(),
-            mouse_move_coalescer: RefCell::new(MouseMoveCoalescer::default()),
+            mouse_moves: Default::default(),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1502,36 +1451,16 @@ impl QuadraView {
             .collect()
     }
 
-    /// Note a `mouseMoved:`/`mouseDragged:` position for lazy dispatch
-    /// instead of calling [`Self::dispatch`] immediately — see
-    /// [`MouseMoveCoalescer`]'s module-level doc for why. Requests a
-    /// repaint eagerly: `setNeedsDisplay:` is cheap to call repeatedly
-    /// (AppKit itself coalesces a dirty view to one display pass), and
-    /// doing so here is what makes [`Self::flush_pending_mouse_move`]'s
-    /// `drawRect:` call site actually run promptly rather than waiting on
-    /// some unrelated future redraw request.
-    fn note_mouse_move(&self, x: f64, y: f64, buttons: ButtonMask) {
-        self.ivars()
-            .mouse_move_coalescer
-            .borrow_mut()
-            .note(x, y, buttons);
+    /// Defers a pointer move to the next paint ([`crate::desktop::MouseMoveCoalescer`]).
+    fn note_move(&self, event: &NSEvent, held: Option<MouseButton>) {
+        let (x, y, _flags) = self.locate(event);
+        self.ivars().mouse_moves.note(x, y, held);
         self.setNeedsDisplay(true);
     }
 
-    /// Dispatch the latest [`Self::note_mouse_move`]-noted position, if
-    /// any, exactly once, draining whatever accumulated since the last
-    /// flush. Called from `drawRect:` (so the frame about to paint
-    /// reflects the pointer's current position rather than a stale one)
-    /// and from the top of [`Self::dispatch`] (so a `MouseDown`/`MouseUp`
-    /// landing in the same event-processing pass as a still-unflushed
-    /// move sees an up-to-date pointer position/drag state first).
-    fn flush_pending_mouse_move(&self) {
-        let pending = self
-            .ivars()
-            .mouse_move_coalescer
-            .borrow_mut()
-            .take_pending();
-        if let Some(ev) = pending {
+    /// Dispatches the deferred pointer move, if any, before a paint or event.
+    fn flush_moves(&self) {
+        if let Some(ev) = self.ivars().mouse_moves.take_pending() {
             self.dispatch(ev);
         }
     }
@@ -1561,16 +1490,9 @@ impl QuadraView {
     /// `performDragOperation:`'s own `dropped_paths` call, before it
     /// reaches the `dispatch` this method serves) are guarded separately
     /// by [`Self::dropped_paths_guarded`] — see its doc.
-    ///
-    /// Flushes [`Self::flush_pending_mouse_move`] first for any `ev` other
-    /// than a coalesced move's own replay (guarded by the `matches!` check
-    /// below so that replay doesn't re-enter the flush it's already
-    /// inside) — so a `MouseDown`/`MouseUp` that lands in the same
-    /// event-processing pass as a still-unflushed move sees an up-to-date
-    /// pointer position/drag state before `dispatch_event` acts on it.
     fn dispatch(&self, ev: UiEvent) {
         if !matches!(ev, UiEvent::MouseMoved { .. }) {
-            self.flush_pending_mouse_move();
+            self.flush_moves();
         }
         let reaction = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (self.ivars().handle)(ev)

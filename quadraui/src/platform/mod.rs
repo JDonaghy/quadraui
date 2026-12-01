@@ -38,6 +38,9 @@
 //!   `win::run`'s `QUADRAUI_WIN_SMOKE_MS`/`_SMOKE_PASTE` one-shot
 //!   `WM_TIMER` check alongside GTK's `QUADRAUI_GTK_SMOKE_MS`/
 //!   `_SMOKE_PASTE`.
+//! - [`MouseMoveCoalescer`] — collapses the pointer moves a run loop
+//!   delivers between two paints into one dispatch. Adopted by
+//!   `macos::run`'s `mouseMoved:`/`mouseDragged:` responders.
 //! - [`ALL_RESIZE_EDGES`] / [`all_pointer_shapes`] — an enum-walk
 //!   scaffold for a [`PointerShape`] → native-cursor lookup table.
 //!   Every backend still owns its own table (cursor *names*/objects are
@@ -118,6 +121,8 @@ pub(crate) mod open_url;
 pub(crate) mod open_with;
 pub(crate) mod panic_report;
 pub(crate) mod paste;
+#[cfg(any(test, all(feature = "macos", target_os = "macos")))]
+pub(crate) mod pointer_coalesce;
 pub(crate) mod pointer_shape;
 pub(crate) mod reentrancy;
 pub(crate) mod reveal;
@@ -145,6 +150,9 @@ pub(crate) use open_with::*;
 pub(crate) use panic_report::*;
 #[allow(unused_imports)]
 pub(crate) use paste::*;
+#[cfg(any(test, all(feature = "macos", target_os = "macos")))]
+#[allow(unused_imports)]
+pub(crate) use pointer_coalesce::*;
 #[allow(unused_imports)]
 pub(crate) use pointer_shape::*;
 #[allow(unused_imports)]
