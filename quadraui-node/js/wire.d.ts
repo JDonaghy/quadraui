@@ -160,6 +160,22 @@ export interface BottomPanelTabDescriptor {
   label?: string | null;
 }
 
+/** Declarative description of a breadcrumb bar. */
+export interface Breadcrumbs {
+  crumbs: Crumb[];
+  focused_index?: number | null; // Index into `Self::crumbs` of the keyboard-focused crumb, for the host to paint the focus ring on — the same app-threaded-back convention `crate::TabChrome::focused_index` uses.
+  has_focus?: boolean; // Whether this bar currently holds keyboard focus.
+  id: WidgetId;
+  overflow?: BreadcrumbsOverflow; // Which crumbs collapse into the `…` token when the strip doesn't fit.
+  separator?: string; // Themed glyph painted between crumbs, surrounded by one space on each side at paint time.
+}
+
+/** Events a `Breadcrumbs` bar's `Interactive::handle` can produce. */
+export type BreadcrumbsEvent = "EditRequested" | _BreadcrumbsEventDict;
+
+/** Which crumbs `Breadcrumbs::layout` collapses into the `…` token when the strip doesn't fit `bar_width`. The last crumb is never elided under either variant. */
+export type BreadcrumbsOverflow = "Left" | "Middle";
+
 /** Declarative description of a standalone button. */
 export interface Button {
   disabled?: boolean; // When `true`, `Button::handle_key` and `Button::click` both return `None` — same "disabled means inert, not hidden" contract every other primitive's `disabled` flag follows.
@@ -436,6 +452,12 @@ export type ContextMenuPlacement = "AnchorPoint" | "Below" | "Above";
 
 /** How a `FormField`'s control column (the checkbox / input / slider / dropdown etc., as opposed to its label) is sized. Set on `Form::control_width` as the form-wide default, or on `FormField::control_width` to override a single field. Every non-item-based field kind (`Toggle`, `TextInput`, `PasswordInput`, `TextArea`, `ReadOnly`, `Slider`, `ColorPicker`, `Dropdown`, `ComboBox`, `DatePicker`, `Button`) starts its control at the same column, right after the shared label column, in every mode but `ControlWidth::ContentEnd`, which places it against the row's right edge instead. */
 export type ControlWidth = ("Fill" | "Content" | "ContentEnd") | _ControlWidthDict;
+
+/** One crumb in a `Breadcrumbs` bar. */
+export interface Crumb {
+  icon?: Icon | null;
+  text: string;
+}
 
 /** Cursor position within the visible window area (view-line + char column). */
 export interface CursorPos {
@@ -935,6 +957,7 @@ export interface LayoutLeafNode {
   a11y?: LeafA11y | null;
   activity_bar?: ActivityBar;
   board?: BoardModel;
+  breadcrumbs?: Breadcrumbs;
   button?: Button;
   canvas?: Canvas;
   cell_grid?: CellGrid;
@@ -1436,6 +1459,7 @@ export interface Rect {
 export interface RenderFrameDict {
   activity_bar?: ActivityBar | null;
   board?: BoardModel | null;
+  breadcrumbs?: Breadcrumbs | null;
   button?: Button | null;
   canvas?: Canvas | null;
   cell_grid?: CellGrid | null;
@@ -2158,7 +2182,7 @@ export type Weekday = "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday"
 export type WidgetId = string;
 
 /** Every leaf widget kind key a layout-tree leaf node may carry. */
-export type WidgetKind = "activity_bar" | "board" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
+export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
 
 /** What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps. */
 export interface WidgetStateSnapshot {
@@ -2189,6 +2213,26 @@ export type _AuxHitDict = { Action: string; };
 export type _BoardActionDict = { SelectCard: WidgetId; } | { OpenIssue: WidgetId; } | { ContextMenu: [WidgetId, Point]; } | { MoveSelection: MoveDir; } | { OpenReview: WidgetId; };
 
 export type _BottomPanelEventDict = { TabActivated: string; } | { TabClosed: string; } | { Resized: number; };
+
+export interface _BreadcrumbsEventCrumbClicked {
+  index: number;
+}
+
+export interface _BreadcrumbsEventCrumbMenuRequested {
+  index: number;
+  position: Point;
+}
+
+export type _BreadcrumbsEventDict = { CrumbClicked: _BreadcrumbsEventCrumbClicked; } | { OverflowClicked: _BreadcrumbsEventOverflowClicked; } | { CrumbMenuRequested: _BreadcrumbsEventCrumbMenuRequested; } | { FocusMoved: _BreadcrumbsEventFocusMoved; };
+
+export interface _BreadcrumbsEventFocusMoved {
+  index: number;
+}
+
+export interface _BreadcrumbsEventOverflowClicked {
+  anchor: Rect;
+  hidden: number[];
+}
 
 export interface _CanvasEventRegionClicked {
   button: MouseButton;
@@ -3440,7 +3484,7 @@ export interface _UiEventCommandCenterActivated {
   widget: WidgetId;
 }
 
-export type _UiEventDict = { Accelerator: [AcceleratorId, Modifiers]; } | { GlobalShortcut: GlobalShortcutId; } | { KeyPressed: _UiEventKeyPressed; } | { CharTyped: string; } | { MouseDown: _UiEventMouseDown; } | { MouseUp: _UiEventMouseUp; } | { MouseMoved: _UiEventMouseMoved; } | { MouseEntered: _UiEventMouseEntered; } | { MouseLeft: _UiEventMouseLeft; } | { DoubleClick: _UiEventDoubleClick; } | { Scroll: _UiEventScroll; } | { WindowResized: _UiEventWindowResized; } | { WindowFocused: boolean; } | { DpiChanged: number; } | { WindowStateChanged: _UiEventWindowStateChanged; } | { FilesDropped: _UiEventFilesDropped; } | { ClipboardPaste: string; } | { OpenRequested: _UiEventOpenRequested; } | { TextCopied: string; } | { FocusChanged: WidgetId | null; } | { SystemThemeChanged: SystemTheme; } | { PowerStateChanged: _UiEventPowerStateChanged; } | { ScrollOffsetChanged: _UiEventScrollOffsetChanged; } | { RowsRequested: _UiEventRowsRequested; } | { ScrollbarMoved: _UiEventScrollbarMoved; } | { SwitchToggled: _UiEventSwitchToggled; } | { RadioGroupSelectionChanged: _UiEventRadioGroupSelectionChanged; } | { ButtonActivated: _UiEventButtonActivated; } | { CommandCenterActivated: _UiEventCommandCenterActivated; } | { TextSelectionChanged: _UiEventTextSelectionChanged; } | { SplitDividerDragged: _UiEventSplitDividerDragged; } | { MenuActivated: WidgetId; } | { ContextMenuItemActivated: WidgetId; } | { MessageDialogResolved: WidgetId; } | { ToastActionClicked: WidgetId; } | { CompletionItemActivated: [WidgetId, number]; } | { RichTextLinkClicked: [WidgetId, string]; } | { TrayClicked: _UiEventTrayClicked; } | { NotificationActivated: _UiEventNotificationActivated; } | { Tree: [WidgetId, TreeEvent]; } | { List: [WidgetId, ListViewEvent]; } | { Form: [WidgetId, FormEvent]; } | { Palette: [WidgetId, PaletteEvent]; } | { TabBar: [WidgetId, TabBarEvent]; } | { StatusBar: [WidgetId, StatusBarEvent]; } | { ActivityBar: [WidgetId, ActivityBarEvent]; } | { Terminal: [WidgetId, TerminalEvent]; } | { TextDisplay: [WidgetId, TextDisplayEvent]; } | { Chart: [WidgetId, ChartEvent]; } | { DataTable: [WidgetId, DataTableEvent]; } | { TreeTable: [WidgetId, TreeTableEvent]; } | { TreeTableController: [WidgetId, TreeTableControllerWireEvent]; } | { CellGrid: [WidgetId, CellGridEvent]; } | { MultiSectionView: [WidgetId, MultiSectionViewEvent]; } | { Chat: [WidgetId, ChatEvent]; } | { Sidebar: [WidgetId, SidebarAction]; } | { TabGroup: [WidgetId, TabGroupEvent]; } | { ScrollView: [WidgetId, ScrollViewEvent]; } | { Editor: [WidgetId, EditorEvent]; } | { Minimap: [WidgetId, MinimapEvent]; } | { Board: [WidgetId, BoardAction]; } | { PipelineView: [WidgetId, PipelineEvent]; } | { DiffView: [WidgetId, DiffViewEvent]; } | { MessageList: [WidgetId, MessageListEvent]; } | { FindReplace: [WidgetId, FindReplaceEvent]; } | { HelpOverlay: [WidgetId, HelpOverlayAction]; } | { PathPicker: [WidgetId, PathPickerAction]; } | { DualModePalette: [WidgetId, DualModePaletteAction]; } | { AppMenu: [WidgetId, AppMenuEvent]; } | { ShellView: [WidgetId, ShellEvent]; } | { BottomPanel: [WidgetId, BottomPanelEvent]; } | { Workspace: [WidgetId, WorkspaceEvent]; } | { Toolbar: [WidgetId, ToolbarEvent]; } | { Canvas: [WidgetId, CanvasEvent]; } | { BackendNative: BackendNativeEvent; } | { User: UserPayload; };
+export type _UiEventDict = { Accelerator: [AcceleratorId, Modifiers]; } | { GlobalShortcut: GlobalShortcutId; } | { KeyPressed: _UiEventKeyPressed; } | { CharTyped: string; } | { MouseDown: _UiEventMouseDown; } | { MouseUp: _UiEventMouseUp; } | { MouseMoved: _UiEventMouseMoved; } | { MouseEntered: _UiEventMouseEntered; } | { MouseLeft: _UiEventMouseLeft; } | { DoubleClick: _UiEventDoubleClick; } | { Scroll: _UiEventScroll; } | { WindowResized: _UiEventWindowResized; } | { WindowFocused: boolean; } | { DpiChanged: number; } | { WindowStateChanged: _UiEventWindowStateChanged; } | { FilesDropped: _UiEventFilesDropped; } | { ClipboardPaste: string; } | { OpenRequested: _UiEventOpenRequested; } | { TextCopied: string; } | { FocusChanged: WidgetId | null; } | { SystemThemeChanged: SystemTheme; } | { PowerStateChanged: _UiEventPowerStateChanged; } | { ScrollOffsetChanged: _UiEventScrollOffsetChanged; } | { RowsRequested: _UiEventRowsRequested; } | { ScrollbarMoved: _UiEventScrollbarMoved; } | { SwitchToggled: _UiEventSwitchToggled; } | { RadioGroupSelectionChanged: _UiEventRadioGroupSelectionChanged; } | { ButtonActivated: _UiEventButtonActivated; } | { CommandCenterActivated: _UiEventCommandCenterActivated; } | { TextSelectionChanged: _UiEventTextSelectionChanged; } | { SplitDividerDragged: _UiEventSplitDividerDragged; } | { MenuActivated: WidgetId; } | { ContextMenuItemActivated: WidgetId; } | { MessageDialogResolved: WidgetId; } | { ToastActionClicked: WidgetId; } | { CompletionItemActivated: [WidgetId, number]; } | { RichTextLinkClicked: [WidgetId, string]; } | { TrayClicked: _UiEventTrayClicked; } | { NotificationActivated: _UiEventNotificationActivated; } | { Tree: [WidgetId, TreeEvent]; } | { List: [WidgetId, ListViewEvent]; } | { Form: [WidgetId, FormEvent]; } | { Palette: [WidgetId, PaletteEvent]; } | { TabBar: [WidgetId, TabBarEvent]; } | { StatusBar: [WidgetId, StatusBarEvent]; } | { ActivityBar: [WidgetId, ActivityBarEvent]; } | { Terminal: [WidgetId, TerminalEvent]; } | { TextDisplay: [WidgetId, TextDisplayEvent]; } | { Chart: [WidgetId, ChartEvent]; } | { DataTable: [WidgetId, DataTableEvent]; } | { TreeTable: [WidgetId, TreeTableEvent]; } | { TreeTableController: [WidgetId, TreeTableControllerWireEvent]; } | { CellGrid: [WidgetId, CellGridEvent]; } | { Breadcrumbs: [WidgetId, BreadcrumbsEvent]; } | { MultiSectionView: [WidgetId, MultiSectionViewEvent]; } | { Chat: [WidgetId, ChatEvent]; } | { Sidebar: [WidgetId, SidebarAction]; } | { TabGroup: [WidgetId, TabGroupEvent]; } | { ScrollView: [WidgetId, ScrollViewEvent]; } | { Editor: [WidgetId, EditorEvent]; } | { Minimap: [WidgetId, MinimapEvent]; } | { Board: [WidgetId, BoardAction]; } | { PipelineView: [WidgetId, PipelineEvent]; } | { DiffView: [WidgetId, DiffViewEvent]; } | { MessageList: [WidgetId, MessageListEvent]; } | { FindReplace: [WidgetId, FindReplaceEvent]; } | { HelpOverlay: [WidgetId, HelpOverlayAction]; } | { PathPicker: [WidgetId, PathPickerAction]; } | { DualModePalette: [WidgetId, DualModePaletteAction]; } | { AppMenu: [WidgetId, AppMenuEvent]; } | { ShellView: [WidgetId, ShellEvent]; } | { BottomPanel: [WidgetId, BottomPanelEvent]; } | { Workspace: [WidgetId, WorkspaceEvent]; } | { Toolbar: [WidgetId, ToolbarEvent]; } | { Canvas: [WidgetId, CanvasEvent]; } | { BackendNative: BackendNativeEvent; } | { User: UserPayload; };
 
 export interface _UiEventDoubleClick {
   button: MouseButton;

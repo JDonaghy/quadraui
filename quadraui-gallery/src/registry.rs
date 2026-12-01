@@ -9,6 +9,7 @@
 use crate::demos::activity_bar::ActivityBarDemo;
 use crate::demos::board::BoardDemo;
 use crate::demos::bottom_panel::BottomPanelDemo;
+use crate::demos::breadcrumbs::BreadcrumbsDemo;
 use crate::demos::canvas::CanvasDemo;
 use crate::demos::caret_shape::CaretShapeDemo;
 use crate::demos::cell_grid::CellGridDemo;
@@ -82,6 +83,7 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(ToolbarDemo::new()),
         Box::new(StatusBarDemo::new()),
         Box::new(TabBarDemo::new()),
+        Box::new(BreadcrumbsDemo::new()),
         Box::new(BottomPanelDemo::new()),
         Box::new(SidebarDemo::new()),
         Box::new(SplitDemo::new()),

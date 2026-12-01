@@ -5,6 +5,7 @@
 pub mod activity_bar;
 pub mod board;
 pub mod bottom_panel;
+pub mod breadcrumbs;
 pub mod canvas;
 pub mod caret_shape;
 pub mod cell_grid;

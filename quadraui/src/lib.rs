@@ -629,6 +629,11 @@ pub use primitives::board::{
     measured_board_layout, BadgeStatus, BoardAction, BoardCard, BoardColumn, BoardHit, BoardLayout,
     BoardMeasure, BoardModel, CardBadge, CardId, CardLayout, ColumnLayout, MoveDir,
 };
+pub use primitives::breadcrumbs::{
+    breadcrumbs_part_center, breadcrumbs_sub_regions, Breadcrumbs, BreadcrumbsEvent,
+    BreadcrumbsHit, BreadcrumbsLayout, BreadcrumbsOverflow, BreadcrumbsPrimitiveLayout,
+    BreadcrumbsState, BreadcrumbsSubPart, Crumb, VisibleToken,
+};
 pub use primitives::button::{
     Button, ButtonEvent, ButtonHit, ButtonIconPosition, ButtonLayout, ButtonMetrics, ButtonSpec,
     ButtonVariant,
