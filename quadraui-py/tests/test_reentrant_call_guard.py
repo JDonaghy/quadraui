@@ -59,6 +59,7 @@ def _key_char(ch):
         ("set_tray_tooltip", ("hint",)),
         ("set_tray_menu", ([{"id": "a", "label": "A"}],)),
         ("set_cursor", ("default",)),
+        ("set_focus", ("some-widget",)),
         ("set_theme", ({"fg": "#ffffff"},)),
         ("define_style", ("card", {"bg": "#445566"})),
         ("add_recent_document", ("/tmp/does-not-exist-quadraui-test",)),

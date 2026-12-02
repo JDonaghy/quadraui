@@ -2467,6 +2467,7 @@ impl QuiAppWaker {
 /// `reveal_in_file_manager`, `move_to_trash`, `restore_from_trash`,
 /// `set_title`, `set_document_edited`, `set_represented_filename`,
 /// `set_tray_icon`, `set_tray_tooltip`, `set_tray_menu`, `set_cursor`,
+/// `set_focus`,
 /// `set_theme`, `define_style`, `apply_on_quit`, `end_power_save_block`,
 /// `set_login_item`, `set_as_default_protocol_client`,
 /// `remove_as_default_protocol_client`, `begin_drag_out`,
@@ -2683,6 +2684,27 @@ impl QuiAppActions {
         self.queue
             .borrow_mut()
             .push_back(DeferredAction::Cursor(shape));
+        Ok(())
+    }
+
+    /// Queues a [`DeferredAction::SetFocus`] — moves keyboard focus to the
+    /// widget `id` names, same as the direct `QuiApp.set_focus`
+    /// ([`Backend::set_focus`]). The sanctioned way for application code to
+    /// move focus (e.g. a sidebar filter's `Down` sending it into a tree)
+    /// during a live `run_tui`/`run_native` session: the direct
+    /// `QuiApp.set_focus` can't be called from inside a handler at all
+    /// (dispatch already holds this `QuiApp`'s one mutable borrow), but
+    /// this queues the move the same way every other `QuiAppActions` method
+    /// does, applied once the current dispatch returns. Unlike the direct
+    /// method, this has no return value: whether it actually changed
+    /// anything is only observable synchronously. An `id` this frame has no
+    /// tab stop for still takes effect immediately, but is corrected back
+    /// to "nothing focused" by the next render's own resync — the same
+    /// outcome a click on a since-removed widget has.
+    fn set_focus(&self, id: &str) -> PyResult<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetFocus(WidgetId::new(id)));
         Ok(())
     }
 
@@ -4744,6 +4766,22 @@ impl QuiApp {
         let mut this = guard_against_reentrant_call(&slf, py, "set_cursor")?;
         let shape = parse_pointer_shape("set_cursor", shape, edge)?;
         this.guarded(|app| Ok(app.driver.parts_mut().0.set_cursor(shape)))
+    }
+
+    /// Moves keyboard focus to the widget `id` names -- [`Backend::set_focus`].
+    /// Returns whether this actually changed anything, same shape as
+    /// [`Self::set_cursor`]. An `id` that isn't a tab stop this frame still
+    /// takes effect immediately, but is corrected back to "nothing focused"
+    /// by the next render's own resync.
+    ///
+    /// Calling this from inside the registered event handler raises
+    /// [`ReentrantCallError`] -- call [`QuiAppActions::set_focus`] (via
+    /// [`QuiApp::actions`]) from a handler instead; that one has no return
+    /// value for the same reason [`Self::set_cursor`]'s own doc gives for
+    /// [`QuiAppActions::set_cursor`].
+    fn set_focus(slf: Py<Self>, py: Python<'_>, id: &str) -> PyResult<bool> {
+        let mut this = guard_against_reentrant_call(&slf, py, "set_focus")?;
+        this.guarded(|app| Ok(app.driver.parts_mut().0.set_focus(Some(WidgetId::new(id)))))
     }
 
     // ─── Theme, style & fonts ────────────────────────────────────────────

@@ -13,6 +13,15 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ### Added
 
 - `quadraui.app.Table` takes every `DataTable` field: `selected`, `sort` (`(col, ascending)`), `has_focus`, `striped`, `bordered`, `column_overrides`, `footer` and `window` (an `ItemsWindow`), plus `on_sort(col, ascending)` (a header click, with the direction it asks for), `on_column_resized(col, width)` and `on_rows_requested(start, count)` (`RowsRequested`) callbacks (#3087). `examples/file_manager_app.py` uses them for sortable, striped, totalled details tables.
+- `QuiApp.set_focus(id)` moves keyboard focus to the widget `id` names,
+  returning whether it actually changed anything, mirroring
+  `QuiApp.set_cursor`'s own shape; `QuiAppActions.set_focus(id)` queues
+  the same move from inside an event/tick callback, the same way as every
+  other `QuiAppActions` method. The deferred one is the live-session-safe
+  way for application code to move focus during a `run_tui`/`run_native`
+  session: the direct `QuiApp.set_focus` can't be called from inside a
+  handler at all (dispatch already holds this `QuiApp`'s one mutable
+  borrow) (#3207).
 
 ## [0.13.1] - 2026-11-30
 ## [0.13.0] - 2026-11-30
