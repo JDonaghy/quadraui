@@ -61,6 +61,47 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-02
+### Added
+- `Breadcrumbs` primitive for address/path bars (#2452): a leaf widget on
+  the widget contract (`Primitive` + `A11yPrimitive` + `Interactive`,
+  wire kind `"breadcrumbs"`) for a file manager's address/path bar. The
+  last crumb is never elided; overflowing crumbs collapse into one `…`
+  token (leading crumbs for `BreadcrumbsOverflow::Left`, the crumbs
+  between the first and last for `BreadcrumbsOverflow::Middle`), and a
+  too-wide solo crumb is end-truncated instead of dropped. Emits
+  `CrumbClicked`, `OverflowClicked`, `EditRequested` (a click on empty
+  bar space, for a host-supplied "Go to Folder" text field) and
+  `CrumbMenuRequested` (a right-click, for an Explorer-style sibling
+  menu); Left/Right/Home/End move keyboard focus among crumbs and
+  Enter/Space activate the focused one. Theme colours only — no explicit
+  per-segment fg/bg.
+- `TreeTableControllerDescriptor`/`TreeTableModel` gained `expanded`,
+  `vim_keys` and `sort` fields (#3088): `expanded` pins the set of expanded
+  node ids from app state the same way `selected_id` pins the selection
+  (the user's own chevron/key expand and collapse stand until the app
+  sends a changed set, and a lazy node named there fires
+  `TreeTableModelEvent::ChildrenRequested` with no chevron click needed);
+  `vim_keys` (default `true`) lets `j`/`k` navigate alongside the arrow
+  keys; `sort` seeds the header's sort indicator the same way. The
+  `quadraui-py`/`quadraui-node` app-layer `TreeTable` node exposes all
+  three as `expanded`/`vim_keys`/`sort` (`vimKeys`/`sort` in Node).
+
+### Fixed
+- macOS: the native `mouseMoved:`/`mouseDragged:` responders coalesce a
+  burst of moves delivered between two paints into one, so the hover
+  highlight no longer trails the pointer under a fast mouse or trackpad
+  (#3192).
+- Native: a focused `Dropdown` `Form` field and a focused `Select` now open
+  their full option list as a floating popup sized to every choice at the
+  backend's own row height (capped, scrolled so the selection stays in view),
+  with every row fully painted and clickable — on a cell grid the field's
+  row already grows to show the same list in place, unchanged (#3197).
+- GTK/macOS/Win-GUI: `Editor`'s inline line annotation (e.g. vimcode's git
+  blame) now measures the end of the line's own text instead of one byte
+  past its trailing newline, so it paints after the text with the same
+  gap the TUI painter already used, instead of on top of it (#3210).
+
 ## [0.13.1] - 2026-11-30
 ### Fixed
 - `Form`'s focused `TextInput`/`PasswordInput` field no longer swallows a
