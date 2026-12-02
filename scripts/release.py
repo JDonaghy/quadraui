@@ -518,6 +518,16 @@ def unreleased_body(changelog_text: str) -> str:
     return rest[: next_header.start()] if next_header else rest
 
 
+def has_unreleased_entries(changelog_text: str, repo_dir: Path) -> bool:
+    """True when there is something to release: `CHANGELOG.md`'s
+    `## [Unreleased]` body is non-empty, or `changelog.d/` holds at least one
+    fragment (anything but `README.md`). Both `prepare`'s own refusal and
+    `release_full.py`'s preflight read this one condition."""
+    if unreleased_body(changelog_text).strip():
+        return True
+    return bool(discover_fragment_paths(repo_dir))
+
+
 def retitle_changelog(
     changelog_text: str,
     new_version: str,
@@ -711,7 +721,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
         changelog_text = changelog_path.read_text(encoding="utf-8")
         fragments = read_fragments(repo_dir)
-        if not unreleased_body(changelog_text).strip() and not fragments:
+        if not has_unreleased_entries(changelog_text, repo_dir):
             raise ReleaseError(
                 "CHANGELOG.md's '## [Unreleased]' section is empty and "
                 "changelog.d/ has no fragments; nothing to release"
