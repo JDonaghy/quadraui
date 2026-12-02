@@ -422,7 +422,18 @@ fn paint_line_text(ctx: &Ctx, s: &mut dyn PaintSurface, rl: &EditorLine, y: f32)
     if let Some(ann) = &rl.annotation {
         let text_end = match ghost_w {
             Some(w) => ctx.text_x + w,
-            None => ctx.x_at(s, text, &runs, text.len()),
+            // `text` may carry a trailing `\n` (`EditorLine::raw_text`'s
+            // documented shape). Measuring at `text.len()` would ask the
+            // shaper for the position one byte past that newline, which a
+            // paragraph-aware shaper (Pango) resolves to the start of the
+            // next line, not the end of this one — collapsing `ann_x`
+            // onto column 0 and painting the annotation over the line's
+            // own text. Measure at the last visible byte instead, the
+            // same end-of-content the cell painter already uses.
+            None => {
+                let visible_len = text.trim_end_matches(['\n', '\r']).len();
+                ctx.x_at(s, text, &runs, visible_len)
+            }
         };
         let ann_x = text_end + ctx.cw * 2.0;
         draw_plain(s, ann_x, text_y, ann, theme.annotation_fg);
@@ -1623,6 +1634,201 @@ mod gtk_pixel_tests {
             (f64::from(caret_x) - expected).abs() <= 1.0,
             "caret after a {SCALE}x four-glyph span should sit at its scaled advance \
              {expected}px, got {caret_x}px"
+        );
+    }
+
+    // ── Inline annotation placement ─────────────────────────────────────
+
+    /// The x of the first non-background pixel at row `y` scanning
+    /// `x_start..x_end` — this module's horizontal counterpart to
+    /// `centre_test_ink_extent`'s vertical scan.
+    fn first_ink_x(
+        data: &[u8],
+        stride: i32,
+        x_start: i32,
+        x_end: i32,
+        y: i32,
+        bg: Color,
+    ) -> Option<i32> {
+        const TOL: i32 = 24;
+        (x_start..x_end).find(|&x| {
+            let (r, g, b) = scroll_test_pixel(data, stride as usize, x, y);
+            (r as i32 - bg.r as i32).abs() > TOL
+                || (g as i32 - bg.g as i32).abs() > TOL
+                || (b as i32 - bg.b as i32).abs() > TOL
+        })
+    }
+
+    /// Pixel width of `text` shaped with "Monospace 12" — the real font
+    /// `scroll_test_paint` draws with, so the expected end-of-text x
+    /// below is the shaper's own measurement rather than an assumed
+    /// `char_width`-per-column grid (which the real glyph advances
+    /// don't exactly follow).
+    fn annotation_test_text_width(text: &str) -> f64 {
+        let surface = ImageSurface::create(Format::ARgb32, 8, 8).expect("create ImageSurface");
+        let cr = Context::new(&surface).expect("Context::new");
+        let layout = pangocairo::functions::create_layout(&cr);
+        layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
+        layout.set_text(text);
+        f64::from(layout.size().0) / f64::from(pango::SCALE)
+    }
+
+    /// `EditorLine::raw_text` may carry a trailing `\n`. The annotation
+    /// must still start `2 * char_width` right of the line's own text,
+    /// not collapse onto column 0 as it did when the painter measured
+    /// `index_to_pos` one byte past that `\n` — a paragraph-aware shaper
+    /// resolves that index to the next (empty) line, not the end of
+    /// this one.
+    #[test]
+    fn annotation_starts_after_line_text_with_a_trailing_newline() {
+        let theme = Theme::default();
+        let mut editor = scroll_test_editor(1, 40, 1);
+        let text = "let x = 42;\n";
+        let visible = text.trim_end_matches(['\n', '\r']);
+        let mut line = text_line(0, text);
+        line.annotation = Some("You, 2 days ago".into());
+        editor.lines = vec![line];
+        editor.gutter_char_width = 0;
+
+        let (data, stride) = scroll_test_paint(&editor, &theme);
+        let row_y = SCROLL_TEST_LINE_H as i32 / 2;
+        let text_end_x = annotation_test_text_width(visible).round() as i32;
+        let gap_end_x =
+            (annotation_test_text_width(visible) + 2.0 * SCROLL_TEST_CHAR_W).round() as i32;
+
+        // The reserved `2 * char_width` gap between the line's text and
+        // its annotation must stay background.
+        let ink_in_gap = first_ink_x(
+            &data,
+            stride,
+            text_end_x + 1,
+            gap_end_x - 1,
+            row_y,
+            theme.background,
+        );
+        assert_eq!(
+            ink_in_gap, None,
+            "no ink expected between the line's text (ending at x={text_end_x}) and its \
+             annotation's reserved gap (x={gap_end_x}); the trailing newline must not \
+             collapse the annotation onto the line's own text"
+        );
+
+        // The annotation itself must still paint, at or after the gap.
+        let ann_ink = first_ink_x(
+            &data,
+            stride,
+            gap_end_x,
+            SCROLL_TEST_W,
+            row_y,
+            theme.background,
+        );
+        assert!(
+            ann_ink.is_some(),
+            "the annotation should paint on or after its reserved gap"
+        );
+    }
+
+    /// Same as above, but the editor is scrolled right: the annotation's
+    /// gap must shift with the scrolled text, not sit at the unscrolled
+    /// column.
+    #[test]
+    fn annotation_gap_follows_horizontal_scroll() {
+        let theme = Theme::default();
+        let mut editor = scroll_test_editor(1, 40, 1);
+        let text = "0123456789abcdef\n";
+        let visible = text.trim_end_matches(['\n', '\r']);
+        let scroll_left = 4usize;
+        let mut line = text_line(0, text);
+        line.annotation = Some("blame".into());
+        editor.lines = vec![line];
+        editor.gutter_char_width = 0;
+        editor.scroll_left = scroll_left;
+
+        let (data, stride) = scroll_test_paint(&editor, &theme);
+        let row_y = SCROLL_TEST_LINE_H as i32 / 2;
+        // The painter measures the end of the *full* (unscrolled) text
+        // and then shifts everything left by `scroll_left * char_width`
+        // via `text_x` — mirror that here instead of re-measuring a
+        // scrolled substring, which wouldn't have the same glyph
+        // kerning context as the production call.
+        let scroll_px = scroll_left as f64 * SCROLL_TEST_CHAR_W;
+        let text_end_x = (annotation_test_text_width(visible) - scroll_px).round() as i32;
+        let gap_end_x = (annotation_test_text_width(visible) - scroll_px + 2.0 * SCROLL_TEST_CHAR_W)
+            .round() as i32;
+
+        let ink_in_gap = first_ink_x(
+            &data,
+            stride,
+            text_end_x + 1,
+            gap_end_x - 1,
+            row_y,
+            theme.background,
+        );
+        assert_eq!(
+            ink_in_gap, None,
+            "no ink expected in the scrolled gap between the line's text (ending at \
+             x={text_end_x}) and its annotation (x={gap_end_x})"
+        );
+        let ann_ink = first_ink_x(
+            &data,
+            stride,
+            gap_end_x,
+            SCROLL_TEST_W,
+            row_y,
+            theme.background,
+        );
+        assert!(
+            ann_ink.is_some(),
+            "the annotation should still paint after a horizontal scroll"
+        );
+    }
+
+    /// A wrap-continuation row's `raw_text` is the segment slice vimcode
+    /// sends for that visual row, with no trailing newline of its own —
+    /// the annotation (shown on the segment it attaches to) must still
+    /// clear that segment's own text by the reserved gap.
+    #[test]
+    fn annotation_starts_after_wrap_continuation_segment_text() {
+        let theme = Theme::default();
+        let mut editor = scroll_test_editor(1, 40, 1);
+        let text = "continued text";
+        let mut line = text_line(0, text);
+        line.is_wrap_continuation = true;
+        line.segment_col_offset = 12;
+        line.annotation = Some("You, 2 days ago".into());
+        editor.lines = vec![line];
+        editor.gutter_char_width = 0;
+
+        let (data, stride) = scroll_test_paint(&editor, &theme);
+        let row_y = SCROLL_TEST_LINE_H as i32 / 2;
+        let text_end_x = annotation_test_text_width(text).round() as i32;
+        let gap_end_x =
+            (annotation_test_text_width(text) + 2.0 * SCROLL_TEST_CHAR_W).round() as i32;
+
+        let ink_in_gap = first_ink_x(
+            &data,
+            stride,
+            text_end_x + 1,
+            gap_end_x - 1,
+            row_y,
+            theme.background,
+        );
+        assert_eq!(
+            ink_in_gap, None,
+            "no ink expected between the wrap-continuation segment's text (ending at \
+             x={text_end_x}) and its annotation's reserved gap (x={gap_end_x})"
+        );
+        let ann_ink = first_ink_x(
+            &data,
+            stride,
+            gap_end_x,
+            SCROLL_TEST_W,
+            row_y,
+            theme.background,
+        );
+        assert!(
+            ann_ink.is_some(),
+            "the annotation should paint on or after its reserved gap on a wrap-continuation row"
         );
     }
 }
