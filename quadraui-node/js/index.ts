@@ -737,6 +737,15 @@ export interface RunHandle {
 }
 
 /**
+ * The `run()` fallback interval for a `startNative` session: one frame at
+ * 60Hz. Native input has no wake primitive, so this timer is the only thing
+ * that picks up a mouse move or click; at `run()`'s 250ms default a hover
+ * highlight trails the pointer by up to a quarter second. Costs ~1% CPU on
+ * an idle window.
+ */
+export const NATIVE_INPUT_POLL_MS = 16;
+
+/**
  * Drives `app.step()` wake-driven instead of on a fixed interval -- the
  * default entry point `startTui`/`startNative` sessions should reach for
  * instead of `pump` (see that function's own doc for when `pump` is still
@@ -756,11 +765,11 @@ export interface RunHandle {
  * `quadraui-node/src/lib.rs`'s module doc's "Wake-driven stepping" section).
  * `fallbackIntervalMs` is this function's safety net for that gap -- `step()`
  * is also called on this plain timer, same as `pump`'s own `intervalMs`,
- * just at a much coarser default cadence (250ms instead of 16ms) since most
- * of what it is covering for is genuinely rare compared to a waker/timer
- * wake. A session whose real native input latency matters more than its
- * idle CPU cost should pass a smaller `fallbackIntervalMs` (or use `pump`
- * directly) until a backend grows a real wake primitive for native input.
+ * at a coarse 250ms default. That default suits a `startTui` session; a
+ * `startNative` session's every mouse move and click arrives only on this
+ * timer, so it must pass {@link NATIVE_INPUT_POLL_MS} instead (as
+ * `App.runNative` does) until a backend grows a real wake primitive for
+ * native input.
  *
  * Calls `step()` once immediately (synchronously, before this function
  * returns) so the first frame renders without waiting on either the wake
