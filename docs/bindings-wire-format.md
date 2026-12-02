@@ -573,6 +573,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`HitDetail`](#wire-hitdetail)
 - [`Icon`](#wire-icon)
 - [`IconGrid`](#wire-icongrid)
+- [`IconGridEvent`](#wire-icongridevent)
 - [`IconGridItem`](#wire-icongriditem)
 - [`Image`](#wire-image)
 - [`ImageFit`](#wire-imagefit)
@@ -875,6 +876,10 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_HitDetailWidgetBody`](#wire-_hitdetailwidgetbody)
 - [`_Icon1`](#wire-_icon1)
 - [`_Icon2`](#wire-_icon2)
+- [`_IconGridEventContextMenuRequested`](#wire-_icongrideventcontextmenurequested)
+- [`_IconGridEventItemActivated`](#wire-_icongrideventitemactivated)
+- [`_IconGridEventSelectionChanged`](#wire-_icongrideventselectionchanged)
+- [`_IconGridEventSelectionSet`](#wire-_icongrideventselectionset)
 - [`_KeyBindingDict`](#wire-_keybindingdict)
 - [`_LayoutLeafNodeScriptedWidget`](#wire-_layoutleafnodescriptedwidget)
 - [`_ListViewEventContextMenuRequested`](#wire-_listvieweventcontextmenurequested)
@@ -2496,6 +2501,20 @@ Declarative description of an `IconGrid` widget.
 | `scroll_offset` | `number` | no | Scroll offset in whole tile-rows (not items) — a "row" here is one horizontal band of tiles. |
 | `selected_idx` | `number` | no |  |
 | `tile_size` | `[number, number] \| null` | no | Optional caller-supplied tile size hint, in the layout caller's native units (cells on TUI, pixels on GUI — same convention as `crate::primitives::list::ListItemMeasure::height`). |
+
+<a id="wire-icongridevent"></a>
+#### `IconGridEvent`
+
+Events an `IconGrid` emits back to the app. Not produced by `IconGrid::layout` itself — the grid's `Interactive` impl resolves them from routed input via `IconGridLayout::hit_test` / `icon_grid_move_selection` and they reach the app as `crate::UiEvent::IconGrid`, the same convention every other row-family primitive's `*Event` enum follows.
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `SelectionChanged` | `_IconGridEventSelectionChanged` | Keyboard/mouse moved selection to a different tile. |
+| `ItemActivated` | `_IconGridEventItemActivated` | Enter (keyboard) or double-click (mouse) activated a tile. |
+| `ContextMenuRequested` | `_IconGridEventContextMenuRequested` | The user asked for tile `idx`'s context menu — a right-click on it, or the Menu key / Shift+F10 on the selected tile. |
+| `SelectionSet` | `_IconGridEventSelectionSet` | The full selection, as a de-duplicated, sorted set of indices. |
 
 <a id="wire-icongriditem"></a>
 #### `IconGridItem`
@@ -5854,6 +5873,35 @@ Landed on a `crate::layout::LeafDescriptor::Widget`'s whole painted area. Carrie
 | `fallback` | `string` | yes |  |
 | `glyph` | `string` | yes |  |
 
+<a id="wire-_icongrideventcontextmenurequested"></a>
+#### `_IconGridEventContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `idx` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
+<a id="wire-_icongrideventitemactivated"></a>
+#### `_IconGridEventItemActivated`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `idx` | `number` | yes |  |
+
+<a id="wire-_icongrideventselectionchanged"></a>
+#### `_IconGridEventSelectionChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `idx` | `number` | yes |  |
+
+<a id="wire-_icongrideventselectionset"></a>
+#### `_IconGridEventSelectionSet`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `indices` | `number[]` | yes |  |
+
 <a id="wire-_keybindingdict"></a>
 #### `_KeyBindingDict`
 
@@ -7038,6 +7086,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `TextDisplay` | `[WidgetId, TextDisplayEvent]` |  |
 | `Chart` | `[WidgetId, ChartEvent]` |  |
 | `DataTable` | `[WidgetId, DataTableEvent]` |  |
+| `IconGrid` | `[WidgetId, IconGridEvent]` | An `crate::IconGrid` tile was selected, activated, or asked for its context menu — see `IconGridEvent`'s own variants. |
 | `TreeTable` | `[WidgetId, TreeTableEvent]` | A `crate::TreeTable` chevron/row/header/column interaction — see `TreeTableEvent`'s own variants, in particular `TreeTableEvent::ToggleExpanded` for the branch-expand chevron click `DataTableEvent` has no counterpart for. |
 | `TreeTableController` | `[WidgetId, TreeTableControllerWireEvent]` | A `TreeTableModel` (wire kind `"tree_table_controller"`) row, chevron or header interaction, naming rows by the app's node ids. |
 | `CellGrid` | `[WidgetId, CellGridEvent]` | A `crate::CellGrid` cell was clicked, moving the cursor to its absolute `(row, col)` — see `CellGridEvent::CursorMoved`. |

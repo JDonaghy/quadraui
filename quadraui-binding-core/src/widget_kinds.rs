@@ -478,19 +478,16 @@ mod tests {
     /// [`quadraui::DrawsPrimitives::draw_dyn`] and records a
     /// [`PaintedHit::Widget`], proving the generic seam carries a click
     /// decode-to-paint-to-hit-test-to-dispatch end to end: a `MouseDown`
-    /// landing on the painted area resolves [`crate::hit::HitDetail::WidgetBody`] (not some
-    /// fallback "unrecognised hit" shape), and
+    /// landing on the painted area resolves [`crate::hit::HitDetail::WidgetBody`]
+    /// (not some fallback "unrecognised hit" shape), and
     /// [`crate::engine::InteractionEngine::handle`] routes it into
     /// [`quadraui::primitive::DynWidget::handle`] rather than skipping
-    /// dispatch outright — observable here because
-    /// [`IconGrid::handle`][quadraui::primitive::DynWidget::handle] always
-    /// returns [`quadraui::Handled::Ignored`] (`IconGrid` has no
-    /// `Interactive` override), so the dispatch falls through to the same
-    /// raw `MouseDown` [`RecordingSink::dispatch`] would have seen without
-    /// this seam — but now carrying `Some(&HitDetail::WidgetBody)`, which
-    /// only happens once [`InteractionEngine::handle`] has actually walked
-    /// the `dispatch_dyn_widget_click` branch rather than treating the hit
-    /// as unrecognised.
+    /// dispatch outright. Observable because the click lands on tile 0
+    /// while tile 1 is selected: [`IconGrid`]'s own `Interactive::handle`
+    /// answers `IconGridEvent::SelectionChanged`, which replaces the raw
+    /// `MouseDown` — the sink sees `UiEvent::IconGrid` and never the
+    /// pointer event, which only happens once the engine has walked the
+    /// dyn-widget click branch.
     #[test]
     fn icon_grid_leaf_click_round_trips_through_the_dyn_widget_seam() {
         use crate::engine::InteractionEngine;
@@ -498,7 +495,7 @@ mod tests {
         use crate::layout::{LayoutContainer, LayoutNode};
         use crate::render::paint_layout;
         use quadraui::Spacing;
-        use quadraui::{IconGrid, IconGridItem, Modifiers, MouseButton};
+        use quadraui::{IconGrid, IconGridEvent, IconGridItem, Modifiers, MouseButton};
 
         /// Unlike [`RecordingSink`], also keeps the [`HitDetail`] each
         /// dispatch carried, so the test can assert the click resolved to
@@ -527,15 +524,19 @@ mod tests {
             fn render(&self, backend: &mut dyn Backend, _area: ()) {
                 let grid = IconGrid {
                     id: WidgetId::new("grid:1"),
-                    items: vec![IconGridItem {
-                        id: WidgetId::new("grid:1:item-0"),
-                        icon: quadraui::Icon::new("\u{f15b}", "F"),
-                        image: None,
-                        label: StyledText::plain("README.md"),
-                        detail: None,
-                        decoration: Default::default(),
-                    }],
-                    selected_idx: 0,
+                    items: ["README.md", "LICENSE"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| IconGridItem {
+                            id: WidgetId::new(format!("grid:1:item-{i}")),
+                            icon: quadraui::Icon::new("\u{f15b}", "F"),
+                            image: None,
+                            label: StyledText::plain(*name),
+                            detail: None,
+                            decoration: Default::default(),
+                        })
+                        .collect(),
+                    selected_idx: 1,
                     has_focus: true,
                     scroll_offset: 0,
                     tile_size: None,
@@ -590,12 +591,19 @@ mod tests {
 
         let dispatched = &driver.app().sink.borrow().dispatched;
         assert!(
-            dispatched.iter().any(|(event, hit_detail)| matches!(
-                (event, hit_detail),
-                (UiEvent::MouseDown { .. }, Some(HitDetail::WidgetBody))
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::IconGrid(id, IconGridEvent::SelectionChanged { idx: 0 })
+                    if *id == WidgetId::new("grid:1")
             )),
-            "expected the icon_grid click to resolve HitDetail::WidgetBody \
+            "expected the icon_grid click to reach IconGrid's own handler \
              through the InteractionEngine, got {dispatched:?}"
+        );
+        assert!(
+            !dispatched
+                .iter()
+                .any(|(event, _)| matches!(event, UiEvent::MouseDown { .. })),
+            "the widget's own event replaces the raw MouseDown, got {dispatched:?}"
         );
     }
 

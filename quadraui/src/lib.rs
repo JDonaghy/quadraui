@@ -719,7 +719,7 @@ pub use primitives::icon_grid::{
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
-pub use primitives::icon_grid::IconGridPrimitiveLayout;
+pub use primitives::icon_grid::{IconGridPrimitiveLayout, IconGridState};
 pub use primitives::image::{Image, ImageFit, ImageHit, ImageLayout, ImageSource};
 pub use primitives::list::{
     ListItem, ListItemMeasure, ListPaintState, ListView, ListViewEvent, ListViewHit,
