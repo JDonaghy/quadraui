@@ -8528,6 +8528,225 @@ mod tests {
         );
     }
 
+    /// A minimal [`AppLogic`] painting a single `IconGrid` as an
+    /// `"icon_grid"` widget leaf, for the selection/activation/context-menu
+    /// coverage below — mirrors [`DataTableLogic`], swapping the data-table
+    /// band for a generic widget leaf.
+    struct IconGridLogic {
+        selected_idx: usize,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl IconGridLogic {
+        fn grid(&self) -> quadraui::IconGrid {
+            quadraui::IconGrid {
+                id: WidgetId::new("grid"),
+                items: ["alpha", "beta", "gamma", "delta", "eps", "zeta"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| quadraui::IconGridItem {
+                        id: WidgetId::new(format!("grid:item-{i}")),
+                        icon: quadraui::Icon::new("\u{f15b}", "F"),
+                        image: None,
+                        label: StyledText::plain(*name),
+                        detail: None,
+                        decoration: Default::default(),
+                    })
+                    .collect(),
+                selected_idx: self.selected_idx,
+                has_focus: true,
+                scroll_offset: 0,
+                tile_size: None,
+            }
+        }
+    }
+
+    impl AppLogic for IconGridLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let area = viewport_rect(backend);
+            let content = LayoutNode::Leaf(LayoutLeaf {
+                id: "grid".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "icon_grid",
+                    widget: Rc::new(self.grid()),
+                },
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &content, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.engine.tab_stops()
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// Drives a six-tile [`IconGridLogic`] with `selected_idx` selected,
+    /// rendered once and focused, so a key reaches the grid's own
+    /// `Interactive::handle`.
+    fn icon_grid_driver(selected_idx: usize) -> TuiDriver<IconGridLogic> {
+        let logic = IconGridLogic {
+            selected_idx,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 16);
+        driver.render();
+        let (backend, _app) = driver.parts_mut();
+        assert!(
+            backend.set_focus(Some(WidgetId::new("grid"))),
+            "the icon grid is a tab stop and must accept focus"
+        );
+        driver
+    }
+
+    fn icon_grid_events(driver: &TuiDriver<IconGridLogic>) -> Vec<quadraui::IconGridEvent> {
+        driver
+            .app()
+            .sink
+            .borrow()
+            .dispatched
+            .iter()
+            .filter_map(|(event, _)| match event {
+                UiEvent::IconGrid(id, ev) if *id == WidgetId::new("grid") => Some(ev.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Right-arrow on a focused `IconGrid` moves the selection to the next
+    /// tile (`IconGridEvent::SelectionChanged`), the grid counterpart of a
+    /// `DataTable`'s `RowSelected`, and never falls through as a raw
+    /// widget-less `UiEvent::KeyPressed`.
+    #[test]
+    fn right_arrow_on_a_focused_icon_grid_selects_the_next_tile() {
+        use quadraui::IconGridEvent;
+
+        let mut driver = icon_grid_driver(0);
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Right),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let events = icon_grid_events(&driver);
+        assert!(
+            events.contains(&IconGridEvent::SelectionChanged { idx: 1 }),
+            "expected SelectionChanged {{ idx: 1 }}: {:?}",
+            driver.app().sink.borrow().dispatched
+        );
+        assert!(
+            !driver
+                .app()
+                .sink
+                .borrow()
+                .dispatched
+                .iter()
+                .any(|(event, _)| matches!(event, UiEvent::KeyPressed { .. })),
+            "the grid's own event replaces the raw key"
+        );
+    }
+
+    /// Down-arrow on a focused `IconGrid` moves the selection a whole row
+    /// down — by the grid's column count, not by one tile.
+    #[test]
+    fn down_arrow_on_a_focused_icon_grid_moves_the_selection_a_row_down() {
+        use quadraui::IconGridEvent;
+
+        let mut driver = icon_grid_driver(0);
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Down),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let events = icon_grid_events(&driver);
+        let moved_to = events.iter().find_map(|ev| match ev {
+            IconGridEvent::SelectionChanged { idx } => Some(*idx),
+            _ => None,
+        });
+        let idx = moved_to.unwrap_or_else(|| panic!("expected SelectionChanged: {events:?}"));
+        assert!(idx > 1, "Down moves a whole row, not one tile: {idx}");
+    }
+
+    /// Enter on a focused `IconGrid` activates the selected tile
+    /// (`IconGridEvent::ItemActivated`) — the grid counterpart of a
+    /// `DataTable`'s `RowActivated`.
+    #[test]
+    fn enter_on_a_focused_icon_grid_activates_the_selected_tile() {
+        use quadraui::IconGridEvent;
+
+        let mut driver = icon_grid_driver(2);
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Enter),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let events = icon_grid_events(&driver);
+        assert!(
+            events.contains(&IconGridEvent::ItemActivated { idx: 2 }),
+            "expected ItemActivated {{ idx: 2 }}: {events:?}"
+        );
+    }
+
+    /// A right-click on a tile asks for that tile's context menu
+    /// (`IconGridEvent::ContextMenuRequested`), carrying the pointer
+    /// position the menu opens at.
+    #[test]
+    fn right_click_on_an_icon_grid_tile_requests_its_context_menu() {
+        use quadraui::IconGridEvent;
+
+        let mut driver = icon_grid_driver(0);
+        let (x, y) = driver.find("beta").expect("tile 1 paints its label");
+        let position = Point::new(x, y);
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+        });
+
+        let events = icon_grid_events(&driver);
+        assert!(
+            events.contains(&IconGridEvent::ContextMenuRequested { idx: 1, position }),
+            "expected ContextMenuRequested {{ idx: 1 }} at {position:?}: {events:?}"
+        );
+    }
+
+    /// The `UiEvent::IconGrid` a binding's sink receives serializes to the
+    /// `{"IconGrid": [id, {<variant>: {...}}]}` wire shape the Python and
+    /// Node event sinks decode.
+    #[test]
+    fn icon_grid_events_reach_the_sink_in_their_wire_shape() {
+        let mut driver = icon_grid_driver(2);
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Enter),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let sink = driver.app().sink.borrow();
+        let event = sink
+            .dispatched
+            .iter()
+            .map(|(event, _)| event)
+            .find(|event| matches!(event, UiEvent::IconGrid(..)))
+            .expect("an IconGrid event reaches the sink");
+        assert_eq!(
+            serde_json::to_value(event).expect("UiEvent serializes"),
+            serde_json::json!({"IconGrid": ["grid", {"ItemActivated": {"idx": 2}}]})
+        );
+    }
+
     /// A minimal [`AppLogic`] painting a single `ListView`, for the
     /// Enter-activates-the-selection coverage below — mirrors
     /// [`DataTableLogic`], swapping the data-table band for a list one.
