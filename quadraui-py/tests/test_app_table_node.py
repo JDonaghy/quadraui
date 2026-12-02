@@ -1,0 +1,221 @@
+"""Black-box coverage for the `quadraui.app.Table` node: every `DataTable`
+field it takes reaches the painted frame (striping, the cursor row, the sort
+marker, column widths, the footer, a window over a larger collection), and
+every callback fires from the real event a user's gesture produces --
+`on_sort` from a header click, `on_context_menu` from a right-click,
+`on_column_resized` from a divider drag, `on_rows_requested` from a windowed
+table's `RowsRequested`.
+
+Run against a built wheel/extension, e.g.:
+
+    maturin develop
+    pytest quadraui-py/tests/test_app_table_node.py
+"""
+
+from quadraui.app import App, Table
+from quadraui.app.nodes import _next_sort_ascending, _sort_wire
+from quadraui.testing import harness
+
+_COLUMNS = [
+    {"title": "Name", "width": {"Native": 10.0}},
+    # A title wider than the divider's 3-cell grab zone, so a click on its
+    # middle is a header click rather than the start of a resize.
+    {"title": "Age in years", "width": {"Native": 14.0}},
+]
+
+
+def _cell(text):
+    return {"spans": [{"text": text, "fg": None, "bg": None}]}
+
+
+def _row(name, age):
+    return {"cells": [_cell(name), _cell(age)]}
+
+
+_ROWS = [_row("alice", "30"), _row("bob", "40"), _row("cleo", "50"), _row("dave", "60")]
+
+
+def _ui(**table_kwargs):
+    """A harness over an `App` whose whole view is one `Table` node."""
+    rows = table_kwargs.pop("rows", _ROWS)
+    app = App(40, 12, view=lambda: Table(_COLUMNS, rows, id="t", **table_kwargs))
+    return harness(app)
+
+
+def _bg(ui, text):
+    """The background colour of the first cell `text` painted in."""
+    (x, y), *_ = ui.locate_all(text)
+    return ui.qui.cell_colors(int(x), int(y))[1]
+
+
+def _payload(ui):
+    return ui.find(id="t", role="data_table")
+
+
+def test_every_field_reaches_the_descriptor():
+    footer = _row("total", "180")
+    ui = _ui(
+        selected=1,
+        sort=(0, True),
+        has_focus=True,
+        striped=True,
+        bordered=True,
+        column_overrides=[12.0, None],
+        footer=footer,
+    )
+    table = _payload(ui)
+    assert table["selected_idx"] == 1
+    assert table["sort"] == [0, "Ascending"]
+    assert table["has_focus"] is True
+    assert table["striped"] is True
+    assert table["bordered"] is True
+    assert table["column_overrides"] == [12.0, None]
+    assert table["footer"] == footer
+
+
+def test_striped_rows_alternate_their_background():
+    ui = _ui(striped=True)
+    assert _bg(ui, "alice") == _bg(ui, "cleo")
+    assert _bg(ui, "alice") != _bg(ui, "bob")
+
+    plain = _ui(striped=False)
+    assert _bg(plain, "alice") == _bg(plain, "bob")
+
+
+def test_selected_row_is_highlighted():
+    ui = _ui(selected=2, has_focus=True)
+    assert _bg(ui, "cleo") != _bg(ui, "bob")
+    assert _bg(ui, "bob") == _bg(ui, "dave")
+    assert ui.find(id="t").selected_row.text == "cleo 50"
+
+
+def test_sort_paints_the_direction_marker():
+    ascending = _ui(sort=(1, True))
+    ascending.assert_text("▲")
+    ascending.assert_not_text("▼")
+
+    descending = _ui(sort=(1, "Descending"))
+    descending.assert_text("▼")
+    descending.assert_not_text("▲")
+
+    _ui().assert_not_text("▲", "▼")
+
+
+def test_footer_paints_and_column_overrides_widen_a_column():
+    ui = _ui(footer=_row("total", "180"))
+    ui.assert_text("total", "180")
+
+    narrow = _ui()
+    wide = _ui(column_overrides=[20.0, None])
+    assert wide.locate_all("Age")[0][0] > narrow.locate_all("Age")[0][0]
+
+
+def test_header_click_fires_on_sort_with_the_next_direction():
+    state = {"sort": None, "calls": [], "headers": []}
+
+    def on_sort(col, ascending):
+        state["calls"].append((col, ascending))
+        state["sort"] = (col, ascending)
+
+    def view():
+        rows = sorted(_ROWS, key=lambda r: r["cells"][0]["spans"][0]["text"], reverse=state["sort"] == (0, False))
+        return Table(
+            _COLUMNS,
+            rows,
+            id="t",
+            sort=state["sort"],
+            on_sort=on_sort,
+            on_header_click=state["headers"].append,
+        )
+
+    ui = harness(App(40, 12, view=view))
+    ui.click_text("Name")
+    assert state["calls"] == [(0, True)]
+    assert state["headers"] == [0]
+    ui.assert_text("▲")
+
+    ui.click_text("Name")
+    assert state["calls"] == [(0, True), (0, False)]
+    ui.assert_text("▼")
+    assert ui.find(id="t").row_texts[0] == "dave 60"
+
+    ui.click_text("Age in years")
+    assert state["calls"][-1] == (1, True)
+
+
+def test_sort_direction_helpers():
+    assert _sort_wire(None) is None
+    assert _sort_wire((2, False)) == [2, "Descending"]
+    assert _sort_wire([1, "Ascending"]) == [1, "Ascending"]
+    assert _next_sort_ascending(None, 0) is True
+    assert _next_sort_ascending([0, "Ascending"], 0) is False
+    assert _next_sort_ascending([0, "Descending"], 0) is True
+    assert _next_sort_ascending([0, "Ascending"], 1) is True
+
+
+def test_right_click_fires_on_context_menu():
+    seen = []
+    ui = _ui(on_context_menu=lambda idx, position: seen.append((idx, position)))
+    x, y = ui.locate_all("bob")[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
+    ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
+    assert [idx for idx, _ in seen] == [1]
+    assert set(seen[0][1]) >= {"x", "y"}
+
+
+def test_column_resized_fires_on_column_resized():
+    seen = []
+    ui = _ui(on_column_resized=lambda col, width: seen.append((col, width)))
+    ui.dispatch({"DataTable": ("t", {"ColumnResized": {"col": 0, "width": 14.0}})})
+    assert seen == [(0, 14.0)]
+
+
+def test_dragging_a_divider_reaches_on_column_resized():
+    seen = []
+    ui = _ui(on_column_resized=lambda col, width: seen.append((col, width)))
+    # Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
+    ui.dispatch({"MouseDown": {"button": "Left", "position": {"x": 10.0, "y": 0.0}, "modifiers": {}}})
+    ui.dispatch({"MouseMoved": {"position": {"x": 14.0, "y": 0.0}, "buttons": {"left": True, "right": False, "middle": False}}})
+    assert seen == [(0, 14.0)]
+
+
+def test_window_requests_rows_through_on_rows_requested():
+    total = 10_000
+    state = {"start": 0}
+    requests = []
+
+    def on_rows_requested(start, count):
+        requests.append((start, count))
+        state["start"] = start
+
+    def view():
+        start = state["start"]
+        rows = [_row(f"r{i}", str(i)) for i in range(start, min(total, start + 50))]
+        return Table(
+            _COLUMNS,
+            rows,
+            id="t",
+            window={"start": start, "total": total},
+            on_rows_requested=on_rows_requested,
+        )
+
+    ui = harness(App(40, 12, view=view))
+    assert _payload(ui)["items_window"] == {"start": 0, "total": total}
+    ui.press("Tab")
+    ui.press("End")
+    ui.step()
+    assert len(requests) == 1, requests
+    start, count = requests[0]
+    assert start + count >= total
+    assert _payload(ui)["items_window"] == {"start": start, "total": total}
+    ui.assert_text(f"r{total - 1}")
+
+
+def test_rows_requested_for_an_unregistered_widget_falls_through_to_on_event():
+    unclaimed = []
+    app = App(40, 12, view=lambda: Table(_COLUMNS, _ROWS, id="t"), on_event=unclaimed.append)
+    ui = harness(app)
+    event = {"RowsRequested": {"id": "t", "start": 5, "count": 5}}
+    ui.dispatch(event)
+    assert event in unclaimed

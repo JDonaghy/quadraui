@@ -271,6 +271,16 @@ impl<A: AppLogic> MacDriver<A> {
         })
     }
 
+    /// Deliver `points` as one burst of hover moves, coalesced as `mouseMoved:` is.
+    pub fn mouse_move_burst(&mut self, points: &[(f32, f32)]) -> Reaction {
+        let moves = crate::desktop::MouseMoveCoalescer::default();
+        points
+            .iter()
+            .for_each(|&(x, y)| moves.note(x.into(), y.into(), None));
+        let pending = moves.take_pending();
+        pending.map_or(Reaction::Continue, |ev| self.dispatch(ev))
+    }
+
     /// Release the left mouse button at `(x, y)`.
     pub fn mouse_up(&mut self, x: f32, y: f32) -> Reaction {
         self.dispatch(UiEvent::MouseUp {

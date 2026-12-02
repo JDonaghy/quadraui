@@ -99,6 +99,7 @@ export {
   Tabs,
   Tree,
   Table,
+  TreeTable,
   List,
   CellGrid,
   Editor,
@@ -119,6 +120,8 @@ export {
   Select,
   Password,
   TextArea,
+  TextField,
+  Image,
 } from "./nodes";
 
 export type { Node, Renderable, ComponentLike, LayoutOptions, SizeSpec } from "./nodes";
@@ -132,6 +135,8 @@ export type {
   TabsOptions,
   TreeOptions,
   TableOptions,
+  TableSort,
+  TreeTableOptions,
   ListOptions,
   CellGridOptions,
   CellGridCell,
@@ -156,6 +161,9 @@ export type {
   SelectOptions,
   PasswordOptions,
   TextAreaOptions,
+  TextFieldOptions,
+  ImageOptions,
+  ImageSourceSpec,
 } from "./nodes";
 export type { ComponentState } from "./component";
 export type { AppOptions, HotReloadOptions } from "./runtime";

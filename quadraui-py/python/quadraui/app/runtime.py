@@ -231,6 +231,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "RowActivated": ("on_activate", lambda p: (p["idx"],)),
         "RowSelected": ("on_select", lambda p: (p["idx"],)),
         "HeaderClicked": ("on_header_click", lambda p: (p["col"],)),
+        "ColumnResized": ("on_column_resized", lambda p: (p["col"], p["width"])),
         "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
         "RowClicked": ("on_click", lambda p: (p["idx"], p["button"])),
@@ -242,6 +243,13 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
         "ItemClicked": ("on_click", lambda p: (p["idx"], p["button"])),
+    },
+    "TreeTableController": {
+        "RowSelected": ("on_select", lambda p: (p["id"],)),
+        "RowActivated": ("on_activate", lambda p: (p["id"],)),
+        "ToggleExpand": ("on_toggle_expand", lambda p: (p["id"], p["expand"])),
+        "ChildrenRequested": ("on_children_requested", lambda p: (p["id"],)),
+        "SortChanged": ("on_header_click", lambda p: (p["col"],)),
     },
     "TabBar": {
         "TabClosed": ("on_close", lambda p: (p["index"],)),
@@ -725,11 +733,23 @@ class App:
 
         if "KeyPressed" in event:
             name = _raw_key_name(event["KeyPressed"]["key"])
-            if self._focused_id is not None and _is_activate_key(name):
-                callback = self._registry.get(self._focused_id, {}).get("on_click")
-                if callback is not None:
-                    callback()
-                    return True
+            if self._focused_id is not None:
+                focused_callbacks = self._registry.get(self._focused_id, {})
+                if _is_activate_key(name):
+                    callback = focused_callbacks.get("on_click")
+                    if callback is not None:
+                        callback()
+                        return True
+                elif name == "Escape":
+                    # `TextField` has no Escape behaviour of its own (an
+                    # unclaimed key bubbles here as a bare `KeyPressed`),
+                    # so a registered `on_cancel` is claimed here, ahead
+                    # of the default quit keys -- see `TextField`'s own
+                    # doc.
+                    callback = focused_callbacks.get("on_cancel")
+                    if callback is not None:
+                        callback()
+                        return True
             return False
 
         # The semantic activation a standalone `button` leaf's own press
@@ -751,6 +771,16 @@ class App:
 
         if "MessageDialogResolved" in event:
             return self._dispatch_message_dialog_resolved(event)
+
+        # A windowed widget asking for another slice of its rows: a
+        # top-level event keyed by the payload's own widget id.
+        if "RowsRequested" in event:
+            payload = event["RowsRequested"]
+            callback = self._registry.get(payload.get("id"), {}).get("on_rows_requested")
+            if callback is not None:
+                callback(payload["start"], payload["count"])
+                return True
+            return False
 
         for container, variants in _CONTAINER_EVENT_MAP.items():
             if container not in event:

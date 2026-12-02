@@ -11,6 +11,7 @@
 
 pub mod activity_bar;
 pub mod board;
+pub mod breadcrumbs;
 pub mod button;
 pub mod canvas;
 pub mod cell_grid;

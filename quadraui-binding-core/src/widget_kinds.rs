@@ -14,7 +14,7 @@ use quadraui::primitive::DynWidget;
 /// and each is painted, hit-tested and routed through the widget's own
 /// `Primitive`/`Interactive` contract, its `Interactive::State` kept
 /// across frames by [`crate::engine::InteractionEngine`].
-pub const WIDGET_KINDS: [&str; 48] = [
+pub const WIDGET_KINDS: [&str; 49] = [
     "text_display",
     "list",
     "tree",
@@ -63,6 +63,7 @@ pub const WIDGET_KINDS: [&str; 48] = [
     "slider",
     "select",
     "markdown",
+    "breadcrumbs",
 ];
 
 /// Every kind a layout leaf or a flat render dict decodes into a generic

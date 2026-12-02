@@ -1,0 +1,213 @@
+// Black-box coverage for the `Table` app-layer node, the Node twin of
+// `quadraui-py/tests/test_app_table_node.py`: every `DataTable` field the
+// node takes reaches the painted frame (striping, the cursor row, the sort
+// marker, column widths, the footer, a window over a larger collection),
+// and every callback fires from the real event a user's gesture produces
+// -- `onSort` from a header click, `onContextMenu` from a right-click,
+// `onColumnResized` from a divider drag, `onRowsRequested` from a windowed
+// table's `RowsRequested`.
+//
+// Run against a built addon, e.g.:
+//
+//     npm run build:debug
+//     npm test
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+
+const { App, Table } = require("@quadraui/node/app");
+const { harness } = require("@quadraui/node/testing");
+
+const COLUMNS = [
+  { title: "Name", width: { Native: 10.0 } },
+  // A title wider than the divider's 3-cell grab zone, so a click on its
+  // middle is a header click rather than the start of a resize.
+  { title: "Age in years", width: { Native: 14.0 } },
+];
+
+function cell(text: string) {
+  return { spans: [{ text, fg: null, bg: null }] };
+}
+
+function row(name: string, age: string) {
+  return { cells: [cell(name), cell(age)] };
+}
+
+const ROWS = [row("alice", "30"), row("bob", "40"), row("cleo", "50"), row("dave", "60")];
+
+/** A harness over an `App` whose whole view is one `Table` node. */
+function ui(options: Record<string, unknown> = {}, rows = ROWS) {
+  return harness(new App(40, 12, { view: () => Table(COLUMNS, rows, { id: "t", ...options }) }));
+}
+
+/** The background colour of the first cell `text` painted in. */
+function bg(h: any, text: string): number[] {
+  const [[x, y]] = h.locateAll(text);
+  const [, back] = h.qui.cellColors(Math.floor(x), Math.floor(y)) as [number[], number[]];
+  return back;
+}
+
+function table(h: any) {
+  return h.find({ id: "t", role: "data_table" });
+}
+
+function rightClick(h: any, text: string) {
+  const [[x, y]] = h.locateAll(text);
+  const position = { x, y };
+  h.dispatch({ MouseDown: { button: "Right", position, modifiers: {} } });
+  h.dispatch({ MouseUp: { button: "Right", position } });
+}
+
+test("every field reaches the descriptor", () => {
+  const footer = row("total", "180");
+  const h = ui({
+    selected: 1,
+    sort: [0, true],
+    hasFocus: true,
+    striped: true,
+    bordered: true,
+    columnOverrides: [12.0, null],
+    footer,
+  });
+  const t = table(h);
+  assert.equal(t.get("selected_idx"), 1);
+  assert.deepEqual(t.get("sort"), [0, "Ascending"]);
+  assert.equal(t.get("has_focus"), true);
+  assert.equal(t.get("striped"), true);
+  assert.equal(t.get("bordered"), true);
+  assert.deepEqual(t.get("column_overrides"), [12.0, null]);
+  assert.deepEqual(t.get("footer"), footer);
+});
+
+test("striped rows alternate their background", () => {
+  const h = ui({ striped: true });
+  assert.deepEqual(bg(h, "alice"), bg(h, "cleo"));
+  assert.notDeepEqual(bg(h, "alice"), bg(h, "bob"));
+
+  const plain = ui({ striped: false });
+  assert.deepEqual(bg(plain, "alice"), bg(plain, "bob"));
+});
+
+test("the selected row is highlighted", () => {
+  const h = ui({ selected: 2, hasFocus: true });
+  assert.notDeepEqual(bg(h, "cleo"), bg(h, "bob"));
+  assert.deepEqual(bg(h, "bob"), bg(h, "dave"));
+  assert.equal(table(h).selectedRow.text, "cleo 50");
+});
+
+test("sort paints the direction marker", () => {
+  const ascending = ui({ sort: [1, true] });
+  ascending.assertText("▲");
+  ascending.assertNotText("▼");
+
+  const descending = ui({ sort: [1, "Descending"] });
+  descending.assertText("▼");
+  descending.assertNotText("▲");
+
+  ui().assertNotText("▲", "▼");
+});
+
+test("footer paints and column overrides widen a column", () => {
+  ui({ footer: row("total", "180") }).assertText("total", "180");
+
+  const narrow = ui();
+  const wide = ui({ columnOverrides: [20.0, null] });
+  assert.ok(wide.locateAll("Age")[0][0] > narrow.locateAll("Age")[0][0]);
+});
+
+test("a header click fires onSort with the next direction", () => {
+  const state: { sort: [number, boolean] | undefined; calls: Array<[number, boolean]>; headers: number[] } = {
+    sort: undefined,
+    calls: [],
+    headers: [],
+  };
+  const name = (r: (typeof ROWS)[number]) => r.cells[0].spans[0].text;
+  const view = () => {
+    const descending = state.sort !== undefined && state.sort[0] === 0 && !state.sort[1];
+    const rows = [...ROWS].sort((a, b) => (descending ? name(b).localeCompare(name(a)) : name(a).localeCompare(name(b))));
+    return Table(COLUMNS, rows, {
+      id: "t",
+      sort: state.sort,
+      onSort: (col: number, ascending: boolean) => {
+        state.calls.push([col, ascending]);
+        state.sort = [col, ascending];
+      },
+      onHeaderClick: (col: number) => state.headers.push(col),
+    });
+  };
+  const h = harness(new App(40, 12, { view }));
+
+  h.clickText("Name");
+  assert.deepEqual(state.calls, [[0, true]]);
+  assert.deepEqual(state.headers, [0]);
+  h.assertText("▲");
+
+  h.clickText("Name");
+  assert.deepEqual(state.calls, [[0, true], [0, false]]);
+  h.assertText("▼");
+  assert.equal(table(h).rowTexts[0], "dave 60");
+
+  h.clickText("Age in years");
+  assert.deepEqual(state.calls[state.calls.length - 1], [1, true]);
+});
+
+test("a right-click fires onContextMenu", () => {
+  const seen: Array<[number, unknown]> = [];
+  const h = ui({ onContextMenu: (idx: number, position: unknown) => seen.push([idx, position]) });
+  rightClick(h, "bob");
+  assert.deepEqual(
+    seen.map(([idx]) => idx),
+    [1],
+  );
+  assert.ok("x" in (seen[0][1] as object) && "y" in (seen[0][1] as object));
+});
+
+test("dragging a divider fires onColumnResized", () => {
+  const seen: Array<[number, number]> = [];
+  const h = ui({ onColumnResized: (col: number, width: number) => seen.push([col, width]) });
+  // Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
+  h.dispatch({ MouseDown: { button: "Left", position: { x: 10, y: 0 }, modifiers: {} } });
+  h.dispatch({ MouseMoved: { position: { x: 14, y: 0 }, buttons: { left: true, right: false, middle: false } } });
+  assert.deepEqual(seen, [[0, 14]]);
+});
+
+test("a windowed table asks for rows through onRowsRequested", () => {
+  const total = 10_000;
+  const state = { start: 0 };
+  const requests: Array<[number, number]> = [];
+  const view = () => {
+    const rows = [];
+    for (let i = state.start; i < Math.min(total, state.start + 50); i++) rows.push(row(`r${i}`, String(i)));
+    return Table(COLUMNS, rows, {
+      id: "t",
+      window: { start: state.start, total },
+      onRowsRequested: (start: number, count: number) => {
+        requests.push([start, count]);
+        state.start = start;
+      },
+    });
+  };
+  const h = harness(new App(40, 12, { view }));
+  assert.deepEqual(table(h).get("items_window"), { start: 0, total });
+  h.press("Tab");
+  h.press("End");
+  h.step();
+  assert.equal(requests.length, 1, JSON.stringify(requests));
+  const [start, count] = requests[0];
+  assert.ok(start + count >= total);
+  assert.deepEqual(table(h).get("items_window"), { start, total });
+  h.assertText(`r${total - 1}`);
+});
+
+test("RowsRequested for a widget with no onRowsRequested falls through to onEvent", () => {
+  const unclaimed: unknown[] = [];
+  const app = new App(40, 12, {
+    view: () => Table(COLUMNS, ROWS, { id: "t" }),
+    onEvent: (event: unknown) => {
+      unclaimed.push(event);
+    },
+  });
+  const h = harness(app);
+  const event = { RowsRequested: { id: "t", start: 5, count: 5 } };
+  h.dispatch(event);
+  assert.deepEqual(unclaimed, [event]);
+});

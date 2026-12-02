@@ -91,6 +91,7 @@ from .nodes import (
     Checkbox,
     Column,
     Form,
+    Image,
     List,
     Node,
     Password,
@@ -111,10 +112,12 @@ from .nodes import (
     TextAreaField,
     Text,
     TextDisplay,
+    TextField,
     TextInputField,
     ToggleField,
     Toolbar,
     Tree,
+    TreeTable,
 )
 from .runtime import App, key_name
 from .widget import Widget
@@ -134,6 +137,7 @@ __all__ = [
     "Tabs",
     "Tree",
     "Table",
+    "TreeTable",
     "List",
     "StatusBar",
     "TextDisplay",
@@ -152,4 +156,6 @@ __all__ = [
     "Select",
     "Password",
     "TextArea",
+    "TextField",
+    "Image",
 ]

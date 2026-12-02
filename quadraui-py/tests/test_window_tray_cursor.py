@@ -1,9 +1,10 @@
-"""Black-box coverage for `QuiApp`'s window-control/tray/pointer-cursor
-surface: `set_title`/`set_document_edited`/`set_represented_filename`
+"""Black-box coverage for `QuiApp`'s window-control/tray/pointer-cursor/
+focus surface: `set_title`/`set_document_edited`/`set_represented_filename`
 (`quadraui::WindowControl`), `set_tray_icon`/`set_tray_tooltip`/
-`set_tray_menu` (`quadraui::backend::TrayService`), and `set_cursor`
-(`quadraui::Backend::set_cursor`) -- plus their `QuiAppActions` deferred
-counterparts, for use from inside a registered handler.
+`set_tray_menu` (`quadraui::backend::TrayService`), `set_cursor` and
+`set_focus` (`quadraui::Backend::set_cursor`/`set_focus`) -- plus their
+`QuiAppActions` deferred counterparts, for use from inside a registered
+handler.
 
 Every one of these resolves off this `QuiApp`'s own headless `TuiBackend`
 (never a `run_native` window). `TuiBackend` genuinely implements
@@ -140,6 +141,17 @@ def test_set_cursor_rejects_an_unknown_edge():
         app.set_cursor("resize", edge="not-an-edge")
 
 
+# ─── Keyboard focus ─────────────────────────────────────────────────────
+
+
+def test_set_focus_reports_whether_it_actually_changed_anything():
+    app = QuiApp(10, 10)
+    app.set_render(lambda: {"button": {"id": "demo:ok", "label": "OK"}})
+    app.screen()
+    assert app.set_focus("demo:ok") is True, "moving onto a fresh id must report a change"
+    assert app.set_focus("demo:ok") is False, "setting the same id again must report no change"
+
+
 # ─── `QuiAppActions` deferred counterparts ───────────────────────────────
 
 
@@ -165,6 +177,24 @@ def test_set_cursor_queued_from_a_handler_does_not_raise():
 
     def on_event(_event):
         actions.set_cursor("col_resize")
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+
+def test_set_focus_queued_from_a_handler_does_not_raise():
+    # Same shape as `actions().set_cursor`'s own parity test above --
+    # `QuiAppActions.set_focus` has no return value either (see that
+    # method's own doc), so this only proves the deferred path is
+    # reachable from a handler at all.
+    app = QuiApp(10, 10)
+    app.set_render(lambda: {"button": {"id": "demo:ok", "label": "OK"}})
+    app.screen()
+    actions = app.actions()
+
+    def on_event(_event):
+        actions.set_focus("demo:ok")
 
     app.set_handler(on_event)
     app.push_key_event(ord("a"))

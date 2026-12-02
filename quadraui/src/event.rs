@@ -121,9 +121,9 @@ use crate::backend::SystemTheme;
 use crate::power::PowerEventKind;
 use crate::types::{Modifiers, WidgetId};
 use crate::{
-    ActivityBarEvent, CellGridEvent, ChartEvent, DataTableEvent, FormEvent, ListViewEvent,
-    PaletteEvent, StatusBarEvent, TabBarEvent, TerminalEvent, TextDisplayEvent, ToolbarEvent,
-    TreeEvent, TreeTableEvent,
+    ActivityBarEvent, BreadcrumbsEvent, CellGridEvent, ChartEvent, DataTableEvent, FormEvent,
+    ListViewEvent, PaletteEvent, StatusBarEvent, TabBarEvent, TerminalEvent, TextDisplayEvent,
+    ToolbarEvent, TreeEvent, TreeTableEvent,
 };
 
 // ─── Supporting types ───────────────────────────────────────────────────────
@@ -1247,6 +1247,9 @@ pub enum UiEvent {
     /// from [`crate::CellGrid::cells_requested`] once per frame rather
     /// than from any particular `UiEvent` — see that method's doc.
     CellGrid(WidgetId, CellGridEvent),
+    /// A [`crate::Breadcrumbs`] crumb/overflow/empty-space click or
+    /// keyboard-focus move — see [`BreadcrumbsEvent`]'s own variants.
+    Breadcrumbs(WidgetId, BreadcrumbsEvent),
     /// A [`crate::MultiSectionView`] header, divider, scrollbar or aux
     /// input was used, or one of its section bodies reported an event —
     /// see [`crate::MultiSectionViewEvent`].

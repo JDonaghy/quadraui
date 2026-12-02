@@ -517,6 +517,38 @@ def test_switch_leaf_renders_knob_and_responds_to_value():
     assert app_off.screen_contains("[● ]")
 
 
+def test_breadcrumbs_leaf_renders_crumbs_and_clicking_one_emits_crumb_clicked():
+    app = QuiApp(40, 20)
+    received = []
+    app.set_handler(received.append)
+    app.set_render(
+        lambda: {
+            "breadcrumbs": {
+                "id": "path:address",
+                "crumbs": [
+                    {"text": "Users"},
+                    {"text": "jane"},
+                    {"text": "projects"},
+                ],
+            }
+        }
+    )
+    assert app.screen_contains("Users")
+    assert app.screen_contains("jane")
+    assert app.screen_contains("projects")
+
+    row, col = _locate(app, "jane")
+    app.push_event(
+        {"MouseDown": {"button": "Left", "position": {"x": col + 0.5, "y": row + 0.5}, "modifiers": {}}}
+    )
+    app.run(1)
+
+    assert any(
+        "Breadcrumbs" in event and event["Breadcrumbs"][1] == {"CrumbClicked": {"index": 1}}
+        for event in received
+    ), received
+
+
 def test_combo_box_leaf_renders_options_when_open():
     app = QuiApp(40, 20)
     app.set_render(

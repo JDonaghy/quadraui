@@ -1524,12 +1524,26 @@ pub(crate) fn bare_pixel_slider_track(rect: Rect) -> Rect {
 /// A standalone control's layout: the one rect it paints and hit-tests
 /// in, plus, for a slider, the track a press maps across (in the same
 /// units as `area`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// `#[non_exhaustive]`: a future field add here is additive, the same
+/// convention [`FormPrimitiveLayout`] follows.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BareFieldLayout {
     /// The control's whole rect.
     pub area: Rect,
     /// A slider's track; `None` for every other control.
     pub track: Option<Rect>,
+    /// Whether this was resolved against [`crate::primitive::Units::Cells`].
+    /// [`crate::primitives::select::Select::popups`] only opens its
+    /// pixel-backend option-list popup when this is `false` — on a cell
+    /// grid, `cell_paint::paint_bare_field` already paints the open list
+    /// in place past this layout's own one-row `area`, so a floating
+    /// copy would double it.
+    pub(crate) cells: bool,
+    /// Row pitch a `Dropdown`'s open-option-list popup sizes itself to —
+    /// `0.0` for every other `FieldKind`, which never reads it.
+    pub(crate) row_height: f32,
 }
 
 /// Paint `kind` as a standalone control at `layout` on a pixel surface,
@@ -5034,6 +5048,215 @@ pub(crate) use native_surface_paint::{
     left_control_column_start, paint, paint_text_run_with_caret,
 };
 
+/// A row's plain text, read off a [`StyledText`]'s spans — the same
+/// extraction [`native_surface_paint`]'s own `plain_text` does, for code
+/// outside that pixel-only module.
+fn dropdown_option_label(t: &StyledText) -> String {
+    t.spans.iter().map(|s| s.text.as_str()).collect()
+}
+
+/// The key of the one popup a focused `Dropdown` [`FormField`]
+/// ([`Form::popups`]) or a standalone [`crate::Select`]
+/// ([`crate::primitives::select::Select::popups`]) ever opens — each
+/// owns its own `PopupKey` namespace, so the same constant is fine for
+/// both (see [`crate::popup::PopupKey`]'s doc).
+pub(crate) const DROPDOWN_OPTIONS: crate::popup::PopupKey = crate::popup::PopupKey(0);
+
+/// Most rows [`DropdownOptionsPopup`] asks for, mirroring
+/// [`crate::primitives::combo_box::MAX_DROPDOWN_ROWS`] — a longer list
+/// scrolls so the selected row stays in view instead of growing past it.
+pub(crate) const MAX_DROPDOWN_OPTION_ROWS: usize = crate::primitives::combo_box::MAX_DROPDOWN_ROWS;
+
+/// Content of the open-option-list popup a focused `Dropdown`
+/// [`FormField`] and a standalone [`crate::Select`] share on a pixel
+/// backend — [`crate::primitives::combo_box::ComboBoxDropdown`]'s
+/// simpler sibling for a field kind with no filter and no separate
+/// open/confirm step: every option is shown (scrolled so `selected_idx`
+/// stays in view), the selected one tinted, and a press on a row is
+/// reported to the owner verbatim (the owner, not this content widget,
+/// turns it into a commit) via [`RoutedEvent::PopupEvent`].
+///
+/// On a cell grid, `FieldKind::Dropdown`'s open list is already painted
+/// in place by growing the field's own row
+/// ([`form::cell_paint::draw_dropdown_popup`](super::cell_paint)), so
+/// neither owner ever builds one of these there — see
+/// [`Form::popups`]'s doc.
+#[derive(Debug)]
+pub(crate) struct DropdownOptionsPopup {
+    id: WidgetId,
+    options: Vec<StyledText>,
+    selected_idx: usize,
+    /// The pitch every row lays out at — the same metric
+    /// [`dropdown_options_popup`] sized this content's popup from, so
+    /// sizing and layout can never disagree about how many rows fit.
+    row_height: f32,
+}
+
+/// [`DropdownOptionsPopup`]'s resolved rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DropdownOptionsPopupLayout {
+    /// The popup's absolute rect.
+    area: Rect,
+    /// Each visible row's option index and absolute rect, top to
+    /// bottom.
+    rows: Vec<(usize, Rect)>,
+}
+
+impl DropdownOptionsPopup {
+    /// The first visible row when `visible` rows show: scrolled just far
+    /// enough that the selected row is the last one in view — mirrors
+    /// [`crate::primitives::combo_box::ComboBoxDropdown::first_visible`],
+    /// reading `selected_idx` where that one reads `highlighted`.
+    fn first_visible(&self, visible: usize) -> usize {
+        let last_start = self.options.len().saturating_sub(visible);
+        if self.selected_idx >= visible {
+            (self.selected_idx + 1 - visible).min(last_start)
+        } else {
+            0
+        }
+    }
+}
+
+impl crate::a11y::A11yPrimitive for DropdownOptionsPopup {
+    fn a11y_info(&self) -> crate::a11y::A11yInfo {
+        crate::a11y::A11yInfo::new()
+            .with_role(crate::a11y::A11yRole::List)
+            .with_set_size(self.options.len() as u32)
+    }
+}
+
+impl crate::primitive::Primitive for DropdownOptionsPopup {
+    type Layout = DropdownOptionsPopupLayout;
+    type Event = ();
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn layout(&self, _ctx: &crate::primitive::LayoutCtx, rect: Rect) -> DropdownOptionsPopupLayout {
+        let row_height = if self.row_height > 0.0 {
+            self.row_height
+        } else {
+            1.0
+        };
+        let fits = ((rect.height + 0.001) / row_height).floor().max(0.0) as usize;
+        let visible = fits.min(self.options.len());
+        let first = self.first_visible(visible);
+        let rows = (0..visible)
+            .map(|k| {
+                let y = rect.y + k as f32 * row_height;
+                (first + k, Rect::new(rect.x, y, rect.width, row_height))
+            })
+            .collect();
+        DropdownOptionsPopupLayout { area: rect, rows }
+    }
+
+    fn paint(
+        &self,
+        layout: &DropdownOptionsPopupLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        if layout.area.width <= 0.0 || layout.area.height <= 0.0 {
+            return;
+        }
+        surface.surface_fill_rect(layout.area, theme.completion_bg);
+        surface.surface_stroke_rect(layout.area, theme.completion_border, 1.0);
+        for (index, row) in &layout.rows {
+            if *index == self.selected_idx {
+                surface.surface_fill_rect(*row, theme.completion_selected_bg);
+            }
+            if let Some(option) = self.options.get(*index) {
+                surface.surface_draw_text_run(
+                    *row,
+                    &dropdown_option_label(option),
+                    theme.completion_fg,
+                );
+            }
+        }
+    }
+}
+
+impl crate::interactive::Interactive for DropdownOptionsPopup {
+    type State = ();
+    type Action = crate::interactive::Never;
+
+    fn handle(
+        &self,
+        _state: &mut (),
+        _event: &crate::interactive::RoutedEvent,
+        _layout: &DropdownOptionsPopupLayout,
+        _cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<crate::interactive::Never> {
+        crate::Handled::Ignored
+    }
+
+    /// One sub-part per visible row, tagged with its option index.
+    fn sub_regions(
+        &self,
+        layout: &DropdownOptionsPopupLayout,
+    ) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        layout
+            .rows
+            .iter()
+            .map(|(index, r)| {
+                (
+                    Rect::new(r.x - layout.area.x, r.y - layout.area.y, r.width, r.height),
+                    crate::interactive::SubTarget(*index as u64),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Build the popup both [`Form::popups`] (its focused `Dropdown` field)
+/// and [`crate::Select::popups`] open on a pixel backend: `options.len()`
+/// rows (capped at [`MAX_DROPDOWN_OPTION_ROWS`], the selected one
+/// scrolled into view), anchored directly under `anchor` — the owner's
+/// own control rect, in the owner's local space (see
+/// [`crate::popup::Popup::anchor`]'s doc). [`crate::popup::Popup::resolve`]
+/// shrinks it to whatever space is actually free above or below.
+///
+/// `row_height` sizes the popup *and* is carried onto
+/// [`DropdownOptionsPopup`] itself so its own [`Primitive::layout`](crate::primitive::Primitive::layout)
+/// lays rows out at the exact pitch this sizing used — a backend's
+/// `ctx.line_height` at paint time need not match a form's own row pitch
+/// (see [`contract::FormPrimitiveLayout`]'s `row_height` field doc).
+///
+/// Escape is left for the app: the runtime only ever claims it to send
+/// [`crate::interactive::RoutedEvent::PopupDismissed`], which neither
+/// owner has anything to roll back for (a row pick, like Up/Down,
+/// already committed on contact), so swallowing it here would stop
+/// Escape from reaching whatever hosts the field (closing a dialog, for
+/// example). An outside click still dismisses normally, moving focus off
+/// the field the way it already does.
+pub(crate) fn dropdown_options_popup(
+    id: WidgetId,
+    options: &[StyledText],
+    selected_idx: usize,
+    anchor: Rect,
+    row_height: f32,
+) -> crate::popup::Popup {
+    let rows = options.len().min(MAX_DROPDOWN_OPTION_ROWS);
+    let size = crate::primitive::Size::new(anchor.width, rows as f32 * row_height);
+    crate::popup::Popup::new(
+        DROPDOWN_OPTIONS,
+        anchor,
+        size,
+        DropdownOptionsPopup {
+            id,
+            options: options.to_vec(),
+            selected_idx,
+            row_height,
+        },
+    )
+    .dismiss(crate::popup::PopupDismiss {
+        outside_click: true,
+        escape: false,
+    })
+}
+
 /// Events a `Form` emits back to the app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -6046,6 +6269,339 @@ mod tests {
         };
 
         assert_eq!(item.resolved_button_spec(), explicit);
+    }
+}
+
+/// [`DropdownOptionsPopup`]'s own paint/layout, and [`Form::popups`]'s
+/// wiring of it onto a focused `Dropdown` field — the pixel-backend half
+/// of this field kind's open option list (TUI's inline-expand leg is
+/// `form::cell_paint`'s own `mod tests`).
+#[cfg(test)]
+mod dropdown_options_popup_tests {
+    use super::*;
+    use crate::backend::ImagePaintResult;
+    use crate::event::{Point, Viewport};
+    use crate::interactive::{Interactive, PointerKind, RoutedEvent, SubTarget};
+    use crate::paint_surface::PaintSurface;
+    use crate::primitive::{LayoutCtx, Primitive, Units};
+    use crate::types::Color;
+    use crate::{Handled, Image};
+
+    /// Records every surface verb the popup's paint uses — mirrors
+    /// `combo_box`'s own identical test double, so this runs on any host
+    /// without Cairo/Core Graphics/Direct2D.
+    #[derive(Default)]
+    struct RecordingSurface {
+        fills: Vec<(Rect, Color)>,
+        text_runs: Vec<(Rect, String, Color)>,
+    }
+
+    impl PaintSurface for RecordingSurface {
+        fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+        fn surface_end_frame(&mut self) {}
+        fn surface_viewport(&self) -> Viewport {
+            Viewport::new(200.0, 200.0, 1.0)
+        }
+        fn surface_line_height(&self) -> f32 {
+            20.0
+        }
+        fn surface_char_width(&self) -> f32 {
+            10.0
+        }
+        fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+            (text.chars().count() as f32 * 10.0, 20.0)
+        }
+        fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+        fn surface_fill_rounded_rect(&mut self, rect: Rect, _radius: f32, color: Color) {
+            self.fills.push((rect, color));
+        }
+        fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
+        fn surface_stroke_rounded_rect(
+            &mut self,
+            _rect: Rect,
+            _radius: f32,
+            _color: Color,
+            _stroke_width: f32,
+        ) {
+        }
+        fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
+            self.text_runs.push((rect, text.to_string(), color));
+        }
+        fn surface_draw_line(
+            &mut self,
+            _from: Point,
+            _to: Point,
+            _color: Color,
+            _stroke_width: f32,
+        ) {
+        }
+        fn surface_push_clip(&mut self, _rect: Rect) {}
+        fn surface_pop_clip(&mut self) {}
+        fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
+            ImagePaintResult::Unsupported
+        }
+    }
+
+    fn three_options() -> Vec<StyledText> {
+        vec![
+            StyledText::plain("local"),
+            StyledText::plain("staging"),
+            StyledText::plain("prod"),
+        ]
+    }
+
+    fn one_field_form(id: &str, kind: FieldKind) -> Form {
+        Form {
+            id: WidgetId::new("form"),
+            fields: vec![FormField {
+                id: WidgetId::new(id),
+                label: StyledText::default(),
+                kind,
+                hint: StyledText::default(),
+                disabled: false,
+                validation: None,
+                label_position: None,
+                label_align: None,
+                label_width: None,
+                tab_index: None,
+                control_width: None,
+                min_control_width: None,
+                row_align: None,
+            }],
+            focused_field: None,
+            scroll_offset: 0,
+            has_focus: false,
+            label_position: Default::default(),
+            label_align: Default::default(),
+            label_width: None,
+            control_width: Default::default(),
+            min_control_width: None,
+            spacing: Default::default(),
+        }
+    }
+
+    /// Three choices open a popup at least three native rows tall, with
+    /// three fully painted, equally-tall row rects inside it — the
+    /// acceptance bar this field's native story was missing.
+    #[test]
+    fn three_choices_paint_three_full_rows() {
+        let content = DropdownOptionsPopup {
+            id: WidgetId::new("env__dropdown-options"),
+            options: three_options(),
+            selected_idx: 0,
+            row_height: 20.0,
+        };
+        let ctx = LayoutCtx::new(20.0, 10.0, false);
+        let rect = Rect::new(0.0, 20.0, 80.0, 60.0);
+        let layout = Primitive::layout(&content, &ctx, rect);
+        assert_eq!(layout.rows.len(), 3);
+        assert!(layout.rows.iter().all(|(_, r)| r.height == 20.0));
+
+        let mut surface = RecordingSurface::default();
+        let theme = crate::Theme::default();
+        let style = crate::Style::default();
+        let env = crate::PaintEnv::new(&theme, &style);
+        Primitive::paint(&content, &layout, &mut surface, &env);
+        let labels: Vec<&str> = surface
+            .text_runs
+            .iter()
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        assert_eq!(labels, vec!["local", "staging", "prod"]);
+    }
+
+    /// Escape must reach whatever hosts the field — closing a dialog
+    /// that embeds a `Form`, for example — rather than being claimed to
+    /// dismiss a popup neither owner has anything to roll back for. An
+    /// outside click still dismisses normally.
+    #[test]
+    fn dropdown_options_popup_leaves_escape_for_the_app() {
+        let popup = dropdown_options_popup(
+            WidgetId::new("env"),
+            &three_options(),
+            0,
+            Rect::new(0.0, 0.0, 80.0, 1.0),
+            20.0,
+        );
+        assert!(!popup.dismiss.escape);
+        assert!(popup.dismiss.outside_click);
+    }
+
+    /// `Form::popups` opens this list for a focused, non-empty `Dropdown`
+    /// field only off a pixel layout — never past the cell grid, where
+    /// `cell_paint::draw_dropdown_popup` already painted it in place.
+    #[test]
+    fn form_popups_opens_the_list_on_pixel_but_not_on_cells() {
+        let field_id = WidgetId::new("env");
+        let dropdown = FieldKind::Dropdown {
+            options: three_options(),
+            selected_idx: 0,
+        };
+        let mut f = one_field_form("env", dropdown);
+        f.focused_field = Some(field_id);
+        f.has_focus = true;
+
+        let pixel_ctx = LayoutCtx::new(20.0, 10.0, false);
+        let pixel_layout = Primitive::layout(&f, &pixel_ctx, Rect::new(0.0, 0.0, 200.0, 200.0));
+        let state = FormState::default();
+        let popups = Interactive::popups(&f, &state, &pixel_layout);
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].size.height, 3.0 * pixel_layout.row_height);
+        assert!(pixel_layout.row_height > 0.0);
+
+        #[cfg(feature = "tui")]
+        {
+            let cell_ctx = LayoutCtx::new(1.0, 1.0, false);
+            let cell_layout = Primitive::layout(&f, &cell_ctx, Rect::new(0.0, 0.0, 40.0, 40.0));
+            assert!(Interactive::popups(&f, &state, &cell_layout).is_empty());
+        }
+    }
+
+    /// The content [`Form::popups`] builds lays its rows out at exactly
+    /// the row pitch the popup was *sized* at — the same class of bug as
+    /// a cell/pixel row-height mismatch: a backend's own
+    /// `ctx.line_height` at paint time (here, the surface's 20px line
+    /// height a native `layout_like_paint` call would hand it) must never
+    /// be read instead of the form's own row pitch, or the content lays
+    /// out shorter than the popup it was sized for and leaves a blank
+    /// strip at the bottom.
+    #[test]
+    fn form_popup_content_fills_its_own_requested_size() {
+        let field_id = WidgetId::new("env");
+        let dropdown = FieldKind::Dropdown {
+            options: three_options(),
+            selected_idx: 0,
+        };
+        let mut f = one_field_form("env", dropdown);
+        f.focused_field = Some(field_id);
+        f.has_focus = true;
+
+        let pixel_ctx = LayoutCtx::new(20.0, 10.0, false);
+        let pixel_layout = Primitive::layout(&f, &pixel_ctx, Rect::new(0.0, 0.0, 200.0, 200.0));
+        let state = FormState::default();
+        let popups = Interactive::popups(&f, &state, &pixel_layout);
+        assert_eq!(popups.len(), 1);
+        let popup = &popups[0];
+        let content_rect = Rect::new(0.0, 0.0, popup.size.width, popup.size.height);
+
+        // A backend's own line height at paint time (unrelated to the
+        // form's 28px row pitch at `editor_line_height() == 20.0`) must
+        // not change how many rows the content lays out.
+        let paint_ctx = LayoutCtx::new(13.0, 7.0, false);
+        let layout =
+            crate::primitive::DynWidget::layout(popup.content.as_ref(), &paint_ctx, content_rect);
+        let rows = popup.content.sub_regions(layout.as_ref());
+        assert_eq!(
+            rows.len(),
+            3,
+            "every row the popup was sized for must lay out"
+        );
+        for (rect, _) in &rows {
+            assert_eq!(rect.height, pixel_layout.row_height);
+        }
+        let total_height: f32 = rows.iter().map(|(r, _)| r.height).sum();
+        assert_eq!(
+            total_height, content_rect.height,
+            "rows fill the popup with no blank strip"
+        );
+    }
+
+    /// A press on the open list's 2nd or 3rd row commits that option,
+    /// exactly as if Up/Down had moved there.
+    #[test]
+    fn a_press_on_the_second_or_third_row_commits_it() {
+        let field_id = WidgetId::new("env");
+        let dropdown = FieldKind::Dropdown {
+            options: three_options(),
+            selected_idx: 0,
+        };
+        let mut f = one_field_form("env", dropdown);
+        f.focused_field = Some(field_id);
+        f.has_focus = true;
+
+        let row_click = |idx: u64| RoutedEvent::PopupEvent {
+            popup: DROPDOWN_OPTIONS,
+            event: Box::new(RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                sub: Some(SubTarget(idx)),
+                local: Point::new(0.0, 0.0),
+                mods: Default::default(),
+            }),
+        };
+
+        let layout = Primitive::layout(
+            &f,
+            &LayoutCtx::new(20.0, 10.0, false),
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+        );
+        let mut state = FormState::default();
+        let second = crate::compose::widget_host::with_cx(field_id, Units::Pixels, |cx| {
+            Interactive::handle(&f, &mut state, &row_click(1), &layout, cx)
+        })
+        .0;
+        assert_eq!(
+            second,
+            Handled::Event(FormEvent::DropdownChanged {
+                id: field_id,
+                selected_idx: 1,
+            })
+        );
+        let third = crate::compose::widget_host::with_cx(field_id, Units::Pixels, |cx| {
+            Interactive::handle(&f, &mut state, &row_click(2), &layout, cx)
+        })
+        .0;
+        assert_eq!(
+            third,
+            Handled::Event(FormEvent::DropdownChanged {
+                id: field_id,
+                selected_idx: 2,
+            })
+        );
+    }
+
+    /// A wheel notch over the open option list moves the focused
+    /// `Dropdown` field's choice the same way Up/Down already does — the
+    /// mouse-only path to an option past the popup's visible window.
+    #[test]
+    fn a_wheel_notch_over_the_popup_moves_the_choice() {
+        let field_id = WidgetId::new("env");
+        let dropdown = FieldKind::Dropdown {
+            options: three_options(),
+            selected_idx: 0,
+        };
+        let mut f = one_field_form("env", dropdown);
+        f.focused_field = Some(field_id);
+        f.has_focus = true;
+
+        let wheel = |dy: f32| RoutedEvent::PopupEvent {
+            popup: DROPDOWN_OPTIONS,
+            event: Box::new(RoutedEvent::Wheel {
+                dx: 0.0,
+                dy,
+                local: Point::new(0.0, 0.0),
+                mods: Default::default(),
+            }),
+        };
+
+        let layout = Primitive::layout(
+            &f,
+            &LayoutCtx::new(20.0, 10.0, false),
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+        );
+        let mut state = FormState::default();
+        let moved = crate::compose::widget_host::with_cx(field_id, Units::Pixels, |cx| {
+            Interactive::handle(&f, &mut state, &wheel(-1.0), &layout, cx)
+        })
+        .0;
+        assert_eq!(
+            moved,
+            Handled::Event(FormEvent::DropdownChanged {
+                id: field_id,
+                selected_idx: 1,
+            })
+        );
     }
 }
 

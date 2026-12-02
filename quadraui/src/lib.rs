@@ -16,7 +16,7 @@
 //!
 //! ## What's in the box
 //!
-//! 59 primitive modules (one each under `src/primitives/`) — widgets,
+//! 60 primitive modules (one each under `src/primitives/`) — widgets,
 //! each declarative + serde-friendly so apps and Lua plugins can
 //! describe UI as data, plus the `layout_metrics` and `row_stack`
 //! shared-math helpers the widget modules reuse. A representative
@@ -114,10 +114,10 @@
 //!
 //! ## Status
 //!
-//! `0.13.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.14.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
-//! `quadraui/docs/decisions/DECISIONS.md`. 59 primitive modules
+//! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
 //! shipped. The TUI and GTK backends have full feature parity and are
 //! battle-tested by vimcode (5000+ tests). The macOS backend
 //! implements the whole `Backend` trait and is built/tested for real
@@ -628,6 +628,11 @@ pub use primitives::activity_bar::{
 pub use primitives::board::{
     measured_board_layout, BadgeStatus, BoardAction, BoardCard, BoardColumn, BoardHit, BoardLayout,
     BoardMeasure, BoardModel, CardBadge, CardId, CardLayout, ColumnLayout, MoveDir,
+};
+pub use primitives::breadcrumbs::{
+    breadcrumbs_part_center, breadcrumbs_sub_regions, Breadcrumbs, BreadcrumbsEvent,
+    BreadcrumbsHit, BreadcrumbsLayout, BreadcrumbsOverflow, BreadcrumbsPrimitiveLayout,
+    BreadcrumbsState, BreadcrumbsSubPart, Crumb, VisibleToken,
 };
 pub use primitives::button::{
     Button, ButtonEvent, ButtonHit, ButtonIconPosition, ButtonLayout, ButtonMetrics, ButtonSpec,

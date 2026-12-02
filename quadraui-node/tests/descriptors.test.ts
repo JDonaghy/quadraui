@@ -926,6 +926,41 @@ test("a focused tab_bar delivers a key it does not use once, as its own KeyPress
   assert.equal(keys[0].TabBar[1].KeyPressed.key, "Delete");
 });
 
+test("breadcrumbs leaf renders its crumbs and clicking one emits CrumbClicked", () => {
+  const app = new QuiApp(40, 20);
+  app.setRender(() => ({
+    breadcrumbs: {
+      id: "path:address",
+      crumbs: [{ text: "Users" }, { text: "jane" }, { text: "projects" }],
+    },
+  }));
+  assert.ok(app.screenContains("Users"));
+  assert.ok(app.screenContains("jane"));
+  assert.ok(app.screenContains("projects"));
+
+  const received: any[] = [];
+  app.setHandler((event: any) => {
+    received.push(event);
+  });
+  const lines = app.screen().split("\n");
+  const row = lines.findIndex((line: string) => line.includes("jane"));
+  const col = lines[row].indexOf("jane");
+  app.pushEvent({
+    MouseDown: { button: "Left", position: { x: col + 0.5, y: row + 0.5 }, modifiers: {} },
+  });
+  app.run(1);
+
+  assert.ok(
+    received.some(
+      (event) =>
+        event.Breadcrumbs &&
+        event.Breadcrumbs[0] === "path:address" &&
+        JSON.stringify(event.Breadcrumbs[1]) === JSON.stringify({ CrumbClicked: { index: 1 } }),
+    ),
+    `expected a Breadcrumbs CrumbClicked event, got: ${JSON.stringify(received)}`,
+  );
+});
+
 test("inline tree leaf markdown renders formatting and link click emits RichTextLinkClicked", () => {
   // `"markdown"` reuses `render_markdown_to_styled` (the same adapter
   // `push_turn_markdown`/`RichTextPopup` content already goes through),
