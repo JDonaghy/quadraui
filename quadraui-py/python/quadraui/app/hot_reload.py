@@ -126,28 +126,26 @@ class ModuleWatcher:
 
 
 class _PollThread:
-    """Daemon thread calling `on_change()` whenever `watcher.changed()` is
-    non-empty, at most once per distinct change (it waits until the app has
-    taken a new snapshot before reporting again)."""
+    """Daemon thread calling `on_change()` every tick that `watcher.changed()`
+    is non-empty, for as long as the change sits unacknowledged (nothing has
+    called `watcher.snapshot()` yet). `on_change()` typically only posts a
+    wake to the app's event loop, so reposting costs nothing on its own --
+    but it is what makes the watch recover when a single posted wake is
+    dropped or coalesced away by a backend before the app ever sees it: the
+    next tick posts again rather than staying silent for the rest of the
+    session."""
 
     def __init__(self, watcher: ModuleWatcher, interval: float, on_change: Callable[[], None]) -> None:
         self._watcher = watcher
         self._interval = interval
         self._on_change = on_change
         self._stop = threading.Event()
-        self._reported: Optional[Tuple[Any, ...]] = None
         self._thread = threading.Thread(target=self._loop, name="quadraui-hot-reload", daemon=True)
         self._thread.start()
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
-            changed = self._watcher.changed()
-            if not changed:
-                self._reported = None
-                continue
-            key = tuple(_stamp(_source_path(m) or "") for m in changed)
-            if key != self._reported:
-                self._reported = key
+            if self._watcher.changed():
                 self._on_change()
 
     def stop(self) -> None:
