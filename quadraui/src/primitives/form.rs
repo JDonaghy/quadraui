@@ -5238,8 +5238,12 @@ pub(crate) fn dropdown_options_popup(
     anchor: Rect,
     row_height: f32,
 ) -> crate::popup::Popup {
-    let rows = options.len().min(MAX_DROPDOWN_OPTION_ROWS);
-    let size = crate::primitive::Size::new(anchor.width, rows as f32 * row_height);
+    let size = crate::primitives::combo_box::dropdown_popup_size(
+        anchor.width,
+        options.len(),
+        MAX_DROPDOWN_OPTION_ROWS,
+        row_height,
+    );
     crate::popup::Popup::new(
         DROPDOWN_OPTIONS,
         anchor,

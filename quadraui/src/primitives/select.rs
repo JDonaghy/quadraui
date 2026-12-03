@@ -8,6 +8,20 @@
 //! row uses too. A left press advances to the next option. Every change
 //! reaches the host as `UiEvent::Form(id, FormEvent::DropdownChanged { .. })`,
 //! the event a `Form` dropdown row already reports.
+//!
+//! # The open popup is widget-owned
+//!
+//! [`Select::popups`]'s option list shows while *either* the app sets
+//! [`Select::focused`] *or* [`SelectState`]'s own `open` latch is set —
+//! the same OR-in a `Form`'s own `live()` uses to adopt `Form.focused_field`
+//! from its persistent state, applied here to a plain `bool` instead of
+//! an `Option`. [`Select`]'s [`crate::interactive::Interactive::handle`]
+//! sets that latch on a left press, an assistive-technology click, or
+//! Enter/Space/Alt+Down while this select already has routing focus, so
+//! the list opens on the very next frame with no app round-trip; a row
+//! pick or an outside dismiss
+//! ([`crate::interactive::RoutedEvent::PopupDismissed`]) clears it
+//! again.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +53,10 @@ pub struct Select {
     /// A disabled select paints dimmed and ignores every gesture.
     #[serde(default)]
     pub disabled: bool,
-    /// Whether to paint the focused-row wash. The app owns it.
+    /// Whether to paint the focused-row wash. The app owns it; a click,
+    /// a key or an outside dismiss never writes it back — that latch
+    /// lives in [`SelectState`] instead, OR'd into [`Select::popups`]'s
+    /// own open condition.
     #[serde(default)]
     pub focused: bool,
 }
@@ -205,8 +222,20 @@ impl crate::primitive::Primitive for Select {
     }
 }
 
+/// [`Select`]'s persistent interaction state: the open/focus latch
+/// [`Interactive::handle`] sets on a click or an open key, read back by
+/// [`Select::popups`] on the very next frame so the host needs no
+/// round-trip through [`Select::focused`] to show the list.
+#[derive(Debug, Default)]
+pub struct SelectState {
+    /// Whether the option list is latched open, independent of
+    /// [`Select::focused`] (which [`Select::popups`] still OR's in, for
+    /// an app that wants to force it open itself).
+    open: bool,
+}
+
 impl crate::interactive::Interactive for Select {
-    type State = ();
+    type State = SelectState;
     type Action = SelectAction;
 
     fn focus(&self) -> crate::interactive::FocusSpec {
@@ -216,11 +245,13 @@ impl crate::interactive::Interactive for Select {
     const OPENS_POPUPS: bool = true;
 
     /// The full option list, below the control, while [`Select::focused`]
-    /// — on a pixel backend only (see [`BareFieldLayout::cells`]'s doc; on
-    /// a cell grid `cell_paint::draw_field_dropdown` already paints the
-    /// same list past this layout's own one-row `area`).
-    fn popups(&self, _state: &(), layout: &BareFieldLayout) -> Vec<crate::popup::Popup> {
-        if layout.cells || self.disabled || !self.focused || self.options.is_empty() {
+    /// or [`SelectState::open`] is latched — on a pixel backend only (see
+    /// [`BareFieldLayout::cells`]'s doc; on a cell grid
+    /// `cell_paint::draw_field_dropdown` already paints the same list past
+    /// this layout's own one-row `area`).
+    fn popups(&self, state: &SelectState, layout: &BareFieldLayout) -> Vec<crate::popup::Popup> {
+        if layout.cells || self.disabled || self.options.is_empty() || !(self.focused || state.open)
+        {
             return Vec::new();
         }
         let options: Vec<StyledText> = self
@@ -238,7 +269,7 @@ impl crate::interactive::Interactive for Select {
         )]
     }
 
-    fn a11y_actions(&self, _state: &()) -> Vec<crate::a11y::A11yAction> {
+    fn a11y_actions(&self, _state: &SelectState) -> Vec<crate::a11y::A11yAction> {
         if self.disabled {
             Vec::new()
         } else {
@@ -250,18 +281,22 @@ impl crate::interactive::Interactive for Select {
     }
 
     /// Up/Down move and commit the choice; a left press (or the
-    /// assistive-technology click) advances to the next option and takes
-    /// focus. Enter and Space stay the app's, since there is no open step
-    /// for them to perform. A press on [`Self::popups`]'s open list
-    /// ([`RoutedEvent::PopupEvent`]) commits that row directly, the same
-    /// way Up/Down already commits; a wheel notch over it moves the
-    /// choice the same way Up/Down does, so an option past the popup's
-    /// visible window is still reachable with the mouse; dismissing it
-    /// ([`RoutedEvent::PopupDismissed`]) has nothing to roll back, so it
-    /// is just swallowed.
+    /// assistive-technology click) advances to the next option, takes
+    /// focus, and latches [`SelectState::open`] so [`Self::popups`] shows
+    /// the list on the very next frame with no app round-trip. Enter,
+    /// Space and Alt+Down latch it open the same way without moving the
+    /// choice, while this select already holds routing focus (a
+    /// [`RoutedEvent::Key`] only ever reaches the widget that does). A
+    /// press on [`Self::popups`]'s open list ([`RoutedEvent::PopupEvent`])
+    /// commits that row directly and clears the latch, the same close a
+    /// click elsewhere already triggers; a wheel notch over it moves the
+    /// choice the same way Up/Down does without closing it, so an option
+    /// past the popup's visible window is still reachable with the mouse;
+    /// dismissing it ([`RoutedEvent::PopupDismissed`]) has no selection to
+    /// roll back, so it only clears the latch.
     fn handle(
         &self,
-        _state: &mut (),
+        state: &mut SelectState,
         event: &crate::interactive::RoutedEvent,
         _layout: &BareFieldLayout,
         cx: &mut crate::interactive::EventCx,
@@ -276,22 +311,39 @@ impl crate::interactive::Interactive for Select {
             )
         };
         match event {
-            RoutedEvent::Key(key) => self.choose(step_for_key(
-                self.selected_idx,
-                self.options.len(),
-                &key.key,
-            )),
+            RoutedEvent::Key(key) => {
+                let opens = !self.disabled
+                    && match key.key {
+                        Key::Named(NamedKey::Down) => key.modifiers.alt,
+                        Key::Named(NamedKey::Enter) | Key::Char(' ') => !state.open,
+                        _ => false,
+                    };
+                if opens {
+                    state.open = true;
+                    Handled::Consumed
+                } else {
+                    self.choose(step_for_key(
+                        self.selected_idx,
+                        self.options.len(),
+                        &key.key,
+                    ))
+                }
+            }
             RoutedEvent::Pointer {
                 kind: PointerKind::Down(crate::MouseButton::Left),
                 ..
             } => {
                 cx.request_focus(None);
+                state.open = !self.disabled;
                 match self.choose(next()) {
                     Handled::Ignored => Handled::Consumed,
                     other => other,
                 }
             }
-            RoutedEvent::Action(crate::a11y::A11yAction::Click) => self.choose(next()),
+            RoutedEvent::Action(crate::a11y::A11yAction::Click) => {
+                state.open = !self.disabled;
+                self.choose(next())
+            }
             RoutedEvent::Action(crate::a11y::A11yAction::Focus) => {
                 cx.request_focus(None);
                 Handled::Consumed
@@ -304,10 +356,14 @@ impl crate::interactive::Interactive for Select {
                         kind: PointerKind::Down(crate::MouseButton::Left),
                         sub: Some(crate::interactive::SubTarget(idx)),
                         ..
-                    } => match self.choose(Some(*idx as usize)) {
-                        Handled::Ignored => Handled::Consumed,
-                        other => other,
-                    },
+                    } => {
+                        let result = self.choose(Some(*idx as usize));
+                        state.open = false;
+                        match result {
+                            Handled::Ignored => Handled::Consumed,
+                            other => other,
+                        }
+                    }
                     RoutedEvent::Wheel { dy, .. } => {
                         match self.choose(wheel_step(self.selected_idx, self.options.len(), *dy)) {
                             Handled::Ignored => Handled::Consumed,
@@ -320,6 +376,7 @@ impl crate::interactive::Interactive for Select {
             RoutedEvent::PopupDismissed { popup, .. }
                 if *popup == crate::primitives::form::DROPDOWN_OPTIONS =>
             {
+                state.open = false;
                 Handled::Consumed
             }
             _ => Handled::Ignored,
@@ -354,7 +411,7 @@ mod tests {
             ..Default::default()
         };
         crate::compose::widget_host::with_cx(select.id, crate::primitive::Units::Cells, |cx| {
-            select.handle(&mut (), &event, &layout, cx)
+            select.handle(&mut SelectState::default(), &event, &layout, cx)
         })
         .0
     }
@@ -379,10 +436,93 @@ mod tests {
             handle(&select, key(Key::Named(NamedKey::Down))),
             Handled::Ignored
         );
+    }
+
+    /// Enter and Space don't move the choice, but latch
+    /// [`SelectState::open`] open while the select isn't already — the
+    /// list then opens on the very next frame with no app round-trip.
+    /// Alt+Down does the same, regardless of the current latch.
+    #[test]
+    fn enter_space_and_alt_down_latch_the_list_open() {
+        let select = three();
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 10.0, 1.0),
+            track: None,
+            ..Default::default()
+        };
+        let handle_with_state = |state: &mut SelectState, event: RoutedEvent| {
+            crate::compose::widget_host::with_cx(select.id, crate::primitive::Units::Cells, |cx| {
+                select.handle(state, &event, &layout, cx)
+            })
+            .0
+        };
+
+        let mut state = SelectState::default();
         assert_eq!(
-            handle(&select, key(Key::Named(NamedKey::Enter))),
+            handle_with_state(&mut state, key(Key::Named(NamedKey::Enter))),
+            Handled::Consumed
+        );
+        assert!(state.open);
+        assert_eq!(select.selected_idx, 0, "Enter never moves the choice");
+
+        // Already open: Enter is left for the app (no second open to
+        // latch, nothing else to do with it here).
+        assert_eq!(
+            handle_with_state(&mut state, key(Key::Named(NamedKey::Enter))),
             Handled::Ignored
         );
+
+        let mut state = SelectState::default();
+        assert_eq!(
+            handle_with_state(&mut state, key(Key::Char(' '))),
+            Handled::Consumed
+        );
+        assert!(state.open);
+
+        let mut state = SelectState::default();
+        let alt_down = RoutedEvent::Key(KeyEvent {
+            key: Key::Named(NamedKey::Down),
+            modifiers: crate::types::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            repeat: false,
+        });
+        assert_eq!(handle_with_state(&mut state, alt_down), Handled::Consumed);
+        assert!(state.open);
+        assert_eq!(select.selected_idx, 0, "Alt+Down opens without moving");
+    }
+
+    /// A disabled select never latches the list open, matching every
+    /// other method's "disabled means inert" contract.
+    #[test]
+    fn a_disabled_select_never_latches_open() {
+        let mut disabled = three();
+        disabled.disabled = true;
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 10.0, 1.0),
+            track: None,
+            ..Default::default()
+        };
+        let mut state = SelectState::default();
+        let _ = crate::compose::widget_host::with_cx(
+            disabled.id,
+            crate::primitive::Units::Cells,
+            |cx| {
+                disabled.handle(
+                    &mut state,
+                    &RoutedEvent::Pointer {
+                        kind: crate::interactive::PointerKind::Down(crate::MouseButton::Left),
+                        sub: None,
+                        local: crate::event::Point::new(0.0, 0.0),
+                        mods: Default::default(),
+                    },
+                    &layout,
+                    cx,
+                )
+            },
+        );
+        assert!(!state.open);
     }
 
     #[test]
@@ -438,11 +578,15 @@ mod tests {
         (id, select)
     }
 
-    fn popups_at(select: &Select, ctx: &crate::primitive::LayoutCtx) -> Vec<crate::popup::Popup> {
+    fn popups_at(
+        select: &Select,
+        state: &SelectState,
+        ctx: &crate::primitive::LayoutCtx,
+    ) -> Vec<crate::popup::Popup> {
         use crate::interactive::Interactive;
         let layout =
             crate::primitive::Primitive::layout(select, ctx, Rect::new(0.0, 0.0, 80.0, 1.0));
-        Interactive::popups(select, &(), &layout)
+        Interactive::popups(select, state, &layout)
     }
 
     /// A focused select opens its option-list popup, sized to its three
@@ -451,17 +595,37 @@ mod tests {
     #[test]
     fn a_focused_select_opens_its_option_list_on_pixel_but_not_on_cells() {
         let (_, select) = focused_three();
+        let state = SelectState::default();
         let pixel_ctx = crate::primitive::LayoutCtx::new(20.0, 10.0, false);
-        let popups = popups_at(&select, &pixel_ctx);
+        let popups = popups_at(&select, &state, &pixel_ctx);
         assert_eq!(popups.len(), 1);
         assert_eq!(popups[0].size.height, 3.0 * 20.0);
 
         let cell_ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, false);
-        assert!(popups_at(&select, &cell_ctx).is_empty());
+        assert!(popups_at(&select, &state, &cell_ctx).is_empty());
 
         let mut unfocused = select.clone();
         unfocused.focused = false;
-        assert!(popups_at(&unfocused, &pixel_ctx).is_empty());
+        assert!(popups_at(&unfocused, &state, &pixel_ctx).is_empty());
+    }
+
+    /// The open latch stands in for [`Select::focused`] on its own: a
+    /// select the app never flags `focused` still opens its popup once
+    /// [`Interactive::handle`] latches [`SelectState::open`] — the click
+    /// (or Enter/Space/Alt+Down) round-trips through no app state at
+    /// all before the very next frame's [`Select::popups`] sees it.
+    #[test]
+    fn the_open_latch_opens_the_popup_with_no_app_round_trip() {
+        let (_, select) = focused_three();
+        let mut unfocused = select.clone();
+        unfocused.focused = false;
+        let pixel_ctx = crate::primitive::LayoutCtx::new(20.0, 10.0, false);
+
+        let closed = SelectState::default();
+        assert!(popups_at(&unfocused, &closed, &pixel_ctx).is_empty());
+
+        let latched = SelectState { open: true };
+        assert_eq!(popups_at(&unfocused, &latched, &pixel_ctx).len(), 1);
     }
 
     /// A press on the open list's 2nd or 3rd row jumps straight to it —
@@ -491,7 +655,7 @@ mod tests {
             crate::compose::widget_host::with_cx(
                 id,
                 crate::primitive::Units::Pixels,
-                |cx: &mut EventCx| select.handle(&mut (), &event, &layout, cx),
+                |cx: &mut EventCx| select.handle(&mut SelectState::default(), &event, &layout, cx),
             )
             .0
         };
@@ -536,7 +700,7 @@ mod tests {
             crate::compose::widget_host::with_cx(
                 id,
                 crate::primitive::Units::Pixels,
-                |cx: &mut EventCx| select.handle(&mut (), &event, &layout, cx),
+                |cx: &mut EventCx| select.handle(&mut SelectState::default(), &event, &layout, cx),
             )
             .0
         };
