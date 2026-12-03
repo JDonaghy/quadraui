@@ -144,6 +144,8 @@ fn form_dropdown_demo_paints_the_pinned_screens() {
     let mut driver = TuiDriver::new(form_dropdown::FormDropdownApp::new(), 100, 24);
     let mut pins = ScreenPins::new(FIXTURES, "form_dropdown");
     pins.step("initial", &driver);
+    driver.press_named(NamedKey::Enter);
+    pins.step("open", &driver);
     driver.press_named(NamedKey::Down);
     pins.step("down", &driver);
     driver.press_named(NamedKey::Down);

@@ -1,20 +1,21 @@
 //! Backend-agnostic [`Form`] demo showcasing `FieldKind::Dropdown`
 //! hosted in a [`ScrolledForm`].
 //!
-//! Unlike `FieldKind::ComboBox` (whose open/filtered popup is drawn by
-//! the *app*, via `Backend::draw_combo_box` — see
-//! `examples/common/form_combo_box.rs`), a `Dropdown`'s popup is drawn
-//! by the TUI backend itself the moment the field is focused: this
-//! app's `render` is just `ScrolledForm::draw`, nothing extra.
+//! A `Dropdown`'s option list is the form's own floating popup:
+//! `ScrolledForm::draw` queues it and the backend paints it above the
+//! frame, so this app's `render` is just `ScrolledForm::draw`, nothing
+//! extra. Focus alone leaves the list closed; Enter or a press on the
+//! field latches it open.
 //!
 //! The form claims `Up`/`Down` on a focused, enabled `Dropdown`
-//! and emits `FormEvent::DropdownChanged` immediately on every move —
-//! there's no separate open/commit step, so this app applies the new
-//! `selected_idx` as soon as the event arrives.
+//! and emits `FormEvent::DropdownChanged` immediately on every move,
+//! open or not — there's no separate commit step, so this app applies
+//! the new `selected_idx` as soon as the event arrives.
 //!
 //! Controls:
-//! - `Up` / `Down` → move the selection (and the popup's highlight)
-//! - `q` / `Esc`   → quit
+//! - `Enter` / click → open the option list
+//! - `Up` / `Down`   → move the selection (and the popup's highlight)
+//! - `q` / `Esc`     → quit
 
 use quadraui::DrawsPrimitives;
 use quadraui::{
@@ -105,7 +106,7 @@ impl FormDropdownApp {
                 action_id: None,
             }],
             right_segments: vec![StatusBarSegment {
-                text: " up / down / q ".into(),
+                text: " enter / up / down / q ".into(),
                 fg,
                 bg,
                 bold: false,

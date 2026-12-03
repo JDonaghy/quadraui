@@ -6527,8 +6527,8 @@ mod dropdown_options_popup_tests {
         assert!(popup.dismiss.outside_click);
     }
 
-    /// `Form::popups` opens this list for a focused, non-empty `Dropdown`
-    /// field on every backend — a cell grid included, now that the open
+    /// `Form::popups` opens this list for a latched-open, non-empty
+    /// `Dropdown` field on every backend — a cell grid included, now that the open
     /// list is this floating popup rather than the field's own row
     /// growing to show it in place.
     #[test]
@@ -6544,7 +6544,10 @@ mod dropdown_options_popup_tests {
 
         let pixel_ctx = LayoutCtx::new(20.0, 10.0, false);
         let pixel_layout = Primitive::layout(&f, &pixel_ctx, Rect::new(0.0, 0.0, 200.0, 200.0));
-        let state = FormState::default();
+        let state = FormState {
+            dropdown_open: Some(field_id),
+            ..FormState::default()
+        };
         let popups = Interactive::popups(&f, &state, &pixel_layout);
         assert_eq!(popups.len(), 1);
         assert_eq!(popups[0].size.height, 3.0 * pixel_layout.row_height);
@@ -6559,6 +6562,24 @@ mod dropdown_options_popup_tests {
             assert_eq!(cell_popups.len(), 1);
             assert_eq!(cell_popups[0].size.height, 3.0);
         }
+    }
+
+    /// Focus alone leaves a `Dropdown` field's list closed: `Form::popups`
+    /// answers nothing until [`FormState::dropdown_open`] latches it.
+    #[test]
+    fn form_popups_stays_closed_while_the_field_is_only_focused() {
+        let mut f = one_field_form(
+            "env",
+            FieldKind::Dropdown {
+                options: three_options(),
+                selected_idx: 0,
+            },
+        );
+        f.focused_field = Some(WidgetId::new("env"));
+        f.has_focus = true;
+        let ctx = LayoutCtx::new(20.0, 10.0, false);
+        let layout = Primitive::layout(&f, &ctx, Rect::new(0.0, 0.0, 200.0, 200.0));
+        assert!(Interactive::popups(&f, &FormState::default(), &layout).is_empty());
     }
 
     /// The content [`Form::popups`] builds lays its rows out at exactly
@@ -6582,7 +6603,10 @@ mod dropdown_options_popup_tests {
 
         let pixel_ctx = LayoutCtx::new(20.0, 10.0, false);
         let pixel_layout = Primitive::layout(&f, &pixel_ctx, Rect::new(0.0, 0.0, 200.0, 200.0));
-        let state = FormState::default();
+        let state = FormState {
+            dropdown_open: Some(field_id),
+            ..FormState::default()
+        };
         let popups = Interactive::popups(&f, &state, &pixel_layout);
         assert_eq!(popups.len(), 1);
         let popup = &popups[0];

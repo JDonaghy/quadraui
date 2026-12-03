@@ -2250,18 +2250,16 @@ impl Interactive for Form {
     const OPENS_POPUPS: bool = true;
 
     /// The open option list of whichever non-empty, non-disabled
-    /// [`FieldKind::Dropdown`] field [`FormState::dropdown_open`] names,
-    /// or [`Form::focused_field`] when the app wants one force-open
-    /// without going through the latch — the same OR
-    /// [`crate::primitives::select::Select::popups`] makes between its
-    /// own `focused` and `state.open`. On every backend: a cell grid
+    /// [`FieldKind::Dropdown`] field [`FormState::dropdown_open`] names.
+    /// Focus alone leaves the list closed: a field press or Enter
+    /// latches it open. On every backend: a cell grid
     /// paints this popup's content through its own
     /// [`crate::primitive::Primitive::paint_cells`]
     /// ([`super::DropdownOptionsPopup`]) exactly as a `ComboBox`'s own
     /// dropdown does there, instead of the field's row growing to show
     /// every option in place.
     fn popups(&self, state: &FormState, layout: &FormPrimitiveLayout) -> Vec<Popup> {
-        let Some(id) = state.dropdown_open.or(self.focused_field) else {
+        let Some(id) = state.dropdown_open else {
             return Vec::new();
         };
         let Some(field) = self.fields.iter().find(|f| f.id == id) else {
