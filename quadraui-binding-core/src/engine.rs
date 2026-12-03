@@ -9786,7 +9786,6 @@ mod tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
-            monospace: false,
         };
         leaf_then_buttons_column(
             LayoutNode::Leaf(LayoutLeaf {

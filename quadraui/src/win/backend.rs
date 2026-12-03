@@ -7273,7 +7273,7 @@ mod tests {
         );
     }
 
-    /// A plain `TextDisplay` (`monospace: false`, the default) paints
+    /// A plain `TextDisplay` (not wrapped in `WithFontRole`) paints
     /// through the chrome surface like `Palette`/`Spinner`, not through
     /// `EditorSurface` — most of what a display streams is prose, not
     /// code, so its rendered pixels must track the *chrome* font's size.
@@ -7294,7 +7294,6 @@ mod tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
-            monospace: false,
         };
         let diff = chrome_font_diff_pixel_count(
             200,
@@ -7316,7 +7315,7 @@ mod tests {
         );
     }
 
-    /// `TextDisplay::monospace` opts a display into painting through
+    /// `WithFontRole::monospace` opts a display into painting through
     /// `EditorSurface`, so its rendered pixels stay identical regardless
     /// of the chrome font size — only the editor font (held fixed by
     /// `chrome_font_diff_pixel_count`) should affect it.
@@ -7337,7 +7336,6 @@ mod tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
-            monospace: true,
         };
         let diff = chrome_font_diff_pixel_count(
             200,
@@ -7348,7 +7346,7 @@ mod tests {
                 crate::DrawsPrimitives::draw_primitive(
                     backend,
                     Rect::new(0.0, 0.0, 200.0, 40.0),
-                    &td,
+                    &crate::WithFontRole::monospace(td.clone()),
                 );
             },
         );
@@ -8939,7 +8937,6 @@ mod tests {
             has_focus: false,
             title: None,
             show_scrollbar,
-            monospace: false,
         }
     }
 

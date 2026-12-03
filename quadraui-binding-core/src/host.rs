@@ -1392,7 +1392,6 @@ pub fn text_display_from_lines(id: WidgetId, lines: Vec<String>) -> TextDisplay 
         has_focus: false,
         title: None,
         show_scrollbar: false,
-        monospace: false,
     }
 }
 

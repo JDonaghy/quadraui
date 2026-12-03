@@ -937,7 +937,7 @@ pub use cell_surface::{
     BorderSet, CellModifier, CellStyle as CellSurfaceStyle, CellSurface, CursorShape,
 };
 // The `Primitive` trait — see that module's doc.
-pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive};
+pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive, WithFontRole};
 // The behaviour half of the widget contract — see `interactive`'s module
 // doc. `non_interactive!` itself is exported at the crate root by
 // `#[macro_export]`, not re-exported here.

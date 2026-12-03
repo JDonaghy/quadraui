@@ -149,11 +149,13 @@ code or a fixed-width grid unconditionally — `Editor`, `Terminal`,
 `DiffView`, `Minimap`, `CommandLine` (`crate::EditorClassPrimitive::ALL`
 names them). A widget that *sometimes* holds code and sometimes prose — a log
 viewer, a single-line input that might hold a path or a commit message —
-does not get an unconditional override. It gets a `monospace: bool`
-descriptor field (default `false`) and resolves `font_role()` from it, the
-pattern `TextDisplay::monospace` and `TextInput::monospace` establish: the
-app, which actually knows whether this instance holds code, opts it in per
-instance rather than the widget guessing from its type alone.
+does not get an unconditional override, and does not grow a font field
+either. It stays chrome, and the app — which actually knows whether this
+instance holds code — wraps that instance in `WithFontRole::monospace`
+(`crate::primitive::WithFontRole`). The wrapper paints the widget through
+the editor-font surface and lays it out against the editor font's metrics,
+so rows, carets and hit-testing stay on the grid the text paints on; every
+other part of the widget contract is the widget's own.
 
 ## Popups
 

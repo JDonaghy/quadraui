@@ -1972,7 +1972,6 @@ export interface TextDisplay {
   items_window?: ItemsWindow | null; // Where the loaded lines sit in the real collection: when set, the payload holds lines `start..` of `total`, and `scroll_offset` and every line index in this widget's events are absolute indices into those `total` lines.
   lines: TextDisplayLine[];
   max_lines?: number; // Maximum lines to retain in the ring buffer.
-  monospace?: boolean; // When true, this display paints in `crate::FontRole::Editor` (the user's configured monospace/code font) instead of the default `crate::FontRole::Chrome` (the host UI font) — see `Self::font_role`.
   scroll_offset?: number; // Index of the first visible line.
   show_scrollbar?: boolean; // When true, a vertical scrollbar is rendered at the trailing edge of the viewport.
   title?: StyledText | null; // Optional title row painted above the body.
@@ -2007,7 +2006,6 @@ export interface TextInput {
   has_focus?: boolean; // Whether the input has keyboard focus.
   id: WidgetId;
   lines: string[]; // One entry per logical line.
-  monospace?: boolean; // When true, this input paints in `crate::FontRole::Editor` (the user's configured monospace/code font) instead of the default `crate::FontRole::Chrome` (the host UI font) — see `Self::font_role`.
   placeholder?: string | null; // Optional placeholder shown when `lines` is empty or contains a single empty string.
   scroll_col?: number; // Horizontal scroll, in char columns.
   scroll_offset?: number; // First visible line index.

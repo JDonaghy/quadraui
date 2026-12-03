@@ -357,6 +357,37 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
+    /// Run `f` against this ctx as seen by a widget painted entirely in
+    /// `role`'s font: [`Self::text_line_height`] and [`Self::text_width`]
+    /// answer every text role in `role`'s metrics, except
+    /// [`crate::FontRole::Icon`] (an icon glyph keeps its icon face) and
+    /// [`crate::FontRole::ChromeBold`] when `role` is the chrome font
+    /// (it keeps its weight). A widget whose own
+    /// [`Primitive::font_role`] names another role therefore lays its
+    /// text out on the font it is actually painted in —
+    /// [`WithFontRole`] measures and lays its widget out through this.
+    pub fn in_font_role<R>(&self, role: crate::FontRole, f: impl FnOnce(&LayoutCtx<'_>) -> R) -> R {
+        use crate::FontRole;
+        let as_role = move |r: FontRole| match r {
+            FontRole::Icon => FontRole::Icon,
+            FontRole::ChromeBold if role == FontRole::Chrome => FontRole::ChromeBold,
+            _ => role,
+        };
+        let pitch = self.text_line_height(role);
+        let ctx = LayoutCtx {
+            editor_line_height: Some(pitch),
+            chrome_text_line_height: Some(pitch),
+            ..*self
+        };
+        match self.measurer {
+            Some(m) => {
+                let remapped = |text: &str, r: FontRole| m(text, as_role(r));
+                f(&ctx.with_measurer(&remapped))
+            }
+            None => f(&ctx),
+        }
+    }
+
     /// This ctx with `scales` as [`crate::Backend::scales_text_rows`], so
     /// a layout that reserves taller rows for scaled text (a markdown
     /// heading) agrees with a host that sized the same box from that
@@ -1611,18 +1642,138 @@ impl<W: Primitive> Placed<W> {
     }
 }
 
+/// The [`A11yPrimitive`] methods of a wrapper whose `widget` field is the
+/// widget it presents — [`Placed`] and [`WithFontRole`] forward their
+/// accessibility tree unchanged.
+macro_rules! forward_a11y_to_widget {
+    () => {
+        fn a11y_info(&self) -> crate::a11y::A11yInfo {
+            self.widget.a11y_info()
+        }
+
+        fn a11y_children(&self) -> Vec<crate::a11y::A11yChild> {
+            self.widget.a11y_children()
+        }
+
+        fn a11y_focus_key(&self) -> Option<String> {
+            self.widget.a11y_focus_key()
+        }
+    };
+}
+
+/// The [`Primitive`] methods a wrapper over a `widget: W` field forwards
+/// unchanged: identity, capture, bleed, zone, text region, native
+/// presentation and both paints. Each wrapper writes the methods it
+/// changes (`layout`, and `font_role`/`measure` for [`WithFontRole`])
+/// itself.
+macro_rules! forward_primitive_to_widget {
+    () => {
+        fn id(&self) -> Option<&WidgetId> {
+            self.widget.id()
+        }
+
+        fn capture(&self) -> OwnedContent {
+            self.widget.capture()
+        }
+
+        fn paint_bleed(&self, style: &Style) -> f32 {
+            self.widget.paint_bleed(style)
+        }
+
+        fn paint_zone(&self, layout: &W::Layout, units: Units) -> Option<Rect> {
+            self.widget.paint_zone(layout, units)
+        }
+
+        fn text_region(&self, layout: &W::Layout) -> Option<crate::dispatch::TextRegion> {
+            self.widget.text_region(layout)
+        }
+
+        fn native_presentation(&self, backend: &mut dyn crate::Backend, rect: Rect) -> bool {
+            self.widget.native_presentation(backend, rect)
+        }
+
+        fn paint(&self, layout: &W::Layout, surface: &mut dyn PaintSurface, env: &PaintEnv) {
+            self.widget.paint(layout, surface, env)
+        }
+
+        #[cfg(feature = "tui")]
+        fn paint_cells(&self, layout: &W::Layout, cells: &mut dyn CellSurface, env: &PaintEnv) {
+            self.widget.paint_cells(layout, cells, env)
+        }
+    };
+}
+
+/// The whole [`Interactive`] contract of a wrapper over a `widget: W`
+/// field, forwarded unchanged: the wrapper keeps the widget's state type,
+/// actions, focus, sub-regions, popups and event handling, so it routes
+/// through a [`crate::FrameTree`] exactly as the bare widget does.
+macro_rules! forward_interactive_to_widget {
+    () => {
+        type State = W::State;
+        type Action = W::Action;
+
+        const HOVER_ON_SUB_REGIONS_ONLY: bool = W::HOVER_ON_SUB_REGIONS_ONLY;
+        const RECEIVES_HOVER_MOVES: bool = W::RECEIVES_HOVER_MOVES;
+        const OPENS_POPUPS: bool = W::OPENS_POPUPS;
+
+        fn focus(&self) -> FocusSpec {
+            self.widget.focus()
+        }
+
+        fn handle(
+            &self,
+            state: &mut W::State,
+            event: &RoutedEvent,
+            layout: &W::Layout,
+            cx: &mut EventCx,
+        ) -> Handled<W::Action> {
+            self.widget.handle(state, event, layout, cx)
+        }
+
+        fn a11y_actions(&self, state: &W::State) -> Vec<A11yAction> {
+            self.widget.a11y_actions(state)
+        }
+
+        fn sub_regions(&self, layout: &W::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+            self.widget.sub_regions(layout)
+        }
+
+        fn focus_ring(&self, layout: &W::Layout) -> crate::interactive::FocusIndicator {
+            self.widget.focus_ring(layout)
+        }
+
+        fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str> {
+            self.widget.sub_region_name(sub)
+        }
+
+        fn popups(&self, state: &W::State, layout: &W::Layout) -> Vec<crate::popup::Popup> {
+            self.widget.popups(state, layout)
+        }
+
+        fn data_requested(
+            &self,
+            state: &mut W::State,
+            layout: &W::Layout,
+        ) -> Option<crate::UiEvent> {
+            self.widget.data_requested(state, layout)
+        }
+
+        fn settle(&self, state: &mut W::State, layout: &W::Layout) -> bool {
+            self.widget.settle(state, layout)
+        }
+
+        fn follow_event(&self, state: &mut W::State, event: &crate::UiEvent) {
+            self.widget.follow_event(state, event)
+        }
+
+        fn state_summary(&self, state: &W::State) -> crate::interactive::StateSummary {
+            self.widget.state_summary(state)
+        }
+    };
+}
+
 impl<W: Primitive> A11yPrimitive for Placed<W> {
-    fn a11y_info(&self) -> crate::a11y::A11yInfo {
-        self.widget.a11y_info()
-    }
-
-    fn a11y_children(&self) -> Vec<crate::a11y::A11yChild> {
-        self.widget.a11y_children()
-    }
-
-    fn a11y_focus_key(&self) -> Option<String> {
-        self.widget.a11y_focus_key()
-    }
+    forward_a11y_to_widget!();
 }
 
 impl<W> Primitive for Placed<W>
@@ -1633,9 +1784,7 @@ where
     type Layout = W::Layout;
     type Event = W::Event;
 
-    fn id(&self) -> Option<&WidgetId> {
-        self.widget.id()
-    }
+    forward_primitive_to_widget!();
 
     fn font_role(&self) -> crate::FontRole {
         self.widget.font_role()
@@ -1645,38 +1794,9 @@ where
         self.widget.measure(ctx, avail)
     }
 
-    fn capture(&self) -> OwnedContent {
-        self.widget.capture()
-    }
-
     /// The held layout; `rect` is not consulted.
     fn layout(&self, _ctx: &LayoutCtx, _rect: Rect) -> W::Layout {
         self.layout.clone()
-    }
-
-    fn paint_bleed(&self, style: &Style) -> f32 {
-        self.widget.paint_bleed(style)
-    }
-
-    fn paint_zone(&self, layout: &W::Layout, units: Units) -> Option<Rect> {
-        self.widget.paint_zone(layout, units)
-    }
-
-    fn text_region(&self, layout: &W::Layout) -> Option<crate::dispatch::TextRegion> {
-        self.widget.text_region(layout)
-    }
-
-    fn native_presentation(&self, backend: &mut dyn crate::Backend, rect: Rect) -> bool {
-        self.widget.native_presentation(backend, rect)
-    }
-
-    fn paint(&self, layout: &W::Layout, surface: &mut dyn PaintSurface, env: &PaintEnv) {
-        self.widget.paint(layout, surface, env)
-    }
-
-    #[cfg(feature = "tui")]
-    fn paint_cells(&self, layout: &W::Layout, cells: &mut dyn CellSurface, env: &PaintEnv) {
-        self.widget.paint_cells(layout, cells, env)
     }
 }
 
@@ -1685,62 +1805,85 @@ where
     W: Interactive,
     W::Layout: Clone,
 {
-    type State = W::State;
-    type Action = W::Action;
+    forward_interactive_to_widget!();
+}
 
-    const HOVER_ON_SUB_REGIONS_ONLY: bool = W::HOVER_ON_SUB_REGIONS_ONLY;
-    const RECEIVES_HOVER_MOVES: bool = W::RECEIVES_HOVER_MOVES;
-    const OPENS_POPUPS: bool = W::OPENS_POPUPS;
+/// A widget measured, laid out and painted in a [`crate::FontRole`] its
+/// host chose, in place of the one the widget's own
+/// [`Primitive::font_role`] names.
+///
+/// Text widgets paint in the host UI font ([`crate::FontRole::Chrome`])
+/// by default — see [`crate::font_role`]. Content that is genuinely code
+/// or a fixed-width grid (a YAML manifest, a diff, a column-aligned
+/// log, a regex field) opts into the user's monospace font by wrapping
+/// the widget: `WithFontRole::monospace(display)`. The wrapper paints
+/// through the backend's editor-font surface, and lays the widget out
+/// against that font's metrics ([`LayoutCtx::in_font_role`]), so rows,
+/// caret positions and hit-testing stay on the grid the text paints on.
+/// Every other part of the widget contract — id, state, focus,
+/// sub-regions, event handling, popups, accessibility — is the widget's
+/// own, so `draw_dyn` and a [`crate::FrameTree`] treat the wrapper
+/// exactly as they treat the bare widget.
+///
+/// A widget that names a role per text run itself (an icon glyph in
+/// [`crate::FontRole::Icon`]) keeps that run's role; only the text it
+/// paints in its default font moves. TUI paints every role in the
+/// terminal's one font, so the wrapper changes nothing there.
+///
+/// ```
+/// use quadraui::{FontRole, Primitive, TextDisplay, WidgetId, WithFontRole};
+///
+/// let display = TextDisplay::new(WidgetId::new("yaml"));
+/// assert_eq!(display.font_role(), FontRole::Chrome);
+/// let code = WithFontRole::monospace(display);
+/// assert_eq!(code.font_role(), FontRole::Editor);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithFontRole<W> {
+    /// The widget painted.
+    pub widget: W,
+    /// The font role it measures, lays out and paints in.
+    pub role: crate::FontRole,
+}
 
-    fn focus(&self) -> FocusSpec {
-        self.widget.focus()
+impl<W> WithFontRole<W> {
+    /// Paint `widget` in `role`.
+    pub fn new(widget: W, role: crate::FontRole) -> Self {
+        Self { widget, role }
     }
 
-    fn handle(
-        &self,
-        state: &mut W::State,
-        event: &RoutedEvent,
-        layout: &W::Layout,
-        cx: &mut EventCx,
-    ) -> Handled<W::Action> {
-        self.widget.handle(state, event, layout, cx)
+    /// Paint `widget` in the user's monospace font
+    /// ([`crate::FontRole::Editor`]) — for code and fixed-width content.
+    pub fn monospace(widget: W) -> Self {
+        Self::new(widget, crate::FontRole::Editor)
+    }
+}
+
+impl<W: Primitive> A11yPrimitive for WithFontRole<W> {
+    forward_a11y_to_widget!();
+}
+
+impl<W: Primitive> Primitive for WithFontRole<W> {
+    type Layout = W::Layout;
+    type Event = W::Event;
+
+    forward_primitive_to_widget!();
+
+    fn font_role(&self) -> crate::FontRole {
+        self.role
     }
 
-    fn a11y_actions(&self, state: &W::State) -> Vec<A11yAction> {
-        self.widget.a11y_actions(state)
+    fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
+        ctx.in_font_role(self.role, |ctx| self.widget.measure(ctx, avail))
     }
 
-    fn sub_regions(&self, layout: &W::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
-        self.widget.sub_regions(layout)
+    fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> W::Layout {
+        ctx.in_font_role(self.role, |ctx| self.widget.layout(ctx, rect))
     }
+}
 
-    fn focus_ring(&self, layout: &W::Layout) -> crate::interactive::FocusIndicator {
-        self.widget.focus_ring(layout)
-    }
-
-    fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str> {
-        self.widget.sub_region_name(sub)
-    }
-
-    fn popups(&self, state: &W::State, layout: &W::Layout) -> Vec<crate::popup::Popup> {
-        self.widget.popups(state, layout)
-    }
-
-    fn data_requested(&self, state: &mut W::State, layout: &W::Layout) -> Option<crate::UiEvent> {
-        self.widget.data_requested(state, layout)
-    }
-
-    fn settle(&self, state: &mut W::State, layout: &W::Layout) -> bool {
-        self.widget.settle(state, layout)
-    }
-
-    fn follow_event(&self, state: &mut W::State, event: &crate::UiEvent) {
-        self.widget.follow_event(state, event)
-    }
-
-    fn state_summary(&self, state: &W::State) -> crate::interactive::StateSummary {
-        self.widget.state_summary(state)
-    }
+impl<W: Interactive> Interactive for WithFontRole<W> {
+    forward_interactive_to_widget!();
 }
 
 impl dyn DynWidget {

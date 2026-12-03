@@ -23,7 +23,7 @@
 //! on one to stand in for the adapter as a whole.
 //!
 //! `TextDisplay` is the one exception: its `EditorSurface` opt-in is
-//! conditional on `TextDisplay::monospace`, not unconditional, so it gets
+//! conditional on the host wrapping it in `WithFontRole::monospace`, so it gets
 //! *two* scenarios instead of one —
 //! `draw_text_display_paints_in_chrome_font_by_default` (the common
 //! case: a plain display is prose) alongside
@@ -233,7 +233,7 @@ where
     );
 }
 
-/// A plain `TextDisplay` (`monospace: false`, the default) paints in the
+/// A plain `TextDisplay` (not wrapped in `WithFontRole`) paints in the
 /// chrome font — most of what a display streams (a warning, a status
 /// line) is prose, not code.
 #[test]
@@ -253,13 +253,12 @@ fn draw_text_display_paints_in_chrome_font_by_default() {
             has_focus: false,
             title: None,
             show_scrollbar: false,
-            monospace: false,
         };
         b.draw_dyn(area, &td, &());
     });
 }
 
-/// `monospace: true` opts a `TextDisplay` into the editor font, for
+/// `WithFontRole::monospace` opts a `TextDisplay` into the editor font, for
 /// content that is genuinely code or a fixed-width grid.
 #[test]
 fn draw_text_display_paints_in_editor_font_when_monospace() {
@@ -278,9 +277,8 @@ fn draw_text_display_paints_in_editor_font_when_monospace() {
             has_focus: false,
             title: None,
             show_scrollbar: false,
-            monospace: true,
         };
-        b.draw_dyn(area, &td, &());
+        b.draw_dyn(area, &quadraui::WithFontRole::monospace(td), &());
     });
 }
 

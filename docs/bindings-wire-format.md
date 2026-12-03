@@ -4273,7 +4273,6 @@ Declarative description of a `TextDisplay`.
 | `items_window` | `ItemsWindow \| null` | no | Where the loaded lines sit in the real collection: when set, the payload holds lines `start..` of `total`, and `scroll_offset` and every line index in this widget's events are absolute indices into those `total` lines. |
 | `lines` | `TextDisplayLine[]` | yes |  |
 | `max_lines` | `number` | no | Maximum lines to retain in the ring buffer. |
-| `monospace` | `boolean` | no | When true, this display paints in `crate::FontRole::Editor` (the user's configured monospace/code font) instead of the default `crate::FontRole::Chrome` (the host UI font) — see `Self::font_role`. |
 | `scroll_offset` | `number` | no | Index of the first visible line. |
 | `show_scrollbar` | `boolean` | no | When true, a vertical scrollbar is rendered at the trailing edge of the viewport. |
 | `title` | `StyledText \| null` | no | Optional title row painted above the body. |
@@ -4331,7 +4330,6 @@ Multi-line text input. Text is stored as one entry per line — empty lines are 
 | `has_focus` | `boolean` | no | Whether the input has keyboard focus. |
 | `id` | `WidgetId` | yes |  |
 | `lines` | `string[]` | yes | One entry per logical line. |
-| `monospace` | `boolean` | no | When true, this input paints in `crate::FontRole::Editor` (the user's configured monospace/code font) instead of the default `crate::FontRole::Chrome` (the host UI font) — see `Self::font_role`. |
 | `placeholder` | `string \| null` | no | Optional placeholder shown when `lines` is empty or contains a single empty string. |
 | `scroll_col` | `number` | no | Horizontal scroll, in char columns. |
 | `scroll_offset` | `number` | no | First visible line index. |
