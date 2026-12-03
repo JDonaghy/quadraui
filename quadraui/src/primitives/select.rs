@@ -5,9 +5,12 @@
 //! through the same per-kind control painter a label-less `Form` row of
 //! that kind uses, and Up/Down move and commit the choice in one step
 //! with no separate open step — the [`step_for_key`] a `Form` dropdown
-//! row uses too. A left press advances to the next option. Every change
-//! reaches the host as `UiEvent::Form(id, FormEvent::DropdownChanged { .. })`,
-//! the event a `Form` dropdown row already reports.
+//! row uses too. On a cell grid a left press advances to the next option
+//! directly, the same one-step move; on a pixel backend a field press
+//! only opens the option list (see below) and a row pick in it commits
+//! the choice. Every change reaches the host as
+//! `UiEvent::Form(id, FormEvent::DropdownChanged { .. })`, the event a
+//! `Form` dropdown row already reports.
 //!
 //! # The open popup is widget-owned
 //!
@@ -15,13 +18,17 @@
 //! [`Select::focused`] *or* [`SelectState`]'s own `open` latch is set —
 //! the same OR-in a `Form`'s own `live()` uses to adopt `Form.focused_field`
 //! from its persistent state, applied here to a plain `bool` instead of
-//! an `Option`. [`Select`]'s [`crate::interactive::Interactive::handle`]
-//! sets that latch on a left press, an assistive-technology click, or
+//! an `Option`. On a pixel backend, [`Select`]'s
+//! [`crate::interactive::Interactive::handle`] toggles that latch on a
+//! field press or an assistive-technology click, and sets it on
 //! Enter/Space/Alt+Down while this select already has routing focus, so
-//! the list opens on the very next frame with no app round-trip; a row
-//! pick or an outside dismiss
-//! ([`crate::interactive::RoutedEvent::PopupDismissed`]) clears it
-//! again.
+//! the list opens on the very next frame with no app round-trip and no
+//! change to [`Select::selected_idx`]; a row pick, an outside dismiss
+//! ([`crate::interactive::RoutedEvent::PopupDismissed`]) or losing focus
+//! clears it again. On a cell grid the latch is set but never read back
+//! by [`Select::popups`] (gated on `!layout.cells`, since
+//! `cell_paint::draw_field_dropdown` already paints the same list past
+//! this layout's own one-row area).
 
 use serde::{Deserialize, Serialize};
 
@@ -280,25 +287,29 @@ impl crate::interactive::Interactive for Select {
         }
     }
 
-    /// Up/Down move and commit the choice; a left press (or the
-    /// assistive-technology click) advances to the next option, takes
-    /// focus, and latches [`SelectState::open`] so [`Self::popups`] shows
-    /// the list on the very next frame with no app round-trip. Enter,
-    /// Space and Alt+Down latch it open the same way without moving the
-    /// choice, while this select already holds routing focus (a
-    /// [`RoutedEvent::Key`] only ever reaches the widget that does). A
+    /// Up/Down move and commit the choice. On a cell grid, a field press
+    /// (or the assistive-technology click) advances to the next option
+    /// directly, the same one-step move, and latches [`SelectState::open`]
+    /// though nothing reads it back there. On a pixel backend, a field
+    /// press (or the click) only toggles [`SelectState::open`], taking
+    /// focus but never moving the choice, so [`Self::popups`] shows or
+    /// hides the list on the very next frame with no app round-trip.
+    /// Enter, Space and Alt+Down latch it open the same way without
+    /// moving the choice, while this select already holds routing focus
+    /// (a [`RoutedEvent::Key`] only ever reaches the widget that does). A
     /// press on [`Self::popups`]'s open list ([`RoutedEvent::PopupEvent`])
     /// commits that row directly and clears the latch, the same close a
     /// click elsewhere already triggers; a wheel notch over it moves the
     /// choice the same way Up/Down does without closing it, so an option
     /// past the popup's visible window is still reachable with the mouse;
-    /// dismissing it ([`RoutedEvent::PopupDismissed`]) has no selection to
-    /// roll back, so it only clears the latch.
+    /// dismissing it ([`RoutedEvent::PopupDismissed`]) or losing focus
+    /// ([`RoutedEvent::FocusOut`]) has no selection to roll back, so
+    /// either only clears the latch.
     fn handle(
         &self,
         state: &mut SelectState,
         event: &crate::interactive::RoutedEvent,
-        _layout: &BareFieldLayout,
+        layout: &BareFieldLayout,
         cx: &mut crate::interactive::EventCx,
     ) -> Handled<SelectAction> {
         use crate::interactive::{PointerKind, RoutedEvent};
@@ -309,6 +320,29 @@ impl crate::interactive::Interactive for Select {
                 self.options.len(),
                 &Key::Named(NamedKey::Down),
             )
+        };
+        // On a cell grid the popup is still suppressed (`Self::popups`
+        // returns nothing for `layout.cells`), so `cell_paint`'s own
+        // dropdown painter is the only option list this press can reach;
+        // advancing to the next option in one step is how a TUI select
+        // has always worked (`tests/widget_contract_select.rs`). On a
+        // pixel backend the popup is real, so a field press only toggles
+        // `state.open` — the `ComboBox` field-press contract this slice
+        // matches — and leaves the choice untouched until a row in the
+        // open list is pressed.
+        let mut toggle_open_or_advance = || {
+            if layout.cells {
+                state.open = !self.disabled;
+                match self.choose(next()) {
+                    Handled::Ignored => Handled::Consumed,
+                    other => other,
+                }
+            } else if self.disabled {
+                Handled::Ignored
+            } else {
+                state.open = !state.open;
+                Handled::Consumed
+            }
         };
         match event {
             RoutedEvent::Key(key) => {
@@ -334,19 +368,16 @@ impl crate::interactive::Interactive for Select {
                 ..
             } => {
                 cx.request_focus(None);
-                state.open = !self.disabled;
-                match self.choose(next()) {
-                    Handled::Ignored => Handled::Consumed,
-                    other => other,
-                }
+                toggle_open_or_advance()
             }
-            RoutedEvent::Action(crate::a11y::A11yAction::Click) => {
-                state.open = !self.disabled;
-                self.choose(next())
-            }
+            RoutedEvent::Action(crate::a11y::A11yAction::Click) => toggle_open_or_advance(),
             RoutedEvent::Action(crate::a11y::A11yAction::Focus) => {
                 cx.request_focus(None);
                 Handled::Consumed
+            }
+            RoutedEvent::FocusOut => {
+                state.open = false;
+                Handled::Ignored
             }
             RoutedEvent::PopupEvent { popup, event }
                 if *popup == crate::primitives::form::DROPDOWN_OPTIONS =>
@@ -671,6 +702,118 @@ mod tests {
         // The already-selected row's own press is a no-op, same as every
         // other `choose` path.
         assert_eq!(handle(row_click(0)), Handled::Consumed);
+    }
+
+    /// A field press on a pixel backend only latches [`SelectState::open`]
+    /// open, taking focus but never touching [`Select::selected_idx`] —
+    /// the "click to see the options" gesture the parent spec requires
+    /// not to change the value. Escape closing the popup
+    /// ([`RoutedEvent::PopupDismissed`]) clears the latch the same way,
+    /// also leaving the choice untouched.
+    #[test]
+    fn a_pixel_press_latches_open_without_choosing_and_escape_closes_without_choosing() {
+        use crate::interactive::{EventCx, PointerKind};
+
+        let (id, select) = focused_three();
+        let mut unfocused = select.clone();
+        unfocused.focused = false;
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 80.0, 1.0),
+            track: None,
+            cells: false,
+            row_height: 20.0,
+        };
+        let press = RoutedEvent::Pointer {
+            kind: PointerKind::Down(crate::MouseButton::Left),
+            sub: None,
+            local: crate::event::Point::new(0.0, 0.0),
+            mods: Default::default(),
+        };
+        let mut state = SelectState::default();
+        let result = crate::compose::widget_host::with_cx(
+            id,
+            crate::primitive::Units::Pixels,
+            |cx: &mut EventCx| unfocused.handle(&mut state, &press, &layout, cx),
+        )
+        .0;
+        assert_eq!(result, Handled::Consumed);
+        assert!(state.open, "a field press latches the list open");
+        assert_eq!(
+            unfocused.selected_idx, 0,
+            "a field press never moves the choice on a pixel backend"
+        );
+
+        let dismiss = RoutedEvent::PopupDismissed {
+            popup: crate::primitives::form::DROPDOWN_OPTIONS,
+            reason: crate::popup::DismissReason::Escape,
+        };
+        let result = crate::compose::widget_host::with_cx(
+            id,
+            crate::primitive::Units::Pixels,
+            |cx: &mut EventCx| unfocused.handle(&mut state, &dismiss, &layout, cx),
+        )
+        .0;
+        assert_eq!(result, Handled::Consumed);
+        assert!(!state.open, "Escape closes the latch");
+        assert_eq!(
+            unfocused.selected_idx, 0,
+            "Escape never moves the choice either"
+        );
+    }
+
+    /// A second field press while the list is already open closes it
+    /// again instead of cycling to the next option — the same
+    /// open/close toggle a combo box's own field press is.
+    #[test]
+    fn a_second_pixel_press_closes_the_list_instead_of_cycling() {
+        use crate::interactive::{EventCx, PointerKind};
+
+        let (id, select) = focused_three();
+        let mut unfocused = select.clone();
+        unfocused.focused = false;
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 80.0, 1.0),
+            track: None,
+            cells: false,
+            row_height: 20.0,
+        };
+        let press = RoutedEvent::Pointer {
+            kind: PointerKind::Down(crate::MouseButton::Left),
+            sub: None,
+            local: crate::event::Point::new(0.0, 0.0),
+            mods: Default::default(),
+        };
+        let mut state = SelectState { open: true };
+        let result = crate::compose::widget_host::with_cx(
+            id,
+            crate::primitive::Units::Pixels,
+            |cx: &mut EventCx| unfocused.handle(&mut state, &press, &layout, cx),
+        )
+        .0;
+        assert_eq!(result, Handled::Consumed);
+        assert!(!state.open, "a second press on an open select closes it");
+        assert_eq!(unfocused.selected_idx, 0);
+    }
+
+    /// Losing routing focus while the list is latched open clears the
+    /// latch too, so an open popup never outlives the focus that opened
+    /// it (the way `activity_bar` and `toast` already reset their own
+    /// transient state on `FocusOut`).
+    #[test]
+    fn losing_focus_clears_the_open_latch() {
+        let select = three();
+        let mut state = SelectState { open: true };
+        let layout = BareFieldLayout {
+            area: Rect::new(0.0, 0.0, 10.0, 1.0),
+            track: None,
+            ..Default::default()
+        };
+        let _ = crate::compose::widget_host::with_cx(
+            select.id,
+            crate::primitive::Units::Pixels,
+            |cx| select.handle(&mut state, &RoutedEvent::FocusOut, &layout, cx),
+        );
+        assert!(!state.open);
     }
 
     /// A wheel notch over the open list moves the choice the same way
