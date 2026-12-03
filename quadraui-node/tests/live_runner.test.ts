@@ -16,7 +16,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { QuiApp, pump, run } = require("@quadraui/node");
+const { QuiApp, pump, run, NATIVE_INPUT_POLL_MS } = require("@quadraui/node");
 
 /**
  * Races `promise` against a bounded timer, rejecting with `message` if
@@ -179,6 +179,23 @@ test("run(app) steps once immediately, then makes no further step() calls while 
   );
 
   handle.stop();
+});
+
+test("run(app, NATIVE_INPUT_POLL_MS) polls an idle app at least once per frame", async () => {
+  // A native session's mouse moves and clicks have no wake notify: they
+  // reach the app only through run()'s fallback timer, so that timer must
+  // fire at frame rate or the hover highlight trails the pointer.
+  assert.ok(NATIVE_INPUT_POLL_MS <= 16, `NATIVE_INPUT_POLL_MS is ${NATIVE_INPUT_POLL_MS}ms, slower than one 60Hz frame`);
+  const app = new QuiApp(5, 5);
+  let stepCalls = 0;
+  app.setTickHandler(() => {
+    stepCalls += 1;
+  });
+
+  const handle = run(app, NATIVE_INPUT_POLL_MS);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  handle.stop();
+  assert.ok(stepCalls >= 5, `an idle app stepped only ${stepCalls} times in 200ms at NATIVE_INPUT_POLL_MS`);
 });
 
 test("run(app) steps promptly in response to waker().wake(), without waiting for fallbackIntervalMs", async () => {

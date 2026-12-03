@@ -34,7 +34,7 @@ import type { Node, Renderable, ComponentLike } from "./nodes";
 import type { QuiAppActions, RenderCtx, WidgetState, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
-import { QuiApp, run, getCurrentCtx } from "../index";
+import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
 import * as hr from "./hotReload";
 
 type AnyCallback = (...args: unknown[]) => void;
@@ -1065,10 +1065,14 @@ export class App {
     return run(this);
   }
 
-  /** `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven loop. */
+  /**
+   * `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven
+   * loop, but polled at {@link NATIVE_INPUT_POLL_MS} since native input
+   * arrives only on that fallback timer.
+   */
   runNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): RunHandle {
     this.startNative(title, appId, iconName, singleInstance);
-    return run(this);
+    return run(this, NATIVE_INPUT_POLL_MS);
   }
 
   /**
