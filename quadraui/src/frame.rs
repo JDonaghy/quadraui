@@ -1828,7 +1828,6 @@ mod tests {
             scroll_offset: 0,
             scroll_col: 0,
             has_focus: false,
-            monospace: false,
         };
         let toolbar = Toolbar {
             id: "tb".into(),

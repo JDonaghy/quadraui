@@ -142,15 +142,6 @@ pub struct TextInput {
     /// focus.
     #[serde(default)]
     pub has_focus: bool,
-    /// When true, this input paints in [`crate::FontRole::Editor`] (the
-    /// user's configured monospace/code font) instead of the default
-    /// [`crate::FontRole::Chrome`] (the host UI font) — see
-    /// [`Self::font_role`]. Opt in for an input that holds code or a path
-    /// (a command box, a regex field); leave it `false` for prose (a
-    /// commit message, a search box) so it matches the rest of the
-    /// surrounding chrome.
-    #[serde(default)]
-    pub monospace: bool,
 }
 
 impl TextInput {
@@ -164,7 +155,6 @@ impl TextInput {
             scroll_offset: 0,
             scroll_col: 0,
             has_focus: false,
-            monospace: false,
         }
     }
 
@@ -214,13 +204,6 @@ impl TextInput {
     #[must_use]
     pub fn with_has_focus(mut self, has_focus: bool) -> Self {
         self.has_focus = has_focus;
-        self
-    }
-
-    /// Set [`Self::monospace`].
-    #[must_use]
-    pub fn with_monospace(mut self, monospace: bool) -> Self {
-        self.monospace = monospace;
         self
     }
 }
@@ -1227,19 +1210,6 @@ impl crate::primitive::Primitive for TextInput {
 
     fn capture(&self) -> crate::frame::OwnedContent {
         crate::frame::OwnedContent::TextInput(self.clone())
-    }
-
-    /// Chrome (the host UI font) by default, matching the trait's
-    /// chrome-by-default rule — a commit message or search box is prose,
-    /// not code. [`Self::monospace`] opts a single instance into
-    /// [`crate::FontRole::Editor`] for content that genuinely needs a
-    /// fixed-width grid (a command box, a path, a regex).
-    fn font_role(&self) -> crate::FontRole {
-        if self.monospace {
-            crate::FontRole::Editor
-        } else {
-            crate::FontRole::Chrome
-        }
     }
 
     /// The focus-visible ring strokes outside the input's own box, at the
@@ -2814,7 +2784,6 @@ mod tests {
                 scroll_offset: 0,
                 scroll_col: 0,
                 has_focus: true,
-                monospace: false,
             }
         );
     }

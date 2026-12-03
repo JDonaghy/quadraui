@@ -2222,7 +2222,6 @@ mod tests {
                 has_focus: false,
                 title: None,
                 show_scrollbar: false,
-                monospace: false,
             };
             backend.draw_dyn(Rect::new(0.0, 0.0, 40.0, 1.0), &display, &());
         }

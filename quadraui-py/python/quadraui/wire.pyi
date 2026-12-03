@@ -2012,7 +2012,6 @@ class TextDisplay(TypedDict):
     items_window: NotRequired[Optional[ItemsWindow]]  # Where the loaded lines sit in the real collection: when set, the payload holds lines `start..` of `total`, and `scroll_offset` and every line index in this widget's events are absolute indices into those `total` lines.
     lines: List[TextDisplayLine]
     max_lines: NotRequired[int]  # Maximum lines to retain in the ring buffer.
-    monospace: NotRequired[bool]  # When true, this display paints in `crate::FontRole::Editor` (the user's configured monospace/code font) instead of the default `crate::FontRole::Chrome` (the host UI font) — see `Self::font_role`.
     scroll_offset: NotRequired[int]  # Index of the first visible line.
     show_scrollbar: NotRequired[bool]  # When true, a vertical scrollbar is rendered at the trailing edge of the viewport.
     title: NotRequired[Optional[StyledText]]  # Optional title row painted above the body.
@@ -2048,7 +2047,6 @@ class TextInput(TypedDict):
     has_focus: NotRequired[bool]  # Whether the input has keyboard focus.
     id: WidgetId
     lines: List[str]  # One entry per logical line.
-    monospace: NotRequired[bool]  # When true, this input paints in `crate::FontRole::Editor` (the user's configured monospace/code font) instead of the default `crate::FontRole::Chrome` (the host UI font) — see `Self::font_role`.
     placeholder: NotRequired[Optional[str]]  # Optional placeholder shown when `lines` is empty or contains a single empty string.
     scroll_col: NotRequired[int]  # Horizontal scroll, in char columns.
     scroll_offset: NotRequired[int]  # First visible line index.
