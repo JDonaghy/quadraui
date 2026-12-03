@@ -488,6 +488,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`CardBadge`](#wire-cardbadge)
 - [`Cell`](#wire-cell)
 - [`CellAlign`](#wire-cellalign)
+- [`CellColumnWidth`](#wire-cellcolumnwidth)
 - [`CellEditMode`](#wire-celleditmode)
 - [`CellEditState`](#wire-celleditstate)
 - [`CellGrid`](#wire-cellgrid)
@@ -1492,6 +1493,18 @@ Horizontal alignment for one cell's text.
 
 Alias for `"Left" | "Center" | "Right" | "General"`.
 
+<a id="wire-cellcolumnwidth"></a>
+#### `CellColumnWidth`
+
+One column's width in `CellGrid::col_sizes` — a fixed portable size, or a proportional share of the pane's leftover width, the CSS Grid `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description table gives its last two columns `Fr(1.0)` each to split whatever width is left over evenly, the way Bruno or VS Code's own property grids stretch to the pane instead of truncating at a fixed pixel count.
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `Fixed` | `number` | Fixed width in portable units — `1.0` is one character's advance on every backend, the same convention `CellGrid::col_width` uses. |
+| `Fr` | `number` | A share of the width left over once every `CellColumnWidth::Fixed` column (plus every column with no `CellGrid::col_sizes` entry, at its own resolved default/override width) and the row-header/ scrollbar chrome are subtracted. |
+
 <a id="wire-celleditmode"></a>
 #### `CellEditMode`
 
@@ -1522,11 +1535,13 @@ Declarative description of a `CellGrid` widget.
 | `col_count` | `number` | yes | Total columns in the sheet — drives column-letter headers and the horizontal scrollbar's content extent. |
 | `col_labels` | `Record<string, unknown>` | no | Custom column header labels, keyed by absolute column index. |
 | `col_scroll` | `number` | no | How many columns after the frozen block are skipped before the body starts painting — the body's first visible column is `frozen_cols + col_scroll`, not `col_scroll` itself. |
-| `col_widths` | `Record<string, unknown>` | no | Per-column width overrides, keyed by absolute column index. |
+| `col_sizes` | `Record<string, unknown>` | no | Per-column width override, keyed by absolute column index, as a portable `CellColumnWidth` — a fixed size or a proportional fill share (`"1fr"`). |
+| `col_width` | `number \| null` | no | The default column width in **portable units** — `1.0` is one character's advance on every backend (`crate::primitive::LayoutCtx::char_width`). |
+| `col_widths` | `Record<string, unknown>` | no | Per-column width overrides, keyed by absolute column index, in surface-native units. |
 | `column_separators` | `boolean` | no | Paint a `theme.separator` column divider at every body/header column's right-edge cell on TUI — the same reservation `crate::tui::data_table`'s own `usable_width` makes for `DataTable`'s separator column, and the way `Self`'s own frozen-column boundary divider already does. |
 | `cursor` | `[number, number]` | no | The active cell, as an absolute `(row, col)`. |
-| `default_col_width` | `number` | yes | Column width in surface-native units for any column with no `Self::col_widths` entry. |
-| `default_row_height` | `number` | yes | Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
+| `default_col_width` | `number` | no | Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry. |
+| `default_row_height` | `number` | no | Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
 | `edit_mode` | `CellEditMode` | no | Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section. |
 | `editing` | `CellEditState \| null` | no | Active inline edit of `Self::cursor`, if any. |
 | `frozen_cols` | `number` | no | Leading columns that never scroll, clamped to `col_count`. |
@@ -1536,7 +1551,8 @@ Declarative description of a `CellGrid` widget.
 | `loaded_col_start` | `number` | no | Absolute column the scrolled (non-frozen) portion of `Self::cells` starts at — see `Self::loaded_row_start`. |
 | `loaded_row_start` | `number` | no | Absolute row the scrolled (non-frozen) portion of `Self::cells` starts at — set by whichever caller filled `cells`, independent of `Self::row_scroll`. |
 | `row_count` | `number` | yes | Total rows in the sheet — drives row-number headers and the vertical scrollbar's content extent. |
-| `row_heights` | `Record<string, unknown>` | no | Per-row height overrides, keyed by absolute row index. |
+| `row_height` | `number \| null` | no | Row height in **portable units** — the same convention every other quadraui layout node sizes in: `1.0` is exactly one text line on every backend (one TUI cell, or `crate::primitive::LayoutCtx::line_height` pixels on a pixel backend). |
+| `row_heights` | `Record<string, unknown>` | no | Per-row height overrides, keyed by absolute row index, in surface-native units. |
 | `row_labels` | `Record<string, unknown>` | no | Custom row header labels, keyed by absolute row index. |
 | `row_scroll` | `number` | no | How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself. |
 | `selection_anchor` | `[number, number] \| null` | no | The other corner of a rectangular selection, as an absolute `(row, col)`. |

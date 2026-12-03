@@ -919,19 +919,51 @@ export type CellGridCell = CellDescriptor | string;
 /** An absolute `[row, col]` sheet position. */
 export type CellPos = [number, number];
 
+/**
+ * One column's width in {@link CellGridOptions.colWidths}: a number of
+ * character-widths (portable: the same size on every backend), `"Nfr"` for a
+ * proportional fill share of whatever width is left over once every other
+ * column is accounted for (a `"1fr"`/`"1fr"` pair splits the remainder
+ * evenly, like a CSS Grid track), or `"auto"` to fall back to
+ * {@link CellGridOptions.colWidth} for that one column.
+ */
+export type CellGridColumnWidth = number | "auto" | `${number}fr`;
+
+function cellGridColumnWidthWire(width: CellGridColumnWidth): unknown {
+  if (width === "auto") return undefined;
+  if (typeof width === "number") return { Fixed: width };
+  const weight = Number(width.slice(0, -2));
+  return { Fr: weight };
+}
+
 export interface CellGridOptions extends LayoutOptions {
   id?: string;
   /** Total rows in the sheet; defaults to `cells.length` (every row loaded). */
   rowCount?: number;
   /** Total columns in the sheet; defaults to the longest row of `cells`. */
   colCount?: number;
-  /** Row height in surface-native units: cells on TUI, pixels on a pixel backend. Defaults to `1` (one terminal row). */
+  /**
+   * Row height in portable units -- the same convention every other
+   * quadraui layout node sizes in: `1` is exactly one text line on every
+   * backend. Defaults to `1`.
+   */
   rowHeight?: number;
-  /** Column width in surface-native units, for any column with no `colWidths` entry. Defaults to `12`. */
+  /**
+   * The default column width in portable units -- `1` is one character's
+   * advance on every backend. Defaults to `12`, for any column with no
+   * `colWidths` entry.
+   */
   colWidth?: number;
-  /** Per-column width overrides, keyed by absolute column index. */
-  colWidths?: Record<number, number>;
-  /** Per-row height overrides, keyed by absolute row index. */
+  /**
+   * Per-column width override, keyed by absolute column index -- a fixed
+   * portable size, a proportional fill share (`"1fr"`), or `"auto"` (this
+   * column's own `colWidth`). A Name/Value/Description table passes
+   * `{ 1: "1fr", 2: "1fr" }` to stretch its last two columns to the pane
+   * the way Bruno or VS Code's own property grids do, instead of
+   * truncating at a fixed character count.
+   */
+  colWidths?: Record<number, CellGridColumnWidth>;
+  /** Per-row height overrides, keyed by absolute row index, in surface-native units (cells on TUI, pixels on a pixel backend). */
   rowHeights?: Record<number, number>;
   /** Column header labels, keyed by absolute column index. */
   colLabels?: Record<number, string>;
@@ -1036,17 +1068,30 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     row.map((cell) => (typeof cell === "string" ? { text: cell } : cell)),
   );
 
+  const colSizes: Record<string, unknown> | undefined = colWidths
+    ? Object.fromEntries(
+        Object.entries(colWidths)
+          .map(([col, width]) => [col, cellGridColumnWidthWire(width)] as const)
+          .filter(([, wire]) => wire !== undefined),
+      )
+    : undefined;
+
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
       id: nodeId,
       cells: wireCells,
       row_count: rowCount ?? wireCells.length,
       col_count: colCount ?? wireCells.reduce((widest, row) => Math.max(widest, row.length), 0),
-      default_row_height: rowHeight,
-      default_col_width: colWidth,
+      // Portable units (`row_height`/`col_width`): `1.0`/`12.0` resolve to
+      // one text line and twelve character-widths on every backend,
+      // instead of the one-pixel rows/columns a literal
+      // `default_row_height`/`default_col_width` of `1`/`12` would paint
+      // on a pixel backend.
+      row_height: rowHeight,
+      col_width: colWidth,
     };
     const optional: Record<string, unknown> = {
-      col_widths: numberKeyed(colWidths),
+      col_sizes: colSizes && Object.keys(colSizes).length > 0 ? colSizes : undefined,
       row_heights: numberKeyed(rowHeights),
       col_labels: numberKeyed(colLabels),
       row_labels: numberKeyed(rowLabels),

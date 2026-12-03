@@ -268,6 +268,9 @@ export interface Cell {
 /** Horizontal alignment for one cell's text. */
 export type CellAlign = "Left" | "Center" | "Right" | "General";
 
+/** One column's width in `CellGrid::col_sizes` — a fixed portable size, or a proportional share of the pane's leftover width, the CSS Grid `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description table gives its last two columns `Fr(1.0)` each to split whatever width is left over evenly, the way Bruno or VS Code's own property grids stretch to the pane instead of truncating at a fixed pixel count. */
+export type CellColumnWidth = { Fixed: number; } | { Fr: number; };
+
 /** Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End. */
 export type CellEditMode = "Enter" | "Edit";
 
@@ -285,11 +288,13 @@ export interface CellGrid {
   col_count: number; // Total columns in the sheet — drives column-letter headers and the horizontal scrollbar's content extent.
   col_labels?: Record<string, unknown>; // Custom column header labels, keyed by absolute column index.
   col_scroll?: number; // How many columns after the frozen block are skipped before the body starts painting — the body's first visible column is `frozen_cols + col_scroll`, not `col_scroll` itself.
-  col_widths?: Record<string, unknown>; // Per-column width overrides, keyed by absolute column index.
+  col_sizes?: Record<string, unknown>; // Per-column width override, keyed by absolute column index, as a portable `CellColumnWidth` — a fixed size or a proportional fill share (`"1fr"`).
+  col_width?: number | null; // The default column width in **portable units** — `1.0` is one character's advance on every backend (`crate::primitive::LayoutCtx::char_width`).
+  col_widths?: Record<string, unknown>; // Per-column width overrides, keyed by absolute column index, in surface-native units.
   column_separators?: boolean; // Paint a `theme.separator` column divider at every body/header column's right-edge cell on TUI — the same reservation `crate::tui::data_table`'s own `usable_width` makes for `DataTable`'s separator column, and the way `Self`'s own frozen-column boundary divider already does.
   cursor?: [number, number]; // The active cell, as an absolute `(row, col)`.
-  default_col_width: number; // Column width in surface-native units for any column with no `Self::col_widths` entry.
-  default_row_height: number; // Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+  default_col_width?: number; // Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
+  default_row_height?: number; // Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
   edit_mode?: CellEditMode; // Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
   editing?: CellEditState | null; // Active inline edit of `Self::cursor`, if any.
   frozen_cols?: number; // Leading columns that never scroll, clamped to `col_count`.
@@ -299,7 +304,8 @@ export interface CellGrid {
   loaded_col_start?: number; // Absolute column the scrolled (non-frozen) portion of `Self::cells` starts at — see `Self::loaded_row_start`.
   loaded_row_start?: number; // Absolute row the scrolled (non-frozen) portion of `Self::cells` starts at — set by whichever caller filled `cells`, independent of `Self::row_scroll`.
   row_count: number; // Total rows in the sheet — drives row-number headers and the vertical scrollbar's content extent.
-  row_heights?: Record<string, unknown>; // Per-row height overrides, keyed by absolute row index.
+  row_height?: number | null; // Row height in **portable units** — the same convention every other quadraui layout node sizes in: `1.0` is exactly one text line on every backend (one TUI cell, or `crate::primitive::LayoutCtx::line_height` pixels on a pixel backend).
+  row_heights?: Record<string, unknown>; // Per-row height overrides, keyed by absolute row index, in surface-native units.
   row_labels?: Record<string, unknown>; // Custom row header labels, keyed by absolute row index.
   row_scroll?: number; // How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself.
   selection_anchor?: [number, number] | null; // The other corner of a rectangular selection, as an absolute `(row, col)`.

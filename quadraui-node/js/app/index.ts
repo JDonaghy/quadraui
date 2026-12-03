@@ -147,6 +147,7 @@ export type {
   IconGridOptions,
   CellGridOptions,
   CellGridCell,
+  CellGridColumnWidth,
   CellPos,
   EditorOptions,
   EditorPos,

@@ -62,11 +62,20 @@ pub(crate) fn layout(grid: &CellGrid, area: Rect) -> CellGridLayout {
     } else {
         (0.0, 0.0)
     };
-    grid.resolve_layout(
+    let row_header_w = row_header_width(grid);
+    // `char_width`/`line_height` are both `1.0` here — TUI's own whole-cell
+    // convention — so `Self::row_height`/`Self::col_width` (portable
+    // units) resolve to the exact same cell count a caller already
+    // setting `default_row_height`/`default_col_width` directly would get;
+    // this only ever changes anything for `Self::col_sizes`' `Fr` share,
+    // which has no raw-field equivalent to fall back to.
+    let body_width = (area.width - row_header_w - scrollbar_w).max(0.0);
+    let resolved = grid.with_native_sizes(1.0, 1.0, body_width);
+    resolved.resolve_layout(
         area.width,
         area.height,
         col_header_height,
-        row_header_width(grid),
+        row_header_w,
         scrollbar_w,
         scrollbar_h,
     )
@@ -461,6 +470,9 @@ mod tests {
             default_col_width: 6.0,
             row_heights: Default::default(),
             col_widths: Default::default(),
+            row_height: None,
+            col_width: None,
+            col_sizes: Default::default(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: Default::default(),

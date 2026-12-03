@@ -88,6 +88,7 @@ spelling out a wire event or a coordinate. See that module's own doc.
 from .component import Component
 from .nodes import (
     Button,
+    CellGrid,
     Checkbox,
     Column,
     ComboBox,
@@ -144,6 +145,7 @@ __all__ = [
     "Tree",
     "Table",
     "TreeTable",
+    "CellGrid",
     "List",
     "IconGrid",
     "StatusBar",

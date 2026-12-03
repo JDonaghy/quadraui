@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     # module docstring -- so this import only runs under a type checker.
     from quadraui.wire import (
         Accelerator,
+        Cell as CellDescriptor,
+        CellEditMode,
+        CellEditState,
         Color,
         Column as ColumnDescriptor,
         ControlWidth,
@@ -73,6 +76,7 @@ __all__ = [
     "Tree",
     "Table",
     "TreeTable",
+    "CellGrid",
     "List",
     "IconGrid",
     "StatusBar",
@@ -1119,6 +1123,188 @@ def TreeTable(
         on_header_click=on_header_click,
     )
     return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
+
+
+# --- cell grid / editor ------------------------------------------------------
+
+#: One `CellGrid` cell: a wire `Cell` dict, or a bare string for an unstyled one.
+CellGridCell = Union["CellDescriptor", str]
+
+#: An absolute `(row, col)` sheet position.
+CellPos = _Tuple[int, int]
+
+#: One column's width in `CellGrid`'s `col_widths` option: a number of
+#: character-widths (portable: the same size on every backend), `"Nfr"` for a
+#: proportional fill share of whatever width is left over once every other
+#: column is accounted for (a `"1fr"`/`"1fr"` pair splits the remainder
+#: evenly, like a CSS Grid track), or `"auto"` to fall back to `col_width`
+#: for that one column.
+CellGridColumnWidth = Union[int, float, str]
+
+
+def _cell_grid_column_width_wire(width: CellGridColumnWidth) -> Optional[Dict[str, Any]]:
+    if isinstance(width, str):
+        if width == "auto":
+            return None
+        if width.endswith("fr"):
+            return {"Fr": float(width[:-2])}
+        raise ValueError(f'col_widths value must be a number, "Nfr" or "auto", not {width!r}')
+    return {"Fixed": float(width)}
+
+
+def CellGrid(
+    cells: list[list[CellGridCell]],
+    *,
+    id: Optional[str] = None,
+    row_count: Optional[int] = None,
+    col_count: Optional[int] = None,
+    row_height: float = 1,
+    col_width: float = 12,
+    col_widths: Optional[Dict[int, CellGridColumnWidth]] = None,
+    row_heights: Optional[Dict[int, float]] = None,
+    col_labels: Optional[Dict[int, str]] = None,
+    row_labels: Optional[Dict[int, str]] = None,
+    show_col_headers: Optional[bool] = None,
+    show_row_headers: Optional[bool] = None,
+    show_scrollbar: Optional[bool] = None,
+    column_separators: Optional[bool] = None,
+    striped: Optional[bool] = None,
+    frozen_rows: Optional[int] = None,
+    frozen_cols: Optional[int] = None,
+    loaded_row_start: Optional[int] = None,
+    loaded_col_start: Optional[int] = None,
+    cursor: Optional[CellPos] = None,
+    selection_anchor: Optional[CellPos] = None,
+    row_scroll: Optional[int] = None,
+    col_scroll: Optional[int] = None,
+    editing: Optional["CellEditState"] = None,
+    edit_mode: Optional["CellEditMode"] = None,
+    has_focus: Optional[bool] = None,
+    on_navigate: Optional[Callable[[CellPos, Optional[CellPos], int, int], None]] = None,
+    on_cursor_move: Optional[Callable[[int, int], None]] = None,
+    on_cells_requested: Optional[Callable[[int, int, int, int], None]] = None,
+    on_edit_request: Optional[Callable[[int, int], None]] = None,
+    on_edit_start: Optional[Callable[[int, int, "CellEditState"], None]] = None,
+    on_edit_change: Optional[Callable[[int, int, "CellEditState"], None]] = None,
+    on_edit_commit: Optional[Callable[[int, int, str], None]] = None,
+    on_edit_cancel: Optional[Callable[[int, int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `CellGrid` spreadsheet. Navigation and inline editing run inside the
+    widget itself; this builder only reports what they did. The grid's
+    cursor, selection, scroll and in-progress edit are app state, sent back
+    on every render through `cursor`/`selection_anchor`/`row_scroll`/
+    `col_scroll`/`editing` -- keep whatever the callbacks below last
+    reported, or the next render puts the grid back where it was.
+
+    `row_height`/`col_width` are **portable units**, the same convention
+    every other quadraui layout node sizes in: `1` is exactly one text line
+    on every backend, so the defaults paint one line per row and a sensible
+    multiple of it per column on TUI and a pixel backend alike -- unlike
+    `row_heights` (plural, per-row overrides), which stays in surface-native
+    units (cells on TUI, pixels on a pixel backend). `col_widths` (plural,
+    per-column overrides) takes a portable fixed width, `"Nfr"` for a
+    proportional fill share, or `"auto"` -- see `CellGridColumnWidth`.
+
+    `on_navigate(cursor, selection_anchor, row_scroll, col_scroll)` fires on
+    `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
+    key); `on_edit_start(row, col, edit)` on `CellEditStarted` (typing a
+    character, F2, Enter); `on_edit_change(row, col, edit)` on
+    `CellEditChanged` (each keystroke of the edit); `on_edit_commit(row,
+    col, text)` on `CellEditCommitted` (Enter, Tab or an arrow while
+    editing); `on_edit_cancel(row, col)` on `CellEditCancelled` (Escape).
+    `on_cells_requested(row_start, col_start, rows, cols)` fires on
+    `CellsRequested` when `cells` holds only a window of the sheet and a
+    move brings unloaded cells into view; answer it by rendering that block
+    with `loaded_row_start`/`loaded_col_start`. `on_cursor_move` and
+    `on_edit_request` answer `CursorMoved` and `CellEditRequested`.
+    """
+    wire_cells = [[{"text": c} if isinstance(c, str) else c for c in row] for row in cells]
+    # Not `max(len(row) for row in wire_cells)`: this function's own `max`
+    # keyword argument (the layout-slot clamp every node builder takes)
+    # shadows the builtin throughout this closure.
+    widest_row = 0
+    for row in wire_cells:
+        if len(row) > widest_row:
+            widest_row = len(row)
+
+    col_sizes: Optional[Dict[str, Any]] = None
+    if col_widths is not None:
+        col_sizes = {
+            str(col): wire
+            for col, width in col_widths.items()
+            if (wire := _cell_grid_column_width_wire(width)) is not None
+        }
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "cells": wire_cells,
+            "row_count": row_count if row_count is not None else len(wire_cells),
+            "col_count": col_count if col_count is not None else widest_row,
+            # Portable units: `row_height`/`col_width` resolve to one text
+            # line and `col_width` character-widths on every backend,
+            # instead of the one-pixel rows/columns a literal
+            # `default_row_height`/`default_col_width` would paint on a
+            # pixel backend.
+            "row_height": row_height,
+            "col_width": col_width,
+        }
+        if col_sizes:
+            payload["col_sizes"] = col_sizes
+        if row_heights is not None:
+            payload["row_heights"] = {str(k): v for k, v in row_heights.items()}
+        if col_labels is not None:
+            payload["col_labels"] = {str(k): v for k, v in col_labels.items()}
+        if row_labels is not None:
+            payload["row_labels"] = {str(k): v for k, v in row_labels.items()}
+        if show_col_headers is not None:
+            payload["show_col_headers"] = show_col_headers
+        if show_row_headers is not None:
+            payload["show_row_headers"] = show_row_headers
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
+        if column_separators is not None:
+            payload["column_separators"] = column_separators
+        if striped is not None:
+            payload["striped"] = striped
+        if frozen_rows is not None:
+            payload["frozen_rows"] = frozen_rows
+        if frozen_cols is not None:
+            payload["frozen_cols"] = frozen_cols
+        if loaded_row_start is not None:
+            payload["loaded_row_start"] = loaded_row_start
+        if loaded_col_start is not None:
+            payload["loaded_col_start"] = loaded_col_start
+        if cursor is not None:
+            payload["cursor"] = cursor
+        if selection_anchor is not None:
+            payload["selection_anchor"] = selection_anchor
+        if row_scroll is not None:
+            payload["row_scroll"] = row_scroll
+        if col_scroll is not None:
+            payload["col_scroll"] = col_scroll
+        if editing is not None:
+            payload["editing"] = editing
+        if edit_mode is not None:
+            payload["edit_mode"] = edit_mode
+        if has_focus is not None:
+            payload["has_focus"] = has_focus
+        return {"id": node_id, "cell_grid": payload}
+
+    callbacks = _callbacks(
+        on_navigate=on_navigate,
+        on_cursor_move=on_cursor_move,
+        on_cells_requested=on_cells_requested,
+        on_edit_request=on_edit_request,
+        on_edit_start=on_edit_start,
+        on_edit_change=on_edit_change,
+        on_edit_commit=on_edit_commit,
+        on_edit_cancel=on_edit_cancel,
+    )
+    return _sized(Node("cell_grid", id, callbacks, {}, build), size, min, max)
 
 
 def List(
