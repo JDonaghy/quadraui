@@ -107,6 +107,7 @@ const EVENT_SCOPES: Record<string, string> = {
   tree: "Tree",
   data_table: "DataTable",
   list: "List",
+  icon_grid: "IconGrid",
   tabs: "TabBar",
   tab_bar: "TabBar",
   status_bar: "StatusBar",

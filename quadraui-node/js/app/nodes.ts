@@ -29,6 +29,7 @@ import type {
   EditorStyledSpan,
   FormSpacing,
   Icon,
+  IconGridItem as IconGridItemDescriptor,
   ImageFit,
   ImageSource,
   ItemsWindow,
@@ -825,6 +826,62 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_click: onClick as AnyCallback | undefined,
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);
+}
+
+export interface IconGridOptions extends LayoutOptions {
+  id?: string;
+  /**
+   * The tile index to render as selected -- defaults to `0`, the same as
+   * the underlying `IconGrid` field it fills. While this stays unset, the
+   * host owns and advances the cursor on its own (clicks, arrow keys) --
+   * the same uncontrolled-unless-pinned shape {@link ListOptions}' own
+   * `selected` follows; pass a value on every render only to pin the
+   * cursor from app state, and once sent it latches as controlled for
+   * this widget id and does not go back.
+   */
+  selected?: number;
+  /**
+   * Optional `[width, height]` tile size hint, in the layout caller's
+   * native units (cells on TUI, pixels on a pixel backend). Omitted, the
+   * widget picks its own default.
+   */
+  tileSize?: [number, number];
+  hasFocus?: boolean;
+  onSelect?: (idx: number) => void;
+  onActivate?: (idx: number) => void;
+  onContextMenu?: (idx: number, position: Point) => void;
+}
+
+/**
+ * An `IconGrid` -- a 2D grid of icon-and-label tiles (a folder's icon
+ * view, a palette of swatches). `onSelect` fires on `SelectionChanged`
+ * (arrow keys moving the 2D cursor, or a click); `onActivate` on
+ * `ItemActivated` (Enter, or a mouse double-click) -- the same
+ * "open this tile" pairing {@link List}'s own `onActivate` documents.
+ * `onContextMenu(idx, position)` fires on a right-click or the Menu key /
+ * Shift+F10 on the selected tile (`ContextMenuRequested`). `KeyPressed`
+ * falls through to `onEvent`.
+ */
+export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptions = {}): Node {
+  const { id = null, selected, tileSize, hasFocus = false, onSelect, onActivate, onContextMenu } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      items,
+      selected_idx: selected ?? 0,
+      has_focus: hasFocus,
+    };
+    if (tileSize !== undefined) payload.tile_size = tileSize;
+    return { id: nodeId, icon_grid: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_select: onSelect as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+  });
+  return sized({ kind: "icon_grid", id, callbacks, children: {}, build }, options);
 }
 
 // --- cell grid / editor ------------------------------------------------------
