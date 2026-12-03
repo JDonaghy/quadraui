@@ -1438,6 +1438,78 @@ def Select(
     return _sized(Node("select", id, callbacks, {}, build), size, min, max)
 
 
+def ComboBox(
+    choices: list[str],
+    text: str,
+    *,
+    id: Optional[str] = None,
+    committed: Optional[str] = None,
+    open: Optional[bool] = None,
+    highlighted: Optional[int] = None,
+    disabled: Optional[bool] = None,
+    focused: Optional[bool] = None,
+    on_text_change: Optional[Callable[[str], None]] = None,
+    on_highlight_change: Optional[Callable[[int], None]] = None,
+    on_commit: Optional[Callable[[str], None]] = None,
+    on_cancel: Optional[Callable[[], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `ComboBox` leaf: a free-text field backed by a fixed `choices`
+    list, with a type-ahead filtered dropdown anchored under it (the same
+    floating popup `DropdownField`/`Select` use) -- a searchable picker,
+    unlike those two closed-choice dropdowns.
+
+    Controlled, not widget-owned: unlike `DropdownField`/`Select`, the box
+    never latches its own `open`/`highlighted`/`focused` -- those are
+    plain keyword arguments it only reads, and every callback below exists
+    to be applied back onto them on the next render:
+
+    - `on_text_change(text)` fires per keystroke in the live edit buffer,
+      and also the field's own click-to-open affordance (the callback
+      receives the unchanged `text`). Apply contract: pass the given
+      value back as `text`, and pass `open=True`.
+    - `on_highlight_change(index)` fires on Up/Down moving the dropdown
+      cursor while open (`FormEvent::ComboBoxHighlightChanged`). Apply
+      contract: pass the given index back as `highlighted`. Omit this and
+      the arrow keys do nothing, since the widget never moves its own
+      `highlighted`.
+    - `on_commit(value)` fires on Enter or a row pick
+      (`FormEvent::ComboBoxCommitted`). Apply contract: pass the given
+      value back as both `committed` and `text`, and pass `open=False`.
+    - `on_cancel()` fires on Escape or an outside click while editing
+      (`FormEvent::ComboBoxCancelled`). Apply contract: pass `committed`
+      back as `text`, and pass `open=False`.
+
+    Skip the round-trip (e.g. `ComboBox(choices, "", on_commit=...)` with
+    nothing else wired) and the field opens on a click but never shows a
+    row, because nothing ever sets `open`/`text`; Up/Down does nothing,
+    because nothing ever sets `highlighted` or `focused`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "options": list(choices), "text": text}
+        if committed is not None:
+            payload["committed"] = committed
+        if open is not None:
+            payload["open"] = open
+        if highlighted is not None:
+            payload["highlighted"] = highlighted
+        if disabled is not None:
+            payload["disabled"] = disabled
+        if focused is not None:
+            payload["focused"] = focused
+        return {"id": node_id, "combo_box": payload}
+
+    callbacks = _callbacks(
+        on_text_change=on_text_change,
+        on_highlight_change=on_highlight_change,
+        on_commit=on_commit,
+        on_cancel=on_cancel,
+    )
+    return _sized(Node("combo_box", id, callbacks, {}, build), size, min, max)
+
+
 def Password(
     value: str,
     *,

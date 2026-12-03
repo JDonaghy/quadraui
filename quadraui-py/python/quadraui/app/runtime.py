@@ -270,8 +270,9 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
 # <payload>}]}` activation's own key) to (callback_name, args_from_payload)
 # -- the shape every typed field builder's own `on_change`/`on_submit`
 # keyword documents, and the one every standalone leaf that reuses this
-# event shape (`Checkbox`, `Slider`, `Select`, `Password`, `TextArea` --
-# see `quadraui_binding_core::extra_paint`'s own doc) shares with it.
+# event shape (`Checkbox`, `Slider`, `Select`, `Password`, `TextArea`,
+# `ComboBox` -- see `quadraui_binding_core::extra_paint`'s own doc) shares
+# with it.
 #
 # Unlike `_CONTAINER_EVENT_MAP`, which is keyed by the event's own wrapper
 # id (one widget per event), this is looked up by the *payload's* own
@@ -281,12 +282,23 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
 # standalone leaf's payload id and its event's outer id are the same
 # value, so this lookup is correct for both shapes without needing to
 # know which one it's looking at.
+#
+# `ComboBox` is a controlled component (see its own doc in `nodes.py`):
+# every one of its four `FormEvent` variants, including
+# `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor), maps to
+# a callback here, and the app must apply each one back onto the keyword
+# arguments it passed for the box to do anything past the first
+# keystroke.
 _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]] = {
     "ToggleChanged": ("on_change", lambda p: (p["value"],)),
     "TextInputChanged": ("on_change", lambda p: (p["value"],)),
     "TextInputCommitted": ("on_submit", lambda p: (p["value"],)),
     "SliderChanged": ("on_change", lambda p: (p["value"],)),
     "DropdownChanged": ("on_change", lambda p: (p["selected_idx"],)),
+    "ComboBoxTextChanged": ("on_text_change", lambda p: (p["value"],)),
+    "ComboBoxHighlightChanged": ("on_highlight_change", lambda p: (p["index"],)),
+    "ComboBoxCommitted": ("on_commit", lambda p: (p["value"],)),
+    "ComboBoxCancelled": ("on_cancel", lambda _p: ()),
 }
 
 
