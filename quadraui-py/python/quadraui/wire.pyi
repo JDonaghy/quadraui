@@ -258,6 +258,11 @@ class Cell(TypedDict):
 # Horizontal alignment for one cell's text.
 CellAlign = Literal['Left', 'Center', 'Right', 'General']
 
+class CellColumnWidth(TypedDict):
+    """One column's width in `CellGrid::col_sizes` — a fixed portable size, or a proportional share of the pane's leftover width, the CSS Grid `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description table gives its last two columns `Fr(1.0)` each to split whatever width is left over evenly, the way Bruno or VS Code's own property grids stretch to the pane instead of truncating at a fixed pixel count."""
+    Fixed: NotRequired[float]  # Fixed width in portable units — `1.0` is one character's advance on every backend, the same convention `CellGrid::col_width` uses.
+    Fr: NotRequired[float]  # A share of the width left over once every `CellColumnWidth::Fixed` column (plus every column with no `CellGrid::col_sizes` entry, at its own resolved default/override width) and the row-header/ scrollbar chrome are subtracted.
+
 # Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End.
 CellEditMode = Literal['Enter', 'Edit']
 
@@ -274,11 +279,13 @@ class CellGrid(TypedDict):
     col_count: int  # Total columns in the sheet — drives column-letter headers and the horizontal scrollbar's content extent.
     col_labels: NotRequired[Dict[str, Any]]  # Custom column header labels, keyed by absolute column index.
     col_scroll: NotRequired[int]  # How many columns after the frozen block are skipped before the body starts painting — the body's first visible column is `frozen_cols + col_scroll`, not `col_scroll` itself.
-    col_widths: NotRequired[Dict[str, Any]]  # Per-column width overrides, keyed by absolute column index.
+    col_sizes: NotRequired[Dict[str, Any]]  # Per-column width override, keyed by absolute column index, as a portable `CellColumnWidth` — a fixed size or a proportional fill share (`"1fr"`).
+    col_width: NotRequired[Optional[float]]  # The default column width in **portable units** — `1.0` is one character's advance on every backend (`crate::primitive::LayoutCtx::char_width`).
+    col_widths: NotRequired[Dict[str, Any]]  # Per-column width overrides, keyed by absolute column index, in surface-native units.
     column_separators: NotRequired[bool]  # Paint a `theme.separator` column divider at every body/header column's right-edge cell on TUI — the same reservation `crate::tui::data_table`'s own `usable_width` makes for `DataTable`'s separator column, and the way `Self`'s own frozen-column boundary divider already does.
     cursor: NotRequired[Tuple[int, int]]  # The active cell, as an absolute `(row, col)`.
-    default_col_width: float  # Column width in surface-native units for any column with no `Self::col_widths` entry.
-    default_row_height: float  # Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+    default_col_width: NotRequired[float]  # Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
+    default_row_height: NotRequired[float]  # Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
     edit_mode: NotRequired[CellEditMode]  # Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
     editing: NotRequired[Optional[CellEditState]]  # Active inline edit of `Self::cursor`, if any.
     frozen_cols: NotRequired[int]  # Leading columns that never scroll, clamped to `col_count`.
@@ -288,7 +295,8 @@ class CellGrid(TypedDict):
     loaded_col_start: NotRequired[int]  # Absolute column the scrolled (non-frozen) portion of `Self::cells` starts at — see `Self::loaded_row_start`.
     loaded_row_start: NotRequired[int]  # Absolute row the scrolled (non-frozen) portion of `Self::cells` starts at — set by whichever caller filled `cells`, independent of `Self::row_scroll`.
     row_count: int  # Total rows in the sheet — drives row-number headers and the vertical scrollbar's content extent.
-    row_heights: NotRequired[Dict[str, Any]]  # Per-row height overrides, keyed by absolute row index.
+    row_height: NotRequired[Optional[float]]  # Row height in **portable units** — the same convention every other quadraui layout node sizes in: `1.0` is exactly one text line on every backend (one TUI cell, or `crate::primitive::LayoutCtx::line_height` pixels on a pixel backend).
+    row_heights: NotRequired[Dict[str, Any]]  # Per-row height overrides, keyed by absolute row index, in surface-native units.
     row_labels: NotRequired[Dict[str, Any]]  # Custom row header labels, keyed by absolute row index.
     row_scroll: NotRequired[int]  # How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself.
     selection_anchor: NotRequired[Optional[Tuple[int, int]]]  # The other corner of a rectangular selection, as an absolute `(row, col)`.
