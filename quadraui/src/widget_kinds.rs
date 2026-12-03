@@ -36,6 +36,13 @@
 //! [`KindError::Unknown`] rather than failing to compile — a
 //! zero-backend build of this crate has no rasteriser to paint such a
 //! widget with anyway.
+//!
+//! A descriptor field this seam decodes generically through
+//! [`serde::de::DeserializeOwned`] — including a font-role opt-in like
+//! [`crate::TextDisplay::monospace`]/[`crate::TextInput::monospace`] —
+//! needs no entry of its own here: the `(kind, value)` pair round-trips
+//! through the concrete type's own `Deserialize`, so a binding host sets
+//! the field the same way it sets any other.
 
 /// Error produced by [`decode_widget`]: either `kind` has no matching
 /// [`widget_kinds!`] entry, or it does but `value` failed to deserialize
