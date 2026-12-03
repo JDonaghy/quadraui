@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.15.0] - 2026-12-03
 ### Added
 
 - `quadraui.app.IconGrid(items, *, id, selected, tile_size, has_focus)`, with `on_select`, `on_activate` and `on_context_menu(idx, position)` callbacks -- the app-layer node over `IconGrid` (#3202). `examples/file_manager_app.py`'s `v` key toggles each details tab between its `Table` and an `IconGrid` of the same contents.

@@ -4,7 +4,7 @@ name = "quadraui-binding-core"
 # both the crate's and every binding leaf's own patch — see
 # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`. Checked in CI by
 # `scripts/release_decide.py check-binding-versions`.
-version = "0.14.0"
+version = "0.15.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -65,7 +65,7 @@ schema = ["quadraui/schema", "dep:schemars"]
 # together on a minor release, and `scripts/release_decide.py
 # check-binding-versions` fails the bump PR if this line ever drifts from
 # the other two.
-quadraui = { path = "../quadraui", version = "0.14", features = ["tui"] }
+quadraui = { path = "../quadraui", version = "0.15", features = ["tui"] }
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature
 # `quadraui::primitive::Primitive::paint_cells` takes — same version as
