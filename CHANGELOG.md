@@ -61,6 +61,53 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-03
+### Added
+- `WithFontRole<W>` (`WithFontRole::new(widget, role)`,
+  `WithFontRole::monospace(widget)`) and `LayoutCtx::in_font_role` (#3193):
+  wrap any widget to measure, lay out and paint it in a chosen
+  `FontRole` — e.g. a `TextDisplay` or `TextInput` holding code, a diff or
+  a path opts into the user's monospace font — while its state, focus,
+  routing and accessibility stay the widget's own.
+- `IconGrid` now has a real `Interactive` impl. Arrow keys, Home/End and Page Up/Down move the selection through `icon_grid_move_selection`. Enter, a double-click or the assistive-technology default action fires `IconGridEvent::ItemActivated`. A right-click, the Menu key or Shift+F10 fires the new `IconGridEvent::ContextMenuRequested { idx, position }`. Events reach the app as the new `UiEvent::IconGrid(WidgetId, IconGridEvent)`. The grid's own selection lives in the new `IconGridState` until the app sends a changed `selected_idx`. `IconGridPrimitiveLayout` gains a `selected_idx` field. **Breaking:** `IconGridEvent` gains a variant and no longer derives `Eq`, because `Point` holds `f32` (no consumer hits), so this needs a minor bump.
+
+### Changed
+- `Select` now latches its own open/focus state in a new `SelectState`
+  (its `Interactive::State`): on a pixel backend, a field press, an
+  assistive-technology click, or Enter/Space/Alt+Down while it already
+  holds routing focus toggles its option-list popup open on the very
+  next frame, with no app round-trip through `Select::focused` required,
+  and never moves the choice until a row in the open list is picked
+  (#3227). `ComboBox::popups`'s popup size (capped row count × row
+  height, under the field) is now a shared `dropdown_popup_size` helper
+  that `Select` and a `Form` dropdown row's own popup call too, instead
+  of each computing it separately.
+- A `Form`'s `FieldKind::Dropdown` field now opens its option-list popup
+  through a `FormState::dropdown_open` latch, decoupled from
+  `Form::focused_field`: a field press toggles it (closing it again on a
+  second press), Enter while it already holds focus latches it open
+  too, and a row pick, an outside dismiss or moving focus elsewhere
+  closes it — the same latch shape `SelectState::open` gave `Select`
+  (#3227). The open list paints as a floating popup on every backend,
+  `ComboBox`'s own popup path included: a cell grid now paints it
+  through `DropdownOptionsPopup::paint_cells` instead of growing the
+  field's own row to show every option in place, so the rows below it
+  never move (#3228).
+- `ScrolledForm` now forwards its `Form`'s popups, so a `Dropdown` field
+  inside one opens its option list on every backend (TUI included), and
+  focus alone no longer opens it — only the latch does.
+
+### Fixed
+- `TextDisplay` paints in the host's chrome (UI) font by default on every
+  native backend (macOS, GTK, Win-GUI), instead of always using the
+  editor/monospace font (#3193): a log tail's warning text or a status
+  message no longer looks like a terminal pasted into a native window.
+  TUI is unchanged — a terminal cell grid has one font by definition.
+- `App.runNative()` (Node) now polls native input at frame rate
+  (`NATIVE_INPUT_POLL_MS`, 16ms, exported from `@quadraui/node`) instead of
+  `run()`'s 250ms fallback default. That default delayed every mouse move and
+  click, so hover highlights trailed the pointer (#3217).
+
 ## [0.14.0] - 2026-12-02
 ### Added
 - `Breadcrumbs` primitive for address/path bars (#2452): a leaf widget on
