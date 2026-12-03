@@ -6511,6 +6511,7 @@ mod tests {
             has_focus: false,
             title: None,
             show_scrollbar,
+            monospace: false,
         }
     }
 

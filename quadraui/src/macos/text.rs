@@ -17,6 +17,18 @@
 //! hands us inside `drawRect:`. We use the wrapper for line / font
 //! construction and drop to `extern "C"` for `CTLineDraw` +
 //! `CGContextSetTextPosition` + matrix manipulation.
+//!
+//! ## Which font a call site reaches for
+//!
+//! This module only knows how to turn a family name into a usable
+//! `CTFont` and draw with it — it has no opinion on *which* family a
+//! given widget should use. `macos::backend` decides that per paint
+//! call from `crate::FontRole` (`chrome_font` for
+//! [`crate::FontRole::Chrome`], `current_font` for
+//! [`crate::FontRole::Editor`] via `EditorSurface`), and a widget picks
+//! its own role through `Primitive::font_role` — see
+//! `crate::font_role`'s module doc and `docs/PRIMITIVE_RULES.md`'s
+//! "Font role" section for the chrome-by-default policy.
 
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::attributed_string::{CFAttributedString, CFAttributedStringRef};

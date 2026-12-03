@@ -56,6 +56,7 @@ impl DisplayApp {
                 has_focus: true,
                 title: None,
                 show_scrollbar,
+                monospace: false,
             },
             offsets: Vec::new(),
             keys: Vec::new(),

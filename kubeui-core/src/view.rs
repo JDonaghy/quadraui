@@ -196,6 +196,9 @@ pub fn build_yaml_view(state: &AppState, theme: &Theme) -> TextDisplay {
             }],
         }),
         show_scrollbar: false,
+        // This pane renders a YAML manifest, not prose — keep it on the
+        // fixed-width editor font so columns/indentation line up.
+        monospace: true,
     }
 }
 

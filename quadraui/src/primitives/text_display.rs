@@ -29,6 +29,14 @@
 //! newly-appended lines (the primitive is append-only — `append_line` /
 //! `clear` / cap-eviction are the only mutations) and repaint just the
 //! affected rows.
+//!
+//! **Font**: paints in the host UI font ([`crate::FontRole::Chrome`]) by
+//! default, matching the rest of a native window's chrome — most of
+//! what streams through a display (warnings, status prose, a
+//! placeholder) is not code. Set [`TextDisplay::monospace`] for content
+//! that genuinely needs a fixed-width grid (a diff, column-aligned
+//! output); see [`crate::font_role`]'s module doc for the policy this
+//! follows.
 
 use crate::event::Rect;
 use crate::types::{Decoration, Modifiers, StyledSpan, StyledText, WidgetId};
@@ -109,6 +117,16 @@ pub struct TextDisplay {
     /// without a scrollbar a `TextDisplay` takes no keyboard focus.
     #[serde(default)]
     pub show_scrollbar: bool,
+    /// When true, this display paints in [`crate::FontRole::Editor`] (the
+    /// user's configured monospace/code font) instead of the default
+    /// [`crate::FontRole::Chrome`] (the host UI font) — see
+    /// [`Self::font_role`]. Opt in for content that is genuinely code or
+    /// a fixed-width grid (a diff, a `kubectl logs` tail with aligned
+    /// columns); leave it `false` for prose (a warning, a status
+    /// message, a placeholder) so it reads like the rest of the host
+    /// chrome rather than a terminal pasted into a native window.
+    #[serde(default)]
+    pub monospace: bool,
 }
 
 fn default_auto_scroll() -> bool {
@@ -682,6 +700,7 @@ impl TextDisplay {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         }
     }
 
@@ -1064,6 +1083,7 @@ mod native_surface_paint {
                 has_focus: false,
                 title: None,
                 show_scrollbar,
+                monospace: false,
             }
         }
 
@@ -1685,12 +1705,18 @@ impl crate::primitive::Primitive for TextDisplay {
         crate::frame::OwnedContent::TextDisplay(self.clone())
     }
 
-    /// A text display shows the user's own content (a log, a console
-    /// buffer), so it is one of [`crate::EditorClassPrimitive::ALL`] and
-    /// measures/paints in the editor font rather than the trait's
-    /// chrome-by-default.
+    /// A display shows prose by default — a log tail's lines are ordinary
+    /// text, not code — so it paints in [`crate::FontRole::Chrome`] (the
+    /// host UI font) unless [`Self::monospace`] opts it into
+    /// [`crate::FontRole::Editor`] for genuinely fixed-width content (a
+    /// diff, an aligned column dump). See [`crate::font_role`]'s module
+    /// doc for the chrome-by-default rule this follows.
     fn font_role(&self) -> crate::FontRole {
-        crate::FontRole::Editor
+        if self.monospace {
+            crate::FontRole::Editor
+        } else {
+            crate::FontRole::Chrome
+        }
     }
 
     /// One row per buffer line (unwrapped) plus a title row when one is
@@ -1703,7 +1729,7 @@ impl crate::primitive::Primitive for TextDisplay {
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
         let _ = avail;
-        let row_h = ctx.line_height.max(1.0);
+        let row_h = ctx.text_line_height(self.font_role()).max(1.0);
         let rows = self.row_count() as f32 + f32::from(u8::from(self.title.is_some()));
         let width = self.natural_cols() as f32 * ctx.char_width;
         crate::NaturalSize::new(Some(width), Some(rows * row_h))
@@ -1712,11 +1738,12 @@ impl crate::primitive::Primitive for TextDisplay {
     /// `rect` is the display's own area, title row included. On a cell
     /// grid the layout comes from [`cell_layout`]; on a pixel surface
     /// from [`pixel_layout`] with the backend's own character advance and
-    /// — because this is an editor-class primitive — the *editor* row
-    /// pitch ([`crate::primitive::LayoutCtx::editor_line_height`]), the
-    /// same one the editor-font surface this paints through reports. Row
-    /// hit-testing and the painted rows therefore stay on one grid even
-    /// when the chrome and editor fonts have different heights.
+    /// the row pitch of whichever font [`Self::font_role`] paints this
+    /// instance in ([`crate::primitive::LayoutCtx::text_line_height`]) —
+    /// the same one the font-role-aware surface this paints through
+    /// reports. Row hit-testing and the painted rows therefore stay on
+    /// one grid even when the chrome and editor fonts have different
+    /// heights.
     ///
     /// The display resolves through its own state first ([`Self::live`]),
     /// and a windowed one ([`TextDisplay::items_window`]) lays out only the
@@ -1728,11 +1755,12 @@ impl crate::primitive::Primitive for TextDisplay {
                 .map(|s| s.scroll.get(&self.scroll_offset))
         });
         let live = self.live_at(scroll);
+        let row_pitch = ctx.text_line_height(self.font_role());
         let base = |td: &TextDisplay| match ctx.units() {
             crate::primitive::Units::Cells => {
                 cell_layout(td, crate::primitive::cell_grid_rect(rect))
             }
-            _ => pixel_layout(td, rect, ctx.editor_line_height(), ctx.char_width),
+            _ => pixel_layout(td, rect, row_pitch, ctx.char_width),
         };
         let Some(window) = live.items_window else {
             return base(&live);
@@ -1740,7 +1768,7 @@ impl crate::primitive::Primitive for TextDisplay {
         use crate::behaviour::row_window;
         let (row_h, min_thumb) = match ctx.units() {
             crate::primitive::Units::Cells => (1.0, 1.0),
-            _ => (ctx.editor_line_height().max(1.0), PIXEL_MIN_THUMB),
+            _ => (row_pitch.max(1.0), PIXEL_MIN_THUMB),
         };
         let body_h = body_rect(&live, rect, row_h).height;
         let band_rows = row_window::band_rows_for(body_h, row_h);
@@ -2256,6 +2284,7 @@ mod interactive_tests {
             has_focus: true,
             title: None,
             show_scrollbar,
+            monospace: false,
         }
     }
 
@@ -2588,6 +2617,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -2630,6 +2660,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -2655,6 +2686,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -2684,6 +2716,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         draw_text_display(&mut buf, Rect::new(0, 0, 0, 5), &display, &Theme::default());
         assert_eq!(cell_char(&buf, 0, 0), ' ');
@@ -2708,6 +2741,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: true,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -2753,6 +2787,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: true,
+            monospace: false,
         };
         let layout = display
             .layout_with_scrollbar(20.0, 5.0, 1.0, 1.0, |_| TextDisplayLineMeasure::new(1.0));
@@ -2773,6 +2808,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         let layout = display.layout(20.0, 5.0, |_| TextDisplayLineMeasure::new(1.0));
         assert!(layout.scrollbar_bounds.is_none());
@@ -2796,6 +2832,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: true,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -2841,6 +2878,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: true,
+            monospace: false,
         };
         let layout_bottom =
             display_bottom.layout_with_scrollbar(40.0, viewport_h, 1.0, 1.0, |_| {
@@ -2880,6 +2918,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: true,
+            monospace: false,
         };
         let layout_top = display_top.layout_with_scrollbar(40.0, viewport_h, 1.0, 1.0, |_| {
             TextDisplayLineMeasure::new(1.0)
@@ -2918,6 +2957,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -2956,6 +2996,7 @@ mod cell_paint_tests {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         let layout = tui_text_display_layout(&display, Rect::new(0, 0, 10, 10));
         // One `VisibleTextDisplayLine` per source line, with `bounds.height`
@@ -2999,6 +3040,7 @@ mod cell_paint_tests {
                 spans: vec![StyledSpan::plain("Output")],
             }),
             show_scrollbar: false,
+            monospace: false,
         };
         draw_text_display(
             &mut buf,
@@ -3062,6 +3104,7 @@ mod tests {
             has_focus: false,
             title: None,
             show_scrollbar,
+            monospace: false,
         }
     }
 
@@ -3267,6 +3310,7 @@ mod tests {
             has_focus: true,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         };
         let json = serde_json::to_string(&td).unwrap();
         let back: TextDisplay = serde_json::from_str(&json).unwrap();
@@ -3314,6 +3358,7 @@ mod tests {
             has_focus: true,
             title: None,
             show_scrollbar: false,
+            monospace: false,
         }
     }
 

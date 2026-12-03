@@ -84,6 +84,12 @@ impl Markdown {
             has_focus: false,
             title: None,
             show_scrollbar: false,
+            // `Markdown` itself always paints in `FontRole::Editor` (see
+            // its own `font_role` override), so the inner `TextDisplay`
+            // this delegates `measure`/`layout` to is kept on the same
+            // role rather than falling back to `TextDisplay`'s own
+            // chrome-by-default.
+            monospace: true,
         };
         (display, rendered)
     }
