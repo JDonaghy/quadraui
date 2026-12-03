@@ -215,8 +215,9 @@ fn shift_tab(driver: &mut TuiDriver<FormApp>) {
 
 /// Click a row so the widget-contract click-to-focus step runs —
 /// nothing routes a key to the form until then. Found by its label, so
-/// this never hardcodes a coordinate.
-fn click_row(driver: &mut TuiDriver<FormApp>, label: &str) {
+/// this never hardcodes a coordinate. Generic over the app so
+/// [`DropdownApp`]'s own tests share it with [`FormApp`]'s.
+fn click_row<A: AppLogic<AreaId = ()>>(driver: &mut TuiDriver<A>, label: &str) {
     let (x, y) = driver
         .find(label)
         .unwrap_or_else(|| panic!("{label}'s row is painted:\n{}", driver.screen()));
@@ -435,4 +436,188 @@ fn down_on_a_focused_text_field_at_the_last_focus_stop_reaches_the_app_as_a_raw_
          observable effect:\n{}",
         driver.screen()
     );
+}
+
+/// A `Dropdown` field with two plain fields below it, to prove its open
+/// option-list popup floats above them instead of growing the field's
+/// own row the way `cell_layout`'s measure once did — pushing `Wrap`
+/// and `Font` down a row for every option the list needed.
+struct DropdownApp {
+    form: Form,
+    applied: Vec<String>,
+}
+
+impl DropdownApp {
+    fn new() -> Self {
+        let form = Form {
+            id: WidgetId::new("settings"),
+            fields: vec![
+                field(
+                    "theme",
+                    "Theme",
+                    FieldKind::Dropdown {
+                        options: vec![
+                            StyledText::plain("Light"),
+                            StyledText::plain("Dark"),
+                            StyledText::plain("Solarized"),
+                        ],
+                        selected_idx: 0,
+                    },
+                ),
+                // Three filler rows, exactly as many as the dropdown has
+                // options, so the open popup's own three rows land on
+                // these instead of on `Wrap`/`Font` below — those two
+                // stay outside the popup's painted area the whole time,
+                // so their *positions* (not just their visibility) are
+                // the proof the row layout never grows to fit the list.
+                field("pad1", "Pad", FieldKind::Label),
+                field("pad2", "Pad", FieldKind::Label),
+                field("pad3", "Pad", FieldKind::Label),
+                field("wrap", "Wrap", FieldKind::Toggle { value: false }),
+                field(
+                    "font",
+                    "Font",
+                    FieldKind::TextInput {
+                        value: "Mono".to_string(),
+                        placeholder: String::new(),
+                        cursor: None,
+                        selection_anchor: None,
+                    },
+                ),
+            ],
+            focused_field: None,
+            scroll_offset: 0,
+            has_focus: true,
+            label_position: Default::default(),
+            label_align: Default::default(),
+            label_width: None,
+            control_width: Default::default(),
+            min_control_width: None,
+            spacing: Default::default(),
+        };
+        Self {
+            form,
+            applied: Vec::new(),
+        }
+    }
+
+    fn kind(&self, id: &str) -> &FieldKind {
+        let id = WidgetId::new(id);
+        &self
+            .form
+            .fields
+            .iter()
+            .find(|f| f.id == id)
+            .expect("field is on the form")
+            .kind
+    }
+}
+
+impl AppLogic for DropdownApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        let mut frame = ScreenLayout::new();
+        frame.push(Surface::Widget {
+            rect: FORM,
+            widget: Box::new(self.form.clone()),
+        });
+        frame.draw(backend);
+    }
+
+    fn frame_tree(&self, _area: ()) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(self.form.id, FORM, Box::new(self.form.clone()));
+        tree
+    }
+
+    // Deliberately never applies `FormEvent::FocusChanged` back onto
+    // `self.form.focused_field` — proof the open latch is `Form`'s own
+    // persistent state, not something the host has to round-trip.
+    fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+        let UiEvent::Form(id, form_event) = event else {
+            return Reaction::Continue;
+        };
+        if id != self.form.id {
+            return Reaction::Continue;
+        }
+        match form_event {
+            FormEvent::DropdownChanged { id, selected_idx } => {
+                self.applied
+                    .push(format!("dropdown({}={selected_idx})", id.as_str()));
+                if let Some(f) = self.form.fields.iter_mut().find(|f| f.id == id) {
+                    if let FieldKind::Dropdown {
+                        selected_idx: s, ..
+                    } = &mut f.kind
+                    {
+                        *s = selected_idx;
+                    }
+                }
+            }
+            _ => return Reaction::Continue,
+        }
+        Reaction::Redraw
+    }
+}
+
+fn dropdown_driver() -> TuiDriver<DropdownApp> {
+    let mut driver = TuiDriver::new(DropdownApp::new(), COLS, ROWS);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+#[test]
+fn clicking_a_dropdown_field_opens_its_popup_without_moving_the_content_below() {
+    let mut driver = dropdown_driver();
+    let wrap_before = driver.find("Wrap").expect("Wrap row painted");
+    let font_before = driver.find("Font").expect("Font row painted");
+
+    click_row(&mut driver, "Theme");
+    assert!(
+        driver.screen_contains("Dark"),
+        "the open list's options must paint:\n{}",
+        driver.screen()
+    );
+
+    let wrap_after = driver.find("Wrap").expect("Wrap row still painted");
+    let font_after = driver.find("Font").expect("Font row still painted");
+    assert_eq!(
+        wrap_before,
+        wrap_after,
+        "the row right below the dropdown must not move when its popup \
+         opens:\n{}",
+        driver.screen()
+    );
+    assert_eq!(
+        font_before,
+        font_after,
+        "a row further below must not move either:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn picking_an_option_commits_it_and_closes_the_popup() {
+    let mut driver = dropdown_driver();
+    click_row(&mut driver, "Theme");
+    assert!(driver.screen_contains("Solarized"), "{}", driver.screen());
+
+    click_row(&mut driver, "Solarized");
+    assert_eq!(driver.app().applied, vec!["dropdown(theme=2)".to_string()]);
+    assert_eq!(
+        driver.app().kind("theme"),
+        &FieldKind::Dropdown {
+            options: vec![
+                StyledText::plain("Light"),
+                StyledText::plain("Dark"),
+                StyledText::plain("Solarized"),
+            ],
+            selected_idx: 2,
+        }
+    );
+    // Only the compact row's own "Solarized" remains — "Light" and
+    // "Dark" were popup-only rows, so their disappearing proves the
+    // list closed rather than merely re-painting with a new selection.
+    assert!(!driver.screen_contains("Light"), "{}", driver.screen());
+    assert!(!driver.screen_contains("Dark"), "{}", driver.screen());
 }

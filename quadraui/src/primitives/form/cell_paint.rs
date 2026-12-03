@@ -2,14 +2,17 @@
 //! widget's TUI story, painting whatever [`super::cell_layout`]
 //! resolved.
 //!
-//! One cell row per field (a [`LabelPosition::Top`] label, an open
-//! `Dropdown` popup, a `TextArea`, a boxed `NumberInput` and a
-//! multi-option `RadioGroup` each claim more), with the shared label
-//! column on the left and every field kind's control starting in one
-//! aligned column on the right. Each [`FieldKind`] arm is its own
-//! `draw_field_*` helper, all of them fed the same [`RowCtx`] so the
-//! focused-row wash, the disabled dimming and the validation indicator
-//! can't drift between kinds.
+//! One cell row per field (a [`LabelPosition::Top`] label, a `TextArea`,
+//! a boxed `NumberInput` and a multi-option `RadioGroup` each claim
+//! more), with the shared label column on the left and every field
+//! kind's control starting in one aligned column on the right. Each
+//! [`FieldKind`] arm is its own `draw_field_*` helper, all of them fed
+//! the same [`RowCtx`] so the focused-row wash, the disabled dimming and
+//! the validation indicator can't drift between kinds. A `Dropdown`
+//! field's open option list is a floating popup
+//! ([`crate::primitives::form::dropdown_options_popup`]), painted
+//! separately above every row rather than by a `draw_field_*` helper
+//! here — [`draw_field_dropdown`] paints only the compact closed row.
 //!
 //! Lives next to the descriptor rather than in `crate::tui`, so
 //! [`crate::primitive::Primitive::paint_cells`] and an embedded form
@@ -291,10 +294,21 @@ pub(crate) fn paint_bare_field(
         FieldKind::Slider {
             value, min, max, ..
         } => draw_field_slider(surface, &ctx, slider_track, *value, *min, *max),
+        // A standalone bare control (`crate::Select`, on a cell grid)
+        // has no sibling rows of its own widget for an open list to
+        // push down the way a `Form` row's would, so it still paints
+        // the list in place past its own one-row `area` rather than
+        // through a floating [`crate::popup::Popup`] — see
+        // `crate::primitives::select::Select`'s own doc.
         FieldKind::Dropdown {
             options,
             selected_idx,
-        } => draw_field_dropdown(surface, &ctx, options, *selected_idx),
+        } => {
+            draw_field_dropdown(surface, &ctx, options, *selected_idx);
+            if focused && !disabled && !options.is_empty() {
+                draw_dropdown_popup(surface, area, area.y, options, *selected_idx, theme);
+            }
+        }
         FieldKind::TextInput {
             value,
             placeholder,
@@ -879,6 +893,12 @@ fn draw_field_color_picker(
     }
 }
 
+/// Paints only the compact closed row — the chosen option's label plus
+/// a trailing chevron. The open option list is a separate paint: a
+/// floating [`crate::popup::Popup`] for a `Form` row
+/// ([`crate::primitives::form::dropdown_options_popup`]), or
+/// [`draw_dropdown_popup`] in place past this row for a standalone bare
+/// control (see [`paint_bare_field`]'s `Dropdown` arm).
 fn draw_field_dropdown(
     surface: &mut dyn CellSurface,
     ctx: &RowCtx,
@@ -892,8 +912,6 @@ fn draw_field_dropdown(
         field_fg,
         dim_fg,
         control_start,
-        is_focused,
-        theme,
         ..
     } = *ctx;
 
@@ -920,22 +938,18 @@ fn draw_field_dropdown(
             );
         }
     }
-
-    if is_focused && !options.is_empty() {
-        draw_dropdown_popup(surface, area, y, options, selected_idx, theme);
-    }
 }
 
-/// Paints a focused [`FieldKind::Dropdown`]'s open option list, one row
-/// per option, directly below its compact row — this is the in-canvas
-/// popup the TUI backend shows instead of the GUI backends' app-drawn
-/// one (`FieldKind::Dropdown`'s doc comment). Uses the same
-/// `completion_*` theme tokens as
-/// a `ComboBox`'s dropdown popup, since both are a
-/// list of rows with one highlighted. There's no separate "open" or
-/// "highlighted-but-uncommitted" state: `selected_idx` itself is both
-/// what's shown and what Up/Down move (see `contract::handle_key`'s
-/// Dropdown block), so the highlighted row is always exactly `selected_idx`.
+/// Paints a `FieldKind::Dropdown` bare control's open option list, one
+/// row per option, directly below its compact row — [`paint_bare_field`]'s
+/// own in-place paint for a standalone control with no sibling rows to
+/// push down (`crate::primitives::select::Select`'s doc). Uses the same
+/// `completion_*` theme tokens as a `ComboBox`'s dropdown popup, since
+/// both are a list of rows with one highlighted. There's no separate
+/// "open" or "highlighted-but-uncommitted" state: `selected_idx` itself
+/// is both what's shown and what Up/Down move (see
+/// `contract::handle_key`'s Dropdown block), so the highlighted row is
+/// always exactly `selected_idx`.
 fn draw_dropdown_popup(
     surface: &mut dyn CellSurface,
     area: Rect,
@@ -1784,64 +1798,37 @@ mod tests {
         }
     }
 
+    /// `draw_form` paints only the compact row for a `Dropdown` field,
+    /// focused or not — its open option list is a floating
+    /// [`crate::popup::Popup`] the runtime paints separately through
+    /// [`crate::primitives::form::DropdownOptionsPopup::paint_cells`]
+    /// (`Form::popups`' own doc), not a second row this rasteriser grows
+    /// into place. Proves the field's row count, and so every row
+    /// below it, never changes between the two: nothing here is left
+    /// for [`tui_form_layout`] to grow.
     #[test]
-    fn focused_dropdown_paints_its_open_option_list() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 6));
-        let f = make_dropdown_form(true);
-        let theme = Theme::default();
-        draw_form(
-            &mut crate::tui::BufferCellSurface::new(&mut buf),
-            Rect::new(0, 0, 30, 6),
-            &f,
-            &theme,
-        );
+    fn draw_form_never_paints_the_dropdown_popup_rows_itself() {
+        for focused in [false, true] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 6));
+            let f = make_dropdown_form(focused);
+            draw_form(
+                &mut crate::tui::BufferCellSurface::new(&mut buf),
+                Rect::new(0, 0, 30, 6),
+                &f,
+                &Theme::default(),
+            );
 
-        // Compact row (y=1) still shows the selected option ("beta"),
-        // same as an unfocused Dropdown — this field's label is empty
-        // so its control starts at column 1.
-        let row1: String = (1..10).map(|x| cell_char(&buf, x, 1)).collect();
-        assert!(row1.contains("beta"), "row1={row1:?}");
+            // Compact row still shows the selected option, starting at
+            // column 1 (this field's label is empty).
+            let row1: String = (1..10).map(|x| cell_char(&buf, x, 1)).collect();
+            assert!(row1.contains("beta"), "focused={focused} row1={row1:?}");
 
-        // Popup rows start directly below the compact row: one row per
-        // option, each spanning the field's full width with a left/right
-        // border.
-        assert_eq!(cell_char(&buf, 0, 2), '\u{2502}');
-        assert_eq!(cell_char(&buf, 2, 2), 'a'); // "alpha" row
-        assert_eq!(cell_char(&buf, 2, 3), 'b'); // "beta" row (selected)
-        assert_eq!(cell_char(&buf, 2, 4), 'g'); // "gamma" row
-
-        // The selected row (idx 1, "beta") uses completion_selected_bg;
-        // the others use plain completion_bg.
-        let selected_bg = buf[(0u16, 3u16)].bg;
-        let plain_bg = buf[(0u16, 2u16)].bg;
-        assert_eq!(
-            selected_bg,
-            crate::tui::ratatui_color(theme.completion_selected_bg)
-        );
-        assert_eq!(plain_bg, crate::tui::ratatui_color(theme.completion_bg));
-        assert_ne!(selected_bg, plain_bg);
-    }
-
-    #[test]
-    fn unfocused_dropdown_paints_no_popup() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 6));
-        let f = make_dropdown_form(false);
-        draw_form(
-            &mut crate::tui::BufferCellSurface::new(&mut buf),
-            Rect::new(0, 0, 30, 6),
-            &f,
-            &Theme::default(),
-        );
-
-        // Compact row still shows the selected option, starting at
-        // column 1 (this field's label is empty).
-        let row1: String = (1..10).map(|x| cell_char(&buf, x, 1)).collect();
-        assert!(row1.contains("beta"), "row1={row1:?}");
-
-        // No popup rows are painted below the compact row — they stay
-        // whatever `Buffer::empty` default-fills them with (blank).
-        assert_eq!(cell_char(&buf, 2, 2), ' ');
-        assert_eq!(cell_char(&buf, 2, 3), ' ');
+            // No popup rows are painted below the compact row — they stay
+            // whatever `Buffer::empty` default-fills them with (blank),
+            // in both states.
+            assert_eq!(cell_char(&buf, 2, 2), ' ', "focused={focused}");
+            assert_eq!(cell_char(&buf, 2, 3), ' ', "focused={focused}");
+        }
     }
 
     /// A focused row painted its label in `theme.foreground`

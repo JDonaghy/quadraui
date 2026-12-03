@@ -5068,19 +5068,19 @@ pub(crate) const DROPDOWN_OPTIONS: crate::popup::PopupKey = crate::popup::PopupK
 pub(crate) const MAX_DROPDOWN_OPTION_ROWS: usize = crate::primitives::combo_box::MAX_DROPDOWN_ROWS;
 
 /// Content of the open-option-list popup a focused `Dropdown`
-/// [`FormField`] and a standalone [`crate::Select`] share on a pixel
-/// backend — [`crate::primitives::combo_box::ComboBoxDropdown`]'s
-/// simpler sibling for a field kind with no filter and no separate
-/// open/confirm step: every option is shown (scrolled so `selected_idx`
-/// stays in view), the selected one tinted, and a press on a row is
-/// reported to the owner verbatim (the owner, not this content widget,
-/// turns it into a commit) via [`RoutedEvent::PopupEvent`].
+/// [`FormField`] and a standalone [`crate::Select`] share — on every
+/// backend, exactly as [`crate::primitives::combo_box::ComboBoxDropdown`]
+/// already does: a [`crate::primitive::Primitive::paint`] for a pixel
+/// surface and a [`crate::primitive::Primitive::paint_cells`] for a cell
+/// grid, both painted above every row by the runtime rather than
+/// growing the field's own row in place. [`ComboBoxDropdown`]'s simpler
+/// sibling for a field kind with no filter and no separate open/confirm
+/// step: every option is shown (scrolled so `selected_idx` stays in
+/// view), the selected one tinted, and a press on a row is reported to
+/// the owner verbatim (the owner, not this content widget, turns it
+/// into a commit) via [`RoutedEvent::PopupEvent`].
 ///
-/// On a cell grid, `FieldKind::Dropdown`'s open list is already painted
-/// in place by growing the field's own row
-/// ([`form::cell_paint::draw_dropdown_popup`](super::cell_paint)), so
-/// neither owner ever builds one of these there — see
-/// [`Form::popups`]'s doc.
+/// [`ComboBoxDropdown`]: crate::primitives::combo_box::ComboBoxDropdown
 #[derive(Debug)]
 pub(crate) struct DropdownOptionsPopup {
     id: WidgetId,
@@ -5176,6 +5176,50 @@ impl crate::primitive::Primitive for DropdownOptionsPopup {
             }
         }
     }
+
+    /// The same rows as [`Self::paint`], through [`crate::CellSurface`]
+    /// — the floating popup a `Form`'s `Dropdown` field and
+    /// [`crate::Select`] share on a cell grid, mirroring
+    /// [`crate::primitives::combo_box::ComboBoxDropdown`]'s own
+    /// `cell_paint::dropdown`.
+    #[cfg(feature = "tui")]
+    fn paint_cells(
+        &self,
+        layout: &DropdownOptionsPopupLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+    ) {
+        let theme = env.theme();
+        let pop_bg = theme.completion_bg;
+        let border_style = crate::cell_surface::solid_style(theme.completion_border, pop_bg);
+        let x = layout.area.x.round() as u16;
+        let w = layout.area.width.round() as u16;
+        if w < 3 {
+            return;
+        }
+        for (index, row) in &layout.rows {
+            let y = row.y.round() as u16;
+            let row_bg = if *index == self.selected_idx {
+                theme.completion_selected_bg
+            } else {
+                pop_bg
+            };
+            let row_style = crate::cell_surface::solid_style(theme.completion_fg, row_bg);
+            cells.fill(Rect::new(x as f32, y as f32, w as f32, 1.0), row_style);
+            cells.put_char(x, y, '\u{2502}', border_style);
+            cells.put_char(x + w - 1, y, '\u{2502}', border_style);
+            if let Some(option) = self.options.get(*index) {
+                let label = dropdown_option_label(option);
+                cells.put_str_clipped(
+                    x + 1,
+                    y,
+                    &format!(" {label}"),
+                    w.saturating_sub(2),
+                    row_style,
+                );
+            }
+        }
+    }
 }
 
 impl crate::interactive::Interactive for DropdownOptionsPopup {
@@ -5210,10 +5254,12 @@ impl crate::interactive::Interactive for DropdownOptionsPopup {
     }
 }
 
-/// Build the popup both [`Form::popups`] (its focused `Dropdown` field)
-/// and [`crate::Select::popups`] open on a pixel backend: `options.len()`
-/// rows (capped at [`MAX_DROPDOWN_OPTION_ROWS`], the selected one
-/// scrolled into view), anchored directly under `anchor` — the owner's
+/// Build the popup [`Form::popups`] opens for its open `Dropdown` field
+/// (on every backend) and [`crate::Select::popups`] opens for its own
+/// (on a pixel backend — see that method's doc for why a cell grid still
+/// doesn't call this): `options.len()` rows (capped at
+/// [`MAX_DROPDOWN_OPTION_ROWS`], the selected one scrolled into view),
+/// anchored directly under `anchor` — the owner's
 /// own control rect, in the owner's local space (see
 /// [`crate::popup::Popup::anchor`]'s doc). [`crate::popup::Popup::resolve`]
 /// shrinks it to whatever space is actually free above or below.
@@ -6416,6 +6462,53 @@ mod dropdown_options_popup_tests {
         assert_eq!(labels, vec!["local", "staging", "prod"]);
     }
 
+    /// The same three rows, through [`crate::CellSurface`] instead of
+    /// [`crate::paint_surface::PaintSurface`] — the TUI/cell-grid half of
+    /// this content's paint, which [`Form::popups`] now relies on for a
+    /// `Dropdown` field's open list instead of growing its row.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn three_choices_paint_three_full_rows_on_cells() {
+        let content = DropdownOptionsPopup {
+            id: WidgetId::new("env__dropdown-options"),
+            options: three_options(),
+            selected_idx: 1,
+            row_height: 1.0,
+        };
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let rect = Rect::new(0.0, 1.0, 10.0, 3.0);
+        let layout = Primitive::layout(&content, &ctx, rect);
+        assert_eq!(layout.rows.len(), 3);
+
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 10, 4));
+        let theme = crate::Theme::default();
+        let style = crate::Style::default();
+        let env = crate::PaintEnv::new(&theme, &style);
+        Primitive::paint_cells(
+            &content,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &env,
+        );
+
+        let row = |y: u16| -> String {
+            (0..10)
+                .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect()
+        };
+        assert!(row(1).contains("local"), "row1={}", row(1));
+        assert!(row(2).contains("staging"), "row2={}", row(2));
+        assert!(row(3).contains("prod"), "row3={}", row(3));
+
+        // The selected row (idx 1, "staging") is tinted differently from
+        // the other two — column 2, inside the `│` side borders, which
+        // stay a fixed background regardless of selection (mirroring
+        // `combo_box::cell_paint::dropdown`).
+        let selected_bg = buf[(2u16, 2u16)].bg;
+        let plain_bg = buf[(2u16, 1u16)].bg;
+        assert_ne!(selected_bg, plain_bg);
+    }
+
     /// Escape must reach whatever hosts the field — closing a dialog
     /// that embeds a `Form`, for example — rather than being claimed to
     /// dismiss a popup neither owner has anything to roll back for. An
@@ -6434,10 +6527,11 @@ mod dropdown_options_popup_tests {
     }
 
     /// `Form::popups` opens this list for a focused, non-empty `Dropdown`
-    /// field only off a pixel layout — never past the cell grid, where
-    /// `cell_paint::draw_dropdown_popup` already painted it in place.
+    /// field on every backend — a cell grid included, now that the open
+    /// list is this floating popup rather than the field's own row
+    /// growing to show it in place.
     #[test]
-    fn form_popups_opens_the_list_on_pixel_but_not_on_cells() {
+    fn form_popups_opens_the_list_on_every_backend() {
         let field_id = WidgetId::new("env");
         let dropdown = FieldKind::Dropdown {
             options: three_options(),
@@ -6459,7 +6553,10 @@ mod dropdown_options_popup_tests {
         {
             let cell_ctx = LayoutCtx::new(1.0, 1.0, false);
             let cell_layout = Primitive::layout(&f, &cell_ctx, Rect::new(0.0, 0.0, 40.0, 40.0));
-            assert!(Interactive::popups(&f, &state, &cell_layout).is_empty());
+            assert_eq!(cell_layout.row_height, 1.0);
+            let cell_popups = Interactive::popups(&f, &state, &cell_layout);
+            assert_eq!(cell_popups.len(), 1);
+            assert_eq!(cell_popups[0].size.height, 3.0);
         }
     }
 
