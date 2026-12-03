@@ -503,6 +503,16 @@ impl Interactive for ScrolledForm {
         Interactive::sub_regions(&self.form, &layout.form)
     }
 
+    const OPENS_POPUPS: bool = <Form as Interactive>::OPENS_POPUPS;
+
+    /// The form's own popups (an open `Dropdown` field's option list):
+    /// the form's rect starts at this widget's origin, so their anchors
+    /// need no translation either. Their events reach the form through
+    /// [`Self::handle`].
+    fn popups(&self, state: &FormState, layout: &ScrolledFormLayout) -> Vec<crate::popup::Popup> {
+        Interactive::popups(&self.form, state, &layout.form)
+    }
+
     /// A press on the scrollbar track and every move of a thumb drag stay
     /// here; everything else goes to the form.
     fn handle(

@@ -155,15 +155,21 @@ impl Primitive for Markdown {
         ctx: &crate::primitive::LayoutCtx,
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
-        Primitive::measure(&self.display(&Theme::default()).0, ctx, avail)
+        let display = crate::WithFontRole::new(self.display(&Theme::default()).0, self.font_role());
+        Primitive::measure(&display, ctx, avail)
     }
 
     /// The display's own layout over the rendered lines, plus a link rect
     /// for every visible line that carries one. Which lines exist and
     /// where their links sit never depends on colour, so the default
     /// theme renders them here; paint re-renders with the real one.
+    ///
+    /// The display lays out in this widget's own [`Primitive::font_role`]
+    /// rather than the plain display's chrome default, so its rows sit on
+    /// the pitch of the font they paint in.
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> MarkdownLayout {
         let (display, rendered) = self.display(&Theme::default());
+        let display = crate::WithFontRole::new(display, self.font_role());
         let display_layout = Primitive::layout(&display, ctx, rect);
         let body = display_layout.body;
         let links = display_layout

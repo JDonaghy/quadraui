@@ -346,16 +346,9 @@ pub struct FormPrimitiveLayout {
     /// Empty on a cell grid, where the cell painter draws the toolbar
     /// row itself.
     pub toolbars: Vec<(usize, crate::primitives::toolbar::ToolbarPrimitiveLayout)>,
-    /// Whether this was resolved against [`crate::primitive::Units::Cells`].
-    /// [`Form::popups`] only opens its focused `Dropdown` field's
-    /// pixel-backend option-list popup when this is `false` — on a cell
-    /// grid, [`FieldKind::Dropdown`]'s open list is already painted in
-    /// place by growing the field's own row
-    /// (`super::cell_layout`/`super::cell_paint`), so a floating copy
-    /// would double it.
-    pub(crate) cells: bool,
-    /// Row pitch a focused `Dropdown` field's open-option-list popup
-    /// sizes itself to; `0.0` on a cell grid, which never reads it.
+    /// Row pitch [`Form::popups`]'s open `Dropdown` option-list popup
+    /// sizes itself to: the backend's own row height on a pixel
+    /// backend, `1.0` cell on a cell grid.
     pub(crate) row_height: f32,
 }
 
@@ -450,8 +443,7 @@ impl Form {
                     area: rect,
                     layout: super::cell_layout::tui_form_layout(self, cell_area(rect)),
                     toolbars: Vec::new(),
-                    cells: true,
-                    row_height: 0.0,
+                    row_height: 1.0,
                 };
             }
         }
@@ -481,7 +473,6 @@ impl Form {
             area: rect,
             layout,
             toolbars,
-            cells: false,
             row_height: row_h,
         }
     }
@@ -756,6 +747,16 @@ pub struct FormState {
     /// host echoing [`FormEvent::FocusChanged`] back. A descriptor that
     /// sets `focused_field` keeps control of it.
     pub focused_field: Option<WidgetId>,
+    /// The `Dropdown` field whose open-option-list popup is latched
+    /// open, independent of [`Form::focused_field`] — the same OR-in
+    /// [`crate::primitives::select::SelectState::open`] gives
+    /// [`crate::Select::popups`], applied here to one field among many
+    /// instead of a single standalone control. A field press toggles it
+    /// (closing it again on a second press, instead of cycling), a row
+    /// pick or an outside dismiss clears it, and moving focus to another
+    /// field ([`move_focus`]) clears it too, so an open list never
+    /// outlives the field it belongs to.
+    pub dropdown_open: Option<WidgetId>,
 }
 
 impl PaintState for FormState {}
@@ -838,14 +839,23 @@ pub(crate) fn handle_key(
                 return result;
             }
         }
-        // `Dropdown` has no open/close step to track (unlike
-        // `ComboBox`'s `open`/`highlighted`) — Up/Down move and commit
-        // `selected_idx` in the same keystroke, so `handle_dropdown_key`
-        // only ever claims those two keys and returns `None` for
-        // everything else (Tab/BackTab, Enter), which falls through to
-        // the generic dispatch below exactly like an unclaimed
+        // `Dropdown` has no separate "highlighted but uncommitted" step
+        // the way `ComboBox`'s `open`/`highlighted` does — Up/Down move
+        // and commit `selected_idx` in the same keystroke regardless of
+        // whether the popup is open, so `handle_dropdown_key` claims
+        // only those two keys. Enter latches `state.dropdown_open`
+        // open instead, the keyboard equivalent of a field press
+        // ([`click_field`]), while leaving `selected_idx` untouched —
+        // `dropdown_open_key` returns `None` once it's already open
+        // (nothing to latch a second time), which falls through to
+        // `handle_dropdown_key`, also a no-op for `Enter`, and from
+        // there to the generic dispatch below exactly like an unclaimed
         // combo-box key does.
         if focused_field_is_enabled_dropdown(form) {
+            if let Some(id) = dropdown_open_key(form, state, key) {
+                state.dropdown_open = Some(id);
+                return Handled::Consumed;
+            }
             if let Some(result) = handle_dropdown_key(form, key) {
                 return result;
             }
@@ -1289,6 +1299,45 @@ fn handle_dropdown_key(form: &Form, key: &Key) -> Option<Handled<FormEvent>> {
     }))
 }
 
+/// `Enter` on the focused `Dropdown` field (already known enabled and
+/// non-empty by [`focused_field_is_enabled_dropdown`]), returning its id
+/// to latch [`FormState::dropdown_open`] open — mirrors
+/// [`crate::primitives::select::Select::handle`]'s own Enter/Space/Alt+Down
+/// arm, minus the two that would collide with this module's existing
+/// modifier/other-field key routing. `None` while already open (nothing
+/// left to latch) or for any other key, both of which fall through to
+/// [`handle_dropdown_key`].
+fn dropdown_open_key(form: &Form, state: &FormState, key: &Key) -> Option<WidgetId> {
+    let focused_id = form.focused_field?;
+    if state.dropdown_open == Some(focused_id) {
+        return None;
+    }
+    matches!(key, Key::Named(NamedKey::Enter)).then_some(focused_id)
+}
+
+/// [`FormState::dropdown_open`] a field press at `id` leaves behind:
+/// toggled (closing it again) when `id` is already the one latched
+/// open, latched open when `id` is itself an enabled, non-empty
+/// `Dropdown`, and cleared otherwise — any other press moves focus (or
+/// hits nothing), which closes whatever dropdown was open before it,
+/// the same way [`move_focus`] does for a Tab. Mirrors
+/// [`crate::primitives::select::Select::handle`]'s field-press toggle,
+/// applied to one field among a form's many instead of a single
+/// standalone control.
+fn dropdown_press_target(form: &Form, current: Option<WidgetId>, id: WidgetId) -> Option<WidgetId> {
+    if current == Some(id) {
+        return None;
+    }
+    form.fields
+        .iter()
+        .find(|f| f.id == id)
+        .filter(|f| {
+            !f.disabled
+                && matches!(&f.kind, FieldKind::Dropdown { options, .. } if !options.is_empty())
+        })
+        .map(|_| id)
+}
+
 /// `field`'s [`FieldKind::Dropdown`] answer to a press or a wheel notch
 /// resolved against its open option-list popup ([`Form::popups`]): a
 /// press commits the row it landed on, carried in
@@ -1561,6 +1610,10 @@ pub(crate) fn move_focus(
     state.text_edit = new_text_edit;
     state.date_edit = new_date_edit;
     state.item_focus = new_item_focus;
+    // Moving focus away from the field that latched its popup open
+    // closes it — same as a press on a different field already does
+    // in `click_field`.
+    state.dropdown_open = None;
     Handled::Event(FormEvent::FocusChanged { id })
 }
 
@@ -2043,6 +2096,7 @@ pub(crate) fn click_field(
     state.slider_drag = None;
     match layout.hit_test(x, y) {
         FormHit::Field(id) => {
+            state.dropdown_open = dropdown_press_target(form, state.dropdown_open, id);
             state.slider_drag = slider_press_is_on_track(form, layout, &id, x).then_some(id);
             // `NumberInput`'s stepper buttons are sub-regions of its
             // single `item_bounds` entry, not separate `WidgetId`s the
@@ -2058,7 +2112,10 @@ pub(crate) fn click_field(
                 .unwrap_or_else(|| form_click_event(form, &id));
             Handled::Event(event)
         }
-        FormHit::Empty => Handled::Consumed,
+        FormHit::Empty => {
+            state.dropdown_open = None;
+            Handled::Consumed
+        }
     }
 }
 
@@ -2192,17 +2249,17 @@ impl Interactive for Form {
 
     const OPENS_POPUPS: bool = true;
 
-    /// The focused field's open option list, while it is a non-empty
-    /// [`FieldKind::Dropdown`] — on a pixel backend only. On a cell
-    /// grid ([`FormPrimitiveLayout::cells`]) the field's own row has
-    /// already grown to show every option in place
-    /// (`super::cell_layout`'s doc, "A focused `Dropdown` grows..."),
-    /// so a floating popup here would paint it twice.
-    fn popups(&self, _state: &FormState, layout: &FormPrimitiveLayout) -> Vec<Popup> {
-        if layout.cells {
-            return Vec::new();
-        }
-        let Some(id) = self.focused_field else {
+    /// The open option list of whichever non-empty, non-disabled
+    /// [`FieldKind::Dropdown`] field [`FormState::dropdown_open`] names.
+    /// Focus alone leaves the list closed: a field press or Enter
+    /// latches it open. On every backend: a cell grid
+    /// paints this popup's content through its own
+    /// [`crate::primitive::Primitive::paint_cells`]
+    /// ([`super::DropdownOptionsPopup`]) exactly as a `ComboBox`'s own
+    /// dropdown does there, instead of the field's row growing to show
+    /// every option in place.
+    fn popups(&self, state: &FormState, layout: &FormPrimitiveLayout) -> Vec<Popup> {
+        let Some(id) = state.dropdown_open else {
             return Vec::new();
         };
         let Some(field) = self.fields.iter().find(|f| f.id == id) else {
@@ -2349,21 +2406,39 @@ impl Form {
                 Handled::Consumed
             }
             RoutedEvent::Key(key) => self.handle_routed_key(state, key, rows, cx),
-            // A press, or a wheel notch, on the focused `Dropdown`
-            // field's open-option-list popup ([`Self::popups`]) commits
-            // a row exactly as Up/Down already does — there's still no
-            // separate open/confirm step (see `FieldKind::Dropdown`'s
-            // doc), this is just a second way to reach the same commit.
-            RoutedEvent::PopupEvent { popup, event } if *popup == DROPDOWN_OPTIONS => self
-                .focused_field
-                .and_then(|id| self.fields.iter().find(|f| f.id == id))
-                .and_then(|field| dropdown_row_pick(field, event))
-                .unwrap_or(Handled::Consumed),
-            // An outside press closes the list — Escape is left unclaimed
-            // ([`dropdown_options_popup`]'s doc) so it reaches the app
-            // instead. Either way there's nothing to roll back to, since
-            // a row pick (like Up/Down) already committed on contact.
+            // A press, or a wheel notch, on the open `Dropdown` field's
+            // option-list popup ([`Self::popups`]) commits a row exactly
+            // as Up/Down already does — there's still no separate
+            // open/confirm step (see `FieldKind::Dropdown`'s doc), this
+            // is just a second way to reach the same commit. A press
+            // also closes the latch, the same close a row pick in
+            // `crate::primitives::select::Select::handle` already makes;
+            // a wheel notch leaves it open so a scroll past the visible
+            // window stays browsable.
+            RoutedEvent::PopupEvent { popup, event } if *popup == DROPDOWN_OPTIONS => {
+                let result = state
+                    .dropdown_open
+                    .or(self.focused_field)
+                    .and_then(|id| self.fields.iter().find(|f| f.id == id))
+                    .and_then(|field| dropdown_row_pick(field, event));
+                if matches!(
+                    event.as_ref(),
+                    RoutedEvent::Pointer {
+                        kind: PointerKind::Down(MouseButton::Left),
+                        ..
+                    }
+                ) {
+                    state.dropdown_open = None;
+                }
+                result.unwrap_or(Handled::Consumed)
+            }
+            // An outside press closes the latch — Escape is left
+            // unclaimed ([`dropdown_options_popup`]'s doc) so it reaches
+            // the app instead, but still closes the latch here too:
+            // either way there's nothing to roll back to, since a row
+            // pick (like Up/Down) already committed on contact.
             RoutedEvent::PopupDismissed { popup, .. } if *popup == DROPDOWN_OPTIONS => {
+                state.dropdown_open = None;
                 Handled::Consumed
             }
             // A lone space delivered as text rather than as a key still

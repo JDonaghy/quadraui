@@ -178,6 +178,13 @@ pub enum EditorClassPrimitive {
     Editor,
     Terminal,
     DiffView,
+    /// Unlike every other member of this list, [`crate::TextDisplay`]'s
+    /// editor-font painting is **opt-in**, not unconditional: a plain
+    /// display paints in [`FontRole::Chrome`] like prose, and only one a
+    /// host wraps in [`crate::WithFontRole::monospace`] paints through the
+    /// editor-font surface this list otherwise names unconditionally.
+    /// This variant names that opt-in call site, not a claim that every
+    /// display paints [`FontRole::Editor`].
     TextDisplay,
     Minimap,
     CommandLine,

@@ -34,7 +34,7 @@ import type { Node, Renderable, ComponentLike } from "./nodes";
 import type { QuiAppActions, RenderCtx, WidgetState, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
-import { QuiApp, run, getCurrentCtx } from "../index";
+import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
 import * as hr from "./hotReload";
 
 type AnyCallback = (...args: unknown[]) => void;
@@ -315,6 +315,11 @@ const CONTAINER_EVENT_MAP: Record<
     ToggleExpand: ["on_toggle_expand", (p) => [p.id, p.expand]],
     ChildrenRequested: ["on_children_requested", (p) => [p.id]],
     SortChanged: ["on_header_click", (p) => [p.col]],
+  },
+  IconGrid: {
+    SelectionChanged: ["on_select", (p) => [p.idx]],
+    ItemActivated: ["on_activate", (p) => [p.idx]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
   },
   TabBar: {
     TabClosed: ["on_close", (p) => [p.index]],
@@ -1065,10 +1070,14 @@ export class App {
     return run(this);
   }
 
-  /** `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven loop. */
+  /**
+   * `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven
+   * loop, but polled at {@link NATIVE_INPUT_POLL_MS} since native input
+   * arrives only on that fallback timer.
+   */
   runNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): RunHandle {
     this.startNative(title, appId, iconName, singleInstance);
-    return run(this);
+    return run(this, NATIVE_INPUT_POLL_MS);
   }
 
   /**

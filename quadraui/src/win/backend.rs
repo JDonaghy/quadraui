@@ -7273,14 +7273,13 @@ mod tests {
         );
     }
 
-    /// The editor-class twin of the three tests above: `TextDisplay`
-    /// paints through `EditorSurface`, so unlike `Palette`/
-    /// `Spinner` its rendered pixels must stay identical regardless of
-    /// the chrome font size — only the editor font (held fixed by
-    /// `chrome_font_diff_pixel_count`) should affect it.
+    /// A plain `TextDisplay` (not wrapped in `WithFontRole`) paints
+    /// through the chrome surface like `Palette`/`Spinner`, not through
+    /// `EditorSurface` — most of what a display streams is prose, not
+    /// code, so its rendered pixels must track the *chrome* font's size.
     #[cfg(target_os = "windows")]
     #[test]
-    fn win_backend_text_display_does_not_vary_with_chrome_font_size() {
+    fn win_backend_text_display_varies_with_chrome_font_size_by_default() {
         let td = crate::TextDisplay {
             id: WidgetId::new("log"),
             lines: vec![crate::primitives::text_display::TextDisplayLine {
@@ -7309,11 +7308,52 @@ mod tests {
                 );
             },
         );
+        assert_ne!(
+            diff, 0,
+            "a plain text display paints chrome by default — it must track the \
+             chrome font's size, not stay pinned to the editor dwrite handle"
+        );
+    }
+
+    /// `WithFontRole::monospace` opts a display into painting through
+    /// `EditorSurface`, so its rendered pixels stay identical regardless
+    /// of the chrome font size — only the editor font (held fixed by
+    /// `chrome_font_diff_pixel_count`) should affect it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_backend_text_display_does_not_vary_with_chrome_font_size_when_monospace() {
+        let td = crate::TextDisplay {
+            id: WidgetId::new("log"),
+            lines: vec![crate::primitives::text_display::TextDisplayLine {
+                spans: vec![crate::types::StyledSpan::plain("hello world")],
+                decoration: crate::types::Decoration::Normal,
+                timestamp: None,
+            }],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: true,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        let diff = chrome_font_diff_pixel_count(
+            200,
+            40,
+            &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),
+            &format!("{DEFAULT_UI_FONT_FAMILY} 40.0"),
+            |backend| {
+                crate::DrawsPrimitives::draw_primitive(
+                    backend,
+                    Rect::new(0.0, 0.0, 200.0, 40.0),
+                    &crate::WithFontRole::monospace(td.clone()),
+                );
+            },
+        );
         assert_eq!(
             diff, 0,
-            "a text display is editor-class — it must keep painting through \
-             EditorSurface (the editor dwrite handle) regardless of the chrome \
-             font's size"
+            "a monospace text display must keep painting through EditorSurface \
+             (the editor dwrite handle) regardless of the chrome font's size"
         );
     }
 

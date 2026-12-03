@@ -5,10 +5,12 @@
 //!
 //! TUI rows are a uniform one cell tall, so this measures each field
 //! with a 1-cell-per-row closure (plus the extra rows a
-//! [`LabelPosition::Top`] label, an open `Dropdown` popup, a
-//! `TextArea`, a boxed `NumberInput` or a multi-option `RadioGroup`
-//! need) and hands the resolved positions to [`Form::layout`], which
-//! owns the scroll clamp and the hit regions.
+//! [`LabelPosition::Top`] label, a `TextArea`, a boxed `NumberInput` or
+//! a multi-option `RadioGroup` need) and hands the resolved positions to
+//! [`Form::layout`], which owns the scroll clamp and the hit regions. A
+//! `Dropdown`'s open option list is a floating popup
+//! ([`crate::primitives::form::dropdown_options_popup`]) painted above
+//! every row instead, so it claims no extra rows here.
 //!
 //! Lives next to the descriptor rather than in `crate::tui`, so the
 //! contract's cell layout and an embedded form body resolve through one
@@ -52,10 +54,8 @@ pub(crate) fn is_top_label(form: &Form, field: &FormField) -> bool {
         && field.label.visible_width() > 0
 }
 
-/// Whether `field` is the form's current keyboard focus. Shared by the
-/// measure closure (to grow a focused `Dropdown`'s row count) and
-/// [`build_row_ctx`] (to pick focused-row colours), so both agree on
-/// exactly when a `Dropdown`'s popup list is visible.
+/// Whether `field` is the form's current keyboard focus. Read by
+/// [`build_row_ctx`] to pick the focused-row colours.
 pub(crate) fn field_is_focused(form: &Form, field: &FormField) -> bool {
     form.has_focus
         && form
@@ -247,14 +247,6 @@ pub(crate) fn tui_form_layout_with_label_width(
             }
             FieldKind::TextArea { visible_rows, .. } => {
                 FormFieldMeasure::new(*visible_rows as f32 + extra_row)
-            }
-            // A focused `Dropdown` grows to fit its open option list (one
-            // row per option) below the compact row; unfocused, it's the
-            // same single row as every other field.
-            FieldKind::Dropdown { options, .. }
-                if field_is_focused(form, field) && !options.is_empty() =>
-            {
-                FormFieldMeasure::new(options.len() as f32 + 1.0 + extra_row)
             }
             FieldKind::Toolbar(toolbar) => {
                 use crate::primitives::toolbar::cell_layout::tui_item_width;

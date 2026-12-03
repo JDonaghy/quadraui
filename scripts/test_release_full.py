@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_full  # noqa: E402
@@ -482,6 +484,190 @@ class MainDevelopDivergenceGuardTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     release_full.check_main_develop_divergence()
             self.assertNotIn("git merge -s ours", buf.getvalue())
+
+
+class PreflightChangelogFragmentTests(unittest.TestCase):
+    """`preflight` counts `changelog.d/` fragments as releasable entries,
+    the same condition `release.py prepare` refuses on."""
+
+    def setUp(self):
+        self._orig = (
+            release_full.REPO_DIR,
+            release_full.tag_exists_on_remote,
+            release_full.check_main_develop_divergence,
+        )
+        release_full.tag_exists_on_remote = lambda tag: False
+        release_full.check_main_develop_divergence = lambda: None
+
+    def tearDown(self):
+        (
+            release_full.REPO_DIR,
+            release_full.tag_exists_on_remote,
+            release_full.check_main_develop_divergence,
+        ) = self._orig
+
+    def _empty_unreleased(self, repo: FullReleaseFixtureRepo) -> None:
+        (repo.clone / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n- old\n"
+        )
+        (repo.clone / "changelog.d").mkdir(exist_ok=True)
+        (repo.clone / "changelog.d" / "README.md").write_text("# fragments\n")
+
+    def _preflight(self, repo: FullReleaseFixtureRepo) -> None:
+        run_git(["add", "-A"], repo.clone)
+        run_git(["commit", "-q", "--allow-empty", "-m", "fixture"], repo.clone)
+        release_full.REPO_DIR = repo.clone
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            release_full.preflight("0.2.0")
+
+    def test_passes_with_empty_unreleased_and_one_fragment(self):
+        with FullReleaseFixtureRepo() as repo:
+            self._empty_unreleased(repo)
+            (repo.clone / "changelog.d" / "3214.added.md").write_text(
+                "- a fragment entry\n"
+            )
+            self._preflight(repo)
+
+    def test_fails_when_unreleased_and_fragments_are_both_empty(self):
+        with FullReleaseFixtureRepo() as repo:
+            self._empty_unreleased(repo)
+            with self.assertRaises(SystemExit):
+                self._preflight(repo)
+
+    def test_passes_with_non_empty_unreleased_and_no_fragments(self):
+        with FullReleaseFixtureRepo() as repo:
+            self._preflight(repo)
+
+
+class FakeClock:
+    """Stands in for `time.time`/`time.sleep`: `sleep` advances `time`."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class CrateWaitTests(unittest.TestCase):
+    """`wait_for_crate` keeps waiting past its timeout while `release.yml`
+    for the promotion SHA is still queued or running."""
+
+    def _run(self, published_at: float, active_until: float,
+             release_sha: str | None = "abc1234567") -> tuple[bool, FakeClock]:
+        clock = FakeClock()
+        start = clock.now
+        with mock.patch.object(release_full.time, "time", clock.time), \
+                mock.patch.object(release_full.time, "sleep", clock.sleep), \
+                mock.patch.object(release_full, "crate_version_published",
+                                  lambda v: clock.now - start >= published_at), \
+                mock.patch.object(release_full, "release_workflow_active",
+                                  lambda sha: clock.now - start < active_until), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = release_full.wait_for_crate("0.2.0", timeout=60,
+                                             release_sha=release_sha)
+        return ok, clock
+
+    def test_does_not_time_out_while_release_workflow_is_active(self):
+        ok, _ = self._run(published_at=600, active_until=10_000)
+        self.assertTrue(ok)
+
+    def test_times_out_once_release_workflow_has_finished(self):
+        ok, clock = self._run(published_at=10_000, active_until=300)
+        self.assertFalse(ok)
+        self.assertLess(clock.now - 1000.0, 400)
+
+    def test_times_out_at_deadline_without_a_release_sha(self):
+        ok, _ = self._run(published_at=600, active_until=10_000, release_sha=None)
+        self.assertFalse(ok)
+
+    def test_release_workflow_active_reads_queued_and_in_progress_runs(self):
+        for status, expected in (("queued", True), ("in_progress", True),
+                                 ("completed", False)):
+            out = json.dumps([{"status": status, "databaseId": 1}])
+            with mock.patch.object(
+                release_full, "gh",
+                return_value=subprocess.CompletedProcess([], 0, out, ""),
+            ) as gh:
+                self.assertEqual(release_full.release_workflow_active("abc"), expected)
+            args = gh.call_args[0][0]
+            self.assertIn("release.yml", args)
+            self.assertIn("abc", args)
+
+
+class BindingTagRunTests(unittest.TestCase):
+    """Each binding tag's release workflow must actually start; if no run
+    shows up within the grace period, `ensure_tag_run` dispatches it."""
+
+    def _fake_gh(self, runs_for_ref: list):
+        calls: list[list[str]] = []
+
+        def gh(args, check=True):
+            calls.append(list(args))
+            if args[:2] == ["run", "list"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps(runs_for_ref), "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return gh, calls
+
+    def _ensure(self, runs_for_ref: list) -> list[list[str]]:
+        gh, calls = self._fake_gh(runs_for_ref)
+        clock = FakeClock()
+        with mock.patch.object(release_full, "gh", gh), \
+                mock.patch.object(release_full.time, "time", clock.time), \
+                mock.patch.object(release_full.time, "sleep", clock.sleep), \
+                contextlib.redirect_stdout(io.StringIO()):
+            release_full.ensure_tag_run("py-v0.2.0", "quadraui-py-release.yml",
+                                        grace=120)
+        return calls
+
+    def test_falls_back_to_workflow_dispatch_when_no_run_started(self):
+        calls = self._ensure([])
+        self.assertIn(
+            ["workflow", "run", "quadraui-py-release.yml", "--ref", "py-v0.2.0"],
+            calls,
+        )
+        list_calls = [c for c in calls if c[:2] == ["run", "list"]]
+        self.assertGreater(len(list_calls), 1)
+        self.assertIn("py-v0.2.0", list_calls[0])
+
+    def test_no_dispatch_when_tag_push_started_a_run(self):
+        calls = self._ensure([{"databaseId": 7}])
+        self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_push_binding_tags_pushes_each_tag_separately(self):
+        pushes: list[list[str]] = []
+        ensured: list[tuple[str, str]] = []
+
+        def git(args, check=True):
+            if args[0] == "push":
+                pushes.append(list(args))
+            # `rev-parse --verify` misses, so the tag gets created.
+            rc = 1 if args[0] == "rev-parse" else 0
+            return subprocess.CompletedProcess(args, rc, "", "")
+
+        with mock.patch.object(release_full, "binding_release_tags", lambda: [
+                    ("py-v0.2.0", "quadraui-py-release.yml"),
+                    ("node-v0.2.0", "quadraui-node-release.yml")]), \
+                mock.patch.object(release_full, "tag_exists_on_remote", lambda t: False), \
+                mock.patch.object(release_full, "git", git), \
+                mock.patch.object(release_full, "ensure_tag_run",
+                                  lambda tag, wf: ensured.append((tag, wf))), \
+                mock.patch.object(release_full, "AUTO_YES", True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            release_full.push_binding_tags()
+
+        self.assertEqual(pushes, [
+            ["push", "origin", "refs/tags/py-v0.2.0"],
+            ["push", "origin", "refs/tags/node-v0.2.0"],
+        ])
+        self.assertEqual(ensured, [
+            ("py-v0.2.0", "quadraui-py-release.yml"),
+            ("node-v0.2.0", "quadraui-node-release.yml"),
+        ])
 
 
 class CheckTimeoutTests(unittest.TestCase):

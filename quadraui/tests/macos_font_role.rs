@@ -11,17 +11,23 @@
 //! what the editor font is set to.
 //!
 //! It also covers the opposite direction for every
-//! `EditorClassPrimitive` with a macOS call site: `TextDisplay`,
-//! `Terminal` and `DiffView` each paint through `EditorSurface`, the
-//! dedicated adapter that opts them back into `current_font` — so
-//! `draw_text_display_paints_in_editor_font`,
+//! `EditorClassPrimitive` with a macOS call site: `Terminal` and
+//! `DiffView` always paint through `EditorSurface`, the dedicated
+//! adapter that opts them back into `current_font` — so
 //! `terminal_paints_in_editor_font` and
 //! `draw_diff_view_paints_in_editor_font` run the same paired-run probe
 //! with the assertion flipped, proving each call site tracks the
 //! *editor* font's size regardless of what chrome is set to. Each is
-//! wired independently (three separate `EditorSurface` constructions in
+//! wired independently (separate `EditorSurface` constructions in
 //! `macos::backend`), so each gets its own scenario rather than relying
 //! on one to stand in for the adapter as a whole.
+//!
+//! `TextDisplay` is the one exception: its `EditorSurface` opt-in is
+//! conditional on the host wrapping it in `WithFontRole::monospace`, so it gets
+//! *two* scenarios instead of one —
+//! `draw_text_display_paints_in_chrome_font_by_default` (the common
+//! case: a plain display is prose) alongside
+//! `draw_text_display_paints_in_editor_font_when_monospace` (the opt-in).
 //!
 //! `Terminal`'s probe looks for a one-character needle, not [`LABEL`]:
 //! `primitives::terminal::paint` emits one text run per grid cell, so
@@ -50,9 +56,10 @@
 //!
 //! Scoped to macOS only, matching `src/macos/backend.rs`'s own scope. A
 //! primitive is intentionally absent from this file if it is
-//! editor-class (paints in `current_font` on purpose —
-//! `crate::font_role::EditorClassPrimitive::ALL`) or if it is already
-//! covered by `ChromePrimitive`'s direct-call-site convention, proven by
+//! unconditionally editor-class (paints in `current_font` on purpose —
+//! `crate::font_role::EditorClassPrimitive::ALL`, minus `TextDisplay`'s
+//! conditional case above) or if it is already covered by
+//! `ChromePrimitive`'s direct-call-site convention, proven by
 //! `font_role`'s own `every_chrome_primitive_is_chrome` unit test rather
 //! than a painted scenario.
 //!
@@ -226,9 +233,36 @@ where
     );
 }
 
+/// A plain `TextDisplay` (not wrapped in `WithFontRole`) paints in the
+/// chrome font — most of what a display streams (a warning, a status
+/// line) is prose, not code.
 #[test]
-fn draw_text_display_paints_in_editor_font() {
-    assert_paints_in_editor_font("draw_text_display", |b, area| {
+fn draw_text_display_paints_in_chrome_font_by_default() {
+    assert_paints_in_chrome_font("draw_text_display (default)", |b, area| {
+        let td = TextDisplay {
+            id: id("text-display-chrome"),
+            lines: vec![TextDisplayLine {
+                spans: vec![StyledSpan::plain(LABEL)],
+                decoration: Decoration::Normal,
+                timestamp: None,
+            }],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: true,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        b.draw_dyn(area, &td, &());
+    });
+}
+
+/// `WithFontRole::monospace` opts a `TextDisplay` into the editor font, for
+/// content that is genuinely code or a fixed-width grid.
+#[test]
+fn draw_text_display_paints_in_editor_font_when_monospace() {
+    assert_paints_in_editor_font("draw_text_display (monospace)", |b, area| {
         let td = TextDisplay {
             id: id("text-display"),
             lines: vec![TextDisplayLine {
@@ -244,7 +278,7 @@ fn draw_text_display_paints_in_editor_font() {
             title: None,
             show_scrollbar: false,
         };
-        b.draw_dyn(area, &td, &());
+        b.draw_dyn(area, &quadraui::WithFontRole::monospace(td), &());
     });
 }
 

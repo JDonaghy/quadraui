@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         DataRow as DataRowDescriptor,
         FormSpacing,
         Icon,
+        IconGridItem as IconGridItemDescriptor,
         ImageFit,
         ItemsWindow,
         LabelAlign,
@@ -71,6 +72,7 @@ __all__ = [
     "Table",
     "TreeTable",
     "List",
+    "IconGrid",
     "StatusBar",
     "TextDisplay",
     "Text",
@@ -1146,6 +1148,57 @@ def List(
         on_click=on_click,
     )
     return _sized(Node("list", id, callbacks, {}, build), size, min, max)
+
+
+def IconGrid(
+    items: list["IconGridItemDescriptor"],
+    *,
+    id: Optional[str] = None,
+    selected: Optional[int] = None,
+    tile_size: Optional[_Tuple[float, float]] = None,
+    has_focus: bool = False,
+    on_select: Optional[Callable[[int], None]] = None,
+    on_activate: Optional[Callable[[int], None]] = None,
+    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """An `IconGrid` -- a 2D grid of icon-and-label tiles (a folder's icon
+    view, a palette of swatches). `on_select` fires on `SelectionChanged`
+    (arrow keys moving the 2D cursor, or a click); `on_activate` on
+    `ItemActivated` (Enter, or a mouse double-click) -- the same
+    "open this tile" pairing `List`'s own `on_activate` documents.
+    `on_context_menu(idx, position)` fires on a right-click or the Menu
+    key / Shift+F10 on the selected tile (`ContextMenuRequested`).
+
+    `selected` is the tile index to render as selected (defaults to `0`,
+    the same as the underlying `IconGrid` field it fills) -- the same
+    uncontrolled-unless-pinned shape `List`'s own `selected` follows: while
+    it stays `0` the host owns and advances the cursor on its own (clicks,
+    arrow keys), and once a non-zero `selected` is sent it latches as
+    controlled for this widget id and does not go back. `tile_size` is an
+    optional `(width, height)` hint, in the layout caller's native units
+    (cells on TUI, pixels on GUI); omitted, the widget picks its own
+    default. `KeyPressed` falls through to `on_event`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "items": items,
+            "selected_idx": selected if selected is not None else 0,
+            "has_focus": has_focus,
+        }
+        if tile_size is not None:
+            payload["tile_size"] = list(tile_size)
+        return {"id": node_id, "icon_grid": payload}
+
+    callbacks = _callbacks(
+        on_select=on_select,
+        on_activate=on_activate,
+        on_context_menu=on_context_menu,
+    )
+    return _sized(Node("icon_grid", id, callbacks, {}, build), size, min, max)
 
 
 def StatusBar(

@@ -239,7 +239,9 @@ impl AppLogic for KubeApp {
         let list = build_list(&self.state, &self.theme);
         backend.draw_dyn(list_rect, &list, &());
 
-        let yaml = build_yaml_view(&self.state, &self.theme);
+        // The pane renders a YAML manifest, not prose: it paints in the
+        // fixed-width editor font so columns and indentation line up.
+        let yaml = quadraui::WithFontRole::monospace(build_yaml_view(&self.state, &self.theme));
         backend.set_theme(Self::yaml_pane_theme(&self.theme));
         backend.draw_dyn(yaml_rect, &yaml, &());
         backend.set_theme(self.theme);

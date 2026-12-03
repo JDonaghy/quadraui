@@ -187,7 +187,7 @@ how to build from a clone to follow unreleased work.
   current backend can do. Where a terminal cannot do something (a tray
   icon, a native dialog) the backend degrades and says so, rather than
   silently doing nothing.
-- **Heavily tested.** Around 8,700 tests, including headless
+- **Heavily tested.** Around 8,800 tests, including headless
   paint-then-click round trips on all four backends, an end-to-end
   `TuiDriver` that drives real example apps through the event loop, and
   benchmarks for 100k-row tables and trees and a 4k-line editor.
@@ -215,7 +215,7 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.14.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`0.15.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
 `@quadraui/node` on npm at the same minor version. The docs site tracks
 `develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
@@ -261,7 +261,7 @@ tracker.
 
 ```toml
 [dependencies]
-quadraui = { version = "0.14", features = ["tui", "gtk"] }
+quadraui = { version = "0.15", features = ["tui", "gtk"] }
 ```
 
 **Python and Node.js** — `pip install quadraui` and

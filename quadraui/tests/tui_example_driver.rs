@@ -6406,36 +6406,75 @@ fn form_combo_box_q_quits_only_when_the_dropdown_is_closed() {
 
 // ─── FormDropdownApp: FieldKind::Dropdown hosted in a ScrolledForm ──────────
 //
-// Unlike `FieldKind::ComboBox`, a `Dropdown`'s popup is drawn by the TUI
-// backend itself (`draw_form`) the instant the field is focused — there's
-// no app-owned overlay-draw call, and no open/close toggle: `focused` is
-// the only visibility signal, and `Up`/`Down` live-commit `selected_idx`
-// via `FormEvent::DropdownChanged` on every keystroke (see
+// A `Dropdown`'s option list is the form's own floating popup, queued by
+// `ScrolledForm` and painted above the frame — the app never draws it.
+// Focus alone leaves it closed; Enter (or a field press) latches it open,
+// and `Up`/`Down` live-commit `selected_idx` via
+// `FormEvent::DropdownChanged` on every keystroke, open or not (see
 // `primitives::form::contract`'s "Dropdown fields" doc section).
 
 #[test]
-fn form_dropdown_shows_the_popup_for_the_initially_focused_field() {
-    let driver = TuiDriver::new(FormDropdownApp::new(), 60, 14);
+fn form_dropdown_is_closed_on_focus_and_enter_opens_every_option() {
+    let mut driver = TuiDriver::new(FormDropdownApp::new(), 60, 14);
     let screen = driver.screen();
-    for needle in ["One Dark", "Solarized Light", "Gruvbox"] {
+    assert!(
+        screen.contains("One Dark"),
+        "the focused field paints its selected option:\n{screen}"
+    );
+    for needle in ["Solarized Light", "Gruvbox"] {
         assert!(
-            screen.contains(needle),
-            "the dropdown field starts focused, so its popup listing every \
-             option should already be painted:\n{screen}"
+            !screen.contains(needle),
+            "focus alone must leave the option list closed:\n{screen}"
         );
     }
     assert!(
         screen.contains("theme=One Dark"),
         "the status bar should echo the initially-selected option:\n{screen}"
     );
+
+    driver.press_named(quadraui::NamedKey::Enter);
+    let screen = driver.screen();
+    for needle in ["Solarized Light", "Gruvbox"] {
+        assert!(
+            screen.contains(needle),
+            "Enter on the focused dropdown should open its popup listing \
+             every option:\n{screen}"
+        );
+    }
+    assert!(
+        screen.contains("theme=One Dark"),
+        "opening the list must not change the selection:\n{screen}"
+    );
+    assert!(!driver.exited());
+}
+
+#[test]
+fn form_dropdown_click_on_the_field_opens_the_option_list() {
+    let mut driver = TuiDriver::new(FormDropdownApp::new(), 60, 14);
+    let field = driver
+        .find_bounds("One Dark")
+        .expect("the dropdown field paints its selected option");
+    driver.click(field.x, field.y);
+    let screen = driver.screen();
+    for needle in ["Solarized Light", "Gruvbox"] {
+        assert!(
+            screen.contains(needle),
+            "a press on the dropdown field should open its popup:\n{screen}"
+        );
+    }
+    assert!(
+        screen.contains("theme=One Dark"),
+        "the press that opens the list must not change the selection:\n{screen}"
+    );
 }
 
 #[test]
 fn form_dropdown_down_arrow_live_commits_the_next_option() {
     let mut driver = TuiDriver::new(FormDropdownApp::new(), 60, 14);
+    driver.press_named(quadraui::NamedKey::Enter);
     let solarized_pos = driver
         .find_bounds("Solarized Light")
-        .expect("Solarized Light row painted");
+        .expect("Solarized Light row painted in the open popup");
     let baseline_solarized = driver
         .style_at(solarized_pos.x as u16, solarized_pos.y as u16)
         .expect("Solarized Light row has a style");
@@ -6445,7 +6484,7 @@ fn form_dropdown_down_arrow_live_commits_the_next_option() {
     assert!(
         screen.contains("theme=Solarized Light"),
         "Down should immediately commit the next option — no separate \
-         open/close step — and the status bar should reflect it:\n{screen}"
+         confirm step — and the status bar should reflect it:\n{screen}"
     );
 
     let solarized_pos = driver

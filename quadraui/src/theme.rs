@@ -12,6 +12,13 @@
 //! This is the **first** field set — driven by the StatusBar pilot.
 //! Future migrations (TabBar, ListView, TreeView, …) will
 //! extend the struct.
+//!
+//! `Theme` carries colours only, never fonts: which font a widget paints
+//! in is [`crate::Primitive::font_role`]'s job (policy in
+//! [`crate::font_role`]), and which family a role resolves to is
+//! [`crate::Backend::set_ui_font`]/[`crate::Backend::set_editor_font`]'s.
+//! Neither belongs on this struct — a font is backend/session state, not
+//! a themeable colour token.
 
 use crate::types::Color;
 use serde::{Deserialize, Serialize};

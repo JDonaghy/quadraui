@@ -13,7 +13,8 @@ Usage:
 
 Phases:
 
-  1. Preflight  — repo clean, on develop, version valid, changelog non-empty
+  1. Preflight  — repo clean, on develop, version valid, and [Unreleased]
+                   or changelog.d/ fragments non-empty
   2. Prepare    — `release.py prepare` (branch, bump, changelog, commit).
                    Passes `--with-py` by default, so `quadraui-py` bumps in
                    lockstep and `release_decide.py check-binding-versions`
@@ -21,7 +22,10 @@ Phases:
                    crate-only release out.
   3. Bump PR    — push branch, create PR to develop, wait for merge
   4. Promote    — develop → main PR (merge commit), wait for merge
-  5. Publish    — wait for CI to publish to crates.io + push the tag
+  5. Publish    — wait for CI to publish to crates.io (extended while
+                   release.yml for the promotion merge is still running),
+                   then push each binding tag (py-v / node-v) separately
+                   and dispatch its release workflow if the push didn't
 """
 from __future__ import annotations
 
@@ -279,23 +283,161 @@ def check_main_develop_divergence() -> None:
     )
 
 
-def wait_for_crate(version: str, timeout: int = 600) -> bool:
+def crate_version_published(version: str) -> bool:
+    """True when crates.io lists `quadraui` at `version`; False on any
+    network or parse error."""
     import urllib.request
     url = "https://crates.io/api/v1/crates/quadraui/versions"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "quadraui-release/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read())
-                versions = [v["num"] for v in data.get("versions", [])]
-                if version in versions:
-                    return True
-        except Exception:
-            pass
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "quadraui-release/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+            versions = [v["num"] for v in data.get("versions", [])]
+            return version in versions
+    except Exception:
+        return False
+
+
+# `gh run list` statuses for a workflow run that has not finished yet.
+ACTIVE_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "pending", "requested"}
+)
+
+# Hard ceiling (seconds) on how far `wait_for_crate` extends its own timeout
+# while `release.yml` is still queued or running, so a stuck run can't hold
+# the script forever.
+CRATE_WAIT_MAX_EXTENSION = 3 * 3600
+
+
+def release_workflow_active(sha: str) -> bool:
+    """True when `release.yml` has a queued or in-progress run for `sha`."""
+    r = gh(["run", "list", "--workflow", "release.yml", "--commit", sha,
+            "--json", "status,databaseId"], check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        return False
+    try:
+        runs = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return False
+    return any(str(run.get("status", "")).lower() in ACTIVE_RUN_STATUSES
+               for run in runs)
+
+
+def remote_main_sha() -> str | None:
+    """The SHA `origin/main` points at — after `promote`, the promotion
+    merge commit `release.yml` runs on."""
+    r = git(["ls-remote", "origin", "refs/heads/main"], check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return r.stdout.split()[0]
+
+
+def wait_for_crate(version: str, timeout: int = 600,
+                   release_sha: str | None = None) -> bool:
+    """Poll crates.io until `quadraui` `version` appears.
+
+    With `release_sha` (the promotion merge commit), the `timeout` deadline
+    is not final while `release.yml` for that SHA is still queued or in
+    progress: the wait keeps going until the run finishes, up to
+    `CRATE_WAIT_MAX_EXTENSION` seconds past the deadline.
+    """
+    start = time.time()
+    deadline = start + timeout
+    hard_deadline = deadline + CRATE_WAIT_MAX_EXTENSION
+    while True:
+        if crate_version_published(version):
+            return True
+        now = time.time()
+        if now >= deadline:
+            if (release_sha is None or now >= hard_deadline
+                    or not release_workflow_active(release_sha)):
+                return False
+            print(f"    release.yml for {release_sha[:10]} still running — "
+                  "extending the crates.io wait", flush=True)
         print(f"    waiting for quadraui {version} on crates.io...", flush=True)
         time.sleep(15)
-    return False
+
+
+# Seconds to wait for a pushed binding tag to start its release workflow
+# before falling back to `workflow_dispatch`.
+TAG_RUN_GRACE = 120
+
+
+def binding_release_tags() -> list[tuple[str, str]]:
+    """`(tag, workflow file)` for every binding package present in the
+    checkout: `py-v<quadraui-py version>` → `quadraui-py-release.yml` and
+    `node-v<quadraui-node version>` → `quadraui-node-release.yml`."""
+    from release import read_package_json_version, read_version_line
+    tags: list[tuple[str, str]] = []
+    pyproject = REPO_DIR / "quadraui-py" / "pyproject.toml"
+    if pyproject.exists():
+        py_version = read_version_line(pyproject.read_text(encoding="utf-8"),
+                                       label="quadraui-py/pyproject.toml")
+        tags.append((f"py-v{py_version}", "quadraui-py-release.yml"))
+    package_json = REPO_DIR / "quadraui-node" / "package.json"
+    if package_json.exists():
+        node_version = read_package_json_version(
+            package_json.read_text(encoding="utf-8"),
+            label="quadraui-node/package.json")
+        tags.append((f"node-v{node_version}", "quadraui-node-release.yml"))
+    return tags
+
+
+def workflow_has_run_for_ref(workflow: str, ref: str) -> bool:
+    """True when `workflow` has any run whose head ref is `ref`."""
+    r = gh(["run", "list", "--workflow", workflow, "--branch", ref,
+            "--json", "databaseId"], check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        return False
+    try:
+        return bool(json.loads(r.stdout))
+    except json.JSONDecodeError:
+        return False
+
+
+def ensure_tag_run(tag: str, workflow: str, grace: int | None = None) -> None:
+    """Confirm `workflow` started a run for `tag`; if none appears within
+    `grace` seconds, start one with `workflow_dispatch` on the tag."""
+    if grace is None:
+        grace = TAG_RUN_GRACE
+    deadline = time.time() + grace
+    while True:
+        if workflow_has_run_for_ref(workflow, tag):
+            info(f"{workflow} running for {tag}")
+            return
+        if time.time() >= deadline:
+            break
+        time.sleep(10)
+    warn(f"no {workflow} run for {tag} after {grace}s — dispatching it")
+    r = gh(["workflow", "run", workflow, "--ref", tag], check=False)
+    if r.returncode != 0:
+        fail(f"workflow_dispatch of {workflow} on {tag} failed: "
+             f"{r.stderr.strip()}\n  Run manually: "
+             f"gh workflow run {workflow} --ref {tag}")
+    info(f"dispatched {workflow} on {tag}")
+
+
+def push_binding_tags() -> None:
+    """Tag `origin/main` for each binding package and push each tag on its
+    own, then make sure its release workflow actually started. One `git
+    push` carrying several tags can leave a tag-triggered workflow
+    unfired, so every tag gets a separate push and its own run check."""
+    tags = binding_release_tags()
+    if not tags:
+        return
+    git(["fetch", "origin", "main"])
+    for tag, workflow in tags:
+        if tag_exists_on_remote(tag):
+            info(f"{tag} already on remote")
+        else:
+            if not confirm(f"Tag origin/main as {tag} and push it?"):
+                fail("aborted")
+            if git(["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+                   check=False).returncode != 0:
+                git(["tag", tag, "origin/main"])
+            git(["push", "origin", f"refs/tags/{tag}"])
+            info(f"pushed {tag}")
+        ensure_tag_run(tag, workflow)
 
 
 def pr_for_branch(base: str, head: str) -> dict | None:
@@ -436,16 +578,17 @@ def preflight(version: str) -> None:
     if f"## [{version}]" in text:
         info(f"CHANGELOG already has [{version}] section")
     else:
-        from release import UNRELEASED_HEADER_RE
-        m = UNRELEASED_HEADER_RE.search(text)
-        if not m:
+        from release import ReleaseError, has_unreleased_entries
+        try:
+            releasable = has_unreleased_entries(text, REPO_DIR)
+        except ReleaseError:
             fail("CHANGELOG.md has no [Unreleased] header")
-        rest = text[m.end():]
-        nxt = re.search(r"(?m)^## \[", rest)
-        body = (rest[:nxt.start()] if nxt else rest).strip()
-        if not body:
-            fail("CHANGELOG.md [Unreleased] section is empty — nothing to release")
-        info("CHANGELOG has unreleased entries")
+        if not releasable:
+            fail(
+                "CHANGELOG.md [Unreleased] section is empty and changelog.d/ "
+                "has no fragments — nothing to release"
+            )
+        info("CHANGELOG [Unreleased] or changelog.d/ has unreleased entries")
 
     if tag_exists_on_remote(f"v{version}"):
         fail(f"v{version} tag already exists on remote — already released?")
@@ -659,15 +802,16 @@ def publish(version: str) -> None:
 
     if wait_for_crate(version, timeout=10):
         info(f"quadraui {version} already on crates.io")
-        return
-
-    print(f"  Waiting for CI to publish quadraui {version}...")
-    print(f"  (release.yml triggers on main push, then cargo publish)\n")
-
-    if wait_for_crate(version, timeout=900):
-        info(f"quadraui {version} is live on crates.io")
     else:
-        fail(f"timed out waiting for quadraui {version} — check the release workflow")
+        print(f"  Waiting for CI to publish quadraui {version}...")
+        print("  (release.yml triggers on main push, then cargo publish)\n")
+
+        if wait_for_crate(version, timeout=900, release_sha=remote_main_sha()):
+            info(f"quadraui {version} is live on crates.io")
+        else:
+            fail(f"timed out waiting for quadraui {version} — check the release workflow")
+
+    push_binding_tags()
 
 
 # ── Main ────────────────────────────────────────────────────────────

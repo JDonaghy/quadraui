@@ -29,6 +29,14 @@
 //! newly-appended lines (the primitive is append-only — `append_line` /
 //! `clear` / cap-eviction are the only mutations) and repaint just the
 //! affected rows.
+//!
+//! **Font**: paints in the host UI font ([`crate::FontRole::Chrome`]) by
+//! default, matching the rest of a native window's chrome — most of
+//! what streams through a display (warnings, status prose, a
+//! placeholder) is not code. Wrap a display whose content genuinely
+//! needs a fixed-width grid (a diff, column-aligned output) in
+//! [`crate::WithFontRole::monospace`]; see [`crate::font_role`]'s module
+//! doc for the policy this follows.
 
 use crate::event::Rect;
 use crate::types::{Decoration, Modifiers, StyledSpan, StyledText, WidgetId};
@@ -1685,12 +1693,15 @@ impl crate::primitive::Primitive for TextDisplay {
         crate::frame::OwnedContent::TextDisplay(self.clone())
     }
 
-    /// A text display shows the user's own content (a log, a console
-    /// buffer), so it is one of [`crate::EditorClassPrimitive::ALL`] and
-    /// measures/paints in the editor font rather than the trait's
-    /// chrome-by-default.
+    /// A display shows prose by default — a log tail's lines are ordinary
+    /// text, not code — so it paints in [`crate::FontRole::Chrome`] (the
+    /// host UI font). Genuinely fixed-width content (a diff, an aligned
+    /// column dump) opts into [`crate::FontRole::Editor`] by wrapping the
+    /// display in [`crate::WithFontRole::monospace`]. See
+    /// [`crate::font_role`]'s module doc for the chrome-by-default rule
+    /// this follows.
     fn font_role(&self) -> crate::FontRole {
-        crate::FontRole::Editor
+        crate::FontRole::Chrome
     }
 
     /// One row per buffer line (unwrapped) plus a title row when one is
@@ -1703,7 +1714,7 @@ impl crate::primitive::Primitive for TextDisplay {
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
         let _ = avail;
-        let row_h = ctx.line_height.max(1.0);
+        let row_h = ctx.text_line_height(self.font_role()).max(1.0);
         let rows = self.row_count() as f32 + f32::from(u8::from(self.title.is_some()));
         let width = self.natural_cols() as f32 * ctx.char_width;
         crate::NaturalSize::new(Some(width), Some(rows * row_h))
@@ -1712,11 +1723,12 @@ impl crate::primitive::Primitive for TextDisplay {
     /// `rect` is the display's own area, title row included. On a cell
     /// grid the layout comes from [`cell_layout`]; on a pixel surface
     /// from [`pixel_layout`] with the backend's own character advance and
-    /// — because this is an editor-class primitive — the *editor* row
-    /// pitch ([`crate::primitive::LayoutCtx::editor_line_height`]), the
-    /// same one the editor-font surface this paints through reports. Row
-    /// hit-testing and the painted rows therefore stay on one grid even
-    /// when the chrome and editor fonts have different heights.
+    /// the row pitch of whichever font [`Self::font_role`] paints this
+    /// instance in ([`crate::primitive::LayoutCtx::text_line_height`]) —
+    /// the same one the font-role-aware surface this paints through
+    /// reports. Row hit-testing and the painted rows therefore stay on
+    /// one grid even when the chrome and editor fonts have different
+    /// heights.
     ///
     /// The display resolves through its own state first ([`Self::live`]),
     /// and a windowed one ([`TextDisplay::items_window`]) lays out only the
@@ -1728,11 +1740,12 @@ impl crate::primitive::Primitive for TextDisplay {
                 .map(|s| s.scroll.get(&self.scroll_offset))
         });
         let live = self.live_at(scroll);
+        let row_pitch = ctx.text_line_height(self.font_role());
         let base = |td: &TextDisplay| match ctx.units() {
             crate::primitive::Units::Cells => {
                 cell_layout(td, crate::primitive::cell_grid_rect(rect))
             }
-            _ => pixel_layout(td, rect, ctx.editor_line_height(), ctx.char_width),
+            _ => pixel_layout(td, rect, row_pitch, ctx.char_width),
         };
         let Some(window) = live.items_window else {
             return base(&live);
@@ -1740,7 +1753,7 @@ impl crate::primitive::Primitive for TextDisplay {
         use crate::behaviour::row_window;
         let (row_h, min_thumb) = match ctx.units() {
             crate::primitive::Units::Cells => (1.0, 1.0),
-            _ => (ctx.editor_line_height().max(1.0), PIXEL_MIN_THUMB),
+            _ => (row_pitch.max(1.0), PIXEL_MIN_THUMB),
         };
         let body_h = body_rect(&live, rect, row_h).height;
         let band_rows = row_window::band_rows_for(body_h, row_h);

@@ -85,6 +85,24 @@ pub const MAX_DROPDOWN_ROWS: usize = 8;
 /// The key of the box's one popup, its dropdown list.
 const DROPDOWN: PopupKey = PopupKey(0);
 
+/// The `size` a dropdown-style popup asks for: as wide as `field` (the
+/// anchor rect, in the owner's local space), as tall as `row_count`
+/// rows (capped at `max_rows`) at `row_height`. [`crate::popup::Popup::resolve`]
+/// flips the result above `field` and clamps it into the viewport when
+/// there's no room below — this only computes the size, never the flip.
+///
+/// Shared by [`ComboBox::popups`], [`crate::Select::popups`] and a
+/// `Form` dropdown row's own popup, so none of them computes this cap-
+/// then-multiply arithmetic on its own.
+pub(crate) fn dropdown_popup_size(
+    field_width: f32,
+    row_count: usize,
+    max_rows: usize,
+    row_height: f32,
+) -> Size {
+    Size::new(field_width, row_count.min(max_rows) as f32 * row_height)
+}
+
 /// Declarative description of an editable combo box: free text plus a
 /// filtered dropdown of fixed options.
 ///
@@ -621,7 +639,12 @@ impl Interactive for ComboBox {
             return Vec::new();
         }
         let field = layout.local_field();
-        let size = Size::new(field.width, layout.dropdown_rows as f32 * layout.row_height);
+        let size = dropdown_popup_size(
+            field.width,
+            layout.dropdown_rows,
+            MAX_DROPDOWN_ROWS,
+            layout.row_height,
+        );
         vec![Popup::new(DROPDOWN, field, size, self.dropdown())]
     }
 }

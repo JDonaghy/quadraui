@@ -16,6 +16,11 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-03
+### Added
+
+- `IconGrid(items, options)`, with `onSelect`, `onActivate` and `onContextMenu(idx, position)` options -- the app-layer node over `IconGrid` (#3202).
+
 ## [0.14.0] - 2026-12-02
 ### Added
 

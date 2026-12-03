@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.14.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.15.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -719,7 +719,7 @@ pub use primitives::icon_grid::{
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
-pub use primitives::icon_grid::IconGridPrimitiveLayout;
+pub use primitives::icon_grid::{IconGridPrimitiveLayout, IconGridState};
 pub use primitives::image::{Image, ImageFit, ImageHit, ImageLayout, ImageSource};
 pub use primitives::list::{
     ListItem, ListItemMeasure, ListPaintState, ListView, ListViewEvent, ListViewHit,
@@ -937,7 +937,7 @@ pub use cell_surface::{
     BorderSet, CellModifier, CellStyle as CellSurfaceStyle, CellSurface, CursorShape,
 };
 // The `Primitive` trait — see that module's doc.
-pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive};
+pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive, WithFontRole};
 // The behaviour half of the widget contract — see `interactive`'s module
 // doc. `non_interactive!` itself is exported at the crate root by
 // `#[macro_export]`, not re-exported here.
