@@ -586,6 +586,55 @@ test("standalone Select changes its value on a real click with zero app focus pl
   assert.equal(locateText(app, "below")[0], belowRowBefore, "the row below must not move on a plain click");
 });
 
+test("ComboBox opens its popup on a real click once the app applies its controlled state, and picking an option fires onCommit and closes it", () => {
+  // Unlike DropdownField/Select, ComboBox is a controlled component: the
+  // widget only reads `open`/`text`, so this view feeds them back from
+  // `onTextChange`/`onCommit` the way the builder's own doc requires. A
+  // `pushEvent` of a synthetic `FormEvent` wouldn't prove the builder's
+  // payload actually decodes and routes through a real click -- this
+  // drives the field with `clickText` instead. The initial text "ap"
+  // filters to "Apple"/"Apricot" (not "Banana") so the field itself has
+  // a unique lowercase string to click that never collides with a
+  // dropdown row's own capitalised label.
+  let text = "ap";
+  let open = false;
+  const commits: string[] = [];
+
+  const app = new App(40, 10, {
+    view: () =>
+      Column([
+        ComboBox(["Apple", "Apricot", "Banana"], text, {
+          id: "l:fruit",
+          open,
+          onTextChange: (value: string) => {
+            text = value;
+            open = true;
+          },
+          onCommit: (value: string) => {
+            text = value;
+            open = false;
+            commits.push(value);
+          },
+        }),
+        Text("below", { id: "t:below" }),
+      ]),
+  });
+  app.step();
+
+  const belowRowBefore = locateText(app, "below")[0];
+  assert.ok(!app.screenContains("Apricot"), "the closed list's other options are not painted yet");
+
+  clickText(app, "ap");
+  assert.equal(locateText(app, "below")[0], belowRowBefore, "the row below must not move once the popup opens");
+  assert.ok(app.screenContains("Apricot"), "applying ComboBoxTextChanged's open=true paints the filtered options over the content below");
+
+  clickText(app, "Apple");
+  assert.deepEqual(commits, ["Apple"]);
+  assert.equal(text, "Apple");
+  assert.equal(locateText(app, "below")[0], belowRowBefore, "the row below must still not have moved");
+  assert.ok(!app.screenContains("Apricot"), "picking an option closes the list again");
+});
+
 test("tabs closed dispatches onClose with the index", () => {
   const closed: unknown[] = [];
 

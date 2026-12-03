@@ -38,6 +38,7 @@ from quadraui.app import (
     Table,
     Tabs,
     Tab,
+    Text,
     TextArea,
     TextAreaField,
     TextDisplay,
@@ -561,6 +562,58 @@ def test_combo_box_leaf_fires_on_text_change_on_commit_and_on_cancel():
     assert text_changes == ["ap"]
     assert commits == ["Apricot"]
     assert cancels == [1]
+
+
+def test_combo_box_opens_on_a_real_click_once_the_app_applies_its_controlled_state_and_commit_closes_it():
+    """Unlike `DropdownField`/`Select`, `ComboBox` is a controlled
+    component: the widget only reads `open`/`text`, so this view feeds
+    them back from `on_text_change`/`on_commit` the way the builder's own
+    docstring requires. A `push_event` of a synthetic `FormEvent` (as
+    `test_combo_box_leaf_fires_on_text_change_on_commit_and_on_cancel`
+    above does) wouldn't prove the builder's payload actually decodes and
+    routes through a real click -- this drives the field with
+    `_click_text` instead. The initial text "ap" filters to
+    "Apple"/"Apricot" (not "Banana") so the field itself has a unique
+    lowercase string to click that never collides with a dropdown row's
+    own capitalised label."""
+    state = {"text": "ap", "open": False}
+    commits = []
+
+    def on_text_change(value):
+        state.update(text=value, open=True)
+
+    def on_commit(value):
+        state.update(text=value, open=False)
+        commits.append(value)
+
+    def view():
+        return Column(
+            ComboBox(
+                ["Apple", "Apricot", "Banana"],
+                state["text"],
+                id="t:fruit",
+                open=state["open"],
+                on_text_change=on_text_change,
+                on_commit=on_commit,
+            ),
+            Text("below", id="t:below"),
+        )
+
+    app = App(40, 10, view=view)
+    app.step()
+
+    below_row_before, _ = _locate_text(app, "below")
+    assert "Apricot" not in app.screen(), "the closed list's other options are not painted yet"
+
+    _click_text(app, "ap")
+    assert _locate_text(app, "below")[0] == below_row_before, "the row below must not move once the popup opens"
+    assert "Apricot" in app.screen(), "applying ComboBoxTextChanged's open=True paints the filtered options over the content below"
+
+    _click_text(app, "Apple")
+    assert commits == ["Apple"]
+    assert state["text"] == "Apple"
+    assert _locate_text(app, "below")[0] == below_row_before, "the row below must still not have moved"
+    assert "Apricot" not in app.screen(), "picking an option closes the list again"
 
 
 def test_password_field_on_change_and_on_submit_fire_separately():

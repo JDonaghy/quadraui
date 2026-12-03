@@ -1565,19 +1565,30 @@ export interface ComboBoxOptions extends LayoutOptions {
   id?: string;
   /** Last confirmed value, shown once the field loses its live edit. Defaults to `text`. */
   committed?: string;
-  /** Whether the filtered dropdown is currently shown. Widget-owned: a click, Enter/Escape
-   * and an outside dismiss all latch this themselves without an app round-trip, so this is
-   * only for an app that wants to force the list open or closed itself. */
+  /** Whether the filtered dropdown is currently shown. Controlled, not widget-owned: the
+   * widget only ever reads this field, so a click does nothing unless `onTextChange` (and
+   * `focused`, for a keyboard open) feeds it back as `true`; see the `ComboBox` doc below. */
   open?: boolean;
-  /** Cursor index into the *filtered* list Up/Down and a row pick move. */
+  /** Cursor index into the *filtered* list. The widget only reads this; `onHighlightChange`
+   * must feed Up/Down/a row hover back into it for the highlight to move. */
   highlighted?: number | null;
   disabled?: boolean;
+  /** Keyboard focus. The widget only reads this; `handle_key` ignores every key, including
+   * Enter/Escape/Up/Down, until the app sets it `true` (typically from `FocusChanged`). */
   focused?: boolean;
-  /** Fires on `FormEvent::ComboBoxTextChanged` -- every keystroke in the live edit buffer. */
+  /** Fires on `FormEvent::ComboBoxTextChanged` -- every keystroke in the live edit buffer,
+   * and also the field's own click-to-open affordance (the event carries the unchanged
+   * `text`). Apply contract: set `text` to the given value *and* `open = true`. */
   onTextChange?: (text: string) => void;
-  /** Fires on `FormEvent::ComboBoxCommitted` -- Enter, or picking a row in the open list. */
+  /** Fires on `FormEvent::ComboBoxHighlightChanged` -- Up/Down moving the dropdown cursor
+   * while open. Apply contract: set `highlighted` to the given index. Omitting this leaves
+   * the arrow keys doing nothing, since the widget never moves its own `highlighted`. */
+  onHighlightChange?: (index: number) => void;
+  /** Fires on `FormEvent::ComboBoxCommitted` -- Enter, or picking a row in the open list.
+   * Apply contract: set `committed` and `text` to the given value and `open = false`. */
   onCommit?: (value: string) => void;
-  /** Fires on `FormEvent::ComboBoxCancelled` -- Escape, or an outside click while editing. */
+  /** Fires on `FormEvent::ComboBoxCancelled` -- Escape, or an outside click while editing.
+   * Apply contract: reset `text` back to `committed` and set `open = false`. */
   onCancel?: () => void;
 }
 
@@ -1585,11 +1596,31 @@ export interface ComboBoxOptions extends LayoutOptions {
  * A `ComboBox` leaf: a free-text field backed by a fixed `choices` list,
  * with a type-ahead filtered dropdown anchored under it (the same floating
  * `Popup` {@link DropdownField}/{@link Select} use) -- a searchable picker,
- * unlike those two closed-choice dropdowns. The widget owns opening and
- * closing its own list; the app needs no focus plumbing to drive it.
+ * unlike those two closed-choice dropdowns.
+ *
+ * **Controlled, not widget-owned.** Unlike `DropdownField`/`Select`, the
+ * box never latches its own `open`/`highlighted`/`focused` -- those are
+ * plain descriptor fields it only reads, and every event it emits
+ * (`onTextChange`, `onHighlightChange`, `onCommit`, `onCancel`) exists to
+ * be applied back onto them on the next render, per each option's own
+ * apply contract above. Skip the round-trip (e.g. `ComboBox(choices, "",
+ * {onCommit})` with nothing else wired) and the field opens on a click
+ * but never shows a row, because nothing ever sets `open`/`text`; Up/Down
+ * does nothing, because nothing ever sets `highlighted` or `focused`.
  */
 export function ComboBox(choices: string[], text: string, options: ComboBoxOptions = {}): Node {
-  const { id = null, committed, open, highlighted, disabled, focused, onTextChange, onCommit, onCancel } = options;
+  const {
+    id = null,
+    committed,
+    open,
+    highlighted,
+    disabled,
+    focused,
+    onTextChange,
+    onHighlightChange,
+    onCommit,
+    onCancel,
+  } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, options: choices, text };
@@ -1603,6 +1634,7 @@ export function ComboBox(choices: string[], text: string, options: ComboBoxOptio
 
   const callbacks = callbacksFrom({
     on_text_change: onTextChange as AnyCallback | undefined,
+    on_highlight_change: onHighlightChange as AnyCallback | undefined,
     on_commit: onCommit as AnyCallback | undefined,
     on_cancel: onCancel as AnyCallback | undefined,
   });

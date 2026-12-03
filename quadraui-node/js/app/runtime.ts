@@ -364,9 +364,11 @@ const CONTAINER_EVENT_MAP: Record<
  * looking at. `ButtonClicked` is not here -- `_dispatchButtonClicked`
  * claims it first, with its own click-vs-activation split.
  *
- * `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor) has no
- * entry: `ComboBox` exposes no `onHighlightChange`, so that variant falls
- * through to `onEvent` like any other unmapped `FormEvent`.
+ * `ComboBox` is a controlled component (see its own doc in `nodes.ts`):
+ * every one of its four `FormEvent` variants, including
+ * `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor), maps
+ * to a callback here, and the app must apply each one back onto the
+ * descriptor for the box to do anything past the first keystroke.
  */
 const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unknown>) => unknown[]]> = {
   ToggleChanged: ["on_change", (p) => [p.value]],
@@ -375,6 +377,7 @@ const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unk
   SliderChanged: ["on_change", (p) => [p.value]],
   DropdownChanged: ["on_change", (p) => [p.selected_idx]],
   ComboBoxTextChanged: ["on_text_change", (p) => [p.value]],
+  ComboBoxHighlightChanged: ["on_highlight_change", (p) => [p.index]],
   ComboBoxCommitted: ["on_commit", (p) => [p.value]],
   ComboBoxCancelled: ["on_cancel", () => []],
 };

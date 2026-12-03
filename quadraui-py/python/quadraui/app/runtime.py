@@ -283,9 +283,12 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
 # value, so this lookup is correct for both shapes without needing to
 # know which one it's looking at.
 #
-# `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor) has no
-# entry: `ComboBox` exposes no `on_highlight_change`, so that variant
-# falls through to `on_event` like any other unmapped `FormEvent`.
+# `ComboBox` is a controlled component (see its own doc in `nodes.py`):
+# every one of its four `FormEvent` variants, including
+# `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor), maps to
+# a callback here, and the app must apply each one back onto the keyword
+# arguments it passed for the box to do anything past the first
+# keystroke.
 _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]] = {
     "ToggleChanged": ("on_change", lambda p: (p["value"],)),
     "TextInputChanged": ("on_change", lambda p: (p["value"],)),
@@ -293,6 +296,7 @@ _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any
     "SliderChanged": ("on_change", lambda p: (p["value"],)),
     "DropdownChanged": ("on_change", lambda p: (p["selected_idx"],)),
     "ComboBoxTextChanged": ("on_text_change", lambda p: (p["value"],)),
+    "ComboBoxHighlightChanged": ("on_highlight_change", lambda p: (p["index"],)),
     "ComboBoxCommitted": ("on_commit", lambda p: (p["value"],)),
     "ComboBoxCancelled": ("on_cancel", lambda _p: ()),
 }
