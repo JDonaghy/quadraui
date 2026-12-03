@@ -225,7 +225,6 @@ mod ms11_492_c0_paint_smoke {
                     has_focus: false,
                     title: None,
                     show_scrollbar: false,
-                    monospace: false,
                 };
                 let _ = b.draw_dyn(area, &td, &());
             },
