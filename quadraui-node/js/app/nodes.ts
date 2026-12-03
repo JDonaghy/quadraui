@@ -14,6 +14,7 @@
 // catches a typo before that.
 
 import type {
+  Accelerator,
   ButtonIconPosition,
   ButtonVariant,
   Cell as CellDescriptor,
@@ -21,6 +22,7 @@ import type {
   CellEditState,
   Color,
   Column as ColumnDescriptor,
+  ContextMenuItem as ContextMenuItemDescriptor,
   ControlWidth,
   CursorShape,
   DataRow as DataRowDescriptor,
@@ -37,6 +39,7 @@ import type {
   LabelPosition,
   LayoutScrollPayload,
   ListItem as ListItemDescriptor,
+  MenuDef as MenuDefDescriptor,
   Modifiers,
   MouseButton,
   PaddingValue,
@@ -439,6 +442,30 @@ const DEFAULT_TREE_STYLE: TreeStyle = {
   chevron_expanded: "▾",
   chevron_collapsed: "▸",
 };
+
+/**
+ * `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is open
+ * and where the highlight sits -- is visible state the host owns (see
+ * `quadraui::compose::AppMenu`'s own module doc); unlike every other
+ * controlled/uncontrolled split in this module, there's no tree position
+ * to hang that state on, since a `MenuBar` node's own `build` is a plain
+ * function called fresh on every render with no link back to the `App`
+ * driving it. `App._renderOnce` (`./runtime.ts`) binds this to its own
+ * per-bar-id store via {@link _setCurrentMenuViews} before calling `view`,
+ * and clears it again after, so `MenuBar`'s own `build` below can read the
+ * previous frame's view back without either module importing the other --
+ * this module never imports `./runtime.ts`, only the reverse.
+ */
+let currentMenuViews: Record<string, Record<string, unknown>> | null = null;
+
+/**
+ * @internal Not part of this package's public surface -- `./runtime.ts`'s
+ * own call, once per render, around `view()`. See {@link currentMenuViews}'s
+ * own doc.
+ */
+export function _setCurrentMenuViews(views: Record<string, Record<string, unknown>> | null): void {
+  currentMenuViews = views;
+}
 
 export interface TreeOptions extends LayoutOptions {
   id?: string;
@@ -1819,6 +1846,217 @@ export interface ToolbarOptions {
 export function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
   const resolvedId = options.id ?? `auto:toolbar:${toolbarAutoIds++}`;
   return { id: resolvedId, buttons };
+}
+
+// --- application menu bar ------------------------------------------------
+
+let menuAutoIds = 0;
+let menuItemAutoIds = 0;
+let acceleratorAutoIds = 0;
+
+/**
+ * `keyEquivalent` -> the wire `Accelerator` a rasteriser renders as the
+ * item's right-aligned shortcut hint (`render_accelerator`, `⌘S` on macOS,
+ * `Ctrl+S` elsewhere). A plain string (vim-style `<C-S-t>` or plus-style
+ * `"Ctrl+Shift+T"`, either parses -- see `quadraui::accelerator::
+ * KeyBinding::Literal`'s own doc) is the common case; an already-built
+ * `Accelerator` passes through unchanged, per this module's own doc on
+ * typing a payload parameter against the generated wire type directly.
+ *
+ * This `Accelerator` is only a rendering hint on the item -- it is not
+ * separately registered for global dispatch (`PlatformServices::
+ * registerGlobalShortcut`/`UiEvent::Accelerator`); an app wanting the same
+ * key to also work outside an open menu registers it as its own
+ * accelerator elsewhere.
+ */
+function keyEquivalentWire(value: string | Accelerator, ownerId: string | undefined): Accelerator {
+  if (typeof value !== "string") {
+    return value;
+  }
+  const id = ownerId !== undefined ? `${ownerId}:key_equivalent` : `auto:accel:${acceleratorAutoIds++}`;
+  return { id, binding: { Literal: value }, scope: "Global", label: null };
+}
+
+export interface MenuItemOptions {
+  id?: string;
+  keyEquivalent?: string | Accelerator;
+  enabled?: boolean;
+  checked?: boolean | null;
+  icon?: Icon;
+  detail?: string | StyledText;
+  submenu?: MenuItemSpec[];
+}
+
+/**
+ * One `MenuItem(...)`/`MenuSeparator()` result: a `ContextMenuItem`
+ * awaiting its wire shape, held in a `Menu(...)`'s own `items` or another
+ * `MenuItemSpec`'s own `submenu`. Not a `Node` -- a menu's items aren't
+ * separate layout-tree children, they're embedded in the one `menu_bar`
+ * leaf {@link MenuBar} itself builds; see its own doc for how an item's
+ * `id` still reaches `onActivate` without being one.
+ */
+export interface MenuItemSpec {
+  id: string | undefined;
+  submenu: MenuItemSpec[] | undefined;
+  build(): ContextMenuItemDescriptor;
+}
+
+/**
+ * One action (or submenu parent) in a `Menu(...)`'s own `items`, or nested
+ * under another `MenuItem`'s own `submenu` -- a `ContextMenuItem` on the
+ * wire. `id` defaults to a call-order auto-id (there is no tree position
+ * to derive one from, the same {@link Toolbar}'s own doc explains); give
+ * an explicit one to have `MenuBar`'s `onActivate` name it meaningfully,
+ * or if this item is itself a `submenu` parent with no action of its own,
+ * which never activates.
+ *
+ * `keyEquivalent` is the item's keyboard shortcut, rendered right-aligned
+ * (see {@link keyEquivalentWire}'s own doc); `enabled: false` dims the row
+ * and makes a click emit nothing; `checked` (`true`/`false`, `null`/
+ * omitted for "no checkmark state at all") paints a leading `✓` or
+ * reserves its column; `submenu` nests another cascade under this item
+ * instead of making it an action -- an item with a `submenu` ignores a
+ * click/Enter as an activation and opens the nested list instead, the
+ * same way a `Menu`'s own top-level item does.
+ */
+export function MenuItem(label: string | StyledText, options: MenuItemOptions = {}): MenuItemSpec {
+  const { id, keyEquivalent, enabled, checked, icon, detail, submenu } = options;
+  const resolvedId = id ?? `auto:menu_item:${menuItemAutoIds++}`;
+  return {
+    id: resolvedId,
+    submenu,
+    build(): ContextMenuItemDescriptor {
+      const payload: ContextMenuItemDescriptor = { id: resolvedId, label: fieldLabel(label) };
+      if (keyEquivalent !== undefined) payload.key_equivalent = keyEquivalentWire(keyEquivalent, resolvedId);
+      if (enabled === false) payload.disabled = true;
+      if (checked !== undefined) payload.checked = checked;
+      if (icon !== undefined) payload.icon = icon;
+      if (detail !== undefined) payload.detail = fieldLabel(detail);
+      if (submenu !== undefined) payload.submenu = submenu.map((item) => item.build());
+      return payload;
+    },
+  };
+}
+
+/** A non-interactive divider row in a `Menu`'s own `items`/a `MenuItem`'s own `submenu` -- a `ContextMenuItem` with `id: null`. */
+export function MenuSeparator(): MenuItemSpec {
+  return {
+    id: undefined,
+    submenu: undefined,
+    build(): ContextMenuItemDescriptor {
+      return { id: null, label: { spans: [] } };
+    },
+  };
+}
+
+export interface MenuOptions {
+  id?: string;
+  enabled?: boolean;
+}
+
+/**
+ * One top-level menu (`"&File"`, `"&Edit"`, ...) in a `MenuBar(...)`'s own
+ * `menus`, with `items` (built with `MenuItem`/`MenuSeparator`) as its
+ * dropdown. `&` in `label` marks the Alt-activation character, the same
+ * convention `MenuDef.label`'s own doc documents. `id` defaults to a
+ * call-order auto-id, the same fallback `MenuItem`'s own doc explains
+ * (there is no tree position to derive one from); `enabled: false` dims
+ * the bar item and it does not open.
+ */
+export interface MenuSpec {
+  id: string;
+  items: MenuItemSpec[];
+  build(): MenuDefDescriptor;
+}
+
+export function Menu(label: string, items: MenuItemSpec[], options: MenuOptions = {}): MenuSpec {
+  const { id, enabled } = options;
+  const resolvedId = id ?? `auto:menu:${menuAutoIds++}`;
+  return {
+    id: resolvedId,
+    items,
+    build(): MenuDefDescriptor {
+      const payload: MenuDefDescriptor = { id: resolvedId, label, submenu: items.map((item) => item.build()) };
+      if (enabled === false) payload.disabled = true;
+      return payload;
+    },
+  };
+}
+
+function menuItemIds(items: MenuItemSpec[], out: string[]): void {
+  for (const item of items) {
+    if (item.id !== undefined) out.push(item.id);
+    if (item.submenu !== undefined) menuItemIds(item.submenu, out);
+  }
+}
+
+export interface MenuBarOptions extends LayoutOptions {
+  id?: string;
+  onActivate?: (itemId: string) => void;
+}
+
+/**
+ * An application menu bar -- a `menu_bar` leaf (`quadraui::compose::
+ * AppMenu`), built from `Menu(...)`/`MenuItem(...)`/`MenuSeparator()`
+ * instead of a raw wire object. Installs through the native menu bar on a
+ * backend that has one (macOS `NSMenu`; `Backend::installMenuBar`) and
+ * paints its own dropdown cascade in-window otherwise (TUI; `Alt+<the
+ * `&`-marked letter>`/`F10`/a click opens it, arrow keys and Enter
+ * navigate it, Escape/an outside press closes it) -- which one a given
+ * frame gets is the host's own call (`Backend::effectiveMenuStyle`),
+ * transparent to this node.
+ *
+ * `onActivate(itemId)` fires once an item with no `submenu` of its own is
+ * picked -- a click, or Enter on the keyboard-highlighted row -- for both
+ * presentations: `UiEvent::MenuActivated` is the one event a native
+ * install and this leaf's own in-window dropdown both report
+ * (`quadraui::compose::AppMenuEvent::intoUiEvent`'s own doc), so one
+ * callback covers both without this layer needing to know which
+ * presentation painted this frame.
+ *
+ * Which menu is open and where the highlight sits inside it
+ * (`AppMenuEvent::Changed`) is visible state `quadraui::compose::AppMenu`
+ * documents as host-owned -- unlike every other node in this module,
+ * there's no tree position to hang that echo on, so `App` keeps it
+ * itself, per bar id, and this node reads last frame's value back through
+ * `./runtime.ts`'s own binding (see {@link currentMenuViews}'s doc);
+ * nothing in `view()` needs to track or apply it by hand. An app rendering
+ * this same `menus` tree through a raw `QuiApp` (not `App`) instead gets
+ * the lower-level contract `quadraui-py`'s own test suite documents: it
+ * must echo `AppMenuEvent::Changed` itself.
+ *
+ * `options.size` defaults to `"content"` (one row), the same default
+ * {@link Text} carries, so placing this as a `Column`/`Row` child doesn't
+ * claim an equal share of the stack by default; pass `size: undefined`
+ * (via a spread, since `"content"` is the parameter default here, not a
+ * literal in `options`) for that instead.
+ */
+export function MenuBar(menus: MenuSpec[], options: MenuBarOptions = {}): Node {
+  const { id = null, onActivate, size = "content" } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const views = currentMenuViews;
+    const view = views !== null ? (views[nodeId] ??= {}) : {};
+    const payload: Record<string, unknown> = { id: nodeId, items: menus.map((menu) => menu.build()), ...view };
+    return { id: nodeId, menu_bar: payload };
+  }
+
+  function extraCallbacks(_nodeId: string): Record<string, Record<string, AnyCallback>> {
+    if (onActivate === undefined) {
+      return {};
+    }
+    const itemIds: string[] = [];
+    for (const menu of menus) {
+      menuItemIds(menu.items, itemIds);
+    }
+    const result: Record<string, Record<string, AnyCallback>> = {};
+    for (const itemId of itemIds) {
+      result[itemId] = { on_activate: onActivate as AnyCallback };
+    }
+    return result;
+  }
+
+  return sized({ kind: "menu_bar", id, callbacks: {}, children: {}, build, extraCallbacks }, { ...options, size });
 }
 
 export interface TextFieldOptions extends LayoutOptions {

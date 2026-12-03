@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, cast
 
 from . import hot_reload as _hr
 from .component import Component
-from .nodes import Node
+from .nodes import Node, _menu_views_var
 
 __all__ = ["App", "WIRE_VERSION", "key_name"]
 
@@ -108,6 +108,10 @@ def _walk(
         }
         if value.callbacks:
             registry[node_id] = value.callbacks
+        if value.extra_callbacks is not None:
+            for extra_id, extra_cb in value.extra_callbacks(node_id).items():
+                if extra_cb:
+                    registry[extra_id] = extra_cb
         wire = value.build(node_id, children_wire)
         return {**wire, **value.layout} if value.layout else wire
     if isinstance(value, dict):
@@ -369,6 +373,7 @@ class App:
         self._dispatching = False
         self._registry: Dict[str, Dict[str, Callable[..., None]]] = {}
         self._component_states: Dict[Any, Dict[str, Any]] = {}
+        self._menu_views: Dict[str, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
         self._pending_dialog_resolve: Optional[Callable[[str], None]] = None
         self._watcher: Optional[_hr.ModuleWatcher] = None
@@ -630,8 +635,12 @@ class App:
             # a script's pre-#2613 zero-argument `view()` keeps working
             # unchanged -- see `_accepts_positional_ctx`'s own doc.
             ctx = current_ctx()
-            view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
-            wire = _walk(view, (), registry, self._component_states, new_states, migrate)
+            menu_views_token = _menu_views_var.set(self._menu_views)
+            try:
+                view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
+                wire = _walk(view, (), registry, self._component_states, new_states, migrate)
+            finally:
+                _menu_views_var.reset(menu_views_token)
         except BaseException:
             self._migrate_next_render = migrate
             raise
@@ -785,6 +794,38 @@ class App:
             if self._dispatch_button_clicked(event):
                 return True
             return self._dispatch_form_field_event(event)
+
+        # `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is
+        # open and where the highlight sits -- scoped to a bar id this
+        # render actually saw a `MenuBar(...)` node for (seeded into
+        # `_menu_views` by that node's own `build`, see its doc): claimed
+        # here so `view()` never has to pattern-match `AppMenu` itself.
+        # A `menu_bar` id built from a raw wire dict instead (no `MenuBar`
+        # node, so never seeded) falls through unclaimed, to whatever
+        # `on_event` logic that app already wrote for it.
+        if "AppMenu" in event:
+            inner = event["AppMenu"]
+            if not (isinstance(inner, (list, tuple)) and len(inner) == 2):
+                return False
+            bar_id, activation = inner
+            if bar_id not in self._menu_views or not isinstance(activation, dict):
+                return False
+            changed = activation.get("Changed")
+            if changed is None:
+                return False
+            self._menu_views[bar_id] = changed
+            return True
+
+        # A menu item was activated -- a native install's own menu or a
+        # `menu_bar` leaf's in-window dropdown report the same event (see
+        # `MenuBar`'s own doc), so one lookup covers both.
+        if "MenuActivated" in event:
+            widget = event["MenuActivated"]
+            callback = self._registry.get(widget, {}).get("on_activate")
+            if callback is not None:
+                callback(widget)
+                return True
+            return False
 
         if "MessageDialogResolved" in event:
             return self._dispatch_message_dialog_resolved(event)

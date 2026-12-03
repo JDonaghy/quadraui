@@ -16,6 +16,7 @@ same way it always has, at the native extension's own decode step.
 from __future__ import annotations
 
 import itertools
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import List as _List
 from typing import Tuple as _Tuple
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     # `quadraui.wire` is a stub-only module (no backing `.py`) -- see its own
     # module docstring -- so this import only runs under a type checker.
     from quadraui.wire import (
+        Accelerator,
         Color,
         Column as ColumnDescriptor,
         ControlWidth,
@@ -78,6 +80,10 @@ __all__ = [
     "Text",
     "Button",
     "Toolbar",
+    "MenuBar",
+    "Menu",
+    "MenuItem",
+    "MenuSeparator",
     "Form",
     "ToggleField",
     "TextInputField",
@@ -111,6 +117,19 @@ _DEFAULT_TREE_STYLE = {
     "chevron_collapsed": "▸",
 }
 
+# `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is open and
+# where the highlight sits -- is visible state the host owns (see
+# `quadraui::compose::AppMenu`'s own module doc); unlike every other
+# controlled/uncontrolled split in this module, there's no tree position to
+# hang that state on, since a `MenuBar` node's own `build` is a plain
+# function called fresh on every render with no link back to the `App`
+# driving it. `App._render_once` binds this to its own per-bar-id store
+# before calling `view()` (see `runtime.py`), and clears it again after, so
+# `MenuBar.build` below can read the previous frame's view back without
+# either one importing the other -- `nodes.py` never imports `runtime.py`,
+# only the reverse (see this module's own doc on the import direction).
+_menu_views_var: "ContextVar[Optional[Dict[str, Dict[str, Any]]]]" = ContextVar("_menu_views_var", default=None)
+
 
 @dataclass
 class Node:
@@ -125,6 +144,15 @@ class Node:
     needs to know the wire shape of anything but its own children slots.
     `layout` holds the `size`/`min`/`max` sibling keys this node carries as
     a `Column`/`Row` child (see `_sized`), merged into the built dict.
+
+    `extra_callbacks`, when set, is called with the resolved node id and
+    returns further id -> {event_name: callable} registrations besides the
+    node's own (`callbacks`) -- for a node whose wire payload embeds other
+    addressable ids of its own that aren't separate tree children, so
+    `_walk` never sees them as `Node`s to resolve on its own (`MenuBar`'s
+    per-item `on_activate`, keyed by each menu item's own id rather than
+    the bar's). Takes the resolved id so an item with no explicit id of
+    its own can still derive a stable one from it.
     """
 
     kind: str
@@ -133,6 +161,7 @@ class Node:
     children: Dict[str, Renderable]
     build: Callable[[str, Dict[str, Any]], Dict[str, Any]]
     layout: Dict[str, Any] = field(default_factory=dict)
+    extra_callbacks: Optional[Callable[[str], Dict[str, Dict[str, Callable[..., None]]]]] = None
 
 
 # How much of its parent `Column`/`Row` a child takes along the stack's main
@@ -1326,6 +1355,226 @@ def Toolbar(buttons: list["ToolbarButtonDescriptor"], *, id: Optional[str] = Non
     explicit `id=` if constructing a fresh one inside `view()` itself."""
     resolved_id = id if id is not None else f"auto:toolbar:{next(_toolbar_auto_ids)}"
     return {"id": resolved_id, "buttons": buttons}
+
+
+# --- application menu bar ------------------------------------------------
+
+
+_menu_auto_ids = itertools.count()
+_menu_item_auto_ids = itertools.count()
+_accelerator_auto_ids = itertools.count()
+
+
+def _key_equivalent_wire(value: Any, owner_id: Optional[str]) -> Any:
+    """`key_equivalent=` -> the wire `Accelerator` a rasteriser renders as
+    the item's right-aligned shortcut hint (`render_accelerator`, `⌘S` on
+    macOS, `Ctrl+S` elsewhere). A plain string (vim-style `<C-S-t>` or
+    plus-style `"Ctrl+Shift+T"`, either parses -- see
+    `quadraui::accelerator::KeyBinding::Literal`'s own doc) is the common
+    case; an already-built `Accelerator` `TypedDict` passes through
+    unchanged, per this module's own doc on not re-validating a shape your
+    type checker already knows.
+
+    This `Accelerator` is only a rendering hint on the item -- it is not
+    separately registered for global dispatch (`PlatformServices::
+    register_global_shortcut`/`UiEvent::Accelerator`); an app wanting the
+    same key to also work outside an open menu registers it as its own
+    accelerator elsewhere."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        accel_id = f"{owner_id}:key_equivalent" if owner_id is not None else f"auto:accel:{next(_accelerator_auto_ids)}"
+        return {"id": accel_id, "binding": {"Literal": value}, "scope": "Global", "label": None}
+    raise TypeError(f"key_equivalent must be a str or a raw wire Accelerator dict, not {value!r}")
+
+
+@dataclass
+class _MenuItemSpec:
+    """One `MenuItem(...)`/`MenuSeparator()` result: a `ContextMenuItem`
+    awaiting its wire shape, nested under a `Menu(...)`'s own `items` or
+    another `_MenuItemSpec`'s own `submenu`. Not a `Node` -- a menu's
+    items aren't separate layout-tree children, they're embedded in the
+    one `menu_bar` leaf `MenuBar` itself builds; see `MenuBar`'s own doc
+    for how an item's `id` still reaches `on_activate` without being one."""
+
+    label: Any
+    id: Optional[str] = None
+    key_equivalent: Optional[Any] = None
+    enabled: Optional[bool] = None
+    checked: Optional[bool] = None
+    icon: Optional[Any] = None
+    detail: Any = None
+    submenu: Optional[Sequence["_MenuItemSpec"]] = None
+
+    def wire(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"label": _as_styled_text(self.label)}
+        if self.id is not None:
+            payload["id"] = self.id
+        if self.key_equivalent is not None:
+            payload["key_equivalent"] = _key_equivalent_wire(self.key_equivalent, self.id)
+        if self.enabled is False:
+            payload["disabled"] = True
+        if self.checked is not None:
+            payload["checked"] = self.checked
+        if self.icon is not None:
+            payload["icon"] = self.icon
+        if self.detail is not None:
+            payload["detail"] = _as_styled_text(self.detail)
+        if self.submenu is not None:
+            payload["submenu"] = [item.wire() for item in self.submenu]
+        return payload
+
+
+def MenuItem(
+    label: Any,
+    *,
+    id: Optional[str] = None,
+    key_equivalent: Optional[Union[str, "Accelerator"]] = None,
+    enabled: Optional[bool] = None,
+    checked: Optional[bool] = None,
+    icon: Optional["Icon"] = None,
+    detail: Any = None,
+    submenu: Optional[Sequence["_MenuItemSpec"]] = None,
+) -> "_MenuItemSpec":
+    """One action (or submenu parent) in a `Menu(...)`'s own `items`, or
+    nested under another `MenuItem`'s own `submenu` -- a `ContextMenuItem`
+    on the wire. `id` defaults to a call-order auto-id (there is no tree
+    position to derive one from, the same `Toolbar`'s own doc explains);
+    give an explicit one to have `MenuBar`'s `on_activate` name it
+    meaningfully, or if this item is itself a `submenu` parent with no
+    action of its own, which never activates.
+
+    `key_equivalent` is the item's keyboard shortcut, rendered right-
+    aligned (see `_key_equivalent_wire`'s own doc); `enabled=False` dims
+    the row and makes a click emit nothing; `checked` (`True`/`False`,
+    `None` for "no checkmark state at all") paints a leading `✓` or
+    reserves its column; `submenu` nests another cascade under this item
+    instead of making it an action -- an item with a `submenu` ignores a
+    click/`Enter` as an activation and opens the nested list instead, the
+    same way a `Menu`'s own top-level item does."""
+    resolved_id = id if id is not None else f"auto:menu_item:{next(_menu_item_auto_ids)}"
+    return _MenuItemSpec(
+        label=label,
+        id=resolved_id,
+        key_equivalent=key_equivalent,
+        enabled=enabled,
+        checked=checked,
+        icon=icon,
+        detail=detail,
+        submenu=submenu,
+    )
+
+
+def MenuSeparator() -> "_MenuItemSpec":
+    """A non-interactive divider row in a `Menu`'s own `items`/a
+    `MenuItem`'s own `submenu` -- a `ContextMenuItem` with `id=None`."""
+    return _MenuItemSpec(label="", id=None)
+
+
+@dataclass
+class _MenuSpec:
+    """One `Menu(...)` result: a `MenuDef` awaiting its wire shape, held in
+    a `MenuBar(...)`'s own `menus`. Not a `Node` for the same reason
+    `_MenuItemSpec` isn't -- see its own doc."""
+
+    label: str
+    items: Sequence[_MenuItemSpec]
+    id: str
+    enabled: Optional[bool] = None
+
+    def wire(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": self.id, "label": self.label, "submenu": [item.wire() for item in self.items]}
+        if self.enabled is False:
+            payload["disabled"] = True
+        return payload
+
+
+def Menu(
+    label: str,
+    items: Sequence["_MenuItemSpec"],
+    *,
+    id: Optional[str] = None,
+    enabled: Optional[bool] = None,
+) -> "_MenuSpec":
+    """One top-level menu (`"&File"`, `"&Edit"`, ...) in a `MenuBar(...)`'s
+    own `menus`, with `items` (built with `MenuItem`/`MenuSeparator`) as
+    its dropdown. `&` in `label` marks the Alt-activation character, the
+    same convention `MenuDef.label`'s own doc documents. `id` defaults to
+    a call-order auto-id, the same fallback `MenuItem`'s own doc explains
+    (there is no tree position to derive one from); `enabled=False` dims
+    the bar item and it does not open."""
+    resolved_id = id if id is not None else f"auto:menu:{next(_menu_auto_ids)}"
+    return _MenuSpec(label=label, items=list(items), id=resolved_id, enabled=enabled)
+
+
+def _menu_item_ids(items: Sequence["_MenuItemSpec"], out: _List[str]) -> None:
+    for item in items:
+        if item.id is not None:
+            out.append(item.id)
+        if item.submenu:
+            _menu_item_ids(item.submenu, out)
+
+
+def MenuBar(
+    menus: Sequence["_MenuSpec"],
+    *,
+    id: Optional[str] = None,
+    on_activate: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = "content",
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """An application menu bar -- a `menu_bar` leaf (`quadraui::compose::
+    AppMenu`), built from `Menu(...)`/`MenuItem(...)`/`MenuSeparator()`
+    instead of a raw wire dict. Installs through the native menu bar on a
+    backend that has one (macOS `NSMenu`; `Backend::install_menu_bar`) and
+    paints its own dropdown cascade in-window otherwise (TUI; `Alt+<the
+    `&`-marked letter>`/`F10`/a click opens it, arrow keys and `Enter`
+    navigate it, `Escape`/an outside press closes it) -- which one a given
+    frame gets is the host's own call (`Backend::effective_menu_style`),
+    transparent to this node.
+
+    `on_activate(item_id)` fires once an item with no `submenu` of its own
+    is picked -- a click, or `Enter` on the keyboard-highlighted row --
+    for both presentations: `UiEvent::MenuActivated` is the one event a
+    native install and this leaf's own in-window dropdown both report
+    (`quadraui::compose::AppMenuEvent::into_ui_event`'s own doc), so one
+    callback covers both without this layer needing to know which
+    presentation painted this frame.
+
+    Which menu is open and where the highlight sits inside it
+    (`AppMenuEvent::Changed`) is visible state `quadraui::compose::AppMenu`
+    documents as host-owned -- unlike every other node in this module,
+    there's no tree position to hang that echo on, so `App` keeps it
+    itself, per bar id, and this node reads last frame's value back
+    through `runtime.py`'s own context binding (see `_menu_views_var`'s
+    doc); nothing in `view()` needs to track or apply it by hand. An app
+    rendering this same `menus` tree through a raw `QuiApp` (not `App`)
+    instead gets the lower-level contract `quadraui-py`'s own test suite
+    documents: it must echo `AppMenuEvent::Changed` itself.
+
+    `size` defaults to `"content"` (one row), the same default `Text`
+    carries, so placing this as a `Column`/`Row` child doesn't claim an
+    equal share of the stack by default; pass `size=None` for that
+    instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        views = _menu_views_var.get()
+        view: Dict[str, Any] = {}
+        if views is not None:
+            view = views.setdefault(node_id, {})
+        payload: Dict[str, Any] = {"id": node_id, "items": [menu.wire() for menu in menus], **view}
+        return {"id": node_id, "menu_bar": payload}
+
+    def extra_callbacks(_node_id: str) -> Dict[str, Dict[str, Callable[..., None]]]:
+        if on_activate is None:
+            return {}
+        item_ids: _List[str] = []
+        for menu in menus:
+            _menu_item_ids(menu.items, item_ids)
+        return {item_id: {"on_activate": on_activate} for item_id in item_ids}
+
+    return _sized(Node("menu_bar", id, {}, {}, build, extra_callbacks=extra_callbacks), size, min, max)
 
 
 # --- standalone leaves that double as single-`Form`-field widgets --------

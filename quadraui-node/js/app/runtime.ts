@@ -35,6 +35,7 @@ import type { QuiAppActions, RenderCtx, WidgetState, RunHandle } from "../index"
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
 import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
+import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
 
 type AnyCallback = (...args: unknown[]) => void;
@@ -492,6 +493,7 @@ export class App {
    */
   _registry: Registry = {};
   _componentStates: ComponentStates = new Map();
+  _menuViews: Record<string, Record<string, unknown>> = {};
   _focusedId: string | null = null;
   /**
    * The resolver for a pending `confirm`/`alert` promise, waiting on
@@ -779,7 +781,12 @@ export class App {
       // -- see `RenderCtx`'s own doc (`../index.ts`) for the staleness
       // contract past that point.
       const ctx = getCurrentCtx() as RenderCtx;
-      wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+      _setCurrentMenuViews(this._menuViews);
+      try {
+        wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+      } finally {
+        _setCurrentMenuViews(null);
+      }
     } catch (error) {
       this._migrateNextRender = migrate;
       throw error;
@@ -983,6 +990,44 @@ export class App {
 
     if ("MessageDialogResolved" in obj) {
       return this._dispatchMessageDialogResolved(obj);
+    }
+
+    // `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is
+    // open and where the highlight sits -- scoped to a bar id this
+    // render actually saw a `MenuBar(...)` node for (seeded into
+    // `_menuViews` by that node's own `build`, see `./nodes.ts`'s doc):
+    // claimed here so `view()` never has to pattern-match `AppMenu`
+    // itself. A `menu_bar` id built from a raw wire object instead (no
+    // `MenuBar` node, so never seeded) falls through unclaimed, to
+    // whatever `onEvent` logic that app already wrote for it.
+    if ("AppMenu" in obj) {
+      const inner = obj.AppMenu;
+      if (!Array.isArray(inner) || inner.length !== 2) {
+        return false;
+      }
+      const [barId, activation] = inner as [string, unknown];
+      if (!(barId in this._menuViews) || typeof activation !== "object" || activation === null) {
+        return false;
+      }
+      const changed = (activation as Record<string, unknown>).Changed as Record<string, unknown> | undefined;
+      if (changed === undefined) {
+        return false;
+      }
+      this._menuViews[barId] = changed;
+      return true;
+    }
+
+    // A menu item was activated -- a native install's own menu or a
+    // `menu_bar` leaf's in-window dropdown report the same event (see
+    // `MenuBar`'s own doc), so one lookup covers both.
+    if ("MenuActivated" in obj) {
+      const widget = obj.MenuActivated as string;
+      const callback = this._registry[widget]?.on_activate;
+      if (callback !== undefined) {
+        callback(widget);
+        return true;
+      }
+      return false;
     }
 
     // A windowed widget asking for another slice of its rows: a top-level
