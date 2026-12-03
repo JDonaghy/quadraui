@@ -64,6 +64,10 @@ from quadraui.app import (
     App,
     Column as VStack,
     IconGrid,
+    Menu,
+    MenuBar,
+    MenuItem,
+    MenuSeparator,
     Node as AppNode,
     SidebarPanel,
     Split,
@@ -559,6 +563,49 @@ class FileManager:
         if 0 <= col < len(self.column_widths):
             self.column_widths[col] = width
 
+    def _on_menu_activate(self, item_id: str) -> None:
+        """The one `MenuBar(..., on_activate=...)` callback, naming the
+        item by id -- the same actions `o`/`r`/`v`/`q` already bind, so
+        the menu bar is a second route to each rather than its own logic."""
+        if item_id == "menu:file:open":
+            self._open()
+        elif item_id == "menu:file:refresh":
+            self._refresh()
+        elif item_id == "menu:file:quit":
+            self.app.quit()
+        elif item_id == "menu:view:toggle":
+            self._toggle_view_mode()
+
+    def _menu_bar(self) -> AppNode:
+        return MenuBar(
+            [
+                Menu(
+                    "&File",
+                    [
+                        MenuItem("Open", id="menu:file:open", key_equivalent="Enter"),
+                        MenuItem("Refresh", id="menu:file:refresh", key_equivalent="r"),
+                        MenuSeparator(),
+                        MenuItem("Quit", id="menu:file:quit", key_equivalent="q"),
+                    ],
+                    id="menu:file",
+                ),
+                Menu(
+                    "&View",
+                    [
+                        MenuItem(
+                            "Toggle Table/Icons",
+                            id="menu:view:toggle",
+                            key_equivalent="v",
+                            checked=self.view_mode == "icons",
+                        ),
+                    ],
+                    id="menu:view",
+                ),
+            ],
+            id="fm:menu_bar",
+            on_activate=self._on_menu_activate,
+        )
+
     def _status_leaf(self) -> AppNode:
         node = self.cursor
         count_text = "unopened" if node.children is None else f"{len(node.children)} items"
@@ -596,8 +643,13 @@ class FileManager:
         tree_pane = VStack(filter_field, tree)
         body = Split(tree_pane, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
         chrome = SidebarPanel(body, id="fm:chrome", toolbar=TOOLBAR)
-        h = max(self.height, 2)
-        return Split(
+        # One row above this split is now the menu bar's own (`VStack`'s
+        # last child below), so the ratio aims for exactly one row of
+        # `self.height - 1`, not `self.height` -- the same "status bar
+        # gets exactly one row" target the original (menu-bar-less) ratio
+        # had, just rebased onto the smaller remainder.
+        h = max(self.height - 1, 2)
+        outer = Split(
             chrome,
             self._status_leaf(),
             id="fm:outer",
@@ -606,6 +658,7 @@ class FileManager:
             first_min=3.0,
             second_min=1.0,
         )
+        return VStack(self._menu_bar(), outer)
 
     def _on_event(self, event: "UiEvent") -> None:
         """Only truly global input lands here: row navigation, expand and

@@ -148,10 +148,11 @@ def test_tree_starts_folders_only_and_lazily_loaded(ui, tree_root):
     ui.assert_not_text("sub")
     # No file ever reaches the tree, at any depth.
     ui.assert_not_text("readme.md", "a1.txt", "deep.txt")
-    # The frame is an outer vertical split (chrome + body over a status bar)
-    # whose body is the horizontal tree/details divider.
-    assert ui.root.role == "split"
-    assert ui.root["orientation"] == "vertical"
+    # The frame is a column (the menu bar over everything else): an outer
+    # vertical split (chrome + body over a status bar) whose body is the
+    # horizontal tree/details divider.
+    assert ui.root.role == "column"
+    assert ui.find(id="fm:outer")["orientation"] == "vertical"
     assert ui.find(id="fm:split")["orientation"] == "horizontal"
 
 
