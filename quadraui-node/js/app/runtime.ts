@@ -351,8 +351,8 @@ const CONTAINER_EVENT_MAP: Record<
  * extractArgs]` -- the shape every typed field builder's own
  * `onChange`/`onSubmit` keyword documents, and the one every standalone
  * leaf that reuses this event shape (`Checkbox`, `Slider`, `Select`,
- * `Password`, `TextArea` -- see `quadraui_binding_core::extra_paint`'s own
- * doc) shares with it.
+ * `Password`, `TextArea`, `ComboBox` -- see
+ * `quadraui_binding_core::extra_paint`'s own doc) shares with it.
  *
  * Unlike {@link CONTAINER_EVENT_MAP}, which is keyed by the event's own
  * wrapper id (one widget per event), `_dispatchFormField` looks this up
@@ -363,6 +363,10 @@ const CONTAINER_EVENT_MAP: Record<
  * is correct for both shapes without needing to know which one it's
  * looking at. `ButtonClicked` is not here -- `_dispatchButtonClicked`
  * claims it first, with its own click-vs-activation split.
+ *
+ * `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor) has no
+ * entry: `ComboBox` exposes no `onHighlightChange`, so that variant falls
+ * through to `onEvent` like any other unmapped `FormEvent`.
  */
 const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unknown>) => unknown[]]> = {
   ToggleChanged: ["on_change", (p) => [p.value]],
@@ -370,6 +374,9 @@ const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unk
   TextInputCommitted: ["on_submit", (p) => [p.value]],
   SliderChanged: ["on_change", (p) => [p.value]],
   DropdownChanged: ["on_change", (p) => [p.selected_idx]],
+  ComboBoxTextChanged: ["on_text_change", (p) => [p.value]],
+  ComboBoxCommitted: ["on_commit", (p) => [p.value]],
+  ComboBoxCancelled: ["on_cancel", () => []],
 };
 
 /**

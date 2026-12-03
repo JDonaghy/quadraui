@@ -13,6 +13,7 @@ const {
   Button,
   Checkbox,
   Column,
+  ComboBox,
   Component,
   DropdownField,
   Form,
@@ -28,6 +29,7 @@ const {
   Table,
   Tabs,
   Tab,
+  Text,
   TextArea,
   TextAreaField,
   TextDisplay,
@@ -455,6 +457,33 @@ test("standalone Checkbox/Slider/Select/Password/TextArea leaves dispatch onChan
   });
 });
 
+test("standalone ComboBox dispatches onTextChange, onCommit and onCancel", () => {
+  const textChanges: string[] = [];
+  const commits: string[] = [];
+  const cancels: number[] = [];
+
+  const app = new App(40, 5, {
+    view: () =>
+      ComboBox(["Apple", "Apricot", "Banana"], "", {
+        id: "l:fruit",
+        onTextChange: (text: string) => textChanges.push(text),
+        onCommit: (value: string) => commits.push(value),
+        onCancel: () => cancels.push(1),
+      }),
+  });
+
+  app.pushEvent({ Form: ["l:fruit", { ComboBoxTextChanged: { id: "l:fruit", value: "ap" } }] });
+  app.step();
+  app.pushEvent({ Form: ["l:fruit", { ComboBoxCommitted: { id: "l:fruit", value: "Apricot" } }] });
+  app.step();
+  app.pushEvent({ Form: ["l:fruit", { ComboBoxCancelled: { id: "l:fruit" } }] });
+  app.step();
+
+  assert.deepEqual(textChanges, ["ap"]);
+  assert.deepEqual(commits, ["Apricot"]);
+  assert.deepEqual(cancels, [1]);
+});
+
 test("standalone Password dispatches onSubmit on TextInputCommitted", () => {
   const submits: string[] = [];
 
@@ -500,6 +529,61 @@ test("Checkbox onChange fires on a real hit-tested click, through the engine's o
 
   clickAt(app);
   assert.deepEqual(seen, [false]);
+});
+
+test("DropdownField opens its popup over the content below on a real click with zero app focus plumbing; picking an option fires onChange and closes it", () => {
+  // The issue's own acceptance scenario (#3223): a click opens the list
+  // with no app round-trip through `focusedField`/`hasFocus`, the popup
+  // paints over the row below rather than pushing it down, and picking a
+  // different option both fires `onChange` and closes the list again.
+  const changes: number[] = [];
+  const choices = [
+    { spans: [{ text: "Admin", fg: null, bg: null }] },
+    { spans: [{ text: "User", fg: null, bg: null }] },
+    { spans: [{ text: "Guest", fg: null, bg: null }] },
+  ];
+
+  const app = new App(40, 10, {
+    view: () =>
+      Column([
+        Form([DropdownField("Role", choices, 0, { id: "f:role", onChange: (idx: number) => changes.push(idx) })], {
+          id: "t:settings",
+        }),
+        Text("below", { id: "t:below" }),
+      ]),
+  });
+  app.step();
+
+  const belowRowBefore = locateText(app, "below")[0];
+  assert.ok(app.screenContains("Admin"), "the field's current value paints before any click");
+  assert.ok(!app.screenContains("Guest"), "the closed list's other options are not painted yet");
+
+  clickText(app, "Admin");
+  assert.equal(locateText(app, "below")[0], belowRowBefore, "the row below must not move once the popup opens");
+  assert.ok(app.screenContains("Guest"), "opening the list paints every option over the content below");
+
+  clickText(app, "User");
+  assert.deepEqual(changes, [1]);
+  assert.equal(locateText(app, "below")[0], belowRowBefore, "the row below must still not have moved");
+  assert.ok(!app.screenContains("Guest"), "picking an option closes the list again");
+});
+
+test("standalone Select changes its value on a real click with zero app focus plumbing, and the content below doesn't move", () => {
+  const changes: number[] = [];
+
+  const app = new App(40, 10, {
+    view: () =>
+      Column([
+        Select(["Admin", "User", "Guest"], { id: "l:role", size: 1, onChange: (idx: number) => changes.push(idx) }),
+        Text("below", { id: "t:below" }),
+      ]),
+  });
+  app.step();
+
+  const belowRowBefore = locateText(app, "below")[0];
+  clickText(app, "Admin");
+  assert.deepEqual(changes, [1]);
+  assert.equal(locateText(app, "below")[0], belowRowBefore, "the row below must not move on a plain click");
 });
 
 test("tabs closed dispatches onClose with the index", () => {

@@ -1561,6 +1561,54 @@ export function Select(choices: string[], options: SelectOptions = {}): Node {
   return sized({ kind: "select", id, callbacks, children: {}, build }, options);
 }
 
+export interface ComboBoxOptions extends LayoutOptions {
+  id?: string;
+  /** Last confirmed value, shown once the field loses its live edit. Defaults to `text`. */
+  committed?: string;
+  /** Whether the filtered dropdown is currently shown. Widget-owned: a click, Enter/Escape
+   * and an outside dismiss all latch this themselves without an app round-trip, so this is
+   * only for an app that wants to force the list open or closed itself. */
+  open?: boolean;
+  /** Cursor index into the *filtered* list Up/Down and a row pick move. */
+  highlighted?: number | null;
+  disabled?: boolean;
+  focused?: boolean;
+  /** Fires on `FormEvent::ComboBoxTextChanged` -- every keystroke in the live edit buffer. */
+  onTextChange?: (text: string) => void;
+  /** Fires on `FormEvent::ComboBoxCommitted` -- Enter, or picking a row in the open list. */
+  onCommit?: (value: string) => void;
+  /** Fires on `FormEvent::ComboBoxCancelled` -- Escape, or an outside click while editing. */
+  onCancel?: () => void;
+}
+
+/**
+ * A `ComboBox` leaf: a free-text field backed by a fixed `choices` list,
+ * with a type-ahead filtered dropdown anchored under it (the same floating
+ * `Popup` {@link DropdownField}/{@link Select} use) -- a searchable picker,
+ * unlike those two closed-choice dropdowns. The widget owns opening and
+ * closing its own list; the app needs no focus plumbing to drive it.
+ */
+export function ComboBox(choices: string[], text: string, options: ComboBoxOptions = {}): Node {
+  const { id = null, committed, open, highlighted, disabled, focused, onTextChange, onCommit, onCancel } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, options: choices, text };
+    if (committed !== undefined) payload.committed = committed;
+    if (open !== undefined) payload.open = open;
+    if (highlighted !== undefined) payload.highlighted = highlighted;
+    if (disabled !== undefined) payload.disabled = disabled;
+    if (focused !== undefined) payload.focused = focused;
+    return { id: nodeId, combo_box: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_text_change: onTextChange as AnyCallback | undefined,
+    on_commit: onCommit as AnyCallback | undefined,
+    on_cancel: onCancel as AnyCallback | undefined,
+  });
+  return sized({ kind: "combo_box", id, callbacks, children: {}, build }, options);
+}
+
 export interface PasswordOptions extends LayoutOptions {
   id?: string;
   cursor?: number | null;

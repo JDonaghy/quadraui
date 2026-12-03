@@ -22,6 +22,7 @@ from quadraui.app import (
     Button,
     Checkbox,
     Column,
+    ComboBox,
     Component,
     Form,
     List,
@@ -532,6 +533,34 @@ def test_select_leaf_on_change_fires_with_the_new_index():
     app.push_event(_form_event("t:theme", "DropdownChanged", {"selected_idx": 1}))
     app.step()
     assert seen == [1]
+
+
+def test_combo_box_leaf_fires_on_text_change_on_commit_and_on_cancel():
+    text_changes = []
+    commits = []
+    cancels = []
+
+    def view():
+        return ComboBox(
+            ["Apple", "Apricot", "Banana"],
+            "",
+            id="t:fruit",
+            on_text_change=lambda text: text_changes.append(text),
+            on_commit=lambda value: commits.append(value),
+            on_cancel=lambda: cancels.append(1),
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("t:fruit", "ComboBoxTextChanged", {"value": "ap"}))
+    app.step()
+    app.push_event(_form_event("t:fruit", "ComboBoxCommitted", {"value": "Apricot"}))
+    app.step()
+    app.push_event(_form_event("t:fruit", "ComboBoxCancelled", {}))
+    app.step()
+
+    assert text_changes == ["ap"]
+    assert commits == ["Apricot"]
+    assert cancels == [1]
 
 
 def test_password_field_on_change_and_on_submit_fire_separately():
