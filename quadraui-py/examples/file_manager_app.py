@@ -24,6 +24,13 @@ dict either: rows striped, a totals footer, the cursor row echoed back as
 kept as a `column_overrides` width, and a right-click naming the entry in
 the status bar.
 
+`v` toggles each tab between that `Table` and an `IconGrid` -- the same
+contents (name, size, folder-vs-file) as a 2D grid of icon/label tiles
+instead of rows, with no raw `icon_grid` dict either: arrow keys move the
+tile cursor, `on_activate` drills into a subfolder or reports a file's size
+the same way the table's double-click/Enter does, and a right-click names
+the tile in the status bar.
+
 Above the tree sits a standalone `TextField` (`fm:filter`, no `Form` around
 it, no raw `text_field` dict): `on_change` keeps a live substring filter on
 the tree's own subfolder names (`tree_node`'s own `name_filter`), and
@@ -51,11 +58,12 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Literal, Tuple
 
 from quadraui.app import (
     App,
     Column as VStack,
+    IconGrid,
     Node as AppNode,
     SidebarPanel,
     Split,
@@ -76,6 +84,7 @@ if TYPE_CHECKING:
         Column,
         DataRow,
         Icon,
+        IconGridItem,
         Key,
         StatusBarSegment,
         StyledText,
@@ -83,6 +92,8 @@ if TYPE_CHECKING:
         TreeTableControllerNode,
         UiEvent,
     )
+
+ViewMode = Literal["table", "icons"]
 
 
 @dataclass
@@ -258,6 +269,28 @@ def details_rows(folder: Node, sort: DetailsSort = DEFAULT_SORT) -> list["DataRo
     return rows
 
 
+def icon_grid_tiles(folder: Node, sort: DetailsSort = DEFAULT_SORT) -> list["IconGridItem"]:
+    """`details_rows`' own contents, as `IconGrid` tiles instead of table
+    rows -- the same `sorted_children` order, folder icon vs. file icon,
+    and empty/unreadable placeholder."""
+    children = sorted_children(folder, sort)
+    if not children:
+        note = "(unreadable)" if folder.load_error else "(empty folder)"
+        return [{"id": "fm:icons:empty", "icon": FILE_ICON, "label": _styled_text(note)}]
+    tiles: list["IconGridItem"] = []
+    for child in children:
+        name = f"{child.name}/" if child.is_dir else child.name
+        tile: "IconGridItem" = {
+            "id": _node_id(child),
+            "icon": FOLDER_ICON if child.is_dir else FILE_ICON,
+            "label": _styled_text(name),
+        }
+        if not child.is_dir:
+            tile["detail"] = _styled_text(_human_size(child.size_bytes))
+        tiles.append(tile)
+    return tiles
+
+
 def details_footer(folder: Node) -> "DataRow":
     """The pinned totals row under a details table."""
     children = folder.children or []
@@ -278,6 +311,7 @@ _TOOLBAR_BUTTONS: "list[ToolbarButton]" = [
     {"Action": {"id": "fm:k:collapse", "label": "← Collapse"}},
     {"Action": {"id": "fm:k:open", "label": "↵ Open"}},
     {"Action": {"id": "fm:k:refresh", "label": "r Refresh"}},
+    {"Action": {"id": "fm:k:view", "label": "v View"}},
 ]
 TOOLBAR = Toolbar(id="fm:toolbar", buttons=_TOOLBAR_BUTTONS)
 
@@ -307,6 +341,10 @@ class FileManager:
         self.sort: DetailsSort = DEFAULT_SORT
         self.column_widths: list[float | None] = [None] * len(DETAILS_COLUMNS)
         self.detail_cursor: dict[Path, int] = {}
+        # Which widget each open tab's contents render as -- `v` toggles it;
+        # both share `self.detail_cursor` for the cursor tile/row, since
+        # they index the same `sorted_children(folder, self.sort)` list.
+        self.view_mode: ViewMode = "table"
         self._by_id: Dict[str, Node] = {}
         # Pinned onto the tree's own `expanded` field every render -- see
         # the module docstring. Starts with the root open so the pane
@@ -435,10 +473,20 @@ class FileManager:
             )
 
         tabs = [
-            Tab(self._details_table(i, folder), title=folder.name, closable=True)
+            Tab(self._details_view(i, folder), title=folder.name, closable=True)
             for i, folder in enumerate(self.open)
         ]
         return Tabs(tabs, id="fm:tabs", closable=True, on_close=self._close_tab)
+
+    def _details_view(self, index: int, folder: Node) -> AppNode:
+        """One details tab's contents, as whichever widget `self.view_mode`
+        currently names."""
+        if self.view_mode == "icons":
+            return self._details_grid(index, folder)
+        return self._details_table(index, folder)
+
+    def _toggle_view_mode(self) -> None:
+        self.view_mode = "icons" if self.view_mode == "table" else "table"
 
     def _details_table(self, index: int, folder: Node) -> AppNode:
         """One details tab's table. Each callback closes over `folder`, so
@@ -469,6 +517,35 @@ class FileManager:
             on_select=on_select,
             on_sort=self._on_sort,
             on_column_resized=self._on_column_resized,
+            on_context_menu=on_context_menu,
+        )
+
+    def _details_grid(self, index: int, folder: Node) -> AppNode:
+        """The icon-view counterpart of `_details_table`: the same
+        contents, as a 2D grid of icon/label tiles. A distinct id
+        (`fm:icons:{index}`, not `_details_table`'s `fm:grid:{index}`) --
+        the widgets are different kinds, so each keeps its own
+        engine-held selection/scroll state even though both read and
+        write the same `self.detail_cursor` entry."""
+
+        def on_activate(idx: int) -> None:
+            self._activate_detail(folder, idx)
+
+        def on_select(idx: int) -> None:
+            self.detail_cursor[folder.path] = idx
+
+        def on_context_menu(idx: int, _position: object) -> None:
+            children = sorted_children(folder, self.sort)
+            if 0 <= idx < len(children):
+                self.detail_cursor[folder.path] = idx
+                self.message = f"menu: {children[idx].name}"
+
+        return IconGrid(
+            icon_grid_tiles(folder, self.sort),
+            id=f"fm:icons:{index}",
+            selected=self.detail_cursor.get(folder.path),
+            on_activate=on_activate,
+            on_select=on_select,
             on_context_menu=on_context_menu,
         )
 
@@ -537,7 +614,8 @@ class FileManager:
         node callbacks above already claim never reaches this at all
         (`App._dispatch` returns `True` for those). `o` is this app's own
         extra "open" shortcut (`Enter` already opens through
-        `on_activate`); `r` refreshes the cursored folder."""
+        `on_activate`); `r` refreshes the cursored folder; `v` toggles the
+        details pane between `Table` and `IconGrid`."""
         name = key_name(event)
         if name is None:
             return
@@ -547,6 +625,9 @@ class FileManager:
         elif name == "r":
             self.message = ""
             self._refresh()
+        elif name == "v":
+            self.message = ""
+            self._toggle_view_mode()
 
 
 class _Quit(Exception):
@@ -568,6 +649,7 @@ DOWN_KEY: "Key" = {"Named": "Down"}
 LEFT_KEY: "Key" = {"Named": "Left"}
 RIGHT_KEY: "Key" = {"Named": "Right"}
 ENTER_KEY: "Key" = {"Named": "Enter"}
+VIEW_KEY: "Key" = {"Char": "v"}
 
 
 def _key_event(key: "Key") -> "UiEvent":
@@ -576,7 +658,8 @@ def _key_event(key: "Key") -> "UiEvent":
 
 def _run_headless(fm: FileManager) -> None:
     """Expand a folder, open it as a tab, drill into a subfolder from its
-    details table, then print the final screen."""
+    details table, then print the final screen -- and, below that, the
+    same tab's `v`-toggled icon view."""
     steps: "list[UiEvent]" = [
         _key_event(DOWN_KEY),
         _key_event(RIGHT_KEY),
@@ -586,6 +669,10 @@ def _run_headless(fm: FileManager) -> None:
     for event in steps:
         fm.app.push_event(event)
         fm.app.step()
+    print(fm.app.screen())
+    fm.app.push_event(_key_event(VIEW_KEY))
+    fm.app.step()
+    print("\n--- icon view (v) ---\n")
     print(fm.app.screen())
     open_names = [n.name for n in fm.open]
     split_state = fm.app.widget_state("fm:split") or {}

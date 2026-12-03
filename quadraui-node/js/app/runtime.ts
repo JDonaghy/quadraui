@@ -316,6 +316,11 @@ const CONTAINER_EVENT_MAP: Record<
     ChildrenRequested: ["on_children_requested", (p) => [p.id]],
     SortChanged: ["on_header_click", (p) => [p.col]],
   },
+  IconGrid: {
+    SelectionChanged: ["on_select", (p) => [p.idx]],
+    ItemActivated: ["on_activate", (p) => [p.idx]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
+  },
   TabBar: {
     TabClosed: ["on_close", (p) => [p.index]],
     TabActivated: ["on_activate", (p) => [p.index]],
