@@ -1,13 +1,15 @@
 #![cfg(feature = "tui")]
-//! Black-box coverage for TUI px → cell rounding (#3220): a stacked
-//! layout's `padding`/`margin`/`gap` are surface-native pixels that the
-//! same app writes for every backend; on `TuiBackend`
-//! [`quadraui::layout::stack::quantise_horizontal`]/
-//! [`quantise_vertical`] shrink them against a nominal 8×16 cell by
-//! rounding to the **nearest** whole cell per axis, not always up — so a
-//! small native-looking gap (4px, Bruno-sized) collapses to zero cells
-//! instead of costing a whole blank row/column on every stacked layout
-//! that uses it.
+//! Black-box coverage for TUI px → cell rounding: a stacked layout's
+//! `padding`/`margin`/`gap` are surface-native pixels that the same app
+//! writes for every backend; on `TuiBackend`
+//! [`quadraui::layout::stack::quantise_spacing_horizontal`]/
+//! [`quantise_spacing_vertical`] shrink them against a nominal 8×16 cell
+//! by rounding to the **nearest** whole cell per axis, not always up —
+//! so a small native-looking gap (4px, Bruno-sized) collapses to zero
+//! cells instead of costing a whole blank row/column on every stacked
+//! layout that uses it. A size constraint (`Fixed`/`min`/`max`/a grid
+//! track) is unaffected: it keeps rounding up via
+//! [`quantise_horizontal`]/[`quantise_vertical`].
 //!
 //! The first two tests drive the real `event -> handle -> render` path
 //! through the headless `app::Run` + `TuiDriver` (CLAUDE.md's testing
@@ -23,8 +25,8 @@ use quadraui::Rect;
 
 /// `TuiBackend::char_width`/`line_height`'s own values — the
 /// architectural `1.0` that flags a cell-grid backend and sends
-/// `quantise_horizontal`/`quantise_vertical` through the nominal
-/// 8×16-cell fallback instead of a real font measurement.
+/// `quantise_spacing_horizontal`/`quantise_spacing_vertical` through the
+/// nominal 8×16-cell fallback instead of a real font measurement.
 const TUI_CHAR_WIDTH: f32 = 1.0;
 const TUI_LINE_HEIGHT: f32 = 1.0;
 
@@ -85,8 +87,10 @@ fn a_16px_gap_leaves_exactly_one_blank_row() {
 
 #[test]
 fn padding_xy_gives_the_documented_per_axis_cell_insets_on_tui() {
-    // `{x: 12, y: 8}` -- round(12 / 8) = 2 columns each side,
-    // round(8 / 16) = round(0.5) = 1 row each side (ties round up).
+    // `{x: 12, y: 8}` -- round(12 / 8) = 2 columns each side. `y: 8` is
+    // exactly the tie point for the vertical axis (half of the nominal
+    // 16px cell): round(8 / 16) = round(0.5) = 1 row each side, ties
+    // rounding up rather than down.
     let area = Rect::new(0.0, 0.0, 80.0, 24.0);
     let insets = EdgeInsets::xy(12.0, 8.0);
     let inset = insets.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);

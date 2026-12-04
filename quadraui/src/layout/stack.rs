@@ -17,13 +17,17 @@
 //!   [`crate::Split`] and reinsert it after the split is laid out.
 //! - [`Spacing`]/[`EdgeInsets`] and the `quantise_*` helpers convert
 //!   portable surface-native-pixel spacing into a backend's native units.
-//!   On a cell-grid backend (TUI) that conversion rounds **to the
-//!   nearest** whole cell per axis — ties round up — rather than always
-//!   rounding up, so a small native px gap (a 4px gap, Bruno-sized
-//!   padding) can collapse to `0` cells instead of costing a whole blank
-//!   row/column on every use. See [`NOMINAL_CELL_PX_WIDTH`]/
-//!   [`NOMINAL_CELL_PX_HEIGHT`] and [`quantise_horizontal`]/
-//!   [`quantise_vertical`] for the exact rule.
+//!   `padding`/`margin`/`gap` go through [`quantise_spacing_horizontal`]/
+//!   [`quantise_spacing_vertical`], which on a cell-grid backend (TUI)
+//!   round **to the nearest** whole cell per axis — ties round up —
+//!   rather than always rounding up, so a small native px gap (a 4px gap,
+//!   Bruno-sized padding) can collapse to `0` cells instead of costing a
+//!   whole blank row/column on every use. A size constraint (`Fixed`,
+//!   `min`, `max`, a grid track) instead goes through
+//!   [`quantise_horizontal`]/[`quantise_vertical`], which keep rounding
+//!   **up**, so a declared size never shrinks below what was asked for.
+//!   See [`NOMINAL_CELL_PX_WIDTH`]/[`NOMINAL_CELL_PX_HEIGHT`] for the
+//!   exact rules.
 //!
 //! Everything here is pure geometry over [`Rect`] and `f32`: no backend,
 //! no descriptor tree.
@@ -322,17 +326,19 @@ impl EdgeInsets {
         }
     }
 
-    /// Shrinks `rect` by these insets: `top`/`bottom` quantised via
-    /// [`quantise_vertical`] against `line_height`, `left`/`right` via
-    /// [`quantise_horizontal`] against `char_width` — the per-axis
-    /// native-unit metrics `Backend::char_width`/`Backend::line_height`
-    /// report. Floored at zero width/height so an inset wider than `rect`
-    /// never produces a negative size.
+    /// Shrinks `rect` by these insets (`padding`): `top`/`bottom`
+    /// quantised via [`quantise_spacing_vertical`] against `line_height`,
+    /// `left`/`right` via [`quantise_spacing_horizontal`] against
+    /// `char_width` — the per-axis native-unit metrics
+    /// `Backend::char_width`/`Backend::line_height` report, rounded to
+    /// the nearest whole unit since padding is spacing, not a size
+    /// constraint. Floored at zero width/height so an inset wider than
+    /// `rect` never produces a negative size.
     pub fn inset(&self, rect: Rect, char_width: f32, line_height: f32) -> Rect {
-        let top = quantise_vertical(self.top, line_height);
-        let bottom = quantise_vertical(self.bottom, line_height);
-        let left = quantise_horizontal(self.left, char_width);
-        let right = quantise_horizontal(self.right, char_width);
+        let top = quantise_spacing_vertical(self.top, line_height);
+        let bottom = quantise_spacing_vertical(self.bottom, line_height);
+        let left = quantise_spacing_horizontal(self.left, char_width);
+        let right = quantise_spacing_horizontal(self.right, char_width);
         let width = (rect.width - left - right).max(0.0);
         let height = (rect.height - top - bottom).max(0.0);
         Rect::new(rect.x + left, rect.y + top, width, height)
@@ -350,18 +356,21 @@ impl EdgeInsets {
 /// Every value here is in **surface-native pixels**, exactly like
 /// [`crate::Style::padding`] — a caller picks the same number regardless of
 /// which backend paints it. On a pixel backend (GTK/macOS/Win) that number
-/// already is the native unit, so [`quantise_horizontal`]/
-/// [`quantise_vertical`] only round away sub-pixel noise. On `TuiBackend`
-/// the native unit is one terminal cell and `Backend::char_width`/
-/// `line_height` both report `1.0`, which cannot supply a pixel-to-cell
-/// conversion; the quantisers fall back to [`NOMINAL_CELL_PX_WIDTH`]/
-/// [`NOMINAL_CELL_PX_HEIGHT`] (a nominal 8×16 terminal cell) and round
-/// `round(px / nominal_cell_px)` to the **nearest** whole cell, ties
-/// rounding up — so a small native px value (a 4px gap, Bruno-sized
-/// padding) collapses to `0` cells instead of costing a whole blank
-/// row/column, while a value that is structurally meant to read as
-/// spacing still shows. [`quantise_margin_horizontal`]/
-/// [`quantise_margin_vertical`] apply the same rule to `margin`.
+/// already is the native unit, so [`quantise_spacing_horizontal`]/
+/// [`quantise_spacing_vertical`] only round away sub-pixel noise. On
+/// `TuiBackend` the native unit is one terminal cell and
+/// `Backend::char_width`/`line_height` both report `1.0`, which cannot
+/// supply a pixel-to-cell conversion; the quantisers fall back to
+/// [`NOMINAL_CELL_PX_WIDTH`]/[`NOMINAL_CELL_PX_HEIGHT`] (a nominal 8×16
+/// terminal cell) and round `round(px / nominal_cell_px)` to the
+/// **nearest** whole cell, ties rounding up — so a small native px value
+/// (a 4px gap, Bruno-sized padding) collapses to `0` cells instead of
+/// costing a whole blank row/column, while a value that is structurally
+/// meant to read as spacing still shows. [`quantise_margin_horizontal`]/
+/// [`quantise_margin_vertical`] apply the same rule to `margin`. A size
+/// constraint (`Fixed`, `min`, `max`, a grid track) is not spacing and
+/// keeps rounding up via [`quantise_horizontal`]/[`quantise_vertical`] —
+/// see those functions' own docs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Spacing {
     pub padding: EdgeInsets,
@@ -401,10 +410,10 @@ impl Spacing {
         let margin_h = quantise_margin_horizontal(self.margin, char_width) * 2.0;
         let margin_v = quantise_margin_vertical(self.margin, line_height) * 2.0;
         let pad = &self.padding;
-        let pad_h =
-            quantise_horizontal(pad.left, char_width) + quantise_horizontal(pad.right, char_width);
-        let pad_v =
-            quantise_vertical(pad.top, line_height) + quantise_vertical(pad.bottom, line_height);
+        let pad_h = quantise_spacing_horizontal(pad.left, char_width)
+            + quantise_spacing_horizontal(pad.right, char_width);
+        let pad_v = quantise_spacing_vertical(pad.top, line_height)
+            + quantise_spacing_vertical(pad.bottom, line_height);
         super::NaturalSize::new(
             content.width.map(|w| w + pad_h + margin_h),
             content.height.map(|h| h + pad_v + margin_v),
@@ -413,34 +422,42 @@ impl Spacing {
 }
 
 /// Nominal pixel width of one terminal cell — the pixel reference
-/// [`quantise_horizontal`] falls back to on a cell-grid backend, whose
-/// `Backend::char_width()` reports `1.0` rather than a real font
-/// measurement.
+/// [`quantise_horizontal`]/[`quantise_spacing_horizontal`] fall back to on
+/// a cell-grid backend, whose `Backend::char_width()` reports `1.0`
+/// rather than a real font measurement.
 ///
-/// # Rounding rule
+/// # Two rounding rules, same reference cell
 ///
-/// [`quantise_horizontal`] converts a horizontal px value to cells with
-/// `round(px / NOMINAL_CELL_PX_WIDTH)`, i.e. **nearest**, not
-/// [`f32::ceil`] — ties (exactly half a cell) round up, matching
-/// [`f32::round`]. So with the default 8px cell: `4px → 1` column, `8px →
-/// 1`, `12px → 2`. An app author who picks one native-looking px number
-/// (say, a 4–8px gap meant to read as "tight" on a pixel backend) gets
-/// the TUI-appropriate cell count for free, rather than every nonzero
-/// value costing at least one whole column.
+/// [`quantise_horizontal`] (a size constraint: `Fixed`, `min`, `max`, a
+/// grid track) converts a horizontal px value to cells with
+/// `ceil(px / NOMINAL_CELL_PX_WIDTH)`, so a declared size never shrinks
+/// below what was asked for: `4px → 1` column, `8px → 1`, `9px → 2`.
+///
+/// [`quantise_spacing_horizontal`] (`padding`/`margin`/`gap`) instead
+/// rounds to the **nearest** whole cell, ties rounding up
+/// ([`f32::round`]'s rule): `4px → 1` column, `8px → 1`, `12px → 2`. An
+/// app author who picks one native-looking px number (say, a 4–8px gap
+/// meant to read as "tight" on a pixel backend) gets the TUI-appropriate
+/// cell count for free, rather than every nonzero value costing at least
+/// one whole column.
 pub const NOMINAL_CELL_PX_WIDTH: f32 = 8.0;
 
 /// Nominal pixel height of one terminal cell — [`NOMINAL_CELL_PX_WIDTH`]'s
-/// vertical counterpart, consumed by [`quantise_vertical`].
+/// vertical counterpart, consumed by [`quantise_vertical`]/
+/// [`quantise_spacing_vertical`].
 ///
-/// # Rounding rule
+/// # Two rounding rules, same reference cell
 ///
-/// [`quantise_vertical`] converts a vertical px value to cells with
-/// `round(px / NOMINAL_CELL_PX_HEIGHT)`, i.e. **nearest**, not
-/// [`f32::ceil`] — ties round up. So with the default 16px cell: `4px`
-/// and `6px → 0` rows, `8px → 1`, `24px → 2`. This is the fix for a small
-/// native vertical gap/padding (4–8px, sized to look right on a pixel
-/// backend) becoming a full blank row on every axis use on TUI — it now
-/// collapses to `0` rows unless it clears half a cell.
+/// [`quantise_vertical`] (a size constraint) converts a vertical px value
+/// to cells with `ceil(px / NOMINAL_CELL_PX_HEIGHT)`: `4px → 1` row, `16px
+/// → 1`, `17px → 2`.
+///
+/// [`quantise_spacing_vertical`] (`padding`/`margin`/`gap`) rounds to the
+/// **nearest** whole row instead, ties rounding up: `4px` and `6px → 0`
+/// rows, `8px → 1`, `24px → 2`. This is the fix for a small native
+/// vertical gap/padding (4–8px, sized to look right on a pixel backend)
+/// becoming a full blank row on every axis use on TUI — it now collapses
+/// to `0` rows unless it clears half a cell.
 pub const NOMINAL_CELL_PX_HEIGHT: f32 = 16.0;
 
 /// Converts a raw spacing value (surface-native pixels) into native units
@@ -457,31 +474,52 @@ fn native_units(value: f32, metric: f32, nominal_cell_px: f32) -> f32 {
     }
 }
 
-/// Rounds a horizontal spacing value to the **nearest** whole horizontal
-/// native unit (ties round up, [`f32::round`]'s rule) — see
-/// [`NOMINAL_CELL_PX_WIDTH`] for the worked examples and [`Spacing`]'s doc
-/// for the TUI/pixel-backend split. `char_width` is the painting
-/// backend's `Backend::char_width()`.
+/// Rounds a horizontal **size constraint** (`Fixed`, `min`, `max`, a grid
+/// track) up to the next whole horizontal native unit — never below what
+/// was declared — see [`NOMINAL_CELL_PX_WIDTH`] for the worked examples.
+/// `char_width` is the painting backend's `Backend::char_width()`. Use
+/// [`quantise_spacing_horizontal`] for `padding`/`margin`/`gap`, which
+/// round to the nearest unit instead.
 pub fn quantise_horizontal(value: f32, char_width: f32) -> f32 {
-    native_units(value, char_width, NOMINAL_CELL_PX_WIDTH).round()
+    native_units(value, char_width, NOMINAL_CELL_PX_WIDTH).ceil()
 }
 
 /// [`quantise_horizontal`]'s vertical counterpart — see
 /// [`NOMINAL_CELL_PX_HEIGHT`] for the worked examples. `line_height` is
-/// the painting backend's `Backend::line_height()`.
+/// the painting backend's `Backend::line_height()`. Use
+/// [`quantise_spacing_vertical`] for `padding`/`margin`/`gap`.
 pub fn quantise_vertical(value: f32, line_height: f32) -> f32 {
+    native_units(value, line_height, NOMINAL_CELL_PX_HEIGHT).ceil()
+}
+
+/// Rounds a horizontal **spacing** value (`padding`/`margin`/`gap`) to
+/// the **nearest** whole horizontal native unit (ties round up,
+/// [`f32::round`]'s rule) — see [`NOMINAL_CELL_PX_WIDTH`] for the worked
+/// examples and [`Spacing`]'s doc for the TUI/pixel-backend split.
+/// `char_width` is the painting backend's `Backend::char_width()`. Use
+/// [`quantise_horizontal`] for a size constraint (`Fixed`, `min`, `max`,
+/// a grid track), which always rounds up instead.
+pub fn quantise_spacing_horizontal(value: f32, char_width: f32) -> f32 {
+    native_units(value, char_width, NOMINAL_CELL_PX_WIDTH).round()
+}
+
+/// [`quantise_spacing_horizontal`]'s vertical counterpart — see
+/// [`NOMINAL_CELL_PX_HEIGHT`] for the worked examples. `line_height` is
+/// the painting backend's `Backend::line_height()`.
+pub fn quantise_spacing_vertical(value: f32, line_height: f32) -> f32 {
     native_units(value, line_height, NOMINAL_CELL_PX_HEIGHT).round()
 }
 
-/// [`quantise_horizontal`]'s rounding rule, for a horizontal `margin`
-/// edge — margin, padding and gap all round the same way per axis.
+/// [`quantise_spacing_horizontal`]'s rounding rule, for a horizontal
+/// `margin` edge — margin, padding and gap all round the same way per
+/// axis.
 pub fn quantise_margin_horizontal(value: f32, char_width: f32) -> f32 {
-    quantise_horizontal(value, char_width)
+    quantise_spacing_horizontal(value, char_width)
 }
 
 /// [`quantise_margin_horizontal`]'s vertical counterpart.
 pub fn quantise_margin_vertical(value: f32, line_height: f32) -> f32 {
-    quantise_vertical(value, line_height)
+    quantise_spacing_vertical(value, line_height)
 }
 
 // ── A whole stack: sizes, positions, wrapping ──────────────────────────────
@@ -559,12 +597,13 @@ pub fn stack_rects(
         );
     }
     let n = children.len();
-    let (main_metric, quantise_main): (f32, fn(f32, f32) -> f32) = if horizontal {
-        (char_width, quantise_horizontal)
-    } else {
-        (line_height, quantise_vertical)
-    };
-    let gap = quantise_main(style.gap, main_metric);
+    let (main_metric, quantise_main, quantise_spacing_main): (f32, Quantise, Quantise) =
+        if horizontal {
+            (char_width, quantise_horizontal, quantise_spacing_horizontal)
+        } else {
+            (line_height, quantise_vertical, quantise_spacing_vertical)
+        };
+    let gap = quantise_spacing_main(style.gap, main_metric);
     let container_main = if horizontal { area.width } else { area.height };
     let usable_main = (container_main - gap * (n - 1) as f32).max(0.0);
 
@@ -644,26 +683,33 @@ fn stack_rects_wrapped(
     natural: &mut dyn FnMut(usize) -> NaturalSize,
 ) -> Vec<Rect> {
     let n = children.len();
-    let (main_metric, cross_metric, quantise_main, quantise_cross): (f32, f32, Quantise, Quantise) =
-        if horizontal {
-            (
-                char_width,
-                line_height,
-                quantise_horizontal,
-                quantise_vertical,
-            )
-        } else {
-            (
-                line_height,
-                char_width,
-                quantise_vertical,
-                quantise_horizontal,
-            )
-        };
-    let gap = quantise_main(style.gap, main_metric);
+    let (main_metric, cross_metric, quantise_main, quantise_spacing_main, quantise_spacing_cross): (
+        f32,
+        f32,
+        Quantise,
+        Quantise,
+        Quantise,
+    ) = if horizontal {
+        (
+            char_width,
+            line_height,
+            quantise_horizontal,
+            quantise_spacing_horizontal,
+            quantise_spacing_vertical,
+        )
+    } else {
+        (
+            line_height,
+            char_width,
+            quantise_vertical,
+            quantise_spacing_vertical,
+            quantise_spacing_horizontal,
+        )
+    };
+    let gap = quantise_spacing_main(style.gap, main_metric);
     // The distance between lines runs along the cross axis, so it is
-    // quantised by the cross-axis rule against the cross metric.
-    let cross_gap = quantise_cross(style.gap, cross_metric);
+    // quantised by the cross-axis spacing rule against the cross metric.
+    let cross_gap = quantise_spacing_cross(style.gap, cross_metric);
     let container_main = if horizontal { area.width } else { area.height };
 
     let mut specs: Vec<MainAxisSpec> = Vec::with_capacity(n);
@@ -803,13 +849,14 @@ pub fn apply_split_gap(layout: &mut SplitLayout, horizontal: bool, gap: f32) {
 
 /// Divides `area` into `n` equal shares, side by side when `horizontal` or
 /// stacked top-to-bottom otherwise, with `gap` between adjacent shares —
-/// quantised via [`quantise_horizontal`] (against `char_width`) when
-/// `horizontal`, or [`quantise_vertical`] (against `line_height`)
-/// otherwise, so the distance between two shares is always a whole number
-/// of TUI cells. The shares themselves stay fractional. Returns an empty
-/// `Vec` for `n == 0`. When `gap` alone consumes the whole of `area`, every
-/// share is zero-sized and its origin clamps to `area`'s far edge, so the
-/// geometry never escapes `area`.
+/// quantised via [`quantise_spacing_horizontal`] (against `char_width`)
+/// when `horizontal`, or [`quantise_spacing_vertical`] (against
+/// `line_height`) otherwise, so the distance between two shares is
+/// always a whole number of TUI cells. The shares themselves stay
+/// fractional. Returns an empty `Vec` for `n == 0`. When `gap` alone
+/// consumes the whole of `area`, every share is zero-sized and its
+/// origin clamps to `area`'s far edge, so the geometry never escapes
+/// `area`.
 pub fn split_rects_with_gap(
     area: Rect,
     n: usize,
@@ -822,9 +869,9 @@ pub fn split_rects_with_gap(
         return Vec::new();
     }
     let gap = if horizontal {
-        quantise_horizontal(gap, char_width)
+        quantise_spacing_horizontal(gap, char_width)
     } else {
-        quantise_vertical(gap, line_height)
+        quantise_spacing_vertical(gap, line_height)
     };
     let n_f = n as f32;
     let total_gap = gap * (n.saturating_sub(1)) as f32;
@@ -876,52 +923,61 @@ mod tests {
 
     #[test]
     fn quantise_horizontal_shrinks_pixels_into_cells_on_a_cell_grid_backend() {
-        // round(12 / 8) = round(1.5) = 2, not 12 cells.
+        // ceil(12 / 8) = 2, not 12 cells.
         assert_eq!(quantise_horizontal(12.0, TUI_CHAR_WIDTH), 2.0);
     }
 
     #[test]
     fn quantise_vertical_shrinks_pixels_into_cells_on_a_cell_grid_backend() {
-        // round(12 / 16) = round(0.75) = 1.
+        // ceil(12 / 16) = 1.
         assert_eq!(quantise_vertical(12.0, TUI_LINE_HEIGHT), 1.0);
     }
 
     #[test]
-    fn quantise_horizontal_drops_a_small_gap_below_half_a_cell_on_tui() {
-        // round(4 / 8) = round(0.5) = 1 (ties round up) -- see
-        // quantise_horizontal_rounds_a_sub_half_cell_gap_to_zero_on_tui for
-        // a value that clears zero but not a half cell.
+    fn quantise_horizontal_rounds_a_size_constraint_up_even_for_a_small_value() {
+        // ceil(4 / 8) = 1: a size constraint (Fixed/min/max/grid track)
+        // never shrinks below what was declared, unlike the
+        // nearest-rounding spacing quantisers below.
         assert_eq!(quantise_horizontal(4.0, TUI_CHAR_WIDTH), 1.0);
     }
 
     #[test]
-    fn quantise_horizontal_rounds_a_sub_half_cell_gap_to_zero_on_tui() {
+    fn quantise_spacing_horizontal_rounds_a_half_cell_gap_up_on_tui() {
+        // round(4 / 8) = round(0.5) = 1 (ties round up) -- see
+        // quantise_spacing_horizontal_rounds_a_sub_half_cell_gap_to_zero_on_tui
+        // for a value that clears zero but not a half cell.
+        assert_eq!(quantise_spacing_horizontal(4.0, TUI_CHAR_WIDTH), 1.0);
+    }
+
+    #[test]
+    fn quantise_spacing_horizontal_rounds_a_sub_half_cell_gap_to_zero_on_tui() {
         // round(3 / 8) = round(0.375) = 0: a gap narrower than half a
         // cell collapses rather than costing a whole column.
-        assert_eq!(quantise_horizontal(3.0, TUI_CHAR_WIDTH), 0.0);
+        assert_eq!(quantise_spacing_horizontal(3.0, TUI_CHAR_WIDTH), 0.0);
     }
 
     #[test]
-    fn quantise_vertical_collapses_a_small_native_gap_to_zero_rows_on_tui() {
+    fn quantise_spacing_vertical_collapses_a_small_native_gap_to_zero_rows_on_tui() {
         // round(4 / 16) = round(0.25) = 0: a 4px native gap collapses to
         // zero rows rather than costing a whole blank row.
-        assert_eq!(quantise_vertical(4.0, TUI_LINE_HEIGHT), 0.0);
+        assert_eq!(quantise_spacing_vertical(4.0, TUI_LINE_HEIGHT), 0.0);
     }
 
     #[test]
-    fn quantise_vertical_rounds_a_16px_gap_to_exactly_one_row() {
-        assert_eq!(quantise_vertical(16.0, TUI_LINE_HEIGHT), 1.0);
+    fn quantise_spacing_vertical_rounds_a_16px_gap_to_exactly_one_row() {
+        assert_eq!(quantise_spacing_vertical(16.0, TUI_LINE_HEIGHT), 1.0);
     }
 
     #[test]
-    fn quantise_margin_horizontal_rounds_to_nearest_like_quantise_horizontal() {
+    fn quantise_margin_horizontal_rounds_to_nearest_like_quantise_spacing_horizontal() {
         // round(4 / 8) = round(0.5) = 1 (ties round up), same as padding/gap.
         assert_eq!(quantise_margin_horizontal(4.0, TUI_CHAR_WIDTH), 1.0);
     }
 
     #[test]
     fn quantise_margin_horizontal_rounds_down_when_closer_to_the_lower_unit() {
-        // round(9 / 8) = round(1.125) = 1, not 2 -- nearest, not ceil.
+        // round(9 / 8) = round(1.125) = 1, not 2 -- nearest, not ceil,
+        // unlike a size constraint's quantise_horizontal.
         assert_eq!(quantise_margin_horizontal(9.0, TUI_CHAR_WIDTH), 1.0);
     }
 
@@ -965,7 +1021,8 @@ mod tests {
             gap: 0.0,
         };
         let inset = spacing.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        // round(12 / 8) = 2 columns each side, round(12 / 16) = 1 row each side.
+        // round(12 / 8) = 2 columns each side, round(12 / 16) = round(0.75)
+        // = 1 row each side (nearest, via quantise_spacing_*).
         assert_eq!(inset, Rect::new(2.0, 1.0, 80.0 - 4.0, 24.0 - 2.0));
     }
 
