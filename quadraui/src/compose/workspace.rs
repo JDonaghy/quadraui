@@ -899,7 +899,7 @@ impl Primitive for Workspace {
 /// stored: [`Primitive::layout`] derives it from the active document every
 /// frame.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkspaceState {
     /// The tab strip's interaction state.
     pub tab_bar: TabBarState,
