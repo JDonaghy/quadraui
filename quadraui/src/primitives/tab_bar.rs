@@ -106,7 +106,8 @@
 //! integration, and `src/tui_main/mod.rs` (post-`terminal.draw` block)
 //! for TUI.
 
-use crate::event::{Key, MouseButton, NamedKey, Rect};
+use crate::event::{Key, MouseButton, NamedKey, Point, Rect};
+use crate::primitive::Units;
 use crate::types::{Color, Icon, Modifiers, WidgetId};
 use serde::{Deserialize, Serialize};
 
@@ -1405,6 +1406,20 @@ pub enum TabBarEvent {
     /// [`TabChrome::focused_index`] (with focus-visible composition) on
     /// the next render.
     FocusMoved { index: usize },
+    /// A press-drag-release gesture moved tab `from_index` to `to_index`
+    /// within this same bar. Both indices are positions in `TabBar.tabs`
+    /// *before* the move — the same "before and after" convention
+    /// [`crate::compose::tab_group::TabGroupEvent::TabReordered`] uses,
+    /// so an app already moving a `Vec` element for that event moves it
+    /// the same way here (`Vec::remove(from_index)` then
+    /// `Vec::insert(to_index, _)`).
+    ///
+    /// Reordering across two different `TabBar`s (dragging a tab out of
+    /// one pane's strip and into another's) is
+    /// [`crate::compose::tab_group::TabGroup`]'s job, not this one's: a
+    /// bar only ever hit-tests against its own layout, so it can't see a
+    /// tab land outside itself.
+    TabReordered { from_index: usize, to_index: usize },
 }
 
 // Shared paint implementation, written against
@@ -3509,6 +3524,46 @@ impl WidgetAction for TabBarEvent {
     }
 }
 
+/// A pressed tab, and — once the press travels past the drag threshold —
+/// a same-bar reorder candidate tracked by hit-testing the pointer
+/// against this bar's own resolved layout.
+///
+/// `origin`/`target_index` live only in this bar's own local coordinate
+/// space; a drag that crosses into another pane's strip is
+/// [`crate::compose::tab_group::TabGroup`]'s job, which tracks its own
+/// cross-pane drag state and never re-delivers a `Move`/`Up` into this
+/// bar's own [`Interactive::handle`] once it has intercepted the
+/// originating `Down`.
+///
+/// `Point` (an `f32` pair) keeps [`TabBarState`] from deriving `Eq`,
+/// matching every other primitive's state that carries pointer geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TabBarDrag {
+    /// Index of the tab the press landed on, in `TabBar.tabs`.
+    from_index: usize,
+    /// Where the press landed, in this bar's own local coordinate space.
+    origin: Point,
+    /// Whether the press has travelled past the drag threshold.
+    active: bool,
+    /// The tab index currently under the pointer, once `active`. Starts
+    /// equal to `from_index` and tracks whichever tab [`Interactive::handle`]
+    /// resolves the pointer over (a close button counts as its own tab's
+    /// body for this purpose).
+    target_index: usize,
+}
+
+/// How far a pressed tab must travel before the press becomes a drag —
+/// one cell, or a few pixels, the same threshold
+/// [`crate::compose::tab_group::TabGroup`]'s own cross-pane tab drag
+/// uses, so a tab doesn't start reordering on a click's own sub-pixel
+/// jitter.
+fn tab_bar_drag_threshold(units: Units) -> f32 {
+    match units {
+        Units::Cells => 1.0,
+        _ => 4.0,
+    }
+}
+
 /// [`Interactive::State`] for [`TabBar`] — see this section's module doc
 /// for why it carries only the keyboard-focused tab index,
 /// [`TabChrome::focused_index`]'s live counterpart.
@@ -3516,7 +3571,7 @@ impl WidgetAction for TabBarEvent {
 /// `#[non_exhaustive]`: a future field add here is additive, same
 /// convention as [`TabBarLayout`].
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TabBarState {
     /// The tab Left/Right has moved keyboard focus to. `None` until the
     /// first arrow press. The app threads this back onto the next
@@ -3529,6 +3584,11 @@ pub struct TabBarState {
     /// [`crate::behaviour::row_window::HostLatch`]. An app that never
     /// echoes [`TabBarEvent::TabActivated`] still sees the click.
     pub active: crate::behaviour::row_window::HostLatch<Option<usize>>,
+    /// A tab press, once it travels past the drag threshold, tracked as
+    /// a same-bar reorder candidate. `None` when no tab is pressed;
+    /// cleared on release regardless of whether the drag ever became
+    /// active.
+    drag: Option<TabBarDrag>,
 }
 
 impl TabBarState {
@@ -3545,6 +3605,44 @@ impl TabBarState {
             Some(i) if i > closed => Some(i - 1),
             other => other,
         });
+    }
+
+    /// Renumber after tab `from` moves to `to` (as
+    /// [`TabBarEvent::TabReordered`] reports): the tab the active latch
+    /// names follows the same `Vec::remove` + `Vec::insert` shift an app
+    /// applies to its own tab list, so the active tab stays pointed at
+    /// the same logical tab across the reorder.
+    pub fn reorder(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        self.active.map(|idx| {
+            idx.map(|i| {
+                if i == from {
+                    to
+                } else if from < to && i > from && i <= to {
+                    i - 1
+                } else if to < from && i >= to && i < from {
+                    i + 1
+                } else {
+                    i
+                }
+            })
+        });
+    }
+
+    /// Whether a tab press has travelled past the drag threshold and is
+    /// currently being dragged to reorder — for a host that wants to
+    /// paint a drag-in-progress affordance of its own.
+    pub fn dragging_tab(&self) -> Option<usize> {
+        self.drag.filter(|d| d.active).map(|d| d.from_index)
+    }
+
+    /// The tab index an active drag is currently hovering, i.e. where it
+    /// would land if released now. `None` unless [`Self::dragging_tab`]
+    /// is also `Some`.
+    pub fn drag_target(&self) -> Option<usize> {
+        self.drag.filter(|d| d.active).map(|d| d.target_index)
     }
 }
 
@@ -3642,6 +3740,82 @@ impl TabBar {
             }
         }
     }
+
+    /// A pointer move while a tab press is armed (see the `Down` arm of
+    /// [`Interactive::handle`]). Travelling past [`tab_bar_drag_threshold`]
+    /// turns the press into an active drag; once active, every further
+    /// move (including this one) re-hit-tests `local` against this bar's
+    /// own `layout` and updates [`TabBarDrag::target_index`] to whichever
+    /// tab it lands on (a close button counts as its own tab's body). A
+    /// move that lands outside every tab — off either end of the strip,
+    /// or over a scroll chevron — leaves the previous target standing
+    /// rather than losing the drag.
+    ///
+    /// No drag armed (nothing pressed, or the press was on a close
+    /// button / right segment / scroll chevron) answers
+    /// [`Handled::Ignored`] so an unrelated hover-tracking `Move` still
+    /// bubbles normally.
+    fn handle_drag_move(
+        &self,
+        state: &mut TabBarState,
+        local: Point,
+        layout: &TabBarPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<TabBarEvent> {
+        let Some(drag) = state.drag.as_mut() else {
+            return Handled::Ignored;
+        };
+        if !drag.active {
+            let threshold = tab_bar_drag_threshold(cx.units());
+            if (local.x - drag.origin.x).abs() < threshold
+                && (local.y - drag.origin.y).abs() < threshold
+            {
+                return Handled::Consumed;
+            }
+            drag.active = true;
+        }
+        if let TabBarHit::Tab(index) | TabBarHit::TabClose(index) =
+            layout.layout.hit_test(local.x, local.y)
+        {
+            drag.target_index = index;
+        }
+        cx.request_redraw();
+        Handled::Consumed
+    }
+
+    /// A left release: ends a drag candidate armed by the `Down` arm of
+    /// [`Interactive::handle`], emitting [`TabBarEvent::TabReordered`]
+    /// when it became an active drag that landed on a different tab than
+    /// it started on. Always releases the pointer capture that `Down`
+    /// arm took, and always clears `state.drag`, regardless of whether a
+    /// reorder resulted.
+    fn handle_drag_release(
+        &self,
+        state: &mut TabBarState,
+        local: Point,
+        layout: &TabBarPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<TabBarEvent> {
+        // One last retarget so a release that never generated an
+        // intervening `Move` (a same-cell-sized jump) still lands on
+        // whatever tab is under the pointer right now.
+        let _ = self.handle_drag_move(state, local, layout, cx);
+        let Some(drag) = state.drag.take() else {
+            return Handled::Ignored;
+        };
+        cx.release_pointer();
+        if !drag.active {
+            return Handled::Consumed;
+        }
+        cx.request_redraw();
+        if drag.target_index == drag.from_index {
+            return Handled::Consumed;
+        }
+        Handled::Event(TabBarEvent::TabReordered {
+            from_index: drag.from_index,
+            to_index: drag.target_index,
+        })
+    }
 }
 
 impl Interactive for TabBar {
@@ -3690,6 +3864,19 @@ impl Interactive for TabBar {
                     cx.request_focus(None);
                     state.focused_index = Some(index);
                     state.activate(self, index);
+                    // Arms a reorder candidate for this press; see
+                    // `handle_drag_move`/`handle_drag_release` for how it
+                    // becomes a `TabReordered`. Capturing the pointer here
+                    // (rather than only once the drag threshold is
+                    // crossed) is what keeps `Move`/`Up` routed to this
+                    // bar even once the pointer leaves its bounds.
+                    state.drag = Some(TabBarDrag {
+                        from_index: index,
+                        origin: *local,
+                        active: false,
+                        target_index: index,
+                    });
+                    cx.capture_pointer();
                     Handled::Event(TabBarEvent::TabActivated { index })
                 }
                 TabBarHit::TabClose(index) => {
@@ -3708,6 +3895,16 @@ impl Interactive for TabBar {
                     Handled::Ignored
                 }
             },
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                ..
+            } => self.handle_drag_move(state, *local, layout, cx),
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(MouseButton::Left),
+                local,
+                ..
+            } => self.handle_drag_release(state, *local, layout, cx),
             RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
                 self.handle_key_routed(state, key, modifiers, cx)
             }
@@ -3744,6 +3941,15 @@ impl Interactive for TabBar {
             crate::UiEvent::TabBar(id, TabBarEvent::TabClosed { index }) if *id == self.id => {
                 state.close(*index);
             }
+            crate::UiEvent::TabBar(
+                id,
+                TabBarEvent::TabReordered {
+                    from_index,
+                    to_index,
+                },
+            ) if *id == self.id => {
+                state.reorder(*from_index, *to_index);
+            }
             _ => {}
         }
     }
@@ -3768,6 +3974,8 @@ mod interactive_tests {
     struct MockHost {
         focus_requests: Vec<Option<crate::interactive::SubTarget>>,
         emitted: Vec<crate::UiEvent>,
+        captures: u32,
+        releases: u32,
     }
 
     impl EventHost for MockHost {
@@ -3777,8 +3985,12 @@ mod interactive_tests {
         fn request_focus(&mut self, _id: &WidgetId, sub: Option<crate::interactive::SubTarget>) {
             self.focus_requests.push(sub);
         }
-        fn capture_pointer(&mut self, _id: &WidgetId) {}
-        fn release_pointer(&mut self) {}
+        fn capture_pointer(&mut self, _id: &WidgetId) {
+            self.captures += 1;
+        }
+        fn release_pointer(&mut self) {
+            self.releases += 1;
+        }
         fn set_cursor(&mut self, _cursor: PointerShape) {}
         fn request_redraw(&mut self) {}
         fn emit(&mut self, event: crate::UiEvent) {
@@ -3786,6 +3998,17 @@ mod interactive_tests {
         }
         fn units(&self) -> Units {
             Units::Cells
+        }
+    }
+
+    /// A left-button pointer event at `local`, the `RoutedEvent` shape
+    /// every drag test below assembles for down/move/up alike.
+    fn pointer(kind: PointerKind, local: (f32, f32)) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind,
+            sub: None,
+            local: Point::new(local.0, local.1),
+            mods: Modifiers::default(),
         }
     }
 
@@ -4109,6 +4332,220 @@ mod interactive_tests {
             let outcome = b.handle(&mut state, &click, &layout, &mut cx);
             assert_eq!(outcome, Handled::Event(TabBarEvent::TabClosed { index: 0 }));
         }
+    }
+
+    /// A press on tab 0, a move past the drag threshold onto tab 2, and a
+    /// release there reorders tab 0 to index 2 — the pointer capture
+    /// `Down` takes is released exactly once, matching the single
+    /// `capture_pointer` call.
+    #[test]
+    fn press_move_past_threshold_then_release_on_another_tab_reorders() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        for layout in layout_regimes(&b) {
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+
+            let tab0 = layout.layout.tab_center(0).expect("tab 0 visible");
+            let tab2 = layout.layout.tab_center(2).expect("tab 2 visible");
+
+            let down = b.handle(
+                &mut state,
+                &pointer(PointerKind::Down(MouseButton::Left), tab0),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(down, Handled::Event(TabBarEvent::TabActivated { index: 0 }));
+
+            let moved = b.handle(
+                &mut state,
+                &pointer(PointerKind::Move, tab2),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(moved, Handled::Consumed);
+
+            let released = b.handle(
+                &mut state,
+                &pointer(PointerKind::Up(MouseButton::Left), tab2),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(
+                released,
+                Handled::Event(TabBarEvent::TabReordered {
+                    from_index: 0,
+                    to_index: 2,
+                })
+            );
+            assert_eq!(host.captures, 1, "Down arms the drag with one capture");
+            assert_eq!(host.releases, 1, "Up releases the capture exactly once");
+        }
+    }
+
+    /// A press and release with no movement in between is a plain click,
+    /// not a reorder — the drag never crosses
+    /// [`tab_bar_drag_threshold`], so release answers [`Handled::Consumed`]
+    /// rather than a spurious `TabReordered { from_index: 0, to_index: 0 }`.
+    #[test]
+    fn press_and_release_at_the_same_point_does_not_reorder() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let tab0 = layout.layout.tab_center(0).expect("tab 0 visible");
+        let _ = b.handle(
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), tab0),
+            &layout,
+            &mut cx,
+        );
+        let released = b.handle(
+            &mut state,
+            &pointer(PointerKind::Up(MouseButton::Left), tab0),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(released, Handled::Consumed);
+        assert_eq!(host.releases, 1);
+    }
+
+    /// A drag that crosses the threshold but is released back over its
+    /// own starting tab is a no-op, not a `TabReordered { from_index: 1,
+    /// to_index: 1 }` — the same "dropped at the same position" rule
+    /// [`crate::compose::tab_drag::resolve_tab_drop`] applies to a
+    /// cross-pane drag.
+    #[test]
+    fn drag_released_back_on_its_own_tab_is_a_no_op() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let tab1 = layout.layout.tab_center(1).expect("tab 1 visible");
+        let tab2 = layout.layout.tab_center(2).expect("tab 2 visible");
+        let _ = b.handle(
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), tab1),
+            &layout,
+            &mut cx,
+        );
+        let moved = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, tab2),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(moved, Handled::Consumed);
+        let back = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, tab1),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(back, Handled::Consumed);
+        let released = b.handle(
+            &mut state,
+            &pointer(PointerKind::Up(MouseButton::Left), tab1),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(released, Handled::Consumed);
+    }
+
+    /// A move that lands outside every tab (past the last one) keeps the
+    /// drag's previous target rather than losing it, and a release there
+    /// still reorders onto that last-known target.
+    #[test]
+    fn drag_move_past_the_last_tab_keeps_the_previous_target() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let tab0 = layout.layout.tab_center(0).expect("tab 0 visible");
+        let tab2 = layout.layout.tab_center(2).expect("tab 2 visible");
+        let _ = b.handle(
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), tab0),
+            &layout,
+            &mut cx,
+        );
+        let moved = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, tab2),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(moved, Handled::Consumed);
+
+        // Far past the strip's right edge — hit-tests to `Empty`.
+        let off_strip = (tab2.0 + 1000.0, tab2.1);
+        let moved_off = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, off_strip),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(moved_off, Handled::Consumed);
+
+        let released = b.handle(
+            &mut state,
+            &pointer(PointerKind::Up(MouseButton::Left), off_strip),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            released,
+            Handled::Event(TabBarEvent::TabReordered {
+                from_index: 0,
+                to_index: 2,
+            }),
+            "the last tab under the pointer (tab 2) stays the target \
+             even once the pointer moves off the strip"
+        );
+    }
+
+    /// [`TabBarEvent::TabReordered`] delivered through [`Interactive::
+    /// follow_event`] renumbers the active-tab latch the same way an
+    /// app's own `Vec::remove` + `Vec::insert` would, for a bar naming
+    /// this one and is ignored for any other.
+    #[test]
+    fn follow_event_reorders_the_active_latch_only_for_this_bar() {
+        let b = bar(&["a", "b", "c"], 0);
+        let mut state = TabBarState::default();
+        state.activate(&b, 1);
+        assert_eq!(b.resolved_active(Some(&state)), Some(1));
+
+        let other = crate::UiEvent::TabBar(
+            WidgetId::new("elsewhere"),
+            TabBarEvent::TabReordered {
+                from_index: 0,
+                to_index: 2,
+            },
+        );
+        crate::interactive::Interactive::follow_event(&b, &mut state, &other);
+        assert_eq!(
+            b.resolved_active(Some(&state)),
+            Some(1),
+            "a reorder naming another bar must not renumber this one"
+        );
+
+        // Tab 0 moves to index 2 ("a", "b", "c" -> "b", "c", "a"); the
+        // active tab (originally index 1, "b") is now at index 0.
+        let reordered = crate::UiEvent::TabBar(
+            b.id,
+            TabBarEvent::TabReordered {
+                from_index: 0,
+                to_index: 2,
+            },
+        );
+        crate::interactive::Interactive::follow_event(&b, &mut state, &reordered);
+        assert_eq!(b.resolved_active(Some(&state)), Some(0));
     }
 
     #[test]

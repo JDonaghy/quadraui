@@ -205,6 +205,8 @@ mod split_tree_app;
 mod status_bar_priority_demo;
 #[path = "../examples/common/submenu_app.rs"]
 mod submenu_app;
+#[path = "../examples/common/tab_bar_reorder_demo.rs"]
+mod tab_bar_reorder_demo;
 #[path = "../examples/common/tab_chrome_demo.rs"]
 mod tab_chrome_demo;
 #[path = "../examples/common/tab_group_demo.rs"]
@@ -301,6 +303,7 @@ use split_app::SplitApp;
 use split_tree_app::SplitTreeApp;
 use status_bar_priority_demo::StatusBarPriorityDemo;
 use submenu_app::SubmenuApp;
+use tab_bar_reorder_demo::TabBarReorderDemo;
 use tab_chrome_demo::TabChromeDemo;
 use tab_group_demo::TabGroupDemo;
 use tab_icons_demo::TabIconsDemo;
@@ -8752,6 +8755,97 @@ fn wide_tab_bar_demo_right_then_enter_activates_the_next_tab() {
         driver.screen_contains("active: tab 1"),
         "Right + Enter must activate tab 1:\n{}",
         driver.screen()
+    );
+}
+
+// ─── TabBarReorderDemo: press-drag-release reorders a tab ──────────────────
+//
+// `TabBar::handle`'s own drag state machine, driven through the real
+// `event -> handle -> render` path: `TuiDriver::drag` sends a `Down` on
+// one tab, a `Move` onto another (far enough to cross the drag
+// threshold), and an `Up` there — which the runtime's generic pointer
+// capture (armed by `TabBar`'s own `Down` arm) keeps routed to the bar
+// throughout, even once the drag crosses outside its strip.
+
+/// The demo's own tab bar id — `tab_center` needs it the same way every
+/// other tab-bar driver test does (see `tab_icons_bar_id`).
+fn tab_bar_reorder_demo_bar_id() -> quadraui::WidgetId {
+    quadraui::WidgetId::new("tab-bar-reorder-demo:tabs")
+}
+
+#[test]
+fn tab_bar_reorder_demo_initial_screen_paints_all_four_tabs_in_order() {
+    let driver = TuiDriver::new(TabBarReorderDemo::new(), 100, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("order: one.rs, two.rs, three.rs, four.rs"),
+        "all four tabs must paint in their starting order:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("last reorder: none"),
+        "no drag has happened yet:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_reorder_demo_q_exits() {
+    let mut driver = TuiDriver::new(TabBarReorderDemo::new(), 100, 10);
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should exit the tab bar reorder demo");
+}
+
+/// A click with no movement is still a plain activation, not a reorder —
+/// `TabBar`'s drag never crosses the threshold when the release lands on
+/// the same point as the press.
+#[test]
+fn tab_bar_reorder_demo_click_with_no_drag_only_activates() {
+    let mut driver = TuiDriver::new(TabBarReorderDemo::new(), 100, 10);
+    let bar = tab_bar_reorder_demo_bar_id();
+    let (x, y) = driver
+        .tab_center(&bar, 1)
+        .expect("tab 1 (two.rs) should have painted geometry");
+
+    driver.drag(x, y, x, y);
+
+    assert!(
+        driver.screen_contains("last reorder: none"),
+        "a press+release at the same point must not reorder:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("order: one.rs, two.rs, three.rs, four.rs"),
+        "the tab order must be unchanged:\n{}",
+        driver.screen()
+    );
+}
+
+/// Dragging tab 0 past tab 2 and releasing there reorders the demo's own
+/// `tabs: Vec<String>` the same way an app's real tab list would move —
+/// `one.rs` ends up after `three.rs`, and the status line echoes both
+/// the `TabReordered { from_index: 0, to_index: 2 }` event and the new
+/// order.
+#[test]
+fn tab_bar_reorder_demo_drag_tab_0_past_tab_2_reorders_the_list() {
+    let mut driver = TuiDriver::new(TabBarReorderDemo::new(), 100, 10);
+    let bar = tab_bar_reorder_demo_bar_id();
+    let (x0, y0) = driver
+        .tab_center(&bar, 0)
+        .expect("tab 0 (one.rs) should have painted geometry");
+    let (x2, y2) = driver
+        .tab_center(&bar, 2)
+        .expect("tab 2 (three.rs) should have painted geometry");
+
+    driver.drag(x0, y0, x2, y2);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("last reorder: 0 -> 2"),
+        "the demo should echo the TabReordered event:\n{screen}"
+    );
+    assert!(
+        screen.contains("order: two.rs, three.rs, one.rs, four.rs"),
+        "one.rs should have moved to index 2, shifting two.rs and \
+         three.rs down by one:\n{screen}"
     );
 }
 
