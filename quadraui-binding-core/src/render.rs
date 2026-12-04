@@ -1320,8 +1320,24 @@ mod tests {
     }
 
     #[test]
-    fn inset_for_spacing_drops_a_sub_cell_margin_on_a_pixel_backend() {
+    fn inset_for_spacing_rounds_a_sub_cell_margin_to_the_nearest_unit_on_a_pixel_backend() {
         let area = Rect::new(0.0, 0.0, 100.0, 50.0);
+        // 0.3 is under half a native unit, so it rounds down to zero margin.
+        let c = container(
+            0,
+            Spacing {
+                padding: EdgeInsets::default(),
+                margin: 0.3,
+                gap: 0.0,
+            },
+        );
+        let inset = inset_for_spacing(area, &c, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
+        assert_eq!(
+            inset, area,
+            "a margin under half a native unit rounds down to zero"
+        );
+
+        // 0.5 is exactly half a native unit, which rounds up (ties round up).
         let c = container(
             0,
             Spacing {
@@ -1331,7 +1347,11 @@ mod tests {
             },
         );
         let inset = inset_for_spacing(area, &c, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        assert_eq!(inset, area, "a margin under one native unit drops to zero");
+        assert_eq!(
+            inset,
+            Rect::new(1.0, 1.0, 98.0, 48.0),
+            "a margin at exactly half a native unit rounds up to one"
+        );
     }
 
     /// The blocking regression this module exists to pin down: a pixel
@@ -1350,7 +1370,7 @@ mod tests {
             },
         );
         let inset = inset_for_spacing(area, &c, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        // ceil(12 / 8) = 2 columns each side, ceil(12 / 16) = 1 row each side.
+        // round(12 / 8) = 2 columns each side, round(12 / 16) = 1 row each side.
         assert_eq!(inset.x, 2.0);
         assert_eq!(inset.y, 1.0);
         assert_eq!(inset.width, 80.0 - 4.0);
@@ -1477,24 +1497,23 @@ mod tests {
     }
 
     /// A `Horizontal` split's `first_min`/`second_min` bound the pane's
-    /// *width*, so they quantise against `char_width` — `10` (portable
-    /// px) quantises to `ceil(10 / 8) = 2` cells on `TuiBackend`, not the
-    /// `ceil(10 / 16) = 1` a `line_height`-keyed quantisation (the pre-fix
-    /// behaviour, which also skipped quantising altogether) would've
-    /// produced.
+    /// *width*, so they quantise against `char_width` — `12` (portable
+    /// px) rounds to `round(12 / 8) = 2` cells on `TuiBackend`, not the
+    /// `round(12 / 16) = 1` a `line_height`-keyed quantisation would
+    /// produce.
     #[test]
     fn horizontal_split_min_quantises_against_char_width() {
-        let (first, _second) = paint_split_with_min(SplitDirection::Horizontal, 10.0, 100, 10);
+        let (first, _second) = paint_split_with_min(SplitDirection::Horizontal, 12.0, 100, 10);
         assert_eq!(first.width, 2.0);
     }
 
     /// [`horizontal_split_min_quantises_against_char_width`]'s `Vertical`
     /// counterpart: `first_min`/`second_min` bound the pane's *height*
-    /// there, so the same `10` quantises against `line_height` instead —
-    /// `ceil(10 / 16) = 1` cell.
+    /// there, so the same `12` quantises against `line_height` instead —
+    /// `round(12 / 16) = 1` cell.
     #[test]
     fn vertical_split_min_quantises_against_line_height() {
-        let (first, _second) = paint_split_with_min(SplitDirection::Vertical, 10.0, 10, 100);
+        let (first, _second) = paint_split_with_min(SplitDirection::Vertical, 12.0, 10, 100);
         assert_eq!(first.height, 1.0);
     }
 
@@ -2055,7 +2074,7 @@ mod tests {
                     // `SectionSize::Fixed` is decoded in the same portable
                     // surface-native-pixel unit as `padding`/`margin`/
                     // `gap`; `80` quantises to exactly `10` cells on
-                    // `TuiBackend` (`ceil(80 / 8) = 10`).
+                    // `TuiBackend` (`round(80 / 8) = 10`).
                     leaf_child("fixed", SectionSize::Fixed(80), None, None),
                     leaf_child("w2", SectionSize::Weight(2.0), None, None),
                     leaf_child("w1", SectionSize::Weight(1.0), None, None),
@@ -2128,7 +2147,7 @@ mod tests {
                 vec![
                     // A tiny `Fixed` floored by `min` (both in the same
                     // portable px unit: `120` quantises to `15` cells,
-                    // `ceil(120 / 8) = 15`).
+                    // `round(120 / 8) = 15`).
                     leaf_child("floored", SectionSize::Fixed(1), Some(120.0), None),
                     // The only other (flex) child, capped by `max` (`40`
                     // quantises to `5` cells) -- same single-pass clamp
@@ -2312,8 +2331,8 @@ mod tests {
     /// vertical) distance, so it is quantised by `quantise_vertical`
     /// against `line_height`, not `quantise_horizontal` against
     /// `char_width` the way the gap *within* each line is — `"gap": 16`
-    /// quantises to `2` cells horizontally (`ceil(16 / 8)`) but only `1`
-    /// cell vertically (`ceil(16 / 16)`) on [`TuiBackend`], so the two
+    /// quantises to `2` cells horizontally (`round(16 / 8)`) but only `1`
+    /// cell vertically (`round(16 / 16)`) on [`TuiBackend`], so the two
     /// gaps in this test must differ.
     #[test]
     fn wrap_line_gap_is_quantised_by_the_cross_axis_rule_not_the_main_axis_one() {
