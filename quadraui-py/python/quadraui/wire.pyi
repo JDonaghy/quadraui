@@ -1915,6 +1915,7 @@ class TabBarEvent(TypedDict):
     ButtonClicked: NotRequired[_TabBarEventButtonClicked]  # User clicked a right-side segment with a non-`None` id.
     KeyPressed: NotRequired[_TabBarEventKeyPressed]  # A key was pressed with the tab bar focused and the primitive didn't consume it.
     FocusMoved: NotRequired[_TabBarEventFocusMoved]  # Left/Right moved the keyboard-focused tab to this new index.
+    TabReordered: NotRequired[_TabBarEventTabReordered]  # A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar.
 
 class TabBarGlyphs(TypedDict):
     """Optional app-supplied override for the close and dirty (unsaved) marks a tab bar paints."""
@@ -3156,6 +3157,10 @@ class _TabBarEventTabActivated(TypedDict):
 
 class _TabBarEventTabClosed(TypedDict):
     index: int
+
+class _TabBarEventTabReordered(TypedDict):
+    from_index: int
+    to_index: int
 
 class _TabDropInstructionDict(TypedDict):
     Reorder: NotRequired[_TabDropInstructionReorder]  # Reorder the tab within its own pane.

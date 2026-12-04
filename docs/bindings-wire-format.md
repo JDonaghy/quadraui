@@ -947,6 +947,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TabBarEventKeyPressed`](#wire-_tabbareventkeypressed)
 - [`_TabBarEventTabActivated`](#wire-_tabbareventtabactivated)
 - [`_TabBarEventTabClosed`](#wire-_tabbareventtabclosed)
+- [`_TabBarEventTabReordered`](#wire-_tabbareventtabreordered)
 - [`_TabDropInstructionDict`](#wire-_tabdropinstructiondict)
 - [`_TabDropInstructionMoveToPane`](#wire-_tabdropinstructionmovetopane)
 - [`_TabDropInstructionReorder`](#wire-_tabdropinstructionreorder)
@@ -4108,6 +4109,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ButtonClicked` | `_TabBarEventButtonClicked` | User clicked a right-side segment with a non-`None` id. |
 | `KeyPressed` | `_TabBarEventKeyPressed` | A key was pressed with the tab bar focused and the primitive didn't consume it. |
 | `FocusMoved` | `_TabBarEventFocusMoved` | Left/Right moved the keyboard-focused tab to this new index. |
+| `TabReordered` | `_TabBarEventTabReordered` | A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar. |
 
 <a id="wire-tabbarglyphs"></a>
 #### `TabBarGlyphs`
@@ -6456,6 +6458,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `index` | `number` | yes |  |
+
+<a id="wire-_tabbareventtabreordered"></a>
+#### `_TabBarEventTabReordered`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `from_index` | `number` | yes |  |
+| `to_index` | `number` | yes |  |
 
 <a id="wire-_tabdropinstructiondict"></a>
 #### `_TabDropInstructionDict`
