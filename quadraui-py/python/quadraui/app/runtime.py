@@ -225,7 +225,11 @@ def _accepts_positional_ctx(fn: Callable[..., Any]) -> bool:
 
 # Maps a container-event wrapper's own key (`event["Tree"]`, `event["DataTable"]`,
 # ...) to {variant_name: (callback_name, args_from_payload)} -- the shape
-# every typed leaf node constructor's own `on_*` keyword documents.
+# every typed leaf node constructor's own `on_*` keyword documents. A unit
+# variant with no payload (`Breadcrumbs`' own `"EditRequested"`) arrives as
+# a bare string rather than a one-key dict; `args_from_payload` for one of
+# those is still called, with an empty dict, so every entry has the same
+# shape regardless of which form its variant takes on the wire.
 _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]]] = {
     "Tree": {
         "RowClicked": ("on_click", lambda p: (p["path"], p["button"])),
@@ -269,6 +273,11 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "TabClosed": ("on_close", lambda p: (p["index"],)),
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
         "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
+    },
+    "Breadcrumbs": {
+        "CrumbClicked": ("on_click", lambda p: (p["index"],)),
+        "EditRequested": ("on_edit_request", lambda _p: ()),
+        "CrumbMenuRequested": ("on_crumb_menu", lambda p: (p["index"], p["position"])),
     },
     "StatusBar": {
         "SegmentClicked": ("on_segment_click", lambda p: (p["id"],)),
@@ -954,6 +963,18 @@ class App:
             if container not in event:
                 continue
             widget_id, activation = event[container]
+            if isinstance(activation, str):
+                # A unit variant (no payload) arrives as a bare string, e.g.
+                # `Breadcrumbs`' own `EditRequested`.
+                entry = variants.get(activation)
+                if entry is None:
+                    return False
+                callback_name, extract_args = entry
+                callback = self._registry.get(widget_id, {}).get(callback_name)
+                if callback is not None:
+                    self._invoke_callback(callback, *extract_args({}))
+                    return True
+                return False
             if not isinstance(activation, dict):
                 return False
             for variant_name, (callback_name, extract_args) in variants.items():

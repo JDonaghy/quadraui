@@ -36,12 +36,14 @@ if TYPE_CHECKING:
     # module docstring -- so this import only runs under a type checker.
     from quadraui.wire import (
         Accelerator,
+        BreadcrumbsOverflow,
         Cell as CellDescriptor,
         CellEditMode,
         CellEditState,
         Color,
         Column as ColumnDescriptor,
         ControlWidth,
+        Crumb as CrumbDescriptor,
         DataRow as DataRowDescriptor,
         FormSpacing,
         Icon,
@@ -73,6 +75,7 @@ __all__ = [
     "Scroll",
     "Tab",
     "Tabs",
+    "Breadcrumbs",
     "Tree",
     "Table",
     "TreeTable",
@@ -1547,6 +1550,50 @@ def Toolbar(buttons: list["ToolbarButtonDescriptor"], *, id: Optional[str] = Non
     explicit `id=` if constructing a fresh one inside `view()` itself."""
     resolved_id = id if id is not None else f"auto:toolbar:{next(_toolbar_auto_ids)}"
     return {"id": resolved_id, "buttons": buttons}
+
+
+def Breadcrumbs(
+    crumbs: Sequence["CrumbDescriptor"],
+    *,
+    id: Optional[str] = None,
+    overflow: Optional["BreadcrumbsOverflow"] = None,
+    separator: Optional[str] = None,
+    has_focus: Optional[bool] = None,
+    focused_index: Optional[int] = None,
+    on_click: Optional[Callable[[int], None]] = None,
+    on_edit_request: Optional[Callable[[], None]] = None,
+    on_crumb_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Breadcrumbs` path bar -- a file manager's address/path bar.
+    `crumbs` is a plain list of `Crumb` `TypedDict`s (`{"text": ...}`,
+    optionally `"icon"`), per this module's own doc on not re-validating a
+    shape your type checker already knows.
+
+    `on_click(index)` fires on `CrumbClicked` -- a crumb was clicked (or
+    activated via Enter/Space while it holds keyboard focus).
+    `on_edit_request()` fires when a click lands on the bar's own empty
+    trailing space (past the last crumb), the host's cue to swap in a
+    text field for "Go to Folder". `on_crumb_menu(index, position)` fires
+    on a right-click landing on a crumb (`CrumbMenuRequested`), for an
+    Explorer-style sibling menu opened at `position`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "crumbs": list(crumbs)}
+        if overflow is not None:
+            payload["overflow"] = overflow
+        if separator is not None:
+            payload["separator"] = separator
+        if has_focus is not None:
+            payload["has_focus"] = has_focus
+        if focused_index is not None:
+            payload["focused_index"] = focused_index
+        return {"id": node_id, "breadcrumbs": payload}
+
+    callbacks = _callbacks(on_click=on_click, on_edit_request=on_edit_request, on_crumb_menu=on_crumb_menu)
+    return _sized(Node("breadcrumbs", id, callbacks, {}, build), size, min, max)
 
 
 # --- application menu bar ------------------------------------------------
