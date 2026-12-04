@@ -1,7 +1,8 @@
 """`examples/file_manager.py`, ported onto `quadraui.app`: the same
 cross-backend two-pane file manager (lazily-loaded folders-only tree on the
-left, one closable data-table tab per opened folder on the right, a live
-status bar), but every interactive leaf now carries its own `on_*`
+left, one closable, draggable-to-reorder data-table tab per opened folder
+on the right, a live status bar), but every interactive leaf now carries
+its own `on_*`
 callback instead of `FileManager._handle` switching on widget id and event
 shape. Scroll, the split ratio, the active tab, and the tree's own
 selection/navigation state are all framework-owned widget state -- nothing
@@ -404,6 +405,14 @@ class FileManager:
         if 0 <= index < len(self.open):
             del self.open[index]
 
+    def _reorder_tab(self, from_index: int, to_index: int) -> None:
+        """A tab drag completed: keep `self.open` -- the order the next
+        render's `Tabs(...)` walks to build its tab list -- in sync with
+        the strip's own already-applied reorder."""
+        if 0 <= from_index < len(self.open) and 0 <= to_index < len(self.open):
+            folder = self.open.pop(from_index)
+            self.open.insert(to_index, folder)
+
     def _on_tree_children_requested(self, node_id: str) -> None:
         """A lazy branch (`has_children` with no `children` of its own) was
         expanded for the first time: read its real subfolders and resend
@@ -480,7 +489,7 @@ class FileManager:
             Tab(self._details_view(i, folder), title=folder.name, closable=True)
             for i, folder in enumerate(self.open)
         ]
-        return Tabs(tabs, id="fm:tabs", closable=True, on_close=self._close_tab)
+        return Tabs(tabs, id="fm:tabs", closable=True, on_close=self._close_tab, on_reorder=self._reorder_tab)
 
     def _details_view(self, index: int, folder: Node) -> AppNode:
         """One details tab's contents, as whichever widget `self.view_mode`

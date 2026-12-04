@@ -325,6 +325,7 @@ const CONTAINER_EVENT_MAP: Record<
   TabBar: {
     TabClosed: ["on_close", (p) => [p.index]],
     TabActivated: ["on_activate", (p) => [p.index]],
+    TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
   },
   StatusBar: {
     SegmentClicked: ["on_segment_click", (p) => [p.id]],
