@@ -28,7 +28,12 @@ A callback mutating app/component state needs no explicit "please
 redraw" call: `QuiApp` already repaints once per `step()` whenever a
 render callback is registered (see `QuiApp`'s own module doc), so the
 mutation a callback makes is already visible by the time that same
-`step()` returns.
+`step()` returns. An `async def` `on_*` callback is the one exception:
+every dispatch site above calls it through `App._invoke_callback`, which
+schedules its coroutine instead of running it to completion inline, so a
+mutation it makes after its own `await` renders only once that task
+finishes and something steps again -- `App.drain` in a headless test, or
+the next wake a live `run`/`run_async` session observes.
 """
 
 from __future__ import annotations
@@ -389,6 +394,7 @@ class App:
         self._quit_requested = False
         self._dispatching = False
         self._registry: Dict[str, Dict[str, Callable[..., None]]] = {}
+        self._pending_tasks: "set[asyncio.Task[Any]]" = set()
         self._component_states: Dict[Any, Dict[str, Any]] = {}
         self._menu_views: Dict[str, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
@@ -485,7 +491,9 @@ class App:
             def _resolve(button_id: str) -> None:
                 from quadraui import aio as _aio  # local import: avoids a cycle
 
-                _aio.schedule_callback(self._waker, on_resolve, button_id)
+                task = _aio.schedule_callback(self._waker, on_resolve, button_id)
+                if task is not None:
+                    self._track_pending(task)
 
             self._pending_dialog_resolve = _resolve
             self.actions.show_overlay("message_dialog", descriptor, None)
@@ -619,6 +627,91 @@ class App:
         self.reload_count += 1
         return True
 
+    # --- async callbacks / drain ----------------------------------------------
+
+    def _track_pending(self, task: "asyncio.Task[Any]") -> None:
+        """Keeps `task` in `_pending_tasks` until it finishes -- the set
+        `App.drain` waits on. Shared by `confirm`'s `_resolve`/
+        `_resolve_future` (whose own `on_resolve` may be `async def`) and
+        `_invoke_callback` (a dispatched node callback that turned out to
+        be one)."""
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
+
+    def _invoke_callback(self, callback: Callable[..., Any], *args: Any) -> None:
+        """Calls a node-registered `on_*` callback (`on_click`,
+        `on_activate`, a form field's `on_change`, ...) with `args` and, if
+        it is `async def` -- so `callback(*args)` just handed back a
+        coroutine instead of running anything -- schedules that coroutine
+        on the currently running asyncio loop via
+        `quadraui.aio.schedule_coroutine` instead of leaving it an
+        unawaited, never-run coroutine object (and a Python "coroutine was
+        never awaited" warning).
+
+        Every `_dispatch*` call site in this class calls a registered
+        callback through here rather than directly, so an `async def`
+        `on_*` works uniformly no matter which event shape routed to it.
+        Needs a running asyncio loop only when the callback it is given
+        actually is `async def` -- a plain (sync, the original and still
+        default shape) callback runs exactly as before, with no `asyncio`
+        call on this path at all.
+
+        The scheduled task is tracked in `_pending_tasks` (see
+        `_track_pending`) until it finishes, which is what `App.drain`
+        waits on, and `schedule_coroutine` itself makes sure
+        `self._waker.notify()` prompts a re-step once it does, so a model
+        mutation the callback makes after its own `await` renders the same
+        way a synchronous callback's mutation already does -- just not
+        before that `await` returns.
+        """
+        result = callback(*args)
+        if inspect.iscoroutine(result):
+            from quadraui.aio import schedule_coroutine as _schedule_coroutine
+
+            self._track_pending(_schedule_coroutine(self._waker, result))
+
+    async def drain(self, timeout: float = 5.0) -> bool:
+        """Steps this headless app until every task `_invoke_callback`/
+        `confirm`'s `on_resolve` scheduled has finished and the render its
+        mutation produced has already happened, or `timeout` seconds
+        elapse first -- the deterministic "wait for background work, then
+        check the screen" a headless test needs instead of a hand-rolled
+        retry loop around `step()`.
+
+        Needs a currently running asyncio loop -- the same one those tasks
+        were scheduled on -- so call it as `await app.drain(...)` from an
+        `async def` test, same as `step()` is still called directly from
+        one (see `test_confirm_on_resolve_async_def_is_scheduled_as_a_task`
+        in `tests/test_app_layer.py` for that shape already in use).
+
+        Steps once immediately (so an event already pushed, e.g. by
+        `push_event`, dispatches and gets a chance to schedule a task
+        before this looks at `_pending_tasks` at all), then alternates
+        waiting for at least one outstanding task to finish with another
+        `step()` -- which renders whatever that task's own mutation left
+        behind -- until none remain. A task one of those steps goes on to
+        schedule (a callback's own coroutine scheduling another, or a
+        fresh event dispatched by that render) is picked up by the next
+        loop iteration, same as the first.
+
+        Returns `True` once every task is finished and rendered; `False`
+        if `timeout` elapses first with some still outstanding -- this
+        never raises on a timeout, so a caller checks the return value
+        rather than catching an exception.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        self.step()
+        while self._pending_tasks:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            done, _pending = await asyncio.wait(set(self._pending_tasks), timeout=remaining)
+            if not done:
+                return False
+            self.step()
+        return True
+
     # --- render / dispatch ---------------------------------------------------
 
     def _render(self) -> Any:
@@ -721,7 +814,7 @@ class App:
         if callback is None:
             return False
         if "hit" not in event:
-            callback()
+            self._invoke_callback(callback)
         return True
 
     def _dispatch_form_field_event(self, event: Dict[str, Any]) -> bool:
@@ -746,7 +839,7 @@ class App:
             callback = self._registry.get(field_id, {}).get(callback_name) if field_id is not None else None
             if callback is None:
                 return False
-            callback(*extract_args(payload))
+            self._invoke_callback(callback, *extract_args(payload))
             return True
         return False
 
@@ -781,7 +874,7 @@ class App:
                 if _is_activate_key(name):
                     callback = focused_callbacks.get("on_click")
                     if callback is not None:
-                        callback()
+                        self._invoke_callback(callback)
                         return True
                 elif name == "Escape":
                     # `TextField` has no Escape behaviour of its own (an
@@ -791,7 +884,7 @@ class App:
                     # doc.
                     callback = focused_callbacks.get("on_cancel")
                     if callback is not None:
-                        callback()
+                        self._invoke_callback(callback)
                         return True
             return False
 
@@ -803,7 +896,7 @@ class App:
             widget = event["ButtonActivated"].get("widget")
             callback = self._registry.get(widget, {}).get("on_click") if widget else None
             if callback is not None:
-                callback()
+                self._invoke_callback(callback)
                 return True
             return False
 
@@ -840,7 +933,7 @@ class App:
             widget = event["MenuActivated"]
             callback = self._registry.get(widget, {}).get("on_activate")
             if callback is not None:
-                callback(widget)
+                self._invoke_callback(callback, widget)
                 return True
             return False
 
@@ -853,7 +946,7 @@ class App:
             payload = event["RowsRequested"]
             callback = self._registry.get(payload.get("id"), {}).get("on_rows_requested")
             if callback is not None:
-                callback(payload["start"], payload["count"])
+                self._invoke_callback(callback, payload["start"], payload["count"])
                 return True
             return False
 
@@ -867,7 +960,7 @@ class App:
                 if variant_name in activation:
                     callback = self._registry.get(widget_id, {}).get(callback_name)
                     if callback is not None:
-                        callback(*extract_args(activation[variant_name]))
+                        self._invoke_callback(callback, *extract_args(activation[variant_name]))
                         return True
                     return False
             return False
