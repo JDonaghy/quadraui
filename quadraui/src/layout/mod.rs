@@ -903,8 +903,8 @@ mod tests {
             TUI_LINE_HEIGHT,
         );
         // On a cell-grid backend a `Fixed` track is in portable
-        // surface-native pixels: 16px is `ceil(16 / 8) = 2` cells wide and
-        // `ceil(16 / 16) = 1` cell tall.
+        // surface-native pixels: 16px is `round(16 / 8) = 2` cells wide
+        // and `round(16 / 16) = 1` cell tall.
         assert_eq!(cells[0], Rect::new(0.0, 0.0, 2.0, 1.0));
         // The `Weight` tracks take whatever the `Fixed` ones left.
         assert_eq!(cells[3], Rect::new(2.0, 1.0, 78.0, 23.0));

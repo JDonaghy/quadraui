@@ -180,8 +180,8 @@ pub struct Style {
     ///
     /// **TUI story: cell-quantised.** A sub-cell padding has no grid
     /// position to paint into; a TUI rasteriser that wants to honour this
-    /// token rounds it up to whole cells first — `ceil(padding /
-    /// nominal_cell_px)`, **not** `padding / Backend::char_width()`:
+    /// token rounds it to the *nearest* whole cell first — `round(padding
+    /// / nominal_cell_px)`, **not** `padding / Backend::char_width()`:
     /// `char_width`/`line_height` report `1.0` on a cell-grid backend (the
     /// native unit already *is* one cell, architecturally) rather than a
     /// real font pixel size, so they can't supply the pixel reference this
@@ -195,8 +195,9 @@ pub struct Style {
     /// `padding`/`margin`/`gap` keys a Python/JS render callback's
     /// `"row"`/`"column"` layout-tree node may declare) is a *live* call
     /// site of this identical rule, nominal constant and all — see that
-    /// type's own doc for why ceiling to a whole native unit degrades
-    /// correctly on both a pixel backend and TUI from the same formula.
+    /// type's own doc for why rounding to the nearest whole native unit
+    /// degrades correctly on both a pixel backend and TUI from the same
+    /// formula, without a small native value costing a whole cell.
     ///
     /// Default `8.0` — VS Code's own hover-card/quick-pick body padding.
     pub padding: f32,

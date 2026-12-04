@@ -18,8 +18,9 @@
 //! like the bindings' `Column`/`Row`), clamped by an optional `min`/`max`.
 //! `fixed`, `min`, `max` and the container spacing (`gap`, `padding`) are
 //! surface-native pixels, the same values the bindings' wire format takes:
-//! a pixel backend uses them as they are, and TUI rounds them up to whole
-//! cells against a nominal 8×16 cell (see [`crate::Spacing`]).
+//! a pixel backend uses them as they are, and TUI rounds them to the
+//! *nearest* whole cell against a nominal 8×16 cell (see
+//! [`crate::Spacing`]).
 
 use std::any::Any;
 
