@@ -26,8 +26,8 @@ use std::any::Any;
 
 use crate::event::{Rect, UiEvent};
 use crate::layout::stack::{
-    quantise_horizontal, quantise_vertical, stack_rects, Align, EdgeInsets, Justify, Spacing,
-    StackChild, StackStyle,
+    quantise_spacing_horizontal, quantise_spacing_vertical, stack_rects, Align, EdgeInsets,
+    Justify, Spacing, StackChild, StackStyle,
 };
 use crate::layout::NaturalSize;
 use crate::primitive::{DynWidget, LayoutCtx, Size};
@@ -614,9 +614,9 @@ impl<M> Node<M> {
                 spacing,
             } => {
                 let gap = if *horizontal {
-                    quantise_horizontal(style.gap, m.char_width)
+                    quantise_spacing_horizontal(style.gap, m.char_width)
                 } else {
-                    quantise_vertical(style.gap, m.line_height)
+                    quantise_spacing_vertical(style.gap, m.line_height)
                 };
                 let content = NaturalSize::stacked(
                     children.iter().map(|child| child.natural(ctx, m, avail)),
