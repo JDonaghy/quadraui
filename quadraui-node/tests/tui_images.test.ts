@@ -137,6 +137,18 @@ try:
 finally:
     if proc.poll() is None:
         os.killpg(proc.pid, signal.SIGKILL)
+    # A still-pending write to the pty (its buffer full, since the loop
+    # above stopped draining it once it saw the stop marker) can leave a
+    # killed child undead indefinitely: keep draining here too, so that
+    # pending write unblocks and the kernel can finish tearing it down.
+    drain_deadline = time.monotonic() + 10
+    while proc.poll() is None and time.monotonic() < drain_deadline:
+        ready, _, _ = select.select([master], [], [], 0.1)
+        if ready:
+            try:
+                os.read(master, 65536)
+            except OSError:
+                break
     proc.wait(timeout=10)
     os.close(master)
 sys.stdout.write(out.hex())
