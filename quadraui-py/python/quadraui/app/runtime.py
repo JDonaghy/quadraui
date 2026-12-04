@@ -267,6 +267,22 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
     "StatusBar": {
         "SegmentClicked": ("on_segment_click", lambda p: (p["id"],)),
     },
+    "CellGrid": {
+        "Navigated": (
+            "on_navigate",
+            lambda p: (p["cursor"], p.get("selection_anchor"), p["row_scroll"], p["col_scroll"]),
+        ),
+        "CursorMoved": ("on_cursor_move", lambda p: (p["row"], p["col"])),
+        "CellsRequested": (
+            "on_cells_requested",
+            lambda p: (p["row_start"], p["col_start"], p["rows"], p["cols"]),
+        ),
+        "CellEditRequested": ("on_edit_request", lambda p: (p["row"], p["col"])),
+        "CellEditStarted": ("on_edit_start", lambda p: (p["row"], p["col"], p["edit"])),
+        "CellEditChanged": ("on_edit_change", lambda p: (p["row"], p["col"], p["edit"])),
+        "CellEditCommitted": ("on_edit_commit", lambda p: (p["row"], p["col"], p["text"])),
+        "CellEditCancelled": ("on_edit_cancel", lambda p: (p["row"], p["col"])),
+    },
 }
 
 

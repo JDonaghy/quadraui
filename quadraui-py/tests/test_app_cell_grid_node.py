@@ -4,7 +4,10 @@ sizing options: `row_height`/`col_width` reach the wire as the portable
 `default_row_height`/`default_col_width` a hand-built descriptor would use),
 and `col_widths` turns a number/`"Nfr"`/`"auto"` into the wire `col_sizes`
 map -- the same contract `quadraui-node/tests/app_cell_grid_node.test.ts`
-covers on the Node side.
+covers on the Node side. Also covers `on_navigate` actually firing through
+the real `event -> handle -> render` path -- `App._handle`'s
+`_CONTAINER_EVENT_MAP` needs a `"CellGrid"` entry for any of this builder's
+eight callbacks to ever run.
 
 Run against a built wheel/extension, e.g.:
 
@@ -72,3 +75,39 @@ def test_row_count_and_col_count_default_to_the_cells_shape():
     assert payload["row_count"] == 2
     # The widest row, not the first one.
     assert payload["col_count"] == 3
+
+
+def test_an_arrow_key_fires_on_navigate_with_the_new_cursor():
+    # The grid carries no state of its own across renders: `cursor` here
+    # is the app's own state, written back by `on_navigate` the way the
+    # builder's docstring requires -- see `_apply` in `test_cell_grid.py`
+    # for the lower-level equivalent of this round trip.
+    state = {"cursor": (0, 0)}
+    seen = []
+
+    def on_navigate(cursor, selection_anchor, row_scroll, col_scroll):
+        state["cursor"] = cursor
+        seen.append(cursor)
+
+    def view():
+        return CellGrid(
+            [["a1", "b1"], ["a2", "b2"]],
+            id="grid",
+            cursor=state["cursor"],
+            has_focus=True,
+            on_navigate=on_navigate,
+        )
+
+    app = App(40, 12, view=view)
+    ui = harness(app)
+    ui.focus("grid")
+    ui.press("Right")
+    assert seen == [(0, 1)]
+
+
+def test_on_cursor_move_fires_on_a_bare_cursor_moved_event():
+    seen = []
+    ui = _ui([["a1", "b1"]], has_focus=True, on_cursor_move=lambda row, col: seen.append((row, col)))
+    ui.focus("grid")
+    ui.dispatch({"CellGrid": ["grid", {"CursorMoved": {"row": 0, "col": 1}}]})
+    assert seen == [(0, 1)]

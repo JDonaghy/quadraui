@@ -543,6 +543,7 @@ window \"quadraui\" [focused]
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),

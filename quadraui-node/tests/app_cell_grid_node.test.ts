@@ -3,8 +3,9 @@
 // `quadraui-py/tests/test_app_cell_grid_node.py`: `rowHeight`/`colWidth`
 // reach the wire as the portable `row_height`/`col_width` fields (not the
 // surface-native `default_row_height`/`default_col_width` a hand-built
-// descriptor would use), and `colWidths` turns a number/`"Nfr"`/`"auto"`
-// into the wire `col_sizes` map.
+// descriptor would use), `colWidths` turns a number/`"Nfr"`/`"auto"` into
+// the wire `col_sizes` map, and `rowHeights` (also portable) turns into the
+// wire `row_sizes` map.
 //
 // Run against a built addon, e.g.:
 //
@@ -67,4 +68,39 @@ test("rowCount/colCount default to the cells shape", () => {
   assert.equal(g.get("row_count"), 2);
   // The widest row, not the first one.
   assert.equal(g.get("col_count"), 3);
+});
+
+test("rowHeights reaches the wire as the portable row_sizes map, not a surface-native row_heights one", () => {
+  const h = ui([["a1"], ["a2"]], { rowHeights: { 1: 3 } });
+  const g = grid(h);
+  assert.deepEqual(g.get("row_sizes"), { "1": 3 });
+  assert.equal(g.get("row_heights"), undefined);
+});
+
+test("an arrow key fires onNavigate with the new cursor", () => {
+  const seen: unknown[] = [];
+  const state = { cursor: [0, 0] as [number, number] };
+  const h = harness(
+    new App(40, 12, {
+      view: () =>
+        CellGrid(
+          [
+            ["a1", "b1"],
+            ["a2", "b2"],
+          ],
+          {
+            id: "grid",
+            cursor: state.cursor,
+            hasFocus: true,
+            onNavigate: (cursor: [number, number]) => {
+              state.cursor = cursor;
+              seen.push(cursor);
+            },
+          },
+        ),
+    }),
+  );
+  h.focus("grid");
+  h.press("Right");
+  assert.deepEqual(seen, [[0, 1]]);
 });

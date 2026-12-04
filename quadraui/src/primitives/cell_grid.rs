@@ -359,6 +359,8 @@ pub struct CellGrid {
     pub default_col_width: f32,
     /// Per-row height overrides, keyed by absolute row index, in
     /// surface-native units. Sparse — most rows use `default_row_height`.
+    /// See [`Self::default_row_height`]'s doc — prefer [`Self::row_sizes`]
+    /// for new code.
     #[serde(default)]
     pub row_heights: BTreeMap<usize, f32>,
     /// Per-column width overrides, keyed by absolute column index, in
@@ -392,6 +394,15 @@ pub struct CellGrid {
     /// present here. Sparse; a column with no entry falls back to those.
     #[serde(default)]
     pub col_sizes: BTreeMap<usize, CellColumnWidth>,
+    /// Per-row height override, keyed by absolute row index, in
+    /// **portable units** — the [`Self::row_height`] convention applied
+    /// per row rather than to the whole sheet. Takes priority over
+    /// [`Self::row_heights`] for any index present here; a row with no
+    /// entry falls back to [`Self::row_height`]/[`Self::default_row_height`].
+    /// Sparse — most callers only override the handful of rows that need
+    /// to be taller/shorter than the rest.
+    #[serde(default)]
+    pub row_sizes: BTreeMap<usize, f32>,
     /// Paint the row-number header strip at all.
     #[serde(default = "default_true")]
     pub show_row_headers: bool,
@@ -552,6 +563,7 @@ impl CellGrid {
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -839,15 +851,34 @@ impl CellGrid {
         widths
     }
 
+    /// Every [`Self::row_sizes`] entry resolved to a native-unit height,
+    /// merged over [`Self::row_heights`] (already native, unscaled) —
+    /// [`Self::row_sizes`] wins for any index present in both, mirroring
+    /// [`Self::resolved_col_widths`]'s priority. No `Fr` share to resolve
+    /// (unlike a column, a row never stretches to fill leftover space),
+    /// so this is a flat scale-and-merge with no `available`/`col_count`
+    /// walk.
+    fn resolved_row_heights(&self, line_height: f32) -> BTreeMap<usize, f32> {
+        if self.row_sizes.is_empty() {
+            return self.row_heights.clone();
+        }
+        let mut heights = self.row_heights.clone();
+        for (&idx, &v) in &self.row_sizes {
+            heights.insert(idx, v * line_height);
+        }
+        heights
+    }
+
     /// This grid with [`Self::row_height`]/[`Self::col_width`]/
-    /// [`Self::col_sizes`] folded into native-unit
+    /// [`Self::col_sizes`]/[`Self::row_sizes`] folded into native-unit
     /// [`Self::default_row_height`]/[`Self::default_col_width`]/
-    /// [`Self::col_widths`] — the one place the portable fields are
-    /// converted, so [`Self::resolve_layout`]'s own arithmetic never has
-    /// to know the difference between a caller using the new fields and
-    /// one still setting the raw ones directly. Borrows `self` unchanged
-    /// (no clone, no behavior difference) when none of the three portable
-    /// fields are set — the case for every existing caller.
+    /// [`Self::col_widths`]/[`Self::row_heights`] — the one place the
+    /// portable fields are converted, so [`Self::resolve_layout`]'s own
+    /// arithmetic never has to know the difference between a caller using
+    /// the new fields and one still setting the raw ones directly. Borrows
+    /// `self` unchanged (no clone, no behavior difference) when none of
+    /// the four portable fields are set — the case for every existing
+    /// caller.
     /// `body_width` is the column body's available width (after the
     /// row-header/scrollbar chrome; the same `body_x_end - body_x_start`
     /// [`Self::resolve_layout`] itself computes) — only consulted when
@@ -858,38 +889,45 @@ impl CellGrid {
         line_height: f32,
         body_width: f32,
     ) -> std::borrow::Cow<'_, Self> {
-        if self.row_height.is_none() && self.col_width.is_none() && self.col_sizes.is_empty() {
+        if self.row_height.is_none()
+            && self.col_width.is_none()
+            && self.col_sizes.is_empty()
+            && self.row_sizes.is_empty()
+        {
             return std::borrow::Cow::Borrowed(self);
         }
         let (row_h, col_w) = self.native_defaults(char_width, line_height);
         let col_widths = self.resolved_col_widths(char_width, body_width, col_w);
+        let row_heights = self.resolved_row_heights(line_height);
         std::borrow::Cow::Owned(Self {
             default_row_height: row_h,
             default_col_width: col_w,
             col_widths,
+            row_heights,
             ..self.clone()
         })
     }
 
     /// This grid's natural content height in native units: the
     /// column-header strip plus every row `0..`[`Self::row_count`] at its
-    /// own resolved height (honouring [`Self::row_heights`] overrides) —
-    /// the value [`crate::Primitive::measure`] reports, which a host that
-    /// wraps this grid in a `size: "content"` layout slot uses to give it
-    /// exactly that much rect instead of the whole remaining pane. Intended
-    /// for a small, fully-loaded table (quadrapost's Params view, not a
+    /// own resolved height (honouring [`Self::row_heights`]/
+    /// [`Self::row_sizes`] overrides) — the value
+    /// [`crate::Primitive::measure`] reports, which a host that wraps this
+    /// grid in a `size: "content"` layout slot uses to give it exactly
+    /// that much rect instead of the whole remaining pane. Intended for a
+    /// small, fully-loaded table (quadrapost's Params view, not a
     /// virtualized spreadsheet) — summing is `O(row_count)` with no early
     /// exit, unlike [`resolve_spans`]'s own viewport-bounded walk.
     fn content_height(&self, char_width: f32, line_height: f32) -> f32 {
-        let _ = char_width;
         let (row_h, _) = self.native_defaults(char_width, line_height);
+        let row_heights = self.resolved_row_heights(line_height);
         let header = if self.show_col_headers {
             line_height
         } else {
             0.0
         };
         (0..self.row_count).fold(header, |acc, i| {
-            acc + self.row_heights.get(&i).copied().unwrap_or(row_h).max(0.0)
+            acc + row_heights.get(&i).copied().unwrap_or(row_h).max(0.0)
         })
     }
 }
@@ -2936,6 +2974,7 @@ mod tests {
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -3048,6 +3087,50 @@ mod tests {
         let pixel = g.with_native_sizes(9.0, 20.0, 500.0);
         assert_eq!(pixel.default_row_height, 20.0);
         assert_eq!(pixel.default_col_width, 108.0);
+    }
+
+    #[test]
+    fn portable_row_sizes_override_scales_only_its_own_row() {
+        let mut g = grid();
+        g.row_count = 2;
+        g.row_height = Some(1.0);
+        // Absolute row 1 is twice as tall as the portable default, in
+        // the same portable units `row_height` uses.
+        g.row_sizes.insert(1, 2.0);
+        g.show_col_headers = false;
+
+        // TUI's whole-cell convention: both resolve to exact cell counts.
+        let tui = g.with_native_sizes(1.0, 1.0, 500.0);
+        assert_eq!(tui.default_row_height, 1.0);
+        assert_eq!(tui.row_heights.get(&1), Some(&2.0));
+
+        // A pixel backend scales both the default and the override by
+        // its own `line_height` — never a literal 1px/2px row.
+        let pixel = g.with_native_sizes(9.0, 20.0, 500.0);
+        assert_eq!(pixel.default_row_height, 20.0);
+        assert_eq!(pixel.row_heights.get(&1), Some(&40.0));
+    }
+
+    #[test]
+    fn row_sizes_takes_priority_over_a_surface_native_row_heights_entry_at_the_same_index() {
+        let mut g = grid();
+        g.row_height = Some(1.0);
+        g.row_heights.insert(0, 999.0);
+        g.row_sizes.insert(0, 3.0);
+        let resolved = g.with_native_sizes(1.0, 1.0, 500.0);
+        assert_eq!(resolved.row_heights.get(&0), Some(&3.0));
+    }
+
+    #[test]
+    fn content_height_honours_portable_row_sizes_overrides() {
+        let mut g = grid();
+        g.row_count = 2;
+        g.row_height = Some(1.0);
+        g.row_sizes.insert(1, 3.0);
+        g.show_col_headers = false;
+        // Pixel backend: row 0 at the portable default (1 * 16 = 16px),
+        // row 1 at its override (3 * 16 = 48px).
+        assert_eq!(g.content_height(8.0, 16.0), 16.0 + 48.0);
     }
 
     #[test]
@@ -3666,6 +3749,7 @@ mod interactive_tests {
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: BTreeMap::new(),
@@ -4645,6 +4729,7 @@ mod a11y_tests {
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -4792,6 +4877,7 @@ mod range_as_tsv_tests {
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -5019,6 +5105,7 @@ mod native_surface_paint_tests {
             row_height: None,
             col_width: None,
             col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),

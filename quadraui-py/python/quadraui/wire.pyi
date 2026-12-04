@@ -299,6 +299,7 @@ class CellGrid(TypedDict):
     row_heights: NotRequired[Dict[str, Any]]  # Per-row height overrides, keyed by absolute row index, in surface-native units.
     row_labels: NotRequired[Dict[str, Any]]  # Custom row header labels, keyed by absolute row index.
     row_scroll: NotRequired[int]  # How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself.
+    row_sizes: NotRequired[Dict[str, Any]]  # Per-row height override, keyed by absolute row index, in **portable units** — the `Self::row_height` convention applied per row rather than to the whole sheet.
     selection_anchor: NotRequired[Optional[Tuple[int, int]]]  # The other corner of a rectangular selection, as an absolute `(row, col)`.
     show_col_headers: NotRequired[bool]  # Paint the column-letter header strip at all.
     show_row_headers: NotRequired[bool]  # Paint the row-number header strip at all.

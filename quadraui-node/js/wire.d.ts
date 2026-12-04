@@ -308,6 +308,7 @@ export interface CellGrid {
   row_heights?: Record<string, unknown>; // Per-row height overrides, keyed by absolute row index, in surface-native units.
   row_labels?: Record<string, unknown>; // Custom row header labels, keyed by absolute row index.
   row_scroll?: number; // How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself.
+  row_sizes?: Record<string, unknown>; // Per-row height override, keyed by absolute row index, in **portable units** — the `Self::row_height` convention applied per row rather than to the whole sheet.
   selection_anchor?: [number, number] | null; // The other corner of a rectangular selection, as an absolute `(row, col)`.
   show_col_headers?: boolean; // Paint the column-letter header strip at all.
   show_row_headers?: boolean; // Paint the row-number header strip at all.
