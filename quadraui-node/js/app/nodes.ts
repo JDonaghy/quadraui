@@ -392,6 +392,14 @@ export interface TabsOptions extends LayoutOptions {
   compact?: boolean;
   onClose?: (index: number) => void;
   onActivate?: (index: number) => void;
+  /**
+   * Fires once a tab drag completes (`TabReordered`), with the drag's own
+   * start and end indices. Like `onActivate`/`onClose`, the widget's own
+   * strip already reflects the drag by the time this fires -- the caller
+   * still owns `tabs` and reorders its own list to keep the next render in
+   * sync.
+   */
+  onReorder?: (fromIndex: number, toIndex: number) => void;
 }
 
 /**
@@ -404,7 +412,8 @@ export interface TabsOptions extends LayoutOptions {
  * this node never removes the tab itself -- the caller still owns `tabs`.
  */
 export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
-  const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate } = options;
+  const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate, onReorder } =
+    options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const contents = children.tabs as unknown[];
@@ -428,7 +437,11 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     return { tabs: payload };
   }
 
-  const callbacks = callbacksFrom({ on_close: onClose as AnyCallback | undefined, on_activate: onActivate as AnyCallback | undefined });
+  const callbacks = callbacksFrom({
+    on_close: onClose as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_reorder: onReorder as AnyCallback | undefined,
+  });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
 }

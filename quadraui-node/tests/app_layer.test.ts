@@ -651,6 +651,29 @@ test("tabs closed dispatches onClose with the index", () => {
   assert.deepEqual(closed, [0]);
 });
 
+test("tabs reordered dispatches onReorder with the from/to indices", () => {
+  const reordered: unknown[][] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs(
+        [
+          Tab(TextDisplay([], { id: "t:c0" }), { title: "one" }),
+          Tab(TextDisplay([], { id: "t:c1" }), { title: "two" }),
+          Tab(TextDisplay([], { id: "t:c2" }), { title: "three" }),
+        ],
+        {
+          id: "t:tabs",
+          onReorder: (fromIndex: unknown, toIndex: unknown) => reordered.push([fromIndex, toIndex]),
+        },
+      ),
+  });
+
+  app.pushEvent({ TabBar: ["t:tabs", { TabReordered: { from_index: 1, to_index: 0 } }] });
+  app.step();
+  assert.deepEqual(reordered, [[1, 0]]);
+});
+
 function clickAt(app: any, x = 0, y = 0) {
   app.pushEvent({ MouseDown: { button: "Left", position: { x, y }, modifiers: {} } });
   app.step();

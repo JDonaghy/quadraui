@@ -403,6 +403,7 @@ def Tabs(
     compact: Optional[bool] = None,
     on_close: Optional[Callable[[int], None]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
+    on_reorder: Optional[Callable[[int, int], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -413,7 +414,11 @@ def Tabs(
     the rarer case an app wants to react to the switch itself (logging,
     say), not to pin the index back into this node; see `Node` callbacks
     for how it is looked up. `on_close` fires on the tab's own `TabClosed`;
-    this node never removes the tab itself -- the caller still owns `tabs`."""
+    this node never removes the tab itself -- the caller still owns `tabs`.
+    `on_reorder(from_index, to_index)` fires once a tab drag completes
+    (`TabReordered`); like `on_activate`/`on_close`, the widget's own strip
+    already reflects the drag by the time this fires -- the caller still owns
+    `tabs` and reorders its own list to keep the next render in sync."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wired_tabs = []
@@ -441,7 +446,7 @@ def Tabs(
             payload["compact"] = compact
         return {"tabs": payload}
 
-    callbacks = _callbacks(on_close=on_close, on_activate=on_activate)
+    callbacks = _callbacks(on_close=on_close, on_activate=on_activate, on_reorder=on_reorder)
     children = {"tabs": [spec.content for spec in tabs]}
     return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
 
