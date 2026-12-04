@@ -47,7 +47,10 @@ gtk-ext = ["gtk"]
 # the headless `testing::TuiDriver` this crate's `QuiApp` wraps -- one
 # dependency feature, no JS-visible flag, mirrors `quadraui-py/Cargo.toml`'s
 # own reasoning for the same line.
-quadraui = { path = "../quadraui", features = ["tui"] }
+# `tui-images` adds the image decoder the TUI `image` leaf paints Kitty
+# graphics and the half-block mosaic from; without it every image paints
+# its `fallback_text`, even on a Kitty-protocol terminal.
+quadraui = { path = "../quadraui", features = ["tui", "tui-images"] }
 # The language-neutral interaction engine (hit testing, semantic event
 # synthesis, text-input/drag controllers, the retained descriptor model,
 # render -> frame assembly) this binding is a thin napi-rs leaf over. See
