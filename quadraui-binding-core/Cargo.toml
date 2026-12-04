@@ -55,6 +55,10 @@ schema = ["quadraui/schema", "dep:schemars"]
 # `tui` is unconditional for the same reason `quadraui-py` pulls it in
 # unconditionally: this crate's render/paint path drives `quadraui::Backend`
 # directly and has no language-specific feature of its own to gate it behind.
+# `tui-images` is unconditional too: it compiles in the image decoder the
+# TUI `image` leaf needs to paint Kitty graphics or the half-block mosaic
+# instead of its `fallback_text`, so every binding built on this crate
+# (wheel, addon) gets real images on a capable terminal.
 # `version` alongside `path` is required now that this crate itself
 # publishes to crates.io: `cargo publish`'s own verify build (and any real
 # consumer outside this workspace) resolves this dependency off the
@@ -65,7 +69,7 @@ schema = ["quadraui/schema", "dep:schemars"]
 # together on a minor release, and `scripts/release_decide.py
 # check-binding-versions` fails the bump PR if this line ever drifts from
 # the other two.
-quadraui = { path = "../quadraui", version = "0.15", features = ["tui"] }
+quadraui = { path = "../quadraui", version = "0.15", features = ["tui", "tui-images"] }
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature
 # `quadraui::primitive::Primitive::paint_cells` takes — same version as
