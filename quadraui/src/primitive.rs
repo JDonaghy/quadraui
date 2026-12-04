@@ -2537,6 +2537,7 @@ mod tests {
             row_height: None,
             col_width: None,
             col_sizes: Default::default(),
+            row_sizes: Default::default(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: Default::default(),

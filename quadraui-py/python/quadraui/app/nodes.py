@@ -1202,11 +1202,12 @@ def CellGrid(
     `row_height`/`col_width` are **portable units**, the same convention
     every other quadraui layout node sizes in: `1` is exactly one text line
     on every backend, so the defaults paint one line per row and a sensible
-    multiple of it per column on TUI and a pixel backend alike -- unlike
-    `row_heights` (plural, per-row overrides), which stays in surface-native
-    units (cells on TUI, pixels on a pixel backend). `col_widths` (plural,
-    per-column overrides) takes a portable fixed width, `"Nfr"` for a
-    proportional fill share, or `"auto"` -- see `CellGridColumnWidth`.
+    multiple of it per column on TUI and a pixel backend alike. `row_heights`
+    (plural, per-row overrides) and `col_widths` (plural, per-column
+    overrides) are portable too: a row with no `row_heights` entry falls
+    back to `row_height`, and `col_widths` takes a portable fixed width,
+    `"Nfr"` for a proportional fill share, or `"auto"` -- see
+    `CellGridColumnWidth`.
 
     `on_navigate(cursor, selection_anchor, row_scroll, col_scroll)` fires on
     `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
@@ -1255,7 +1256,7 @@ def CellGrid(
         if col_sizes:
             payload["col_sizes"] = col_sizes
         if row_heights is not None:
-            payload["row_heights"] = {str(k): v for k, v in row_heights.items()}
+            payload["row_sizes"] = {str(k): v for k, v in row_heights.items()}
         if col_labels is not None:
             payload["col_labels"] = {str(k): v for k, v in col_labels.items()}
         if row_labels is not None:

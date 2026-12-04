@@ -963,7 +963,11 @@ export interface CellGridOptions extends LayoutOptions {
    * truncating at a fixed character count.
    */
   colWidths?: Record<number, CellGridColumnWidth>;
-  /** Per-row height overrides, keyed by absolute row index, in surface-native units (cells on TUI, pixels on a pixel backend). */
+  /**
+   * Per-row height override, keyed by absolute row index, in **portable
+   * units** -- the `rowHeight` convention applied per row rather than to
+   * the whole sheet. A row with no entry falls back to `rowHeight`.
+   */
   rowHeights?: Record<number, number>;
   /** Column header labels, keyed by absolute column index. */
   colLabels?: Record<number, string>;
@@ -1092,7 +1096,7 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     };
     const optional: Record<string, unknown> = {
       col_sizes: colSizes && Object.keys(colSizes).length > 0 ? colSizes : undefined,
-      row_heights: numberKeyed(rowHeights),
+      row_sizes: numberKeyed(rowHeights),
       col_labels: numberKeyed(colLabels),
       row_labels: numberKeyed(rowLabels),
       show_col_headers: showColHeaders,
