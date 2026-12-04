@@ -442,6 +442,11 @@ const CONTAINER_EVENT_MAP: Record<
     TabActivated: ["on_activate", (p) => [p.index]],
     TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
   },
+  Breadcrumbs: {
+    CrumbClicked: ["on_click", (p) => [p.index]],
+    EditRequested: ["on_edit_request", () => []],
+    CrumbMenuRequested: ["on_crumb_menu", (p) => [p.index, p.position]],
+  },
   StatusBar: {
     SegmentClicked: ["on_segment_click", (p) => [p.id]],
   },
@@ -1259,6 +1264,21 @@ export class App {
         continue;
       }
       const [widgetId, activation] = obj[container] as [string, unknown];
+      if (typeof activation === "string") {
+        // A unit variant (no payload) arrives as a bare string, e.g.
+        // `Breadcrumbs`' own `EditRequested`.
+        const entry = variants[activation];
+        if (entry === undefined) {
+          return false;
+        }
+        const [callbackName, extractArgs] = entry;
+        const callback = this._registry[widgetId]?.[callbackName];
+        if (callback !== undefined) {
+          this._invokeCallback(callback, ...extractArgs({}));
+          return true;
+        }
+        return false;
+      }
       if (typeof activation !== "object" || activation === null) {
         return false;
       }

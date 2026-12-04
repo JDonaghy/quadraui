@@ -15,6 +15,7 @@
 
 import type {
   Accelerator,
+  BreadcrumbsOverflow,
   ButtonIconPosition,
   ButtonVariant,
   Cell as CellDescriptor,
@@ -24,6 +25,7 @@ import type {
   Column as ColumnDescriptor,
   ContextMenuItem as ContextMenuItemDescriptor,
   ControlWidth,
+  Crumb as CrumbDescriptor,
   CursorShape,
   DataRow as DataRowDescriptor,
   EditorHit,
@@ -1908,6 +1910,46 @@ export interface ToolbarOptions {
 export function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
   const resolvedId = options.id ?? `auto:toolbar:${toolbarAutoIds++}`;
   return { id: resolvedId, buttons };
+}
+
+export interface BreadcrumbsOptions extends LayoutOptions {
+  id?: string;
+  overflow?: BreadcrumbsOverflow;
+  separator?: string;
+  hasFocus?: boolean;
+  focusedIndex?: number;
+  /** Fires on `CrumbClicked` -- a crumb was clicked (or activated via Enter/Space while it holds keyboard focus). */
+  onClick?: (index: number) => void;
+  /** Fires on `EditRequested` -- a click landed on the bar's own empty trailing space, the host's cue to swap in a text field for "Go to Folder". */
+  onEditRequest?: () => void;
+  /** Fires on `CrumbMenuRequested` -- a right-click landed on a crumb, for an Explorer-style sibling menu opened at `position`. */
+  onCrumbMenu?: (index: number, position: Point) => void;
+}
+
+/**
+ * A `Breadcrumbs` path bar -- a file manager's address/path bar. `crumbs`
+ * is a plain array of `Crumb` wire objects (`{ text: ... }`, optionally
+ * `icon`), typed against the generated wire type directly per this
+ * module's own doc.
+ */
+export function Breadcrumbs(crumbs: CrumbDescriptor[], options: BreadcrumbsOptions = {}): Node {
+  const { id = null, overflow, separator, hasFocus, focusedIndex, onClick, onEditRequest, onCrumbMenu } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, crumbs };
+    if (overflow !== undefined) payload.overflow = overflow;
+    if (separator !== undefined) payload.separator = separator;
+    if (hasFocus !== undefined) payload.has_focus = hasFocus;
+    if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
+    return { id: nodeId, breadcrumbs: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_click: onClick as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_crumb_menu: onCrumbMenu as AnyCallback | undefined,
+  });
+  return sized({ kind: "breadcrumbs", id, callbacks, children: {}, build }, options);
 }
 
 // --- application menu bar ------------------------------------------------

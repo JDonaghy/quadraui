@@ -39,6 +39,13 @@ the tree's own subfolder names (`tree_node`'s own `name_filter`), and
 `quadraui::TextField` has no Escape behaviour of its own for this layer's
 default quit keys to not steal otherwise.
 
+An Explorer-style address bar sits above the whole body split: one
+`Breadcrumbs` node (`fm:breadcrumbs`, no raw `breadcrumbs` dict) naming
+every ancestor of the cursored folder. `on_click` jumps straight to the
+clicked ancestor; `on_edit_request` (a click past the last crumb) and
+`on_crumb_menu` (a right-click on one) both just name themselves in the
+status bar -- see `FileManager._breadcrumbs_pane`.
+
 Interaction, and the headless/`--tui`/`--native` run modes, are close to
 `file_manager.py`'s own docstring -- see that module for the walkthrough of
 what each key/click does. `--dump` (the raw-descriptor inspection mode) is
@@ -63,6 +70,7 @@ from typing import TYPE_CHECKING, Dict, Literal, Tuple
 
 from quadraui.app import (
     App,
+    Breadcrumbs,
     Column as VStack,
     IconGrid,
     Menu,
@@ -87,6 +95,7 @@ if TYPE_CHECKING:
     from quadraui.wire import (
         Color,
         Column,
+        Crumb,
         DataRow,
         Icon,
         IconGridItem,
@@ -615,6 +624,54 @@ class FileManager:
             on_activate=self._on_menu_activate,
         )
 
+    def _crumb_chain(self, node: Node) -> list[Node]:
+        """`node`'s own ancestors, root first, `node` itself last -- the
+        order `_breadcrumbs_pane` renders as one `Crumb` per folder."""
+        chain = []
+        current: Node | None = node
+        while current is not None:
+            chain.append(current)
+            current = current.parent
+        chain.reverse()
+        return chain
+
+    def _breadcrumbs_pane(self) -> AppNode:
+        """An Explorer-style address bar naming every ancestor of
+        `self.cursor`, with no raw `breadcrumbs` dict. Clicking a crumb
+        (`on_click`) moves the cursor straight to that ancestor and
+        reveals it in the tree pane, the same "jump to a folder" `_open`'s
+        own tab-activation path already does for a double-click.
+        `on_edit_request` -- a click on the bar's own empty trailing
+        space -- and `on_crumb_menu` -- a right-click on a crumb -- both
+        just report themselves in the status bar; a real "Go to Folder"
+        text field is one more `TextField` away but adds nothing to this
+        port's own point."""
+        chain = self._crumb_chain(self.cursor)
+        crumbs: "list[Crumb]" = [{"text": node.name or str(node.path)} for node in chain]
+
+        def on_click(index: int) -> None:
+            if 0 <= index < len(chain):
+                target = chain[index]
+                self.cursor = target
+                self._reveal(target)
+                self.message = ""
+
+        def on_edit_request() -> None:
+            self.message = "Go to Folder…"
+
+        def on_crumb_menu(index: int, _position: object) -> None:
+            if 0 <= index < len(chain):
+                self.message = f"menu: {chain[index].name}"
+
+        return Breadcrumbs(
+            crumbs,
+            id="fm:breadcrumbs",
+            on_click=on_click,
+            on_edit_request=on_edit_request,
+            on_crumb_menu=on_crumb_menu,
+            size="content",
+        )
+
     def _status_leaf(self) -> AppNode:
         node = self.cursor
         count_text = "unopened" if node.children is None else f"{len(node.children)} items"
@@ -652,12 +709,13 @@ class FileManager:
         tree_pane = VStack(filter_field, tree)
         body = Split(tree_pane, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
         chrome = SidebarPanel(body, id="fm:chrome", toolbar=TOOLBAR)
-        # One row above this split is now the menu bar's own (`VStack`'s
-        # last child below), so the ratio aims for exactly one row of
-        # `self.height - 1`, not `self.height` -- the same "status bar
+        # Two rows above this split are now the menu bar's and the
+        # breadcrumbs address bar's own (`VStack`'s first two children
+        # below), so the ratio aims for exactly one row of
+        # `self.height - 2`, not `self.height` -- the same "status bar
         # gets exactly one row" target the original (menu-bar-less) ratio
         # had, just rebased onto the smaller remainder.
-        h = max(self.height - 1, 2)
+        h = max(self.height - 2, 2)
         outer = Split(
             chrome,
             self._status_leaf(),
@@ -667,7 +725,7 @@ class FileManager:
             first_min=3.0,
             second_min=1.0,
         )
-        return VStack(self._menu_bar(), outer)
+        return VStack(self._menu_bar(), self._breadcrumbs_pane(), outer)
 
     def _on_event(self, event: "UiEvent") -> None:
         """Only truly global input lands here: row navigation, expand and
