@@ -701,6 +701,7 @@ impl TreeTableController {
             TreeTableEvent::RowSelected { idx, .. } => match id_at(idx) {
                 Some(id) => {
                     self.selected_id = Some(id.clone());
+                    self.selected_ids = vec![id.clone()];
                     TreeTableControllerEvent::RowSelected { id }
                 }
                 None => TreeTableControllerEvent::Consumed,
@@ -709,6 +710,7 @@ impl TreeTableController {
             | TreeTableEvent::RowDoubleClicked { idx, .. } => match id_at(idx) {
                 Some(id) => {
                     self.selected_id = Some(id.clone());
+                    self.selected_ids = vec![id.clone()];
                     TreeTableControllerEvent::RowActivated { id }
                 }
                 None => TreeTableControllerEvent::Consumed,
@@ -719,6 +721,7 @@ impl TreeTableController {
                 };
                 if pressed {
                     self.selected_id = Some(id.clone());
+                    self.selected_ids = vec![id.clone()];
                 }
                 self.set_expanded(id, expand)
             }
@@ -973,6 +976,7 @@ impl TreeTableController {
         match Self::id_for_path(rows, path) {
             Some(id) => {
                 self.selected_id = Some(id.clone());
+                self.selected_ids = vec![id.clone()];
                 TreeTableControllerEvent::RowSelected { id }
             }
             None => TreeTableControllerEvent::Ignored,
@@ -2141,6 +2145,40 @@ mod tests {
         }
 
         #[test]
+        fn plain_click_after_multi_select_clears_the_stale_set() {
+            let mut c = controller(vec![
+                leaf("a", "alpha"),
+                leaf("b", "beta"),
+                leaf("c", "gamma"),
+            ]);
+            c.set_selection_mode(SelectionMode::Multi);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+
+            // Ctrl-click "alpha" and "gamma" to grow the multi-selection.
+            c.handle(&mouse_down(2.0, 1.5), &mut backend, rect, columns());
+            let ctrl_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(2.0, 3.5),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            };
+            c.handle(&ctrl_click, &mut backend, rect, columns());
+            assert_eq!(c.selected_ids(), &["a".to_string(), "c".to_string()]);
+
+            // A plain click on "beta" is a replace gesture: it must drop
+            // "alpha" and "gamma" from the multi-selection, not just move
+            // `selected_id`.
+            let ev = c.handle(&mouse_down(2.0, 2.5), &mut backend, rect, columns());
+            assert_eq!(ev, TreeTableControllerEvent::RowSelected { id: "b".into() });
+            assert_eq!(c.selected_ids(), &["b".to_string()]);
+            assert_eq!(c.flatten(columns()).table.selected_indices, vec![1]);
+        }
+
+        #[test]
         fn dragging_a_column_divider_reports_the_resize() {
             let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
             let mut backend = TuiBackend::new();
@@ -2421,6 +2459,52 @@ mod tests {
             // user's own set.
             m.selected_ids = vec!["b".into()];
             assert_eq!(m.selected_ids(&state), ["b".to_string()].as_slice());
+        }
+
+        #[test]
+        fn plain_click_after_ctrl_click_drops_the_stale_multi_selection() {
+            let mut m = model(vec![leaf("a", "a"), leaf("b", "b"), leaf("c", "c")]);
+            m.selection_mode = SelectionMode::Multi;
+            let mut state = TreeTableModelState::default();
+
+            let click_a = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 1.5),
+                mods: Modifiers::default(),
+            };
+            let _ = run(&m, &mut state, click_a);
+
+            let ctrl_click_c = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 3.5),
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            };
+            let _ = run(&m, &mut state, ctrl_click_c);
+            assert_eq!(
+                m.selected_ids(&state),
+                ["a".to_string(), "c".to_string()].as_slice()
+            );
+
+            // A plain click on "b" is a replace gesture: it must drop "a"
+            // and "c" from the multi-selection, so only "b" paints
+            // selected, not all three.
+            let click_b = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 2.5),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, click_b),
+                Handled::Event(TreeTableModelEvent::RowSelected { id: "b".into() })
+            );
+            assert_eq!(m.selected_ids(&state), ["b".to_string()].as_slice());
+            assert_eq!(m.flatten(Some(&state)).table.selected_indices, vec![1]);
         }
 
         #[test]
