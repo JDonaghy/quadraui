@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.15.1] - 2026-12-05
 ### Added
 
 - `quadraui.app.MenuBar(menus, *, id, on_activate)`, built from `Menu(label, items, *, id, enabled)`, `MenuItem(label, *, id, key_equivalent, enabled, checked, icon, detail, submenu)` and `MenuSeparator()` instead of a raw `menu_bar` wire dict (#3091). `on_activate(item_id)` fires from either the native menu install's own `UiEvent::MenuActivated` or the in-window dropdown's -- one callback covers both. `App` keeps the dropdown's own open/focus state across renders itself, per bar id, so `view()` never has to pattern-match `UiEvent::AppMenu`'s `Changed` payload by hand the way a raw `menu_bar` dict still requires. `examples/file_manager_app.py` uses it for a File/Edit/View menu bar.
