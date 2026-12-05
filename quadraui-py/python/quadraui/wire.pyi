@@ -2187,9 +2187,12 @@ class TreeTableControllerDescriptor(TypedDict):
     items_window: NotRequired[Optional[ItemsWindow]]  # `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
     nodes: NotRequired[List[TreeTableControllerNode]]
     selected_id: NotRequired[Optional[str]]
+    selected_ids: NotRequired[List[str]]  # The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
+    selection_mode: NotRequired[SelectionMode]  # `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`.
     show_scrollbar: NotRequired[bool]
     sort: NotRequired[Optional[Tuple[int, SortDirection]]]  # The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it.
     sort_override: NotRequired[bool]  # `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself.
+    striped: NotRequired[bool]  # Tint every other body row ("zebra striping"), forwarded to the flattened `DataTable::striped`.
     vim_keys: NotRequired[bool]  # `j`/`k` navigate alongside the arrow keys.
 
 class TreeTableControllerNode(TypedDict):
@@ -2209,6 +2212,7 @@ class TreeTableControllerWireEvent(TypedDict):
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
     ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
     ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize.
+    SelectionSet: NotRequired[_TreeTableControllerWireEventSelectionSet]  # The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set.
 
 class TreeTableEvent(TypedDict):
     """Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index."""
@@ -3430,6 +3434,9 @@ class _TreeTableControllerWireEventRowActivated(TypedDict):
 
 class _TreeTableControllerWireEventRowSelected(TypedDict):
     id: str
+
+class _TreeTableControllerWireEventSelectionSet(TypedDict):
+    ids: List[str]
 
 class _TreeTableControllerWireEventSortChanged(TypedDict):
     ascending: bool
