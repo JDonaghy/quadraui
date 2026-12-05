@@ -1322,8 +1322,7 @@ impl Interactive for TreeTableModel {
     ) -> Option<UiEvent> {
         let ctl = state.controller.as_mut()?;
         if let Some(id) = ctl.pending_lazy_expansion() {
-            if let TreeTableControllerEvent::ChildrenRequested { id } = ctl.set_expanded(id, true)
-            {
+            if let TreeTableControllerEvent::ChildrenRequested { id } = ctl.set_expanded(id, true) {
                 return Some(TreeTableModelEvent::ChildrenRequested { id }.into_ui_event(self.id));
             }
         }
@@ -2274,16 +2273,17 @@ mod tests {
                 .collect();
             let mut m = model(nodes);
             m.items_window = Some(ItemsWindow::new(0, 50_000));
-            m.selected_id = Some("0".into());
             let mut state = TreeTableModelState::default();
-            let outcome = run(&m, &mut state, key(Key::Named(NamedKey::End)));
-            eprintln!("outcome: {outcome:?}");
-            eprintln!(
-                "scroll_offset: {:?}",
-                state.controller.as_ref().map(|c| c.scroll_offset())
-            );
+            // Any event forces a sync, standing in for the host's first
+            // render. Selection-driven navigation never scrolls past the
+            // last *loaded* row (there is nothing loaded to land on past
+            // it), so the falls-short scroll this test needs comes from a
+            // host-driven scroll instead — independent of selection, since
+            // the real collection (50,000 rows) is far bigger than the 30
+            // loaded here.
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            state.controller.as_mut().unwrap().set_scroll_offset(28);
             let lay = layout(&m, &state);
-            eprintln!("visible_rows: {}", lay.inner.layout.table.visible_rows);
             let requested = Interactive::data_requested(&m, &mut state, &lay);
             match requested {
                 Some(crate::UiEvent::RowsRequested { id, start, count }) => {
@@ -2305,7 +2305,9 @@ mod tests {
         fn right_click_reports_the_rows_id_and_position() {
             let m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
             let mut state = TreeTableModelState::default();
-            let position = Point::new(2.0, 1.0);
+            // Row 0 is the header; "alpha" paints at y 1..2 and "beta" at
+            // y 2..3.
+            let position = Point::new(2.0, 2.0);
             let right_click = RoutedEvent::Pointer {
                 kind: PointerKind::Down(crate::event::MouseButton::Right),
                 sub: None,
