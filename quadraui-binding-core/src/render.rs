@@ -784,7 +784,7 @@ pub(crate) fn natural_main_length(
         LayoutNode::Column(container) => {
             container_natural_main_length(backend, container, false, axis, metrics)
         }
-        _ => natural_size(backend, node, metrics.line_height)
+        _ => natural_size(backend, node, metrics.line_height, DynSize::new(0.0, 0.0))
             .main(horizontal)
             .unwrap_or(fallback),
     }
@@ -1090,12 +1090,27 @@ fn clip_main_axis(
 /// over its children plus its padding and margin
 /// ([`quadraui::Spacing::outset`]), as the Rust app layer measures a stack.
 /// Other kinds (`Split`/`Tabs`/`SidebarPanel`/`SplitTree`) report [`None`].
-fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) -> NaturalSize {
+///
+/// `avail` is the space the caller already knows this node will get — the
+/// container's own inset area in [`layout_container_rects`], or
+/// `DynSize::new(0.0, 0.0)` from [`natural_main_length`], where a `Scroll`'s
+/// content has no fixed viewport to wrap to. It passes straight through a
+/// `Styled` wrapper and down into every nested `Row`/`Column`'s children,
+/// unchanged, exactly as [`quadraui::app::Node::natural`] forwards the one
+/// `avail` it is given to every descendant: a widget's own `measure` (e.g.
+/// [`quadraui::TextDisplay::measure`]'s line-wrapping) decides what to do
+/// with it, not this function.
+fn natural_size(
+    backend: &mut dyn Backend,
+    node: &LayoutNode,
+    line_height: f32,
+    avail: DynSize,
+) -> NaturalSize {
     // A `Styled` wrapper measures what it wraps, under its own override
     // (as `paint_styled` paints it), so a `padding` override is measured.
     if let LayoutNode::Styled(styled) = node {
         let push = push_styled_override(backend, &styled.style);
-        let size = natural_size(backend, &styled.node, line_height);
+        let size = natural_size(backend, &styled.node, line_height, avail);
         pop_styled_override(backend, push);
         return size;
     }
@@ -1114,7 +1129,7 @@ fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) 
         let children: Vec<NaturalSize> = container
             .children
             .iter()
-            .map(|child| natural_size(backend, &child.node, line_height))
+            .map(|child| natural_size(backend, &child.node, line_height, avail))
             .collect();
         let content = NaturalSize::stacked(children, horizontal, gap);
         return container
@@ -1125,15 +1140,12 @@ fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) 
         return NaturalSize::NONE;
     };
     let LeafDescriptor::Widget { widget, .. } = &leaf.descriptor;
-    // No final rect exists yet at measurement time, so there is no
-    // `avail` to pass: a widget reports its content's own size, and the
-    // container clamps it.
     let ctx = DynLayoutCtx::new(
         line_height,
         backend.char_width(),
         backend.nerd_fonts_enabled(),
     );
-    let natural = widget.measure(&ctx, DynSize::new(0.0, 0.0));
+    let natural = widget.measure(&ctx, avail);
     NaturalSize {
         width: natural.width,
         height: natural.height,
@@ -1142,8 +1154,11 @@ fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) 
 
 /// Resolves a [`LayoutContainer`]'s children into their final paint rects
 /// through the core stack solver [`stack_rects`], measuring each child's
-/// natural size on demand with [`natural_size`]. `area` is the
-/// container's own inset area (post `padding`/`margin` — see
+/// natural size on demand with [`natural_size`], passed `area`'s own
+/// width/height as [`natural_size`]'s `avail` — the container's inset area
+/// is the most either child will get, matching what
+/// [`quadraui::app::Node::place_in`] hands its own `natural` call. `area` is
+/// the container's own inset area (post `padding`/`margin` — see
 /// [`inset_for_spacing`]); `horizontal` is `true` for a `Row`, `false` for
 /// a `Column`. [`paint_layout`] and `crate::host::resolve_layout_node`
 /// share this so a click resolves against the exact geometry just painted.
@@ -1170,6 +1185,7 @@ pub fn layout_container_rects(
         align: container.align,
         wrap: container.wrap,
     };
+    let avail = DynSize::new(area.width, area.height);
     stack_rects(
         area,
         &children,
@@ -1177,7 +1193,7 @@ pub fn layout_container_rects(
         horizontal,
         char_width,
         line_height,
-        &mut |i| natural_size(backend, &container.children[i].node, line_height),
+        &mut |i| natural_size(backend, &container.children[i].node, line_height, avail),
     )
 }
 
@@ -2148,6 +2164,74 @@ mod tests {
         }
     }
 
+    /// The `Column([Text(...)], { padding: 12 })` shape every binding
+    /// (Node, Python) resolves through [`layout_container_rects`], where
+    /// `Text` is a content-sized `text_display` leaf: the container's
+    /// own inset `area` is the `avail` [`natural_size`] passes to the
+    /// leaf's `measure`, so a line that only wraps given the padded
+    /// width still gets a rect tall enough to hold it, matching what
+    /// [`quadraui::app::Node::natural`] does for the Rust app layer.
+    #[test]
+    fn a_padded_column_sizes_a_wrapped_text_display_leaf_to_its_wrapped_height() {
+        let mut td = TextDisplay::new(WidgetId::new("idle"));
+        td.append_line(TextDisplayLine {
+            spans: vec![StyledSpan::plain(
+                "Send a request to see its response here.",
+            )],
+            decoration: Decoration::default(),
+            timestamp: None,
+        });
+
+        let container = LayoutContainer {
+            children: vec![LayoutChild {
+                node: LayoutNode::Leaf(LayoutLeaf {
+                    id: "idle".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "text_display",
+                        widget: Rc::new(td),
+                    },
+                }),
+                size: SectionSize::Content,
+                min: None,
+                max: None,
+            }],
+            spacing: Spacing {
+                padding: EdgeInsets::uniform(12.0),
+                margin: 0.0,
+                gap: 0.0,
+            },
+            justify: Justify::Start,
+            align: Align::Stretch,
+            wrap: false,
+        };
+
+        // A realistic pane: 40 columns wide, tall enough that the
+        // padding alone doesn't eat the whole height. `TuiBackend`
+        // reports `char_width`/`line_height` of `1.0`, so the 12px
+        // padding quantises against the nominal 8x16 terminal cell
+        // (`EdgeInsets::inset`'s own fallback) to 2 cells each side.
+        let mut backend = tui();
+        let outer = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let inset = inset_for_spacing(
+            outer,
+            &container,
+            backend.char_width(),
+            backend.line_height(),
+        );
+        // 40 - 2 - 2 = 36 usable columns, still under the 40-character
+        // line once the wrap-marker gutter is reserved, so it wraps
+        // onto more than one row.
+        assert_eq!(inset.width, 36.0);
+
+        let rects = layout_container_rects(&mut backend, inset, &container, false);
+        assert!(
+            rects[0].height > 1.0,
+            "a wrapped Text should get more than one row inside a padded \
+             Column, got {:?}",
+            rects[0]
+        );
+    }
+
     #[test]
     fn min_max_clamp_at_two_terminal_sizes() {
         for width in [80.0_f32, 40.0] {
@@ -2454,11 +2538,16 @@ mod tests {
 
             let mut backend = tui();
             let line_height = backend.line_height();
-            let natural = natural_size(&mut backend, &leaf(), line_height)
-                .height
-                .unwrap_or_else(|| {
-                    panic!("{name} should report a natural height for this test to be meaningful")
-                });
+            let natural = natural_size(
+                &mut backend,
+                &leaf(),
+                line_height,
+                DynSize::new(area.width, area.height),
+            )
+            .height
+            .unwrap_or_else(|| {
+                panic!("{name} should report a natural height for this test to be meaningful")
+            });
             assert!(
                 natural < height,
                 "{name}'s natural height {natural} should be well under the container's \

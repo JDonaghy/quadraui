@@ -2611,12 +2611,14 @@ mod interactive_tests {
     fn measure_wraps_a_long_line_to_the_available_width() {
         let mut td = display(1, false);
         td.lines = vec![plain_line(
-            "Send a request to see its response here.", // 42 chars
+            "Send a request to see its response here.", // 40 chars
         )];
         let ctx = LayoutCtx::new(1.0, 1.0, false);
-        // 40 cols isn't wide enough for the whole line, wrapping it onto
-        // 2 rows; narrower than its own 42 characters is what a padded
-        // `Column` actually hands it.
+        // 40 cols is exactly the line's own length, but
+        // `content_budget_cols` reserves one column for the wrap-marker
+        // gutter, leaving only 39 usable columns, so the line still wraps
+        // onto 2 rows -- a padded `Column` only needs to be this close,
+        // not narrower than the whole line, to trigger it.
         let wrapped = Primitive::measure(&td, &ctx, crate::primitive::Size::new(40.0, 40.0));
         assert_eq!(wrapped.height, Some(2.0));
         // Plenty of room: the same line stays on its one row.
@@ -2634,6 +2636,35 @@ mod interactive_tests {
         let ctx = LayoutCtx::new(1.0, 1.0, false);
         let natural = Primitive::measure(&td, &ctx, crate::primitive::Size::new(0.0, 40.0));
         assert_eq!(natural.height, Some(1.0));
+    }
+
+    /// On a pixel backend (GTK/macOS/Win), `measure`'s wrapped row count
+    /// and [`pixel_layout`]'s own wrap agree on the same number of rows
+    /// for the same `avail`/`rect` width -- the whole point of
+    /// [`TextDisplay::wrapped_row_count`] sharing [`pixel_col_budget`]
+    /// with [`pixel_layout`] instead of each computing its own budget.
+    #[test]
+    fn measure_and_pixel_layout_agree_on_a_wrapped_row_count() {
+        let mut td = display(1, false);
+        td.lines = vec![plain_line("Send a request to see its response here.")];
+        let char_width = 8.0;
+        let line_height = 16.0;
+        let ctx = LayoutCtx::new(line_height, char_width, false);
+        // `pixel_col_budget` floors 320px / 8px-per-col to 40 columns --
+        // exactly the line's own length -- but the wrap-marker gutter
+        // still reserves one of them, so the line wraps onto 2 rows here
+        // too.
+        let width = 320.0;
+        let wrapped = Primitive::measure(&td, &ctx, crate::primitive::Size::new(width, 1000.0));
+        assert_eq!(wrapped.height, Some(2.0 * line_height));
+
+        let layout = Primitive::layout(&td, &ctx, Rect::new(0.0, 0.0, width, 1000.0));
+        assert_eq!(layout.layout.visible_lines.len(), 1);
+        assert_eq!(
+            layout.layout.visible_lines[0].bounds.height,
+            2.0 * line_height,
+            "pixel_layout should wrap this line to the same row count measure reported"
+        );
     }
 }
 
