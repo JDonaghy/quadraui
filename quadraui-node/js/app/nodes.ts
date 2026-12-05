@@ -951,6 +951,18 @@ function cellGridColumnWidthWire(width: CellGridColumnWidth): unknown {
   return { Fr: weight };
 }
 
+/**
+ * A `CellGrid` checkbox cell (`CellKind.Checkbox`) at `checked` -- a real
+ * checkbox on a pixel backend, `[x]`/`[ ]` on TUI. A click or Space flips
+ * it and fires {@link CellGridOptions.onToggle} instead of starting an
+ * edit, even with {@link CellGridOptions.editOnClick} set. Named
+ * `cellGridCheckbox` rather than `Checkbox` to avoid colliding with the
+ * standalone {@link Checkbox} node -- this is a cell value, not a widget.
+ */
+export function cellGridCheckbox(checked = false): CellGridCell {
+  return { text: "", kind: { Checkbox: { checked } } };
+}
+
 export interface CellGridOptions extends LayoutOptions {
   id?: string;
   /** Total rows in the sheet; defaults to `cells.length` (every row loaded). */
@@ -1007,6 +1019,17 @@ export interface CellGridOptions extends LayoutOptions {
   /** The in-progress inline edit of `cursor` -- `onEditStart`/`onEditChange`'s last `edit`, `null` after a commit or cancel. */
   editing?: CellEditState | null;
   editMode?: CellEditMode;
+  /**
+   * A single click on an editable (non-checkbox) cell starts its inline
+   * edit there, caret placed at the clicked position -- Bruno's/VS
+   * Code's form-table convention, rather than click-to-navigate-only.
+   * `false` (the default) leaves a plain click navigating only; a
+   * double-click always starts an edit at the clicked position
+   * regardless of this flag, the same as a real spreadsheet. Has no
+   * effect on a {@link cellGridCheckbox} cell, which always toggles on
+   * click and never starts an edit.
+   */
+  editOnClick?: boolean;
   hasFocus?: boolean;
   onNavigate?: (cursor: CellPos, selectionAnchor: CellPos | null, rowScroll: number, colScroll: number) => void;
   onCursorMove?: (row: number, col: number) => void;
@@ -1016,6 +1039,14 @@ export interface CellGridOptions extends LayoutOptions {
   onEditChange?: (row: number, col: number, edit: CellEditState) => void;
   onEditCommit?: (row: number, col: number, text: string) => void;
   onEditCancel?: (row: number, col: number) => void;
+  /** Fires on `CellToggled` -- a click or Space on a {@link cellGridCheckbox} cell. */
+  onToggle?: (row: number, col: number, checked: boolean) => void;
+  /**
+   * Fires on `CellClicked`, alongside whichever of the other callbacks the
+   * same press already fires -- a hook for a per-row action (e.g. a
+   * delete icon in its own column) without a dedicated button widget.
+   */
+  onCellClick?: (row: number, col: number, button: string) => void;
 }
 
 function numberKeyed<T>(map: Record<number, T> | undefined): Record<string, T> | undefined {
@@ -1036,15 +1067,20 @@ function numberKeyed<T>(map: Record<number, T> | undefined): Record<string, T> |
  * `onNavigate(cursor, selectionAnchor, rowScroll, colScroll)` fires on
  * `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
  * key); `onEditStart(row, col, edit)` on `CellEditStarted` (typing a
- * character, F2, Enter); `onEditChange(row, col, edit)` on
- * `CellEditChanged` (each keystroke of the edit); `onEditCommit(row, col,
- * text)` on `CellEditCommitted` (Enter, Tab or an arrow while editing);
+ * character, F2, Enter, a click with `editOnClick` set, or a
+ * double-click); `onEditChange(row, col, edit)` on `CellEditChanged`
+ * (each keystroke of the edit); `onEditCommit(row, col, text)` on
+ * `CellEditCommitted` (Enter, Tab or an arrow while editing);
  * `onEditCancel(row, col)` on `CellEditCancelled` (Escape).
  * `onCellsRequested(rowStart, colStart, rows, cols)` fires on
  * `CellsRequested` when `cells` holds only a window of the sheet and a move
  * brings unloaded cells into view; answer it by rendering that block with
  * `loadedRowStart`/`loadedColStart`. `onCursorMove` and `onEditRequest`
- * answer `CursorMoved` and `CellEditRequested`.
+ * answer `CursorMoved` and `CellEditRequested`. `onToggle(row, col,
+ * checked)` fires on `CellToggled` -- a click or Space on a
+ * {@link cellGridCheckbox} cell. `onCellClick(row, col, button)` fires on
+ * `CellClicked`, alongside whichever of the above the same press already
+ * fires.
  */
 export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {}): Node {
   const {
@@ -1072,6 +1108,7 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     colScroll,
     editing,
     editMode,
+    editOnClick,
     hasFocus,
     onNavigate,
     onCursorMove,
@@ -1081,6 +1118,8 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     onEditChange,
     onEditCommit,
     onEditCancel,
+    onToggle,
+    onCellClick,
   } = options;
 
   const wireCells: CellDescriptor[][] = cells.map((row) =>
@@ -1129,6 +1168,7 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
       col_scroll: colScroll,
       editing,
       edit_mode: editMode,
+      edit_on_click: editOnClick,
       has_focus: hasFocus,
     };
     for (const [key, value] of Object.entries(optional)) {
@@ -1146,6 +1186,8 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     on_edit_change: onEditChange as AnyCallback | undefined,
     on_edit_commit: onEditCommit as AnyCallback | undefined,
     on_edit_cancel: onEditCancel as AnyCallback | undefined,
+    on_toggle: onToggle as AnyCallback | undefined,
+    on_cell_click: onCellClick as AnyCallback | undefined,
   });
   return sized({ kind: "cell_grid", id, callbacks, children: {}, build }, options);
 }

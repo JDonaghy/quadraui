@@ -251,9 +251,10 @@ class CardBadge(TypedDict):
     status: BadgeStatus  # Status driving the badge's icon + colour.
 
 class Cell(TypedDict):
-    """One cell's already-formatted display text plus its optional style."""
+    """One cell's already-formatted display text plus its optional style and kind."""
+    kind: NotRequired[CellKind]  # What this cell behaves and paints as — see `CellKind`.
     style: NotRequired[CellStyle]
-    text: str
+    text: str  # Already-formatted display text.
 
 # Horizontal alignment for one cell's text.
 CellAlign = Literal['Left', 'Center', 'Right', 'General']
@@ -287,6 +288,7 @@ class CellGrid(TypedDict):
     default_col_width: NotRequired[float]  # Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
     default_row_height: NotRequired[float]  # Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
     edit_mode: NotRequired[CellEditMode]  # Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
+    edit_on_click: NotRequired[bool]  # A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only.
     editing: NotRequired[Optional[CellEditState]]  # Active inline edit of `Self::cursor`, if any.
     frozen_cols: NotRequired[int]  # Leading columns that never scroll, clamped to `col_count`.
     frozen_rows: NotRequired[int]  # Leading rows that never scroll, clamped to `row_count` by `Self::layout`.
@@ -316,6 +318,11 @@ class CellGridEvent(TypedDict):
     CellEditChanged: NotRequired[_CellGridEventCellEditChanged]  # The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `CellGrid::editing` to.
     CellEditCommitted: NotRequired[_CellGridEventCellEditCommitted]  # The user confirmed the in-progress edit — Enter, Tab or an arrow key, the same commit-and-move convention a real spreadsheet follows.
     CellEditCancelled: NotRequired[_CellGridEventCellEditCancelled]  # The user cancelled the in-progress edit (Escape) — the cell's value is unchanged and the cursor hasn't moved; the host clears `CellGrid::editing`.
+    CellToggled: NotRequired[_CellGridEventCellToggled]  # A click or Space flipped the `CellKind::Checkbox` cell at `(row, col)` — `checked` is its new value.
+    CellClicked: NotRequired[_CellGridEventCellClicked]  # A mouse button clicked the cell at `(row, col)` — reported *alongside* whichever of `Self::Navigated`/`Self::CellEditStarted`/ `Self::CellToggled` the same press already reports, via `crate::interactive::EventCx::emit`, since this is never the more specific of the two `Interactive::handle` can return.
+
+# What a `Cell` behaves and paints as — see `Cell::kind`.
+CellKind = Union[Literal['Text'], _CellKindDict]
 
 CellOverflowValue = Literal['ellipsis', 'clip']
 
@@ -2345,6 +2352,11 @@ class _CanvasEventRegionDoubleClicked(TypedDict):
 class _CanvasEventRegionHovered(TypedDict):
     region: NotRequired[Optional[str]]
 
+class _CellGridEventCellClicked(TypedDict):
+    button: MouseButton
+    col: int
+    row: int
+
 class _CellGridEventCellEditCancelled(TypedDict):
     col: int
     row: int
@@ -2368,6 +2380,11 @@ class _CellGridEventCellEditStarted(TypedDict):
     edit: CellEditState
     row: int
 
+class _CellGridEventCellToggled(TypedDict):
+    checked: bool
+    col: int
+    row: int
+
 class _CellGridEventCellsRequested(TypedDict):
     col_start: int
     cols: int
@@ -2383,6 +2400,12 @@ class _CellGridEventNavigated(TypedDict):
     cursor: Tuple[int, int]
     row_scroll: int
     selection_anchor: NotRequired[Optional[Tuple[int, int]]]
+
+class _CellKindCheckbox(TypedDict):
+    checked: bool
+
+class _CellKindDict(TypedDict):
+    Checkbox: _CellKindCheckbox  # A boolean toggle — Bruno's/VS Code's checkbox column.
 
 class _ChartEventClicked(TypedDict):
     id: WidgetId

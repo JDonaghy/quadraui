@@ -2181,6 +2181,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
 
         let mut layout = ScreenLayout::new();
@@ -2255,6 +2256,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
 
         let mut layout = ScreenLayout::new();
@@ -2316,6 +2318,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
 
         struct ShowGrid(CellGrid);
@@ -2454,6 +2457,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
         let badge_rect = Rect::new(0.0, 6.0, 4.0, 1.0);
         let badge = Badge {

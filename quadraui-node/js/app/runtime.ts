@@ -459,6 +459,8 @@ const CONTAINER_EVENT_MAP: Record<
     CellEditChanged: ["on_edit_change", (p) => [p.row, p.col, p.edit]],
     CellEditCommitted: ["on_edit_commit", (p) => [p.row, p.col, p.text]],
     CellEditCancelled: ["on_edit_cancel", (p) => [p.row, p.col]],
+    CellToggled: ["on_toggle", (p) => [p.row, p.col, p.checked]],
+    CellClicked: ["on_cell_click", (p) => [p.row, p.col, p.button]],
   },
   Editor: {
     Pointer: ["on_pointer", (p) => [p.hit, p.col, p.kind, p.mods]],

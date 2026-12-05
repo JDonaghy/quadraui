@@ -259,10 +259,11 @@ export interface CardBadge {
   status: BadgeStatus; // Status driving the badge's icon + colour.
 }
 
-/** One cell's already-formatted display text plus its optional style. */
+/** One cell's already-formatted display text plus its optional style and kind. */
 export interface Cell {
+  kind?: CellKind; // What this cell behaves and paints as — see `CellKind`.
   style?: CellStyle;
-  text: string;
+  text: string; // Already-formatted display text.
 }
 
 /** Horizontal alignment for one cell's text. */
@@ -296,6 +297,7 @@ export interface CellGrid {
   default_col_width?: number; // Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
   default_row_height?: number; // Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
   edit_mode?: CellEditMode; // Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
+  edit_on_click?: boolean; // A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only.
   editing?: CellEditState | null; // Active inline edit of `Self::cursor`, if any.
   frozen_cols?: number; // Leading columns that never scroll, clamped to `col_count`.
   frozen_rows?: number; // Leading rows that never scroll, clamped to `row_count` by `Self::layout`.
@@ -317,7 +319,10 @@ export interface CellGrid {
 }
 
 /** Events a `CellGrid` emits back to the app. */
-export type CellGridEvent = { CursorMoved: _CellGridEventCursorMoved; } | { CellsRequested: _CellGridEventCellsRequested; } | { Navigated: _CellGridEventNavigated; } | { CellEditRequested: _CellGridEventCellEditRequested; } | { CellEditStarted: _CellGridEventCellEditStarted; } | { CellEditChanged: _CellGridEventCellEditChanged; } | { CellEditCommitted: _CellGridEventCellEditCommitted; } | { CellEditCancelled: _CellGridEventCellEditCancelled; };
+export type CellGridEvent = { CursorMoved: _CellGridEventCursorMoved; } | { CellsRequested: _CellGridEventCellsRequested; } | { Navigated: _CellGridEventNavigated; } | { CellEditRequested: _CellGridEventCellEditRequested; } | { CellEditStarted: _CellGridEventCellEditStarted; } | { CellEditChanged: _CellGridEventCellEditChanged; } | { CellEditCommitted: _CellGridEventCellEditCommitted; } | { CellEditCancelled: _CellGridEventCellEditCancelled; } | { CellToggled: _CellGridEventCellToggled; } | { CellClicked: _CellGridEventCellClicked; };
+
+/** What a `Cell` behaves and paints as — see `Cell::kind`. */
+export type CellKind = "Text" | _CellKindDict;
 
 export type CellOverflowValue = "ellipsis" | "clip";
 
@@ -2266,6 +2271,12 @@ export interface _CanvasEventRegionHovered {
   region?: string | null;
 }
 
+export interface _CellGridEventCellClicked {
+  button: MouseButton;
+  col: number;
+  row: number;
+}
+
 export interface _CellGridEventCellEditCancelled {
   col: number;
   row: number;
@@ -2294,6 +2305,12 @@ export interface _CellGridEventCellEditStarted {
   row: number;
 }
 
+export interface _CellGridEventCellToggled {
+  checked: boolean;
+  col: number;
+  row: number;
+}
+
 export interface _CellGridEventCellsRequested {
   col_start: number;
   cols: number;
@@ -2312,6 +2329,12 @@ export interface _CellGridEventNavigated {
   row_scroll: number;
   selection_anchor?: [number, number] | null;
 }
+
+export interface _CellKindCheckbox {
+  checked: boolean;
+}
+
+export type _CellKindDict = { Checkbox: _CellKindCheckbox; };
 
 export interface _ChartEventClicked {
   id: WidgetId;

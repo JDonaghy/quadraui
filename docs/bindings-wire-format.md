@@ -493,6 +493,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`CellEditState`](#wire-celleditstate)
 - [`CellGrid`](#wire-cellgrid)
 - [`CellGridEvent`](#wire-cellgridevent)
+- [`CellKind`](#wire-cellkind)
 - [`CellOverflowValue`](#wire-celloverflowvalue)
 - [`CellStyle`](#wire-cellstyle)
 - [`Chart`](#wire-chart)
@@ -760,14 +761,18 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_CanvasEventRegionClicked`](#wire-_canvaseventregionclicked)
 - [`_CanvasEventRegionDoubleClicked`](#wire-_canvaseventregiondoubleclicked)
 - [`_CanvasEventRegionHovered`](#wire-_canvaseventregionhovered)
+- [`_CellGridEventCellClicked`](#wire-_cellgrideventcellclicked)
 - [`_CellGridEventCellEditCancelled`](#wire-_cellgrideventcelleditcancelled)
 - [`_CellGridEventCellEditChanged`](#wire-_cellgrideventcelleditchanged)
 - [`_CellGridEventCellEditCommitted`](#wire-_cellgrideventcelleditcommitted)
 - [`_CellGridEventCellEditRequested`](#wire-_cellgrideventcelleditrequested)
 - [`_CellGridEventCellEditStarted`](#wire-_cellgrideventcelleditstarted)
+- [`_CellGridEventCellToggled`](#wire-_cellgrideventcelltoggled)
 - [`_CellGridEventCellsRequested`](#wire-_cellgrideventcellsrequested)
 - [`_CellGridEventCursorMoved`](#wire-_cellgrideventcursormoved)
 - [`_CellGridEventNavigated`](#wire-_cellgrideventnavigated)
+- [`_CellKindCheckbox`](#wire-_cellkindcheckbox)
+- [`_CellKindDict`](#wire-_cellkinddict)
 - [`_ChartEventClicked`](#wire-_charteventclicked)
 - [`_ChartEventDataPointClicked`](#wire-_charteventdatapointclicked)
 - [`_ChartEventDataPointHovered`](#wire-_charteventdatapointhovered)
@@ -1480,12 +1485,13 @@ A single inline badge on a card (e.g. one step of a host-defined workflow).
 <a id="wire-cell"></a>
 #### `Cell`
 
-One cell's already-formatted display text plus its optional style.
+One cell's already-formatted display text plus its optional style and kind.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `kind` | `CellKind` | no | What this cell behaves and paints as — see `CellKind`. |
 | `style` | `CellStyle` | no |  |
-| `text` | `string` | yes |  |
+| `text` | `string` | yes | Already-formatted display text. |
 
 <a id="wire-cellalign"></a>
 #### `CellAlign`
@@ -1544,6 +1550,7 @@ Declarative description of a `CellGrid` widget.
 | `default_col_width` | `number` | no | Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry. |
 | `default_row_height` | `number` | no | Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
 | `edit_mode` | `CellEditMode` | no | Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section. |
+| `edit_on_click` | `boolean` | no | A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only. |
 | `editing` | `CellEditState \| null` | no | Active inline edit of `Self::cursor`, if any. |
 | `frozen_cols` | `number` | no | Leading columns that never scroll, clamped to `col_count`. |
 | `frozen_rows` | `number` | no | Leading rows that never scroll, clamped to `row_count` by `Self::layout`. |
@@ -1580,6 +1587,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `CellEditChanged` | `_CellGridEventCellEditChanged` | The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `CellGrid::editing` to. |
 | `CellEditCommitted` | `_CellGridEventCellEditCommitted` | The user confirmed the in-progress edit — Enter, Tab or an arrow key, the same commit-and-move convention a real spreadsheet follows. |
 | `CellEditCancelled` | `_CellGridEventCellEditCancelled` | The user cancelled the in-progress edit (Escape) — the cell's value is unchanged and the cursor hasn't moved; the host clears `CellGrid::editing`. |
+| `CellToggled` | `_CellGridEventCellToggled` | A click or Space flipped the `CellKind::Checkbox` cell at `(row, col)` — `checked` is its new value. |
+| `CellClicked` | `_CellGridEventCellClicked` | A mouse button clicked the cell at `(row, col)` — reported *alongside* whichever of `Self::Navigated`/`Self::CellEditStarted`/ `Self::CellToggled` the same press already reports, via `crate::interactive::EventCx::emit`, since this is never the more specific of the two `Interactive::handle` can return. |
+
+<a id="wire-cellkind"></a>
+#### `CellKind`
+
+What a `Cell` behaves and paints as — see `Cell::kind`.
+
+Alias for `"Text" | _CellKindDict`.
 
 <a id="wire-celloverflowvalue"></a>
 #### `CellOverflowValue`
@@ -4864,6 +4880,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `region` | `string \| null` | no |  |
 
+<a id="wire-_cellgrideventcellclicked"></a>
+#### `_CellGridEventCellClicked`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `button` | `MouseButton` | yes |  |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
 <a id="wire-_cellgrideventcelleditcancelled"></a>
 #### `_CellGridEventCellEditCancelled`
 
@@ -4907,6 +4932,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `edit` | `CellEditState` | yes |  |
 | `row` | `number` | yes |  |
 
+<a id="wire-_cellgrideventcelltoggled"></a>
+#### `_CellGridEventCellToggled`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `checked` | `boolean` | yes |  |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
 <a id="wire-_cellgrideventcellsrequested"></a>
 #### `_CellGridEventCellsRequested`
 
@@ -4934,6 +4968,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `cursor` | `[number, number]` | yes |  |
 | `row_scroll` | `number` | yes |  |
 | `selection_anchor` | `[number, number] \| null` | no |  |
+
+<a id="wire-_cellkindcheckbox"></a>
+#### `_CellKindCheckbox`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `checked` | `boolean` | yes |  |
+
+<a id="wire-_cellkinddict"></a>
+#### `_CellKindDict`
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `Checkbox` | `_CellKindCheckbox` | A boolean toggle — Bruno's/VS Code's checkbox column. |
 
 <a id="wire-_charteventclicked"></a>
 #### `_ChartEventClicked`
