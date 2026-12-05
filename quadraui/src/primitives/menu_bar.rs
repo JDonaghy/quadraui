@@ -827,8 +827,10 @@ pub(crate) mod native_surface_paint {
     use crate::theme::Theme;
 
     /// Thickness (surface-native units) of the Alt-key underline
-    /// rectangle.
-    const UNDERLINE_HEIGHT: f32 = 2.0;
+    /// rectangle. `pub(crate)` so [`crate::primitives::tab_bar`]'s own
+    /// pixel painter can paint its tab-mnemonic underline at the same
+    /// thickness rather than carrying a second copy of this constant.
+    pub(crate) const UNDERLINE_HEIGHT: f32 = 2.0;
 
     /// Paint a [`MenuBar`] at its caller-resolved `layout` onto
     /// `surface`.

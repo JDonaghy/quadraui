@@ -192,6 +192,21 @@ pub struct TabBar {
     /// [`TabBarGlyphs::default`] keeps the crate's own `×` / `●`.
     #[serde(default)]
     pub glyphs: TabBarGlyphs,
+    /// When `true`, each [`TabItem::label`] is parsed for
+    /// [`MenuBarItem`]'s own `&`-prefix Alt-activation convention: the
+    /// `&` is stripped from the painted label and the character right
+    /// after it is underlined, exactly as
+    /// [`crate::primitives::menu_bar::alt_char_index`]/
+    /// [`crate::primitives::menu_bar::display_text`] resolve it for a
+    /// menu bar. [`Self::find_alt_target`] only resolves a target while
+    /// this is `true`. Defaults to `false`, so an existing file-tab bar
+    /// whose labels may contain a literal `&` (a filename, say) keeps
+    /// painting it unchanged — this is an opt-in convention, not a
+    /// retroactive reinterpretation of every `TabItem::label`.
+    ///
+    /// [`MenuBarItem`]: crate::primitives::menu_bar::MenuBarItem
+    #[serde(default)]
+    pub mnemonics: bool,
 }
 
 pub(crate) fn default_true() -> bool {
@@ -214,6 +229,7 @@ impl Default for TabBar {
             chrome: TabChrome::default(),
             icons: Vec::new(),
             glyphs: TabBarGlyphs::new(),
+            mnemonics: false,
         }
     }
 }
@@ -364,6 +380,38 @@ where
     crate::text_util::truncate_with_ellipsis(label, available, measure).0
 }
 
+/// Resolve `label` against [`TabBar::mnemonics`]: when `mnemonics` is
+/// `true`, strips the `&` via
+/// [`crate::primitives::menu_bar::display_text`] and pairs it with the
+/// mnemonic's char index from
+/// [`crate::primitives::menu_bar::alt_char_index`] — the same two
+/// generic label-parsing helpers [`MenuBar`] itself resolves its own
+/// `&`-prefix convention through, reused here rather than re-parsing `&`
+/// a second time. When `mnemonics` is `false`, `label` passes through
+/// unchanged and no mnemonic index is reported, so every existing
+/// non-ribbon bar keeps painting a literal `&`.
+///
+/// Both of this module's painters (and [`cell_tab_bar_layout`]'s/
+/// `primitive_layout`'s own measurement passes) call this instead of
+/// inlining the `mnemonics ? strip : passthrough` branch, so the
+/// opt-in convention can't drift between where a tab is measured and
+/// where it is painted.
+///
+/// [`MenuBar`]: crate::primitives::menu_bar::MenuBar
+fn resolve_label_mnemonic(
+    label: &str,
+    mnemonics: bool,
+) -> (std::borrow::Cow<'_, str>, Option<usize>) {
+    if mnemonics {
+        (
+            std::borrow::Cow::Owned(crate::primitives::menu_bar::display_text(label)),
+            crate::primitives::menu_bar::alt_char_index(label),
+        )
+    } else {
+        (std::borrow::Cow::Borrowed(label), None)
+    }
+}
+
 /// One tab in a `TabBar`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -371,6 +419,14 @@ pub struct TabItem {
     /// Display label, e.g. `" 3: main.rs "`. Backends may underline a subset
     /// (the filename portion after the last `": "`) — they are responsible
     /// for locating the filename boundary from this string.
+    ///
+    /// When the owning [`TabBar::mnemonics`] is `true`, this also carries
+    /// [`crate::primitives::menu_bar::MenuBarItem::label`]'s own
+    /// `&`-prefix convention: an `&` marks the following character as
+    /// this tab's Alt-activation mnemonic, stripped before painting and
+    /// underlined in its place (see [`TabBar::find_alt_target`]).
+    /// Ignored while `mnemonics` is `false` (the default) — a literal
+    /// `&` then paints as-is.
     pub label: String,
     #[serde(default)]
     pub is_active: bool,
@@ -487,6 +543,38 @@ impl TabBar {
             best_offset = i;
         }
         best_offset
+    }
+
+    /// Find the index of the tab whose [`TabItem::label`] carries the
+    /// Alt-key mnemonic character `ch` (case-insensitive), via that
+    /// label's `&`-prefix marker — the [`TabBar`] counterpart of
+    /// [`crate::primitives::menu_bar::MenuBar::find_alt_target`], which a
+    /// host wires the same way: resolve the target on an Alt+char key,
+    /// then activate it exactly as a click would.
+    ///
+    /// `None` whenever [`Self::mnemonics`] is `false` — the bar
+    /// advertises no mnemonic underline in that state, so it resolves
+    /// none either, rather than a hidden shortcut with no visual cue. A
+    /// label with no `&` falls back to its first character, the same
+    /// fallback `MenuBar::find_alt_target` uses.
+    pub fn find_alt_target(&self, ch: char) -> Option<usize> {
+        if !self.mnemonics {
+            return None;
+        }
+        let target = ch.to_ascii_lowercase();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let marker = tab.label.find('&').map(|p| p + 1);
+            let trigger = match marker {
+                Some(idx) => tab.label.chars().nth(idx),
+                None => tab.label.chars().next(),
+            };
+            if let Some(c) = trigger {
+                if c.to_ascii_lowercase() == target {
+                    return Some(i);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1436,8 +1524,8 @@ pub enum TabBarEvent {
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        fit_tab_label, tab_icon_at, TabBar, TabBarGlyphs, TabBarLayout, TabChrome, TabFrame,
-        TabIcon,
+        fit_tab_label, resolve_label_mnemonic, tab_icon_at, TabBar, TabBarGlyphs, TabBarLayout,
+        TabChrome, TabFrame, TabIcon,
     };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
@@ -1720,7 +1808,8 @@ pub(crate) mod native_surface_paint {
                 None => bounds.x + bounds.width - tab_pad,
             };
             let label_budget = (label_right_edge - cursor_x).max(0.0);
-            let label = fit_tab_label(&tab.label, label_budget, 0.0, 0.0, |s| {
+            let (display_label, mnemonic_idx) = resolve_label_mnemonic(&tab.label, bar.mnemonics);
+            let label = fit_tab_label(&display_label, label_budget, 0.0, 0.0, |s| {
                 surface.surface_measure_text(s).0
             });
             let (label_w, _) = surface.surface_measure_text(&label);
@@ -1733,6 +1822,28 @@ pub(crate) mod native_surface_paint {
                 false,
                 1.0,
             );
+
+            // Alt-mnemonic underline, painted the same way
+            // `menu_bar::native_surface_paint::paint` underlines a menu
+            // label: a thin filled rectangle under the character
+            // `mnemonic_idx` names, in the label's own `fg`. `None`
+            // whenever `bar.mnemonics` is `false` or the fitted label
+            // ellipsis-truncated past the mnemonic's own position.
+            if let Some(idx) = mnemonic_idx {
+                if let Some(ch) = label.chars().nth(idx) {
+                    let prefix: String = label.chars().take(idx).collect();
+                    let (prefix_w, _) = surface.surface_measure_text(&prefix);
+                    let (char_w, _) = surface.surface_measure_text(&ch.to_string());
+                    let underline_rect = Rect::new(
+                        cursor_x + prefix_w,
+                        text_y + line_height
+                            - crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+                        char_w.max(1.0),
+                        crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+                    );
+                    surface.surface_fill_rect(underline_rect, fg);
+                }
+            }
 
             // Closing bracket for a bracket-framed tab with no close
             // button — painted right after the label. When a close
@@ -2490,6 +2601,104 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        /// `TabBar::mnemonics` strips the `&` from the painted label and
+        /// fills a thin underline rectangle under the character right
+        /// after it, in the tab's own `fg` — the same manual-rectangle
+        /// convention `menu_bar::native_surface_paint::paint` underlines
+        /// a `MenuBarItem`'s mnemonic with.
+        #[test]
+        fn alt_mnemonic_underlines_the_char_after_ampersand() {
+            let mut b = bar(vec![tab("&File")]);
+            b.tabs[0].is_active = true;
+            b.mnemonics = true;
+            let layout = layout_for(&b, 100.0, 0.0, 60.0);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &TabChrome::default(),
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            let label_run = surface
+                .text_runs
+                .iter()
+                .find(|(_, t, _)| t == "File")
+                .expect("'&' must be stripped before the label paints");
+            let expected = Rect::new(
+                label_run.0.x,
+                label_run.0.y + label_run.0.height
+                    - crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+                7.0,
+                crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+            );
+            assert!(
+                surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| (r.x - expected.x).abs() < 0.01
+                        && (r.y - expected.y).abs() < 0.01
+                        && (r.width - expected.width).abs() < 0.01
+                        && (r.height - expected.height).abs() < 0.01
+                        && *c == theme.tab_active_fg),
+                "expected an underline fill at {expected:?} in {:?}, got fills: {:?}",
+                theme.tab_active_fg,
+                surface.fills,
+            );
+        }
+
+        /// No `&` in the label means no underline fill beneath it, even
+        /// with [`TabBar::mnemonics`] set.
+        #[test]
+        fn no_ampersand_label_paints_no_mnemonic_underline_even_with_mnemonics_enabled() {
+            let mut b = bar(vec![tab("File")]);
+            b.tabs[0].is_active = true;
+            b.mnemonics = true;
+            let layout = layout_for(&b, 100.0, 0.0, 60.0);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &TabChrome::default(),
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            let thin_fills = surface
+                .fills
+                .iter()
+                .filter(|(r, c)| {
+                    (r.height - crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT)
+                        .abs()
+                        < 0.01
+                        && *c == theme.tab_active_fg
+                })
+                .count();
+            assert_eq!(
+                thin_fills, 0,
+                "label has no '&' and must get no underline fill"
+            );
+        }
+
         /// `bar.active_accent`, when set, paints a
         /// [`pixel::TAB_ACCENT_THICKNESS`]-tall line on the active tab
         /// chip's own inset top edge, in the accent colour.
@@ -2654,8 +2863,9 @@ pub mod cell_paint {
     #[allow(deprecated)]
     use super::TabBarHits;
     use super::{
-        fit_tab_label, tab_icon_at, tab_icon_cols, TabBar, TabBarGlyphs, TabBarLayout, TabChrome,
-        TabFrame, TabIcon, TabSeparator, TAB_CLOSE_CHAR, TAB_SEPARATOR_CHAR,
+        fit_tab_label, resolve_label_mnemonic, tab_icon_at, tab_icon_cols, TabBar, TabBarGlyphs,
+        TabBarLayout, TabChrome, TabFrame, TabIcon, TabSeparator, TAB_CLOSE_CHAR,
+        TAB_SEPARATOR_CHAR,
     };
     use crate::cell_surface::{solid_style, CellStyle, CellSurface};
     use crate::text_util::char_cell_width;
@@ -2938,8 +3148,9 @@ pub mod cell_paint {
             // the crate.
             let leading_slot = (lead + icon_cols) as f32;
             let trailing_slot = (tab_end.saturating_sub(label_end)) as f32;
+            let (display_label, mnemonic_idx) = resolve_label_mnemonic(&tab.label, bar.mnemonics);
             let fitted_label = fit_tab_label(
-                &tab.label,
+                &display_label,
                 tab_width as f32,
                 leading_slot,
                 trailing_slot,
@@ -2964,9 +3175,17 @@ pub mod cell_paint {
                     break;
                 }
                 let in_filename = ci >= prefix_len;
+                // The Alt-mnemonic underline wins over the filename accent
+                // when both would land on the same cell: `fg`'s own colour,
+                // the same convention `menu_bar::cell_paint::paint` follows
+                // for a `MenuBarItem`'s mnemonic underline, since a
+                // `CellStyle` has no "underline in the default colour"
+                // state.
                 let style = CellStyle {
                     italic: tab.is_preview,
-                    underline: if in_filename && tab.is_active {
+                    underline: if mnemonic_idx == Some(ci) {
+                        Some(fg)
+                    } else if in_filename && tab.is_active {
                         accent
                     } else {
                         None
@@ -3139,8 +3358,9 @@ pub(crate) fn cell_tab_bar_layout(
     };
     let tab_widths: Vec<usize> = (0..bar.tabs.len())
         .map(|i| {
-            let base = crate::text_util::display_width(&bar.tabs[i].label)
-                + tab_icon_cols(icons, i) as usize;
+            let (display_label, _) = resolve_label_mnemonic(&bar.tabs[i].label, bar.mnemonics);
+            let base =
+                crate::text_util::display_width(&display_label) + tab_icon_cols(icons, i) as usize;
             match reservation(i) {
                 // `[` + close glyph + `]`, replacing the plain
                 // glyph + separator reservation.
@@ -3384,7 +3604,10 @@ impl TabBar {
         let tab_name_widths: Vec<f32> = self
             .tabs
             .iter()
-            .map(|t| crate::primitives::layout_metrics::TextMeasure::width_of(&measure, &t.label))
+            .map(|t| {
+                let (display_label, _) = resolve_label_mnemonic(&t.label, self.mnemonics);
+                crate::primitives::layout_metrics::TextMeasure::width_of(&measure, &display_label)
+            })
             .collect();
         // Icon glyphs are measured in the font the rasteriser paints them
         // in, which is not always the chrome font: GTK appends a Nerd Font
@@ -3689,8 +3912,15 @@ fn tab_bar_key_to_event_string(key: &Key) -> String {
 }
 
 impl TabBar {
-    /// Dispatch one keystroke against live [`TabBarState`]. Left/Right move
-    /// `state.focused_index` (clamped into `0..tabs.len()`, starting
+    /// Dispatch one keystroke against live [`TabBarState`]. Alt+char
+    /// activates [`Self::find_alt_target`]'s tab wherever this bar's own
+    /// focus currently sits — the same "wherever focus sits" contract
+    /// [`crate::primitives::menu_bar::MenuBar::handle`]'s own Alt+char
+    /// arm documents. An Alt+char with no target (any Alt+char while
+    /// [`Self::mnemonics`] is `false`) falls through to the arms below
+    /// like any other key, so it still reaches the `KeyPressed` emit
+    /// path an app binds its own hotkeys to. Left/Right
+    /// move `state.focused_index` (clamped into `0..tabs.len()`, starting
     /// from tab `0` when nothing was focused yet); Enter/Space activate
     /// the currently focused tab; every other key is reported via
     /// [`EventCx::emit`] as the raw [`TabBarEvent::KeyPressed`] an app
@@ -3708,6 +3938,15 @@ impl TabBar {
             return Handled::Ignored;
         }
         let focused = state.focused_index.or(self.chrome.focused_index);
+        let alt_target = match key {
+            Key::Char(ch) if modifiers.alt => self.find_alt_target(*ch),
+            _ => None,
+        };
+        if let Some(index) = alt_target {
+            state.focused_index = Some(index);
+            state.activate(self, index);
+            return Handled::Event(TabBarEvent::TabActivated { index });
+        }
         match key {
             Key::Named(NamedKey::Left) => {
                 let cur = focused.unwrap_or(0);
@@ -4639,6 +4878,127 @@ mod interactive_tests {
         );
     }
 
+    /// Alt+char activates [`TabBar::find_alt_target`]'s tab regardless of
+    /// which tab (if any) keyboard focus currently names — mirroring
+    /// [`crate::primitives::menu_bar::MenuBar`]'s own Alt+char arm.
+    #[test]
+    fn alt_char_activates_the_mnemonic_tab() {
+        let b = TabBar {
+            mnemonics: true,
+            ..bar(&["&Overview", "&Settings"], 0)
+        };
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt_s = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('s'),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_s, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::TabActivated { index: 1 })
+        );
+        assert_eq!(state.focused_index, Some(1));
+    }
+
+    /// Alt+char that names no tab's mnemonic is ignored rather than
+    /// falling through to the raw-key-bubble path — same as
+    /// `MenuBar::handle`'s own unmatched-mnemonic arm.
+    #[test]
+    fn alt_char_with_no_mnemonic_match_is_ignored() {
+        let b = TabBar {
+            mnemonics: true,
+            ..bar(&["&Overview"], 0)
+        };
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt_z = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('z'),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_z, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    /// Alt+char is ignored while [`TabBar::mnemonics`] is `false` — the
+    /// bar advertises no underline cue in that state, so it resolves no
+    /// hidden shortcut either.
+    #[test]
+    fn alt_char_is_ignored_while_mnemonics_is_disabled() {
+        let b = bar(&["&Overview"], 0);
+        assert!(!b.mnemonics);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt_o = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('o'),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_o, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "o".to_string(),
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            }
+            .into_ui_event(b.id)]
+        );
+    }
+
+    #[test]
+    fn alt_char_matching_no_tab_still_emits_key_pressed() {
+        let mut b = bar(&["&Overview"], 0);
+        b.mnemonics = true;
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let alt_x = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('x'),
+            modifiers: alt,
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_x, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "x".to_string(),
+                modifiers: alt,
+            }
+            .into_ui_event(b.id)]
+        );
+    }
+
     #[test]
     fn unbound_key_still_emits_key_pressed_and_bubbles() {
         let b = bar(&["a"], 0);
@@ -4757,6 +5117,49 @@ mod interactive_tests {
         assert!(
             painted.starts_with("main.rs"),
             "expected the first tab's label to paint at the bar's own origin, got {painted:?}"
+        );
+    }
+
+    /// `TabBar::mnemonics` strips the `&` and underlines the character
+    /// right after it, in that cell's own `fg` — the TUI counterpart of
+    /// `menu_bar::cell_paint`'s `alt_char_underlined` test.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn cell_paint_underlines_the_mnemonic_char_in_its_own_fg() {
+        let b = TabBar {
+            mnemonics: true,
+            ..bar(&["&Overview", "Settings"], 0)
+        };
+        let layout = layout_for(&b);
+        let theme = crate::theme::Theme::default();
+        let style = crate::Style::default();
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 1));
+        Primitive::paint_cells(
+            &b,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &crate::PaintEnv::new(&theme, &style),
+        );
+        let painted: String = (0..8).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            painted.starts_with("Overview"),
+            "expected the stripped label to paint with no literal '&', got {painted:?}"
+        );
+        assert!(
+            buf[(0, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "'O' (the char right after '&') must be underlined"
+        );
+        assert_eq!(
+            buf[(0, 0)].underline_color,
+            crate::tui::ratatui_color(theme.tab_active_fg)
+        );
+        assert!(
+            !buf[(1, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "'v' must not be underlined — only the mnemonic char is"
         );
     }
 
@@ -5202,6 +5605,56 @@ mod tests {
         // Edge cases: empty + out-of-bounds active.
         assert_eq!(TabBar::fit_active_scroll_offset(0, 0, 100, measure), 0);
         assert_eq!(TabBar::fit_active_scroll_offset(99, 5, 100, measure), 0);
+    }
+
+    // ── `TabBar::mnemonics` / `find_alt_target` ──────────────────────────
+
+    fn mnemonic_bar(labels: &[&str]) -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabbar:mnemonics"),
+            tabs: labels
+                .iter()
+                .map(|label| TabItem {
+                    label: label.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            mnemonics: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn find_alt_target_resolves_the_char_after_ampersand() {
+        let bar = mnemonic_bar(&["&Overview", "&Settings", "Sa&ve"]);
+        assert_eq!(bar.find_alt_target('o'), Some(0));
+        assert_eq!(bar.find_alt_target('S'), Some(1));
+        assert_eq!(bar.find_alt_target('v'), Some(2));
+        assert_eq!(bar.find_alt_target('x'), None);
+    }
+
+    #[test]
+    fn find_alt_target_falls_back_to_the_first_char_without_an_ampersand() {
+        let bar = mnemonic_bar(&["Overview"]);
+        assert_eq!(bar.find_alt_target('o'), Some(0));
+    }
+
+    #[test]
+    fn find_alt_target_is_none_while_mnemonics_is_disabled() {
+        let mut bar = mnemonic_bar(&["&Overview"]);
+        bar.mnemonics = false;
+        assert_eq!(bar.find_alt_target('o'), None);
+    }
+
+    #[test]
+    fn resolve_label_mnemonic_strips_ampersand_only_when_enabled() {
+        let (label, idx) = resolve_label_mnemonic("&Overview", true);
+        assert_eq!(&*label, "Overview");
+        assert_eq!(idx, Some(0));
+
+        let (label, idx) = resolve_label_mnemonic("&Overview", false);
+        assert_eq!(&*label, "&Overview");
+        assert_eq!(idx, None);
     }
 
     // ── D6 layout API tests (per-primitive Layout + hit_test) ────────────

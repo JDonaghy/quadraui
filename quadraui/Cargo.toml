@@ -1615,6 +1615,11 @@ path = "examples/tui_pipeline.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_tab_mnemonics"
+path = "examples/tui_tab_mnemonics.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "gtk_pipeline"
 path = "examples/gtk_pipeline.rs"
 required-features = ["gtk"]

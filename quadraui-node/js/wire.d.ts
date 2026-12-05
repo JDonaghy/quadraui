@@ -1873,6 +1873,7 @@ export interface TabBar {
   glyphs?: TabBarGlyphs; // Close / dirty glyph overrides for every tab in this bar.
   icons?: (TabIcon | null)[]; // Optional per-tab leading icons, index-aligned with `Self::tabs`.
   id: WidgetId;
+  mnemonics?: boolean; // When `true`, each `TabItem::label` is parsed for `MenuBarItem`'s own `&`-prefix Alt-activation convention: the `&` is stripped from the painted label and the character right after it is underlined, exactly as `crate::primitives::menu_bar::alt_char_index`/ `crate::primitives::menu_bar::display_text` resolve it for a menu bar.
   right_segments?: TabBarSegment[]; // Right-aligned trailing segments, drawn in order from left to right starting at `bar_width - sum(widths)`.
   scroll_offset?: number; // Index of the first visible tab when tabs overflow.
   show_tab_close?: boolean; // When `false`, per-tab close buttons (×/●) are suppressed — the measurer returns `close_width: 0.0` and rasterisers skip the glyph.

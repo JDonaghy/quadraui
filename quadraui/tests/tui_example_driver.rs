@@ -214,6 +214,8 @@ mod tab_group_demo;
 #[path = "../examples/common/tab_icons_demo.rs"]
 #[allow(dead_code)]
 mod tab_icons_demo;
+#[path = "../examples/common/tab_mnemonics_demo.rs"]
+mod tab_mnemonics_demo;
 #[path = "../examples/common/text_display_wrap_demo.rs"]
 mod text_display_wrap_demo;
 #[path = "../examples/common/text_input_demo.rs"]
@@ -307,6 +309,7 @@ use tab_bar_reorder_demo::TabBarReorderDemo;
 use tab_chrome_demo::TabChromeDemo;
 use tab_group_demo::TabGroupDemo;
 use tab_icons_demo::TabIconsDemo;
+use tab_mnemonics_demo::TabMnemonicsDemo;
 use text_display_wrap_demo::{TextDisplayWrapDemo, TAIL_MARKER};
 use text_input_demo::TextInputDemo;
 use toast_actions_app::ToastActionsApp;
@@ -9337,6 +9340,102 @@ fn tab_chrome_demo_click_suppresses_focus_visible() {
          the ring stays suppressed either way:\n{}",
         keyboard_then_click.screen()
     );
+}
+
+// ─── TabMnemonicsDemo: TabBar::mnemonics Alt-activation + underline ────────
+//
+// `TabBar::mnemonics` is the new seam `quadracalc`'s ribbon tab strip needs
+// to extend `MenuBar`'s own `&`-prefix convention to tabs. These drive the
+// shipping example end to end: the `&` never reaches the screen, the
+// mnemonic letter paints underlined, and `Alt+<letter>` activates that tab
+// through `TabBar::find_alt_target` exactly as a click on it would.
+
+fn tab_mnemonics_bar_id() -> quadraui::WidgetId {
+    quadraui::WidgetId::new("tab-mnemonics-demo:tabs")
+}
+
+fn alt_key_event(c: char) -> UiEvent {
+    UiEvent::KeyPressed {
+        key: Key::Char(c),
+        modifiers: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    }
+}
+
+#[test]
+fn tab_mnemonics_demo_strips_the_ampersand_and_underlines_the_mnemonic() {
+    let driver = TuiDriver::new(TabMnemonicsDemo::new(), 100, 10);
+    assert!(
+        driver.screen_contains("Overview"),
+        "the stripped label must still paint:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains('&'.to_string().as_str()),
+        "the '&' marker must never reach the screen:\n{}",
+        driver.screen()
+    );
+
+    let (ox, oy) = driver
+        .find("Overview")
+        .expect("Overview label should have painted geometry");
+    let style = driver
+        .style_at(ox as u16, oy as u16)
+        .expect("'O' cell should be inside the screen");
+    assert!(
+        style
+            .modifiers
+            .contains(quadraui::tui::testing::Modifier::UNDERLINED),
+        "'O' (the char right after '&') must be underlined"
+    );
+}
+
+#[test]
+fn tab_mnemonics_demo_alt_char_activates_the_matching_tab() {
+    let mut driver = TuiDriver::new(TabMnemonicsDemo::new(), 100, 10);
+    driver.dispatch(alt_key_event('s'));
+    assert!(
+        driver.screen_contains("activated Settings"),
+        "Alt+S must activate the Settings tab via find_alt_target:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn tab_mnemonics_demo_alt_char_with_no_match_is_a_no_op() {
+    let mut driver = TuiDriver::new(TabMnemonicsDemo::new(), 100, 10);
+    let before = driver.screen();
+    driver.dispatch(alt_key_event('z'));
+    assert_eq!(
+        driver.screen(),
+        before,
+        "an unmatched Alt+char must not change the screen"
+    );
+}
+
+#[test]
+fn tab_mnemonics_demo_click_on_a_tab_activates_it_same_as_alt_char() {
+    let bar = tab_mnemonics_bar_id();
+    let mut driver = TuiDriver::new(TabMnemonicsDemo::new(), 100, 10);
+    let (cx, cy) = driver
+        .tab_center(&bar, 1)
+        .expect("Settings tab should have painted geometry");
+    driver.click(cx, cy);
+    assert!(
+        driver.screen_contains("activated Settings"),
+        "a click on the Settings tab must activate it:\n{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn tab_mnemonics_demo_q_exits() {
+    let mut driver = TuiDriver::new(TabMnemonicsDemo::new(), 100, 10);
+    let reaction = driver.type_char('q');
+    assert_eq!(reaction, Reaction::Exit);
 }
 
 // ─── ActivityStyleDemo: VS-Code-style row fill through the ActivityBar
