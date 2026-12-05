@@ -219,6 +219,12 @@ impl TreeTableDemo {
                     if ascending { "asc" } else { "desc" }
                 );
             }
+            TreeTableControllerEvent::ContextMenuRequested { id, .. } => {
+                self.last = format!("{id} context menu requested");
+            }
+            TreeTableControllerEvent::ColumnResized { col, width } => {
+                self.last = format!("column {col} resized to {width:.0}");
+            }
             TreeTableControllerEvent::Consumed | TreeTableControllerEvent::Ignored => {}
         }
     }
