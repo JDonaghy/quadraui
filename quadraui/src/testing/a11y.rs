@@ -559,6 +559,7 @@ window \"quadraui\" [focused]
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
         Surface::Widget {
             rect: Rect::new(0.0, 1.0, 30.0, 11.0),

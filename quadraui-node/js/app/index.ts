@@ -104,6 +104,7 @@ export {
   List,
   IconGrid,
   CellGrid,
+  cellGridCheckbox,
   Editor,
   StatusBar,
   TextDisplay,

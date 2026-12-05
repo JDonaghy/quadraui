@@ -80,6 +80,7 @@ __all__ = [
     "Table",
     "TreeTable",
     "CellGrid",
+    "CellGridCheckbox",
     "List",
     "IconGrid",
     "StatusBar",
@@ -1160,6 +1161,16 @@ def _cell_grid_column_width_wire(width: CellGridColumnWidth) -> Optional[Dict[st
     return {"Fixed": float(width)}
 
 
+def CellGridCheckbox(checked: bool = False) -> CellGridCell:
+    """A `CellGrid` checkbox cell (`CellKind.Checkbox`) at `checked` -- a
+    real checkbox on a pixel backend, `[x]`/`[ ]` on TUI. A click or
+    Space flips it and fires `CellGrid`'s `on_toggle(row, col, checked)`
+    instead of starting an edit, even with `edit_on_click` set. Named
+    `CellGridCheckbox` rather than `Checkbox` to avoid colliding with the
+    standalone `Checkbox` node -- this is a cell value, not a widget."""
+    return {"text": "", "kind": {"Checkbox": {"checked": checked}}}
+
+
 def CellGrid(
     cells: list[list[CellGridCell]],
     *,
@@ -1187,6 +1198,7 @@ def CellGrid(
     col_scroll: Optional[int] = None,
     editing: Optional["CellEditState"] = None,
     edit_mode: Optional["CellEditMode"] = None,
+    edit_on_click: Optional[bool] = None,
     has_focus: Optional[bool] = None,
     on_navigate: Optional[Callable[[CellPos, Optional[CellPos], int, int], None]] = None,
     on_cursor_move: Optional[Callable[[int, int], None]] = None,
@@ -1196,6 +1208,8 @@ def CellGrid(
     on_edit_change: Optional[Callable[[int, int, "CellEditState"], None]] = None,
     on_edit_commit: Optional[Callable[[int, int, str], None]] = None,
     on_edit_cancel: Optional[Callable[[int, int], None]] = None,
+    on_toggle: Optional[Callable[[int, int, bool], None]] = None,
+    on_cell_click: Optional[Callable[[int, int, str], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1217,18 +1231,31 @@ def CellGrid(
     `"Nfr"` for a proportional fill share, or `"auto"` -- see
     `CellGridColumnWidth`.
 
+    `edit_on_click=True` makes a single click on an editable cell start its
+    inline edit there (the caret placed at the clicked position) instead of
+    only navigating -- Bruno's/VS Code's form-table convention. A
+    double-click always starts an edit at the clicked position regardless
+    of this flag, the same as a real spreadsheet. A `CellGridCheckbox` cell
+    always toggles on click instead, whatever `edit_on_click` is set to.
+
     `on_navigate(cursor, selection_anchor, row_scroll, col_scroll)` fires on
     `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
     key); `on_edit_start(row, col, edit)` on `CellEditStarted` (typing a
-    character, F2, Enter); `on_edit_change(row, col, edit)` on
-    `CellEditChanged` (each keystroke of the edit); `on_edit_commit(row,
-    col, text)` on `CellEditCommitted` (Enter, Tab or an arrow while
-    editing); `on_edit_cancel(row, col)` on `CellEditCancelled` (Escape).
+    character, F2, Enter, a click with `edit_on_click` set, or a
+    double-click); `on_edit_change(row, col, edit)` on `CellEditChanged`
+    (each keystroke of the edit); `on_edit_commit(row, col, text)` on
+    `CellEditCommitted` (Enter, Tab or an arrow while editing);
+    `on_edit_cancel(row, col)` on `CellEditCancelled` (Escape).
     `on_cells_requested(row_start, col_start, rows, cols)` fires on
     `CellsRequested` when `cells` holds only a window of the sheet and a
     move brings unloaded cells into view; answer it by rendering that block
     with `loaded_row_start`/`loaded_col_start`. `on_cursor_move` and
     `on_edit_request` answer `CursorMoved` and `CellEditRequested`.
+    `on_toggle(row, col, checked)` fires on `CellToggled` -- a click or
+    Space on a `CellGridCheckbox` cell. `on_cell_click(row, col, button)`
+    fires on `CellClicked`, alongside whichever of the above the same
+    press already fires -- a hook for a per-row action (e.g. a delete
+    icon in its own column) without a dedicated button widget.
     """
     wire_cells = [[{"text": c} if isinstance(c, str) else c for c in row] for row in cells]
     # Not `max(len(row) for row in wire_cells)`: this function's own `max`
@@ -1299,6 +1326,8 @@ def CellGrid(
             payload["editing"] = editing
         if edit_mode is not None:
             payload["edit_mode"] = edit_mode
+        if edit_on_click is not None:
+            payload["edit_on_click"] = edit_on_click
         if has_focus is not None:
             payload["has_focus"] = has_focus
         return {"id": node_id, "cell_grid": payload}
@@ -1312,6 +1341,8 @@ def CellGrid(
         on_edit_change=on_edit_change,
         on_edit_commit=on_edit_commit,
         on_edit_cancel=on_edit_cancel,
+        on_toggle=on_toggle,
+        on_cell_click=on_cell_click,
     )
     return _sized(Node("cell_grid", id, callbacks, {}, build), size, min, max)
 

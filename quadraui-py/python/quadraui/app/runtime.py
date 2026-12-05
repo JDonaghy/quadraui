@@ -297,6 +297,8 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "CellEditChanged": ("on_edit_change", lambda p: (p["row"], p["col"], p["edit"])),
         "CellEditCommitted": ("on_edit_commit", lambda p: (p["row"], p["col"], p["text"])),
         "CellEditCancelled": ("on_edit_cancel", lambda p: (p["row"], p["col"])),
+        "CellToggled": ("on_toggle", lambda p: (p["row"], p["col"], p["checked"])),
+        "CellClicked": ("on_cell_click", lambda p: (p["row"], p["col"], p["button"])),
     },
 }
 

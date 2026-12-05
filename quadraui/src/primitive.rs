@@ -2553,6 +2553,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
         let erased: Box<dyn DynWidget> = Box::new(grid);
         let recovered = erased

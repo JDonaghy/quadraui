@@ -18,7 +18,7 @@
 //! spare row to reserve — a cell row is a single line — so it underlines
 //! that row's already-painted glyphs instead of overwriting them.
 
-use super::{CellGrid, CellGridLayout, ResolvedSpan};
+use super::{CellGrid, CellGridLayout, CellKind, ResolvedSpan};
 use crate::cell_surface::{CellModifier, CellStyle, CellSurface};
 use crate::event::Rect;
 use crate::primitives::data_table::ColumnAlign;
@@ -329,7 +329,22 @@ pub(crate) fn paint(
             // cleared it to.
             let is_editing_this_cell = is_cursor && grid.editing.is_some();
             if let Some(cell) = cell {
-                if !cell.text.is_empty() && !is_editing_this_cell {
+                if is_editing_this_cell {
+                    // The inline editor overlay paints this span instead.
+                } else if let CellKind::Checkbox { checked } = cell.kind {
+                    // The same `[x]`/`[ ]` glyph a label-less `Checkbox`
+                    // paints on a cell grid — never a fork of it.
+                    let checkbox_area = ratatui::layout::Rect::new(cx, ry, usable, 1);
+                    crate::primitives::form::cell_paint::paint_bare_field(
+                        cells,
+                        checkbox_area,
+                        &crate::primitives::form::FieldKind::Toggle { value: checked },
+                        false,
+                        is_cursor,
+                        None,
+                        theme,
+                    );
+                } else if !cell.text.is_empty() {
                     let flag = |f: Option<bool>| f.unwrap_or(false);
                     let text_style = CellStyle {
                         bold: flag(style.and_then(|s| s.bold)),
@@ -489,6 +504,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -803,6 +819,7 @@ mod tests {
                 align: Some(CellAlign::Right),
                 ..Default::default()
             },
+            ..Default::default()
         };
         grid.editing = Some(CellEditState {
             text: "=1".into(),

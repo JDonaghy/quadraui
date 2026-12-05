@@ -211,22 +211,64 @@ impl CellStyle {
     }
 }
 
-/// One cell's already-formatted display text plus its optional style.
+/// What a [`Cell`] behaves and paints as — see [`Cell::kind`].
+///
+/// `#[non_exhaustive]` so a future variant can land without breaking an
+/// external exhaustive `match` — see `CLAUDE.md`'s *Downstream
+/// consumers* section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CellKind {
+    /// Plain already-formatted text — [`Cell::text`] painted as-is. The
+    /// default.
+    #[default]
+    Text,
+    /// A boolean toggle — Bruno's/VS Code's checkbox column. Paints a
+    /// real checkbox on a pixel backend and `[x]`/`[ ]` on TUI, through
+    /// the same per-kind control painter a label-less [`crate::Checkbox`]
+    /// uses (`crate::primitives::form::paint_bare_field_pixels`/
+    /// `cell_paint::paint_bare_field` with [`crate::primitives::form::FieldKind::Toggle`]),
+    /// so the two can't drift apart. A click or Space flips `checked` and
+    /// reports [`CellGridEvent::CellToggled`] instead of starting an edit
+    /// — [`CellGrid::edit_on_click`] has no effect on a checkbox cell.
+    Checkbox { checked: bool },
+}
+
+/// One cell's already-formatted display text plus its optional style and
+/// kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Cell {
+    /// Already-formatted display text. Ignored for a [`CellKind::Checkbox`]
+    /// cell, which paints its own glyph instead.
     pub text: String,
     #[serde(default)]
     pub style: CellStyle,
+    /// What this cell behaves and paints as — see [`CellKind`].
+    #[serde(default)]
+    pub kind: CellKind,
 }
 
 impl Cell {
-    /// A plain cell with default style.
+    /// A plain text cell with default style.
     #[must_use]
     pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             style: CellStyle::default(),
+            kind: CellKind::Text,
+        }
+    }
+
+    /// A [`CellKind::Checkbox`] cell at `checked`. Its `text` stays
+    /// empty — a checkbox paints its own glyph, never a text run.
+    #[must_use]
+    pub fn checkbox(checked: bool) -> Self {
+        Self {
+            text: String::new(),
+            style: CellStyle::default(),
+            kind: CellKind::Checkbox { checked },
         }
     }
 }
@@ -492,6 +534,17 @@ pub struct CellGrid {
     /// column/row header strips are never striped.
     #[serde(default)]
     pub striped: bool,
+    /// A single left click on an editable (non-[`CellKind::Checkbox`])
+    /// cell starts its inline edit there, caret placed at the clicked
+    /// position — the Bruno/VS Code form-table convention, rather than
+    /// this grid's own default spreadsheet convention of click-to-
+    /// navigate-only. `false` (the default) leaves a plain click
+    /// navigating only; a double-click always starts an edit at the
+    /// clicked position regardless of this flag, the same as a real
+    /// spreadsheet. Has no effect on a [`CellKind::Checkbox`] cell, which
+    /// always toggles on click and never starts an edit.
+    #[serde(default)]
+    pub edit_on_click: bool,
 }
 
 /// Which spreadsheet keyboard mode an active [`CellGrid::editing`] edit
@@ -579,6 +632,7 @@ impl CellGrid {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -1241,6 +1295,31 @@ pub enum CellGridEvent {
     /// value is unchanged and the cursor hasn't moved; the host clears
     /// [`CellGrid::editing`].
     CellEditCancelled { row: usize, col: usize },
+    /// A click or Space flipped the [`CellKind::Checkbox`] cell at
+    /// `(row, col)` — `checked` is its new value. Starts no edit; a
+    /// click also moves the cursor to `(row, col)`, reported as a
+    /// separate [`Self::Navigated`] event alongside this one (the same
+    /// "`handle` returns only the more specific of the two" convention
+    /// [`Self::CellEditCommitted`]'s own doc describes). A Space on the
+    /// cursor's own checkbox cell carries no such side event — the
+    /// cursor was already there.
+    CellToggled {
+        row: usize,
+        col: usize,
+        checked: bool,
+    },
+    /// A mouse button clicked the cell at `(row, col)` — reported
+    /// *alongside* whichever of [`Self::Navigated`]/[`Self::CellEditStarted`]/
+    /// [`Self::CellToggled`] the same press already reports, via
+    /// [`crate::interactive::EventCx::emit`], since this is never the
+    /// more specific of the two [`Interactive::handle`] can return. A
+    /// host's hook for attaching its own per-row action (e.g. a delete
+    /// icon) without a dedicated button column.
+    CellClicked {
+        row: usize,
+        col: usize,
+        button: MouseButton,
+    },
 }
 
 /// The absolute sheet block the scrolled (non-frozen) portion of
@@ -1480,25 +1559,35 @@ impl CellGrid {
             .join("\n")
     }
 
-    /// The displayed text at absolute `(row, col)`, or `""` when it
+    /// The loaded [`Cell`] at absolute `(row, col)`, or `None` when it
     /// falls outside [`Self::cells`]'s currently loaded window — see
     /// [`windowed_pos_for_abs`] for the inverse of [`Self::windowed_row`]/
-    /// [`Self::windowed_col`] this relies on.
-    fn cell_text_at(&self, row: usize, col: usize) -> &str {
+    /// [`Self::windowed_col`] this relies on. Shared by
+    /// [`Self::cell_text_at`] and [`Self::checkbox_at`] so the one
+    /// windowed-lookup rule can't drift between them.
+    fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
         let frozen_rows = self.frozen_rows.min(self.row_count);
         let frozen_cols = self.frozen_cols.min(self.col_count);
         let row_start = self.loaded_row_start.clamp(frozen_rows, self.row_count);
         let col_start = self.loaded_col_start.clamp(frozen_cols, self.col_count);
-        let wr = windowed_pos_for_abs(frozen_rows, row_start, row);
-        let wc = windowed_pos_for_abs(frozen_cols, col_start, col);
-        match (wr, wc) {
-            (Some(wr), Some(wc)) => self
-                .cells
-                .get(wr)
-                .and_then(|row| row.get(wc))
-                .map(|cell| cell.text.as_str())
-                .unwrap_or(""),
-            _ => "",
+        let wr = windowed_pos_for_abs(frozen_rows, row_start, row)?;
+        let wc = windowed_pos_for_abs(frozen_cols, col_start, col)?;
+        self.cells.get(wr)?.get(wc)
+    }
+
+    /// The displayed text at absolute `(row, col)`, or `""` when
+    /// [`Self::cell_at`] has none loaded there.
+    fn cell_text_at(&self, row: usize, col: usize) -> &str {
+        self.cell_at(row, col).map_or("", |cell| cell.text.as_str())
+    }
+
+    /// `Some(checked)` when the loaded cell at absolute `(row, col)` is a
+    /// [`CellKind::Checkbox`], `None` for a [`CellKind::Text`] cell or
+    /// one outside the currently loaded window.
+    fn checkbox_at(&self, row: usize, col: usize) -> Option<bool> {
+        match self.cell_at(row, col)?.kind {
+            CellKind::Checkbox { checked } => Some(checked),
+            CellKind::Text => None,
         }
     }
 }
@@ -1609,7 +1698,7 @@ fn cell_grid_row(grid: &CellGrid, r_pos: usize, row: &[Cell]) -> crate::a11y::A1
     all(feature = "macos", target_os = "macos")
 ))]
 pub(crate) mod native_surface_paint {
-    use super::{Cell, CellGrid, CellGridLayout};
+    use super::{Cell, CellGrid, CellGridLayout, CellKind};
     use crate::event::Rect;
     use crate::paint_surface::{fit_text_prefix, PaintSurface};
     use crate::primitives::data_table::ColumnAlign;
@@ -1858,7 +1947,24 @@ pub(crate) mod native_surface_paint {
                         surface.surface_fill_rect(rect, stripe);
                     }
                 }
-                paint_cell_text(surface, cell, rect, theme);
+                if let CellKind::Checkbox { checked } = cell.kind {
+                    // The same real checkbox a label-less `Checkbox`
+                    // paints — never a fork of it.
+                    let bare_layout = crate::primitives::form::BareFieldLayout {
+                        area: rect,
+                        ..Default::default()
+                    };
+                    crate::primitives::form::paint_bare_field_pixels(
+                        surface,
+                        &bare_layout,
+                        &crate::primitives::form::FieldKind::Toggle { value: checked },
+                        false,
+                        false,
+                        theme,
+                    );
+                } else {
+                    paint_cell_text(surface, cell, rect, theme);
+                }
             }
         }
 
@@ -2454,15 +2560,37 @@ impl CellGrid {
         Handled::Event(CellGridEvent::CellEditRequested { row, col })
     }
 
+    /// Space on the cursor's own [`CellKind::Checkbox`] cell: flips
+    /// `checked`, with no [`CellGridEvent::Navigated`] side event — the
+    /// cursor was already there, unlike a click that lands on a
+    /// different cell (see [`Self::toggle_and_navigate`]).
+    fn toggle_cursor_checkbox(&self, checked: bool) -> Handled<CellGridEvent> {
+        let (row, col) = self.cursor;
+        Handled::Event(CellGridEvent::CellToggled {
+            row,
+            col,
+            checked: !checked,
+        })
+    }
+
     /// Dispatch one key with no active edit — arrows/Tab/Enter/
-    /// PageUp/Down/Home/End (plain and Ctrl-jump), Ctrl+A, F2, and plain
-    /// typing.
+    /// PageUp/Down/Home/End (plain and Ctrl-jump), Ctrl+A, F2, Space on a
+    /// checkbox cell, and plain typing.
     fn handle_key_idle(
         &self,
         key: &Key,
         modifiers: &Modifiers,
         layout: &CellGridLayout,
     ) -> Handled<CellGridEvent> {
+        // Checked ahead of every other arm (including plain typing,
+        // which would otherwise treat a bare space as the start of an
+        // edit) — a checkbox cell's Space is always a toggle, regardless
+        // of modifiers.
+        if let (Key::Char(' '), Some(checked)) =
+            (key, self.checkbox_at(self.cursor.0, self.cursor.1))
+        {
+            return self.toggle_cursor_checkbox(checked);
+        }
         let extend = modifiers.shift;
         let jump = modifiers.ctrl || modifiers.cmd;
         match key {
@@ -2685,12 +2813,23 @@ impl CellGrid {
         }
     }
 
-    /// The byte offset into `edit`'s text under widget-local point `p`:
-    /// the editor paints the text from the cursor column's left edge, one
-    /// character per [`CellGridPrimitiveLayout::char_width`], so the
-    /// nearest character boundary to `p.x` (clamped to the text) is the
-    /// caret position. `None` when the cursor column is scrolled out of
-    /// view.
+    /// The byte offset into `text` under screen x `p.x`, given the
+    /// resolved column span it was painted in and one character's screen
+    /// width — the nearest character boundary to `p.x` (clamped to the
+    /// text), shared by [`Self::edit_offset_at`] (caret inside an
+    /// already-active edit) and [`Self::start_click_edit`]
+    /// ([`Self::edit_on_click`]'s own click-to-edit, which has no
+    /// [`CellEditState`] yet to place a caret in).
+    fn text_click_offset(text: &str, col: &ResolvedSpan, char_width: f32, p: Point) -> usize {
+        let chars = ((p.x - col.start) / char_width.max(f32::EPSILON))
+            .floor()
+            .max(0.0) as usize;
+        crate::behaviour::text_edit::col_to_byte(text, chars)
+    }
+
+    /// The byte offset into `edit`'s text under widget-local point `p` —
+    /// see [`Self::text_click_offset`]. `None` when the cursor column is
+    /// scrolled out of view.
     fn edit_offset_at(
         &self,
         edit: &CellEditState,
@@ -2702,15 +2841,91 @@ impl CellGrid {
             .cols
             .iter()
             .find(|c| c.index == self.cursor.1)?;
-        let chars = ((p.x - col.start) / layout.char_width.max(f32::EPSILON))
-            .floor()
-            .max(0.0) as usize;
-        Some(crate::behaviour::text_edit::col_to_byte(&edit.text, chars))
+        Some(Self::text_click_offset(
+            &edit.text,
+            col,
+            layout.char_width,
+            p,
+        ))
+    }
+
+    /// A click or Space toggling the checkbox at `(row, col)` (`checked`
+    /// is its *current* value): reports [`CellGridEvent::CellToggled`],
+    /// plus — since a mouse click can land on a cell other than
+    /// [`Self::cursor`] — the cursor-moving [`CellGridEvent::Navigated`]
+    /// that move produces, emitted as a second event via [`EventCx::emit`]
+    /// the same way [`Self::handle_key_editing`]'s `commit_and` does for
+    /// a committed edit (`Interactive::handle` can only return the one
+    /// more specific of the two).
+    fn toggle_and_navigate(
+        &self,
+        row: usize,
+        col: usize,
+        checked: bool,
+        extend: bool,
+        layout: &CellGridLayout,
+        cx: &mut EventCx,
+    ) -> Handled<CellGridEvent> {
+        if let Handled::Event(navigated) = self.navigated((row, col), extend, layout) {
+            cx.request_focus(None);
+            cx.emit(navigated.into_ui_event(cx.id));
+        }
+        Handled::Event(CellGridEvent::CellToggled {
+            row,
+            col,
+            checked: !checked,
+        })
+    }
+
+    /// [`Self::edit_on_click`]'s own click-to-edit, or any double-click
+    /// on an editable cell regardless of that setting: moves the cursor
+    /// to `(row, col)` (the same side [`CellGridEvent::Navigated`]
+    /// [`Self::toggle_and_navigate`] emits), then starts an inline edit
+    /// seeded with that cell's own current text, caret placed at the
+    /// clicked column via [`Self::text_click_offset`] rather than at the
+    /// end the way a plain typed character does in [`Self::begin_typing`].
+    fn start_click_edit(
+        &self,
+        row: usize,
+        col: usize,
+        local: Point,
+        layout: &CellGridPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<CellGridEvent> {
+        if let Handled::Event(navigated) = self.navigated((row, col), false, &layout.layout) {
+            cx.request_focus(None);
+            cx.emit(navigated.into_ui_event(cx.id));
+        }
+        let text = self.cell_text_at(row, col).to_string();
+        let cursor = layout
+            .layout
+            .cols
+            .iter()
+            .find(|c| c.index == col)
+            .map(|span| Self::text_click_offset(&text, span, layout.char_width, local))
+            .unwrap_or(text.len());
+        Handled::Event(CellGridEvent::CellEditStarted {
+            row,
+            col,
+            edit: CellEditState {
+                text,
+                cursor,
+                selection_anchor: None,
+                placeholder: None,
+            },
+        })
     }
 
     /// `PointerKind::Down(MouseButton::Left)` with no active edit —
-    /// hit-tests `local` and navigates/selects accordingly, requesting
-    /// focus and starting a drag.
+    /// hit-tests `local` and navigates/selects/toggles/starts an edit
+    /// accordingly, requesting focus and starting a drag. A press on a
+    /// [`CellKind::Checkbox`] cell always toggles it
+    /// ([`Self::toggle_and_navigate`]); otherwise, with
+    /// [`Self::edit_on_click`] set and no Shift held, it starts an inline
+    /// edit there instead of only navigating
+    /// ([`Self::start_click_edit`]). Every press on a body cell also
+    /// reports [`CellGridEvent::CellClicked`] alongside whichever of
+    /// those becomes the primary event.
     fn handle_mouse_down(
         &self,
         state: &mut CellGridState,
@@ -2725,6 +2940,29 @@ impl CellGrid {
         // `CellGridPrimitiveLayout::hit_test`, which subtracts
         // `layout.area`'s origin from an absolute position.
         let hit = layout.layout.hit_test(local.x, local.y);
+        if let CellGridHit::Cell(r, c) = hit {
+            cx.emit(
+                CellGridEvent::CellClicked {
+                    row: r,
+                    col: c,
+                    button: MouseButton::Left,
+                }
+                .into_ui_event(cx.id),
+            );
+            if let Some(checked) = self.checkbox_at(r, c) {
+                return self.toggle_and_navigate(
+                    r,
+                    c,
+                    checked,
+                    modifiers.shift,
+                    &layout.layout,
+                    cx,
+                );
+            }
+            if self.edit_on_click && !modifiers.shift {
+                return self.start_click_edit(r, c, local, layout, cx);
+            }
+        }
         let result = match hit {
             CellGridHit::Cell(r, c) => self.navigated((r, c), modifiers.shift, &layout.layout),
             CellGridHit::ColumnHeader(c) => self.navigate_select_col(c, &layout.layout),
@@ -2750,6 +2988,29 @@ impl CellGrid {
             state.drag_anchor = Some(selection_anchor.unwrap_or(*cursor));
         }
         result
+    }
+
+    /// `PointerKind::DoubleClick(MouseButton::Left)` with no active edit
+    /// — on a [`CellKind::Checkbox`] cell, the same toggle a single click
+    /// already performs; on any other cell, [`Self::start_click_edit`]
+    /// regardless of [`Self::edit_on_click`] (a real spreadsheet's own
+    /// "double-click always opens the cell for editing" convention,
+    /// layered on top of that flag's single-click opt-in). `Ignored` when
+    /// the double-click lands outside the body.
+    fn handle_double_click(
+        &self,
+        local: Point,
+        modifiers: &Modifiers,
+        layout: &CellGridPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<CellGridEvent> {
+        let CellGridHit::Cell(r, c) = layout.layout.hit_test(local.x, local.y) else {
+            return Handled::Ignored;
+        };
+        if let Some(checked) = self.checkbox_at(r, c) {
+            return self.toggle_and_navigate(r, c, checked, modifiers.shift, &layout.layout, cx);
+        }
+        self.start_click_edit(r, c, local, layout, cx)
     }
 
     /// `PointerKind::Move` while a drag is active (the pointer is
@@ -2911,6 +3172,13 @@ impl CellGrid {
             } => self.handle_mouse_down(state, *local, mods, layout, cx),
 
             RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(MouseButton::Left),
+                local,
+                mods,
+                ..
+            } => self.handle_double_click(*local, mods, layout, cx),
+
+            RoutedEvent::Pointer {
                 kind: PointerKind::Move,
                 local,
                 ..
@@ -2990,6 +3258,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -3765,6 +4034,7 @@ mod interactive_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -4745,6 +5015,7 @@ mod a11y_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -4893,6 +5164,7 @@ mod range_as_tsv_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -5121,6 +5393,7 @@ mod native_surface_paint_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 

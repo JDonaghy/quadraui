@@ -643,8 +643,8 @@ pub use primitives::canvas::{
 };
 pub use primitives::cell_grid::{
     column_letters, Cell, CellAlign, CellColumnWidth, CellEditMode, CellGrid, CellGridEvent,
-    CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellStyle, CellsWindow,
-    ResolvedSpan,
+    CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind, CellStyle,
+    CellsWindow, ResolvedSpan,
 };
 pub use primitives::chart::{
     Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, ChartPrimitiveLayout,

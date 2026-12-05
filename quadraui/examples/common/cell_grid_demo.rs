@@ -273,6 +273,7 @@ impl CellGridDemo {
                     bold: Some(true),
                     ..CellStyle::default()
                 },
+                ..Default::default()
             },
             (0, _) => Cell {
                 text: format!("Q{} {}", (col - 1) % 4 + 1, 2024 + (col - 1) / 4),
@@ -281,6 +282,7 @@ impl CellGridDemo {
                     align: Some(CellAlign::Center),
                     ..CellStyle::default()
                 },
+                ..Default::default()
             },
             (_, 0) => Cell::plain(format!("{} {row}", REGIONS[(row - 1) % REGIONS.len()])),
             _ => Cell::plain(format!("${}", Self::default_numeric(row, col) as i64)),
