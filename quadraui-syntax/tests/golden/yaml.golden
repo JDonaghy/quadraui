@@ -1,0 +1,39 @@
+  0| # comment
+      0..9 comment "# comment"
+  1| name: demo
+      0..4 property "name"
+  2| version: 1.5
+      0..7 property "version"
+      9..12 number "1.5"
+  3| count: 3
+      0..5 property "count"
+      7..8 number "3"
+  4| enabled: true
+      0..7 property "enabled"
+      9..13 boolean "true"
+  5| nothing: null
+      0..7 property "nothing"
+      9..13 constant "null"
+  6| base: &base
+      0..4 property "base"
+      7..11 function "base"
+  7|   key: "value"
+      2..5 property "key"
+      7..14 string "\"value\""
+  8| derived:
+      0..7 property "derived"
+  9|   <<: *base
+      2..4 property "<<"
+      7..11 function "base"
+ 10|   list: [a, 'b']
+      2..6 property "list"
+      12..15 string "'b'"
+ 11| text: |
+      0..4 property "text"
+      6..7 string "|"
+ 12|   block scalar
+      0..14 string "  block scalar"
+ 13| tagged: !custom thing
+      0..6 property "tagged"
+      8..15 attribute "!custom"
+ 14|

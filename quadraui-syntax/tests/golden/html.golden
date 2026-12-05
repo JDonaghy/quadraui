@@ -1,0 +1,66 @@
+  0| <!DOCTYPE html>
+      0..15 keyword "<!DOCTYPE html>"
+      14..15 punctuation.bracket ">"
+  1| <!-- comment -->
+      0..16 comment "<!-- comment -->"
+  2| <html lang="en">
+      0..1 punctuation.bracket "<"
+      1..5 keyword "html"
+      6..10 attribute "lang"
+      10..11 operator "="
+      11..15 string "\"en\""
+      12..14 string "en"
+      15..16 punctuation.bracket ">"
+  3|   <head>
+      2..3 punctuation.bracket "<"
+      3..7 keyword "head"
+      7..8 punctuation.bracket ">"
+  4|     <style>body { color: red; }</style>
+      4..5 punctuation.bracket "<"
+      5..10 keyword "style"
+      10..11 punctuation.bracket ">"
+      11..31 string "body { color: red; }"
+      31..33 punctuation.bracket "</"
+      33..38 keyword "style"
+      38..39 punctuation.bracket ">"
+  5|   </head>
+      2..4 punctuation.bracket "</"
+      4..8 keyword "head"
+      8..9 punctuation.bracket ">"
+  6|   <body class=main>
+      2..3 punctuation.bracket "<"
+      3..7 keyword "body"
+      8..13 attribute "class"
+      13..14 operator "="
+      14..18 string "main"
+      18..19 punctuation.bracket ">"
+  7|     <p id="x">Hello <b>world</b></p>
+      4..5 punctuation.bracket "<"
+      5..6 keyword "p"
+      7..9 attribute "id"
+      9..10 operator "="
+      10..13 string "\"x\""
+      11..12 string "x"
+      13..14 punctuation.bracket ">"
+      20..21 punctuation.bracket "<"
+      21..22 keyword "b"
+      22..23 punctuation.bracket ">"
+      28..30 punctuation.bracket "</"
+      30..31 keyword "b"
+      31..32 punctuation.bracket ">"
+      32..34 punctuation.bracket "</"
+      34..35 keyword "p"
+      35..36 punctuation.bracket ">"
+  8|     <br/>
+      4..5 punctuation.bracket "<"
+      5..7 keyword "br"
+      7..9 punctuation.bracket "/>"
+  9|   </body>
+      2..4 punctuation.bracket "</"
+      4..8 keyword "body"
+      8..9 punctuation.bracket ">"
+ 10| </html>
+      0..2 punctuation.bracket "</"
+      2..6 keyword "html"
+      6..7 punctuation.bracket ">"
+ 11|

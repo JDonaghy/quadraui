@@ -1,0 +1,11 @@
+# comment
+[package]
+name = "demo"
+version = "0.1.0"
+edition = 2021
+ratio = 1.5
+enabled = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+"quoted.key" = 'literal'

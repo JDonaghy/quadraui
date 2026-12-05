@@ -1,0 +1,59 @@
+  0| -- comment
+      0..10 comment "-- comment"
+  1| local M = {}
+      0..5 keyword "local"
+      8..9 operator "="
+      10..11 punctuation.bracket "{"
+      11..12 punctuation.bracket "}"
+  2|
+  3| function M.greet(name)
+      0..8 keyword "function"
+      10..11 punctuation.delimiter "."
+      11..16 property "greet"
+      16..17 punctuation.bracket "("
+      21..22 punctuation.bracket ")"
+  4|   if name ~= nil and true then
+      2..4 keyword.control "if"
+      10..12 operator "~="
+      13..16 constant "nil"
+      17..20 operator "and"
+      21..25 boolean "true"
+      26..30 keyword.control "then"
+  5|     print("Hello " .. name, 42, 1.5)
+      4..9 function.call "print"
+      9..10 punctuation.bracket "("
+      10..18 string "\"Hello \""
+      19..21 operator ".."
+      26..27 punctuation.delimiter ","
+      28..30 number "42"
+      30..31 punctuation.delimiter ","
+      32..35 number "1.5"
+      35..36 punctuation.bracket ")"
+  6|   end
+      2..5 keyword "end"
+  7|   for i = 1, 10 do
+      2..5 keyword.control "for"
+      8..9 operator "="
+      10..11 number "1"
+      11..12 punctuation.delimiter ","
+      13..15 number "10"
+      16..18 keyword.control "do"
+  8|     string.format("%d", i)
+      10..11 punctuation.delimiter "."
+      11..17 method.call "format"
+      11..17 property "format"
+      17..18 punctuation.bracket "("
+      18..22 string "\"%d\""
+      22..23 punctuation.delimiter ","
+      25..26 punctuation.bracket ")"
+  9|   end
+      2..5 keyword "end"
+ 10|   return #name
+      2..8 keyword.control "return"
+      9..10 operator "#"
+ 11| end
+      0..3 keyword "end"
+ 12|
+ 13| return M
+      0..6 keyword.control "return"
+ 14|

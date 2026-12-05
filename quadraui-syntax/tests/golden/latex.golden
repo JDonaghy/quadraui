@@ -1,0 +1,32 @@
+  0| % comment
+      0..9 comment "% comment"
+  1| \documentclass{article}
+      0..23 keyword "\\documentclass{article}"
+  2| \usepackage{amsmath}
+      0..20 keyword "\\usepackage{amsmath}"
+  3|
+  4| \begin{document}
+      0..16 keyword "\\begin{document}"
+  5| \section{Intro}\label{sec:intro}
+      0..32 function "\\section{Intro}\\label{sec:intro}"
+      15..32 variable "\\label{sec:intro}"
+  6| See \ref{sec:intro} and \cite{knuth}.
+      0..37 function "See \\ref{sec:intro} and \\cite{knuth}."
+      4..19 variable "\\ref{sec:intro}"
+      24..36 string "\\cite{knuth}"
+  7| Inline $x^2$ math.
+      0..18 function "Inline $x^2$ math."
+      7..12 type "$x^2$"
+  8| \[ E = mc^2 \]
+      0..14 function "\\[ E = mc^2 \\]"
+      0..14 type "\\[ E = mc^2 \\]"
+  9| \subsection{More}
+      0..17 function "\\subsection{More}"
+      0..17 function "\\subsection{More}"
+ 10| \textbf{bold}
+      0..13 function "\\textbf{bold}"
+      0..13 function "\\textbf{bold}"
+      0..7 keyword "\\textbf"
+ 11| \end{document}
+      0..14 keyword "\\end{document}"
+ 12|

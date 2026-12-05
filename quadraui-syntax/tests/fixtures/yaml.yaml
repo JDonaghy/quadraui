@@ -1,0 +1,14 @@
+# comment
+name: demo
+version: 1.5
+count: 3
+enabled: true
+nothing: null
+base: &base
+  key: "value"
+derived:
+  <<: *base
+  list: [a, 'b']
+text: |
+  block scalar
+tagged: !custom thing
