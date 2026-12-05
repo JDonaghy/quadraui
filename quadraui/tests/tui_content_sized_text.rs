@@ -32,11 +32,13 @@ impl View for ContentSizedText {
     }
 }
 
-/// Unpadded: at 40 columns the message (42 characters) wraps onto two
-/// rows. A `Column` that measured its `Content` child unwrapped would
-/// give it a 1-row rect, and the display's own auto-scroll (anchored to
-/// the bottom, looking for the one row that fits) would scroll straight
-/// past its only line, painting nothing at all.
+/// Unpadded: at 40 columns the message (40 characters) still wraps onto
+/// two rows, because `TextDisplay` reserves one column for its
+/// wrap-marker gutter, leaving only 39 usable columns. A `Column` that
+/// measured its `Content` child unwrapped would give it a 1-row rect,
+/// and the display's own auto-scroll (anchored to the bottom, looking
+/// for the one row that fits) would scroll straight past its only line,
+/// painting nothing at all.
 #[test]
 fn a_wrapped_content_sized_text_paints_both_rows_in_a_column() {
     let driver = TuiDriver::new(Run::new(ContentSizedText { padding: 0.0 }), 40, 10);
@@ -61,6 +63,12 @@ fn a_wrapped_content_sized_text_paints_inside_a_padded_column() {
     assert!(
         driver.screen_contains("Send a request"),
         "{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("here."),
+        "the wrapped tail should paint too, covering the full wrapped \
+         height in the padded case:\n{}",
         driver.screen()
     );
 }
