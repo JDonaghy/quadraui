@@ -19,7 +19,7 @@
 use quadraui::compose::{TreeTableController, TreeTableControllerEvent, TreeTableNodeData};
 use quadraui::{
     Backend, BackendCaps, Color, Column, ColumnAlign, ColumnWidth, DrawsPrimitives, Reaction, Rect,
-    StatusBar, StatusBarSegment, Style, StyledText, UiEvent, WidgetId,
+    SelectionMode, StatusBar, StatusBarSegment, Style, StyledText, UiEvent, WidgetId,
 };
 
 use crate::demo::{extract_region, Demo};
@@ -159,6 +159,8 @@ impl TreeTableDemo {
         controller.set_nodes(demo_tree());
         controller.set_expanded("src".to_string(), true);
         controller.set_selected_id(Some("src".to_string()));
+        controller.set_selection_mode(SelectionMode::Multi);
+        controller.set_striped(true);
         Self {
             controller,
             last: "—".into(),
@@ -180,7 +182,7 @@ impl TreeTableDemo {
             id: WidgetId::new("gallery:tree-table:status"),
             left_segments: vec![StatusBarSegment {
                 text: format!(
-                    " ↑↓ select, ←→ collapse/expand, click chevron — last: {} ",
+                    " ↑↓ select, ←→ collapse/expand, Ctrl/Shift-click multi-select — last: {} ",
                     self.last
                 ),
                 fg: Color::rgb(220, 220, 220),
@@ -224,6 +226,9 @@ impl TreeTableDemo {
             }
             TreeTableControllerEvent::ColumnResized { col, width } => {
                 self.last = format!("column {col} resized to {width:.0}");
+            }
+            TreeTableControllerEvent::SelectionSet { ids } => {
+                self.last = format!("{} rows selected", ids.len());
             }
             TreeTableControllerEvent::Consumed | TreeTableControllerEvent::Ignored => {}
         }
@@ -384,6 +389,46 @@ mod tui_tests {
         assert!(
             !demo.controller.is_expanded(&"src".to_string()),
             "clicking the chevron should collapse src/"
+        );
+    }
+
+    #[test]
+    fn ctrl_click_grows_the_multi_selection() {
+        let mut demo = TreeTableDemo::new();
+        let mut backend = quadraui::tui::TuiBackend::new();
+        let area = Rect::new(0.0, 0.0, 60.0, 20.0);
+        let table_rect = TreeTableDemo::table_rect(area, &backend);
+        let columns = columns_for(table_rect.width);
+        let table = demo.controller.flatten(columns);
+        let layout = backend.layout_primitive(table_rect, &table).layout;
+        let row_y = |idx: usize| {
+            table_rect.y
+                + layout.table.header_height
+                + idx as f32 * layout.table.row_height
+                + layout.table.row_height / 2.0
+        };
+        let click = |y: f32, ctrl: bool| UiEvent::MouseDown {
+            widget: None,
+            button: quadraui::MouseButton::Left,
+            position: quadraui::Point::new(table_rect.x + 2.0, y),
+            modifiers: quadraui::Modifiers {
+                ctrl,
+                ..Default::default()
+            },
+        };
+
+        // Row 1 is `main.rs` (a child of the already-expanded `src`).
+        let _ = demo.handle(0, &click(row_y(1), false), &mut backend, area);
+        // Ctrl-click row 4, `docs`, growing the set instead of replacing it.
+        let reaction = demo.handle(0, &click(row_y(4), true), &mut backend, area);
+        assert!(matches!(reaction, Reaction::Redraw));
+        assert_eq!(demo.last, "2 rows selected");
+        assert_eq!(
+            demo.controller
+                .flatten(columns_for(table_rect.width))
+                .table
+                .selected_indices,
+            vec![1, 4]
         );
     }
 

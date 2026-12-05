@@ -2129,9 +2129,12 @@ export interface TreeTableControllerDescriptor {
   items_window?: ItemsWindow | null; // `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
   nodes?: TreeTableControllerNode[];
   selected_id?: string | null;
+  selected_ids?: string[]; // The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
+  selection_mode?: SelectionMode; // `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`.
   show_scrollbar?: boolean;
   sort?: [number, SortDirection] | null; // The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it.
   sort_override?: boolean; // `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself.
+  striped?: boolean; // Tint every other body row ("zebra striping"), forwarded to the flattened `DataTable::striped`.
   vim_keys?: boolean; // `j`/`k` navigate alongside the arrow keys.
 }
 
@@ -2145,7 +2148,7 @@ export interface TreeTableControllerNode {
 }
 
 /** Events a `TreeTableModel` (the wire kind `"tree_table_controller"`) reports to the app. Rows are named by the app's own stable node id rather than by position, since a sort or an expand moves a node's flattened row. Serialized under the `"TreeTableController"` event key. */
-export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; };
+export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; } | { SelectionSet: _TreeTableControllerWireEventSelectionSet; };
 
 /** Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index. */
 export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; };
@@ -3471,6 +3474,10 @@ export interface _TreeTableControllerWireEventRowActivated {
 
 export interface _TreeTableControllerWireEventRowSelected {
   id: string;
+}
+
+export interface _TreeTableControllerWireEventSelectionSet {
+  ids: string[];
 }
 
 export interface _TreeTableControllerWireEventSortChanged {

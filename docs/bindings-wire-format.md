@@ -1010,6 +1010,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableControllerWireEventContextMenuRequested`](#wire-_treetablecontrollerwireeventcontextmenurequested)
 - [`_TreeTableControllerWireEventRowActivated`](#wire-_treetablecontrollerwireeventrowactivated)
 - [`_TreeTableControllerWireEventRowSelected`](#wire-_treetablecontrollerwireeventrowselected)
+- [`_TreeTableControllerWireEventSelectionSet`](#wire-_treetablecontrollerwireeventselectionset)
 - [`_TreeTableControllerWireEventSortChanged`](#wire-_treetablecontrollerwireeventsortchanged)
 - [`_TreeTableControllerWireEventToggleExpand`](#wire-_treetablecontrollerwireeventtoggleexpand)
 - [`_TreeTableEventChildrenRequested`](#wire-_treetableeventchildrenrequested)
@@ -4575,9 +4576,12 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | `items_window` | `ItemsWindow \| null` | no | `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section. |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
 | `selected_id` | `string \| null` | no |  |
+| `selected_ids` | `string[]` | no | The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
+| `selection_mode` | `SelectionMode` | no | `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`. |
 | `show_scrollbar` | `boolean` | no |  |
 | `sort` | `[number, SortDirection] \| null` | no | The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it. |
 | `sort_override` | `boolean` | no | `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself. |
+| `striped` | `boolean` | no | Tint every other body row ("zebra striping"), forwarded to the flattened `DataTable::striped`. |
 | `vim_keys` | `boolean` | no | `j`/`k` navigate alongside the arrow keys. |
 
 <a id="wire-treetablecontrollernode"></a>
@@ -4609,6 +4613,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
 | `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
 | `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize. |
+| `SelectionSet` | `_TreeTableControllerWireEventSelectionSet` | The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. |
 
 <a id="wire-treetableevent"></a>
 #### `TreeTableEvent`
@@ -6998,6 +7003,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
+
+<a id="wire-_treetablecontrollerwireeventselectionset"></a>
+#### `_TreeTableControllerWireEventSelectionSet`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `ids` | `string[]` | yes |  |
 
 <a id="wire-_treetablecontrollerwireeventsortchanged"></a>
 #### `_TreeTableControllerWireEventSortChanged`
