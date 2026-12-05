@@ -42,6 +42,20 @@
 //! with its own [`Self::set_nodes`]/[`Self::set_children`] call, overriding
 //! the default lexicographic-on-cell-text order this method already
 //! applied.
+//!
+//! # Row windowing
+//!
+//! [`Self::set_items_window`] says `roots` (top-level nodes only — a
+//! deeper branch's own `children`, once loaded, are never further
+//! windowed) is the loaded slice `[start, start + roots.len())` of
+//! `total` real top-level nodes, mirroring [`crate::primitives::data_table::DataTable::items_window`].
+//! [`Self::rows_requested`] (what [`TreeTableModel::data_requested`]
+//! answers a [`crate::UiEvent::RowsRequested`] with) asks for the window
+//! around the current scroll position once the loaded slice no longer
+//! covers it — see [`crate::behaviour::row_window`]. Rows outside the
+//! loaded slice are not navigable, the same way a
+//! [`TreeTableNodeData::lazy_branch`]'s not-yet-loaded children aren't:
+//! there is nothing loaded to select or activate there yet.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -50,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive};
 use crate::behaviour::nav::{Edge, HorizontalDir, HorizontalNav, NavOutcome, NavRow, TreeNavCore};
+use crate::behaviour::row_window::{ItemsWindow, RowsRequestLatch};
 use crate::compose::widget_host::{self, ChildHost};
 use crate::interactive::{
     EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
@@ -212,6 +227,15 @@ pub enum TreeTableControllerEvent {
     /// `col`'s cell text — see [`TreeTableController::header_clicked`]'s
     /// own doc for how to override the default comparator.
     SortChanged { col: usize, ascending: bool },
+    /// The user asked for `id`'s context menu (right-click); `position` is
+    /// where, in the coordinates [`TreeTableController::render`] laid the
+    /// table out in.
+    ContextMenuRequested {
+        id: NodeId,
+        position: crate::event::Point,
+    },
+    /// User dragged a column divider to resize.
+    ColumnResized { col: usize, width: f32 },
     /// Event consumed (e.g. a scroll) — caller should redraw.
     Consumed,
     /// Event not relevant to this controller.
@@ -272,6 +296,14 @@ pub struct TreeTableController {
     has_focus: bool,
     show_scrollbar: bool,
     bordered: bool,
+    /// `roots` is only the loaded window `[start, start + roots.len())` of
+    /// `total` real top-level nodes when set — see the module doc's *Row
+    /// windowing* section. `None` means `roots` is the whole collection, as
+    /// every other field above already assumes.
+    items_window: Option<ItemsWindow>,
+    /// Per-controller repeat suppression for the row-window request
+    /// [`Self::rows_requested`] computes.
+    rows_requested: RowsRequestLatch,
 }
 
 impl TreeTableController {
@@ -293,6 +325,8 @@ impl TreeTableController {
             has_focus: true,
             show_scrollbar: true,
             bordered: false,
+            items_window: None,
+            rows_requested: RowsRequestLatch::default(),
         }
     }
 
@@ -343,6 +377,34 @@ impl TreeTableController {
 
     pub fn set_bordered(&mut self, bordered: bool) {
         self.bordered = bordered;
+    }
+
+    /// Mark `roots` as the loaded slice `[start, start + roots.len())` of
+    /// `total` real top-level nodes, or `None` to mean `roots` already is
+    /// the whole collection — see the module doc's *Row windowing*
+    /// section. A changed window re-arms [`Self::rows_requested`]'s own
+    /// repeat suppression.
+    pub fn set_items_window(&mut self, window: Option<ItemsWindow>) {
+        self.items_window = window;
+    }
+
+    /// The `(start, count)` of top-level nodes the host should load next
+    /// through [`Self::set_nodes`], or `None` while [`Self::items_window`]
+    /// is unset or the loaded slice already covers the visible range —
+    /// what [`TreeTableModel::data_requested`] answers a
+    /// [`crate::UiEvent::RowsRequested`] with, and what a host driving
+    /// this controller directly polls after every [`Self::handle`]/
+    /// navigation call. See [`crate::behaviour::row_window`].
+    pub fn rows_requested(&mut self, viewport_rows: usize) -> Option<(usize, usize)> {
+        let window = self.items_window?;
+        let loaded_len = self.flatten_rows().len();
+        let scroll = self.scroll_offset();
+        self.rows_requested
+            .request(self.id, window, loaded_len, scroll, viewport_rows)
+            .map(|event| match event {
+                UiEvent::RowsRequested { start, count, .. } => (start, count),
+                _ => unreachable!("RowsRequestLatch::request only ever returns RowsRequested"),
+            })
     }
 
     // ── State accessors ───────────────────────────────────────────────
@@ -615,11 +677,15 @@ impl TreeTableController {
             // once-per-node request.
             TreeTableEvent::ChildrenRequested { .. }
             | TreeTableEvent::SelectionSet { .. }
-            | TreeTableEvent::ColumnResized { .. }
             | TreeTableEvent::Scroll { .. } => TreeTableControllerEvent::Consumed,
-            TreeTableEvent::ContextMenuRequested { .. } | TreeTableEvent::RowClicked { .. } => {
-                TreeTableControllerEvent::Ignored
+            TreeTableEvent::ColumnResized { col, width } => {
+                TreeTableControllerEvent::ColumnResized { col, width }
             }
+            TreeTableEvent::ContextMenuRequested { idx, position, .. } => match id_at(idx) {
+                Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, position },
+                None => TreeTableControllerEvent::Consumed,
+            },
+            TreeTableEvent::RowClicked { .. } => TreeTableControllerEvent::Ignored,
         }
     }
 
@@ -1000,6 +1066,15 @@ pub struct TreeTableModel {
     /// re-order the rows itself.
     #[serde(default)]
     pub sort_override: bool,
+    /// `nodes` is the loaded slice `[start, start + nodes.len())` of
+    /// `total` real top-level nodes — see the module doc's *Row
+    /// windowing* section. The widget asks for the window it needs next
+    /// through [`crate::UiEvent::RowsRequested`]; answer it the way
+    /// [`Self::expanded`]'s own doc describes a lazy node's
+    /// `ChildrenRequested`, by re-rendering with that slice of `nodes`
+    /// and an updated `items_window`.
+    #[serde(default)]
+    pub items_window: Option<crate::behaviour::row_window::ItemsWindow>,
 }
 
 /// [`Interactive::State`] for [`TreeTableModel`]: the controller holding
@@ -1046,6 +1121,7 @@ impl TreeTableModelState {
         ctl.has_focus = model.has_focus;
         ctl.show_scrollbar = model.show_scrollbar;
         ctl.bordered = model.bordered;
+        ctl.items_window = model.items_window;
         let roots = &ctl.roots;
         ctl.requested.retain(|id| {
             TreeTableNodeData::find(roots, id)
@@ -1092,6 +1168,7 @@ impl TreeTableModel {
                     .sort
                     .map(|(col, dir)| (col, dir == SortDirection::Ascending));
                 c.vim_keys = self.vim_keys;
+                c.items_window = self.items_window;
                 fresh = c;
                 &fresh
             }
@@ -1214,6 +1291,12 @@ impl Interactive for TreeTableModel {
             TreeTableControllerEvent::SortChanged { col, ascending } => {
                 Some(TreeTableModelEvent::SortChanged { col, ascending })
             }
+            TreeTableControllerEvent::ContextMenuRequested { id, position } => {
+                Some(TreeTableModelEvent::ContextMenuRequested { id, position })
+            }
+            TreeTableControllerEvent::ColumnResized { col, width } => {
+                Some(TreeTableModelEvent::ColumnResized { col, width })
+            }
         };
         // The rows, selection or scroll the widget paints from its own
         // state may have moved even when the app is told nothing.
@@ -1228,20 +1311,28 @@ impl Interactive for TreeTableModel {
     /// ([`TreeTableModelState::sync`]) whose children haven't loaded or
     /// been requested yet — the once-per-node
     /// [`TreeTableModelEvent::ChildrenRequested`] a chevron/key expand on
-    /// the same node would already have fired.
+    /// the same node would already have fired — else, when
+    /// [`TreeTableModel::items_window`] is set and the loaded roots no
+    /// longer cover the visible range, [`TreeTableController::rows_requested`]'s
+    /// own request.
     fn data_requested(
         &self,
         state: &mut TreeTableModelState,
-        _layout: &Self::Layout,
+        layout: &Self::Layout,
     ) -> Option<UiEvent> {
         let ctl = state.controller.as_mut()?;
-        let id = ctl.pending_lazy_expansion()?;
-        match ctl.set_expanded(id, true) {
-            TreeTableControllerEvent::ChildrenRequested { id } => {
-                Some(TreeTableModelEvent::ChildrenRequested { id }.into_ui_event(self.id))
+        if let Some(id) = ctl.pending_lazy_expansion() {
+            if let TreeTableControllerEvent::ChildrenRequested { id } = ctl.set_expanded(id, true) {
+                return Some(TreeTableModelEvent::ChildrenRequested { id }.into_ui_event(self.id));
             }
-            _ => None,
         }
+        let viewport_rows = layout.inner.layout.table.visible_rows;
+        let (start, count) = ctl.rows_requested(viewport_rows)?;
+        Some(UiEvent::RowsRequested {
+            id: self.id,
+            start,
+            count,
+        })
     }
 
     fn a11y_actions(&self, state: &TreeTableModelState) -> Vec<crate::a11y::A11yAction> {
@@ -1686,6 +1777,53 @@ mod tests {
         assert_eq!(c.selected_id(), Some(&"remote".to_string()));
     }
 
+    // ── Row windowing ──────────────────────────────────────────────────
+
+    #[test]
+    fn rows_requested_asks_for_the_window_around_the_scroll_once_the_loaded_slice_falls_short() {
+        let nodes: Vec<TreeTableNodeData> = (0..30)
+            .map(|i| leaf(&i.to_string(), &i.to_string()))
+            .collect();
+        let mut c = controller(nodes);
+        c.set_items_window(Some(ItemsWindow::new(0, 50_000)));
+        c.set_scroll_offset(25);
+
+        // 30 loaded, scrolled to 25 with a 10-row viewport: the loaded
+        // slice (`[0, 30)`) doesn't cover the visible range (`[25, 35)`),
+        // so a window is requested — bounded by the viewport, never by
+        // the 50,000-row total.
+        assert_eq!(c.rows_requested(10), Some((15, 30)));
+        // Asking again before the window (or the scroll) changes is a
+        // no-op, not a repeat request.
+        assert_eq!(c.rows_requested(10), None);
+
+        // A scroll that still leaves the same request answered stays
+        // suppressed; one that asks for a genuinely different range
+        // re-arms it.
+        c.set_scroll_offset(26);
+        assert_eq!(c.rows_requested(10), Some((16, 30)));
+    }
+
+    #[test]
+    fn rows_requested_is_none_once_the_loaded_slice_covers_the_total() {
+        let nodes: Vec<TreeTableNodeData> = (0..10)
+            .map(|i| leaf(&i.to_string(), &i.to_string()))
+            .collect();
+        let mut c = controller(nodes);
+        c.set_items_window(Some(ItemsWindow::new(0, 10)));
+        assert_eq!(c.rows_requested(10), None);
+    }
+
+    #[test]
+    fn rows_requested_is_none_without_an_items_window() {
+        let nodes: Vec<TreeTableNodeData> = (0..30)
+            .map(|i| leaf(&i.to_string(), &i.to_string()))
+            .collect();
+        let mut c = controller(nodes);
+        c.set_scroll_offset(25);
+        assert_eq!(c.rows_requested(10), None);
+    }
+
     // ── `handle` — scrollbar drag + wheel scroll ──────────────────────
 
     #[cfg(feature = "tui")]
@@ -1803,6 +1941,62 @@ mod tests {
             assert_eq!(c.scroll_offset(), 3);
         }
 
+        #[test]
+        fn right_click_reports_the_rows_id_and_position() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+            let right_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Right,
+                position: Point::new(2.0, 2.0),
+                modifiers: Modifiers::default(),
+            };
+            let ev = c.handle(&right_click, &mut backend, rect, columns());
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ContextMenuRequested {
+                    id: "beta".into(),
+                    position: Point::new(2.0, 2.0),
+                }
+            );
+        }
+
+        #[test]
+        fn dragging_a_column_divider_reports_the_resize() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+            let two_columns = vec![
+                Column {
+                    title: "Name".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(10.0),
+                    align: crate::ColumnAlign::Left,
+                },
+                Column {
+                    title: "Extra".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(5.0),
+                    align: crate::ColumnAlign::Left,
+                },
+            ];
+            // Column 0's divider sits at its resolved width.
+            let ev = c.handle(
+                &mouse_down(10.0, 0.0),
+                &mut backend,
+                rect,
+                two_columns.clone(),
+            );
+            assert_eq!(ev, TreeTableControllerEvent::Consumed);
+            let ev = c.handle(&mouse_moved(14.0, 0.0), &mut backend, rect, two_columns);
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ColumnResized {
+                    col: 0,
+                    width: 14.0
+                }
+            );
+        }
+
         fn key_with(key: crate::Key, modifiers: Modifiers) -> UiEvent {
             UiEvent::KeyPressed {
                 key,
@@ -1902,6 +2096,7 @@ mod tests {
                 vim_keys: true,
                 sort: None,
                 sort_override: false,
+                items_window: None,
             }
         }
 
@@ -2067,6 +2262,103 @@ mod tests {
             // Already requested once -- asking again is a no-op, not a
             // second `ChildrenRequested`.
             assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
+        }
+
+        // ── `items_window` ───────────────────────────────────────────────
+
+        #[test]
+        fn items_window_requests_the_next_slice_once_scrolled_to_the_loaded_edge() {
+            let nodes: Vec<TreeTableNodeData> = (0..30)
+                .map(|i| leaf(&i.to_string(), &i.to_string()))
+                .collect();
+            let mut m = model(nodes);
+            m.items_window = Some(ItemsWindow::new(0, 50_000));
+            let mut state = TreeTableModelState::default();
+            // Any event forces a sync, standing in for the host's first
+            // render. Selection-driven navigation never scrolls past the
+            // last *loaded* row (there is nothing loaded to land on past
+            // it), so the falls-short scroll this test needs comes from a
+            // host-driven scroll instead — independent of selection, since
+            // the real collection (50,000 rows) is far bigger than the 30
+            // loaded here.
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            state.controller.as_mut().unwrap().set_scroll_offset(28);
+            let lay = layout(&m, &state);
+            let requested = Interactive::data_requested(&m, &mut state, &lay);
+            match requested {
+                Some(crate::UiEvent::RowsRequested { id, start, count }) => {
+                    assert_eq!(id, m.id);
+                    // Only the 30 loaded nodes plus a viewport's worth of
+                    // margin, not anywhere near the 50,000-row total.
+                    assert!(count < 200, "bounded by the viewport: {count}");
+                    assert!(start < 50_000);
+                }
+                other => panic!("expected RowsRequested, got {other:?}"),
+            }
+            // Asking again against the same, unanswered window is a no-op.
+            assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
+        }
+
+        // ── `ContextMenuRequested` / `ColumnResized` ──────────────────────
+
+        #[test]
+        fn right_click_reports_the_rows_id_and_position() {
+            let m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
+            let mut state = TreeTableModelState::default();
+            // Row 0 is the header; "alpha" paints at y 1..2 and "beta" at
+            // y 2..3.
+            let position = Point::new(2.0, 2.0);
+            let right_click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Right),
+                sub: None,
+                local: position,
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, right_click),
+                Handled::Event(TreeTableModelEvent::ContextMenuRequested {
+                    id: "b".into(),
+                    position,
+                })
+            );
+        }
+
+        #[test]
+        fn a_column_divider_drag_reports_on_column_resized() {
+            let mut m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
+            m.columns = vec![
+                Column {
+                    title: "Name".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(10.0),
+                    align: crate::ColumnAlign::Left,
+                },
+                Column {
+                    title: "Extra".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(5.0),
+                    align: crate::ColumnAlign::Left,
+                },
+            ];
+            let mut state = TreeTableModelState::default();
+            let press = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(10.0, 0.0),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(run(&m, &mut state, press), Handled::Consumed);
+            let drag = RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                sub: None,
+                local: Point::new(14.0, 0.0),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, drag),
+                Handled::Event(TreeTableModelEvent::ColumnResized {
+                    col: 0,
+                    width: 14.0
+                })
+            );
         }
 
         // ── `vim_keys` ──────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "quadraui",
+    "quadraui-text",
     "quadraui-binding-core",
     "quadraui-ffi",
     "quadraui-py",

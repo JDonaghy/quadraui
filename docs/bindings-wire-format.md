@@ -1006,6 +1006,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeEventSelectionChanged`](#wire-_treeeventselectionchanged)
 - [`_TreeEventSelectionSet`](#wire-_treeeventselectionset)
 - [`_TreeTableControllerWireEventChildrenRequested`](#wire-_treetablecontrollerwireeventchildrenrequested)
+- [`_TreeTableControllerWireEventColumnResized`](#wire-_treetablecontrollerwireeventcolumnresized)
+- [`_TreeTableControllerWireEventContextMenuRequested`](#wire-_treetablecontrollerwireeventcontextmenurequested)
 - [`_TreeTableControllerWireEventRowActivated`](#wire-_treetablecontrollerwireeventrowactivated)
 - [`_TreeTableControllerWireEventRowSelected`](#wire-_treetablecontrollerwireeventrowselected)
 - [`_TreeTableControllerWireEventSortChanged`](#wire-_treetablecontrollerwireeventsortchanged)
@@ -4569,6 +4571,7 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
 | `has_focus` | `boolean` | no |  |
 | `id` | `WidgetId` | yes |  |
+| `items_window` | `ItemsWindow \| null` | no | `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section. |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
 | `selected_id` | `string \| null` | no |  |
 | `show_scrollbar` | `boolean` | no |  |
@@ -4603,6 +4606,8 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ToggleExpand` | `_TreeTableControllerWireEventToggleExpand` | A branch node's expand state flipped; its children were already loaded (or this collapses). |
 | `ChildrenRequested` | `_TreeTableControllerWireEventChildrenRequested` | A lazy branch (`has_children` with no `children`) was expanded for the first time. |
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
+| `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
+| `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize. |
 
 <a id="wire-treetableevent"></a>
 #### `TreeTableEvent`
@@ -6962,6 +6967,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
+
+<a id="wire-_treetablecontrollerwireeventcolumnresized"></a>
+#### `_TreeTableControllerWireEventColumnResized`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `width` | `number` | yes |  |
+
+<a id="wire-_treetablecontrollerwireeventcontextmenurequested"></a>
+#### `_TreeTableControllerWireEventContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | yes |  |
+| `position` | `Point` | yes |  |
 
 <a id="wire-_treetablecontrollerwireeventrowactivated"></a>
 #### `_TreeTableControllerWireEventRowActivated`

@@ -205,3 +205,36 @@ def test_header_click_fires_with_the_clicked_column():
 def test_id_bearing_node_accepts_an_omitted_id():
     ui = _ui([], has_focus=True)
     assert ui.find(role="tree_table_controller") is not None
+
+
+def test_testing_harness_row_api_dispatches_select_activate_and_toggle():
+    """`quadraui.testing`'s `tree_table_controller` scope and row-event
+    entries let a test drive the same events `ui.click_text`/`ui.press`
+    already do, by name instead of by pixel: `.row(...).click()`,
+    `.select()`, `.double_click()` and `.toggle()`, mirroring what
+    `Tree`/`DataTable` already offer."""
+    selected = []
+    activated = []
+    toggled = []
+    nodes = [
+        _node("dir", "dir", has_children=True, children=[_node("child", "child item")]),
+        _node("leaf", "leaf item"),
+    ]
+    ui = _ui(
+        nodes,
+        has_focus=True,
+        on_select=lambda node_id: selected.append(node_id),
+        on_activate=lambda node_id: activated.append(node_id),
+        on_toggle_expand=lambda node_id, expand: toggled.append((node_id, expand)),
+    )
+    tt = ui.find(role="tree_table_controller")
+    assert [row.cells[0] for row in tt.rows] == ["dir", "child item", "leaf item"]
+
+    tt.row("leaf item").click()
+    tt.row("leaf item").select()
+    tt.row("leaf item").double_click()
+    tt.row("dir").toggle()
+
+    assert selected == ["leaf", "leaf"]
+    assert activated == ["leaf"]
+    assert toggled == [("dir", True)]
