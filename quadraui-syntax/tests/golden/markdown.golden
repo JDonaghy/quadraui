@@ -1,0 +1,33 @@
+  0| # Title
+      0..7 function "# Title"
+  1|
+  2| Some paragraph text.
+  3|
+  4| ## Section
+      0..10 function "## Section"
+  5|
+  6| - item one
+      0..2 keyword "- "
+  7| - item two
+      0..2 keyword "- "
+  8|
+  9| 1. first
+      0..3 keyword "1. "
+ 10|
+ 11| > quoted text
+      0..2 comment "> "
+      2..13 comment "quoted text"
+ 12|
+ 13| ```rust
+      0..7 string "```rust"
+      0..3 comment "```"
+      3..7 type "rust"
+ 14| fn main() {}
+      0..12 string "fn main() {}"
+ 15| ```
+      0..3 string "```"
+      0..3 comment "```"
+ 16|
+ 17| ---
+      0..3 comment "---"
+ 18|

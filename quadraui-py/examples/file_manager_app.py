@@ -1,7 +1,8 @@
 """`examples/file_manager.py`, ported onto `quadraui.app`: the same
 cross-backend two-pane file manager (lazily-loaded folders-only tree on the
-left, one closable data-table tab per opened folder on the right, a live
-status bar), but every interactive leaf now carries its own `on_*`
+left, one closable, draggable-to-reorder data-table tab per opened folder
+on the right, a live status bar), but every interactive leaf now carries
+its own `on_*`
 callback instead of `FileManager._handle` switching on widget id and event
 shape. Scroll, the split ratio, the active tab, and the tree's own
 selection/navigation state are all framework-owned widget state -- nothing
@@ -38,6 +39,13 @@ the tree's own subfolder names (`tree_node`'s own `name_filter`), and
 `quadraui::TextField` has no Escape behaviour of its own for this layer's
 default quit keys to not steal otherwise.
 
+An Explorer-style address bar sits above the whole body split: one
+`Breadcrumbs` node (`fm:breadcrumbs`, no raw `breadcrumbs` dict) naming
+every ancestor of the cursored folder. `on_click` jumps straight to the
+clicked ancestor; `on_edit_request` (a click past the last crumb) and
+`on_crumb_menu` (a right-click on one) both just name themselves in the
+status bar -- see `FileManager._breadcrumbs_pane`.
+
 Interaction, and the headless/`--tui`/`--native` run modes, are close to
 `file_manager.py`'s own docstring -- see that module for the walkthrough of
 what each key/click does. `--dump` (the raw-descriptor inspection mode) is
@@ -62,8 +70,13 @@ from typing import TYPE_CHECKING, Dict, Literal, Tuple
 
 from quadraui.app import (
     App,
+    Breadcrumbs,
     Column as VStack,
     IconGrid,
+    Menu,
+    MenuBar,
+    MenuItem,
+    MenuSeparator,
     Node as AppNode,
     SidebarPanel,
     Split,
@@ -82,6 +95,7 @@ if TYPE_CHECKING:
     from quadraui.wire import (
         Color,
         Column,
+        Crumb,
         DataRow,
         Icon,
         IconGridItem,
@@ -400,6 +414,14 @@ class FileManager:
         if 0 <= index < len(self.open):
             del self.open[index]
 
+    def _reorder_tab(self, from_index: int, to_index: int) -> None:
+        """A tab drag completed: keep `self.open` -- the order the next
+        render's `Tabs(...)` walks to build its tab list -- in sync with
+        the strip's own already-applied reorder."""
+        if 0 <= from_index < len(self.open) and 0 <= to_index < len(self.open):
+            folder = self.open.pop(from_index)
+            self.open.insert(to_index, folder)
+
     def _on_tree_children_requested(self, node_id: str) -> None:
         """A lazy branch (`has_children` with no `children` of its own) was
         expanded for the first time: read its real subfolders and resend
@@ -476,7 +498,7 @@ class FileManager:
             Tab(self._details_view(i, folder), title=folder.name, closable=True)
             for i, folder in enumerate(self.open)
         ]
-        return Tabs(tabs, id="fm:tabs", closable=True, on_close=self._close_tab)
+        return Tabs(tabs, id="fm:tabs", closable=True, on_close=self._close_tab, on_reorder=self._reorder_tab)
 
     def _details_view(self, index: int, folder: Node) -> AppNode:
         """One details tab's contents, as whichever widget `self.view_mode`
@@ -559,6 +581,97 @@ class FileManager:
         if 0 <= col < len(self.column_widths):
             self.column_widths[col] = width
 
+    def _on_menu_activate(self, item_id: str) -> None:
+        """The one `MenuBar(..., on_activate=...)` callback, naming the
+        item by id -- the same actions `o`/`r`/`v`/`q` already bind, so
+        the menu bar is a second route to each rather than its own logic."""
+        if item_id == "menu:file:open":
+            self._open()
+        elif item_id == "menu:file:refresh":
+            self._refresh()
+        elif item_id == "menu:file:quit":
+            self.app.quit()
+        elif item_id == "menu:view:toggle":
+            self._toggle_view_mode()
+
+    def _menu_bar(self) -> AppNode:
+        return MenuBar(
+            [
+                Menu(
+                    "&File",
+                    [
+                        MenuItem("Open", id="menu:file:open", key_equivalent="Enter"),
+                        MenuItem("Refresh", id="menu:file:refresh", key_equivalent="r"),
+                        MenuSeparator(),
+                        MenuItem("Quit", id="menu:file:quit", key_equivalent="q"),
+                    ],
+                    id="menu:file",
+                ),
+                Menu(
+                    "&View",
+                    [
+                        MenuItem(
+                            "Toggle Table/Icons",
+                            id="menu:view:toggle",
+                            key_equivalent="v",
+                            checked=self.view_mode == "icons",
+                        ),
+                    ],
+                    id="menu:view",
+                ),
+            ],
+            id="fm:menu_bar",
+            on_activate=self._on_menu_activate,
+        )
+
+    def _crumb_chain(self, node: Node) -> list[Node]:
+        """`node`'s own ancestors, root first, `node` itself last -- the
+        order `_breadcrumbs_pane` renders as one `Crumb` per folder."""
+        chain = []
+        current: Node | None = node
+        while current is not None:
+            chain.append(current)
+            current = current.parent
+        chain.reverse()
+        return chain
+
+    def _breadcrumbs_pane(self) -> AppNode:
+        """An Explorer-style address bar naming every ancestor of
+        `self.cursor`, with no raw `breadcrumbs` dict. Clicking a crumb
+        (`on_click`) moves the cursor straight to that ancestor and
+        reveals it in the tree pane, the same "jump to a folder" `_open`'s
+        own tab-activation path already does for a double-click.
+        `on_edit_request` -- a click on the bar's own empty trailing
+        space -- and `on_crumb_menu` -- a right-click on a crumb -- both
+        just report themselves in the status bar; a real "Go to Folder"
+        text field is one more `TextField` away but adds nothing to this
+        port's own point."""
+        chain = self._crumb_chain(self.cursor)
+        crumbs: "list[Crumb]" = [{"text": node.name or str(node.path)} for node in chain]
+
+        def on_click(index: int) -> None:
+            if 0 <= index < len(chain):
+                target = chain[index]
+                self.cursor = target
+                self._reveal(target)
+                self.message = ""
+
+        def on_edit_request() -> None:
+            self.message = "Go to Folder…"
+
+        def on_crumb_menu(index: int, _position: object) -> None:
+            if 0 <= index < len(chain):
+                self.message = f"menu: {chain[index].name}"
+
+        return Breadcrumbs(
+            crumbs,
+            id="fm:breadcrumbs",
+            on_click=on_click,
+            on_edit_request=on_edit_request,
+            on_crumb_menu=on_crumb_menu,
+            size="content",
+        )
+
     def _status_leaf(self) -> AppNode:
         node = self.cursor
         count_text = "unopened" if node.children is None else f"{len(node.children)} items"
@@ -596,8 +709,14 @@ class FileManager:
         tree_pane = VStack(filter_field, tree)
         body = Split(tree_pane, self._details_pane(), id="fm:split", ratio=BODY_SPLIT_RATIO)
         chrome = SidebarPanel(body, id="fm:chrome", toolbar=TOOLBAR)
-        h = max(self.height, 2)
-        return Split(
+        # Two rows above this split are now the menu bar's and the
+        # breadcrumbs address bar's own (`VStack`'s first two children
+        # below), so the ratio aims for exactly one row of
+        # `self.height - 2`, not `self.height` -- the same "status bar
+        # gets exactly one row" target the original (menu-bar-less) ratio
+        # had, just rebased onto the smaller remainder.
+        h = max(self.height - 2, 2)
+        outer = Split(
             chrome,
             self._status_leaf(),
             id="fm:outer",
@@ -606,6 +725,7 @@ class FileManager:
             first_min=3.0,
             second_min=1.0,
         )
+        return VStack(self._menu_bar(), self._breadcrumbs_pane(), outer)
 
     def _on_event(self, event: "UiEvent") -> None:
         """Only truly global input lands here: row navigation, expand and

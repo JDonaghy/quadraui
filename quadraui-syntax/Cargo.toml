@@ -1,0 +1,89 @@
+[package]
+name = "quadraui-syntax"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tree-sitter syntax highlighting for quadraui's editor layers: incremental reparse driven by quadraui-text Edits, per-line highlight spans named by theme scope"
+# Same policy as quadraui-text: the editor-layer crates are versioned and
+# published together once that policy exists, so this one stays out of the
+# release pipeline until then.
+publish = false
+
+[features]
+# Every grammar is on by default; a consumer that only needs a few turns
+# `default-features = false` and enables just those, keeping the rest of
+# the C grammars out of its build.
+default = ["all-languages"]
+all-languages = [
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "go",
+    "c",
+    "cpp",
+    "c-sharp",
+    "java",
+    "ruby",
+    "html",
+    "css",
+    "json",
+    "bash",
+    "toml",
+    "yaml",
+    "lua",
+    "markdown",
+    "latex",
+    "sql",
+]
+rust = ["dep:tree-sitter-rust"]
+python = ["dep:tree-sitter-python"]
+javascript = ["dep:tree-sitter-javascript"]
+typescript = ["dep:tree-sitter-typescript"]
+go = ["dep:tree-sitter-go"]
+c = ["dep:tree-sitter-c"]
+cpp = ["dep:tree-sitter-cpp"]
+c-sharp = ["dep:tree-sitter-c-sharp"]
+java = ["dep:tree-sitter-java"]
+ruby = ["dep:tree-sitter-ruby"]
+html = ["dep:tree-sitter-html"]
+css = ["dep:tree-sitter-css"]
+json = ["dep:tree-sitter-json"]
+bash = ["dep:tree-sitter-bash"]
+toml = ["dep:tree-sitter-toml-ng"]
+yaml = ["dep:tree-sitter-yaml"]
+lua = ["dep:tree-sitter-lua"]
+markdown = ["dep:tree-sitter-md"]
+latex = ["dep:codebook-tree-sitter-latex"]
+sql = ["dep:tree-sitter-sequel"]
+
+[dependencies]
+quadraui-text = { path = "../quadraui-text" }
+tree-sitter = "0.26"
+streaming-iterator = "0.1.9"
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-javascript = { version = "0.25", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-go = { version = "0.25", optional = true }
+tree-sitter-c = { version = "0.24", optional = true }
+tree-sitter-cpp = { version = "0.23", optional = true }
+tree-sitter-c-sharp = { version = "0.23", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-ruby = { version = "0.23", optional = true }
+tree-sitter-html = { version = "0.23", optional = true }
+tree-sitter-css = { version = "0.25", optional = true }
+tree-sitter-json = { version = "0.24", optional = true }
+tree-sitter-bash = { version = "0.25", optional = true }
+tree-sitter-toml-ng = { version = "0.7", optional = true }
+tree-sitter-yaml = { version = "0.7", optional = true }
+tree-sitter-lua = { version = "0.5", optional = true }
+tree-sitter-md = { version = "0.5", optional = true }
+# latex-lsp/tree-sitter-latex, published under this name (MIT, ABI 15).
+codebook-tree-sitter-latex = { version = "0.6", optional = true }
+# DerekStride/tree-sitter-sql, published under this name (MIT, ABI 15).
+tree-sitter-sequel = { version = "0.3", optional = true }
+
+[dev-dependencies]
+proptest = "1"

@@ -1,6 +1,6 @@
 [package]
 name = "quadraui"
-version = "0.15.0"
+version = "0.15.1"
 edition.workspace = true
 description = "Cross-platform Rust UI toolkit: write one AppLogic and run it unmodified on TUI, GTK4 (Linux), macOS, and Windows backends"
 license.workspace = true
@@ -1615,6 +1615,11 @@ path = "examples/tui_pipeline.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_tab_mnemonics"
+path = "examples/tui_tab_mnemonics.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "gtk_pipeline"
 path = "examples/gtk_pipeline.rs"
 required-features = ["gtk"]
@@ -1846,6 +1851,11 @@ required-features = ["macos"]
 [[example]]
 name = "tui_tab_chrome"
 path = "examples/tui_tab_chrome.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "tui_tab_bar_reorder"
+path = "examples/tui_tab_bar_reorder.rs"
 required-features = ["tui"]
 
 [[example]]

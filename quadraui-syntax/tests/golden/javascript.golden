@@ -1,0 +1,83 @@
+  0| // comment
+      0..10 comment "// comment"
+  1| import { readFile } from "fs";
+      0..6 keyword "import"
+      7..8 punctuation.bracket "{"
+      18..19 punctuation.bracket "}"
+      20..24 keyword "from"
+      25..29 string "\"fs\""
+      29..30 punctuation.delimiter ";"
+  2|
+  3| class Box {
+      0..5 keyword "class"
+      6..9 type "Box"
+      10..11 punctuation.bracket "{"
+  4|   open(item) {
+      2..6 function "open"
+      6..7 punctuation.bracket "("
+      7..11 parameter "item"
+      11..12 punctuation.bracket ")"
+      13..14 punctuation.bracket "{"
+  5|     const re = /ab+c/g;
+      4..9 keyword "const"
+      13..14 operator "="
+      15..22 string "/ab+c/g"
+      15..16 operator "/"
+      20..21 operator "/"
+      22..23 punctuation.delimiter ";"
+  6|     return this.items.push(item) ?? null;
+      4..10 keyword.control "return"
+      11..15 variable "this"
+      15..16 punctuation.delimiter "."
+      16..21 property "items"
+      21..22 punctuation.delimiter "."
+      22..26 method.call "push"
+      22..26 property "push"
+      26..27 punctuation.bracket "("
+      31..32 punctuation.bracket ")"
+      33..35 operator "??"
+      36..40 constant "null"
+      40..41 punctuation.delimiter ";"
+  7|   }
+      2..3 punctuation.bracket "}"
+  8| }
+      0..1 punctuation.bracket "}"
+  9|
+ 10| function main(a, b) {
+      0..8 keyword "function"
+      9..13 function "main"
+      13..14 punctuation.bracket "("
+      14..15 parameter "a"
+      15..16 punctuation.delimiter ","
+      17..18 parameter "b"
+      18..19 punctuation.bracket ")"
+      20..21 punctuation.bracket "{"
+ 11|   let s = `tmpl ${a}`;
+      2..5 keyword "let"
+      8..9 operator "="
+      10..21 string "`tmpl ${a}`"
+      19..20 punctuation.bracket "}"
+      21..22 punctuation.delimiter ";"
+ 12|   if (a === 1) { console.log("x\n", true, 3.5); }
+      2..4 keyword.control "if"
+      5..6 punctuation.bracket "("
+      8..11 operator "==="
+      12..13 number "1"
+      13..14 punctuation.bracket ")"
+      15..16 punctuation.bracket "{"
+      24..25 punctuation.delimiter "."
+      25..28 method.call "log"
+      25..28 property "log"
+      28..29 punctuation.bracket "("
+      29..34 string "\"x\\n\""
+      31..33 escape "\\n"
+      34..35 punctuation.delimiter ","
+      36..40 boolean "true"
+      40..41 punctuation.delimiter ","
+      42..45 number "3.5"
+      45..46 punctuation.bracket ")"
+      46..47 punctuation.delimiter ";"
+      48..49 punctuation.bracket "}"
+ 13| }
+      0..1 punctuation.bracket "}"
+ 14|

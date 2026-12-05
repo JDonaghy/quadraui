@@ -139,10 +139,16 @@ impl RowPaintCtx<'_> {
     /// Column screen x + cell-rounded width after the rounded `h_scroll`
     /// `layout_primitive` carries, or `None` when clipped fully outside
     /// [`Self::bounds`] or rounded to zero width.
+    ///
+    /// Both edges are rounded and the width derived from them, so adjacent
+    /// fractional columns tile the grid exactly: column N's right-edge
+    /// separator cell is never column N+1's first cell.
     fn column(&self, rc: &ResolvedColumn) -> Option<(i32, u16)> {
         let (x0, x1) = self.bounds();
-        let x = x0 + rc.x.round() as i32 - self.layout.h_scroll as i32;
-        let w = rc.width.round() as u16;
+        let left = rc.x.round();
+        let right = (rc.x + rc.width).round();
+        let x = x0 + left as i32 - self.layout.h_scroll as i32;
+        let w = (right - left).max(0.0) as u16;
         (x + w as i32 > x0 && x < x1 && w != 0).then_some((x, w))
     }
 }
@@ -880,6 +886,58 @@ mod tests {
             assert_eq!(
                 body_seps, header_seps,
                 "body row {row_y} separators should sit at the same x as the header's"
+            );
+        }
+    }
+
+    /// Twelve equal flex columns in 140 cells each resolve to a fractional
+    /// 11.67-cell width. Every pair of adjacent columns still gets its own
+    /// separator, in the header and in a body row whose cells all overflow
+    /// (so no separator can survive by sitting over blank padding).
+    #[test]
+    fn fractional_column_widths_keep_every_separator() {
+        let n = 12;
+        let mut table = make_table();
+        table.sort = None;
+        table.columns = (0..n)
+            .map(|i| Column {
+                title: format!("column_{i}"),
+                width: ColumnWidth::Flex(1.0),
+                align: ColumnAlign::Left,
+            })
+            .collect();
+        table.rows = vec![DataRow {
+            cells: (0..n)
+                .map(|i| StyledText::plain(format!("{i}").repeat(30)))
+                .collect(),
+            decoration: Decoration::Normal,
+        }];
+        table.selected_idx = None;
+        let width = 140u16;
+        let area = Rect::new(0, 0, width, 5);
+        let mut buf = Buffer::empty(area);
+        let layout = paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &Theme::default(),
+            None,
+        );
+        assert!(
+            layout.columns.iter().any(|c| c.width.fract() != 0.0),
+            "fixture must resolve fractional column widths: {:?}",
+            layout.columns
+        );
+
+        for y in [0u16, 1] {
+            let line: String = (0..width)
+                .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect();
+            let seps = line.chars().filter(|&c| c == '│').count();
+            assert_eq!(
+                seps,
+                n - 1,
+                "row {y} must paint a separator between every adjacent column pair: {line:?}"
             );
         }
     }

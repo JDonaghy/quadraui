@@ -23,8 +23,9 @@ use crate::layout::{
     LeafDescriptor,
 };
 use quadraui::layout::stack::{
-    apply_min_max, apply_split_gap, quantise_horizontal, quantise_vertical, shrink_main_axis,
-    stack_rects, MainAxisSpec, StackChild, StackStyle,
+    apply_min_max, apply_split_gap, quantise_horizontal, quantise_spacing_horizontal,
+    quantise_spacing_vertical, quantise_vertical, shrink_main_axis, stack_rects, MainAxisSpec,
+    StackChild, StackStyle,
 };
 use quadraui::layout::NaturalSize;
 
@@ -264,13 +265,17 @@ pub fn paint_layout(
             // portable surface-native-pixel unit `Spacing`'s own fields
             // use — see `crate::wire::decode_layout_node`'s split decode —
             // so they're quantised into the backend's native unit here,
-            // right before painting, exactly like `gap` just below:
-            // `quantise_horizontal` (against `char_width`) for a
-            // `Horizontal` split, where `first_min`/`second_min` bound the
-            // pane's *width*; `quantise_vertical` (against `line_height`)
-            // for a `Vertical` one, where they bound its *height*. Using
-            // the wrong axis's metric would scale a minimum meant for one
-            // dimension by the other backend's font metric for the other.
+            // right before painting. They are a size constraint (a lower
+            // bound on the pane), so they round up via `quantise_horizontal`
+            // (against `char_width`) for a `Horizontal` split, where
+            // `first_min`/`second_min` bound the pane's *width*, or
+            // `quantise_vertical` (against `line_height`) for a `Vertical`
+            // one, where they bound its *height*; using the wrong axis's
+            // metric would scale a minimum meant for one dimension by the
+            // other backend's font metric for the other. `gap` just below
+            // is spacing, not a size constraint, so it rounds to the
+            // nearest unit via `quantise_spacing_horizontal`/
+            // `quantise_spacing_vertical` instead.
             let (min_metric, quantise_min): (f32, fn(f32, f32) -> f32) = if horizontal {
                 (char_width, quantise_horizontal)
             } else {
@@ -282,9 +287,9 @@ pub fn paint_layout(
                 ..split.split.clone()
             };
             let gap = if horizontal {
-                quantise_horizontal(split.spacing.gap, char_width)
+                quantise_spacing_horizontal(split.spacing.gap, char_width)
             } else {
-                quantise_vertical(split.spacing.gap, line_height)
+                quantise_spacing_vertical(split.spacing.gap, line_height)
             };
             // `Split::layout`'s own min-size clamping evaluates against
             // whatever rect it's handed, so the gap is carved out of
@@ -779,7 +784,7 @@ pub(crate) fn natural_main_length(
         LayoutNode::Column(container) => {
             container_natural_main_length(backend, container, false, axis, metrics)
         }
-        _ => natural_size(backend, node, metrics.line_height)
+        _ => natural_size(backend, node, metrics.line_height, DynSize::new(0.0, 0.0))
             .main(horizontal)
             .unwrap_or(fallback),
     }
@@ -824,12 +829,12 @@ fn container_natural_main_length(
         } else {
             metrics.line_height
         };
-        let quantise_main: fn(f32, f32) -> f32 = if horizontal {
-            quantise_horizontal
+        let quantise_spacing_main: fn(f32, f32) -> f32 = if horizontal {
+            quantise_spacing_horizontal
         } else {
-            quantise_vertical
+            quantise_spacing_vertical
         };
-        let gap = quantise_main(container.spacing.gap, main_metric);
+        let gap = quantise_spacing_main(container.spacing.gap, main_metric);
         lengths.iter().sum::<f32>() + gap * (lengths.len() - 1) as f32
     } else {
         lengths.into_iter().fold(0.0_f32, f32::max)
@@ -971,9 +976,9 @@ pub(crate) fn scroll_content_slots(
             metrics.line_height
         };
         let gap = if horizontal {
-            quantise_horizontal(container.spacing.gap, gap_metric)
+            quantise_spacing_horizontal(container.spacing.gap, gap_metric)
         } else {
-            quantise_vertical(container.spacing.gap, gap_metric)
+            quantise_spacing_vertical(container.spacing.gap, gap_metric)
         };
         let mut cursor = 0.0_f32;
         let mut rects = Vec::with_capacity(container.children.len());
@@ -1085,12 +1090,27 @@ fn clip_main_axis(
 /// over its children plus its padding and margin
 /// ([`quadraui::Spacing::outset`]), as the Rust app layer measures a stack.
 /// Other kinds (`Split`/`Tabs`/`SidebarPanel`/`SplitTree`) report [`None`].
-fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) -> NaturalSize {
+///
+/// `avail` is the space the caller already knows this node will get — the
+/// container's own inset area in [`layout_container_rects`], or
+/// `DynSize::new(0.0, 0.0)` from [`natural_main_length`], where a `Scroll`'s
+/// content has no fixed viewport to wrap to. It passes straight through a
+/// `Styled` wrapper and down into every nested `Row`/`Column`'s children,
+/// unchanged, exactly as [`quadraui::app::Node::natural`] forwards the one
+/// `avail` it is given to every descendant: a widget's own `measure` (e.g.
+/// [`quadraui::TextDisplay::measure`]'s line-wrapping) decides what to do
+/// with it, not this function.
+fn natural_size(
+    backend: &mut dyn Backend,
+    node: &LayoutNode,
+    line_height: f32,
+    avail: DynSize,
+) -> NaturalSize {
     // A `Styled` wrapper measures what it wraps, under its own override
     // (as `paint_styled` paints it), so a `padding` override is measured.
     if let LayoutNode::Styled(styled) = node {
         let push = push_styled_override(backend, &styled.style);
-        let size = natural_size(backend, &styled.node, line_height);
+        let size = natural_size(backend, &styled.node, line_height, avail);
         pop_styled_override(backend, push);
         return size;
     }
@@ -1102,14 +1122,14 @@ fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) 
     };
     if let Some(container) = container {
         let gap = if horizontal {
-            quantise_horizontal(container.spacing.gap, backend.char_width())
+            quantise_spacing_horizontal(container.spacing.gap, backend.char_width())
         } else {
-            quantise_vertical(container.spacing.gap, line_height)
+            quantise_spacing_vertical(container.spacing.gap, line_height)
         };
         let children: Vec<NaturalSize> = container
             .children
             .iter()
-            .map(|child| natural_size(backend, &child.node, line_height))
+            .map(|child| natural_size(backend, &child.node, line_height, avail))
             .collect();
         let content = NaturalSize::stacked(children, horizontal, gap);
         return container
@@ -1120,15 +1140,12 @@ fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) 
         return NaturalSize::NONE;
     };
     let LeafDescriptor::Widget { widget, .. } = &leaf.descriptor;
-    // No final rect exists yet at measurement time, so there is no
-    // `avail` to pass: a widget reports its content's own size, and the
-    // container clamps it.
     let ctx = DynLayoutCtx::new(
         line_height,
         backend.char_width(),
         backend.nerd_fonts_enabled(),
     );
-    let natural = widget.measure(&ctx, DynSize::new(0.0, 0.0));
+    let natural = widget.measure(&ctx, avail);
     NaturalSize {
         width: natural.width,
         height: natural.height,
@@ -1137,8 +1154,11 @@ fn natural_size(backend: &mut dyn Backend, node: &LayoutNode, line_height: f32) 
 
 /// Resolves a [`LayoutContainer`]'s children into their final paint rects
 /// through the core stack solver [`stack_rects`], measuring each child's
-/// natural size on demand with [`natural_size`]. `area` is the
-/// container's own inset area (post `padding`/`margin` — see
+/// natural size on demand with [`natural_size`], passed `area`'s own
+/// width/height as [`natural_size`]'s `avail` — the container's inset area
+/// is the most either child will get, matching what
+/// [`quadraui::app::Node::place_in`] hands its own `natural` call. `area` is
+/// the container's own inset area (post `padding`/`margin` — see
 /// [`inset_for_spacing`]); `horizontal` is `true` for a `Row`, `false` for
 /// a `Column`. [`paint_layout`] and `crate::host::resolve_layout_node`
 /// share this so a click resolves against the exact geometry just painted.
@@ -1165,6 +1185,7 @@ pub fn layout_container_rects(
         align: container.align,
         wrap: container.wrap,
     };
+    let avail = DynSize::new(area.width, area.height);
     stack_rects(
         area,
         &children,
@@ -1172,7 +1193,7 @@ pub fn layout_container_rects(
         horizontal,
         char_width,
         line_height,
-        &mut |i| natural_size(backend, &container.children[i].node, line_height),
+        &mut |i| natural_size(backend, &container.children[i].node, line_height, avail),
     )
 }
 
@@ -1279,9 +1300,10 @@ mod tests {
     use quadraui::{EdgeInsets, Spacing};
 
     /// A real font's reported char/line metrics (GTK/macOS/Win) — any
-    /// value `> 1.0` takes [`quadraui::layout::stack::quantise_horizontal`]/
-    /// [`quantise_vertical`]'s pixel-backend passthrough branch, so these
-    /// particular numbers aren't load-bearing, just plausible ones.
+    /// value `> 1.0` takes
+    /// [`quadraui::layout::stack::quantise_spacing_horizontal`]/
+    /// [`quantise_spacing_vertical`]'s pixel-backend passthrough branch, so
+    /// these particular numbers aren't load-bearing, just plausible ones.
     const PIXEL_CHAR_WIDTH: f32 = 8.0;
     const PIXEL_LINE_HEIGHT: f32 = 16.0;
 
@@ -1320,8 +1342,24 @@ mod tests {
     }
 
     #[test]
-    fn inset_for_spacing_drops_a_sub_cell_margin_on_a_pixel_backend() {
+    fn inset_for_spacing_rounds_a_sub_cell_margin_to_the_nearest_unit_on_a_pixel_backend() {
         let area = Rect::new(0.0, 0.0, 100.0, 50.0);
+        // 0.3 is under half a native unit, so it rounds down to zero margin.
+        let c = container(
+            0,
+            Spacing {
+                padding: EdgeInsets::default(),
+                margin: 0.3,
+                gap: 0.0,
+            },
+        );
+        let inset = inset_for_spacing(area, &c, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
+        assert_eq!(
+            inset, area,
+            "a margin under half a native unit rounds down to zero"
+        );
+
+        // 0.5 is exactly half a native unit, which rounds up (ties round up).
         let c = container(
             0,
             Spacing {
@@ -1331,7 +1369,11 @@ mod tests {
             },
         );
         let inset = inset_for_spacing(area, &c, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
-        assert_eq!(inset, area, "a margin under one native unit drops to zero");
+        assert_eq!(
+            inset,
+            Rect::new(1.0, 1.0, 98.0, 48.0),
+            "a margin at exactly half a native unit rounds up to one"
+        );
     }
 
     /// The blocking regression this module exists to pin down: a pixel
@@ -1350,7 +1392,7 @@ mod tests {
             },
         );
         let inset = inset_for_spacing(area, &c, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        // ceil(12 / 8) = 2 columns each side, ceil(12 / 16) = 1 row each side.
+        // round(12 / 8) = 2 columns each side, round(12 / 16) = 1 row each side.
         assert_eq!(inset.x, 2.0);
         assert_eq!(inset.y, 1.0);
         assert_eq!(inset.width, 80.0 - 4.0);
@@ -1478,10 +1520,10 @@ mod tests {
 
     /// A `Horizontal` split's `first_min`/`second_min` bound the pane's
     /// *width*, so they quantise against `char_width` — `10` (portable
-    /// px) quantises to `ceil(10 / 8) = 2` cells on `TuiBackend`, not the
-    /// `ceil(10 / 16) = 1` a `line_height`-keyed quantisation (the pre-fix
-    /// behaviour, which also skipped quantising altogether) would've
-    /// produced.
+    /// px) is a size constraint, so it rounds **up** to `ceil(10 / 8) = 2`
+    /// cells on `TuiBackend` (not rounded to nearest, and not the
+    /// `ceil(10 / 16) = 1` a `line_height`-keyed quantisation would
+    /// produce).
     #[test]
     fn horizontal_split_min_quantises_against_char_width() {
         let (first, _second) = paint_split_with_min(SplitDirection::Horizontal, 10.0, 100, 10);
@@ -1937,7 +1979,7 @@ mod tests {
             gap: 8.0,
         };
         let inset = spacing.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
-        let gap = quantise_horizontal(spacing.gap, TUI_CHAR_WIDTH);
+        let gap = quantise_spacing_horizontal(spacing.gap, TUI_CHAR_WIDTH);
         let draw_area = shrink_main_axis(inset, true, gap);
 
         let split = Split {
@@ -2054,8 +2096,10 @@ mod tests {
                 vec![
                     // `SectionSize::Fixed` is decoded in the same portable
                     // surface-native-pixel unit as `padding`/`margin`/
-                    // `gap`; `80` quantises to exactly `10` cells on
-                    // `TuiBackend` (`ceil(80 / 8) = 10`).
+                    // `gap`, but it is a size constraint, so it rounds up
+                    // via `quantise_horizontal`, not to nearest; `80`
+                    // quantises to exactly `10` cells on `TuiBackend`
+                    // (`ceil(80 / 8) = 10`).
                     leaf_child("fixed", SectionSize::Fixed(80), None, None),
                     leaf_child("w2", SectionSize::Weight(2.0), None, None),
                     leaf_child("w1", SectionSize::Weight(1.0), None, None),
@@ -2120,15 +2164,83 @@ mod tests {
         }
     }
 
+    /// The `Column([Text(...)], { padding: 12 })` shape every binding
+    /// (Node, Python) resolves through [`layout_container_rects`], where
+    /// `Text` is a content-sized `text_display` leaf: the container's
+    /// own inset `area` is the `avail` [`natural_size`] passes to the
+    /// leaf's `measure`, so a line that only wraps given the padded
+    /// width still gets a rect tall enough to hold it, matching what
+    /// [`quadraui::app::Node::natural`] does for the Rust app layer.
+    #[test]
+    fn a_padded_column_sizes_a_wrapped_text_display_leaf_to_its_wrapped_height() {
+        let mut td = TextDisplay::new(WidgetId::new("idle"));
+        td.append_line(TextDisplayLine {
+            spans: vec![StyledSpan::plain(
+                "Send a request to see its response here.",
+            )],
+            decoration: Decoration::default(),
+            timestamp: None,
+        });
+
+        let container = LayoutContainer {
+            children: vec![LayoutChild {
+                node: LayoutNode::Leaf(LayoutLeaf {
+                    id: "idle".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "text_display",
+                        widget: Rc::new(td),
+                    },
+                }),
+                size: SectionSize::Content,
+                min: None,
+                max: None,
+            }],
+            spacing: Spacing {
+                padding: EdgeInsets::uniform(12.0),
+                margin: 0.0,
+                gap: 0.0,
+            },
+            justify: Justify::Start,
+            align: Align::Stretch,
+            wrap: false,
+        };
+
+        // A realistic pane: 40 columns wide, tall enough that the
+        // padding alone doesn't eat the whole height. `TuiBackend`
+        // reports `char_width`/`line_height` of `1.0`, so the 12px
+        // padding quantises against the nominal 8x16 terminal cell
+        // (`EdgeInsets::inset`'s own fallback) to 2 cells each side.
+        let mut backend = tui();
+        let outer = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let inset = inset_for_spacing(
+            outer,
+            &container,
+            backend.char_width(),
+            backend.line_height(),
+        );
+        // 40 - 2 - 2 = 36 usable columns, still under the 40-character
+        // line once the wrap-marker gutter is reserved, so it wraps
+        // onto more than one row.
+        assert_eq!(inset.width, 36.0);
+
+        let rects = layout_container_rects(&mut backend, inset, &container, false);
+        assert!(
+            rects[0].height > 1.0,
+            "a wrapped Text should get more than one row inside a padded \
+             Column, got {:?}",
+            rects[0]
+        );
+    }
+
     #[test]
     fn min_max_clamp_at_two_terminal_sizes() {
         for width in [80.0_f32, 40.0] {
             let area = Rect::new(0.0, 0.0, width, 10.0);
             let c = row(
                 vec![
-                    // A tiny `Fixed` floored by `min` (both in the same
-                    // portable px unit: `120` quantises to `15` cells,
-                    // `ceil(120 / 8) = 15`).
+                    // A tiny `Fixed` floored by `min` (both a size
+                    // constraint, in the same portable px unit: `120`
+                    // quantises to `15` cells, `ceil(120 / 8) = 15`).
                     leaf_child("floored", SectionSize::Fixed(1), Some(120.0), None),
                     // The only other (flex) child, capped by `max` (`40`
                     // quantises to `5` cells) -- same single-pass clamp
@@ -2309,11 +2421,11 @@ mod tests {
     }
 
     /// The distance between a wrapped row's lines is a *cross-axis* (here,
-    /// vertical) distance, so it is quantised by `quantise_vertical`
-    /// against `line_height`, not `quantise_horizontal` against
+    /// vertical) distance, so it is quantised by `quantise_spacing_vertical`
+    /// against `line_height`, not `quantise_spacing_horizontal` against
     /// `char_width` the way the gap *within* each line is — `"gap": 16`
-    /// quantises to `2` cells horizontally (`ceil(16 / 8)`) but only `1`
-    /// cell vertically (`ceil(16 / 16)`) on [`TuiBackend`], so the two
+    /// quantises to `2` cells horizontally (`round(16 / 8)`) but only `1`
+    /// cell vertically (`round(16 / 16)`) on [`TuiBackend`], so the two
     /// gaps in this test must differ.
     #[test]
     fn wrap_line_gap_is_quantised_by_the_cross_axis_rule_not_the_main_axis_one() {
@@ -2426,11 +2538,16 @@ mod tests {
 
             let mut backend = tui();
             let line_height = backend.line_height();
-            let natural = natural_size(&mut backend, &leaf(), line_height)
-                .height
-                .unwrap_or_else(|| {
-                    panic!("{name} should report a natural height for this test to be meaningful")
-                });
+            let natural = natural_size(
+                &mut backend,
+                &leaf(),
+                line_height,
+                DynSize::new(area.width, area.height),
+            )
+            .height
+            .unwrap_or_else(|| {
+                panic!("{name} should report a natural height for this test to be meaningful")
+            });
             assert!(
                 natural < height,
                 "{name}'s natural height {natural} should be well under the container's \

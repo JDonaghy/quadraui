@@ -1,0 +1,44 @@
+  0| // comment
+      0..10 comment "// comment"
+  1| type Props = { name: string };
+      0..4 keyword "type"
+      5..10 type "Props"
+      5..10 type "Props"
+      11..12 operator "="
+      13..14 punctuation.bracket "{"
+      19..20 punctuation.delimiter ":"
+      28..29 punctuation.bracket "}"
+      29..30 punctuation.delimiter ";"
+  2|
+  3| export function Hello(props: Props) {
+      0..6 keyword "export"
+      7..15 keyword "function"
+      16..21 function "Hello"
+      21..22 punctuation.bracket "("
+      22..27 parameter "props"
+      27..28 punctuation.delimiter ":"
+      29..34 type "Props"
+      34..35 punctuation.bracket ")"
+      36..37 punctuation.bracket "{"
+  4|   const greeting = "hi";
+      2..7 keyword "const"
+      17..18 operator "="
+      19..23 string "\"hi\""
+      23..24 punctuation.delimiter ";"
+  5|   return <div className="x">{greeting} {props.name}</div>;
+      2..8 keyword.control "return"
+      9..10 operator "<"
+      23..24 operator "="
+      24..27 string "\"x\""
+      27..28 operator ">"
+      28..29 punctuation.bracket "{"
+      37..38 punctuation.bracket "}"
+      39..40 punctuation.bracket "{"
+      45..46 punctuation.delimiter "."
+      46..50 property "name"
+      50..51 punctuation.bracket "}"
+      56..57 operator ">"
+      57..58 punctuation.delimiter ";"
+  6| }
+      0..1 punctuation.bracket "}"
+  7|

@@ -1,0 +1,60 @@
+  0| # comment
+      0..9 comment "# comment"
+  1| module Shapes
+      0..6 keyword "module"
+      7..13 type "Shapes"
+  2|   class Circle
+      2..7 keyword "class"
+      8..14 type "Circle"
+      8..14 type "Circle"
+  3|     def initialize(radius)
+      4..7 keyword "def"
+      8..18 function "initialize"
+      18..19 punctuation.bracket "("
+      25..26 punctuation.bracket ")"
+  4|       @radius = radius
+      14..15 operator "="
+  5|     end
+      4..7 keyword "end"
+  6|
+  7|     def area
+      4..7 keyword "def"
+      8..12 function "area"
+  8|       return nil unless @radius
+      6..12 keyword.control "return"
+      13..16 constant "nil"
+      17..23 keyword.control "unless"
+  9|       3.14 * @radius ** 2 + 1
+      6..10 number "3.14"
+      11..12 operator "*"
+      24..25 number "2"
+      26..27 operator "+"
+      28..29 number "1"
+ 10|     end
+      4..7 keyword "end"
+ 11|   end
+      2..5 keyword "end"
+ 12| end
+      0..3 keyword "end"
+ 13|
+ 14| puts Shapes::Circle.new(2).area if true
+      0..4 method.call "puts"
+      5..11 type "Shapes"
+      13..19 type "Circle"
+      19..20 punctuation.delimiter "."
+      20..23 method.call "new"
+      23..24 punctuation.bracket "("
+      24..25 number "2"
+      25..26 punctuation.bracket ")"
+      26..27 punctuation.delimiter "."
+      27..31 method.call "area"
+      32..34 keyword.control "if"
+      35..39 boolean "true"
+ 15| x = :sym
+      2..3 operator "="
+      4..8 string ":sym"
+ 16| s = "a\n"
+      2..3 operator "="
+      4..9 string "\"a\\n\""
+      6..8 escape "\\n"
+ 17|

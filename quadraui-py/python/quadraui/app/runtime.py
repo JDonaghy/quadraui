@@ -28,7 +28,12 @@ A callback mutating app/component state needs no explicit "please
 redraw" call: `QuiApp` already repaints once per `step()` whenever a
 render callback is registered (see `QuiApp`'s own module doc), so the
 mutation a callback makes is already visible by the time that same
-`step()` returns.
+`step()` returns. An `async def` `on_*` callback is the one exception:
+every dispatch site above calls it through `App._invoke_callback`, which
+schedules its coroutine instead of running it to completion inline, so a
+mutation it makes after its own `await` renders only once that task
+finishes and something steps again -- `App.drain` in a headless test, or
+the next wake a live `run`/`run_async` session observes.
 """
 
 from __future__ import annotations
@@ -39,7 +44,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, cast
 
 from . import hot_reload as _hr
 from .component import Component
-from .nodes import Node
+from .nodes import Node, _menu_views_var
 
 __all__ = ["App", "WIRE_VERSION", "key_name"]
 
@@ -108,6 +113,10 @@ def _walk(
         }
         if value.callbacks:
             registry[node_id] = value.callbacks
+        if value.extra_callbacks is not None:
+            for extra_id, extra_cb in value.extra_callbacks(node_id).items():
+                if extra_cb:
+                    registry[extra_id] = extra_cb
         wire = value.build(node_id, children_wire)
         return {**wire, **value.layout} if value.layout else wire
     if isinstance(value, dict):
@@ -216,7 +225,11 @@ def _accepts_positional_ctx(fn: Callable[..., Any]) -> bool:
 
 # Maps a container-event wrapper's own key (`event["Tree"]`, `event["DataTable"]`,
 # ...) to {variant_name: (callback_name, args_from_payload)} -- the shape
-# every typed leaf node constructor's own `on_*` keyword documents.
+# every typed leaf node constructor's own `on_*` keyword documents. A unit
+# variant with no payload (`Breadcrumbs`' own `"EditRequested"`) arrives as
+# a bare string rather than a one-key dict; `args_from_payload` for one of
+# those is still called, with an empty dict, so every entry has the same
+# shape regardless of which form its variant takes on the wire.
 _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]]] = {
     "Tree": {
         "RowClicked": ("on_click", lambda p: (p["path"], p["button"])),
@@ -259,9 +272,33 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
     "TabBar": {
         "TabClosed": ("on_close", lambda p: (p["index"],)),
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
+        "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
+    },
+    "Breadcrumbs": {
+        "CrumbClicked": ("on_click", lambda p: (p["index"],)),
+        "EditRequested": ("on_edit_request", lambda _p: ()),
+        "CrumbMenuRequested": ("on_crumb_menu", lambda p: (p["index"], p["position"])),
     },
     "StatusBar": {
         "SegmentClicked": ("on_segment_click", lambda p: (p["id"],)),
+    },
+    "CellGrid": {
+        "Navigated": (
+            "on_navigate",
+            lambda p: (p["cursor"], p.get("selection_anchor"), p["row_scroll"], p["col_scroll"]),
+        ),
+        "CursorMoved": ("on_cursor_move", lambda p: (p["row"], p["col"])),
+        "CellsRequested": (
+            "on_cells_requested",
+            lambda p: (p["row_start"], p["col_start"], p["rows"], p["cols"]),
+        ),
+        "CellEditRequested": ("on_edit_request", lambda p: (p["row"], p["col"])),
+        "CellEditStarted": ("on_edit_start", lambda p: (p["row"], p["col"], p["edit"])),
+        "CellEditChanged": ("on_edit_change", lambda p: (p["row"], p["col"], p["edit"])),
+        "CellEditCommitted": ("on_edit_commit", lambda p: (p["row"], p["col"], p["text"])),
+        "CellEditCancelled": ("on_edit_cancel", lambda p: (p["row"], p["col"])),
+        "CellToggled": ("on_toggle", lambda p: (p["row"], p["col"], p["checked"])),
+        "CellClicked": ("on_cell_click", lambda p: (p["row"], p["col"], p["button"])),
     },
 }
 
@@ -270,8 +307,9 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
 # <payload>}]}` activation's own key) to (callback_name, args_from_payload)
 # -- the shape every typed field builder's own `on_change`/`on_submit`
 # keyword documents, and the one every standalone leaf that reuses this
-# event shape (`Checkbox`, `Slider`, `Select`, `Password`, `TextArea` --
-# see `quadraui_binding_core::extra_paint`'s own doc) shares with it.
+# event shape (`Checkbox`, `Slider`, `Select`, `Password`, `TextArea`,
+# `ComboBox` -- see `quadraui_binding_core::extra_paint`'s own doc) shares
+# with it.
 #
 # Unlike `_CONTAINER_EVENT_MAP`, which is keyed by the event's own wrapper
 # id (one widget per event), this is looked up by the *payload's* own
@@ -281,12 +319,23 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
 # standalone leaf's payload id and its event's outer id are the same
 # value, so this lookup is correct for both shapes without needing to
 # know which one it's looking at.
+#
+# `ComboBox` is a controlled component (see its own doc in `nodes.py`):
+# every one of its four `FormEvent` variants, including
+# `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor), maps to
+# a callback here, and the app must apply each one back onto the keyword
+# arguments it passed for the box to do anything past the first
+# keystroke.
 _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any, ...]]]] = {
     "ToggleChanged": ("on_change", lambda p: (p["value"],)),
     "TextInputChanged": ("on_change", lambda p: (p["value"],)),
     "TextInputCommitted": ("on_submit", lambda p: (p["value"],)),
     "SliderChanged": ("on_change", lambda p: (p["value"],)),
     "DropdownChanged": ("on_change", lambda p: (p["selected_idx"],)),
+    "ComboBoxTextChanged": ("on_text_change", lambda p: (p["value"],)),
+    "ComboBoxHighlightChanged": ("on_highlight_change", lambda p: (p["index"],)),
+    "ComboBoxCommitted": ("on_commit", lambda p: (p["value"],)),
+    "ComboBoxCancelled": ("on_cancel", lambda _p: ()),
 }
 
 
@@ -356,7 +405,9 @@ class App:
         self._quit_requested = False
         self._dispatching = False
         self._registry: Dict[str, Dict[str, Callable[..., None]]] = {}
+        self._pending_tasks: "set[asyncio.Task[Any]]" = set()
         self._component_states: Dict[Any, Dict[str, Any]] = {}
+        self._menu_views: Dict[str, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
         self._pending_dialog_resolve: Optional[Callable[[str], None]] = None
         self._watcher: Optional[_hr.ModuleWatcher] = None
@@ -451,7 +502,9 @@ class App:
             def _resolve(button_id: str) -> None:
                 from quadraui import aio as _aio  # local import: avoids a cycle
 
-                _aio.schedule_callback(self._waker, on_resolve, button_id)
+                task = _aio.schedule_callback(self._waker, on_resolve, button_id)
+                if task is not None:
+                    self._track_pending(task)
 
             self._pending_dialog_resolve = _resolve
             self.actions.show_overlay("message_dialog", descriptor, None)
@@ -585,6 +638,91 @@ class App:
         self.reload_count += 1
         return True
 
+    # --- async callbacks / drain ----------------------------------------------
+
+    def _track_pending(self, task: "asyncio.Task[Any]") -> None:
+        """Keeps `task` in `_pending_tasks` until it finishes -- the set
+        `App.drain` waits on. Shared by `confirm`'s `_resolve`/
+        `_resolve_future` (whose own `on_resolve` may be `async def`) and
+        `_invoke_callback` (a dispatched node callback that turned out to
+        be one)."""
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
+
+    def _invoke_callback(self, callback: Callable[..., Any], *args: Any) -> None:
+        """Calls a node-registered `on_*` callback (`on_click`,
+        `on_activate`, a form field's `on_change`, ...) with `args` and, if
+        it is `async def` -- so `callback(*args)` just handed back a
+        coroutine instead of running anything -- schedules that coroutine
+        on the currently running asyncio loop via
+        `quadraui.aio.schedule_coroutine` instead of leaving it an
+        unawaited, never-run coroutine object (and a Python "coroutine was
+        never awaited" warning).
+
+        Every `_dispatch*` call site in this class calls a registered
+        callback through here rather than directly, so an `async def`
+        `on_*` works uniformly no matter which event shape routed to it.
+        Needs a running asyncio loop only when the callback it is given
+        actually is `async def` -- a plain (sync, the original and still
+        default shape) callback runs exactly as before, with no `asyncio`
+        call on this path at all.
+
+        The scheduled task is tracked in `_pending_tasks` (see
+        `_track_pending`) until it finishes, which is what `App.drain`
+        waits on, and `schedule_coroutine` itself makes sure
+        `self._waker.notify()` prompts a re-step once it does, so a model
+        mutation the callback makes after its own `await` renders the same
+        way a synchronous callback's mutation already does -- just not
+        before that `await` returns.
+        """
+        result = callback(*args)
+        if inspect.iscoroutine(result):
+            from quadraui.aio import schedule_coroutine as _schedule_coroutine
+
+            self._track_pending(_schedule_coroutine(self._waker, result))
+
+    async def drain(self, timeout: float = 5.0) -> bool:
+        """Steps this headless app until every task `_invoke_callback`/
+        `confirm`'s `on_resolve` scheduled has finished and the render its
+        mutation produced has already happened, or `timeout` seconds
+        elapse first -- the deterministic "wait for background work, then
+        check the screen" a headless test needs instead of a hand-rolled
+        retry loop around `step()`.
+
+        Needs a currently running asyncio loop -- the same one those tasks
+        were scheduled on -- so call it as `await app.drain(...)` from an
+        `async def` test, same as `step()` is still called directly from
+        one (see `test_confirm_on_resolve_async_def_is_scheduled_as_a_task`
+        in `tests/test_app_layer.py` for that shape already in use).
+
+        Steps once immediately (so an event already pushed, e.g. by
+        `push_event`, dispatches and gets a chance to schedule a task
+        before this looks at `_pending_tasks` at all), then alternates
+        waiting for at least one outstanding task to finish with another
+        `step()` -- which renders whatever that task's own mutation left
+        behind -- until none remain. A task one of those steps goes on to
+        schedule (a callback's own coroutine scheduling another, or a
+        fresh event dispatched by that render) is picked up by the next
+        loop iteration, same as the first.
+
+        Returns `True` once every task is finished and rendered; `False`
+        if `timeout` elapses first with some still outstanding -- this
+        never raises on a timeout, so a caller checks the return value
+        rather than catching an exception.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        self.step()
+        while self._pending_tasks:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            done, _pending = await asyncio.wait(set(self._pending_tasks), timeout=remaining)
+            if not done:
+                return False
+            self.step()
+        return True
+
     # --- render / dispatch ---------------------------------------------------
 
     def _render(self) -> Any:
@@ -618,8 +756,12 @@ class App:
             # a script's pre-#2613 zero-argument `view()` keeps working
             # unchanged -- see `_accepts_positional_ctx`'s own doc.
             ctx = current_ctx()
-            view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
-            wire = _walk(view, (), registry, self._component_states, new_states, migrate)
+            menu_views_token = _menu_views_var.set(self._menu_views)
+            try:
+                view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
+                wire = _walk(view, (), registry, self._component_states, new_states, migrate)
+            finally:
+                _menu_views_var.reset(menu_views_token)
         except BaseException:
             self._migrate_next_render = migrate
             raise
@@ -683,7 +825,7 @@ class App:
         if callback is None:
             return False
         if "hit" not in event:
-            callback()
+            self._invoke_callback(callback)
         return True
 
     def _dispatch_form_field_event(self, event: Dict[str, Any]) -> bool:
@@ -708,7 +850,7 @@ class App:
             callback = self._registry.get(field_id, {}).get(callback_name) if field_id is not None else None
             if callback is None:
                 return False
-            callback(*extract_args(payload))
+            self._invoke_callback(callback, *extract_args(payload))
             return True
         return False
 
@@ -743,7 +885,7 @@ class App:
                 if _is_activate_key(name):
                     callback = focused_callbacks.get("on_click")
                     if callback is not None:
-                        callback()
+                        self._invoke_callback(callback)
                         return True
                 elif name == "Escape":
                     # `TextField` has no Escape behaviour of its own (an
@@ -753,7 +895,7 @@ class App:
                     # doc.
                     callback = focused_callbacks.get("on_cancel")
                     if callback is not None:
-                        callback()
+                        self._invoke_callback(callback)
                         return True
             return False
 
@@ -765,7 +907,7 @@ class App:
             widget = event["ButtonActivated"].get("widget")
             callback = self._registry.get(widget, {}).get("on_click") if widget else None
             if callback is not None:
-                callback()
+                self._invoke_callback(callback)
                 return True
             return False
 
@@ -773,6 +915,38 @@ class App:
             if self._dispatch_button_clicked(event):
                 return True
             return self._dispatch_form_field_event(event)
+
+        # `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is
+        # open and where the highlight sits -- scoped to a bar id this
+        # render actually saw a `MenuBar(...)` node for (seeded into
+        # `_menu_views` by that node's own `build`, see its doc): claimed
+        # here so `view()` never has to pattern-match `AppMenu` itself.
+        # A `menu_bar` id built from a raw wire dict instead (no `MenuBar`
+        # node, so never seeded) falls through unclaimed, to whatever
+        # `on_event` logic that app already wrote for it.
+        if "AppMenu" in event:
+            inner = event["AppMenu"]
+            if not (isinstance(inner, (list, tuple)) and len(inner) == 2):
+                return False
+            bar_id, activation = inner
+            if bar_id not in self._menu_views or not isinstance(activation, dict):
+                return False
+            changed = activation.get("Changed")
+            if changed is None:
+                return False
+            self._menu_views[bar_id] = changed
+            return True
+
+        # A menu item was activated -- a native install's own menu or a
+        # `menu_bar` leaf's in-window dropdown report the same event (see
+        # `MenuBar`'s own doc), so one lookup covers both.
+        if "MenuActivated" in event:
+            widget = event["MenuActivated"]
+            callback = self._registry.get(widget, {}).get("on_activate")
+            if callback is not None:
+                self._invoke_callback(callback, widget)
+                return True
+            return False
 
         if "MessageDialogResolved" in event:
             return self._dispatch_message_dialog_resolved(event)
@@ -783,7 +957,7 @@ class App:
             payload = event["RowsRequested"]
             callback = self._registry.get(payload.get("id"), {}).get("on_rows_requested")
             if callback is not None:
-                callback(payload["start"], payload["count"])
+                self._invoke_callback(callback, payload["start"], payload["count"])
                 return True
             return False
 
@@ -791,13 +965,25 @@ class App:
             if container not in event:
                 continue
             widget_id, activation = event[container]
+            if isinstance(activation, str):
+                # A unit variant (no payload) arrives as a bare string, e.g.
+                # `Breadcrumbs`' own `EditRequested`.
+                entry = variants.get(activation)
+                if entry is None:
+                    return False
+                callback_name, extract_args = entry
+                callback = self._registry.get(widget_id, {}).get(callback_name)
+                if callback is not None:
+                    self._invoke_callback(callback, *extract_args({}))
+                    return True
+                return False
             if not isinstance(activation, dict):
                 return False
             for variant_name, (callback_name, extract_args) in variants.items():
                 if variant_name in activation:
                     callback = self._registry.get(widget_id, {}).get(callback_name)
                     if callback is not None:
-                        callback(*extract_args(activation[variant_name]))
+                        self._invoke_callback(callback, *extract_args(activation[variant_name]))
                         return True
                     return False
             return False

@@ -259,14 +259,18 @@ export interface CardBadge {
   status: BadgeStatus; // Status driving the badge's icon + colour.
 }
 
-/** One cell's already-formatted display text plus its optional style. */
+/** One cell's already-formatted display text plus its optional style and kind. */
 export interface Cell {
+  kind?: CellKind; // What this cell behaves and paints as — see `CellKind`.
   style?: CellStyle;
-  text: string;
+  text: string; // Already-formatted display text.
 }
 
 /** Horizontal alignment for one cell's text. */
 export type CellAlign = "Left" | "Center" | "Right" | "General";
+
+/** One column's width in `CellGrid::col_sizes` — a fixed portable size, or a proportional share of the pane's leftover width, the CSS Grid `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description table gives its last two columns `Fr(1.0)` each to split whatever width is left over evenly, the way Bruno or VS Code's own property grids stretch to the pane instead of truncating at a fixed pixel count. */
+export type CellColumnWidth = { Fixed: number; } | { Fr: number; };
 
 /** Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End. */
 export type CellEditMode = "Enter" | "Edit";
@@ -285,12 +289,15 @@ export interface CellGrid {
   col_count: number; // Total columns in the sheet — drives column-letter headers and the horizontal scrollbar's content extent.
   col_labels?: Record<string, unknown>; // Custom column header labels, keyed by absolute column index.
   col_scroll?: number; // How many columns after the frozen block are skipped before the body starts painting — the body's first visible column is `frozen_cols + col_scroll`, not `col_scroll` itself.
-  col_widths?: Record<string, unknown>; // Per-column width overrides, keyed by absolute column index.
+  col_sizes?: Record<string, unknown>; // Per-column width override, keyed by absolute column index, as a portable `CellColumnWidth` — a fixed size or a proportional fill share (`"1fr"`).
+  col_width?: number | null; // The default column width in **portable units** — `1.0` is one character's advance on every backend (`crate::primitive::LayoutCtx::char_width`).
+  col_widths?: Record<string, unknown>; // Per-column width overrides, keyed by absolute column index, in surface-native units.
   column_separators?: boolean; // Paint a `theme.separator` column divider at every body/header column's right-edge cell on TUI — the same reservation `crate::tui::data_table`'s own `usable_width` makes for `DataTable`'s separator column, and the way `Self`'s own frozen-column boundary divider already does.
   cursor?: [number, number]; // The active cell, as an absolute `(row, col)`.
-  default_col_width: number; // Column width in surface-native units for any column with no `Self::col_widths` entry.
-  default_row_height: number; // Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+  default_col_width?: number; // Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
+  default_row_height?: number; // Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
   edit_mode?: CellEditMode; // Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
+  edit_on_click?: boolean; // A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only.
   editing?: CellEditState | null; // Active inline edit of `Self::cursor`, if any.
   frozen_cols?: number; // Leading columns that never scroll, clamped to `col_count`.
   frozen_rows?: number; // Leading rows that never scroll, clamped to `row_count` by `Self::layout`.
@@ -299,9 +306,11 @@ export interface CellGrid {
   loaded_col_start?: number; // Absolute column the scrolled (non-frozen) portion of `Self::cells` starts at — see `Self::loaded_row_start`.
   loaded_row_start?: number; // Absolute row the scrolled (non-frozen) portion of `Self::cells` starts at — set by whichever caller filled `cells`, independent of `Self::row_scroll`.
   row_count: number; // Total rows in the sheet — drives row-number headers and the vertical scrollbar's content extent.
-  row_heights?: Record<string, unknown>; // Per-row height overrides, keyed by absolute row index.
+  row_height?: number | null; // Row height in **portable units** — the same convention every other quadraui layout node sizes in: `1.0` is exactly one text line on every backend (one TUI cell, or `crate::primitive::LayoutCtx::line_height` pixels on a pixel backend).
+  row_heights?: Record<string, unknown>; // Per-row height overrides, keyed by absolute row index, in surface-native units.
   row_labels?: Record<string, unknown>; // Custom row header labels, keyed by absolute row index.
   row_scroll?: number; // How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself.
+  row_sizes?: Record<string, unknown>; // Per-row height override, keyed by absolute row index, in **portable units** — the `Self::row_height` convention applied per row rather than to the whole sheet.
   selection_anchor?: [number, number] | null; // The other corner of a rectangular selection, as an absolute `(row, col)`.
   show_col_headers?: boolean; // Paint the column-letter header strip at all.
   show_row_headers?: boolean; // Paint the row-number header strip at all.
@@ -310,7 +319,10 @@ export interface CellGrid {
 }
 
 /** Events a `CellGrid` emits back to the app. */
-export type CellGridEvent = { CursorMoved: _CellGridEventCursorMoved; } | { CellsRequested: _CellGridEventCellsRequested; } | { Navigated: _CellGridEventNavigated; } | { CellEditRequested: _CellGridEventCellEditRequested; } | { CellEditStarted: _CellGridEventCellEditStarted; } | { CellEditChanged: _CellGridEventCellEditChanged; } | { CellEditCommitted: _CellGridEventCellEditCommitted; } | { CellEditCancelled: _CellGridEventCellEditCancelled; };
+export type CellGridEvent = { CursorMoved: _CellGridEventCursorMoved; } | { CellsRequested: _CellGridEventCellsRequested; } | { Navigated: _CellGridEventNavigated; } | { CellEditRequested: _CellGridEventCellEditRequested; } | { CellEditStarted: _CellGridEventCellEditStarted; } | { CellEditChanged: _CellGridEventCellEditChanged; } | { CellEditCommitted: _CellGridEventCellEditCommitted; } | { CellEditCancelled: _CellGridEventCellEditCancelled; } | { CellToggled: _CellGridEventCellToggled; } | { CellClicked: _CellGridEventCellClicked; };
+
+/** What a `Cell` behaves and paints as — see `Cell::kind`. */
+export type CellKind = "Text" | _CellKindDict;
 
 export type CellOverflowValue = "ellipsis" | "clip";
 
@@ -1861,6 +1873,7 @@ export interface TabBar {
   glyphs?: TabBarGlyphs; // Close / dirty glyph overrides for every tab in this bar.
   icons?: (TabIcon | null)[]; // Optional per-tab leading icons, index-aligned with `Self::tabs`.
   id: WidgetId;
+  mnemonics?: boolean; // When `true`, each `TabItem::label` is parsed for `MenuBarItem`'s own `&`-prefix Alt-activation convention: the `&` is stripped from the painted label and the character right after it is underlined, exactly as `crate::primitives::menu_bar::alt_char_index`/ `crate::primitives::menu_bar::display_text` resolve it for a menu bar.
   right_segments?: TabBarSegment[]; // Right-aligned trailing segments, drawn in order from left to right starting at `bar_width - sum(widths)`.
   scroll_offset?: number; // Index of the first visible tab when tabs overflow.
   show_tab_close?: boolean; // When `false`, per-tab close buttons (×/●) are suppressed — the measurer returns `close_width: 0.0` and rasterisers skip the glyph.
@@ -1868,7 +1881,7 @@ export interface TabBar {
 }
 
 /** Events a `TabBar` emits back to the app. Currently unused by vimcode (click path goes through the engine's `TabBarClickTarget` enum), but defined for plugin invariants §10 — plugin-declared tab bars will consume events directly. */
-export type TabBarEvent = { TabActivated: _TabBarEventTabActivated; } | { TabClosed: _TabBarEventTabClosed; } | { ButtonClicked: _TabBarEventButtonClicked; } | { KeyPressed: _TabBarEventKeyPressed; } | { FocusMoved: _TabBarEventFocusMoved; };
+export type TabBarEvent = { TabActivated: _TabBarEventTabActivated; } | { TabClosed: _TabBarEventTabClosed; } | { ButtonClicked: _TabBarEventButtonClicked; } | { KeyPressed: _TabBarEventKeyPressed; } | { FocusMoved: _TabBarEventFocusMoved; } | { TabReordered: _TabBarEventTabReordered; };
 
 /** Optional app-supplied override for the close and dirty (unsaved) marks a tab bar paints. */
 export interface TabBarGlyphs {
@@ -2113,11 +2126,15 @@ export interface TreeTableControllerDescriptor {
   folders_first?: boolean; // Sort branches before leaves at every level when a header click sorts.
   has_focus?: boolean;
   id: WidgetId;
+  items_window?: ItemsWindow | null; // `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
   nodes?: TreeTableControllerNode[];
   selected_id?: string | null;
+  selected_ids?: string[]; // The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
+  selection_mode?: SelectionMode; // `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`.
   show_scrollbar?: boolean;
   sort?: [number, SortDirection] | null; // The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it.
   sort_override?: boolean; // `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself.
+  striped?: boolean; // Tint every other body row ("zebra striping"), forwarded to the flattened `DataTable::striped`.
   vim_keys?: boolean; // `j`/`k` navigate alongside the arrow keys.
 }
 
@@ -2131,7 +2148,7 @@ export interface TreeTableControllerNode {
 }
 
 /** Events a `TreeTableModel` (the wire kind `"tree_table_controller"`) reports to the app. Rows are named by the app's own stable node id rather than by position, since a sort or an expand moves a node's flattened row. Serialized under the `"TreeTableController"` event key. */
-export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; };
+export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; } | { SelectionSet: _TreeTableControllerWireEventSelectionSet; };
 
 /** Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index. */
 export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; };
@@ -2259,6 +2276,12 @@ export interface _CanvasEventRegionHovered {
   region?: string | null;
 }
 
+export interface _CellGridEventCellClicked {
+  button: MouseButton;
+  col: number;
+  row: number;
+}
+
 export interface _CellGridEventCellEditCancelled {
   col: number;
   row: number;
@@ -2287,6 +2310,12 @@ export interface _CellGridEventCellEditStarted {
   row: number;
 }
 
+export interface _CellGridEventCellToggled {
+  checked: boolean;
+  col: number;
+  row: number;
+}
+
 export interface _CellGridEventCellsRequested {
   col_start: number;
   cols: number;
@@ -2305,6 +2334,12 @@ export interface _CellGridEventNavigated {
   row_scroll: number;
   selection_anchor?: [number, number] | null;
 }
+
+export interface _CellKindCheckbox {
+  checked: boolean;
+}
+
+export type _CellKindDict = { Checkbox: _CellKindCheckbox; };
 
 export interface _ChartEventClicked {
   id: WidgetId;
@@ -3152,6 +3187,11 @@ export interface _TabBarEventTabClosed {
   index: number;
 }
 
+export interface _TabBarEventTabReordered {
+  from_index: number;
+  to_index: number;
+}
+
 export type _TabDropInstructionDict = { Reorder: _TabDropInstructionReorder; } | { MoveToPane: _TabDropInstructionMoveToPane; } | { SplitToNewPane: _TabDropInstructionSplitToNewPane; };
 
 export interface _TabDropInstructionMoveToPane {
@@ -3418,12 +3458,26 @@ export interface _TreeTableControllerWireEventChildrenRequested {
   id: string;
 }
 
+export interface _TreeTableControllerWireEventColumnResized {
+  col: number;
+  width: number;
+}
+
+export interface _TreeTableControllerWireEventContextMenuRequested {
+  id: string;
+  position: Point;
+}
+
 export interface _TreeTableControllerWireEventRowActivated {
   id: string;
 }
 
 export interface _TreeTableControllerWireEventRowSelected {
   id: string;
+}
+
+export interface _TreeTableControllerWireEventSelectionSet {
+  ids: string[];
 }
 
 export interface _TreeTableControllerWireEventSortChanged {

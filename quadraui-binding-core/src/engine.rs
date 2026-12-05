@@ -2636,12 +2636,12 @@ impl InteractionEngine {
     /// ([`crate::host::resolve_split_ratio`]'s own counterpart). Never
     /// changes `event` itself — a controlled app's own handling of the
     /// same event is unaffected. Returns [`Reaction::Redraw`] for it, and
-    /// for a tab activation or close and a tree row's expand toggle, whose
-    /// widget just changed its own state: a binding with no render
-    /// callback of its own (so `host::callback_reaction_for_render`'s
-    /// render-triggered redraw never kicks in) still needs the frame that
-    /// paints the change, even when the sink leaves the event itself
-    /// unhandled.
+    /// for a tab activation, close or drag-to-reorder and a tree row's
+    /// expand toggle, whose widget just changed its own state: a binding
+    /// with no render callback of its own (so
+    /// `host::callback_reaction_for_render`'s render-triggered redraw
+    /// never kicks in) still needs the frame that paints the change, even
+    /// when the sink leaves the event itself unhandled.
     fn persist_widget_state(&self, event: &UiEvent) -> quadraui::Reaction {
         use quadraui::Reaction;
         match event {
@@ -2655,7 +2655,9 @@ impl InteractionEngine {
             }
             UiEvent::TabBar(
                 _,
-                TabBarEvent::TabActivated { .. } | TabBarEvent::TabClosed { .. },
+                TabBarEvent::TabActivated { .. }
+                | TabBarEvent::TabClosed { .. }
+                | TabBarEvent::TabReordered { .. },
             )
             | UiEvent::Tree(_, TreeEvent::RowToggleExpand { .. }) => Reaction::Redraw,
             _ => Reaction::Continue,
@@ -3196,6 +3198,14 @@ impl InteractionEngine {
         let mut drag_started_reaction = Reaction::Continue;
         let mut drag_over_reaction = Reaction::Continue;
 
+        // The event (if any) a captured `DynWidget`'s own `MouseUp`
+        // resolved to below (e.g. a `TabBar`'s drag-to-reorder release
+        // becoming `TabBarEvent::TabReordered`) and whatever that widget
+        // asked for while handling it, merged into the final result —
+        // mirrors every other widget-dispatch call site's own reaction
+        // handling (e.g. `Self::dispatch_dyn_widget_key`'s).
+        let mut captured_release_reaction = Reaction::Continue;
+
         // A `MouseUp` always ends an armed divider/scrollbar drag, even
         // when the menu-bar/context-menu routing just below reports the
         // same event `Consumed` (e.g. a dropdown-item click, or the
@@ -3246,8 +3256,13 @@ impl InteractionEngine {
                         };
                         let outcome =
                             self.dyn_widget_dispatch(id, &widget, area, routed, backend, sink);
+                        captured_release_reaction =
+                            captured_release_reaction.merge(outcome.reaction);
                         if let Some(further) = outcome.event {
-                            let _ = sink.dispatch(&further, Some(&HitDetail::WidgetBody));
+                            let persisted = self.persist_widget_state(&further);
+                            let reaction = sink.dispatch(&further, Some(&HitDetail::WidgetBody));
+                            captured_release_reaction =
+                                captured_release_reaction.merge(persisted).merge(reaction);
                         }
                     }
                 }
@@ -3873,6 +3888,7 @@ impl InteractionEngine {
             .merge(popup_reaction)
             .merge(drag_started_reaction)
             .merge(drag_over_reaction)
+            .merge(captured_release_reaction)
     }
 }
 
@@ -9204,6 +9220,52 @@ mod tests {
                 crate::hit::PaintedHit::Widget { id, .. } if *id == WidgetId::new("content-2-btn")
             )),
             "Enter activates the focused tab and its content paints"
+        );
+    }
+
+    /// Dragging a tab past another one within a `LayoutTabs` strip's own
+    /// `TabBar` reaches `sink` as a typed
+    /// `UiEvent::TabBar(id, TabBarEvent::TabReordered { from_index, to_index })`
+    /// — the same wire shape `TabActivated`/`TabClosed` already use —
+    /// and forces a repaint even though [`RecordingSink::dispatch`] always
+    /// answers [`Reaction::Continue`], the way a binding with no render
+    /// callback of its own relies on.
+    #[test]
+    fn dragging_a_tab_in_a_layout_tabs_strip_dispatches_a_tab_reordered_event() {
+        let logic = TabsLogic {
+            tab_count: 4,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 10);
+        driver.render();
+        let bar = WidgetId::new("tabs");
+        let (x0, y0) = driver
+            .tab_center(&bar, 0)
+            .expect("tab 0 should have painted geometry");
+        let (x2, y2) = driver
+            .tab_center(&bar, 2)
+            .expect("tab 2 should have painted geometry");
+
+        let reaction = driver.drag(x0, y0, x2, y2);
+
+        assert!(
+            matches!(reaction, Reaction::Redraw),
+            "a completed reorder must repaint even when sink answers Continue: got {reaction:?}"
+        );
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::TabBar(
+                    id,
+                    TabBarEvent::TabReordered {
+                        from_index: 0,
+                        to_index: 2,
+                    }
+                ) if *id == bar
+            )),
+            "expected a TabReordered {{ from_index: 0, to_index: 2 }} wire event, got {dispatched:?}"
         );
     }
 

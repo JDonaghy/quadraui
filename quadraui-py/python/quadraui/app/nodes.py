@@ -16,6 +16,7 @@ same way it always has, at the native extension's own decode step.
 from __future__ import annotations
 
 import itertools
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import List as _List
 from typing import Tuple as _Tuple
@@ -34,9 +35,15 @@ if TYPE_CHECKING:
     # `quadraui.wire` is a stub-only module (no backing `.py`) -- see its own
     # module docstring -- so this import only runs under a type checker.
     from quadraui.wire import (
+        Accelerator,
+        BreadcrumbsOverflow,
+        Cell as CellDescriptor,
+        CellEditMode,
+        CellEditState,
         Color,
         Column as ColumnDescriptor,
         ControlWidth,
+        Crumb as CrumbDescriptor,
         DataRow as DataRowDescriptor,
         FormSpacing,
         Icon,
@@ -68,9 +75,12 @@ __all__ = [
     "Scroll",
     "Tab",
     "Tabs",
+    "Breadcrumbs",
     "Tree",
     "Table",
     "TreeTable",
+    "CellGrid",
+    "CellGridCheckbox",
     "List",
     "IconGrid",
     "StatusBar",
@@ -78,6 +88,10 @@ __all__ = [
     "Text",
     "Button",
     "Toolbar",
+    "MenuBar",
+    "Menu",
+    "MenuItem",
+    "MenuSeparator",
     "Form",
     "ToggleField",
     "TextInputField",
@@ -111,6 +125,19 @@ _DEFAULT_TREE_STYLE = {
     "chevron_collapsed": "▸",
 }
 
+# `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is open and
+# where the highlight sits -- is visible state the host owns (see
+# `quadraui::compose::AppMenu`'s own module doc); unlike every other
+# controlled/uncontrolled split in this module, there's no tree position to
+# hang that state on, since a `MenuBar` node's own `build` is a plain
+# function called fresh on every render with no link back to the `App`
+# driving it. `App._render_once` binds this to its own per-bar-id store
+# before calling `view()` (see `runtime.py`), and clears it again after, so
+# `MenuBar.build` below can read the previous frame's view back without
+# either one importing the other -- `nodes.py` never imports `runtime.py`,
+# only the reverse (see this module's own doc on the import direction).
+_menu_views_var: "ContextVar[Optional[Dict[str, Dict[str, Any]]]]" = ContextVar("_menu_views_var", default=None)
+
 
 @dataclass
 class Node:
@@ -125,6 +152,15 @@ class Node:
     needs to know the wire shape of anything but its own children slots.
     `layout` holds the `size`/`min`/`max` sibling keys this node carries as
     a `Column`/`Row` child (see `_sized`), merged into the built dict.
+
+    `extra_callbacks`, when set, is called with the resolved node id and
+    returns further id -> {event_name: callable} registrations besides the
+    node's own (`callbacks`) -- for a node whose wire payload embeds other
+    addressable ids of its own that aren't separate tree children, so
+    `_walk` never sees them as `Node`s to resolve on its own (`MenuBar`'s
+    per-item `on_activate`, keyed by each menu item's own id rather than
+    the bar's). Takes the resolved id so an item with no explicit id of
+    its own can still derive a stable one from it.
     """
 
     kind: str
@@ -133,6 +169,7 @@ class Node:
     children: Dict[str, Renderable]
     build: Callable[[str, Dict[str, Any]], Dict[str, Any]]
     layout: Dict[str, Any] = field(default_factory=dict)
+    extra_callbacks: Optional[Callable[[str], Dict[str, Dict[str, Callable[..., None]]]]] = None
 
 
 # How much of its parent `Column`/`Row` a child takes along the stack's main
@@ -370,6 +407,7 @@ def Tabs(
     compact: Optional[bool] = None,
     on_close: Optional[Callable[[int], None]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
+    on_reorder: Optional[Callable[[int, int], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -380,7 +418,11 @@ def Tabs(
     the rarer case an app wants to react to the switch itself (logging,
     say), not to pin the index back into this node; see `Node` callbacks
     for how it is looked up. `on_close` fires on the tab's own `TabClosed`;
-    this node never removes the tab itself -- the caller still owns `tabs`."""
+    this node never removes the tab itself -- the caller still owns `tabs`.
+    `on_reorder(from_index, to_index)` fires once a tab drag completes
+    (`TabReordered`); like `on_activate`/`on_close`, the widget's own strip
+    already reflects the drag by the time this fires -- the caller still owns
+    `tabs` and reorders its own list to keep the next render in sync."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wired_tabs = []
@@ -408,7 +450,7 @@ def Tabs(
             payload["compact"] = compact
         return {"tabs": payload}
 
-    callbacks = _callbacks(on_close=on_close, on_activate=on_activate)
+    callbacks = _callbacks(on_close=on_close, on_activate=on_activate, on_reorder=on_reorder)
     children = {"tabs": [spec.content for spec in tabs]}
     return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
 
@@ -1092,6 +1134,219 @@ def TreeTable(
     return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
 
 
+# --- cell grid / editor ------------------------------------------------------
+
+#: One `CellGrid` cell: a wire `Cell` dict, or a bare string for an unstyled one.
+CellGridCell = Union["CellDescriptor", str]
+
+#: An absolute `(row, col)` sheet position.
+CellPos = _Tuple[int, int]
+
+#: One column's width in `CellGrid`'s `col_widths` option: a number of
+#: character-widths (portable: the same size on every backend), `"Nfr"` for a
+#: proportional fill share of whatever width is left over once every other
+#: column is accounted for (a `"1fr"`/`"1fr"` pair splits the remainder
+#: evenly, like a CSS Grid track), or `"auto"` to fall back to `col_width`
+#: for that one column.
+CellGridColumnWidth = Union[int, float, str]
+
+
+def _cell_grid_column_width_wire(width: CellGridColumnWidth) -> Optional[Dict[str, Any]]:
+    if isinstance(width, str):
+        if width == "auto":
+            return None
+        if width.endswith("fr"):
+            return {"Fr": float(width[:-2])}
+        raise ValueError(f'col_widths value must be a number, "Nfr" or "auto", not {width!r}')
+    return {"Fixed": float(width)}
+
+
+def CellGridCheckbox(checked: bool = False) -> CellGridCell:
+    """A `CellGrid` checkbox cell (`CellKind.Checkbox`) at `checked` -- a
+    real checkbox on a pixel backend, `[x]`/`[ ]` on TUI. A click or
+    Space flips it and fires `CellGrid`'s `on_toggle(row, col, checked)`
+    instead of starting an edit, even with `edit_on_click` set. Named
+    `CellGridCheckbox` rather than `Checkbox` to avoid colliding with the
+    standalone `Checkbox` node -- this is a cell value, not a widget."""
+    return {"text": "", "kind": {"Checkbox": {"checked": checked}}}
+
+
+def CellGrid(
+    cells: list[list[CellGridCell]],
+    *,
+    id: Optional[str] = None,
+    row_count: Optional[int] = None,
+    col_count: Optional[int] = None,
+    row_height: float = 1,
+    col_width: float = 12,
+    col_widths: Optional[Dict[int, CellGridColumnWidth]] = None,
+    row_heights: Optional[Dict[int, float]] = None,
+    col_labels: Optional[Dict[int, str]] = None,
+    row_labels: Optional[Dict[int, str]] = None,
+    show_col_headers: Optional[bool] = None,
+    show_row_headers: Optional[bool] = None,
+    show_scrollbar: Optional[bool] = None,
+    column_separators: Optional[bool] = None,
+    striped: Optional[bool] = None,
+    frozen_rows: Optional[int] = None,
+    frozen_cols: Optional[int] = None,
+    loaded_row_start: Optional[int] = None,
+    loaded_col_start: Optional[int] = None,
+    cursor: Optional[CellPos] = None,
+    selection_anchor: Optional[CellPos] = None,
+    row_scroll: Optional[int] = None,
+    col_scroll: Optional[int] = None,
+    editing: Optional["CellEditState"] = None,
+    edit_mode: Optional["CellEditMode"] = None,
+    edit_on_click: Optional[bool] = None,
+    has_focus: Optional[bool] = None,
+    on_navigate: Optional[Callable[[CellPos, Optional[CellPos], int, int], None]] = None,
+    on_cursor_move: Optional[Callable[[int, int], None]] = None,
+    on_cells_requested: Optional[Callable[[int, int, int, int], None]] = None,
+    on_edit_request: Optional[Callable[[int, int], None]] = None,
+    on_edit_start: Optional[Callable[[int, int, "CellEditState"], None]] = None,
+    on_edit_change: Optional[Callable[[int, int, "CellEditState"], None]] = None,
+    on_edit_commit: Optional[Callable[[int, int, str], None]] = None,
+    on_edit_cancel: Optional[Callable[[int, int], None]] = None,
+    on_toggle: Optional[Callable[[int, int, bool], None]] = None,
+    on_cell_click: Optional[Callable[[int, int, str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `CellGrid` spreadsheet. Navigation and inline editing run inside the
+    widget itself; this builder only reports what they did. The grid's
+    cursor, selection, scroll and in-progress edit are app state, sent back
+    on every render through `cursor`/`selection_anchor`/`row_scroll`/
+    `col_scroll`/`editing` -- keep whatever the callbacks below last
+    reported, or the next render puts the grid back where it was.
+
+    `row_height`/`col_width` are **portable units**, the same convention
+    every other quadraui layout node sizes in: `1` is exactly one text line
+    on every backend, so the defaults paint one line per row and a sensible
+    multiple of it per column on TUI and a pixel backend alike. `row_heights`
+    (plural, per-row overrides) and `col_widths` (plural, per-column
+    overrides) are portable too: a row with no `row_heights` entry falls
+    back to `row_height`, and `col_widths` takes a portable fixed width,
+    `"Nfr"` for a proportional fill share, or `"auto"` -- see
+    `CellGridColumnWidth`.
+
+    `edit_on_click=True` makes a single click on an editable cell start its
+    inline edit there (the caret placed at the clicked position) instead of
+    only navigating -- Bruno's/VS Code's form-table convention. A
+    double-click always starts an edit at the clicked position regardless
+    of this flag, the same as a real spreadsheet. A `CellGridCheckbox` cell
+    always toggles on click instead, whatever `edit_on_click` is set to.
+
+    `on_navigate(cursor, selection_anchor, row_scroll, col_scroll)` fires on
+    `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
+    key); `on_edit_start(row, col, edit)` on `CellEditStarted` (typing a
+    character, F2, Enter, a click with `edit_on_click` set, or a
+    double-click); `on_edit_change(row, col, edit)` on `CellEditChanged`
+    (each keystroke of the edit); `on_edit_commit(row, col, text)` on
+    `CellEditCommitted` (Enter, Tab or an arrow while editing);
+    `on_edit_cancel(row, col)` on `CellEditCancelled` (Escape).
+    `on_cells_requested(row_start, col_start, rows, cols)` fires on
+    `CellsRequested` when `cells` holds only a window of the sheet and a
+    move brings unloaded cells into view; answer it by rendering that block
+    with `loaded_row_start`/`loaded_col_start`. `on_cursor_move` and
+    `on_edit_request` answer `CursorMoved` and `CellEditRequested`.
+    `on_toggle(row, col, checked)` fires on `CellToggled` -- a click or
+    Space on a `CellGridCheckbox` cell. `on_cell_click(row, col, button)`
+    fires on `CellClicked`, alongside whichever of the above the same
+    press already fires -- a hook for a per-row action (e.g. a delete
+    icon in its own column) without a dedicated button widget.
+    """
+    wire_cells = [[{"text": c} if isinstance(c, str) else c for c in row] for row in cells]
+    # Not `max(len(row) for row in wire_cells)`: this function's own `max`
+    # keyword argument (the layout-slot clamp every node builder takes)
+    # shadows the builtin throughout this closure.
+    widest_row = 0
+    for row in wire_cells:
+        if len(row) > widest_row:
+            widest_row = len(row)
+
+    col_sizes: Optional[Dict[str, Any]] = None
+    if col_widths is not None:
+        col_sizes = {
+            str(col): wire
+            for col, width in col_widths.items()
+            if (wire := _cell_grid_column_width_wire(width)) is not None
+        }
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "cells": wire_cells,
+            "row_count": row_count if row_count is not None else len(wire_cells),
+            "col_count": col_count if col_count is not None else widest_row,
+            # Portable units: `row_height`/`col_width` resolve to one text
+            # line and `col_width` character-widths on every backend,
+            # instead of the one-pixel rows/columns a literal
+            # `default_row_height`/`default_col_width` would paint on a
+            # pixel backend.
+            "row_height": row_height,
+            "col_width": col_width,
+        }
+        if col_sizes:
+            payload["col_sizes"] = col_sizes
+        if row_heights is not None:
+            payload["row_sizes"] = {str(k): v for k, v in row_heights.items()}
+        if col_labels is not None:
+            payload["col_labels"] = {str(k): v for k, v in col_labels.items()}
+        if row_labels is not None:
+            payload["row_labels"] = {str(k): v for k, v in row_labels.items()}
+        if show_col_headers is not None:
+            payload["show_col_headers"] = show_col_headers
+        if show_row_headers is not None:
+            payload["show_row_headers"] = show_row_headers
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
+        if column_separators is not None:
+            payload["column_separators"] = column_separators
+        if striped is not None:
+            payload["striped"] = striped
+        if frozen_rows is not None:
+            payload["frozen_rows"] = frozen_rows
+        if frozen_cols is not None:
+            payload["frozen_cols"] = frozen_cols
+        if loaded_row_start is not None:
+            payload["loaded_row_start"] = loaded_row_start
+        if loaded_col_start is not None:
+            payload["loaded_col_start"] = loaded_col_start
+        if cursor is not None:
+            payload["cursor"] = cursor
+        if selection_anchor is not None:
+            payload["selection_anchor"] = selection_anchor
+        if row_scroll is not None:
+            payload["row_scroll"] = row_scroll
+        if col_scroll is not None:
+            payload["col_scroll"] = col_scroll
+        if editing is not None:
+            payload["editing"] = editing
+        if edit_mode is not None:
+            payload["edit_mode"] = edit_mode
+        if edit_on_click is not None:
+            payload["edit_on_click"] = edit_on_click
+        if has_focus is not None:
+            payload["has_focus"] = has_focus
+        return {"id": node_id, "cell_grid": payload}
+
+    callbacks = _callbacks(
+        on_navigate=on_navigate,
+        on_cursor_move=on_cursor_move,
+        on_cells_requested=on_cells_requested,
+        on_edit_request=on_edit_request,
+        on_edit_start=on_edit_start,
+        on_edit_change=on_edit_change,
+        on_edit_commit=on_edit_commit,
+        on_edit_cancel=on_edit_cancel,
+        on_toggle=on_toggle,
+        on_cell_click=on_cell_click,
+    )
+    return _sized(Node("cell_grid", id, callbacks, {}, build), size, min, max)
+
+
 def List(
     items: list["ListItemDescriptor"],
     *,
@@ -1328,6 +1583,270 @@ def Toolbar(buttons: list["ToolbarButtonDescriptor"], *, id: Optional[str] = Non
     return {"id": resolved_id, "buttons": buttons}
 
 
+def Breadcrumbs(
+    crumbs: Sequence["CrumbDescriptor"],
+    *,
+    id: Optional[str] = None,
+    overflow: Optional["BreadcrumbsOverflow"] = None,
+    separator: Optional[str] = None,
+    has_focus: Optional[bool] = None,
+    focused_index: Optional[int] = None,
+    on_click: Optional[Callable[[int], None]] = None,
+    on_edit_request: Optional[Callable[[], None]] = None,
+    on_crumb_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Breadcrumbs` path bar -- a file manager's address/path bar.
+    `crumbs` is a plain list of `Crumb` `TypedDict`s (`{"text": ...}`,
+    optionally `"icon"`), per this module's own doc on not re-validating a
+    shape your type checker already knows.
+
+    `on_click(index)` fires on `CrumbClicked` -- a crumb was clicked (or
+    activated via Enter/Space while it holds keyboard focus).
+    `on_edit_request()` fires when a click lands on the bar's own empty
+    trailing space (past the last crumb), the host's cue to swap in a
+    text field for "Go to Folder". `on_crumb_menu(index, position)` fires
+    on a right-click landing on a crumb (`CrumbMenuRequested`), for an
+    Explorer-style sibling menu opened at `position`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "crumbs": list(crumbs)}
+        if overflow is not None:
+            payload["overflow"] = overflow
+        if separator is not None:
+            payload["separator"] = separator
+        if has_focus is not None:
+            payload["has_focus"] = has_focus
+        if focused_index is not None:
+            payload["focused_index"] = focused_index
+        return {"id": node_id, "breadcrumbs": payload}
+
+    callbacks = _callbacks(on_click=on_click, on_edit_request=on_edit_request, on_crumb_menu=on_crumb_menu)
+    return _sized(Node("breadcrumbs", id, callbacks, {}, build), size, min, max)
+
+
+# --- application menu bar ------------------------------------------------
+
+
+_menu_auto_ids = itertools.count()
+_menu_item_auto_ids = itertools.count()
+_accelerator_auto_ids = itertools.count()
+
+
+def _key_equivalent_wire(value: Any, owner_id: Optional[str]) -> Any:
+    """`key_equivalent=` -> the wire `Accelerator` a rasteriser renders as
+    the item's right-aligned shortcut hint (`render_accelerator`, `⌘S` on
+    macOS, `Ctrl+S` elsewhere). A plain string (vim-style `<C-S-t>` or
+    plus-style `"Ctrl+Shift+T"`, either parses -- see
+    `quadraui::accelerator::KeyBinding::Literal`'s own doc) is the common
+    case; an already-built `Accelerator` `TypedDict` passes through
+    unchanged, per this module's own doc on not re-validating a shape your
+    type checker already knows.
+
+    This `Accelerator` is only a rendering hint on the item -- it is not
+    separately registered for global dispatch (`PlatformServices::
+    register_global_shortcut`/`UiEvent::Accelerator`); an app wanting the
+    same key to also work outside an open menu registers it as its own
+    accelerator elsewhere."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        accel_id = f"{owner_id}:key_equivalent" if owner_id is not None else f"auto:accel:{next(_accelerator_auto_ids)}"
+        return {"id": accel_id, "binding": {"Literal": value}, "scope": "Global", "label": None}
+    raise TypeError(f"key_equivalent must be a str or a raw wire Accelerator dict, not {value!r}")
+
+
+@dataclass
+class _MenuItemSpec:
+    """One `MenuItem(...)`/`MenuSeparator()` result: a `ContextMenuItem`
+    awaiting its wire shape, nested under a `Menu(...)`'s own `items` or
+    another `_MenuItemSpec`'s own `submenu`. Not a `Node` -- a menu's
+    items aren't separate layout-tree children, they're embedded in the
+    one `menu_bar` leaf `MenuBar` itself builds; see `MenuBar`'s own doc
+    for how an item's `id` still reaches `on_activate` without being one."""
+
+    label: Any
+    id: Optional[str] = None
+    key_equivalent: Optional[Any] = None
+    enabled: Optional[bool] = None
+    checked: Optional[bool] = None
+    icon: Optional[Any] = None
+    detail: Any = None
+    submenu: Optional[Sequence["_MenuItemSpec"]] = None
+
+    def wire(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"label": _as_styled_text(self.label)}
+        if self.id is not None:
+            payload["id"] = self.id
+        if self.key_equivalent is not None:
+            payload["key_equivalent"] = _key_equivalent_wire(self.key_equivalent, self.id)
+        if self.enabled is False:
+            payload["disabled"] = True
+        if self.checked is not None:
+            payload["checked"] = self.checked
+        if self.icon is not None:
+            payload["icon"] = self.icon
+        if self.detail is not None:
+            payload["detail"] = _as_styled_text(self.detail)
+        if self.submenu is not None:
+            payload["submenu"] = [item.wire() for item in self.submenu]
+        return payload
+
+
+def MenuItem(
+    label: Any,
+    *,
+    id: Optional[str] = None,
+    key_equivalent: Optional[Union[str, "Accelerator"]] = None,
+    enabled: Optional[bool] = None,
+    checked: Optional[bool] = None,
+    icon: Optional["Icon"] = None,
+    detail: Any = None,
+    submenu: Optional[Sequence["_MenuItemSpec"]] = None,
+) -> "_MenuItemSpec":
+    """One action (or submenu parent) in a `Menu(...)`'s own `items`, or
+    nested under another `MenuItem`'s own `submenu` -- a `ContextMenuItem`
+    on the wire. `id` defaults to a call-order auto-id (there is no tree
+    position to derive one from, the same `Toolbar`'s own doc explains);
+    give an explicit one to have `MenuBar`'s `on_activate` name it
+    meaningfully, or if this item is itself a `submenu` parent with no
+    action of its own, which never activates.
+
+    `key_equivalent` is the item's keyboard shortcut, rendered right-
+    aligned (see `_key_equivalent_wire`'s own doc); `enabled=False` dims
+    the row and makes a click emit nothing; `checked` (`True`/`False`,
+    `None` for "no checkmark state at all") paints a leading `✓` or
+    reserves its column; `submenu` nests another cascade under this item
+    instead of making it an action -- an item with a `submenu` ignores a
+    click/`Enter` as an activation and opens the nested list instead, the
+    same way a `Menu`'s own top-level item does."""
+    resolved_id = id if id is not None else f"auto:menu_item:{next(_menu_item_auto_ids)}"
+    return _MenuItemSpec(
+        label=label,
+        id=resolved_id,
+        key_equivalent=key_equivalent,
+        enabled=enabled,
+        checked=checked,
+        icon=icon,
+        detail=detail,
+        submenu=submenu,
+    )
+
+
+def MenuSeparator() -> "_MenuItemSpec":
+    """A non-interactive divider row in a `Menu`'s own `items`/a
+    `MenuItem`'s own `submenu` -- a `ContextMenuItem` with `id=None`."""
+    return _MenuItemSpec(label="", id=None)
+
+
+@dataclass
+class _MenuSpec:
+    """One `Menu(...)` result: a `MenuDef` awaiting its wire shape, held in
+    a `MenuBar(...)`'s own `menus`. Not a `Node` for the same reason
+    `_MenuItemSpec` isn't -- see its own doc."""
+
+    label: str
+    items: Sequence[_MenuItemSpec]
+    id: str
+    enabled: Optional[bool] = None
+
+    def wire(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": self.id, "label": self.label, "submenu": [item.wire() for item in self.items]}
+        if self.enabled is False:
+            payload["disabled"] = True
+        return payload
+
+
+def Menu(
+    label: str,
+    items: Sequence["_MenuItemSpec"],
+    *,
+    id: Optional[str] = None,
+    enabled: Optional[bool] = None,
+) -> "_MenuSpec":
+    """One top-level menu (`"&File"`, `"&Edit"`, ...) in a `MenuBar(...)`'s
+    own `menus`, with `items` (built with `MenuItem`/`MenuSeparator`) as
+    its dropdown. `&` in `label` marks the Alt-activation character, the
+    same convention `MenuDef.label`'s own doc documents. `id` defaults to
+    a call-order auto-id, the same fallback `MenuItem`'s own doc explains
+    (there is no tree position to derive one from); `enabled=False` dims
+    the bar item and it does not open."""
+    resolved_id = id if id is not None else f"auto:menu:{next(_menu_auto_ids)}"
+    return _MenuSpec(label=label, items=list(items), id=resolved_id, enabled=enabled)
+
+
+def _menu_item_ids(items: Sequence["_MenuItemSpec"], out: _List[str]) -> None:
+    for item in items:
+        if item.id is not None:
+            out.append(item.id)
+        if item.submenu:
+            _menu_item_ids(item.submenu, out)
+
+
+def MenuBar(
+    menus: Sequence["_MenuSpec"],
+    *,
+    id: Optional[str] = None,
+    on_activate: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = "content",
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """An application menu bar -- a `menu_bar` leaf (`quadraui::compose::
+    AppMenu`), built from `Menu(...)`/`MenuItem(...)`/`MenuSeparator()`
+    instead of a raw wire dict. Installs through the native menu bar on a
+    backend that has one (macOS `NSMenu`; `Backend::install_menu_bar`) and
+    paints its own dropdown cascade in-window otherwise (TUI; `Alt+<the
+    `&`-marked letter>`/`F10`/a click opens it, arrow keys and `Enter`
+    navigate it, `Escape`/an outside press closes it) -- which one a given
+    frame gets is the host's own call (`Backend::effective_menu_style`),
+    transparent to this node.
+
+    `on_activate(item_id)` fires once an item with no `submenu` of its own
+    is picked -- a click, or `Enter` on the keyboard-highlighted row --
+    for both presentations: `UiEvent::MenuActivated` is the one event a
+    native install and this leaf's own in-window dropdown both report
+    (`quadraui::compose::AppMenuEvent::into_ui_event`'s own doc), so one
+    callback covers both without this layer needing to know which
+    presentation painted this frame.
+
+    Which menu is open and where the highlight sits inside it
+    (`AppMenuEvent::Changed`) is visible state `quadraui::compose::AppMenu`
+    documents as host-owned -- unlike every other node in this module,
+    there's no tree position to hang that echo on, so `App` keeps it
+    itself, per bar id, and this node reads last frame's value back
+    through `runtime.py`'s own context binding (see `_menu_views_var`'s
+    doc); nothing in `view()` needs to track or apply it by hand. An app
+    rendering this same `menus` tree through a raw `QuiApp` (not `App`)
+    instead gets the lower-level contract `quadraui-py`'s own test suite
+    documents: it must echo `AppMenuEvent::Changed` itself.
+
+    `size` defaults to `"content"` (one row), the same default `Text`
+    carries, so placing this as a `Column`/`Row` child doesn't claim an
+    equal share of the stack by default; pass `size=None` for that
+    instead."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        views = _menu_views_var.get()
+        view: Dict[str, Any] = {}
+        if views is not None:
+            view = views.setdefault(node_id, {})
+        payload: Dict[str, Any] = {"id": node_id, "items": [menu.wire() for menu in menus], **view}
+        return {"id": node_id, "menu_bar": payload}
+
+    def extra_callbacks(_node_id: str) -> Dict[str, Dict[str, Callable[..., None]]]:
+        if on_activate is None:
+            return {}
+        item_ids: _List[str] = []
+        for menu in menus:
+            _menu_item_ids(menu.items, item_ids)
+        return {item_id: {"on_activate": on_activate} for item_id in item_ids}
+
+    return _sized(Node("menu_bar", id, {}, {}, build, extra_callbacks=extra_callbacks), size, min, max)
+
+
 # --- standalone leaves that double as single-`Form`-field widgets --------
 #
 # Each of these is the layout-tree lift of the matching `Field*` builder
@@ -1436,6 +1955,78 @@ def Select(
 
     callbacks = _callbacks(on_change=on_change)
     return _sized(Node("select", id, callbacks, {}, build), size, min, max)
+
+
+def ComboBox(
+    choices: list[str],
+    text: str,
+    *,
+    id: Optional[str] = None,
+    committed: Optional[str] = None,
+    open: Optional[bool] = None,
+    highlighted: Optional[int] = None,
+    disabled: Optional[bool] = None,
+    focused: Optional[bool] = None,
+    on_text_change: Optional[Callable[[str], None]] = None,
+    on_highlight_change: Optional[Callable[[int], None]] = None,
+    on_commit: Optional[Callable[[str], None]] = None,
+    on_cancel: Optional[Callable[[], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `ComboBox` leaf: a free-text field backed by a fixed `choices`
+    list, with a type-ahead filtered dropdown anchored under it (the same
+    floating popup `DropdownField`/`Select` use) -- a searchable picker,
+    unlike those two closed-choice dropdowns.
+
+    Controlled, not widget-owned: unlike `DropdownField`/`Select`, the box
+    never latches its own `open`/`highlighted`/`focused` -- those are
+    plain keyword arguments it only reads, and every callback below exists
+    to be applied back onto them on the next render:
+
+    - `on_text_change(text)` fires per keystroke in the live edit buffer,
+      and also the field's own click-to-open affordance (the callback
+      receives the unchanged `text`). Apply contract: pass the given
+      value back as `text`, and pass `open=True`.
+    - `on_highlight_change(index)` fires on Up/Down moving the dropdown
+      cursor while open (`FormEvent::ComboBoxHighlightChanged`). Apply
+      contract: pass the given index back as `highlighted`. Omit this and
+      the arrow keys do nothing, since the widget never moves its own
+      `highlighted`.
+    - `on_commit(value)` fires on Enter or a row pick
+      (`FormEvent::ComboBoxCommitted`). Apply contract: pass the given
+      value back as both `committed` and `text`, and pass `open=False`.
+    - `on_cancel()` fires on Escape or an outside click while editing
+      (`FormEvent::ComboBoxCancelled`). Apply contract: pass `committed`
+      back as `text`, and pass `open=False`.
+
+    Skip the round-trip (e.g. `ComboBox(choices, "", on_commit=...)` with
+    nothing else wired) and the field opens on a click but never shows a
+    row, because nothing ever sets `open`/`text`; Up/Down does nothing,
+    because nothing ever sets `highlighted` or `focused`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "options": list(choices), "text": text}
+        if committed is not None:
+            payload["committed"] = committed
+        if open is not None:
+            payload["open"] = open
+        if highlighted is not None:
+            payload["highlighted"] = highlighted
+        if disabled is not None:
+            payload["disabled"] = disabled
+        if focused is not None:
+            payload["focused"] = focused
+        return {"id": node_id, "combo_box": payload}
+
+    callbacks = _callbacks(
+        on_text_change=on_text_change,
+        on_highlight_change=on_highlight_change,
+        on_commit=on_commit,
+        on_cancel=on_cancel,
+    )
+    return _sized(Node("combo_box", id, callbacks, {}, build), size, min, max)
 
 
 def Password(

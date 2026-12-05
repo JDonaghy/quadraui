@@ -18,15 +18,16 @@
 //! like the bindings' `Column`/`Row`), clamped by an optional `min`/`max`.
 //! `fixed`, `min`, `max` and the container spacing (`gap`, `padding`) are
 //! surface-native pixels, the same values the bindings' wire format takes:
-//! a pixel backend uses them as they are, and TUI rounds them up to whole
-//! cells against a nominal 8×16 cell (see [`crate::Spacing`]).
+//! a pixel backend uses them as they are, and TUI rounds them to the
+//! *nearest* whole cell against a nominal 8×16 cell (see
+//! [`crate::Spacing`]).
 
 use std::any::Any;
 
 use crate::event::{Rect, UiEvent};
 use crate::layout::stack::{
-    quantise_horizontal, quantise_vertical, stack_rects, Align, EdgeInsets, Justify, Spacing,
-    StackChild, StackStyle,
+    quantise_spacing_horizontal, quantise_spacing_vertical, stack_rects, Align, EdgeInsets,
+    Justify, Spacing, StackChild, StackStyle,
 };
 use crate::layout::NaturalSize;
 use crate::primitive::{DynWidget, LayoutCtx, Size};
@@ -613,9 +614,9 @@ impl<M> Node<M> {
                 spacing,
             } => {
                 let gap = if *horizontal {
-                    quantise_horizontal(style.gap, m.char_width)
+                    quantise_spacing_horizontal(style.gap, m.char_width)
                 } else {
-                    quantise_vertical(style.gap, m.line_height)
+                    quantise_spacing_vertical(style.gap, m.line_height)
                 };
                 let content = NaturalSize::stacked(
                     children.iter().map(|child| child.natural(ctx, m, avail)),

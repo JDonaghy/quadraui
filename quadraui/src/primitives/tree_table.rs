@@ -579,6 +579,19 @@ pub enum TreeTableModelEvent {
     /// cell text. An app that orders rows itself sends them in its own
     /// order with `sort_override` set.
     SortChanged { col: usize, ascending: bool },
+    /// The user asked for `id`'s context menu (right-click); `position` is
+    /// where, in the coordinates the table was laid out in.
+    ContextMenuRequested {
+        id: String,
+        position: crate::event::Point,
+    },
+    /// User dragged a column divider to resize.
+    ColumnResized { col: usize, width: f32 },
+    /// The full multi-selection changed (`selection_mode: Multi`): a
+    /// Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A
+    /// or Ctrl+Space/Insert grew or shrank the set. `ids` are the
+    /// complete, de-duplicated node ids now selected.
+    SelectionSet { ids: Vec<String> },
 }
 
 impl crate::interactive::WidgetAction for TreeTableModelEvent {

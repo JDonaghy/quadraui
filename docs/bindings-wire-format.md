@@ -488,10 +488,12 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`CardBadge`](#wire-cardbadge)
 - [`Cell`](#wire-cell)
 - [`CellAlign`](#wire-cellalign)
+- [`CellColumnWidth`](#wire-cellcolumnwidth)
 - [`CellEditMode`](#wire-celleditmode)
 - [`CellEditState`](#wire-celleditstate)
 - [`CellGrid`](#wire-cellgrid)
 - [`CellGridEvent`](#wire-cellgridevent)
+- [`CellKind`](#wire-cellkind)
 - [`CellOverflowValue`](#wire-celloverflowvalue)
 - [`CellStyle`](#wire-cellstyle)
 - [`Chart`](#wire-chart)
@@ -759,14 +761,18 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_CanvasEventRegionClicked`](#wire-_canvaseventregionclicked)
 - [`_CanvasEventRegionDoubleClicked`](#wire-_canvaseventregiondoubleclicked)
 - [`_CanvasEventRegionHovered`](#wire-_canvaseventregionhovered)
+- [`_CellGridEventCellClicked`](#wire-_cellgrideventcellclicked)
 - [`_CellGridEventCellEditCancelled`](#wire-_cellgrideventcelleditcancelled)
 - [`_CellGridEventCellEditChanged`](#wire-_cellgrideventcelleditchanged)
 - [`_CellGridEventCellEditCommitted`](#wire-_cellgrideventcelleditcommitted)
 - [`_CellGridEventCellEditRequested`](#wire-_cellgrideventcelleditrequested)
 - [`_CellGridEventCellEditStarted`](#wire-_cellgrideventcelleditstarted)
+- [`_CellGridEventCellToggled`](#wire-_cellgrideventcelltoggled)
 - [`_CellGridEventCellsRequested`](#wire-_cellgrideventcellsrequested)
 - [`_CellGridEventCursorMoved`](#wire-_cellgrideventcursormoved)
 - [`_CellGridEventNavigated`](#wire-_cellgrideventnavigated)
+- [`_CellKindCheckbox`](#wire-_cellkindcheckbox)
+- [`_CellKindDict`](#wire-_cellkinddict)
 - [`_ChartEventClicked`](#wire-_charteventclicked)
 - [`_ChartEventDataPointClicked`](#wire-_charteventdatapointclicked)
 - [`_ChartEventDataPointHovered`](#wire-_charteventdatapointhovered)
@@ -946,6 +952,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TabBarEventKeyPressed`](#wire-_tabbareventkeypressed)
 - [`_TabBarEventTabActivated`](#wire-_tabbareventtabactivated)
 - [`_TabBarEventTabClosed`](#wire-_tabbareventtabclosed)
+- [`_TabBarEventTabReordered`](#wire-_tabbareventtabreordered)
 - [`_TabDropInstructionDict`](#wire-_tabdropinstructiondict)
 - [`_TabDropInstructionMoveToPane`](#wire-_tabdropinstructionmovetopane)
 - [`_TabDropInstructionReorder`](#wire-_tabdropinstructionreorder)
@@ -999,8 +1006,11 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeEventSelectionChanged`](#wire-_treeeventselectionchanged)
 - [`_TreeEventSelectionSet`](#wire-_treeeventselectionset)
 - [`_TreeTableControllerWireEventChildrenRequested`](#wire-_treetablecontrollerwireeventchildrenrequested)
+- [`_TreeTableControllerWireEventColumnResized`](#wire-_treetablecontrollerwireeventcolumnresized)
+- [`_TreeTableControllerWireEventContextMenuRequested`](#wire-_treetablecontrollerwireeventcontextmenurequested)
 - [`_TreeTableControllerWireEventRowActivated`](#wire-_treetablecontrollerwireeventrowactivated)
 - [`_TreeTableControllerWireEventRowSelected`](#wire-_treetablecontrollerwireeventrowselected)
+- [`_TreeTableControllerWireEventSelectionSet`](#wire-_treetablecontrollerwireeventselectionset)
 - [`_TreeTableControllerWireEventSortChanged`](#wire-_treetablecontrollerwireeventsortchanged)
 - [`_TreeTableControllerWireEventToggleExpand`](#wire-_treetablecontrollerwireeventtoggleexpand)
 - [`_TreeTableEventChildrenRequested`](#wire-_treetableeventchildrenrequested)
@@ -1478,12 +1488,13 @@ A single inline badge on a card (e.g. one step of a host-defined workflow).
 <a id="wire-cell"></a>
 #### `Cell`
 
-One cell's already-formatted display text plus its optional style.
+One cell's already-formatted display text plus its optional style and kind.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `kind` | `CellKind` | no | What this cell behaves and paints as — see `CellKind`. |
 | `style` | `CellStyle` | no |  |
-| `text` | `string` | yes |  |
+| `text` | `string` | yes | Already-formatted display text. |
 
 <a id="wire-cellalign"></a>
 #### `CellAlign`
@@ -1491,6 +1502,18 @@ One cell's already-formatted display text plus its optional style.
 Horizontal alignment for one cell's text.
 
 Alias for `"Left" | "Center" | "Right" | "General"`.
+
+<a id="wire-cellcolumnwidth"></a>
+#### `CellColumnWidth`
+
+One column's width in `CellGrid::col_sizes` — a fixed portable size, or a proportional share of the pane's leftover width, the CSS Grid `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description table gives its last two columns `Fr(1.0)` each to split whatever width is left over evenly, the way Bruno or VS Code's own property grids stretch to the pane instead of truncating at a fixed pixel count.
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `Fixed` | `number` | Fixed width in portable units — `1.0` is one character's advance on every backend, the same convention `CellGrid::col_width` uses. |
+| `Fr` | `number` | A share of the width left over once every `CellColumnWidth::Fixed` column (plus every column with no `CellGrid::col_sizes` entry, at its own resolved default/override width) and the row-header/ scrollbar chrome are subtracted. |
 
 <a id="wire-celleditmode"></a>
 #### `CellEditMode`
@@ -1522,12 +1545,15 @@ Declarative description of a `CellGrid` widget.
 | `col_count` | `number` | yes | Total columns in the sheet — drives column-letter headers and the horizontal scrollbar's content extent. |
 | `col_labels` | `Record<string, unknown>` | no | Custom column header labels, keyed by absolute column index. |
 | `col_scroll` | `number` | no | How many columns after the frozen block are skipped before the body starts painting — the body's first visible column is `frozen_cols + col_scroll`, not `col_scroll` itself. |
-| `col_widths` | `Record<string, unknown>` | no | Per-column width overrides, keyed by absolute column index. |
+| `col_sizes` | `Record<string, unknown>` | no | Per-column width override, keyed by absolute column index, as a portable `CellColumnWidth` — a fixed size or a proportional fill share (`"1fr"`). |
+| `col_width` | `number \| null` | no | The default column width in **portable units** — `1.0` is one character's advance on every backend (`crate::primitive::LayoutCtx::char_width`). |
+| `col_widths` | `Record<string, unknown>` | no | Per-column width overrides, keyed by absolute column index, in surface-native units. |
 | `column_separators` | `boolean` | no | Paint a `theme.separator` column divider at every body/header column's right-edge cell on TUI — the same reservation `crate::tui::data_table`'s own `usable_width` makes for `DataTable`'s separator column, and the way `Self`'s own frozen-column boundary divider already does. |
 | `cursor` | `[number, number]` | no | The active cell, as an absolute `(row, col)`. |
-| `default_col_width` | `number` | yes | Column width in surface-native units for any column with no `Self::col_widths` entry. |
-| `default_row_height` | `number` | yes | Row height in surface-native units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
+| `default_col_width` | `number` | no | Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry. |
+| `default_row_height` | `number` | no | Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
 | `edit_mode` | `CellEditMode` | no | Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section. |
+| `edit_on_click` | `boolean` | no | A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only. |
 | `editing` | `CellEditState \| null` | no | Active inline edit of `Self::cursor`, if any. |
 | `frozen_cols` | `number` | no | Leading columns that never scroll, clamped to `col_count`. |
 | `frozen_rows` | `number` | no | Leading rows that never scroll, clamped to `row_count` by `Self::layout`. |
@@ -1536,9 +1562,11 @@ Declarative description of a `CellGrid` widget.
 | `loaded_col_start` | `number` | no | Absolute column the scrolled (non-frozen) portion of `Self::cells` starts at — see `Self::loaded_row_start`. |
 | `loaded_row_start` | `number` | no | Absolute row the scrolled (non-frozen) portion of `Self::cells` starts at — set by whichever caller filled `cells`, independent of `Self::row_scroll`. |
 | `row_count` | `number` | yes | Total rows in the sheet — drives row-number headers and the vertical scrollbar's content extent. |
-| `row_heights` | `Record<string, unknown>` | no | Per-row height overrides, keyed by absolute row index. |
+| `row_height` | `number \| null` | no | Row height in **portable units** — the same convention every other quadraui layout node sizes in: `1.0` is exactly one text line on every backend (one TUI cell, or `crate::primitive::LayoutCtx::line_height` pixels on a pixel backend). |
+| `row_heights` | `Record<string, unknown>` | no | Per-row height overrides, keyed by absolute row index, in surface-native units. |
 | `row_labels` | `Record<string, unknown>` | no | Custom row header labels, keyed by absolute row index. |
 | `row_scroll` | `number` | no | How many rows after the frozen block are skipped before the body starts painting — the body's first visible row is `frozen_rows + row_scroll`, not `row_scroll` itself. |
+| `row_sizes` | `Record<string, unknown>` | no | Per-row height override, keyed by absolute row index, in **portable units** — the `Self::row_height` convention applied per row rather than to the whole sheet. |
 | `selection_anchor` | `[number, number] \| null` | no | The other corner of a rectangular selection, as an absolute `(row, col)`. |
 | `show_col_headers` | `boolean` | no | Paint the column-letter header strip at all. |
 | `show_row_headers` | `boolean` | no | Paint the row-number header strip at all. |
@@ -1562,6 +1590,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `CellEditChanged` | `_CellGridEventCellEditChanged` | The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `CellGrid::editing` to. |
 | `CellEditCommitted` | `_CellGridEventCellEditCommitted` | The user confirmed the in-progress edit — Enter, Tab or an arrow key, the same commit-and-move convention a real spreadsheet follows. |
 | `CellEditCancelled` | `_CellGridEventCellEditCancelled` | The user cancelled the in-progress edit (Escape) — the cell's value is unchanged and the cursor hasn't moved; the host clears `CellGrid::editing`. |
+| `CellToggled` | `_CellGridEventCellToggled` | A click or Space flipped the `CellKind::Checkbox` cell at `(row, col)` — `checked` is its new value. |
+| `CellClicked` | `_CellGridEventCellClicked` | A mouse button clicked the cell at `(row, col)` — reported *alongside* whichever of `Self::Navigated`/`Self::CellEditStarted`/ `Self::CellToggled` the same press already reports, via `crate::interactive::EventCx::emit`, since this is never the more specific of the two `Interactive::handle` can return. |
+
+<a id="wire-cellkind"></a>
+#### `CellKind`
+
+What a `Cell` behaves and paints as — see `Cell::kind`.
+
+Alias for `"Text" | _CellKindDict`.
 
 <a id="wire-celloverflowvalue"></a>
 #### `CellOverflowValue`
@@ -4072,6 +4109,7 @@ Declarative description of a tab bar.
 | `glyphs` | `TabBarGlyphs` | no | Close / dirty glyph overrides for every tab in this bar. |
 | `icons` | `(TabIcon \| null)[]` | no | Optional per-tab leading icons, index-aligned with `Self::tabs`. |
 | `id` | `WidgetId` | yes |  |
+| `mnemonics` | `boolean` | no | When `true`, each `TabItem::label` is parsed for `MenuBarItem`'s own `&`-prefix Alt-activation convention: the `&` is stripped from the painted label and the character right after it is underlined, exactly as `crate::primitives::menu_bar::alt_char_index`/ `crate::primitives::menu_bar::display_text` resolve it for a menu bar. |
 | `right_segments` | `TabBarSegment[]` | no | Right-aligned trailing segments, drawn in order from left to right starting at `bar_width - sum(widths)`. |
 | `scroll_offset` | `number` | no | Index of the first visible tab when tabs overflow. |
 | `show_tab_close` | `boolean` | no | When `false`, per-tab close buttons (×/●) are suppressed — the measurer returns `close_width: 0.0` and rasterisers skip the glyph. |
@@ -4091,6 +4129,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ButtonClicked` | `_TabBarEventButtonClicked` | User clicked a right-side segment with a non-`None` id. |
 | `KeyPressed` | `_TabBarEventKeyPressed` | A key was pressed with the tab bar focused and the primitive didn't consume it. |
 | `FocusMoved` | `_TabBarEventFocusMoved` | Left/Right moved the keyboard-focused tab to this new index. |
+| `TabReordered` | `_TabBarEventTabReordered` | A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar. |
 
 <a id="wire-tabbarglyphs"></a>
 #### `TabBarGlyphs`
@@ -4534,11 +4573,15 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
 | `has_focus` | `boolean` | no |  |
 | `id` | `WidgetId` | yes |  |
+| `items_window` | `ItemsWindow \| null` | no | `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section. |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
 | `selected_id` | `string \| null` | no |  |
+| `selected_ids` | `string[]` | no | The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
+| `selection_mode` | `SelectionMode` | no | `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`. |
 | `show_scrollbar` | `boolean` | no |  |
 | `sort` | `[number, SortDirection] \| null` | no | The column sorted and its direction, painting the header's indicator — seeded whenever the app changes it, the same "app wins only when it moves" rule `Self::selected_id` follows; a header click still re-sorts and reports `TreeTableModelEvent::SortChanged` on top of it. |
 | `sort_override` | `boolean` | no | `nodes` already arrive in the app's own order for the current sort: a header click still toggles the sort indicator and reports `TreeTableModelEvent::SortChanged`, but the widget does not re-order the rows itself. |
+| `striped` | `boolean` | no | Tint every other body row ("zebra striping"), forwarded to the flattened `DataTable::striped`. |
 | `vim_keys` | `boolean` | no | `j`/`k` navigate alongside the arrow keys. |
 
 <a id="wire-treetablecontrollernode"></a>
@@ -4568,6 +4611,9 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ToggleExpand` | `_TreeTableControllerWireEventToggleExpand` | A branch node's expand state flipped; its children were already loaded (or this collapses). |
 | `ChildrenRequested` | `_TreeTableControllerWireEventChildrenRequested` | A lazy branch (`has_children` with no `children`) was expanded for the first time. |
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
+| `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
+| `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize. |
+| `SelectionSet` | `_TreeTableControllerWireEventSelectionSet` | The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. |
 
 <a id="wire-treetableevent"></a>
 #### `TreeTableEvent`
@@ -4845,6 +4891,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `region` | `string \| null` | no |  |
 
+<a id="wire-_cellgrideventcellclicked"></a>
+#### `_CellGridEventCellClicked`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `button` | `MouseButton` | yes |  |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
 <a id="wire-_cellgrideventcelleditcancelled"></a>
 #### `_CellGridEventCellEditCancelled`
 
@@ -4888,6 +4943,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `edit` | `CellEditState` | yes |  |
 | `row` | `number` | yes |  |
 
+<a id="wire-_cellgrideventcelltoggled"></a>
+#### `_CellGridEventCellToggled`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `checked` | `boolean` | yes |  |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
 <a id="wire-_cellgrideventcellsrequested"></a>
 #### `_CellGridEventCellsRequested`
 
@@ -4915,6 +4979,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `cursor` | `[number, number]` | yes |  |
 | `row_scroll` | `number` | yes |  |
 | `selection_anchor` | `[number, number] \| null` | no |  |
+
+<a id="wire-_cellkindcheckbox"></a>
+#### `_CellKindCheckbox`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `checked` | `boolean` | yes |  |
+
+<a id="wire-_cellkinddict"></a>
+#### `_CellKindDict`
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `Checkbox` | `_CellKindCheckbox` | A boolean toggle — Bruno's/VS Code's checkbox column. |
 
 <a id="wire-_charteventclicked"></a>
 #### `_ChartEventClicked`
@@ -6440,6 +6520,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `index` | `number` | yes |  |
 
+<a id="wire-_tabbareventtabreordered"></a>
+#### `_TabBarEventTabReordered`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `from_index` | `number` | yes |  |
+| `to_index` | `number` | yes |  |
+
 <a id="wire-_tabdropinstructiondict"></a>
 #### `_TabDropInstructionDict`
 
@@ -6886,6 +6974,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
 
+<a id="wire-_treetablecontrollerwireeventcolumnresized"></a>
+#### `_TreeTableControllerWireEventColumnResized`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `width` | `number` | yes |  |
+
+<a id="wire-_treetablecontrollerwireeventcontextmenurequested"></a>
+#### `_TreeTableControllerWireEventContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | yes |  |
+| `position` | `Point` | yes |  |
+
 <a id="wire-_treetablecontrollerwireeventrowactivated"></a>
 #### `_TreeTableControllerWireEventRowActivated`
 
@@ -6899,6 +7003,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
+
+<a id="wire-_treetablecontrollerwireeventselectionset"></a>
+#### `_TreeTableControllerWireEventSelectionSet`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `ids` | `string[]` | yes |  |
 
 <a id="wire-_treetablecontrollerwireeventsortchanged"></a>
 #### `_TreeTableControllerWireEventSortChanged`

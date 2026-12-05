@@ -1,0 +1,103 @@
+  0| //! Module doc.
+      0..15 comment "//! Module doc."
+      2..3 operator "!"
+  1| use std::collections::HashMap;
+      0..3 keyword "use"
+      4..7 module "std"
+      7..9 punctuation.delimiter "::"
+      20..22 punctuation.delimiter "::"
+      29..30 punctuation.delimiter ";"
+  2|
+  3| #[derive(Debug)]
+      0..16 attribute "#[derive(Debug)]"
+      1..2 punctuation.bracket "["
+      8..9 punctuation.bracket "("
+      14..15 punctuation.bracket ")"
+      15..16 punctuation.bracket "]"
+  4| pub struct Point<'a> {
+      0..3 keyword "pub"
+      4..10 keyword "struct"
+      11..16 type "Point"
+      16..17 operator "<"
+      18..19 lifetime "a"
+      19..20 operator ">"
+      21..22 punctuation.bracket "{"
+  5|     x: i32,
+      4..5 property "x"
+      7..10 type "i32"
+      10..11 punctuation.delimiter ","
+  6|     name: &'a str,
+      4..8 property "name"
+      10..11 operator "&"
+      12..13 lifetime "a"
+      14..17 type "str"
+      17..18 punctuation.delimiter ","
+  7| }
+      0..1 punctuation.bracket "}"
+  8|
+  9| /* block
+      0..8 comment "/* block"
+ 10|    comment */
+      0..13 comment "   comment */"
+ 11| fn main() {
+      0..2 keyword "fn"
+      3..7 function "main"
+      7..8 punctuation.bracket "("
+      8..9 punctuation.bracket ")"
+      10..11 punctuation.bracket "{"
+ 12|     let mut p = Point { x: 1, name: "héllo\n" };
+      4..7 keyword "let"
+      8..11 keyword "mut"
+      14..15 operator "="
+      16..21 type "Point"
+      22..23 punctuation.bracket "{"
+      27..28 number "1"
+      28..29 punctuation.delimiter ","
+      36..46 string "\"héllo\\n\""
+      43..45 escape "\\n"
+      47..48 punctuation.bracket "}"
+      48..49 punctuation.delimiter ";"
+ 13|     if p.x > 0 && true {
+      4..6 keyword.control "if"
+      8..9 punctuation.delimiter "."
+      9..10 property "x"
+      11..12 operator ">"
+      13..14 number "0"
+      15..17 operator "&&"
+      18..22 boolean "true"
+      23..24 punctuation.bracket "{"
+ 14|         println!("{}", p.x);
+      8..15 macro "println"
+      15..16 operator "!"
+      16..17 punctuation.bracket "("
+      17..21 string "\"{}\""
+      21..22 punctuation.delimiter ","
+      24..25 punctuation.delimiter "."
+      26..27 punctuation.bracket ")"
+      27..28 punctuation.delimiter ";"
+ 15|     }
+      4..5 punctuation.bracket "}"
+ 16|     let v: Vec<u8> = Vec::new();
+      4..7 keyword "let"
+      11..14 type "Vec"
+      14..15 operator "<"
+      15..17 type "u8"
+      17..18 operator ">"
+      19..20 operator "="
+      21..24 module "Vec"
+      24..26 punctuation.delimiter "::"
+      26..29 function.call "new"
+      29..30 punctuation.bracket "("
+      30..31 punctuation.bracket ")"
+      31..32 punctuation.delimiter ";"
+ 17|     p.x += 2.5 as i32;
+      5..6 punctuation.delimiter "."
+      6..7 property "x"
+      8..10 operator "+="
+      11..14 number "2.5"
+      15..17 keyword "as"
+      18..21 type "i32"
+      21..22 punctuation.delimiter ";"
+ 18| }
+      0..1 punctuation.bracket "}"
+ 19|

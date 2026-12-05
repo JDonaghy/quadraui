@@ -991,15 +991,18 @@ the controller translating between `NodeId` and the positional `TreePath`.
 `TreeTableModelEvent`, delivered as `UiEvent::TreeTableModel(id, event)`;
 the binding wire kind `"tree_table_controller"`). Its fields are content:
 `columns`, the whole `nodes` tree every frame (lazily loaded children
-included), `selected_id`, the `has_focus` / `show_scrollbar` / `bordered` /
-`folders_first` flags, and `sort_override` for an app that sends rows in its
-own sort order. What the user does to that tree — expansion, selection,
-scroll and the header sort — lives in `TreeTableModelState`, keyed by node
-id so it survives a re-sort or a refresh. The state holds a
-`TreeTableController`, so behaviour is the controller's. Events:
-`RowSelected { id }`, `RowActivated { id }`, `ToggleExpand { id, expand }`,
-`ChildrenRequested { id }` (answer by sending the node's `children` in the
-next frame), `SortChanged { col, ascending }`.
+included), `selected_id`, `selected_ids` / `selection_mode` for a
+Ctrl/Cmd- and Shift-aware multi-selection, the `has_focus` /
+`show_scrollbar` / `bordered` / `striped` / `folders_first` flags, and
+`sort_override` for an app that sends rows in its own sort order. What the
+user does to that tree — expansion, selection, scroll and the header sort —
+lives in `TreeTableModelState`, keyed by node id so it survives a re-sort
+or a refresh. The state holds a `TreeTableController`, so behaviour is the
+controller's. Events: `RowSelected { id }`, `RowActivated { id }`,
+`ToggleExpand { id, expand }`, `ChildrenRequested { id }` (answer by
+sending the node's `children` in the next frame), `SortChanged { col,
+ascending }`, `SelectionSet { ids }`, `ContextMenuRequested { id,
+position }`, `ColumnResized { col, width }`.
 
 ```rust,ignore
 let files = TreeTableModel {
@@ -1025,7 +1028,9 @@ if let UiEvent::TreeTableModel(_, TreeTableModelEvent::ChildrenRequested { id })
 `render(backend, rect, columns)`; `handle(&event, backend, rect, columns)`
 → `TreeTableControllerEvent` (`RowSelected { id }`, `RowActivated { id }`,
 `ToggleExpand { id, expand }`, `ChildrenRequested { id }`,
-`SortChanged { col, ascending }`, `Consumed`, `Ignored`).
+`SortChanged { col, ascending }`, `SelectionSet { ids }`,
+`ContextMenuRequested { id, position }`, `ColumnResized { col, width }`,
+`Consumed`, `Ignored`).
 
 **Smallest wiring:**
 

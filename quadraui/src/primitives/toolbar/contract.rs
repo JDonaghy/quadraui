@@ -85,6 +85,14 @@ pub struct ToolbarPrimitiveLayout {
     /// arrow's own sub-region out of a menu button's slot needs it, and
     /// the resolved layout is otherwise unit-agnostic.
     pub caret_extent: f32,
+    /// The button list `layout`'s own `item_idx`s address, when it
+    /// differs from [`Toolbar::buttons`] — a TUI cell grid narrow enough
+    /// to flatten a [`ToolbarButton::Group`] (see `cell_layout`'s
+    /// `GroupDegradeTier::Flat`) resolves against this tiered list
+    /// instead. `None` on a pixel surface, or on a cell grid wide enough
+    /// that nothing degraded, meaning `layout`'s indices already address
+    /// [`Toolbar::buttons`] directly.
+    pub(crate) effective_buttons: Option<Vec<ToolbarButton>>,
 }
 
 impl ToolbarPrimitiveLayout {
@@ -214,16 +222,19 @@ impl Primitive for Toolbar {
                 // zero-origin area so the result is already
                 // bar-relative.
                 let area = cell_area(rect);
-                return ToolbarPrimitiveLayout {
-                    area: rect,
-                    layout: super::cell_layout::tui_toolbar_layout_with_overflow(
+                let (effective, layout) =
+                    super::cell_layout::tui_toolbar_effective_layout_with_overflow(
                         self,
                         area,
                         options,
                         &self.overflow_priorities,
-                    ),
+                    );
+                return ToolbarPrimitiveLayout {
+                    area: rect,
+                    layout,
                     valign: self.valign,
                     caret_extent: MENU_BUTTON_CARET_CELLS,
+                    effective_buttons: Some(effective.buttons),
                 };
             }
         }
@@ -265,6 +276,7 @@ impl Primitive for Toolbar {
             layout,
             valign: self.valign,
             caret_extent: MENU_BUTTON_CARET_PX,
+            effective_buttons: None,
         }
     }
 
@@ -288,7 +300,7 @@ impl Primitive for Toolbar {
             // The descriptor's own `focused_index` is the one piece of
             // paint state that is not pointer-derived, and the painter
             // reads it off `self`.
-            let (hovered, pressed) = self.interaction_ids(env);
+            let (hovered, pressed) = self.interaction_ids(layout, env);
             let translated =
                 translate_toolbar_layout(layout.layout.clone(), layout.area.x, layout.area.y);
             super::native_surface_paint::paint(
@@ -331,7 +343,7 @@ impl Primitive for Toolbar {
         let theme = env.theme();
         let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
         let options = self.layout_options();
-        let (hovered, pressed) = self.interaction_ids(env);
+        let (hovered, pressed) = self.interaction_ids(layout, env);
         let (hovered, pressed) = (hovered.as_ref(), pressed.as_ref());
         if options.overflow == super::ToolbarOverflow::Clip
             && options.orientation == super::ToolbarOrientation::Horizontal
@@ -369,10 +381,13 @@ impl Primitive for Toolbar {
 /// dropdown arrow of item 3" and a binding layer can turn a hit back
 /// into a part it can name.
 ///
-/// Every index is an index into [`Toolbar::buttons`] (a `Group` child
-/// additionally carries its own index within that group's `items`),
-/// never into the resolved layout's `visible_items` — a clipped or
-/// dropped item shifts the latter but not the descriptor.
+/// Every index addresses the button list the layout that produced it
+/// was resolved against (a `Group` child additionally carries its own
+/// index within that group's `items`): [`Toolbar::buttons`] on a pixel
+/// surface, or on a cell grid wide enough that nothing degraded; a TUI
+/// cell grid narrow enough to flatten a [`ToolbarButton::Group`]
+/// addresses [`ToolbarPrimitiveLayout::effective_buttons`]'s tiered list
+/// instead — see [`Toolbar::part_id`].
 ///
 /// Round-trips through [`Self::sub_target`]/[`Self::from_sub_target`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -743,7 +758,12 @@ impl Interactive for Toolbar {
 impl Toolbar {
     /// The ids of the buttons `env` reports hovered and pressed — each
     /// [`SubTarget`] decoded through [`ToolbarSubPart::from_sub_target`]
-    /// and [`Self::part_id`].
+    /// and [`Self::part_id`], resolved against `layout`'s own button list
+    /// ([`ToolbarPrimitiveLayout::effective_buttons`] when `layout`
+    /// degraded a `Group`, [`Self::buttons`] otherwise) — the same list
+    /// [`toolbar_sub_regions`] encoded the `SubTarget`'s index from, so a
+    /// TUI bar narrow enough to flatten a `Group` still resolves to the
+    /// right button.
     #[cfg_attr(
         not(any(
             feature = "tui",
@@ -755,16 +775,24 @@ impl Toolbar {
     )]
     pub(crate) fn interaction_ids(
         &self,
+        layout: &ToolbarPrimitiveLayout,
         env: &crate::PaintEnv,
     ) -> (Option<WidgetId>, Option<WidgetId>) {
-        let id = |sub: Option<SubTarget>| self.part_id(ToolbarSubPart::from_sub_target(sub?)?);
+        let buttons = layout.effective_buttons.as_deref().unwrap_or(&self.buttons);
+        let id =
+            |sub: Option<SubTarget>| Self::part_id(buttons, ToolbarSubPart::from_sub_target(sub?)?);
         (id(env.hovered_sub(&self.id)), id(env.pressed_sub(&self.id)))
     }
 
-    /// The id the painters highlight for `part`: the button a slot or a
-    /// dropdown arrow belongs to, a `Group` child's own id, or the `»`
-    /// affordance's [`super::toolbar_overflow_widget_id`]. `None` for a
-    /// part that names no button in [`Self::buttons`].
+    /// The id the painters highlight for `part`, resolved against
+    /// `buttons`: the button a slot or a dropdown arrow belongs to, a
+    /// `Group` child's own id, or the `»` affordance's
+    /// [`super::toolbar_overflow_widget_id`]. `None` for a part that
+    /// names no button in `buttons`.
+    ///
+    /// `buttons` is whatever list `part`'s own index addresses — see
+    /// [`ToolbarSubPart`]'s doc — not necessarily [`Self::buttons`]
+    /// itself.
     #[cfg_attr(
         not(any(
             feature = "tui",
@@ -774,10 +802,10 @@ impl Toolbar {
         )),
         allow(dead_code)
     )]
-    fn part_id(&self, part: ToolbarSubPart) -> Option<WidgetId> {
+    fn part_id(buttons: &[ToolbarButton], part: ToolbarSubPart) -> Option<WidgetId> {
         match (
             part,
-            self.buttons.get(match part {
+            buttons.get(match part {
                 ToolbarSubPart::Button(i) | ToolbarSubPart::DropdownArrow(i) => i,
                 ToolbarSubPart::GroupChild { item, .. } => item,
                 ToolbarSubPart::OverflowChevron => return Some(super::toolbar_overflow_widget_id()),
@@ -1416,7 +1444,7 @@ mod tests {
                 label: None,
             },
         ]);
-        let id = |part| bar.part_id(part);
+        let id = |part| Toolbar::part_id(&bar.buttons, part);
         assert_eq!(id(ToolbarSubPart::Button(0)), Some(WidgetId::new("tb:a")));
         assert_eq!(id(ToolbarSubPart::Button(1)), None);
         assert_eq!(
@@ -1445,8 +1473,10 @@ mod tests {
         let style = crate::Style::default();
         let a = Some((bar.id, Some(ToolbarSubPart::Button(0).sub_target())));
         let more = Some((bar.id, Some(ToolbarSubPart::DropdownArrow(3).sub_target())));
+        let layout = pixel_layout_of(&bar);
         let ids = |interaction: crate::InteractionState| {
             bar.interaction_ids(
+                &layout,
                 &crate::PaintEnv::new(&theme, &style).with_interaction(&interaction),
             )
         };
@@ -1465,6 +1495,58 @@ mod tests {
         assert_eq!(
             ids(crate::InteractionState::from_targets(other, other)),
             (None, None)
+        );
+    }
+
+    /// [`Toolbar::interaction_ids`] still resolves a `Group` child's own
+    /// id once a narrow TUI cell grid flattens the group
+    /// (`GroupDegradeTier::Flat`) — the `SubTarget` a hover/press carries
+    /// addresses the flattened list `Primitive::layout` produced, not
+    /// [`Toolbar::buttons`].
+    #[cfg(feature = "tui")]
+    #[test]
+    fn interaction_ids_resolve_a_flattened_groups_child_on_a_narrow_tui_bar() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            action("tb:x", "X", true),
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:grp"),
+                items: vec![
+                    action("tb:g0", "G0", true),
+                    action("tb:g1", "G1", true),
+                    action("tb:g2", "G2", true),
+                ],
+                exclusive: false,
+                label: None,
+            },
+        ]);
+        // Full: "X" (5) + the group's own bracket (6*3 + 1 = 19) = 24,
+        // wider than this 20-cell strip; icons are absent so `IconOnly`
+        // shrinks nothing — `Flat` is the tier that actually fits
+        // (5 + 3*5 = 20).
+        let layout: ToolbarPrimitiveLayout = Primitive::layout(
+            &bar,
+            &LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, 20.0, 1.0),
+        );
+        assert_eq!(
+            layout.effective_buttons.as_ref().map(Vec::len),
+            Some(4),
+            "the group's 3 children spliced in alongside X"
+        );
+        let theme = crate::Theme::default();
+        let style = crate::Style::default();
+        // `G0` is `Toolbar::buttons[1]`'s first child, but once flattened
+        // it paints as plain top-level item 1 — the `SubTarget`
+        // `toolbar_sub_regions` encodes for it, and the one a real hover
+        // would carry back through `PaintEnv`.
+        let g0 = Some((bar.id, Some(ToolbarSubPart::Button(1).sub_target())));
+        let hovered_g0 = crate::InteractionState::from_targets(g0, None);
+        assert_eq!(
+            bar.interaction_ids(
+                &layout,
+                &crate::PaintEnv::new(&theme, &style).with_interaction(&hovered_g0),
+            ),
+            (Some(WidgetId::new("tb:g0")), None)
         );
     }
 
