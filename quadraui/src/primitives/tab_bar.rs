@@ -3916,8 +3916,10 @@ impl TabBar {
     /// activates [`Self::find_alt_target`]'s tab wherever this bar's own
     /// focus currently sits — the same "wherever focus sits" contract
     /// [`crate::primitives::menu_bar::MenuBar::handle`]'s own Alt+char
-    /// arm documents — ignored while [`Self::mnemonics`] is `false`
-    /// since `find_alt_target` then never resolves a target. Left/Right
+    /// arm documents. An Alt+char with no target (any Alt+char while
+    /// [`Self::mnemonics`] is `false`) falls through to the arms below
+    /// like any other key, so it still reaches the `KeyPressed` emit
+    /// path an app binds its own hotkeys to. Left/Right
     /// move `state.focused_index` (clamped into `0..tabs.len()`, starting
     /// from tab `0` when nothing was focused yet); Enter/Space activate
     /// the currently focused tab; every other key is reported via
@@ -3936,15 +3938,16 @@ impl TabBar {
             return Handled::Ignored;
         }
         let focused = state.focused_index.or(self.chrome.focused_index);
+        let alt_target = match key {
+            Key::Char(ch) if modifiers.alt => self.find_alt_target(*ch),
+            _ => None,
+        };
+        if let Some(index) = alt_target {
+            state.focused_index = Some(index);
+            state.activate(self, index);
+            return Handled::Event(TabBarEvent::TabActivated { index });
+        }
         match key {
-            Key::Char(ch) if modifiers.alt => match self.find_alt_target(*ch) {
-                Some(index) => {
-                    state.focused_index = Some(index);
-                    state.activate(self, index);
-                    Handled::Event(TabBarEvent::TabActivated { index })
-                }
-                None => Handled::Ignored,
-            },
             Key::Named(NamedKey::Left) => {
                 let cur = focused.unwrap_or(0);
                 let next = cur.saturating_sub(1);
@@ -4953,6 +4956,47 @@ mod interactive_tests {
         });
         let outcome = b.handle(&mut state, &alt_o, &layout, &mut cx);
         assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "o".to_string(),
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            }
+            .into_ui_event(b.id)]
+        );
+    }
+
+    #[test]
+    fn alt_char_matching_no_tab_still_emits_key_pressed() {
+        let mut b = bar(&["&Overview"], 0);
+        b.mnemonics = true;
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let alt_x = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('x'),
+            modifiers: alt,
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_x, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "x".to_string(),
+                modifiers: alt,
+            }
+            .into_ui_event(b.id)]
+        );
     }
 
     #[test]
