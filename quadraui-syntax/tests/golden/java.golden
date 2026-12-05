@@ -1,0 +1,77 @@
+  0| package demo;
+      0..7 keyword "package"
+      12..13 punctuation.delimiter ";"
+  1| // comment
+      0..10 comment "// comment"
+  2| import java.util.List;
+      0..6 keyword "import"
+      11..12 punctuation.delimiter "."
+      16..17 punctuation.delimiter "."
+      21..22 punctuation.delimiter ";"
+  3|
+  4| public class Greeter {
+      0..6 keyword "public"
+      7..12 keyword "class"
+      13..20 type "Greeter"
+      21..22 punctuation.bracket "{"
+  5|     private int count = 0;
+      4..11 keyword "private"
+      22..23 operator "="
+      24..25 number "0"
+      25..26 punctuation.delimiter ";"
+  6|
+  7|     @Override
+      5..13 attribute "Override"
+  8|     public String toString() {
+      4..10 keyword "public"
+      11..17 type "String"
+      18..26 function "toString"
+      26..27 punctuation.bracket "("
+      27..28 punctuation.bracket ")"
+      29..30 punctuation.bracket "{"
+  9|         /* block */
+      8..19 comment "/* block */"
+ 10|         if (count > 0 && true) {
+      8..10 keyword.control "if"
+      11..12 punctuation.bracket "("
+      18..19 operator ">"
+      20..21 number "0"
+      22..24 operator "&&"
+      25..29 boolean "true"
+      29..30 punctuation.bracket ")"
+      31..32 punctuation.bracket "{"
+ 11|             return String.valueOf(this.count) + "s\n" + 'c' + 1.5 + null;
+      12..18 keyword.control "return"
+      25..26 punctuation.delimiter "."
+      26..33 method.call "valueOf"
+      33..34 punctuation.bracket "("
+      38..39 punctuation.delimiter "."
+      39..44 property "count"
+      44..45 punctuation.bracket ")"
+      46..47 operator "+"
+      48..53 string "\"s\\n\""
+      54..55 operator "+"
+      56..59 string "'c'"
+      60..61 operator "+"
+      62..65 number "1.5"
+      66..67 operator "+"
+      68..72 constant "null"
+      72..73 punctuation.delimiter ";"
+ 12|         }
+      8..9 punctuation.bracket "}"
+ 13|         return List.of().toString();
+      8..14 keyword.control "return"
+      19..20 punctuation.delimiter "."
+      20..22 method.call "of"
+      22..23 punctuation.bracket "("
+      23..24 punctuation.bracket ")"
+      24..25 punctuation.delimiter "."
+      25..33 method.call "toString"
+      33..34 punctuation.bracket "("
+      34..35 punctuation.bracket ")"
+      35..36 punctuation.delimiter ";"
+ 14|     }
+      4..5 punctuation.bracket "}"
+ 15| }
+      0..1 punctuation.bracket "}"
+ 16|

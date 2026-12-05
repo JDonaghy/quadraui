@@ -1,0 +1,91 @@
+  0| // comment
+      0..10 comment "// comment"
+  1| package main
+      0..7 keyword "package"
+      8..12 module "main"
+  2|
+  3| import "fmt"
+      0..6 keyword "import"
+      7..12 string "\"fmt\""
+  4|
+  5| type Point struct {
+      0..4 keyword "type"
+      5..10 type "Point"
+      5..10 type "Point"
+      11..17 keyword "struct"
+      18..19 punctuation.bracket "{"
+  6| 	X int
+      1..2 property "X"
+      3..6 type "int"
+  7| }
+      0..1 punctuation.bracket "}"
+  8|
+  9| func (p *Point) Move(dx int) {
+      0..4 keyword "func"
+      5..6 punctuation.bracket "("
+      6..7 parameter "p"
+      8..9 operator "*"
+      9..14 type "Point"
+      14..15 punctuation.bracket ")"
+      16..20 function "Move"
+      20..21 punctuation.bracket "("
+      21..23 parameter "dx"
+      24..27 type "int"
+      27..28 punctuation.bracket ")"
+      29..30 punctuation.bracket "{"
+ 10| 	p.X += dx
+      2..3 punctuation.delimiter "."
+      3..4 property "X"
+      5..7 operator "+="
+ 11| }
+      0..1 punctuation.bracket "}"
+ 12|
+ 13| func main() {
+      0..4 keyword "func"
+      5..9 function "main"
+      9..10 punctuation.bracket "("
+      10..11 punctuation.bracket ")"
+      12..13 punctuation.bracket "{"
+ 14| 	p := Point{X: 1}
+      3..5 operator ":="
+      6..11 type "Point"
+      11..12 punctuation.bracket "{"
+      13..14 punctuation.delimiter ":"
+      15..16 number "1"
+      16..17 punctuation.bracket "}"
+ 15| 	for i := range []int{1, 2} {
+      1..4 keyword.control "for"
+      7..9 operator ":="
+      10..15 keyword.control "range"
+      16..17 punctuation.bracket "["
+      17..18 punctuation.bracket "]"
+      18..21 type "int"
+      21..22 punctuation.bracket "{"
+      22..23 number "1"
+      23..24 punctuation.delimiter ","
+      25..26 number "2"
+      26..27 punctuation.bracket "}"
+      28..29 punctuation.bracket "{"
+ 16| 		fmt.Println(`raw`, "s\n", 'c', i, 1.5, nil, true)
+      5..6 punctuation.delimiter "."
+      6..13 method.call "Println"
+      6..13 property "Println"
+      13..14 punctuation.bracket "("
+      14..19 string "`raw`"
+      19..20 punctuation.delimiter ","
+      21..26 string "\"s\\n\""
+      26..27 punctuation.delimiter ","
+      28..31 string "'c'"
+      31..32 punctuation.delimiter ","
+      34..35 punctuation.delimiter ","
+      36..39 number "1.5"
+      39..40 punctuation.delimiter ","
+      41..44 constant "nil"
+      44..45 punctuation.delimiter ","
+      46..50 boolean "true"
+      50..51 punctuation.bracket ")"
+ 17| 	}
+      1..2 punctuation.bracket "}"
+ 18| }
+      0..1 punctuation.bracket "}"
+ 19|

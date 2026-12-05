@@ -1,0 +1,10 @@
+{
+  "name": "demo",
+  "version": 1.5,
+  "count": 3,
+  "enabled": true,
+  "disabled": false,
+  "nothing": null,
+  "list": ["a", "b\n"],
+  "nested": { "k": "v" }
+}
