@@ -1275,6 +1275,8 @@ impl TreeTableModel {
                 c.vim_keys = self.vim_keys;
                 c.items_window = self.items_window;
                 c.selected_ids = self.selected_ids.clone();
+                c.selection_mode = self.selection_mode;
+                c.striped = self.striped;
                 fresh = c;
                 &fresh
             }
@@ -1293,8 +1295,6 @@ impl TreeTableModel {
         table.table.has_focus = self.has_focus;
         table.table.show_scrollbar = self.show_scrollbar;
         table.table.bordered = self.bordered;
-        table.table.striped = self.striped;
-        table.table.selection_mode = self.selection_mode;
         table
     }
 
