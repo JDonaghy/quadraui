@@ -2125,6 +2125,7 @@ export interface TreeTableControllerDescriptor {
   folders_first?: boolean; // Sort branches before leaves at every level when a header click sorts.
   has_focus?: boolean;
   id: WidgetId;
+  items_window?: ItemsWindow | null; // `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
   nodes?: TreeTableControllerNode[];
   selected_id?: string | null;
   show_scrollbar?: boolean;
@@ -2143,7 +2144,7 @@ export interface TreeTableControllerNode {
 }
 
 /** Events a `TreeTableModel` (the wire kind `"tree_table_controller"`) reports to the app. Rows are named by the app's own stable node id rather than by position, since a sort or an expand moves a node's flattened row. Serialized under the `"TreeTableController"` event key. */
-export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; };
+export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; };
 
 /** Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index. */
 export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; };
@@ -3451,6 +3452,16 @@ export interface _TreeEventSelectionSet {
 
 export interface _TreeTableControllerWireEventChildrenRequested {
   id: string;
+}
+
+export interface _TreeTableControllerWireEventColumnResized {
+  col: number;
+  width: number;
+}
+
+export interface _TreeTableControllerWireEventContextMenuRequested {
+  id: string;
+  position: Point;
 }
 
 export interface _TreeTableControllerWireEventRowActivated {

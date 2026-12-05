@@ -2183,6 +2183,7 @@ class TreeTableControllerDescriptor(TypedDict):
     folders_first: NotRequired[bool]  # Sort branches before leaves at every level when a header click sorts.
     has_focus: NotRequired[bool]
     id: WidgetId
+    items_window: NotRequired[Optional[ItemsWindow]]  # `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
     nodes: NotRequired[List[TreeTableControllerNode]]
     selected_id: NotRequired[Optional[str]]
     show_scrollbar: NotRequired[bool]
@@ -2205,6 +2206,8 @@ class TreeTableControllerWireEvent(TypedDict):
     ToggleExpand: NotRequired[_TreeTableControllerWireEventToggleExpand]  # A branch node's expand state flipped; its children were already loaded (or this collapses).
     ChildrenRequested: NotRequired[_TreeTableControllerWireEventChildrenRequested]  # A lazy branch (`has_children` with no `children`) was expanded for the first time.
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
+    ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
+    ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize.
 
 class TreeTableEvent(TypedDict):
     """Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index."""
@@ -3412,6 +3415,14 @@ class _TreeEventSelectionSet(TypedDict):
 
 class _TreeTableControllerWireEventChildrenRequested(TypedDict):
     id: str
+
+class _TreeTableControllerWireEventColumnResized(TypedDict):
+    col: int
+    width: float
+
+class _TreeTableControllerWireEventContextMenuRequested(TypedDict):
+    id: str
+    position: Point
 
 class _TreeTableControllerWireEventRowActivated(TypedDict):
     id: str
