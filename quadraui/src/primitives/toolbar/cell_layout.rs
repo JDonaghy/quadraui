@@ -161,10 +161,10 @@ fn choose_group_tier(bar: &Toolbar, width: f32) -> GroupDegradeTier {
 
 /// `bar` as it actually paints inside `width` cells: unchanged when
 /// everything fits, otherwise degraded per [`choose_group_tier`], with
-/// [`Toolbar::focused_index`] remapped to match (or cleared, for a
-/// flattened `Group`'s own now-nonexistent slot — a `Group` was never a
-/// keyboard focus target to begin with, see [`Toolbar::focused_index`]'s
-/// doc).
+/// [`Toolbar::focused_index`] and [`Toolbar::hovered_index`] both
+/// remapped to match (or cleared, for a flattened `Group`'s own
+/// now-nonexistent slot — a `Group` was never a keyboard focus target to
+/// begin with, see [`Toolbar::focused_index`]'s doc).
 fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
     if !bar
         .buttons
@@ -178,12 +178,11 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
         return bar.clone();
     }
     let (buttons, index_map) = tui_tiered_buttons(&bar.buttons, tier);
-    let focused_index = bar
-        .focused_index
-        .and_then(|i| index_map.get(i).copied().flatten());
+    let remap = |i: Option<usize>| i.and_then(|i| index_map.get(i).copied().flatten());
     let mut effective = bar.clone();
     effective.buttons = buttons;
-    effective.focused_index = focused_index;
+    effective.focused_index = remap(bar.focused_index);
+    effective.hovered_index = remap(bar.hovered_index);
     effective
 }
 
