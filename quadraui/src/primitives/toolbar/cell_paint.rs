@@ -33,6 +33,10 @@
 //! Tab / Shift-Tab and activates with Enter / Space (or, on the widget
 //! contract, [`crate::interactive::Interactive::handle`]'s own
 //! `ToolbarState` cursor); this rasteriser is purely declarative.
+//! [`Toolbar::hovered_index`] is the same shape for hover: a host that
+//! drives this widget directly, bypassing the ambient `hovered_id`
+//! altogether, names the hovered button by index instead. A button
+//! paints hovered when either source names it.
 //!
 //! Paints through [`crate::CellSurface`] rather than a
 //! [`crate::paint_surface::PaintSurface`]: a terminal rasteriser picks
@@ -178,6 +182,7 @@ pub fn draw_toolbar_with_options(
     for vis in &layout.visible_items {
         let btn = &effective.buttons[vis.item_idx];
         let is_focused = effective.focused_index == Some(vis.item_idx);
+        let is_hovered = effective.hovered_index == Some(vis.item_idx);
         draw_toolbar_item(
             surface,
             area.y..area.y + area.height,
@@ -185,6 +190,7 @@ pub fn draw_toolbar_with_options(
             vis,
             btn,
             is_focused,
+            is_hovered,
             theme,
             hovered_id,
             pressed_id,
@@ -205,9 +211,9 @@ pub fn draw_toolbar_with_options(
 /// per-item match arm in [`draw_toolbar_with_options`] and
 /// [`draw_toolbar_with_overflow`] shares. `rows` is the terminal rows the
 /// caller has room to paint this item into; `text_row` (within `rows`) is
-/// where the label/key-hint text lands. `item_focused` is precomputed by
-/// the caller, since the two callers compare `vis.item_idx` against two
-/// different focus sources.
+/// where the label/key-hint text lands. `item_focused`/`item_hovered` are
+/// precomputed by the caller, since the two callers compare `vis.item_idx`
+/// against two different focus/[`Toolbar::hovered_index`] sources.
 #[allow(clippy::too_many_arguments)]
 fn draw_toolbar_item(
     surface: &mut dyn CellSurface,
@@ -216,6 +222,7 @@ fn draw_toolbar_item(
     vis: &VisibleToolbarItem,
     btn: &ToolbarButton,
     item_focused: bool,
+    item_hovered: bool,
     theme: &Theme,
     hovered_id: Option<&WidgetId>,
     pressed_id: Option<&WidgetId>,
@@ -244,7 +251,7 @@ fn draw_toolbar_item(
             spec,
             ..
         } => {
-            let is_hovered = *enabled && hovered_id == Some(id);
+            let is_hovered = *enabled && (hovered_id == Some(id) || item_hovered);
             let is_pressed = *enabled && pressed_id == Some(id);
             let is_focused = *enabled && item_focused;
             // An explicit `spec` override's `variant` tints the
@@ -372,7 +379,7 @@ fn draw_toolbar_item(
         ToolbarButton::MenuButton {
             id, label, icon, ..
         } => {
-            let is_hovered = hovered_id == Some(id);
+            let is_hovered = hovered_id == Some(id) || item_hovered;
             let is_pressed = pressed_id == Some(id);
             let (cell_fg, cell_bg) = if is_pressed {
                 (fg, active_bg)
@@ -610,7 +617,8 @@ pub fn draw_toolbar_oriented(
                 spec,
                 ..
             } => {
-                let is_hovered = *enabled && hovered_id == Some(id);
+                let is_hovered =
+                    *enabled && (hovered_id == Some(id) || bar.hovered_index == Some(vis.item_idx));
                 let is_pressed = *enabled && pressed_id == Some(id);
                 let is_focused = *enabled && bar.focused_index == Some(vis.item_idx);
                 let intent_fg = spec.as_ref().and_then(|s| match s.variant {
@@ -820,10 +828,11 @@ pub fn draw_toolbar_with_overflow(
             },
         };
         let is_focused = overflow_btn.is_none() && bar.focused_index == Some(vis.item_idx);
+        let is_hovered = overflow_btn.is_none() && bar.hovered_index == Some(vis.item_idx);
 
         draw_toolbar_item(
-            surface, rows, text_row, vis, btn, is_focused, theme, hovered_id, pressed_id, bar_bg,
-            fg, muted, hover_bg, hover_fg, active_bg, focus_bg,
+            surface, rows, text_row, vis, btn, is_focused, is_hovered, theme, hovered_id,
+            pressed_id, bar_bg, fg, muted, hover_bg, hover_fg, active_bg, focus_bg,
         );
     }
 
@@ -1041,6 +1050,46 @@ mod tests {
             is_active: false,
             tooltip: String::new(),
         }
+    }
+
+    /// [`Toolbar::hovered_index`] paints the named button's cells in
+    /// `theme.hover_bg` with no `hovered_id` passed in at all — the
+    /// host-driven path a `CalcApp`-style ribbon that bypasses
+    /// `Interactive`/`frame_tree` routing relies on, mirroring how
+    /// `focused_index` already reaches this painter with no env.
+    #[test]
+    fn hovered_index_tints_the_cell_with_no_hovered_id() {
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_action("a", "Refine", true), mk_action("b", "Drop", true)],
+            bg: None,
+            hovered_index: Some(1),
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+        let b = layout.visible_items[1].bounds;
+        let theme = Theme::default();
+        assert_eq!(
+            cell_bg(&buf, b.x.round() as u16, 0),
+            crate::tui::ratatui_color(theme.hover_bg),
+            "the button named by hovered_index must paint theme.hover_bg \
+             with no hovered_id passed in",
+        );
+        let a = layout.visible_items[0].bounds;
+        assert_ne!(
+            cell_bg(&buf, a.x.round() as u16, 0),
+            crate::tui::ratatui_color(theme.hover_bg),
+            "only the hovered_index button tints, not every button",
+        );
     }
 
     #[test]
