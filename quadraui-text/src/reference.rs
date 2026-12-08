@@ -3,6 +3,8 @@
 //! and by any consumer that just wants a working buffer without pulling in
 //! a rope crate.
 
+use std::borrow::Cow;
+
 use crate::buffer::TextBuffer;
 use crate::edit::{Edit, EditError};
 use crate::pos::{Pos, Range};
@@ -58,8 +60,8 @@ impl TextBuffer for VecBuffer {
         self.lines.len()
     }
 
-    fn line(&self, index: usize) -> Option<&str> {
-        self.lines.get(index).map(String::as_str)
+    fn line(&self, index: usize) -> Option<Cow<'_, str>> {
+        self.lines.get(index).map(|s| Cow::Borrowed(s.as_str()))
     }
 
     fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
@@ -144,8 +146,8 @@ mod tests {
     fn from_text_round_trips_through_text() {
         let buf = VecBuffer::from_text("hello\nworld");
         assert_eq!(buf.line_count(), 2);
-        assert_eq!(buf.line(0), Some("hello"));
-        assert_eq!(buf.line(1), Some("world"));
+        assert_eq!(buf.line(0).as_deref(), Some("hello"));
+        assert_eq!(buf.line(1).as_deref(), Some("world"));
         assert_eq!(buf.text(), "hello\nworld");
     }
 
@@ -153,14 +155,14 @@ mod tests {
     fn empty_text_is_one_empty_line() {
         let buf = VecBuffer::from_text("");
         assert_eq!(buf.line_count(), 1);
-        assert_eq!(buf.line(0), Some(""));
+        assert_eq!(buf.line(0).as_deref(), Some(""));
     }
 
     #[test]
     fn insert_within_a_line() {
         let mut buf = VecBuffer::from_text("helloworld");
         buf.apply(Edit::insert(Pos::new(0, 5), " ")).unwrap();
-        assert_eq!(buf.line(0), Some("hello world"));
+        assert_eq!(buf.line(0).as_deref(), Some("hello world"));
     }
 
     #[test]
@@ -168,8 +170,8 @@ mod tests {
         let mut buf = VecBuffer::from_text("helloworld");
         buf.apply(Edit::insert(Pos::new(0, 5), "\n")).unwrap();
         assert_eq!(buf.line_count(), 2);
-        assert_eq!(buf.line(0), Some("hello"));
-        assert_eq!(buf.line(1), Some("world"));
+        assert_eq!(buf.line(0).as_deref(), Some("hello"));
+        assert_eq!(buf.line(1).as_deref(), Some("world"));
     }
 
     #[test]
@@ -193,7 +195,7 @@ mod tests {
         let mut buf = VecBuffer::from_text("hello world");
         buf.apply(Edit::delete(Range::new(Pos::new(0, 5), Pos::new(0, 11))))
             .unwrap();
-        assert_eq!(buf.line(0), Some("hello"));
+        assert_eq!(buf.line(0).as_deref(), Some("hello"));
     }
 
     #[test]
@@ -220,6 +222,6 @@ mod tests {
         let mut buf = VecBuffer::from_text("héllo");
         // Column 2 is between 'é' and 'l', not mid-codepoint.
         buf.apply(Edit::insert(Pos::new(0, 2), "X")).unwrap();
-        assert_eq!(buf.line(0), Some("héXllo"));
+        assert_eq!(buf.line(0).as_deref(), Some("héXllo"));
     }
 }

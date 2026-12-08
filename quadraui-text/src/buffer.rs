@@ -2,6 +2,8 @@
 //! how text is actually stored (`Vec<String>` for the reference
 //! implementation and tests, a rope for a real editor core).
 
+use std::borrow::Cow;
+
 use crate::edit::{Edit, EditError};
 use crate::pos::Pos;
 
@@ -16,7 +18,14 @@ pub trait TextBuffer {
 
     /// The text of line `index`, with no trailing newline, or `None` if
     /// `index >= line_count()`.
-    fn line(&self, index: usize) -> Option<&str>;
+    ///
+    /// Returns [`Cow`] rather than `&str`: a `Vec<String>`-backed buffer can
+    /// always borrow a line, but a rope (`ropey::Rope`) cannot — a line may
+    /// span several of the rope's internal chunks, so a rope-backed
+    /// implementation returns `Cow::Owned` whenever it has to assemble the
+    /// line's text across a chunk boundary, and `Cow::Borrowed` only when
+    /// the line happens to sit wholly inside one chunk.
+    fn line(&self, index: usize) -> Option<Cow<'_, str>>;
 
     /// Number of `char`s on line `index`, or `0` if the line doesn't exist.
     fn line_len(&self, index: usize) -> usize {
@@ -40,7 +49,7 @@ pub trait TextBuffer {
     /// The buffer's full text, lines joined with `\n`.
     fn text(&self) -> String {
         (0..self.line_count())
-            .map(|i| self.line(i).unwrap_or(""))
+            .map(|i| self.line(i).unwrap_or(Cow::Borrowed("")))
             .collect::<Vec<_>>()
             .join("\n")
     }
