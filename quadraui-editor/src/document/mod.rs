@@ -22,13 +22,20 @@ pub use undo::UndoKind;
 use quadraui_syntax::Syntax;
 
 /// Everything undo/redo restores wholesale when jumping between committed
-/// states: the buffer's text and its marks. Deliberately private —
+/// states: the buffer's content and its marks. Deliberately private —
 /// [`Document`] already exposes each piece directly (`buffer()`,
 /// `marks()`); this type only exists to move both together as one undo
 /// step's before/after state.
+///
+/// Holds a [`RopeBuffer`] clone rather than `buffer.text()`: `RopeBuffer`
+/// wraps a `ropey::Rope`, whose clone shares structure with the original in
+/// O(1) instead of reassembling every line into a fresh `String`, and it
+/// preserves the buffer's exact bytes (CRLF line endings, lone `\r`,
+/// `\x0C`, …) that joining lines with `"\n"` would otherwise normalise
+/// away.
 #[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
-    text: String,
+    buffer: RopeBuffer,
     marks: MarkSet,
 }
 
@@ -138,17 +145,17 @@ impl Document {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            text: self.buffer.text(),
+            buffer: self.buffer.clone(),
             marks: self.marks.clone(),
         }
     }
 
     fn restore(&mut self, snapshot: Snapshot) {
-        self.buffer = RopeBuffer::from_text(&snapshot.text);
+        self.buffer = snapshot.buffer;
         self.marks = snapshot.marks;
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
-            syntax.reparse(&snapshot.text);
+            syntax.reparse(&self.buffer.text());
         }
     }
 
@@ -160,10 +167,22 @@ impl Document {
     /// Returns [`EditError`] if `edit` names a position or range outside
     /// the buffer's current content; nothing is mutated.
     pub fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
-        if self.group_start.is_none() {
+        // Only commit this snapshot into `group_start` once the edit it
+        // guards has actually applied: a failed edit must leave undo state
+        // exactly as it found it, whether that's "no group open" (so the
+        // next `apply` opens its own implicit group from the *current*
+        // state) or a group `begin_undo_group` already opened (left
+        // untouched either way, since `group_start` is `Some` already).
+        let opened_implicit_group = self.group_start.is_none();
+        if opened_implicit_group {
             self.group_start = Some(self.snapshot());
         }
-        self.buffer.apply(edit.clone())?;
+        if let Err(err) = self.buffer.apply(edit.clone()) {
+            if opened_implicit_group {
+                self.group_start = None;
+            }
+            return Err(err);
+        }
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
@@ -414,6 +433,72 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(doc.text(), "hi");
         assert!(!doc.can_undo());
+    }
+
+    /// `undo()`/`restore()` must give back the buffer's exact bytes, not a
+    /// line-joined approximation that drops the `\r` of a CRLF terminator.
+    /// `Document::text()` goes through `TextBuffer::text()`'s own line-join
+    /// (lossy for CRLF independent of this fix — a `quadraui-text` seam
+    /// concern, not a `Document` one), so this compares the buffer's raw
+    /// rope content directly rather than through that getter.
+    #[test]
+    fn undo_round_trips_crlf_line_endings_exactly() {
+        let mut doc = Document::from_text("a\r\nb\r\nc", UndoKind::Linear);
+        let before = doc.buffer().clone();
+        doc.apply(Edit::insert(pos(1, 0), "X")).unwrap();
+        assert_ne!(*doc.buffer(), before);
+        assert!(doc.undo());
+        assert_eq!(
+            *doc.buffer(),
+            before,
+            "undo must restore the exact CRLF content, not an LF-normalised approximation"
+        );
+    }
+
+    /// A failed `apply` must leave `group_start` exactly as it found it: if
+    /// no group was open, the stale pre-failure snapshot it took must not
+    /// linger for the *next* successful edit to commit against. Sequence:
+    /// insert "x" (commits "hi" -> "xhi"), a failing out-of-bounds edit
+    /// (must not leave "xhi" sitting in `group_start`), undo (back to
+    /// "hi"), insert "y" (must commit "hi" -> "yhi", not "xhi" -> "yhi"),
+    /// undo (must land back on "hi", not "xhi").
+    #[test]
+    fn a_failed_apply_does_not_poison_the_next_undo_step() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        doc.apply(Edit::insert(pos(0, 0), "x")).unwrap();
+        assert_eq!(doc.text(), "xhi");
+
+        assert!(doc.apply(Edit::insert(pos(5, 0), "z")).is_err());
+
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "hi");
+
+        doc.apply(Edit::insert(pos(0, 0), "y")).unwrap();
+        assert_eq!(doc.text(), "yhi");
+
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "hi");
+    }
+
+    /// The same stale-snapshot bug would also let a mark removed between a
+    /// failed edit and the next successful one come back on undo, since
+    /// `restore` overwrites `self.marks` wholesale with whatever
+    /// `group_start` held.
+    #[test]
+    fn a_failed_apply_does_not_resurrect_a_mark_removed_afterwards() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let id = doc.insert_mark(range((0, 0), (0, 2)), None);
+
+        doc.apply(Edit::insert(pos(0, 0), "x")).unwrap();
+        assert!(doc.apply(Edit::insert(pos(5, 0), "z")).is_err());
+        doc.remove_mark(id);
+
+        doc.apply(Edit::insert(pos(0, 0), "y")).unwrap();
+        assert!(doc.undo());
+        assert!(
+            doc.mark(id).is_none(),
+            "a mark removed after the failed edit must stay removed across undo"
+        );
     }
 
     /// A representative, deliberately translated subset of vimcode's
