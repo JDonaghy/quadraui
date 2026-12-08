@@ -4404,6 +4404,7 @@ Declarative description of a horizontal toolbar.
 | `bg` | `Color \| null` | no | Optional background colour. |
 | `buttons` | `ToolbarButton[]` | yes |  |
 | `focused_index` | `number \| null` | no | Index of the keyboard-focused button within `Self::buttons`. |
+| `hovered_index` | `number \| null` | no | Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all). |
 | `id` | `WidgetId` | yes |  |
 | `orientation` | `ToolbarOrientation` | no | Main-axis direction the buttons flow along. |
 | `overflow` | `ToolbarOverflow` | no | How items that don't fit the bar are handled. |
