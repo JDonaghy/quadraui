@@ -88,6 +88,7 @@ fn tab_bar(labels: &[&str], active: usize, scroll_offset: usize, chrome: TabChro
         chrome,
         icons: Vec::new(),
         glyphs: Default::default(),
+        mnemonics: false,
     }
 }
 

@@ -18,7 +18,7 @@
 //! spare row to reserve — a cell row is a single line — so it underlines
 //! that row's already-painted glyphs instead of overwriting them.
 
-use super::{CellGrid, CellGridLayout, ResolvedSpan};
+use super::{CellGrid, CellGridLayout, CellKind, ResolvedSpan};
 use crate::cell_surface::{CellModifier, CellStyle, CellSurface};
 use crate::event::Rect;
 use crate::primitives::data_table::ColumnAlign;
@@ -62,11 +62,20 @@ pub(crate) fn layout(grid: &CellGrid, area: Rect) -> CellGridLayout {
     } else {
         (0.0, 0.0)
     };
-    grid.resolve_layout(
+    let row_header_w = row_header_width(grid);
+    // `char_width`/`line_height` are both `1.0` here — TUI's own whole-cell
+    // convention — so `Self::row_height`/`Self::col_width` (portable
+    // units) resolve to the exact same cell count a caller already
+    // setting `default_row_height`/`default_col_width` directly would get;
+    // this only ever changes anything for `Self::col_sizes`' `Fr` share,
+    // which has no raw-field equivalent to fall back to.
+    let body_width = (area.width - row_header_w - scrollbar_w).max(0.0);
+    let resolved = grid.with_native_sizes(1.0, 1.0, body_width);
+    resolved.resolve_layout(
         area.width,
         area.height,
         col_header_height,
-        row_header_width(grid),
+        row_header_w,
         scrollbar_w,
         scrollbar_h,
     )
@@ -320,7 +329,22 @@ pub(crate) fn paint(
             // cleared it to.
             let is_editing_this_cell = is_cursor && grid.editing.is_some();
             if let Some(cell) = cell {
-                if !cell.text.is_empty() && !is_editing_this_cell {
+                if is_editing_this_cell {
+                    // The inline editor overlay paints this span instead.
+                } else if let CellKind::Checkbox { checked } = cell.kind {
+                    // The same `[x]`/`[ ]` glyph a label-less `Checkbox`
+                    // paints on a cell grid — never a fork of it.
+                    let checkbox_area = ratatui::layout::Rect::new(cx, ry, usable, 1);
+                    crate::primitives::form::cell_paint::paint_bare_field(
+                        cells,
+                        checkbox_area,
+                        &crate::primitives::form::FieldKind::Toggle { value: checked },
+                        false,
+                        is_cursor,
+                        None,
+                        theme,
+                    );
+                } else if !cell.text.is_empty() {
                     let flag = |f: Option<bool>| f.unwrap_or(false);
                     let text_style = CellStyle {
                         bold: flag(style.and_then(|s| s.bold)),
@@ -461,6 +485,10 @@ mod tests {
             default_col_width: 6.0,
             row_heights: Default::default(),
             col_widths: Default::default(),
+            row_height: None,
+            col_width: None,
+            col_sizes: Default::default(),
+            row_sizes: Default::default(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: Default::default(),
@@ -476,6 +504,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -790,6 +819,7 @@ mod tests {
                 align: Some(CellAlign::Right),
                 ..Default::default()
             },
+            ..Default::default()
         };
         grid.editing = Some(CellEditState {
             text: "=1".into(),

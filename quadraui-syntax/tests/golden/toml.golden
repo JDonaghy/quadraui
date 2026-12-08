@@ -1,0 +1,50 @@
+  0| # comment
+      0..9 comment "# comment"
+  1| [package]
+      0..1 punctuation.bracket "["
+      1..8 property "package"
+      8..9 punctuation.bracket "]"
+  2| name = "demo"
+      0..4 property "name"
+      5..6 punctuation.delimiter "="
+      7..13 string "\"demo\""
+  3| version = "0.1.0"
+      0..7 property "version"
+      8..9 punctuation.delimiter "="
+      10..17 string "\"0.1.0\""
+  4| edition = 2021
+      0..7 property "edition"
+      8..9 punctuation.delimiter "="
+      10..14 number "2021"
+  5| ratio = 1.5
+      0..5 property "ratio"
+      6..7 punctuation.delimiter "="
+      8..11 number "1.5"
+  6| enabled = true
+      0..7 property "enabled"
+      8..9 punctuation.delimiter "="
+      10..14 boolean "true"
+  7|
+  8| [dependencies]
+      0..1 punctuation.bracket "["
+      1..13 property "dependencies"
+      13..14 punctuation.bracket "]"
+  9| serde = { version = "1", features = ["derive"] }
+      0..5 property "serde"
+      6..7 punctuation.delimiter "="
+      8..9 punctuation.bracket "{"
+      10..17 property "version"
+      18..19 punctuation.delimiter "="
+      20..23 string "\"1\""
+      23..24 punctuation.delimiter ","
+      25..33 property "features"
+      34..35 punctuation.delimiter "="
+      36..37 punctuation.bracket "["
+      37..45 string "\"derive\""
+      45..46 punctuation.bracket "]"
+      47..48 punctuation.bracket "}"
+ 10| "quoted.key" = 'literal'
+      0..12 property "\"quoted.key\""
+      13..14 punctuation.delimiter "="
+      15..24 string "'literal'"
+ 11|

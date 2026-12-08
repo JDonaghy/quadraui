@@ -1,0 +1,8 @@
+/* comment */
+body, .main > #header {
+  color: #ff0000;
+  margin: 0 10px;
+  font-family: "Helvetica", sans-serif;
+  width: 1.5em !important;
+}
+a:hover { text-decoration: underline; }

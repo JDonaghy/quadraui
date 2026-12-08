@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.15.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.16.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -642,8 +642,9 @@ pub use primitives::canvas::{
     Canvas, CanvasCursor, CanvasHit, CanvasLayout, CanvasRegion, CanvasState, DrawOp,
 };
 pub use primitives::cell_grid::{
-    column_letters, Cell, CellAlign, CellEditMode, CellGrid, CellGridEvent, CellGridHit,
-    CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellStyle, CellsWindow, ResolvedSpan,
+    column_letters, Cell, CellAlign, CellColumnWidth, CellEditMode, CellGrid, CellGridEvent,
+    CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind, CellStyle,
+    CellsWindow, ResolvedSpan,
 };
 pub use primitives::chart::{
     Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, ChartPrimitiveLayout,

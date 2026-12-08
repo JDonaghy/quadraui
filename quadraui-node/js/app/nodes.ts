@@ -14,6 +14,8 @@
 // catches a typo before that.
 
 import type {
+  Accelerator,
+  BreadcrumbsOverflow,
   ButtonIconPosition,
   ButtonVariant,
   Cell as CellDescriptor,
@@ -21,7 +23,9 @@ import type {
   CellEditState,
   Color,
   Column as ColumnDescriptor,
+  ContextMenuItem as ContextMenuItemDescriptor,
   ControlWidth,
+  Crumb as CrumbDescriptor,
   CursorShape,
   DataRow as DataRowDescriptor,
   EditorHit,
@@ -37,6 +41,7 @@ import type {
   LabelPosition,
   LayoutScrollPayload,
   ListItem as ListItemDescriptor,
+  MenuDef as MenuDefDescriptor,
   Modifiers,
   MouseButton,
   PaddingValue,
@@ -389,6 +394,14 @@ export interface TabsOptions extends LayoutOptions {
   compact?: boolean;
   onClose?: (index: number) => void;
   onActivate?: (index: number) => void;
+  /**
+   * Fires once a tab drag completes (`TabReordered`), with the drag's own
+   * start and end indices. Like `onActivate`/`onClose`, the widget's own
+   * strip already reflects the drag by the time this fires -- the caller
+   * still owns `tabs` and reorders its own list to keep the next render in
+   * sync.
+   */
+  onReorder?: (fromIndex: number, toIndex: number) => void;
 }
 
 /**
@@ -401,7 +414,8 @@ export interface TabsOptions extends LayoutOptions {
  * this node never removes the tab itself -- the caller still owns `tabs`.
  */
 export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
-  const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate } = options;
+  const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate, onReorder } =
+    options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const contents = children.tabs as unknown[];
@@ -425,7 +439,11 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     return { tabs: payload };
   }
 
-  const callbacks = callbacksFrom({ on_close: onClose as AnyCallback | undefined, on_activate: onActivate as AnyCallback | undefined });
+  const callbacks = callbacksFrom({
+    on_close: onClose as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_reorder: onReorder as AnyCallback | undefined,
+  });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
 }
@@ -439,6 +457,30 @@ const DEFAULT_TREE_STYLE: TreeStyle = {
   chevron_expanded: "▾",
   chevron_collapsed: "▸",
 };
+
+/**
+ * `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is open
+ * and where the highlight sits -- is visible state the host owns (see
+ * `quadraui::compose::AppMenu`'s own module doc); unlike every other
+ * controlled/uncontrolled split in this module, there's no tree position
+ * to hang that state on, since a `MenuBar` node's own `build` is a plain
+ * function called fresh on every render with no link back to the `App`
+ * driving it. `App._renderOnce` (`./runtime.ts`) binds this to its own
+ * per-bar-id store via {@link _setCurrentMenuViews} before calling `view`,
+ * and clears it again after, so `MenuBar`'s own `build` below can read the
+ * previous frame's view back without either module importing the other --
+ * this module never imports `./runtime.ts`, only the reverse.
+ */
+let currentMenuViews: Record<string, Record<string, unknown>> | null = null;
+
+/**
+ * @internal Not part of this package's public surface -- `./runtime.ts`'s
+ * own call, once per render, around `view()`. See {@link currentMenuViews}'s
+ * own doc.
+ */
+export function _setCurrentMenuViews(views: Record<string, Record<string, unknown>> | null): void {
+  currentMenuViews = views;
+}
 
 export interface TreeOptions extends LayoutOptions {
   id?: string;
@@ -892,19 +934,67 @@ export type CellGridCell = CellDescriptor | string;
 /** An absolute `[row, col]` sheet position. */
 export type CellPos = [number, number];
 
+/**
+ * One column's width in {@link CellGridOptions.colWidths}: a number of
+ * character-widths (portable: the same size on every backend), `"Nfr"` for a
+ * proportional fill share of whatever width is left over once every other
+ * column is accounted for (a `"1fr"`/`"1fr"` pair splits the remainder
+ * evenly, like a CSS Grid track), or `"auto"` to fall back to
+ * {@link CellGridOptions.colWidth} for that one column.
+ */
+export type CellGridColumnWidth = number | "auto" | `${number}fr`;
+
+function cellGridColumnWidthWire(width: CellGridColumnWidth): unknown {
+  if (width === "auto") return undefined;
+  if (typeof width === "number") return { Fixed: width };
+  const weight = Number(width.slice(0, -2));
+  return { Fr: weight };
+}
+
+/**
+ * A `CellGrid` checkbox cell (`CellKind.Checkbox`) at `checked` -- a real
+ * checkbox on a pixel backend, `[x]`/`[ ]` on TUI. A click or Space flips
+ * it and fires {@link CellGridOptions.onToggle} instead of starting an
+ * edit, even with {@link CellGridOptions.editOnClick} set. Named
+ * `cellGridCheckbox` rather than `Checkbox` to avoid colliding with the
+ * standalone {@link Checkbox} node -- this is a cell value, not a widget.
+ */
+export function cellGridCheckbox(checked = false): CellGridCell {
+  return { text: "", kind: { Checkbox: { checked } } };
+}
+
 export interface CellGridOptions extends LayoutOptions {
   id?: string;
   /** Total rows in the sheet; defaults to `cells.length` (every row loaded). */
   rowCount?: number;
   /** Total columns in the sheet; defaults to the longest row of `cells`. */
   colCount?: number;
-  /** Row height in surface-native units: cells on TUI, pixels on a pixel backend. Defaults to `1` (one terminal row). */
+  /**
+   * Row height in portable units -- the same convention every other
+   * quadraui layout node sizes in: `1` is exactly one text line on every
+   * backend. Defaults to `1`.
+   */
   rowHeight?: number;
-  /** Column width in surface-native units, for any column with no `colWidths` entry. Defaults to `12`. */
+  /**
+   * The default column width in portable units -- `1` is one character's
+   * advance on every backend. Defaults to `12`, for any column with no
+   * `colWidths` entry.
+   */
   colWidth?: number;
-  /** Per-column width overrides, keyed by absolute column index. */
-  colWidths?: Record<number, number>;
-  /** Per-row height overrides, keyed by absolute row index. */
+  /**
+   * Per-column width override, keyed by absolute column index -- a fixed
+   * portable size, a proportional fill share (`"1fr"`), or `"auto"` (this
+   * column's own `colWidth`). A Name/Value/Description table passes
+   * `{ 1: "1fr", 2: "1fr" }` to stretch its last two columns to the pane
+   * the way Bruno or VS Code's own property grids do, instead of
+   * truncating at a fixed character count.
+   */
+  colWidths?: Record<number, CellGridColumnWidth>;
+  /**
+   * Per-row height override, keyed by absolute row index, in **portable
+   * units** -- the `rowHeight` convention applied per row rather than to
+   * the whole sheet. A row with no entry falls back to `rowHeight`.
+   */
   rowHeights?: Record<number, number>;
   /** Column header labels, keyed by absolute column index. */
   colLabels?: Record<number, string>;
@@ -929,6 +1019,17 @@ export interface CellGridOptions extends LayoutOptions {
   /** The in-progress inline edit of `cursor` -- `onEditStart`/`onEditChange`'s last `edit`, `null` after a commit or cancel. */
   editing?: CellEditState | null;
   editMode?: CellEditMode;
+  /**
+   * A single click on an editable (non-checkbox) cell starts its inline
+   * edit there, caret placed at the clicked position -- Bruno's/VS
+   * Code's form-table convention, rather than click-to-navigate-only.
+   * `false` (the default) leaves a plain click navigating only; a
+   * double-click always starts an edit at the clicked position
+   * regardless of this flag, the same as a real spreadsheet. Has no
+   * effect on a {@link cellGridCheckbox} cell, which always toggles on
+   * click and never starts an edit.
+   */
+  editOnClick?: boolean;
   hasFocus?: boolean;
   onNavigate?: (cursor: CellPos, selectionAnchor: CellPos | null, rowScroll: number, colScroll: number) => void;
   onCursorMove?: (row: number, col: number) => void;
@@ -938,6 +1039,14 @@ export interface CellGridOptions extends LayoutOptions {
   onEditChange?: (row: number, col: number, edit: CellEditState) => void;
   onEditCommit?: (row: number, col: number, text: string) => void;
   onEditCancel?: (row: number, col: number) => void;
+  /** Fires on `CellToggled` -- a click or Space on a {@link cellGridCheckbox} cell. */
+  onToggle?: (row: number, col: number, checked: boolean) => void;
+  /**
+   * Fires on `CellClicked`, alongside whichever of the other callbacks the
+   * same press already fires -- a hook for a per-row action (e.g. a
+   * delete icon in its own column) without a dedicated button widget.
+   */
+  onCellClick?: (row: number, col: number, button: string) => void;
 }
 
 function numberKeyed<T>(map: Record<number, T> | undefined): Record<string, T> | undefined {
@@ -958,15 +1067,20 @@ function numberKeyed<T>(map: Record<number, T> | undefined): Record<string, T> |
  * `onNavigate(cursor, selectionAnchor, rowScroll, colScroll)` fires on
  * `Navigated` (a click, an arrow, Tab/Shift+Tab across the row, a page
  * key); `onEditStart(row, col, edit)` on `CellEditStarted` (typing a
- * character, F2, Enter); `onEditChange(row, col, edit)` on
- * `CellEditChanged` (each keystroke of the edit); `onEditCommit(row, col,
- * text)` on `CellEditCommitted` (Enter, Tab or an arrow while editing);
+ * character, F2, Enter, a click with `editOnClick` set, or a
+ * double-click); `onEditChange(row, col, edit)` on `CellEditChanged`
+ * (each keystroke of the edit); `onEditCommit(row, col, text)` on
+ * `CellEditCommitted` (Enter, Tab or an arrow while editing);
  * `onEditCancel(row, col)` on `CellEditCancelled` (Escape).
  * `onCellsRequested(rowStart, colStart, rows, cols)` fires on
  * `CellsRequested` when `cells` holds only a window of the sheet and a move
  * brings unloaded cells into view; answer it by rendering that block with
  * `loadedRowStart`/`loadedColStart`. `onCursorMove` and `onEditRequest`
- * answer `CursorMoved` and `CellEditRequested`.
+ * answer `CursorMoved` and `CellEditRequested`. `onToggle(row, col,
+ * checked)` fires on `CellToggled` -- a click or Space on a
+ * {@link cellGridCheckbox} cell. `onCellClick(row, col, button)` fires on
+ * `CellClicked`, alongside whichever of the above the same press already
+ * fires.
  */
 export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {}): Node {
   const {
@@ -994,6 +1108,7 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     colScroll,
     editing,
     editMode,
+    editOnClick,
     hasFocus,
     onNavigate,
     onCursorMove,
@@ -1003,11 +1118,21 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     onEditChange,
     onEditCommit,
     onEditCancel,
+    onToggle,
+    onCellClick,
   } = options;
 
   const wireCells: CellDescriptor[][] = cells.map((row) =>
     row.map((cell) => (typeof cell === "string" ? { text: cell } : cell)),
   );
+
+  const colSizes: Record<string, unknown> | undefined = colWidths
+    ? Object.fromEntries(
+        Object.entries(colWidths)
+          .map(([col, width]) => [col, cellGridColumnWidthWire(width)] as const)
+          .filter(([, wire]) => wire !== undefined),
+      )
+    : undefined;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -1015,12 +1140,17 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
       cells: wireCells,
       row_count: rowCount ?? wireCells.length,
       col_count: colCount ?? wireCells.reduce((widest, row) => Math.max(widest, row.length), 0),
-      default_row_height: rowHeight,
-      default_col_width: colWidth,
+      // Portable units (`row_height`/`col_width`): `1.0`/`12.0` resolve to
+      // one text line and twelve character-widths on every backend,
+      // instead of the one-pixel rows/columns a literal
+      // `default_row_height`/`default_col_width` of `1`/`12` would paint
+      // on a pixel backend.
+      row_height: rowHeight,
+      col_width: colWidth,
     };
     const optional: Record<string, unknown> = {
-      col_widths: numberKeyed(colWidths),
-      row_heights: numberKeyed(rowHeights),
+      col_sizes: colSizes && Object.keys(colSizes).length > 0 ? colSizes : undefined,
+      row_sizes: numberKeyed(rowHeights),
       col_labels: numberKeyed(colLabels),
       row_labels: numberKeyed(rowLabels),
       show_col_headers: showColHeaders,
@@ -1038,6 +1168,7 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
       col_scroll: colScroll,
       editing,
       edit_mode: editMode,
+      edit_on_click: editOnClick,
       has_focus: hasFocus,
     };
     for (const [key, value] of Object.entries(optional)) {
@@ -1055,6 +1186,8 @@ export function CellGrid(cells: CellGridCell[][], options: CellGridOptions = {})
     on_edit_change: onEditChange as AnyCallback | undefined,
     on_edit_commit: onEditCommit as AnyCallback | undefined,
     on_edit_cancel: onEditCancel as AnyCallback | undefined,
+    on_toggle: onToggle as AnyCallback | undefined,
+    on_cell_click: onCellClick as AnyCallback | undefined,
   });
   return sized({ kind: "cell_grid", id, callbacks, children: {}, build }, options);
 }
@@ -1561,6 +1694,86 @@ export function Select(choices: string[], options: SelectOptions = {}): Node {
   return sized({ kind: "select", id, callbacks, children: {}, build }, options);
 }
 
+export interface ComboBoxOptions extends LayoutOptions {
+  id?: string;
+  /** Last confirmed value, shown once the field loses its live edit. Defaults to `text`. */
+  committed?: string;
+  /** Whether the filtered dropdown is currently shown. Controlled, not widget-owned: the
+   * widget only ever reads this field, so a click does nothing unless `onTextChange` (and
+   * `focused`, for a keyboard open) feeds it back as `true`; see the `ComboBox` doc below. */
+  open?: boolean;
+  /** Cursor index into the *filtered* list. The widget only reads this; `onHighlightChange`
+   * must feed Up/Down/a row hover back into it for the highlight to move. */
+  highlighted?: number | null;
+  disabled?: boolean;
+  /** Keyboard focus. The widget only reads this; `handle_key` ignores every key, including
+   * Enter/Escape/Up/Down, until the app sets it `true` (typically from `FocusChanged`). */
+  focused?: boolean;
+  /** Fires on `FormEvent::ComboBoxTextChanged` -- every keystroke in the live edit buffer,
+   * and also the field's own click-to-open affordance (the event carries the unchanged
+   * `text`). Apply contract: set `text` to the given value *and* `open = true`. */
+  onTextChange?: (text: string) => void;
+  /** Fires on `FormEvent::ComboBoxHighlightChanged` -- Up/Down moving the dropdown cursor
+   * while open. Apply contract: set `highlighted` to the given index. Omitting this leaves
+   * the arrow keys doing nothing, since the widget never moves its own `highlighted`. */
+  onHighlightChange?: (index: number) => void;
+  /** Fires on `FormEvent::ComboBoxCommitted` -- Enter, or picking a row in the open list.
+   * Apply contract: set `committed` and `text` to the given value and `open = false`. */
+  onCommit?: (value: string) => void;
+  /** Fires on `FormEvent::ComboBoxCancelled` -- Escape, or an outside click while editing.
+   * Apply contract: reset `text` back to `committed` and set `open = false`. */
+  onCancel?: () => void;
+}
+
+/**
+ * A `ComboBox` leaf: a free-text field backed by a fixed `choices` list,
+ * with a type-ahead filtered dropdown anchored under it (the same floating
+ * `Popup` {@link DropdownField}/{@link Select} use) -- a searchable picker,
+ * unlike those two closed-choice dropdowns.
+ *
+ * **Controlled, not widget-owned.** Unlike `DropdownField`/`Select`, the
+ * box never latches its own `open`/`highlighted`/`focused` -- those are
+ * plain descriptor fields it only reads, and every event it emits
+ * (`onTextChange`, `onHighlightChange`, `onCommit`, `onCancel`) exists to
+ * be applied back onto them on the next render, per each option's own
+ * apply contract above. Skip the round-trip (e.g. `ComboBox(choices, "",
+ * {onCommit})` with nothing else wired) and the field opens on a click
+ * but never shows a row, because nothing ever sets `open`/`text`; Up/Down
+ * does nothing, because nothing ever sets `highlighted` or `focused`.
+ */
+export function ComboBox(choices: string[], text: string, options: ComboBoxOptions = {}): Node {
+  const {
+    id = null,
+    committed,
+    open,
+    highlighted,
+    disabled,
+    focused,
+    onTextChange,
+    onHighlightChange,
+    onCommit,
+    onCancel,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, options: choices, text };
+    if (committed !== undefined) payload.committed = committed;
+    if (open !== undefined) payload.open = open;
+    if (highlighted !== undefined) payload.highlighted = highlighted;
+    if (disabled !== undefined) payload.disabled = disabled;
+    if (focused !== undefined) payload.focused = focused;
+    return { id: nodeId, combo_box: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_text_change: onTextChange as AnyCallback | undefined,
+    on_highlight_change: onHighlightChange as AnyCallback | undefined,
+    on_commit: onCommit as AnyCallback | undefined,
+    on_cancel: onCancel as AnyCallback | undefined,
+  });
+  return sized({ kind: "combo_box", id, callbacks, children: {}, build }, options);
+}
+
 export interface PasswordOptions extends LayoutOptions {
   id?: string;
   cursor?: number | null;
@@ -1739,6 +1952,257 @@ export interface ToolbarOptions {
 export function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
   const resolvedId = options.id ?? `auto:toolbar:${toolbarAutoIds++}`;
   return { id: resolvedId, buttons };
+}
+
+export interface BreadcrumbsOptions extends LayoutOptions {
+  id?: string;
+  overflow?: BreadcrumbsOverflow;
+  separator?: string;
+  hasFocus?: boolean;
+  focusedIndex?: number;
+  /** Fires on `CrumbClicked` -- a crumb was clicked (or activated via Enter/Space while it holds keyboard focus). */
+  onClick?: (index: number) => void;
+  /** Fires on `EditRequested` -- a click landed on the bar's own empty trailing space, the host's cue to swap in a text field for "Go to Folder". */
+  onEditRequest?: () => void;
+  /** Fires on `CrumbMenuRequested` -- a right-click landed on a crumb, for an Explorer-style sibling menu opened at `position`. */
+  onCrumbMenu?: (index: number, position: Point) => void;
+}
+
+/**
+ * A `Breadcrumbs` path bar -- a file manager's address/path bar. `crumbs`
+ * is a plain array of `Crumb` wire objects (`{ text: ... }`, optionally
+ * `icon`), typed against the generated wire type directly per this
+ * module's own doc.
+ */
+export function Breadcrumbs(crumbs: CrumbDescriptor[], options: BreadcrumbsOptions = {}): Node {
+  const { id = null, overflow, separator, hasFocus, focusedIndex, onClick, onEditRequest, onCrumbMenu } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, crumbs };
+    if (overflow !== undefined) payload.overflow = overflow;
+    if (separator !== undefined) payload.separator = separator;
+    if (hasFocus !== undefined) payload.has_focus = hasFocus;
+    if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
+    return { id: nodeId, breadcrumbs: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_click: onClick as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_crumb_menu: onCrumbMenu as AnyCallback | undefined,
+  });
+  return sized({ kind: "breadcrumbs", id, callbacks, children: {}, build }, options);
+}
+
+// --- application menu bar ------------------------------------------------
+
+let menuAutoIds = 0;
+let menuItemAutoIds = 0;
+let acceleratorAutoIds = 0;
+
+/**
+ * `keyEquivalent` -> the wire `Accelerator` a rasteriser renders as the
+ * item's right-aligned shortcut hint (`render_accelerator`, `⌘S` on macOS,
+ * `Ctrl+S` elsewhere). A plain string (vim-style `<C-S-t>` or plus-style
+ * `"Ctrl+Shift+T"`, either parses -- see `quadraui::accelerator::
+ * KeyBinding::Literal`'s own doc) is the common case; an already-built
+ * `Accelerator` passes through unchanged, per this module's own doc on
+ * typing a payload parameter against the generated wire type directly.
+ *
+ * This `Accelerator` is only a rendering hint on the item -- it is not
+ * separately registered for global dispatch (`PlatformServices::
+ * registerGlobalShortcut`/`UiEvent::Accelerator`); an app wanting the same
+ * key to also work outside an open menu registers it as its own
+ * accelerator elsewhere.
+ */
+function keyEquivalentWire(value: string | Accelerator, ownerId: string | undefined): Accelerator {
+  if (typeof value !== "string") {
+    return value;
+  }
+  const id = ownerId !== undefined ? `${ownerId}:key_equivalent` : `auto:accel:${acceleratorAutoIds++}`;
+  return { id, binding: { Literal: value }, scope: "Global", label: null };
+}
+
+export interface MenuItemOptions {
+  id?: string;
+  keyEquivalent?: string | Accelerator;
+  enabled?: boolean;
+  checked?: boolean | null;
+  icon?: Icon;
+  detail?: string | StyledText;
+  submenu?: MenuItemSpec[];
+}
+
+/**
+ * One `MenuItem(...)`/`MenuSeparator()` result: a `ContextMenuItem`
+ * awaiting its wire shape, held in a `Menu(...)`'s own `items` or another
+ * `MenuItemSpec`'s own `submenu`. Not a `Node` -- a menu's items aren't
+ * separate layout-tree children, they're embedded in the one `menu_bar`
+ * leaf {@link MenuBar} itself builds; see its own doc for how an item's
+ * `id` still reaches `onActivate` without being one.
+ */
+export interface MenuItemSpec {
+  id: string | undefined;
+  submenu: MenuItemSpec[] | undefined;
+  build(): ContextMenuItemDescriptor;
+}
+
+/**
+ * One action (or submenu parent) in a `Menu(...)`'s own `items`, or nested
+ * under another `MenuItem`'s own `submenu` -- a `ContextMenuItem` on the
+ * wire. `id` defaults to a call-order auto-id (there is no tree position
+ * to derive one from, the same {@link Toolbar}'s own doc explains); give
+ * an explicit one to have `MenuBar`'s `onActivate` name it meaningfully,
+ * or if this item is itself a `submenu` parent with no action of its own,
+ * which never activates.
+ *
+ * `keyEquivalent` is the item's keyboard shortcut, rendered right-aligned
+ * (see {@link keyEquivalentWire}'s own doc); `enabled: false` dims the row
+ * and makes a click emit nothing; `checked` (`true`/`false`, `null`/
+ * omitted for "no checkmark state at all") paints a leading `✓` or
+ * reserves its column; `submenu` nests another cascade under this item
+ * instead of making it an action -- an item with a `submenu` ignores a
+ * click/Enter as an activation and opens the nested list instead, the
+ * same way a `Menu`'s own top-level item does.
+ */
+export function MenuItem(label: string | StyledText, options: MenuItemOptions = {}): MenuItemSpec {
+  const { id, keyEquivalent, enabled, checked, icon, detail, submenu } = options;
+  const resolvedId = id ?? `auto:menu_item:${menuItemAutoIds++}`;
+  return {
+    id: resolvedId,
+    submenu,
+    build(): ContextMenuItemDescriptor {
+      const payload: ContextMenuItemDescriptor = { id: resolvedId, label: fieldLabel(label) };
+      if (keyEquivalent !== undefined) payload.key_equivalent = keyEquivalentWire(keyEquivalent, resolvedId);
+      if (enabled === false) payload.disabled = true;
+      if (checked !== undefined) payload.checked = checked;
+      if (icon !== undefined) payload.icon = icon;
+      if (detail !== undefined) payload.detail = fieldLabel(detail);
+      if (submenu !== undefined) payload.submenu = submenu.map((item) => item.build());
+      return payload;
+    },
+  };
+}
+
+/** A non-interactive divider row in a `Menu`'s own `items`/a `MenuItem`'s own `submenu` -- a `ContextMenuItem` with `id: null`. */
+export function MenuSeparator(): MenuItemSpec {
+  return {
+    id: undefined,
+    submenu: undefined,
+    build(): ContextMenuItemDescriptor {
+      return { id: null, label: { spans: [] } };
+    },
+  };
+}
+
+export interface MenuOptions {
+  id?: string;
+  enabled?: boolean;
+}
+
+/**
+ * One top-level menu (`"&File"`, `"&Edit"`, ...) in a `MenuBar(...)`'s own
+ * `menus`, with `items` (built with `MenuItem`/`MenuSeparator`) as its
+ * dropdown. `&` in `label` marks the Alt-activation character, the same
+ * convention `MenuDef.label`'s own doc documents. `id` defaults to a
+ * call-order auto-id, the same fallback `MenuItem`'s own doc explains
+ * (there is no tree position to derive one from); `enabled: false` dims
+ * the bar item and it does not open.
+ */
+export interface MenuSpec {
+  id: string;
+  items: MenuItemSpec[];
+  build(): MenuDefDescriptor;
+}
+
+export function Menu(label: string, items: MenuItemSpec[], options: MenuOptions = {}): MenuSpec {
+  const { id, enabled } = options;
+  const resolvedId = id ?? `auto:menu:${menuAutoIds++}`;
+  return {
+    id: resolvedId,
+    items,
+    build(): MenuDefDescriptor {
+      const payload: MenuDefDescriptor = { id: resolvedId, label, submenu: items.map((item) => item.build()) };
+      if (enabled === false) payload.disabled = true;
+      return payload;
+    },
+  };
+}
+
+function menuItemIds(items: MenuItemSpec[], out: string[]): void {
+  for (const item of items) {
+    if (item.id !== undefined) out.push(item.id);
+    if (item.submenu !== undefined) menuItemIds(item.submenu, out);
+  }
+}
+
+export interface MenuBarOptions extends LayoutOptions {
+  id?: string;
+  onActivate?: (itemId: string) => void;
+}
+
+/**
+ * An application menu bar -- a `menu_bar` leaf (`quadraui::compose::
+ * AppMenu`), built from `Menu(...)`/`MenuItem(...)`/`MenuSeparator()`
+ * instead of a raw wire object. Installs through the native menu bar on a
+ * backend that has one (macOS `NSMenu`; `Backend::installMenuBar`) and
+ * paints its own dropdown cascade in-window otherwise (TUI; `Alt+<the
+ * `&`-marked letter>`/`F10`/a click opens it, arrow keys and Enter
+ * navigate it, Escape/an outside press closes it) -- which one a given
+ * frame gets is the host's own call (`Backend::effectiveMenuStyle`),
+ * transparent to this node.
+ *
+ * `onActivate(itemId)` fires once an item with no `submenu` of its own is
+ * picked -- a click, or Enter on the keyboard-highlighted row -- for both
+ * presentations: `UiEvent::MenuActivated` is the one event a native
+ * install and this leaf's own in-window dropdown both report
+ * (`quadraui::compose::AppMenuEvent::intoUiEvent`'s own doc), so one
+ * callback covers both without this layer needing to know which
+ * presentation painted this frame.
+ *
+ * Which menu is open and where the highlight sits inside it
+ * (`AppMenuEvent::Changed`) is visible state `quadraui::compose::AppMenu`
+ * documents as host-owned -- unlike every other node in this module,
+ * there's no tree position to hang that echo on, so `App` keeps it
+ * itself, per bar id, and this node reads last frame's value back through
+ * `./runtime.ts`'s own binding (see {@link currentMenuViews}'s doc);
+ * nothing in `view()` needs to track or apply it by hand. An app rendering
+ * this same `menus` tree through a raw `QuiApp` (not `App`) instead gets
+ * the lower-level contract `quadraui-py`'s own test suite documents: it
+ * must echo `AppMenuEvent::Changed` itself.
+ *
+ * `options.size` defaults to `"content"` (one row), the same default
+ * {@link Text} carries, so placing this as a `Column`/`Row` child doesn't
+ * claim an equal share of the stack by default; pass `size: undefined`
+ * (via a spread, since `"content"` is the parameter default here, not a
+ * literal in `options`) for that instead.
+ */
+export function MenuBar(menus: MenuSpec[], options: MenuBarOptions = {}): Node {
+  const { id = null, onActivate, size = "content" } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const views = currentMenuViews;
+    const view = views !== null ? (views[nodeId] ??= {}) : {};
+    const payload: Record<string, unknown> = { id: nodeId, items: menus.map((menu) => menu.build()), ...view };
+    return { id: nodeId, menu_bar: payload };
+  }
+
+  function extraCallbacks(_nodeId: string): Record<string, Record<string, AnyCallback>> {
+    if (onActivate === undefined) {
+      return {};
+    }
+    const itemIds: string[] = [];
+    for (const menu of menus) {
+      menuItemIds(menu.items, itemIds);
+    }
+    const result: Record<string, Record<string, AnyCallback>> = {};
+    for (const itemId of itemIds) {
+      result[itemId] = { on_activate: onActivate as AnyCallback };
+    }
+    return result;
+  }
+
+  return sized({ kind: "menu_bar", id, callbacks: {}, children: {}, build, extraCallbacks }, { ...options, size });
 }
 
 export interface TextFieldOptions extends LayoutOptions {

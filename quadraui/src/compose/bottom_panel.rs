@@ -447,7 +447,7 @@ impl Primitive for BottomPanel {
 /// [`Interactive::State`] for [`BottomPanel`]: the [`TabBar`] child's own
 /// state (its keyboard-focused tab).
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BottomPanelState {
     /// The tab strip's interaction state.
     pub tab_bar: TabBarState,

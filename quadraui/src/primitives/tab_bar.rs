@@ -106,7 +106,8 @@
 //! integration, and `src/tui_main/mod.rs` (post-`terminal.draw` block)
 //! for TUI.
 
-use crate::event::{Key, MouseButton, NamedKey, Rect};
+use crate::event::{Key, MouseButton, NamedKey, Point, Rect};
+use crate::primitive::Units;
 use crate::types::{Color, Icon, Modifiers, WidgetId};
 use serde::{Deserialize, Serialize};
 
@@ -191,6 +192,21 @@ pub struct TabBar {
     /// [`TabBarGlyphs::default`] keeps the crate's own `×` / `●`.
     #[serde(default)]
     pub glyphs: TabBarGlyphs,
+    /// When `true`, each [`TabItem::label`] is parsed for
+    /// [`MenuBarItem`]'s own `&`-prefix Alt-activation convention: the
+    /// `&` is stripped from the painted label and the character right
+    /// after it is underlined, exactly as
+    /// [`crate::primitives::menu_bar::alt_char_index`]/
+    /// [`crate::primitives::menu_bar::display_text`] resolve it for a
+    /// menu bar. [`Self::find_alt_target`] only resolves a target while
+    /// this is `true`. Defaults to `false`, so an existing file-tab bar
+    /// whose labels may contain a literal `&` (a filename, say) keeps
+    /// painting it unchanged — this is an opt-in convention, not a
+    /// retroactive reinterpretation of every `TabItem::label`.
+    ///
+    /// [`MenuBarItem`]: crate::primitives::menu_bar::MenuBarItem
+    #[serde(default)]
+    pub mnemonics: bool,
 }
 
 pub(crate) fn default_true() -> bool {
@@ -213,6 +229,7 @@ impl Default for TabBar {
             chrome: TabChrome::default(),
             icons: Vec::new(),
             glyphs: TabBarGlyphs::new(),
+            mnemonics: false,
         }
     }
 }
@@ -363,6 +380,38 @@ where
     crate::text_util::truncate_with_ellipsis(label, available, measure).0
 }
 
+/// Resolve `label` against [`TabBar::mnemonics`]: when `mnemonics` is
+/// `true`, strips the `&` via
+/// [`crate::primitives::menu_bar::display_text`] and pairs it with the
+/// mnemonic's char index from
+/// [`crate::primitives::menu_bar::alt_char_index`] — the same two
+/// generic label-parsing helpers [`MenuBar`] itself resolves its own
+/// `&`-prefix convention through, reused here rather than re-parsing `&`
+/// a second time. When `mnemonics` is `false`, `label` passes through
+/// unchanged and no mnemonic index is reported, so every existing
+/// non-ribbon bar keeps painting a literal `&`.
+///
+/// Both of this module's painters (and [`cell_tab_bar_layout`]'s/
+/// `primitive_layout`'s own measurement passes) call this instead of
+/// inlining the `mnemonics ? strip : passthrough` branch, so the
+/// opt-in convention can't drift between where a tab is measured and
+/// where it is painted.
+///
+/// [`MenuBar`]: crate::primitives::menu_bar::MenuBar
+fn resolve_label_mnemonic(
+    label: &str,
+    mnemonics: bool,
+) -> (std::borrow::Cow<'_, str>, Option<usize>) {
+    if mnemonics {
+        (
+            std::borrow::Cow::Owned(crate::primitives::menu_bar::display_text(label)),
+            crate::primitives::menu_bar::alt_char_index(label),
+        )
+    } else {
+        (std::borrow::Cow::Borrowed(label), None)
+    }
+}
+
 /// One tab in a `TabBar`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -370,6 +419,14 @@ pub struct TabItem {
     /// Display label, e.g. `" 3: main.rs "`. Backends may underline a subset
     /// (the filename portion after the last `": "`) — they are responsible
     /// for locating the filename boundary from this string.
+    ///
+    /// When the owning [`TabBar::mnemonics`] is `true`, this also carries
+    /// [`crate::primitives::menu_bar::MenuBarItem::label`]'s own
+    /// `&`-prefix convention: an `&` marks the following character as
+    /// this tab's Alt-activation mnemonic, stripped before painting and
+    /// underlined in its place (see [`TabBar::find_alt_target`]).
+    /// Ignored while `mnemonics` is `false` (the default) — a literal
+    /// `&` then paints as-is.
     pub label: String,
     #[serde(default)]
     pub is_active: bool,
@@ -486,6 +543,38 @@ impl TabBar {
             best_offset = i;
         }
         best_offset
+    }
+
+    /// Find the index of the tab whose [`TabItem::label`] carries the
+    /// Alt-key mnemonic character `ch` (case-insensitive), via that
+    /// label's `&`-prefix marker — the [`TabBar`] counterpart of
+    /// [`crate::primitives::menu_bar::MenuBar::find_alt_target`], which a
+    /// host wires the same way: resolve the target on an Alt+char key,
+    /// then activate it exactly as a click would.
+    ///
+    /// `None` whenever [`Self::mnemonics`] is `false` — the bar
+    /// advertises no mnemonic underline in that state, so it resolves
+    /// none either, rather than a hidden shortcut with no visual cue. A
+    /// label with no `&` falls back to its first character, the same
+    /// fallback `MenuBar::find_alt_target` uses.
+    pub fn find_alt_target(&self, ch: char) -> Option<usize> {
+        if !self.mnemonics {
+            return None;
+        }
+        let target = ch.to_ascii_lowercase();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let marker = tab.label.find('&').map(|p| p + 1);
+            let trigger = match marker {
+                Some(idx) => tab.label.chars().nth(idx),
+                None => tab.label.chars().next(),
+            };
+            if let Some(c) = trigger {
+                if c.to_ascii_lowercase() == target {
+                    return Some(i);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1405,6 +1494,20 @@ pub enum TabBarEvent {
     /// [`TabChrome::focused_index`] (with focus-visible composition) on
     /// the next render.
     FocusMoved { index: usize },
+    /// A press-drag-release gesture moved tab `from_index` to `to_index`
+    /// within this same bar. Both indices are positions in `TabBar.tabs`
+    /// *before* the move — the same "before and after" convention
+    /// [`crate::compose::tab_group::TabGroupEvent::TabReordered`] uses,
+    /// so an app already moving a `Vec` element for that event moves it
+    /// the same way here (`Vec::remove(from_index)` then
+    /// `Vec::insert(to_index, _)`).
+    ///
+    /// Reordering across two different `TabBar`s (dragging a tab out of
+    /// one pane's strip and into another's) is
+    /// [`crate::compose::tab_group::TabGroup`]'s job, not this one's: a
+    /// bar only ever hit-tests against its own layout, so it can't see a
+    /// tab land outside itself.
+    TabReordered { from_index: usize, to_index: usize },
 }
 
 // Shared paint implementation, written against
@@ -1421,8 +1524,8 @@ pub enum TabBarEvent {
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        fit_tab_label, tab_icon_at, TabBar, TabBarGlyphs, TabBarLayout, TabChrome, TabFrame,
-        TabIcon,
+        fit_tab_label, resolve_label_mnemonic, tab_icon_at, TabBar, TabBarGlyphs, TabBarLayout,
+        TabChrome, TabFrame, TabIcon,
     };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
@@ -1705,7 +1808,8 @@ pub(crate) mod native_surface_paint {
                 None => bounds.x + bounds.width - tab_pad,
             };
             let label_budget = (label_right_edge - cursor_x).max(0.0);
-            let label = fit_tab_label(&tab.label, label_budget, 0.0, 0.0, |s| {
+            let (display_label, mnemonic_idx) = resolve_label_mnemonic(&tab.label, bar.mnemonics);
+            let label = fit_tab_label(&display_label, label_budget, 0.0, 0.0, |s| {
                 surface.surface_measure_text(s).0
             });
             let (label_w, _) = surface.surface_measure_text(&label);
@@ -1718,6 +1822,28 @@ pub(crate) mod native_surface_paint {
                 false,
                 1.0,
             );
+
+            // Alt-mnemonic underline, painted the same way
+            // `menu_bar::native_surface_paint::paint` underlines a menu
+            // label: a thin filled rectangle under the character
+            // `mnemonic_idx` names, in the label's own `fg`. `None`
+            // whenever `bar.mnemonics` is `false` or the fitted label
+            // ellipsis-truncated past the mnemonic's own position.
+            if let Some(idx) = mnemonic_idx {
+                if let Some(ch) = label.chars().nth(idx) {
+                    let prefix: String = label.chars().take(idx).collect();
+                    let (prefix_w, _) = surface.surface_measure_text(&prefix);
+                    let (char_w, _) = surface.surface_measure_text(&ch.to_string());
+                    let underline_rect = Rect::new(
+                        cursor_x + prefix_w,
+                        text_y + line_height
+                            - crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+                        char_w.max(1.0),
+                        crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+                    );
+                    surface.surface_fill_rect(underline_rect, fg);
+                }
+            }
 
             // Closing bracket for a bracket-framed tab with no close
             // button — painted right after the label. When a close
@@ -2475,6 +2601,104 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        /// `TabBar::mnemonics` strips the `&` from the painted label and
+        /// fills a thin underline rectangle under the character right
+        /// after it, in the tab's own `fg` — the same manual-rectangle
+        /// convention `menu_bar::native_surface_paint::paint` underlines
+        /// a `MenuBarItem`'s mnemonic with.
+        #[test]
+        fn alt_mnemonic_underlines_the_char_after_ampersand() {
+            let mut b = bar(vec![tab("&File")]);
+            b.tabs[0].is_active = true;
+            b.mnemonics = true;
+            let layout = layout_for(&b, 100.0, 0.0, 60.0);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &TabChrome::default(),
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            let label_run = surface
+                .text_runs
+                .iter()
+                .find(|(_, t, _)| t == "File")
+                .expect("'&' must be stripped before the label paints");
+            let expected = Rect::new(
+                label_run.0.x,
+                label_run.0.y + label_run.0.height
+                    - crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+                7.0,
+                crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT,
+            );
+            assert!(
+                surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| (r.x - expected.x).abs() < 0.01
+                        && (r.y - expected.y).abs() < 0.01
+                        && (r.width - expected.width).abs() < 0.01
+                        && (r.height - expected.height).abs() < 0.01
+                        && *c == theme.tab_active_fg),
+                "expected an underline fill at {expected:?} in {:?}, got fills: {:?}",
+                theme.tab_active_fg,
+                surface.fills,
+            );
+        }
+
+        /// No `&` in the label means no underline fill beneath it, even
+        /// with [`TabBar::mnemonics`] set.
+        #[test]
+        fn no_ampersand_label_paints_no_mnemonic_underline_even_with_mnemonics_enabled() {
+            let mut b = bar(vec![tab("File")]);
+            b.tabs[0].is_active = true;
+            b.mnemonics = true;
+            let layout = layout_for(&b, 100.0, 0.0, 60.0);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &b,
+                &layout,
+                &[],
+                None,
+                true,
+                &TabChrome::default(),
+                TabBarPaintState::default(),
+                &mut surface,
+                &theme,
+                &Style::default(),
+                0.0,
+                0.0,
+            );
+
+            let thin_fills = surface
+                .fills
+                .iter()
+                .filter(|(r, c)| {
+                    (r.height - crate::primitives::menu_bar::native_surface_paint::UNDERLINE_HEIGHT)
+                        .abs()
+                        < 0.01
+                        && *c == theme.tab_active_fg
+                })
+                .count();
+            assert_eq!(
+                thin_fills, 0,
+                "label has no '&' and must get no underline fill"
+            );
+        }
+
         /// `bar.active_accent`, when set, paints a
         /// [`pixel::TAB_ACCENT_THICKNESS`]-tall line on the active tab
         /// chip's own inset top edge, in the accent colour.
@@ -2639,8 +2863,9 @@ pub mod cell_paint {
     #[allow(deprecated)]
     use super::TabBarHits;
     use super::{
-        fit_tab_label, tab_icon_at, tab_icon_cols, TabBar, TabBarGlyphs, TabBarLayout, TabChrome,
-        TabFrame, TabIcon, TabSeparator, TAB_CLOSE_CHAR, TAB_SEPARATOR_CHAR,
+        fit_tab_label, resolve_label_mnemonic, tab_icon_at, tab_icon_cols, TabBar, TabBarGlyphs,
+        TabBarLayout, TabChrome, TabFrame, TabIcon, TabSeparator, TAB_CLOSE_CHAR,
+        TAB_SEPARATOR_CHAR,
     };
     use crate::cell_surface::{solid_style, CellStyle, CellSurface};
     use crate::text_util::char_cell_width;
@@ -2923,8 +3148,9 @@ pub mod cell_paint {
             // the crate.
             let leading_slot = (lead + icon_cols) as f32;
             let trailing_slot = (tab_end.saturating_sub(label_end)) as f32;
+            let (display_label, mnemonic_idx) = resolve_label_mnemonic(&tab.label, bar.mnemonics);
             let fitted_label = fit_tab_label(
-                &tab.label,
+                &display_label,
                 tab_width as f32,
                 leading_slot,
                 trailing_slot,
@@ -2949,9 +3175,17 @@ pub mod cell_paint {
                     break;
                 }
                 let in_filename = ci >= prefix_len;
+                // The Alt-mnemonic underline wins over the filename accent
+                // when both would land on the same cell: `fg`'s own colour,
+                // the same convention `menu_bar::cell_paint::paint` follows
+                // for a `MenuBarItem`'s mnemonic underline, since a
+                // `CellStyle` has no "underline in the default colour"
+                // state.
                 let style = CellStyle {
                     italic: tab.is_preview,
-                    underline: if in_filename && tab.is_active {
+                    underline: if mnemonic_idx == Some(ci) {
+                        Some(fg)
+                    } else if in_filename && tab.is_active {
                         accent
                     } else {
                         None
@@ -3124,8 +3358,9 @@ pub(crate) fn cell_tab_bar_layout(
     };
     let tab_widths: Vec<usize> = (0..bar.tabs.len())
         .map(|i| {
-            let base = crate::text_util::display_width(&bar.tabs[i].label)
-                + tab_icon_cols(icons, i) as usize;
+            let (display_label, _) = resolve_label_mnemonic(&bar.tabs[i].label, bar.mnemonics);
+            let base =
+                crate::text_util::display_width(&display_label) + tab_icon_cols(icons, i) as usize;
             match reservation(i) {
                 // `[` + close glyph + `]`, replacing the plain
                 // glyph + separator reservation.
@@ -3369,7 +3604,10 @@ impl TabBar {
         let tab_name_widths: Vec<f32> = self
             .tabs
             .iter()
-            .map(|t| crate::primitives::layout_metrics::TextMeasure::width_of(&measure, &t.label))
+            .map(|t| {
+                let (display_label, _) = resolve_label_mnemonic(&t.label, self.mnemonics);
+                crate::primitives::layout_metrics::TextMeasure::width_of(&measure, &display_label)
+            })
             .collect();
         // Icon glyphs are measured in the font the rasteriser paints them
         // in, which is not always the chrome font: GTK appends a Nerd Font
@@ -3509,6 +3747,46 @@ impl WidgetAction for TabBarEvent {
     }
 }
 
+/// A pressed tab, and — once the press travels past the drag threshold —
+/// a same-bar reorder candidate tracked by hit-testing the pointer
+/// against this bar's own resolved layout.
+///
+/// `origin`/`target_index` live only in this bar's own local coordinate
+/// space; a drag that crosses into another pane's strip is
+/// [`crate::compose::tab_group::TabGroup`]'s job, which tracks its own
+/// cross-pane drag state and never re-delivers a `Move`/`Up` into this
+/// bar's own [`Interactive::handle`] once it has intercepted the
+/// originating `Down`.
+///
+/// `Point` (an `f32` pair) keeps [`TabBarState`] from deriving `Eq`,
+/// matching every other primitive's state that carries pointer geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TabBarDrag {
+    /// Index of the tab the press landed on, in `TabBar.tabs`.
+    from_index: usize,
+    /// Where the press landed, in this bar's own local coordinate space.
+    origin: Point,
+    /// Whether the press has travelled past the drag threshold.
+    active: bool,
+    /// The tab index currently under the pointer, once `active`. Starts
+    /// equal to `from_index` and tracks whichever tab [`Interactive::handle`]
+    /// resolves the pointer over (a close button counts as its own tab's
+    /// body for this purpose).
+    target_index: usize,
+}
+
+/// How far a pressed tab must travel before the press becomes a drag —
+/// one cell, or a few pixels, the same threshold
+/// [`crate::compose::tab_group::TabGroup`]'s own cross-pane tab drag
+/// uses, so a tab doesn't start reordering on a click's own sub-pixel
+/// jitter.
+fn tab_bar_drag_threshold(units: Units) -> f32 {
+    match units {
+        Units::Cells => 1.0,
+        _ => 4.0,
+    }
+}
+
 /// [`Interactive::State`] for [`TabBar`] — see this section's module doc
 /// for why it carries only the keyboard-focused tab index,
 /// [`TabChrome::focused_index`]'s live counterpart.
@@ -3516,7 +3794,7 @@ impl WidgetAction for TabBarEvent {
 /// `#[non_exhaustive]`: a future field add here is additive, same
 /// convention as [`TabBarLayout`].
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TabBarState {
     /// The tab Left/Right has moved keyboard focus to. `None` until the
     /// first arrow press. The app threads this back onto the next
@@ -3529,6 +3807,11 @@ pub struct TabBarState {
     /// [`crate::behaviour::row_window::HostLatch`]. An app that never
     /// echoes [`TabBarEvent::TabActivated`] still sees the click.
     pub active: crate::behaviour::row_window::HostLatch<Option<usize>>,
+    /// A tab press, once it travels past the drag threshold, tracked as
+    /// a same-bar reorder candidate. `None` when no tab is pressed;
+    /// cleared on release regardless of whether the drag ever became
+    /// active.
+    drag: Option<TabBarDrag>,
 }
 
 impl TabBarState {
@@ -3545,6 +3828,44 @@ impl TabBarState {
             Some(i) if i > closed => Some(i - 1),
             other => other,
         });
+    }
+
+    /// Renumber after tab `from` moves to `to` (as
+    /// [`TabBarEvent::TabReordered`] reports): the tab the active latch
+    /// names follows the same `Vec::remove` + `Vec::insert` shift an app
+    /// applies to its own tab list, so the active tab stays pointed at
+    /// the same logical tab across the reorder.
+    pub fn reorder(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        self.active.map(|idx| {
+            idx.map(|i| {
+                if i == from {
+                    to
+                } else if from < to && i > from && i <= to {
+                    i - 1
+                } else if to < from && i >= to && i < from {
+                    i + 1
+                } else {
+                    i
+                }
+            })
+        });
+    }
+
+    /// Whether a tab press has travelled past the drag threshold and is
+    /// currently being dragged to reorder — for a host that wants to
+    /// paint a drag-in-progress affordance of its own.
+    pub fn dragging_tab(&self) -> Option<usize> {
+        self.drag.filter(|d| d.active).map(|d| d.from_index)
+    }
+
+    /// The tab index an active drag is currently hovering, i.e. where it
+    /// would land if released now. `None` unless [`Self::dragging_tab`]
+    /// is also `Some`.
+    pub fn drag_target(&self) -> Option<usize> {
+        self.drag.filter(|d| d.active).map(|d| d.target_index)
     }
 }
 
@@ -3591,8 +3912,15 @@ fn tab_bar_key_to_event_string(key: &Key) -> String {
 }
 
 impl TabBar {
-    /// Dispatch one keystroke against live [`TabBarState`]. Left/Right move
-    /// `state.focused_index` (clamped into `0..tabs.len()`, starting
+    /// Dispatch one keystroke against live [`TabBarState`]. Alt+char
+    /// activates [`Self::find_alt_target`]'s tab wherever this bar's own
+    /// focus currently sits — the same "wherever focus sits" contract
+    /// [`crate::primitives::menu_bar::MenuBar::handle`]'s own Alt+char
+    /// arm documents. An Alt+char with no target (any Alt+char while
+    /// [`Self::mnemonics`] is `false`) falls through to the arms below
+    /// like any other key, so it still reaches the `KeyPressed` emit
+    /// path an app binds its own hotkeys to. Left/Right
+    /// move `state.focused_index` (clamped into `0..tabs.len()`, starting
     /// from tab `0` when nothing was focused yet); Enter/Space activate
     /// the currently focused tab; every other key is reported via
     /// [`EventCx::emit`] as the raw [`TabBarEvent::KeyPressed`] an app
@@ -3610,6 +3938,15 @@ impl TabBar {
             return Handled::Ignored;
         }
         let focused = state.focused_index.or(self.chrome.focused_index);
+        let alt_target = match key {
+            Key::Char(ch) if modifiers.alt => self.find_alt_target(*ch),
+            _ => None,
+        };
+        if let Some(index) = alt_target {
+            state.focused_index = Some(index);
+            state.activate(self, index);
+            return Handled::Event(TabBarEvent::TabActivated { index });
+        }
         match key {
             Key::Named(NamedKey::Left) => {
                 let cur = focused.unwrap_or(0);
@@ -3641,6 +3978,82 @@ impl TabBar {
                 Handled::Ignored
             }
         }
+    }
+
+    /// A pointer move while a tab press is armed (see the `Down` arm of
+    /// [`Interactive::handle`]). Travelling past [`tab_bar_drag_threshold`]
+    /// turns the press into an active drag; once active, every further
+    /// move (including this one) re-hit-tests `local` against this bar's
+    /// own `layout` and updates [`TabBarDrag::target_index`] to whichever
+    /// tab it lands on (a close button counts as its own tab's body). A
+    /// move that lands outside every tab — off either end of the strip,
+    /// or over a scroll chevron — leaves the previous target standing
+    /// rather than losing the drag.
+    ///
+    /// No drag armed (nothing pressed, or the press was on a close
+    /// button / right segment / scroll chevron) answers
+    /// [`Handled::Ignored`] so an unrelated hover-tracking `Move` still
+    /// bubbles normally.
+    fn handle_drag_move(
+        &self,
+        state: &mut TabBarState,
+        local: Point,
+        layout: &TabBarPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<TabBarEvent> {
+        let Some(drag) = state.drag.as_mut() else {
+            return Handled::Ignored;
+        };
+        if !drag.active {
+            let threshold = tab_bar_drag_threshold(cx.units());
+            if (local.x - drag.origin.x).abs() < threshold
+                && (local.y - drag.origin.y).abs() < threshold
+            {
+                return Handled::Consumed;
+            }
+            drag.active = true;
+        }
+        if let TabBarHit::Tab(index) | TabBarHit::TabClose(index) =
+            layout.layout.hit_test(local.x, local.y)
+        {
+            drag.target_index = index;
+        }
+        cx.request_redraw();
+        Handled::Consumed
+    }
+
+    /// A left release: ends a drag candidate armed by the `Down` arm of
+    /// [`Interactive::handle`], emitting [`TabBarEvent::TabReordered`]
+    /// when it became an active drag that landed on a different tab than
+    /// it started on. Always releases the pointer capture that `Down`
+    /// arm took, and always clears `state.drag`, regardless of whether a
+    /// reorder resulted.
+    fn handle_drag_release(
+        &self,
+        state: &mut TabBarState,
+        local: Point,
+        layout: &TabBarPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<TabBarEvent> {
+        // One last retarget so a release that never generated an
+        // intervening `Move` (a same-cell-sized jump) still lands on
+        // whatever tab is under the pointer right now.
+        let _ = self.handle_drag_move(state, local, layout, cx);
+        let Some(drag) = state.drag.take() else {
+            return Handled::Ignored;
+        };
+        cx.release_pointer();
+        if !drag.active {
+            return Handled::Consumed;
+        }
+        cx.request_redraw();
+        if drag.target_index == drag.from_index {
+            return Handled::Consumed;
+        }
+        Handled::Event(TabBarEvent::TabReordered {
+            from_index: drag.from_index,
+            to_index: drag.target_index,
+        })
     }
 }
 
@@ -3690,6 +4103,19 @@ impl Interactive for TabBar {
                     cx.request_focus(None);
                     state.focused_index = Some(index);
                     state.activate(self, index);
+                    // Arms a reorder candidate for this press; see
+                    // `handle_drag_move`/`handle_drag_release` for how it
+                    // becomes a `TabReordered`. Capturing the pointer here
+                    // (rather than only once the drag threshold is
+                    // crossed) is what keeps `Move`/`Up` routed to this
+                    // bar even once the pointer leaves its bounds.
+                    state.drag = Some(TabBarDrag {
+                        from_index: index,
+                        origin: *local,
+                        active: false,
+                        target_index: index,
+                    });
+                    cx.capture_pointer();
                     Handled::Event(TabBarEvent::TabActivated { index })
                 }
                 TabBarHit::TabClose(index) => {
@@ -3708,6 +4134,16 @@ impl Interactive for TabBar {
                     Handled::Ignored
                 }
             },
+            RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                ..
+            } => self.handle_drag_move(state, *local, layout, cx),
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(MouseButton::Left),
+                local,
+                ..
+            } => self.handle_drag_release(state, *local, layout, cx),
             RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
                 self.handle_key_routed(state, key, modifiers, cx)
             }
@@ -3744,6 +4180,15 @@ impl Interactive for TabBar {
             crate::UiEvent::TabBar(id, TabBarEvent::TabClosed { index }) if *id == self.id => {
                 state.close(*index);
             }
+            crate::UiEvent::TabBar(
+                id,
+                TabBarEvent::TabReordered {
+                    from_index,
+                    to_index,
+                },
+            ) if *id == self.id => {
+                state.reorder(*from_index, *to_index);
+            }
             _ => {}
         }
     }
@@ -3768,6 +4213,8 @@ mod interactive_tests {
     struct MockHost {
         focus_requests: Vec<Option<crate::interactive::SubTarget>>,
         emitted: Vec<crate::UiEvent>,
+        captures: u32,
+        releases: u32,
     }
 
     impl EventHost for MockHost {
@@ -3777,8 +4224,12 @@ mod interactive_tests {
         fn request_focus(&mut self, _id: &WidgetId, sub: Option<crate::interactive::SubTarget>) {
             self.focus_requests.push(sub);
         }
-        fn capture_pointer(&mut self, _id: &WidgetId) {}
-        fn release_pointer(&mut self) {}
+        fn capture_pointer(&mut self, _id: &WidgetId) {
+            self.captures += 1;
+        }
+        fn release_pointer(&mut self) {
+            self.releases += 1;
+        }
         fn set_cursor(&mut self, _cursor: PointerShape) {}
         fn request_redraw(&mut self) {}
         fn emit(&mut self, event: crate::UiEvent) {
@@ -3786,6 +4237,17 @@ mod interactive_tests {
         }
         fn units(&self) -> Units {
             Units::Cells
+        }
+    }
+
+    /// A left-button pointer event at `local`, the `RoutedEvent` shape
+    /// every drag test below assembles for down/move/up alike.
+    fn pointer(kind: PointerKind, local: (f32, f32)) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind,
+            sub: None,
+            local: Point::new(local.0, local.1),
+            mods: Modifiers::default(),
         }
     }
 
@@ -4111,6 +4573,220 @@ mod interactive_tests {
         }
     }
 
+    /// A press on tab 0, a move past the drag threshold onto tab 2, and a
+    /// release there reorders tab 0 to index 2 — the pointer capture
+    /// `Down` takes is released exactly once, matching the single
+    /// `capture_pointer` call.
+    #[test]
+    fn press_move_past_threshold_then_release_on_another_tab_reorders() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        for layout in layout_regimes(&b) {
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+
+            let tab0 = layout.layout.tab_center(0).expect("tab 0 visible");
+            let tab2 = layout.layout.tab_center(2).expect("tab 2 visible");
+
+            let down = b.handle(
+                &mut state,
+                &pointer(PointerKind::Down(MouseButton::Left), tab0),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(down, Handled::Event(TabBarEvent::TabActivated { index: 0 }));
+
+            let moved = b.handle(
+                &mut state,
+                &pointer(PointerKind::Move, tab2),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(moved, Handled::Consumed);
+
+            let released = b.handle(
+                &mut state,
+                &pointer(PointerKind::Up(MouseButton::Left), tab2),
+                &layout,
+                &mut cx,
+            );
+            assert_eq!(
+                released,
+                Handled::Event(TabBarEvent::TabReordered {
+                    from_index: 0,
+                    to_index: 2,
+                })
+            );
+            assert_eq!(host.captures, 1, "Down arms the drag with one capture");
+            assert_eq!(host.releases, 1, "Up releases the capture exactly once");
+        }
+    }
+
+    /// A press and release with no movement in between is a plain click,
+    /// not a reorder — the drag never crosses
+    /// [`tab_bar_drag_threshold`], so release answers [`Handled::Consumed`]
+    /// rather than a spurious `TabReordered { from_index: 0, to_index: 0 }`.
+    #[test]
+    fn press_and_release_at_the_same_point_does_not_reorder() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let tab0 = layout.layout.tab_center(0).expect("tab 0 visible");
+        let _ = b.handle(
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), tab0),
+            &layout,
+            &mut cx,
+        );
+        let released = b.handle(
+            &mut state,
+            &pointer(PointerKind::Up(MouseButton::Left), tab0),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(released, Handled::Consumed);
+        assert_eq!(host.releases, 1);
+    }
+
+    /// A drag that crosses the threshold but is released back over its
+    /// own starting tab is a no-op, not a `TabReordered { from_index: 1,
+    /// to_index: 1 }` — the same "dropped at the same position" rule
+    /// [`crate::compose::tab_drag::resolve_tab_drop`] applies to a
+    /// cross-pane drag.
+    #[test]
+    fn drag_released_back_on_its_own_tab_is_a_no_op() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let tab1 = layout.layout.tab_center(1).expect("tab 1 visible");
+        let tab2 = layout.layout.tab_center(2).expect("tab 2 visible");
+        let _ = b.handle(
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), tab1),
+            &layout,
+            &mut cx,
+        );
+        let moved = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, tab2),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(moved, Handled::Consumed);
+        let back = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, tab1),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(back, Handled::Consumed);
+        let released = b.handle(
+            &mut state,
+            &pointer(PointerKind::Up(MouseButton::Left), tab1),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(released, Handled::Consumed);
+    }
+
+    /// A move that lands outside every tab (past the last one) keeps the
+    /// drag's previous target rather than losing it, and a release there
+    /// still reorders onto that last-known target.
+    #[test]
+    fn drag_move_past_the_last_tab_keeps_the_previous_target() {
+        let b = bar(&["alpha", "beta", "gamma"], 0);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let tab0 = layout.layout.tab_center(0).expect("tab 0 visible");
+        let tab2 = layout.layout.tab_center(2).expect("tab 2 visible");
+        let _ = b.handle(
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), tab0),
+            &layout,
+            &mut cx,
+        );
+        let moved = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, tab2),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(moved, Handled::Consumed);
+
+        // Far past the strip's right edge — hit-tests to `Empty`.
+        let off_strip = (tab2.0 + 1000.0, tab2.1);
+        let moved_off = b.handle(
+            &mut state,
+            &pointer(PointerKind::Move, off_strip),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(moved_off, Handled::Consumed);
+
+        let released = b.handle(
+            &mut state,
+            &pointer(PointerKind::Up(MouseButton::Left), off_strip),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(
+            released,
+            Handled::Event(TabBarEvent::TabReordered {
+                from_index: 0,
+                to_index: 2,
+            }),
+            "the last tab under the pointer (tab 2) stays the target \
+             even once the pointer moves off the strip"
+        );
+    }
+
+    /// [`TabBarEvent::TabReordered`] delivered through [`Interactive::
+    /// follow_event`] renumbers the active-tab latch the same way an
+    /// app's own `Vec::remove` + `Vec::insert` would, for a bar naming
+    /// this one and is ignored for any other.
+    #[test]
+    fn follow_event_reorders_the_active_latch_only_for_this_bar() {
+        let b = bar(&["a", "b", "c"], 0);
+        let mut state = TabBarState::default();
+        state.activate(&b, 1);
+        assert_eq!(b.resolved_active(Some(&state)), Some(1));
+
+        let other = crate::UiEvent::TabBar(
+            WidgetId::new("elsewhere"),
+            TabBarEvent::TabReordered {
+                from_index: 0,
+                to_index: 2,
+            },
+        );
+        crate::interactive::Interactive::follow_event(&b, &mut state, &other);
+        assert_eq!(
+            b.resolved_active(Some(&state)),
+            Some(1),
+            "a reorder naming another bar must not renumber this one"
+        );
+
+        // Tab 0 moves to index 2 ("a", "b", "c" -> "b", "c", "a"); the
+        // active tab (originally index 1, "b") is now at index 0.
+        let reordered = crate::UiEvent::TabBar(
+            b.id,
+            TabBarEvent::TabReordered {
+                from_index: 0,
+                to_index: 2,
+            },
+        );
+        crate::interactive::Interactive::follow_event(&b, &mut state, &reordered);
+        assert_eq!(b.resolved_active(Some(&state)), Some(0));
+    }
+
     #[test]
     fn right_arrow_then_left_arrow_move_the_focused_index_and_clamp() {
         let b = bar(&["a", "b", "c"], 0);
@@ -4199,6 +4875,127 @@ mod interactive_tests {
         assert_eq!(
             outcome,
             Handled::Event(TabBarEvent::TabActivated { index: 1 })
+        );
+    }
+
+    /// Alt+char activates [`TabBar::find_alt_target`]'s tab regardless of
+    /// which tab (if any) keyboard focus currently names — mirroring
+    /// [`crate::primitives::menu_bar::MenuBar`]'s own Alt+char arm.
+    #[test]
+    fn alt_char_activates_the_mnemonic_tab() {
+        let b = TabBar {
+            mnemonics: true,
+            ..bar(&["&Overview", "&Settings"], 0)
+        };
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt_s = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('s'),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_s, &layout, &mut cx);
+        assert_eq!(
+            outcome,
+            Handled::Event(TabBarEvent::TabActivated { index: 1 })
+        );
+        assert_eq!(state.focused_index, Some(1));
+    }
+
+    /// Alt+char that names no tab's mnemonic is ignored rather than
+    /// falling through to the raw-key-bubble path — same as
+    /// `MenuBar::handle`'s own unmatched-mnemonic arm.
+    #[test]
+    fn alt_char_with_no_mnemonic_match_is_ignored() {
+        let b = TabBar {
+            mnemonics: true,
+            ..bar(&["&Overview"], 0)
+        };
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt_z = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('z'),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_z, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+    }
+
+    /// Alt+char is ignored while [`TabBar::mnemonics`] is `false` — the
+    /// bar advertises no underline cue in that state, so it resolves no
+    /// hidden shortcut either.
+    #[test]
+    fn alt_char_is_ignored_while_mnemonics_is_disabled() {
+        let b = bar(&["&Overview"], 0);
+        assert!(!b.mnemonics);
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt_o = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('o'),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_o, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "o".to_string(),
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            }
+            .into_ui_event(b.id)]
+        );
+    }
+
+    #[test]
+    fn alt_char_matching_no_tab_still_emits_key_pressed() {
+        let mut b = bar(&["&Overview"], 0);
+        b.mnemonics = true;
+        let layout = layout_for(&b);
+        let mut state = TabBarState::default();
+        let mut host = MockHost::default();
+        let mut cx = EventCx::new(b.id, &mut host);
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let alt_x = RoutedEvent::Key(KeyEvent {
+            key: Key::Char('x'),
+            modifiers: alt,
+            repeat: false,
+        });
+        let outcome = b.handle(&mut state, &alt_x, &layout, &mut cx);
+        assert_eq!(outcome, Handled::Ignored);
+        assert_eq!(
+            host.emitted,
+            vec![TabBarEvent::KeyPressed {
+                key: "x".to_string(),
+                modifiers: alt,
+            }
+            .into_ui_event(b.id)]
         );
     }
 
@@ -4320,6 +5117,49 @@ mod interactive_tests {
         assert!(
             painted.starts_with("main.rs"),
             "expected the first tab's label to paint at the bar's own origin, got {painted:?}"
+        );
+    }
+
+    /// `TabBar::mnemonics` strips the `&` and underlines the character
+    /// right after it, in that cell's own `fg` — the TUI counterpart of
+    /// `menu_bar::cell_paint`'s `alt_char_underlined` test.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn cell_paint_underlines_the_mnemonic_char_in_its_own_fg() {
+        let b = TabBar {
+            mnemonics: true,
+            ..bar(&["&Overview", "Settings"], 0)
+        };
+        let layout = layout_for(&b);
+        let theme = crate::theme::Theme::default();
+        let style = crate::Style::default();
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 1));
+        Primitive::paint_cells(
+            &b,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &crate::PaintEnv::new(&theme, &style),
+        );
+        let painted: String = (0..8).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            painted.starts_with("Overview"),
+            "expected the stripped label to paint with no literal '&', got {painted:?}"
+        );
+        assert!(
+            buf[(0, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "'O' (the char right after '&') must be underlined"
+        );
+        assert_eq!(
+            buf[(0, 0)].underline_color,
+            crate::tui::ratatui_color(theme.tab_active_fg)
+        );
+        assert!(
+            !buf[(1, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "'v' must not be underlined — only the mnemonic char is"
         );
     }
 
@@ -4765,6 +5605,56 @@ mod tests {
         // Edge cases: empty + out-of-bounds active.
         assert_eq!(TabBar::fit_active_scroll_offset(0, 0, 100, measure), 0);
         assert_eq!(TabBar::fit_active_scroll_offset(99, 5, 100, measure), 0);
+    }
+
+    // ── `TabBar::mnemonics` / `find_alt_target` ──────────────────────────
+
+    fn mnemonic_bar(labels: &[&str]) -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabbar:mnemonics"),
+            tabs: labels
+                .iter()
+                .map(|label| TabItem {
+                    label: label.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            mnemonics: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn find_alt_target_resolves_the_char_after_ampersand() {
+        let bar = mnemonic_bar(&["&Overview", "&Settings", "Sa&ve"]);
+        assert_eq!(bar.find_alt_target('o'), Some(0));
+        assert_eq!(bar.find_alt_target('S'), Some(1));
+        assert_eq!(bar.find_alt_target('v'), Some(2));
+        assert_eq!(bar.find_alt_target('x'), None);
+    }
+
+    #[test]
+    fn find_alt_target_falls_back_to_the_first_char_without_an_ampersand() {
+        let bar = mnemonic_bar(&["Overview"]);
+        assert_eq!(bar.find_alt_target('o'), Some(0));
+    }
+
+    #[test]
+    fn find_alt_target_is_none_while_mnemonics_is_disabled() {
+        let mut bar = mnemonic_bar(&["&Overview"]);
+        bar.mnemonics = false;
+        assert_eq!(bar.find_alt_target('o'), None);
+    }
+
+    #[test]
+    fn resolve_label_mnemonic_strips_ampersand_only_when_enabled() {
+        let (label, idx) = resolve_label_mnemonic("&Overview", true);
+        assert_eq!(&*label, "Overview");
+        assert_eq!(idx, Some(0));
+
+        let (label, idx) = resolve_label_mnemonic("&Overview", false);
+        assert_eq!(&*label, "&Overview");
+        assert_eq!(idx, None);
     }
 
     // ── D6 layout API tests (per-primitive Layout + hit_test) ────────────

@@ -117,6 +117,7 @@ _EVENT_SCOPES = {
     "tabs": "TabBar",
     "tab_bar": "TabBar",
     "status_bar": "StatusBar",
+    "tree_table_controller": "TreeTableController",
 }
 
 _NAMED_KEYS = frozenset(
@@ -190,6 +191,17 @@ def _collect_text(value: Any, out: List[str]) -> None:
             _collect_text(item, out)
         elif isinstance(item, (list, dict)):
             _collect_text(item, out)
+
+
+def _flatten_tree_nodes(nodes: List[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
+    """Every node of a `tree_table_controller`'s hierarchical `nodes`,
+    depth-first and parent before its own `children` -- the declared
+    (loaded) shape, not the widget's own expand/collapse resolution."""
+    for node in nodes:
+        yield node
+        children = node.get("children") if isinstance(node, dict) else None
+        if children:
+            yield from _flatten_tree_nodes(children)
 
 
 class Row:
@@ -272,6 +284,21 @@ def _by_index(row: Row) -> Dict[str, Any]:
     return {"idx": row.index}
 
 
+def _by_node_id(row: Row) -> Dict[str, Any]:
+    return {"id": row.descriptor.get("id")}
+
+
+def _tree_table_toggle(row: Row) -> Dict[str, Any]:
+    """`ToggleExpand`'s `expand` flips whatever `expanded` the widget's own
+    descriptor last declared for this node id -- the same base state
+    `TreeTableModel.expanded`'s own doc describes the app as seeding;
+    a user's own toggle since the last render this harness has no way to
+    see, since that only lives in the widget's own stored state."""
+    node_id = row.descriptor.get("id")
+    expanded = row.widget.descriptor.get("expanded") if isinstance(row.widget.descriptor, dict) else None
+    return {"id": node_id, "expand": node_id not in (expanded or [])}
+
+
 # (role, verb) -> the `UiEvent` variant the engine delivers for it.
 _ROW_EVENTS: Dict[str, Dict[str, Tuple[str, Callable[[Row], Dict[str, Any]]]]] = {
     "tree": {
@@ -295,6 +322,15 @@ _ROW_EVENTS: Dict[str, Dict[str, Tuple[str, Callable[[Row], Dict[str, Any]]]]] =
         "select": ("SelectionChanged", _by_index),
         "double_click": ("ItemDoubleClicked", _by_index),
         "activate": ("ItemActivated", _by_index),
+    },
+    "tree_table_controller": {
+        "click": ("RowSelected", _by_node_id),
+        "select": ("RowSelected", _by_node_id),
+        # `TreeTableModelEvent` has no separate double-click report --
+        # `RowActivated` fires for either a double click or Enter.
+        "double_click": ("RowActivated", _by_node_id),
+        "activate": ("RowActivated", _by_node_id),
+        "toggle": ("ToggleExpand", _tree_table_toggle),
     },
 }
 
@@ -427,12 +463,19 @@ class Widget:
 
     @property
     def rows(self) -> List[Row]:
-        """Every row this widget renders, in render order."""
+        """Every row this widget renders, in render order. A
+        `tree_table_controller`'s `nodes` is hierarchical rather than
+        flat, so its rows are every node depth-first, parent before its
+        own `children` -- the loaded shape the descriptor declares, not
+        the widget's own expand/collapse resolution (only its stored
+        state, not the descriptor, knows that)."""
         if not isinstance(self.descriptor, dict):
             return []
         rows = self.descriptor.get("rows")
         if rows is None:
             rows = self.descriptor.get("items")
+        if rows is None and "nodes" in self.descriptor:
+            rows = list(_flatten_tree_nodes(self.descriptor["nodes"]))
         if rows is None:
             raise TypeError(f"a {self.role!r} widget has no rows")
         return [Row(self, i, row) for i, row in enumerate(rows)]

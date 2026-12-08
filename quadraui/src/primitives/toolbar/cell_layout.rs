@@ -213,6 +213,32 @@ pub fn tui_toolbar_layout(bar: &Toolbar, area: Rect) -> ToolbarLayout {
     tui_toolbar_effective_layout(bar, area).1
 }
 
+/// [`tui_toolbar_layout_with_options`], plus the effective (possibly
+/// group-degraded) bar the returned layout's `item_idx`s address — see
+/// [`tui_toolbar_effective_layout`]. A [`ToolbarOrientation::Vertical`]
+/// bar never degrades (no [`GroupDegradeTier`] applies to a rail), so its
+/// own `effective` is `bar` unchanged.
+pub(super) fn tui_toolbar_effective_layout_with_options(
+    bar: &Toolbar,
+    area: Rect,
+    options: ToolbarLayoutOptions,
+) -> (Toolbar, ToolbarLayout) {
+    match options.orientation {
+        ToolbarOrientation::Horizontal => tui_toolbar_effective_layout(bar, area),
+        ToolbarOrientation::Vertical => (
+            bar.clone(),
+            bar.layout_with_options(
+                area.x as f32,
+                area.y as f32,
+                area.width.max(1) as f32,
+                area.height as f32,
+                options,
+                |_btn| ToolbarItemMeasure::new(1.0),
+            ),
+        ),
+    }
+}
+
 /// [`tui_toolbar_layout`], plus [`ToolbarLayoutOptions`]: a
 /// [`ToolbarOrientation::Vertical`] bar measures every item at a fixed
 /// 1-row height — the "one item per row" degrade this rasteriser uses for
@@ -223,17 +249,7 @@ pub fn tui_toolbar_layout_with_options(
     area: Rect,
     options: ToolbarLayoutOptions,
 ) -> ToolbarLayout {
-    match options.orientation {
-        ToolbarOrientation::Horizontal => tui_toolbar_layout(bar, area),
-        ToolbarOrientation::Vertical => bar.layout_with_options(
-            area.x as f32,
-            area.y as f32,
-            area.width.max(1) as f32,
-            area.height as f32,
-            options,
-            |_btn| ToolbarItemMeasure::new(1.0),
-        ),
-    }
+    tui_toolbar_effective_layout_with_options(bar, area, options).1
 }
 
 /// [`ToolbarLayoutOptions`] for the vertical icon-rail shape
@@ -276,10 +292,25 @@ pub fn tui_toolbar_layout_with_overflow(
     options: ToolbarLayoutOptions,
     priorities: &ToolbarOverflowPriorities,
 ) -> ToolbarLayout {
+    tui_toolbar_effective_layout_with_overflow(bar, area, options, priorities).1
+}
+
+/// [`tui_toolbar_layout_with_overflow`], plus the effective (possibly
+/// group-degraded) bar the returned layout's `item_idx`s address — see
+/// [`tui_toolbar_effective_layout`]. Only the `Clip` branch ever degrades
+/// (it defers to [`tui_toolbar_effective_layout_with_options`]); `Wrap`,
+/// `Menu` and a vertical rail have no [`GroupDegradeTier`] of their own,
+/// so their own `effective` is `bar` unchanged.
+pub(super) fn tui_toolbar_effective_layout_with_overflow(
+    bar: &Toolbar,
+    area: Rect,
+    options: ToolbarLayoutOptions,
+    priorities: &ToolbarOverflowPriorities,
+) -> (Toolbar, ToolbarLayout) {
     // `Clip` matches [`tui_toolbar_layout_with_options`] exactly, group
     // degrade tiers included — compute it that way instead of re-deriving.
     if options.overflow == ToolbarOverflow::Clip {
-        return tui_toolbar_layout_with_options(bar, area, options);
+        return tui_toolbar_effective_layout_with_options(bar, area, options);
     }
 
     let line_height: f32 = match options.overflow {
@@ -309,5 +340,5 @@ pub fn tui_toolbar_layout_with_overflow(
 
     layout.demote_lines_past(options, area.y as f32 + area.height as f32);
 
-    layout
+    (bar.clone(), layout)
 }

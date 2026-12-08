@@ -30,6 +30,27 @@ while that task is still suspended on its own `await`.
 `async-def`) scheduling logic `async_handler`'s own wrapper is built on,
 exposed standalone so `quadraui.app.runtime.App.confirm`/`.alert`'s
 `on_resolve` argument can accept either shape the same way.
+
+`schedule_coroutine(waker, coro)` is the task-scheduling core
+`schedule_callback` itself calls once it has decided `func` is `async def`
+and already called it to get `coro` -- exposed standalone for
+`quadraui.app.runtime.App._invoke_callback`, which is in the same spot
+*after* calling a dispatched node callback (`on_click`, `on_activate`, ...)
+and finding its return value is a coroutine rather than `None`: the
+callback has already run, so there is no `func, *args` left to re-invoke
+through `schedule_callback` itself.
+
+`progress(waker, cb)` is a thread-safe reporter for a background worker
+(an `asyncio.to_thread` call, or a raw thread) that posts many values in
+quick succession -- a byte count, a percentage -- where rendering every
+single one would either flood the loop with a `step()`/render per value or
+(worse, for a plain synchronous callback) block the worker on each one
+until the UI thread gets around to it. `report(value)` returns instantly
+from any thread; at most one `cb(value)` runs per event-loop iteration,
+always with the most recently reported value, so a burst of values
+between two iterations coalesces to its last one -- the same reasoning
+`async_handler`'s own "later events queue" doc gives for not running a
+handler's continuation inline.
 """
 
 from __future__ import annotations
@@ -37,11 +58,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-from typing import Any, Awaitable, Callable, Coroutine, Union, cast
+import threading
+from typing import Any, Awaitable, Callable, Coroutine, Dict, Optional, Union, cast
 
 from ._quadraui import QuiApp, QuiAppWaker
 
-__all__ = ["run", "async_handler", "schedule_callback"]
+__all__ = ["run", "async_handler", "schedule_callback", "schedule_coroutine", "progress"]
 
 #: `quadraui-node`'s own `run` (`js/index.ts`) defaults its matching
 #: fallback poll to 250ms for the same reason documented there: most of
@@ -154,30 +176,32 @@ def _is_async_callable(handler: Callable[[Any], Any]) -> bool:
     return call is not None and inspect.iscoroutinefunction(call)
 
 
-def schedule_callback(waker: "QuiAppWaker", func: Callable[..., Any], *args: Any) -> None:
-    """Calls `func(*args)` directly when `func` is a plain callable, or
-    schedules it as a fire-and-forget task on the currently running asyncio
-    loop (needs one) when it is an `async def` -- the exact dual shape
-    `async_handler`'s own wrapped dispatch gives a registered event
-    handler, factored out here so `quadraui.app.runtime.App.confirm`/
-    `.alert`'s own `on_resolve` argument can accept either shape the same
-    way, without duplicating the scheduling logic.
+def schedule_coroutine(waker: "QuiAppWaker", coro: "Coroutine[Any, Any, Any]") -> "asyncio.Task[Any]":
+    """Schedules an already-produced coroutine as a fire-and-forget task on
+    the currently running asyncio loop (needs one) and returns that task --
+    the scheduling core `schedule_callback` itself uses once it has decided
+    `func` is `async def` and already called it, factored out here so a
+    caller that already has a coroutine in hand (because *it* already
+    called the `async def` to get one -- see
+    `quadraui.app.runtime.App._invoke_callback`'s own doc for exactly that
+    shape) doesn't need to go back through a `func, *args` call it cannot
+    redo.
 
-    Once a scheduled task finishes, `waker.notify()` prompts an immediate
-    re-step through `run`'s own wake-notify hook, so a state mutation the
-    task made after its last `await` becomes visible without waiting for
+    Once the task finishes, `waker.notify()` prompts an immediate re-step
+    through `run`'s own wake-notify hook, so a state mutation the task made
+    after its last `await` becomes visible without waiting for
     `fallback_interval` to elapse -- same reasoning as `async_handler`'s
     own doc. An exception the task raised is handed to the loop's own
     exception handler (the default one logs it to stderr) rather than
     propagated or silently dropped, since by the time it raises there is
     no caller left on the stack to catch it.
-    """
-    if not _is_async_callable(func):
-        func(*args)
-        return
 
+    The returned task is also how a caller (`App._invoke_callback`,
+    `App.confirm`'s `_resolve`) tracks it as still-outstanding work --
+    `App.drain` waits on exactly these.
+    """
     loop = asyncio.get_running_loop()
-    task = loop.create_task(cast(Coroutine[Any, Any, Any], func(*args)))
+    task = loop.create_task(coro)
 
     def _on_done(done: "asyncio.Task[Any]") -> None:
         if not done.cancelled():
@@ -185,7 +209,7 @@ def schedule_callback(waker: "QuiAppWaker", func: Callable[..., Any], *args: Any
             if exc is not None:
                 loop.call_exception_handler(
                     {
-                        "message": "exception in quadraui.aio.schedule_callback task",
+                        "message": "exception in quadraui.aio.schedule_coroutine task",
                         "exception": exc,
                         "task": done,
                     }
@@ -193,6 +217,28 @@ def schedule_callback(waker: "QuiAppWaker", func: Callable[..., Any], *args: Any
         waker.notify()
 
     task.add_done_callback(_on_done)
+    return task
+
+
+def schedule_callback(waker: "QuiAppWaker", func: Callable[..., Any], *args: Any) -> "Optional[asyncio.Task[Any]]":
+    """Calls `func(*args)` directly when `func` is a plain callable, or
+    schedules it (via `schedule_coroutine`) as a fire-and-forget task on the
+    currently running asyncio loop (needs one) when it is an `async def` --
+    the exact dual shape `async_handler`'s own wrapped dispatch gives a
+    registered event handler, factored out here so
+    `quadraui.app.runtime.App.confirm`/`.alert`'s own `on_resolve` argument
+    can accept either shape the same way, without duplicating the
+    scheduling logic.
+
+    Returns the scheduled `asyncio.Task` (so a caller can track it as
+    outstanding work, e.g. `App.drain`), or `None` when `func` was plain and
+    already ran to completion before this returned.
+    """
+    if not _is_async_callable(func):
+        func(*args)
+        return None
+
+    return schedule_coroutine(waker, cast(Coroutine[Any, Any, Any], func(*args)))
 
 
 _run_async_method.__doc__ = (
@@ -262,3 +308,62 @@ def async_handler(
         schedule_callback(waker, handler, event)
 
     return _dispatch
+
+
+def progress(waker: "QuiAppWaker", cb: Callable[[Any], Any]) -> Callable[[Any], None]:
+    """Returns `report`, a thread-safe callable a background worker (an
+    `asyncio.to_thread` call, or a raw `threading.Thread`) posts many
+    values to in quick succession -- a byte count, a row index, a percent
+    complete. `report` itself never blocks and never raises: it records
+    `value` and, unless a delivery is already pending, schedules one via
+    `asyncio.get_running_loop().call_soon_threadsafe` on the loop that was
+    running when `progress()` was called (so `report` is safe to call from
+    any thread, but `progress()` itself must be called from the UI
+    thread -- inside a dispatched callback, a scheduled task, or any other
+    point already running on `app`'s own loop).
+
+    At most one delivery is ever in flight: a second, third, ... `report`
+    call that lands before the pending one has run just overwrites the
+    value it will deliver, so a burst of calls between two event-loop
+    iterations coalesces to the last one -- the one case this skips
+    delivering entirely is a value overwritten before its own delivery
+    ever got to run. `cb(value)` runs on the UI thread with whichever
+    value was most recently reported by the time the delivery actually
+    runs, which is the final one once the worker itself has finished (there
+    is nothing left to overwrite it with). `cb` may itself be `async def`
+    -- delivered through `schedule_callback`, so it gets the same
+    plain-callable-or-coroutine dual shape every other callback in this
+    module accepts.
+
+    Each delivery calls `waker.notify()` afterwards (same reasoning as
+    `schedule_coroutine`'s own doc) so a live `run`/`run_async` session
+    re-steps and renders the value `cb` just applied; a headless caller
+    not driving that loop instead drives `step()` (or `App.drain`) by
+    hand, same as every other scheduled callback in this module.
+
+    Cancelling whatever task is running the worker stops it from calling
+    `report` again, which is all that is needed to stop further delivery
+    -- `report` only ever reacts to a call that already happened, so there
+    is nothing here to separately cancel.
+    """
+    loop = asyncio.get_running_loop()
+    lock = threading.Lock()
+    state: Dict[str, Any] = {"value": None, "scheduled": False}
+
+    def _deliver() -> None:
+        with lock:
+            value = state["value"]
+            state["value"] = None
+            state["scheduled"] = False
+        schedule_callback(waker, cb, value)
+        waker.notify()
+
+    def report(value: Any) -> None:
+        with lock:
+            state["value"] = value
+            if state["scheduled"]:
+                return
+            state["scheduled"] = True
+        loop.call_soon_threadsafe(_deliver)
+
+    return report

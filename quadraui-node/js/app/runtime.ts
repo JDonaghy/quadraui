@@ -28,17 +28,115 @@
 // redraw" call: `QuiApp` already repaints once per `step()` whenever a
 // render callback is registered (see `../index.ts`'s own `run`/`pump`
 // doc), so the mutation a callback makes is already visible by the time
-// that same `step()` returns.
+// that same `step()` returns. An `async` `on*` callback already runs to
+// its first `await` inline (JS, unlike `quadraui-py`'s own coroutines,
+// needs no explicit scheduling step for that part), but the mutation it
+// makes *after* that `await` only renders once something steps again --
+// `App._invokeCallback` tracks the promise it returns so `App.drain` can
+// wait for exactly that, and wakes the owning `QuiApp` so a live
+// `runTui()`/`runNative()` session re-steps and renders it without
+// waiting on its own fallback poll.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { QuiAppActions, RenderCtx, WidgetState, RunHandle } from "../index";
+import type { QuiAppActions, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
 import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
+import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
 
-type AnyCallback = (...args: unknown[]) => void;
+type AnyCallback = (...args: unknown[]) => unknown;
 type Registry = Record<string, Record<string, AnyCallback>>;
+
+/** Whether `value` is a promise (or any other thenable) -- the signal `App._invokeCallback`/`progress` use to tell an `async` callback's return value apart from a plain one. */
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+/**
+ * Resolves `true` once any one of `promises` settles, or `false` once
+ * `timeoutMs` elapses first -- the race `App.drain` runs on each of its
+ * own iterations. Clears its timer either way, so a `drain` call that
+ * keeps looping (the common case: several promises outstanding, most
+ * finishing well inside the deadline) never leaves a stray `setTimeout`
+ * running past the point its own result stopped mattering.
+ */
+function raceAgainstTimeout(promises: ReadonlyArray<Promise<unknown>>, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    Promise.race(promises).then(
+      () => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+    );
+  });
+}
+
+/**
+ * A thread-safe-in-spirit, coalescing reporter for a worker that posts
+ * many values in quick succession -- a byte count, a row index, a percent
+ * complete -- where rendering every single one would flood the event loop
+ * with a `step()`/render per value. Mirrors `quadraui-py`'s own
+ * `quadraui.aio.progress(waker, cb)`; see that function's own doc for the
+ * full coalescing contract ("at most one delivery in flight; a report
+ * that lands before the pending one has run just overwrites the value it
+ * will deliver").
+ *
+ * In Node there is no separate OS thread sharing this process's memory the
+ * way a Python background thread does -- the idiomatic equivalent is a
+ * `worker_threads.Worker`'s `postMessage`, which already lands on this
+ * (the main) thread's own event loop by the time anything here runs. The
+ * returned `report` is what a `"message"` handler for that worker (or any
+ * other source of frequent values already running on this event loop)
+ * calls; it still coalesces a burst of same-tick calls to the last one,
+ * delivering through `setImmediate` -- the next turn of the event loop,
+ * same granularity `quadraui-py`'s own `call_soon_threadsafe` delivers at.
+ *
+ * `cb` may itself be `async`; a rejection it raises is reported to
+ * `console.error` rather than propagated (there is nothing left on the
+ * stack to catch it by the time it rejects) or silently dropped. Each
+ * delivery posts {@link PROGRESS_WAKE} afterwards so a live
+ * `runTui()`/`runNative()` session re-steps and renders the value `cb`
+ * just applied.
+ */
+export function progress<T>(waker: QuiAppWaker, cb: (value: T) => unknown): (value: T) => void {
+  let pending: { value: T } | null = null;
+  let scheduled = false;
+
+  const deliver = (): void => {
+    const slot = pending;
+    pending = null;
+    scheduled = false;
+    if (slot === null) {
+      return;
+    }
+    const result = cb(slot.value);
+    if (isPromiseLike(result)) {
+      Promise.resolve(result).catch((error: unknown) => {
+        console.error("exception in a quadraui.aio progress callback", error);
+      });
+    }
+    waker.post(PROGRESS_WAKE);
+  };
+
+  return (value: T): void => {
+    pending = { value };
+    if (scheduled) {
+      return;
+    }
+    scheduled = true;
+    setImmediate(deliver);
+  };
+}
 type ComponentStates = Map<unknown, Record<string, unknown>>;
 
 /**
@@ -268,6 +366,24 @@ function isQuitKey(event: unknown): boolean {
 /** The `User` payload {@link App.quit} posts when it is called outside a dispatch, so the next step's handler call sees it and ends the run. */
 const QUIT_WAKE = "quadraui.app:quit";
 
+/**
+ * The `User` payload `App._invokeCallback` posts once an `async` node
+ * callback's returned promise settles, so a live `runTui()`/`runNative()`
+ * session (driven by `../index.ts`'s own wake-driven `run`) re-steps and
+ * renders whatever mutation it made after its own `await` without waiting
+ * on `run`'s fallback poll. `_handleEvent` recognizes and swallows it the
+ * same way it already does {@link QUIT_WAKE} -- it carries no payload of
+ * its own; the step this triggers renders current state regardless.
+ */
+const ASYNC_CALLBACK_WAKE = "quadraui.app:async-callback";
+
+/**
+ * {@link progress}'s own `User` wake, posted after each coalesced
+ * delivery for the same reason {@link ASYNC_CALLBACK_WAKE} is -- so a live
+ * session re-steps and renders the value its `cb` just applied.
+ */
+export const PROGRESS_WAKE = "quadraui.aio:progress";
+
 const ACTIVATE_KEY_NAMES = new Set(["Enter", " "]);
 
 function isActivateKey(name: string | null): boolean {
@@ -324,6 +440,12 @@ const CONTAINER_EVENT_MAP: Record<
   TabBar: {
     TabClosed: ["on_close", (p) => [p.index]],
     TabActivated: ["on_activate", (p) => [p.index]],
+    TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
+  },
+  Breadcrumbs: {
+    CrumbClicked: ["on_click", (p) => [p.index]],
+    EditRequested: ["on_edit_request", () => []],
+    CrumbMenuRequested: ["on_crumb_menu", (p) => [p.index, p.position]],
   },
   StatusBar: {
     SegmentClicked: ["on_segment_click", (p) => [p.id]],
@@ -337,6 +459,8 @@ const CONTAINER_EVENT_MAP: Record<
     CellEditChanged: ["on_edit_change", (p) => [p.row, p.col, p.edit]],
     CellEditCommitted: ["on_edit_commit", (p) => [p.row, p.col, p.text]],
     CellEditCancelled: ["on_edit_cancel", (p) => [p.row, p.col]],
+    CellToggled: ["on_toggle", (p) => [p.row, p.col, p.checked]],
+    CellClicked: ["on_cell_click", (p) => [p.row, p.col, p.button]],
   },
   Editor: {
     Pointer: ["on_pointer", (p) => [p.hit, p.col, p.kind, p.mods]],
@@ -351,8 +475,8 @@ const CONTAINER_EVENT_MAP: Record<
  * extractArgs]` -- the shape every typed field builder's own
  * `onChange`/`onSubmit` keyword documents, and the one every standalone
  * leaf that reuses this event shape (`Checkbox`, `Slider`, `Select`,
- * `Password`, `TextArea` -- see `quadraui_binding_core::extra_paint`'s own
- * doc) shares with it.
+ * `Password`, `TextArea`, `ComboBox` -- see
+ * `quadraui_binding_core::extra_paint`'s own doc) shares with it.
  *
  * Unlike {@link CONTAINER_EVENT_MAP}, which is keyed by the event's own
  * wrapper id (one widget per event), `_dispatchFormField` looks this up
@@ -363,6 +487,12 @@ const CONTAINER_EVENT_MAP: Record<
  * is correct for both shapes without needing to know which one it's
  * looking at. `ButtonClicked` is not here -- `_dispatchButtonClicked`
  * claims it first, with its own click-vs-activation split.
+ *
+ * `ComboBox` is a controlled component (see its own doc in `nodes.ts`):
+ * every one of its four `FormEvent` variants, including
+ * `ComboBoxHighlightChanged` (Up/Down moving the dropdown cursor), maps
+ * to a callback here, and the app must apply each one back onto the
+ * descriptor for the box to do anything past the first keystroke.
  */
 const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unknown>) => unknown[]]> = {
   ToggleChanged: ["on_change", (p) => [p.value]],
@@ -370,6 +500,10 @@ const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unk
   TextInputCommitted: ["on_submit", (p) => [p.value]],
   SliderChanged: ["on_change", (p) => [p.value]],
   DropdownChanged: ["on_change", (p) => [p.selected_idx]],
+  ComboBoxTextChanged: ["on_text_change", (p) => [p.value]],
+  ComboBoxHighlightChanged: ["on_highlight_change", (p) => [p.index]],
+  ComboBoxCommitted: ["on_commit", (p) => [p.value]],
+  ComboBoxCancelled: ["on_cancel", () => []],
 };
 
 /**
@@ -482,6 +616,7 @@ export class App {
    */
   _registry: Registry = {};
   _componentStates: ComponentStates = new Map();
+  _menuViews: Record<string, Record<string, unknown>> = {};
   _focusedId: string | null = null;
   /**
    * The resolver for a pending `confirm`/`alert` promise, waiting on
@@ -493,6 +628,13 @@ export class App {
    * through `_dispatch` to `onEvent` like any other unclaimed one.
    */
   private _pendingDialogResolve: ((id: string) => void) | null = null;
+  /**
+   * The promise an `async` node callback (`onClick`, `onActivate`, ...)
+   * returned, for every one still outstanding -- see
+   * {@link _invokeCallback}'s own doc. {@link drain} waits on exactly
+   * these.
+   */
+  private _pendingCallbacks: Set<Promise<unknown>> = new Set();
   /** The exception a failed reload recorded, or `null` after a successful one. */
   reloadError: unknown = null;
   /** How many reloads have succeeded and rendered. */
@@ -733,6 +875,84 @@ export class App {
     return true;
   }
 
+  // --- async callbacks / drain -----------------------------------------------
+
+  /**
+   * Calls a node-registered `on*` callback with `args`. An `async`
+   * callback's body already runs to its first `await` inline -- calling
+   * it is all JS needs to start it running, unlike a Python coroutine,
+   * which needs scheduling on a loop before anything in its body runs at
+   * all. What this adds past that plain call: the returned promise is
+   * tracked in `_pendingCallbacks` until it settles (so {@link drain} can
+   * tell whether a render triggered by one of these is still
+   * outstanding), and once it does, `_quitWaker.post(ASYNC_CALLBACK_WAKE)`
+   * wakes a live `runTui()`/`runNative()` session so it re-steps and
+   * renders whatever mutation the callback made after its own `await`
+   * without waiting on that session's own fallback poll. A rejection is
+   * reported to `console.error` rather than left an unhandled rejection or
+   * propagated into dispatch, which by the time it rejects has long since
+   * returned -- the same "no caller left on the stack to catch it" reason
+   * `quadraui-py`'s own `schedule_coroutine` gives.
+   *
+   * A plain (non-`async`) callback's return value is not a promise, so
+   * this does nothing past calling it -- no behavioural difference from
+   * calling it directly.
+   */
+  private _invokeCallback(callback: AnyCallback, ...args: unknown[]): void {
+    const result = callback(...args);
+    if (!isPromiseLike(result)) {
+      return;
+    }
+    const settled: Promise<unknown> = Promise.resolve(result)
+      .catch((error: unknown) => {
+        console.error("exception in a quadraui.app async on* callback", error);
+      })
+      .finally(() => {
+        this._pendingCallbacks.delete(settled);
+        this._quitWaker.post(ASYNC_CALLBACK_WAKE);
+      });
+    this._pendingCallbacks.add(settled);
+  }
+
+  /**
+   * Steps this headless app until every promise `_invokeCallback`
+   * scheduled has settled and the render its mutation produced has
+   * already happened, or `timeoutMs` elapses first -- the deterministic
+   * "wait for background work, then check the screen" a headless test
+   * needs instead of a hand-rolled retry loop around `step()`.
+   *
+   * Steps once immediately (so an event already pushed, e.g. by
+   * `pushEvent`, dispatches and gets a chance to schedule a promise
+   * before this looks at `_pendingCallbacks` at all), then alternates
+   * waiting for at least one outstanding promise to settle with another
+   * `step()` -- which renders whatever that promise's own mutation left
+   * behind -- until none remain. A promise one of those steps goes on to
+   * schedule (a callback's own continuation scheduling another, or a
+   * fresh event dispatched by that render) is picked up by the next loop
+   * iteration, same as the first.
+   *
+   * Returns `true` once every promise has settled and rendered; `false`
+   * if `timeoutMs` elapses first with some still outstanding -- this
+   * never rejects on a timeout, so a caller checks the return value
+   * rather than catching an exception.
+   */
+  async drain(timeoutMs = 5000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    this.step();
+    while (this._pendingCallbacks.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return false;
+      }
+      const settledInTime = await raceAgainstTimeout(Array.from(this._pendingCallbacks), remaining);
+      if (!settledInTime) {
+        return false;
+      }
+      this.step();
+    }
+    return true;
+  }
+
   // --- render / dispatch ---------------------------------------------------
 
   /** Re-runs `view()` through `walk`, rebuilding `_registry`/`_componentStates`, and returns the wire tree. Exposed (not actually private) for the same reason `_registry` is. */
@@ -769,7 +989,12 @@ export class App {
       // -- see `RenderCtx`'s own doc (`../index.ts`) for the staleness
       // contract past that point.
       const ctx = getCurrentCtx() as RenderCtx;
-      wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+      _setCurrentMenuViews(this._menuViews);
+      try {
+        wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+      } finally {
+        _setCurrentMenuViews(null);
+      }
     } catch (error) {
       this._migrateNextRender = migrate;
       throw error;
@@ -811,6 +1036,17 @@ export class App {
       this._watcher !== null
     ) {
       this.reloadIfChanged();
+      return;
+    }
+    if (
+      typeof event === "object" &&
+      event !== null &&
+      ((event as Record<string, unknown>).User === ASYNC_CALLBACK_WAKE ||
+        (event as Record<string, unknown>).User === PROGRESS_WAKE)
+    ) {
+      // Carries no payload of its own -- `_handle`'s own caller (`step`)
+      // already re-rendered by the time this runs, same as every other
+      // event; nothing further to do with it here.
       return;
     }
     if (typeof event === "object" && event !== null && "FocusChanged" in (event as object)) {
@@ -858,7 +1094,7 @@ export class App {
       return false;
     }
     if (!("hit" in obj)) {
-      callback();
+      this._invokeCallback(callback);
     }
     return true;
   }
@@ -891,7 +1127,7 @@ export class App {
       if (callback === undefined) {
         return false;
       }
-      callback(...extractArgs(payload));
+      this._invokeCallback(callback, ...extractArgs(payload));
       return true;
     }
     return false;
@@ -933,7 +1169,7 @@ export class App {
         if (isActivateKey(name)) {
           const callback = focusedCallbacks?.on_click;
           if (callback !== undefined) {
-            callback();
+            this._invokeCallback(callback);
             return true;
           }
         } else if (name === "Escape") {
@@ -943,7 +1179,7 @@ export class App {
           // see `TextField`'s own doc.
           const callback = focusedCallbacks?.on_cancel;
           if (callback !== undefined) {
-            callback();
+            this._invokeCallback(callback);
             return true;
           }
         }
@@ -958,7 +1194,7 @@ export class App {
       const payload = obj.ButtonActivated as { widget: string };
       const callback = this._registry[payload.widget]?.on_click;
       if (callback !== undefined) {
-        callback();
+        this._invokeCallback(callback);
         return true;
       }
       return false;
@@ -975,13 +1211,51 @@ export class App {
       return this._dispatchMessageDialogResolved(obj);
     }
 
+    // `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is
+    // open and where the highlight sits -- scoped to a bar id this
+    // render actually saw a `MenuBar(...)` node for (seeded into
+    // `_menuViews` by that node's own `build`, see `./nodes.ts`'s doc):
+    // claimed here so `view()` never has to pattern-match `AppMenu`
+    // itself. A `menu_bar` id built from a raw wire object instead (no
+    // `MenuBar` node, so never seeded) falls through unclaimed, to
+    // whatever `onEvent` logic that app already wrote for it.
+    if ("AppMenu" in obj) {
+      const inner = obj.AppMenu;
+      if (!Array.isArray(inner) || inner.length !== 2) {
+        return false;
+      }
+      const [barId, activation] = inner as [string, unknown];
+      if (!(barId in this._menuViews) || typeof activation !== "object" || activation === null) {
+        return false;
+      }
+      const changed = (activation as Record<string, unknown>).Changed as Record<string, unknown> | undefined;
+      if (changed === undefined) {
+        return false;
+      }
+      this._menuViews[barId] = changed;
+      return true;
+    }
+
+    // A menu item was activated -- a native install's own menu or a
+    // `menu_bar` leaf's in-window dropdown report the same event (see
+    // `MenuBar`'s own doc), so one lookup covers both.
+    if ("MenuActivated" in obj) {
+      const widget = obj.MenuActivated as string;
+      const callback = this._registry[widget]?.on_activate;
+      if (callback !== undefined) {
+        this._invokeCallback(callback, widget);
+        return true;
+      }
+      return false;
+    }
+
     // A windowed widget asking for another slice of its rows: a top-level
     // event keyed by the payload's own widget id.
     if ("RowsRequested" in obj) {
       const payload = obj.RowsRequested as { id: string; start: number; count: number };
       const callback = this._registry[payload.id]?.on_rows_requested;
       if (callback !== undefined) {
-        callback(payload.start, payload.count);
+        this._invokeCallback(callback, payload.start, payload.count);
         return true;
       }
       return false;
@@ -992,6 +1266,21 @@ export class App {
         continue;
       }
       const [widgetId, activation] = obj[container] as [string, unknown];
+      if (typeof activation === "string") {
+        // A unit variant (no payload) arrives as a bare string, e.g.
+        // `Breadcrumbs`' own `EditRequested`.
+        const entry = variants[activation];
+        if (entry === undefined) {
+          return false;
+        }
+        const [callbackName, extractArgs] = entry;
+        const callback = this._registry[widgetId]?.[callbackName];
+        if (callback !== undefined) {
+          this._invokeCallback(callback, ...extractArgs({}));
+          return true;
+        }
+        return false;
+      }
       if (typeof activation !== "object" || activation === null) {
         return false;
       }
@@ -1000,7 +1289,7 @@ export class App {
         if (variantName in activationObj) {
           const callback = this._registry[widgetId]?.[callbackName];
           if (callback !== undefined) {
-            callback(...extractArgs(activationObj[variantName] as Record<string, unknown>));
+            this._invokeCallback(callback, ...extractArgs(activationObj[variantName] as Record<string, unknown>));
             return true;
           }
           return false;

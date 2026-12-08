@@ -16,6 +16,11 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+### Added
+
+- `MenuBar(menus, options)`, built from `Menu(label, items, options)`, `MenuItem(label, options)` and `MenuSeparator()` instead of a raw `menu_bar` wire object (#3091). `onActivate(itemId)` fires from either the native menu install's own `UiEvent::MenuActivated` or the in-window dropdown's -- one callback covers both. `App` keeps the dropdown's own open/focus state across renders itself, per bar id, so `view()` never has to pattern-match `UiEvent::AppMenu`'s `Changed` payload by hand the way a raw `menu_bar` object still requires.
+
 ## [0.15.0] - 2026-12-03
 ### Added
 

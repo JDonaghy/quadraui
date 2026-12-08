@@ -1,0 +1,80 @@
+  0| using System;
+      0..5 keyword "using"
+      6..12 type "System"
+      12..13 punctuation.delimiter ";"
+  1| // comment
+      0..10 comment "// comment"
+  2| namespace Demo
+      0..9 keyword "namespace"
+      10..14 type "Demo"
+  3| {
+      0..1 punctuation.bracket "{"
+  4|     public class Greeter
+      4..10 keyword "public"
+      11..16 keyword "class"
+      17..24 type "Greeter"
+  5|     {
+      4..5 punctuation.bracket "{"
+  6|         public string Name { get; set; }
+      8..14 keyword "public"
+      15..21 type "string"
+      27..28 punctuation.bracket "{"
+      29..32 keyword "get"
+      32..33 punctuation.delimiter ";"
+      34..37 keyword "set"
+      37..38 punctuation.delimiter ";"
+      39..40 punctuation.bracket "}"
+  7|
+  8|         public void Greet(int times)
+      8..14 keyword "public"
+      15..19 type "void"
+      20..25 function "Greet"
+      25..26 punctuation.bracket "("
+      26..29 type "int"
+      35..36 punctuation.bracket ")"
+  9|         {
+      8..9 punctuation.bracket "{"
+ 10|             var msg = $"Hi {Name}";
+      12..15 keyword "var"
+      20..21 operator "="
+      22..34 string "$\"Hi {Name}\""
+      34..35 punctuation.delimiter ";"
+ 11|             for (int i = 0; i < times; i++)
+      12..15 keyword.control "for"
+      16..17 punctuation.bracket "("
+      17..20 type "int"
+      23..24 operator "="
+      25..26 number "0"
+      26..27 punctuation.delimiter ";"
+      30..31 operator "<"
+      37..38 punctuation.delimiter ";"
+      40..42 operator "++"
+      42..43 punctuation.bracket ")"
+ 12|             {
+      12..13 punctuation.bracket "{"
+ 13|                 Console.WriteLine(msg + "\n" + 'c' + 1.5 + true + null);
+      23..24 punctuation.delimiter "."
+      24..33 variable "WriteLine"
+      33..34 punctuation.bracket "("
+      38..39 operator "+"
+      40..44 string "\"\\n\""
+      41..43 escape "\\n"
+      45..46 operator "+"
+      47..50 string "'c'"
+      51..52 operator "+"
+      53..56 number "1.5"
+      57..58 operator "+"
+      59..63 boolean "true"
+      64..65 operator "+"
+      66..70 constant "null"
+      70..71 punctuation.bracket ")"
+      71..72 punctuation.delimiter ";"
+ 14|             }
+      12..13 punctuation.bracket "}"
+ 15|         }
+      8..9 punctuation.bracket "}"
+ 16|     }
+      4..5 punctuation.bracket "}"
+ 17| }
+      0..1 punctuation.bracket "}"
+ 18|

@@ -101,6 +101,19 @@ fn default_true() -> bool {
     true
 }
 
+/// [`CellGrid::default_row_height`]'s wire default when omitted — matches
+/// [`CellGrid::new`], and is never actually read by a descriptor that sets
+/// [`CellGrid::row_height`] instead (see that field's doc).
+fn default_row_height_native() -> f32 {
+    1.0
+}
+
+/// [`CellGrid::default_col_width`]'s wire default when omitted — see
+/// [`default_row_height_native`].
+fn default_col_width_native() -> f32 {
+    8.0
+}
+
 /// Horizontal alignment for one cell's text.
 ///
 /// `#[non_exhaustive]` so a future variant can land without breaking an
@@ -198,24 +211,97 @@ impl CellStyle {
     }
 }
 
-/// One cell's already-formatted display text plus its optional style.
+/// What a [`Cell`] behaves and paints as — see [`Cell::kind`].
+///
+/// `#[non_exhaustive]` so a future variant can land without breaking an
+/// external exhaustive `match` — see `CLAUDE.md`'s *Downstream
+/// consumers* section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CellKind {
+    /// Plain already-formatted text — [`Cell::text`] painted as-is. The
+    /// default.
+    #[default]
+    Text,
+    /// A boolean toggle — Bruno's/VS Code's checkbox column. Paints a
+    /// real checkbox on a pixel backend and `[x]`/`[ ]` on TUI, through
+    /// the same per-kind control painter a label-less [`crate::Checkbox`]
+    /// uses (`crate::primitives::form::paint_bare_field_pixels`/
+    /// `cell_paint::paint_bare_field` with [`crate::primitives::form::FieldKind::Toggle`]),
+    /// so the two can't drift apart. A click or Space flips `checked` and
+    /// reports [`CellGridEvent::CellToggled`] instead of starting an edit
+    /// — [`CellGrid::edit_on_click`] has no effect on a checkbox cell.
+    Checkbox { checked: bool },
+}
+
+/// One cell's already-formatted display text plus its optional style and
+/// kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Cell {
+    /// Already-formatted display text. Ignored for a [`CellKind::Checkbox`]
+    /// cell, which paints its own glyph instead.
     pub text: String,
     #[serde(default)]
     pub style: CellStyle,
+    /// What this cell behaves and paints as — see [`CellKind`].
+    #[serde(default)]
+    pub kind: CellKind,
 }
 
 impl Cell {
-    /// A plain cell with default style.
+    /// A plain text cell with default style.
     #[must_use]
     pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             style: CellStyle::default(),
+            kind: CellKind::Text,
         }
     }
+
+    /// A [`CellKind::Checkbox`] cell at `checked`. Its `text` stays
+    /// empty — a checkbox paints its own glyph, never a text run.
+    #[must_use]
+    pub fn checkbox(checked: bool) -> Self {
+        Self {
+            text: String::new(),
+            style: CellStyle::default(),
+            kind: CellKind::Checkbox { checked },
+        }
+    }
+}
+
+/// One column's width in [`CellGrid::col_sizes`] — a fixed portable size,
+/// or a proportional share of the pane's leftover width, the CSS Grid
+/// `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description
+/// table gives its last two columns `Fr(1.0)` each to split whatever
+/// width is left over evenly, the way Bruno or VS Code's own property
+/// grids stretch to the pane instead of truncating at a fixed pixel
+/// count.
+///
+/// `#[non_exhaustive]` so a future variant can land without breaking an
+/// external exhaustive `match` — see `CLAUDE.md`'s *Downstream
+/// consumers* section.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum CellColumnWidth {
+    /// Fixed width in portable units — `1.0` is one character's advance
+    /// on every backend, the same convention [`CellGrid::col_width`]
+    /// uses.
+    Fixed(f32),
+    /// A share of the width left over once every [`CellColumnWidth::Fixed`]
+    /// column (plus every column with no [`CellGrid::col_sizes`] entry,
+    /// at its own resolved default/override width) and the row-header/
+    /// scrollbar chrome are subtracted. Every `Fr` column in
+    /// [`CellGrid::col_sizes`] splits that remainder by weight —
+    /// `Fr(1.0)` and `Fr(1.0)` split it evenly, `Fr(2.0)` takes twice
+    /// `Fr(1.0)`'s share. A weight `<= 0.0` gets no share at all (its
+    /// column collapses to zero width rather than panicking on a
+    /// division by a non-positive total).
+    Fr(f32),
 }
 
 /// Spreadsheet-style column letters: `0` → `"A"`, `25` → `"Z"`, `26` →
@@ -293,19 +379,72 @@ pub struct CellGrid {
     /// `frozen_cols + col_scroll`, not `col_scroll` itself.
     #[serde(default)]
     pub col_scroll: usize,
-    /// Row height in surface-native units (cells on TUI, pixels on a
+    /// Row height in **surface-native** units (cells on TUI, pixels on a
     /// pixel backend) for any row with no [`Self::row_heights`] entry.
+    /// Prefer [`Self::row_height`] for a descriptor that must look right
+    /// on every backend without its own TUI-vs-pixel branch; this field
+    /// keeps its literal, unscaled meaning so a caller that already
+    /// derives it from the backend's own metrics (e.g. quadracalc's
+    /// `cell_size`) is unaffected. Defaults to `1.0` on the wire (the same
+    /// as [`Self::new`]) when omitted — a descriptor that sets
+    /// [`Self::row_height`] instead never has this field read at all, so
+    /// the app layer's `CellGrid` builders (Node/Python) omit it rather
+    /// than sending a value nothing consults.
+    #[serde(default = "default_row_height_native")]
     pub default_row_height: f32,
-    /// Column width in surface-native units for any column with no
-    /// [`Self::col_widths`] entry.
+    /// Column width in **surface-native** units for any column with no
+    /// [`Self::col_widths`]/[`Self::col_sizes`] entry. See
+    /// [`Self::default_row_height`]'s doc — prefer [`Self::col_width`]
+    /// for new code. Defaults to `8.0` on the wire when omitted, for the
+    /// same reason.
+    #[serde(default = "default_col_width_native")]
     pub default_col_width: f32,
-    /// Per-row height overrides, keyed by absolute row index. Sparse —
-    /// most rows use `default_row_height`.
+    /// Per-row height overrides, keyed by absolute row index, in
+    /// surface-native units. Sparse — most rows use `default_row_height`.
+    /// See [`Self::default_row_height`]'s doc — prefer [`Self::row_sizes`]
+    /// for new code.
     #[serde(default)]
     pub row_heights: BTreeMap<usize, f32>,
-    /// Per-column width overrides, keyed by absolute column index.
+    /// Per-column width overrides, keyed by absolute column index, in
+    /// surface-native units. See [`Self::default_row_height`]'s doc —
+    /// prefer [`Self::col_sizes`] for new code, which also supports a
+    /// proportional fill share.
     #[serde(default)]
     pub col_widths: BTreeMap<usize, f32>,
+    /// Row height in **portable units** — the same convention every other
+    /// quadraui layout node sizes in: `1.0` is exactly one text line on
+    /// every backend (one TUI cell, or [`crate::primitive::LayoutCtx::line_height`]
+    /// pixels on a pixel backend). `None` (the default) leaves
+    /// [`Self::default_row_height`] in its existing surface-native
+    /// meaning, unscaled — so a caller that never sets this field sees no
+    /// behavior change. `Some` overrides `default_row_height` entirely.
+    #[serde(default)]
+    pub row_height: Option<f32>,
+    /// The default column width in **portable units** — `1.0` is one
+    /// character's advance on every backend
+    /// ([`crate::primitive::LayoutCtx::char_width`]). `None` (the
+    /// default) leaves [`Self::default_col_width`] in its existing
+    /// surface-native meaning, unscaled. `Some` overrides
+    /// `default_col_width` entirely for any column with no
+    /// [`Self::col_sizes`] entry.
+    #[serde(default)]
+    pub col_width: Option<f32>,
+    /// Per-column width override, keyed by absolute column index, as a
+    /// portable [`CellColumnWidth`] — a fixed size or a proportional fill
+    /// share (`"1fr"`). Takes priority over [`Self::col_widths`]/
+    /// [`Self::col_width`]/[`Self::default_col_width`] for any index
+    /// present here. Sparse; a column with no entry falls back to those.
+    #[serde(default)]
+    pub col_sizes: BTreeMap<usize, CellColumnWidth>,
+    /// Per-row height override, keyed by absolute row index, in
+    /// **portable units** — the [`Self::row_height`] convention applied
+    /// per row rather than to the whole sheet. Takes priority over
+    /// [`Self::row_heights`] for any index present here; a row with no
+    /// entry falls back to [`Self::row_height`]/[`Self::default_row_height`].
+    /// Sparse — most callers only override the handful of rows that need
+    /// to be taller/shorter than the rest.
+    #[serde(default)]
+    pub row_sizes: BTreeMap<usize, f32>,
     /// Paint the row-number header strip at all.
     #[serde(default = "default_true")]
     pub show_row_headers: bool,
@@ -395,6 +534,17 @@ pub struct CellGrid {
     /// column/row header strips are never striped.
     #[serde(default)]
     pub striped: bool,
+    /// A single left click on an editable (non-[`CellKind::Checkbox`])
+    /// cell starts its inline edit there, caret placed at the clicked
+    /// position — the Bruno/VS Code form-table convention, rather than
+    /// this grid's own default spreadsheet convention of click-to-
+    /// navigate-only. `false` (the default) leaves a plain click
+    /// navigating only; a double-click always starts an edit at the
+    /// clicked position regardless of this flag, the same as a real
+    /// spreadsheet. Has no effect on a [`CellKind::Checkbox`] cell, which
+    /// always toggles on click and never starts an edit.
+    #[serde(default)]
+    pub edit_on_click: bool,
 }
 
 /// Which spreadsheet keyboard mode an active [`CellGrid::editing`] edit
@@ -463,6 +613,10 @@ impl CellGrid {
             default_col_width: 8.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -478,6 +632,7 @@ impl CellGrid {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -679,6 +834,155 @@ impl CellGrid {
             cols,
             frozen_cols,
         }
+    }
+
+    /// [`Self::default_row_height`]/[`Self::default_col_width`] resolved
+    /// to native units: [`Self::row_height`]/[`Self::col_width`] scaled by
+    /// `line_height`/`char_width` when set, else the raw surface-native
+    /// field unscaled — see those four fields' docs. Shared by
+    /// [`Self::with_native_sizes`] and [`crate::primitive::Primitive::measure`]
+    /// so both compute the same default from the same two fields.
+    fn native_defaults(&self, char_width: f32, line_height: f32) -> (f32, f32) {
+        let row = self
+            .row_height
+            .map(|v| v * line_height)
+            .unwrap_or(self.default_row_height);
+        let col = self
+            .col_width
+            .map(|v| v * char_width)
+            .unwrap_or(self.default_col_width);
+        (row, col)
+    }
+
+    /// Every [`Self::col_sizes`] entry resolved to a native-unit width,
+    /// merged over [`Self::col_widths`] (already native, unscaled) — the
+    /// full override map [`Self::resolve_layout`]'s column pass reads once
+    /// [`Self::with_native_sizes`] substitutes it in. A [`CellColumnWidth::Fr`]
+    /// entry's share comes out of `available` (the body viewport's width)
+    /// after every other column in `0..`[`Self::col_count`] is accounted
+    /// for at its own resolved width — bounded by `col_count`, so this is
+    /// only ever walked in full when at least one `Fr` column exists,
+    /// which implies a small, finite sheet (a virtualized million-column
+    /// one has no reason to ask for a fill column at all).
+    fn resolved_col_widths(
+        &self,
+        char_width: f32,
+        available: f32,
+        default_col: f32,
+    ) -> BTreeMap<usize, f32> {
+        let mut widths = self.col_widths.clone();
+        let mut fr: Vec<(usize, f32)> = Vec::new();
+        for (&idx, size) in &self.col_sizes {
+            match *size {
+                CellColumnWidth::Fixed(v) => {
+                    widths.insert(idx, v * char_width);
+                }
+                CellColumnWidth::Fr(weight) => {
+                    fr.push((idx, weight.max(0.0)));
+                }
+            }
+        }
+        if fr.is_empty() {
+            return widths;
+        }
+        let mut used = 0.0f32;
+        for i in 0..self.col_count {
+            if fr.iter().any(|&(fi, _)| fi == i) {
+                continue;
+            }
+            used += widths.get(&i).copied().unwrap_or(default_col).max(0.0);
+        }
+        let leftover = (available - used).max(0.0);
+        let total_weight: f32 = fr.iter().map(|&(_, w)| w).sum();
+        for (idx, weight) in fr {
+            let share = if total_weight > 0.0 {
+                leftover * weight / total_weight
+            } else {
+                0.0
+            };
+            widths.insert(idx, share);
+        }
+        widths
+    }
+
+    /// Every [`Self::row_sizes`] entry resolved to a native-unit height,
+    /// merged over [`Self::row_heights`] (already native, unscaled) —
+    /// [`Self::row_sizes`] wins for any index present in both, mirroring
+    /// [`Self::resolved_col_widths`]'s priority. No `Fr` share to resolve
+    /// (unlike a column, a row never stretches to fill leftover space),
+    /// so this is a flat scale-and-merge with no `available`/`col_count`
+    /// walk.
+    fn resolved_row_heights(&self, line_height: f32) -> BTreeMap<usize, f32> {
+        if self.row_sizes.is_empty() {
+            return self.row_heights.clone();
+        }
+        let mut heights = self.row_heights.clone();
+        for (&idx, &v) in &self.row_sizes {
+            heights.insert(idx, v * line_height);
+        }
+        heights
+    }
+
+    /// This grid with [`Self::row_height`]/[`Self::col_width`]/
+    /// [`Self::col_sizes`]/[`Self::row_sizes`] folded into native-unit
+    /// [`Self::default_row_height`]/[`Self::default_col_width`]/
+    /// [`Self::col_widths`]/[`Self::row_heights`] — the one place the
+    /// portable fields are converted, so [`Self::resolve_layout`]'s own
+    /// arithmetic never has to know the difference between a caller using
+    /// the new fields and one still setting the raw ones directly. Borrows
+    /// `self` unchanged (no clone, no behavior difference) when none of
+    /// the four portable fields are set — the case for every existing
+    /// caller.
+    /// `body_width` is the column body's available width (after the
+    /// row-header/scrollbar chrome; the same `body_x_end - body_x_start`
+    /// [`Self::resolve_layout`] itself computes) — only consulted when
+    /// [`Self::col_sizes`] holds a [`CellColumnWidth::Fr`] entry.
+    pub(crate) fn with_native_sizes(
+        &self,
+        char_width: f32,
+        line_height: f32,
+        body_width: f32,
+    ) -> std::borrow::Cow<'_, Self> {
+        if self.row_height.is_none()
+            && self.col_width.is_none()
+            && self.col_sizes.is_empty()
+            && self.row_sizes.is_empty()
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let (row_h, col_w) = self.native_defaults(char_width, line_height);
+        let col_widths = self.resolved_col_widths(char_width, body_width, col_w);
+        let row_heights = self.resolved_row_heights(line_height);
+        std::borrow::Cow::Owned(Self {
+            default_row_height: row_h,
+            default_col_width: col_w,
+            col_widths,
+            row_heights,
+            ..self.clone()
+        })
+    }
+
+    /// This grid's natural content height in native units: the
+    /// column-header strip plus every row `0..`[`Self::row_count`] at its
+    /// own resolved height (honouring [`Self::row_heights`]/
+    /// [`Self::row_sizes`] overrides) — the value
+    /// [`crate::Primitive::measure`] reports, which a host that wraps this
+    /// grid in a `size: "content"` layout slot uses to give it exactly
+    /// that much rect instead of the whole remaining pane. Intended for a
+    /// small, fully-loaded table (quadrapost's Params view, not a
+    /// virtualized spreadsheet) — summing is `O(row_count)` with no early
+    /// exit, unlike [`resolve_spans`]'s own viewport-bounded walk.
+    fn content_height(&self, char_width: f32, line_height: f32) -> f32 {
+        let (row_h, _) = self.native_defaults(char_width, line_height);
+        let row_heights = self.resolved_row_heights(line_height);
+        let header = if self.show_col_headers {
+            line_height
+        } else {
+            0.0
+        };
+        (0..self.row_count).fold(header, |acc, i| {
+            acc + row_heights.get(&i).copied().unwrap_or(row_h).max(0.0)
+        })
     }
 }
 
@@ -991,6 +1295,31 @@ pub enum CellGridEvent {
     /// value is unchanged and the cursor hasn't moved; the host clears
     /// [`CellGrid::editing`].
     CellEditCancelled { row: usize, col: usize },
+    /// A click or Space flipped the [`CellKind::Checkbox`] cell at
+    /// `(row, col)` — `checked` is its new value. Starts no edit; a
+    /// click also moves the cursor to `(row, col)`, reported as a
+    /// separate [`Self::Navigated`] event alongside this one (the same
+    /// "`handle` returns only the more specific of the two" convention
+    /// [`Self::CellEditCommitted`]'s own doc describes). A Space on the
+    /// cursor's own checkbox cell carries no such side event — the
+    /// cursor was already there.
+    CellToggled {
+        row: usize,
+        col: usize,
+        checked: bool,
+    },
+    /// A mouse button clicked the cell at `(row, col)` — reported
+    /// *alongside* whichever of [`Self::Navigated`]/[`Self::CellEditStarted`]/
+    /// [`Self::CellToggled`] the same press already reports, via
+    /// [`crate::interactive::EventCx::emit`], since this is never the
+    /// more specific of the two [`Interactive::handle`] can return. A
+    /// host's hook for attaching its own per-row action (e.g. a delete
+    /// icon) without a dedicated button column.
+    CellClicked {
+        row: usize,
+        col: usize,
+        button: MouseButton,
+    },
 }
 
 /// The absolute sheet block the scrolled (non-frozen) portion of
@@ -1230,25 +1559,35 @@ impl CellGrid {
             .join("\n")
     }
 
-    /// The displayed text at absolute `(row, col)`, or `""` when it
+    /// The loaded [`Cell`] at absolute `(row, col)`, or `None` when it
     /// falls outside [`Self::cells`]'s currently loaded window — see
     /// [`windowed_pos_for_abs`] for the inverse of [`Self::windowed_row`]/
-    /// [`Self::windowed_col`] this relies on.
-    fn cell_text_at(&self, row: usize, col: usize) -> &str {
+    /// [`Self::windowed_col`] this relies on. Shared by
+    /// [`Self::cell_text_at`] and [`Self::checkbox_at`] so the one
+    /// windowed-lookup rule can't drift between them.
+    fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
         let frozen_rows = self.frozen_rows.min(self.row_count);
         let frozen_cols = self.frozen_cols.min(self.col_count);
         let row_start = self.loaded_row_start.clamp(frozen_rows, self.row_count);
         let col_start = self.loaded_col_start.clamp(frozen_cols, self.col_count);
-        let wr = windowed_pos_for_abs(frozen_rows, row_start, row);
-        let wc = windowed_pos_for_abs(frozen_cols, col_start, col);
-        match (wr, wc) {
-            (Some(wr), Some(wc)) => self
-                .cells
-                .get(wr)
-                .and_then(|row| row.get(wc))
-                .map(|cell| cell.text.as_str())
-                .unwrap_or(""),
-            _ => "",
+        let wr = windowed_pos_for_abs(frozen_rows, row_start, row)?;
+        let wc = windowed_pos_for_abs(frozen_cols, col_start, col)?;
+        self.cells.get(wr)?.get(wc)
+    }
+
+    /// The displayed text at absolute `(row, col)`, or `""` when
+    /// [`Self::cell_at`] has none loaded there.
+    fn cell_text_at(&self, row: usize, col: usize) -> &str {
+        self.cell_at(row, col).map_or("", |cell| cell.text.as_str())
+    }
+
+    /// `Some(checked)` when the loaded cell at absolute `(row, col)` is a
+    /// [`CellKind::Checkbox`], `None` for a [`CellKind::Text`] cell or
+    /// one outside the currently loaded window.
+    fn checkbox_at(&self, row: usize, col: usize) -> Option<bool> {
+        match self.cell_at(row, col)?.kind {
+            CellKind::Checkbox { checked } => Some(checked),
+            CellKind::Text => None,
         }
     }
 }
@@ -1359,7 +1698,7 @@ fn cell_grid_row(grid: &CellGrid, r_pos: usize, row: &[Cell]) -> crate::a11y::A1
     all(feature = "macos", target_os = "macos")
 ))]
 pub(crate) mod native_surface_paint {
-    use super::{Cell, CellGrid, CellGridLayout};
+    use super::{Cell, CellGrid, CellGridLayout, CellKind};
     use crate::event::Rect;
     use crate::paint_surface::{fit_text_prefix, PaintSurface};
     use crate::primitives::data_table::ColumnAlign;
@@ -1608,7 +1947,24 @@ pub(crate) mod native_surface_paint {
                         surface.surface_fill_rect(rect, stripe);
                     }
                 }
-                paint_cell_text(surface, cell, rect, theme);
+                if let CellKind::Checkbox { checked } = cell.kind {
+                    // The same real checkbox a label-less `Checkbox`
+                    // paints — never a fork of it.
+                    let bare_layout = crate::primitives::form::BareFieldLayout {
+                        area: rect,
+                        ..Default::default()
+                    };
+                    crate::primitives::form::paint_bare_field_pixels(
+                        surface,
+                        &bare_layout,
+                        &crate::primitives::form::FieldKind::Toggle { value: checked },
+                        false,
+                        false,
+                        theme,
+                    );
+                } else {
+                    paint_cell_text(surface, cell, rect, theme);
+                }
             }
         }
 
@@ -1719,6 +2075,25 @@ impl crate::primitive::Primitive for CellGrid {
         crate::frame::OwnedContent::CellGrid(self.clone())
     }
 
+    /// No cheap width measurement (a fill column stretches to whatever
+    /// width a host gives it, so there is no "natural" width to report);
+    /// the height is [`Self::content_height`] — this grid's header plus
+    /// every row at its own resolved height — so a host that wraps it in
+    /// a `size: "content"` layout slot gets exactly that much rect
+    /// instead of the whole remaining pane, with no extra opt-in flag on
+    /// `self` needed.
+    fn measure(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        avail: crate::primitive::Size,
+    ) -> crate::NaturalSize {
+        let _ = avail;
+        crate::NaturalSize::new(
+            None,
+            Some(self.content_height(ctx.char_width, ctx.line_height)),
+        )
+    }
+
     /// The grid lays out at its resolved scroll ([`CellGrid::live`]).
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
         let scroll = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
@@ -1826,7 +2201,9 @@ impl CellGrid {
         } else {
             (0.0, 0.0)
         };
-        let layout = self.resolve_layout(
+        let body_width = (rect.width - row_header_width - scrollbar_w).max(0.0);
+        let resolved = self.with_native_sizes(ctx.char_width, ctx.line_height, body_width);
+        let layout = resolved.resolve_layout(
             rect.width,
             rect.height,
             col_header_height,
@@ -2183,15 +2560,37 @@ impl CellGrid {
         Handled::Event(CellGridEvent::CellEditRequested { row, col })
     }
 
+    /// Space on the cursor's own [`CellKind::Checkbox`] cell: flips
+    /// `checked`, with no [`CellGridEvent::Navigated`] side event — the
+    /// cursor was already there, unlike a click that lands on a
+    /// different cell (see [`Self::toggle_and_navigate`]).
+    fn toggle_cursor_checkbox(&self, checked: bool) -> Handled<CellGridEvent> {
+        let (row, col) = self.cursor;
+        Handled::Event(CellGridEvent::CellToggled {
+            row,
+            col,
+            checked: !checked,
+        })
+    }
+
     /// Dispatch one key with no active edit — arrows/Tab/Enter/
-    /// PageUp/Down/Home/End (plain and Ctrl-jump), Ctrl+A, F2, and plain
-    /// typing.
+    /// PageUp/Down/Home/End (plain and Ctrl-jump), Ctrl+A, F2, Space on a
+    /// checkbox cell, and plain typing.
     fn handle_key_idle(
         &self,
         key: &Key,
         modifiers: &Modifiers,
         layout: &CellGridLayout,
     ) -> Handled<CellGridEvent> {
+        // Checked ahead of every other arm (including plain typing,
+        // which would otherwise treat a bare space as the start of an
+        // edit) — a checkbox cell's Space is always a toggle, regardless
+        // of modifiers.
+        if let (Key::Char(' '), Some(checked)) =
+            (key, self.checkbox_at(self.cursor.0, self.cursor.1))
+        {
+            return self.toggle_cursor_checkbox(checked);
+        }
         let extend = modifiers.shift;
         let jump = modifiers.ctrl || modifiers.cmd;
         match key {
@@ -2414,12 +2813,23 @@ impl CellGrid {
         }
     }
 
-    /// The byte offset into `edit`'s text under widget-local point `p`:
-    /// the editor paints the text from the cursor column's left edge, one
-    /// character per [`CellGridPrimitiveLayout::char_width`], so the
-    /// nearest character boundary to `p.x` (clamped to the text) is the
-    /// caret position. `None` when the cursor column is scrolled out of
-    /// view.
+    /// The byte offset into `text` under screen x `p.x`, given the
+    /// resolved column span it was painted in and one character's screen
+    /// width — the nearest character boundary to `p.x` (clamped to the
+    /// text), shared by [`Self::edit_offset_at`] (caret inside an
+    /// already-active edit) and [`Self::start_click_edit`]
+    /// ([`Self::edit_on_click`]'s own click-to-edit, which has no
+    /// [`CellEditState`] yet to place a caret in).
+    fn text_click_offset(text: &str, col: &ResolvedSpan, char_width: f32, p: Point) -> usize {
+        let chars = ((p.x - col.start) / char_width.max(f32::EPSILON))
+            .floor()
+            .max(0.0) as usize;
+        crate::behaviour::text_edit::col_to_byte(text, chars)
+    }
+
+    /// The byte offset into `edit`'s text under widget-local point `p` —
+    /// see [`Self::text_click_offset`]. `None` when the cursor column is
+    /// scrolled out of view.
     fn edit_offset_at(
         &self,
         edit: &CellEditState,
@@ -2431,15 +2841,91 @@ impl CellGrid {
             .cols
             .iter()
             .find(|c| c.index == self.cursor.1)?;
-        let chars = ((p.x - col.start) / layout.char_width.max(f32::EPSILON))
-            .floor()
-            .max(0.0) as usize;
-        Some(crate::behaviour::text_edit::col_to_byte(&edit.text, chars))
+        Some(Self::text_click_offset(
+            &edit.text,
+            col,
+            layout.char_width,
+            p,
+        ))
+    }
+
+    /// A click or Space toggling the checkbox at `(row, col)` (`checked`
+    /// is its *current* value): reports [`CellGridEvent::CellToggled`],
+    /// plus — since a mouse click can land on a cell other than
+    /// [`Self::cursor`] — the cursor-moving [`CellGridEvent::Navigated`]
+    /// that move produces, emitted as a second event via [`EventCx::emit`]
+    /// the same way [`Self::handle_key_editing`]'s `commit_and` does for
+    /// a committed edit (`Interactive::handle` can only return the one
+    /// more specific of the two).
+    fn toggle_and_navigate(
+        &self,
+        row: usize,
+        col: usize,
+        checked: bool,
+        extend: bool,
+        layout: &CellGridLayout,
+        cx: &mut EventCx,
+    ) -> Handled<CellGridEvent> {
+        if let Handled::Event(navigated) = self.navigated((row, col), extend, layout) {
+            cx.request_focus(None);
+            cx.emit(navigated.into_ui_event(cx.id));
+        }
+        Handled::Event(CellGridEvent::CellToggled {
+            row,
+            col,
+            checked: !checked,
+        })
+    }
+
+    /// [`Self::edit_on_click`]'s own click-to-edit, or any double-click
+    /// on an editable cell regardless of that setting: moves the cursor
+    /// to `(row, col)` (the same side [`CellGridEvent::Navigated`]
+    /// [`Self::toggle_and_navigate`] emits), then starts an inline edit
+    /// seeded with that cell's own current text, caret placed at the
+    /// clicked column via [`Self::text_click_offset`] rather than at the
+    /// end the way a plain typed character does in [`Self::begin_typing`].
+    fn start_click_edit(
+        &self,
+        row: usize,
+        col: usize,
+        local: Point,
+        layout: &CellGridPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<CellGridEvent> {
+        if let Handled::Event(navigated) = self.navigated((row, col), false, &layout.layout) {
+            cx.request_focus(None);
+            cx.emit(navigated.into_ui_event(cx.id));
+        }
+        let text = self.cell_text_at(row, col).to_string();
+        let cursor = layout
+            .layout
+            .cols
+            .iter()
+            .find(|c| c.index == col)
+            .map(|span| Self::text_click_offset(&text, span, layout.char_width, local))
+            .unwrap_or(text.len());
+        Handled::Event(CellGridEvent::CellEditStarted {
+            row,
+            col,
+            edit: CellEditState {
+                text,
+                cursor,
+                selection_anchor: None,
+                placeholder: None,
+            },
+        })
     }
 
     /// `PointerKind::Down(MouseButton::Left)` with no active edit —
-    /// hit-tests `local` and navigates/selects accordingly, requesting
-    /// focus and starting a drag.
+    /// hit-tests `local` and navigates/selects/toggles/starts an edit
+    /// accordingly, requesting focus and starting a drag. A press on a
+    /// [`CellKind::Checkbox`] cell always toggles it
+    /// ([`Self::toggle_and_navigate`]); otherwise, with
+    /// [`Self::edit_on_click`] set and no Shift held, it starts an inline
+    /// edit there instead of only navigating
+    /// ([`Self::start_click_edit`]). Every press on a body cell also
+    /// reports [`CellGridEvent::CellClicked`] alongside whichever of
+    /// those becomes the primary event.
     fn handle_mouse_down(
         &self,
         state: &mut CellGridState,
@@ -2454,6 +2940,29 @@ impl CellGrid {
         // `CellGridPrimitiveLayout::hit_test`, which subtracts
         // `layout.area`'s origin from an absolute position.
         let hit = layout.layout.hit_test(local.x, local.y);
+        if let CellGridHit::Cell(r, c) = hit {
+            cx.emit(
+                CellGridEvent::CellClicked {
+                    row: r,
+                    col: c,
+                    button: MouseButton::Left,
+                }
+                .into_ui_event(cx.id),
+            );
+            if let Some(checked) = self.checkbox_at(r, c) {
+                return self.toggle_and_navigate(
+                    r,
+                    c,
+                    checked,
+                    modifiers.shift,
+                    &layout.layout,
+                    cx,
+                );
+            }
+            if self.edit_on_click && !modifiers.shift {
+                return self.start_click_edit(r, c, local, layout, cx);
+            }
+        }
         let result = match hit {
             CellGridHit::Cell(r, c) => self.navigated((r, c), modifiers.shift, &layout.layout),
             CellGridHit::ColumnHeader(c) => self.navigate_select_col(c, &layout.layout),
@@ -2479,6 +2988,29 @@ impl CellGrid {
             state.drag_anchor = Some(selection_anchor.unwrap_or(*cursor));
         }
         result
+    }
+
+    /// `PointerKind::DoubleClick(MouseButton::Left)` with no active edit
+    /// — on a [`CellKind::Checkbox`] cell, the same toggle a single click
+    /// already performs; on any other cell, [`Self::start_click_edit`]
+    /// regardless of [`Self::edit_on_click`] (a real spreadsheet's own
+    /// "double-click always opens the cell for editing" convention,
+    /// layered on top of that flag's single-click opt-in). `Ignored` when
+    /// the double-click lands outside the body.
+    fn handle_double_click(
+        &self,
+        local: Point,
+        modifiers: &Modifiers,
+        layout: &CellGridPrimitiveLayout,
+        cx: &mut EventCx,
+    ) -> Handled<CellGridEvent> {
+        let CellGridHit::Cell(r, c) = layout.layout.hit_test(local.x, local.y) else {
+            return Handled::Ignored;
+        };
+        if let Some(checked) = self.checkbox_at(r, c) {
+            return self.toggle_and_navigate(r, c, checked, modifiers.shift, &layout.layout, cx);
+        }
+        self.start_click_edit(r, c, local, layout, cx)
     }
 
     /// `PointerKind::Move` while a drag is active (the pointer is
@@ -2640,6 +3172,13 @@ impl CellGrid {
             } => self.handle_mouse_down(state, *local, mods, layout, cx),
 
             RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(MouseButton::Left),
+                local,
+                mods,
+                ..
+            } => self.handle_double_click(*local, mods, layout, cx),
+
+            RoutedEvent::Pointer {
                 kind: PointerKind::Move,
                 local,
                 ..
@@ -2700,6 +3239,10 @@ mod tests {
             default_col_width: 4.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -2715,6 +3258,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -2776,6 +3320,179 @@ mod tests {
         let style = CellStyle::default();
         assert_eq!(style.effective_align("42"), ColumnAlign::Right);
         assert_eq!(style.effective_align("abc"), ColumnAlign::Left);
+    }
+
+    // ── portable units: row_height/col_width/col_sizes ──────────────
+
+    #[test]
+    fn untouched_portable_fields_leave_native_defaults_unscaled() {
+        // No `row_height`/`col_width`/`col_sizes` set: `with_native_sizes`
+        // must borrow `self` unchanged, so a caller like quadracalc that
+        // already derives real pixel values for `default_row_height`/
+        // `default_col_width` itself sees no behavior change at all, on
+        // any backend — even a backend whose `char_width`/`line_height`
+        // are nothing like `1.0`.
+        let g = grid();
+        let resolved = g.with_native_sizes(9.0, 20.0, 500.0);
+        assert!(matches!(resolved, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(resolved.default_row_height, g.default_row_height);
+        assert_eq!(resolved.default_col_width, g.default_col_width);
+    }
+
+    #[test]
+    fn portable_row_height_and_col_width_scale_by_the_backends_own_metrics() {
+        let mut g = grid();
+        g.row_height = Some(1.0);
+        g.col_width = Some(12.0);
+        // TUI's own whole-cell convention: `char_width`/`line_height` are
+        // both `1.0`, so a portable `1.0`/`12.0` resolves to the exact
+        // same cell counts a caller setting `default_row_height`/
+        // `default_col_width` directly would already get.
+        let tui = g.with_native_sizes(1.0, 1.0, 500.0);
+        assert_eq!(tui.default_row_height, 1.0);
+        assert_eq!(tui.default_col_width, 12.0);
+        // A pixel backend's real font metrics scale the same portable
+        // value up, instead of painting a 1px row / 12px column.
+        let pixel = g.with_native_sizes(9.0, 20.0, 500.0);
+        assert_eq!(pixel.default_row_height, 20.0);
+        assert_eq!(pixel.default_col_width, 108.0);
+    }
+
+    #[test]
+    fn portable_row_sizes_override_scales_only_its_own_row() {
+        let mut g = grid();
+        g.row_count = 2;
+        g.row_height = Some(1.0);
+        // Absolute row 1 is twice as tall as the portable default, in
+        // the same portable units `row_height` uses.
+        g.row_sizes.insert(1, 2.0);
+        g.show_col_headers = false;
+
+        // TUI's whole-cell convention: both resolve to exact cell counts.
+        let tui = g.with_native_sizes(1.0, 1.0, 500.0);
+        assert_eq!(tui.default_row_height, 1.0);
+        assert_eq!(tui.row_heights.get(&1), Some(&2.0));
+
+        // A pixel backend scales both the default and the override by
+        // its own `line_height` — never a literal 1px/2px row.
+        let pixel = g.with_native_sizes(9.0, 20.0, 500.0);
+        assert_eq!(pixel.default_row_height, 20.0);
+        assert_eq!(pixel.row_heights.get(&1), Some(&40.0));
+    }
+
+    #[test]
+    fn row_sizes_takes_priority_over_a_surface_native_row_heights_entry_at_the_same_index() {
+        let mut g = grid();
+        g.row_height = Some(1.0);
+        g.row_heights.insert(0, 999.0);
+        g.row_sizes.insert(0, 3.0);
+        let resolved = g.with_native_sizes(1.0, 1.0, 500.0);
+        assert_eq!(resolved.row_heights.get(&0), Some(&3.0));
+    }
+
+    #[test]
+    fn content_height_honours_portable_row_sizes_overrides() {
+        let mut g = grid();
+        g.row_count = 2;
+        g.row_height = Some(1.0);
+        g.row_sizes.insert(1, 3.0);
+        g.show_col_headers = false;
+        // Pixel backend: row 0 at the portable default (1 * 16 = 16px),
+        // row 1 at its override (3 * 16 = 48px).
+        assert_eq!(g.content_height(8.0, 16.0), 16.0 + 48.0);
+    }
+
+    #[test]
+    fn cross_backend_parity_same_descriptor_gives_the_same_column_proportions() {
+        // The exact shape quadrapost's Params table hit: three columns,
+        // the leading one pinned narrower via a portable `col_sizes`
+        // override, the rest at the portable default.
+        let mut g = grid();
+        g.col_count = 3;
+        g.row_count = 1;
+        g.row_height = Some(1.0);
+        g.col_width = Some(12.0);
+        g.col_sizes.insert(0, CellColumnWidth::Fixed(5.0));
+        g.show_row_headers = false;
+        g.show_col_headers = false;
+
+        let tui = g.with_native_sizes(1.0, 1.0, 1000.0);
+        let tui_layout = tui.resolve_layout(1000.0, 50.0, 0.0, 0.0, 0.0, 0.0);
+        let pixel = g.with_native_sizes(8.0, 16.0, 1000.0);
+        let pixel_layout = pixel.resolve_layout(1000.0, 50.0, 0.0, 0.0, 0.0, 0.0);
+
+        assert_eq!(tui_layout.cols.len(), 3);
+        assert_eq!(pixel_layout.cols.len(), 3);
+        // Same proportions on both: column 0 is 5/12 the width of columns
+        // 1 and 2, on either backend.
+        let ratio = |l: &CellGridLayout| l.cols[0].size / l.cols[1].size;
+        assert!((ratio(&tui_layout) - ratio(&pixel_layout)).abs() < 1e-6);
+        assert!((ratio(&tui_layout) - 5.0 / 12.0).abs() < 1e-6);
+        // One text line per row on both — unaffected by the column fix.
+        assert_eq!(tui_layout.rows[0].size, 1.0);
+        assert_eq!(pixel_layout.rows[0].size, 16.0);
+    }
+
+    #[test]
+    fn fr_columns_split_the_leftover_width_by_weight() {
+        let mut g = grid();
+        g.col_count = 3;
+        g.col_width = Some(10.0);
+        g.col_sizes.insert(1, CellColumnWidth::Fr(1.0));
+        g.col_sizes.insert(2, CellColumnWidth::Fr(2.0));
+        g.show_row_headers = false;
+        g.show_col_headers = false;
+
+        // 8px chars, 200px body: column 0 is the portable default (10
+        // chars * 8px = 80px), leaving 120px split 1:2 between columns 1
+        // and 2.
+        let resolved = g.with_native_sizes(8.0, 16.0, 200.0);
+        let layout = resolved.resolve_layout(200.0, 50.0, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(layout.cols[0].size, 80.0);
+        assert_eq!(layout.cols[1].size, 40.0);
+        assert_eq!(layout.cols[2].size, 80.0);
+        // The three columns fill the body exactly, with no gap or
+        // overflow.
+        let total: f32 = layout.cols.iter().map(|c| c.size).sum();
+        assert_eq!(total, 200.0);
+    }
+
+    #[test]
+    fn a_fr_column_with_no_leftover_width_collapses_to_zero_rather_than_going_negative() {
+        let mut g = grid();
+        g.col_count = 2;
+        g.col_width = Some(100.0);
+        g.col_sizes.insert(1, CellColumnWidth::Fr(1.0));
+        let resolved = g.with_native_sizes(1.0, 1.0, 50.0);
+        let widths = resolved.resolved_col_widths(1.0, 50.0, 100.0);
+        assert_eq!(widths.get(&1), Some(&0.0));
+    }
+
+    #[test]
+    fn a_content_sized_grid_measures_header_plus_every_row_not_the_avail_it_was_given() {
+        use crate::primitive::{LayoutCtx, Primitive, Size};
+
+        let mut g = grid();
+        g.row_count = 1;
+        g.col_count = 1;
+        g.row_height = Some(1.0);
+        g.show_col_headers = true;
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let natural = g.measure(&ctx, Size::new(400.0, 2000.0));
+        // One header line plus one body row, regardless of the much
+        // taller `avail` a container handed in.
+        assert_eq!(natural.height, Some(16.0 + 16.0));
+        assert_eq!(natural.width, None, "fill columns have no natural width");
+    }
+
+    #[test]
+    fn content_height_honours_row_height_overrides_not_just_the_default() {
+        let mut g = grid();
+        g.row_count = 2;
+        g.default_row_height = 10.0;
+        g.row_heights.insert(1, 30.0);
+        g.show_col_headers = false;
+        assert_eq!(g.content_height(1.0, 1.0), 40.0);
     }
 
     // ── frozen panes stay put while the body scrolls ────────────────
@@ -3298,6 +4015,10 @@ mod interactive_tests {
             default_col_width: 4.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: BTreeMap::new(),
@@ -3313,6 +4034,7 @@ mod interactive_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -4274,6 +4996,10 @@ mod a11y_tests {
             default_col_width: 4.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -4289,6 +5015,7 @@ mod a11y_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -4418,6 +5145,10 @@ mod range_as_tsv_tests {
             default_col_width: 4.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -4433,6 +5164,7 @@ mod range_as_tsv_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 
@@ -4642,6 +5374,10 @@ mod native_surface_paint_tests {
             default_col_width: 40.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -4657,6 +5393,7 @@ mod native_surface_paint_tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         }
     }
 

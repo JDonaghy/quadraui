@@ -148,10 +148,11 @@ def test_tree_starts_folders_only_and_lazily_loaded(ui, tree_root):
     ui.assert_not_text("sub")
     # No file ever reaches the tree, at any depth.
     ui.assert_not_text("readme.md", "a1.txt", "deep.txt")
-    # The frame is an outer vertical split (chrome + body over a status bar)
-    # whose body is the horizontal tree/details divider.
-    assert ui.root.role == "split"
-    assert ui.root["orientation"] == "vertical"
+    # The frame is a column (the menu bar over everything else): an outer
+    # vertical split (chrome + body over a status bar) whose body is the
+    # horizontal tree/details divider.
+    assert ui.root.role == "column"
+    assert ui.find(id="fm:outer")["orientation"] == "vertical"
     assert ui.find(id="fm:split")["orientation"] == "horizontal"
 
 
@@ -437,6 +438,45 @@ def test_status_bar_reflects_cursor_and_open_tabs(ui, tree_root):
     assert "3 items" in status.text_of("left_segments")
     assert "1 tab" in status.text_of("right_segments")
     ui.assert_text("1 tab")
+
+
+# --- the address bar: a Breadcrumbs node, no raw dict -------------------------
+
+
+def _breadcrumbs(ui):
+    return ui.find(id="fm:breadcrumbs", role="breadcrumbs")
+
+
+def test_breadcrumbs_names_every_ancestor_of_the_cursor(ui, tree_root):
+    """The address bar is live: it starts naming just the root, and grows
+    an extra crumb for each folder the cursor drills into."""
+    assert [c["text"] for c in _breadcrumbs(ui)["crumbs"]] == [tree_root.name]
+
+    ui.press("Down")  # -> alpha, still the cursor's own parent chain
+    ui.press("Enter")  # open + drill into alpha
+    assert [c["text"] for c in _breadcrumbs(ui)["crumbs"]] == [tree_root.name, "alpha"]
+
+
+def test_clicking_a_crumb_jumps_the_cursor_to_that_ancestor(ui, tree_root):
+    ui.press("Down")
+    ui.press("Enter")  # cursor is now alpha, two crumbs on the bar
+    assert _cursor_name(ui) == "alpha"
+
+    ui.click_text(tree_root.name)
+    assert _cursor_name(ui) == tree_root.name
+    assert [c["text"] for c in _breadcrumbs(ui)["crumbs"]] == [tree_root.name]
+
+
+def test_clicking_past_the_last_crumb_reports_go_to_folder(ui):
+    ui.click_at(79, 1)  # row 1: the breadcrumbs bar, far past "root"'s own crumb
+    assert "Go to Folder" in _status(ui).text_of("left_segments")
+
+
+def test_right_click_on_a_crumb_names_it_in_the_status_bar(ui, tree_root):
+    x, y = ui.locate_all(tree_root.name)[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
+    assert f"menu: {tree_root.name}" in _status(ui).text_of("left_segments")
 
 
 # --- scrolling: the view follows the cursor, the scrollbar paints ------------

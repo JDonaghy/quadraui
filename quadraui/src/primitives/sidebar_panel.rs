@@ -266,12 +266,12 @@ impl Primitive for SidebarPanel {
             all(feature = "macos", target_os = "macos")
         ))]
         {
-            let (hovered, pressed) = match &self.toolbar {
-                Some(bar) => {
+            let (hovered, pressed) = match (&self.toolbar, &layout.toolbar) {
+                (Some(bar), Some(bar_layout)) => {
                     let interaction = self.header_interaction(bar, env);
-                    bar.interaction_ids(&env.with_interaction(&interaction))
+                    bar.interaction_ids(bar_layout, &env.with_interaction(&interaction))
                 }
-                None => (None, None),
+                _ => (None, None),
             };
             native_surface_paint::paint(
                 self,

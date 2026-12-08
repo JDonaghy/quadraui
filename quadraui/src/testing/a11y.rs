@@ -540,6 +540,10 @@ window \"quadraui\" [focused]
             default_col_width: 4.0,
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
+            row_height: None,
+            col_width: None,
+            col_sizes: BTreeMap::new(),
+            row_sizes: BTreeMap::new(),
             show_row_headers: true,
             show_col_headers: true,
             row_labels: BTreeMap::new(),
@@ -555,6 +559,7 @@ window \"quadraui\" [focused]
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
         Surface::Widget {
             rect: Rect::new(0.0, 1.0, 30.0, 11.0),

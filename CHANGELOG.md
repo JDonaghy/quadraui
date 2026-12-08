@@ -61,6 +61,140 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+### Added
+- `TabBar` gains `MenuBar`'s own `&`-prefix Alt-activation mnemonic
+  convention, opt-in via the new `TabBar::mnemonics` field (default
+  `false`, so an existing file-tab bar whose labels may contain a literal
+  `&` keeps painting it unchanged): with `mnemonics: true`, a
+  `TabItem::label` like `"&Overview"` paints as `"Overview"` with the `O`
+  underlined, `TabBar::find_alt_target` resolves which tab an Alt+char key
+  names (mirroring `MenuBar::find_alt_target`), and `Interactive::handle`'s
+  own Alt+char arm activates it directly — the seam `quadracalc`'s ribbon
+  tab strip (`crate::ribbon::tab_strip`) needs to extend the menu-bar
+  mnemonic convention to ribbon tabs (#3262).
+- New `quadraui-syntax` workspace crate (#3264): vimcode's tree-sitter
+  highlighting layer, lifted with no UI dependency. `Syntax::apply_edit`
+  reparses incrementally from the same `quadraui_text::Edit` a buffer
+  applies (or `Syntax::reparse_incremental` from the buffer's new text),
+  and `Syntax::line_highlights` returns `highlights[line] = spans` of
+  `HighlightSpan { start_byte, end_byte, scope }`: line-relative byte
+  ranges named by theme scope, never colours. Each grammar is a cargo
+  feature (all on by default): rust, python, javascript, typescript, go,
+  c, cpp, c-sharp, java, ruby, html, css, json, bash, toml, yaml, lua,
+  markdown, latex, and new `sql` (DerekStride/tree-sitter-sql, published
+  as `tree-sitter-sequel`, MIT, ABI 15).
+- `TreeTableControllerDescriptor` (`TreeTableModel`) gains `selected_ids` /
+  `selection_mode` for a Ctrl/Cmd- and Shift-aware multi-selection, keyed by
+  node id, and a `striped` flag — DataTable parity for the hierarchical
+  tree table (#3285). `TreeTableControllerWireEvent` gains
+  `SelectionSet { ids }` to report the full multi-selection.
+
+### Fixed
+- TUI `DataTable` no longer drops column separators when resolved column widths are fractional: a column's cell bounds now round both edges instead of rounding its start and width independently, so adjacent columns tile without overlap.
+
+## [0.15.1] - 2026-12-05
+### Added
+- `TabBar` gains drag-to-reorder within a single bar (#3092): a press on
+  a tab body, a move past the drag threshold, and a release on a
+  different tab emit `TabBarEvent::TabReordered { from_index, to_index }`,
+  which `TabBarState::reorder`/`Interactive::follow_event` renumber the
+  widget's own active-tab tracking against the same way a close does.
+  Reordering across panes is unchanged — that stays `TabGroup`'s own
+  cross-pane drag.
+- `CellGrid` gains portable row/column sizing alongside its existing
+  surface-native fields: `row_height`/`col_width` (`1.0` is one text line
+  or one character-width on every backend — TUI and a pixel backend
+  alike), `col_sizes` for a per-column fixed portable width or a
+  proportional fill share (`CellColumnWidth::Fr`, the `"1fr"` CSS Grid
+  track convention), `row_sizes` for a per-row portable height override,
+  and a `Primitive::measure` that reports the grid's header-plus-rows
+  content height for a `size: "content"` layout slot (#3194).
+  `default_row_height`/`default_col_width`/`row_heights`/`col_widths` keep
+  their literal surface-native meaning unchanged for a caller (e.g.
+  quadracalc) that already derives real pixel sizes itself; the new
+  fields are additive and default to `None`/empty, so every existing
+  descriptor — and TUI's own paint output — is unaffected. The Node
+  (`rowHeight`/`colWidth`/`colWidths`/`rowHeights`) and Python
+  (`row_height`/`col_width`/`col_widths`/`row_heights`) `CellGrid`
+  app-layer builders now emit the portable fields by default, with
+  `colWidths`/`col_widths` accepting a number, `"Nfr"`, or `"auto"` per
+  column, and `rowHeights`/`row_heights` (despite the plural, unchanged
+  name) now resolving onto the portable `row_sizes` wire field rather
+  than a surface-native one. The Python app runtime's `CellGrid` event
+  dispatch (`on_navigate`, `on_cursor_move`, `on_cells_requested`,
+  `on_edit_request`/`on_edit_start`/`on_edit_change`/`on_edit_commit`/
+  `on_edit_cancel`) now actually fires — it was wired on the Node side
+  only.
+- `CellGrid` gains `edit_on_click` and a checkbox cell kind, for
+  form-style tables like Bruno's Params panel (#3195). With
+  `edit_on_click` set, a single click on an editable cell starts its
+  inline edit with the caret placed at the clicked position (a
+  double-click always does this, regardless of the flag); a `Cell` can
+  now carry `CellKind::Checkbox { checked }` (`CellGridCheckbox(checked)`
+  in `quadraui.app`, `cellGridCheckbox(checked)` in `@quadraui/node/app`),
+  painted as a real checkbox on a pixel backend and `[x]`/`[ ]` on TUI,
+  which a click or Space toggles via the new `CellGridEvent::CellToggled`
+  instead of starting an edit. A new `CellGridEvent::CellClicked { row,
+  col, button }` fires alongside whichever of the above a press already
+  raises, so a host can attach a per-row action (e.g. a delete icon) to
+  any cell without a dedicated button column. Both app layers expose
+  `on_toggle`/`onToggle` and `on_cell_click`/`onCellClick` callbacks.
+- `TreeTableController`/`TreeTableModel` report `ContextMenuRequested` and
+  `ColumnResized` events, and support row windowing through
+  `TreeTableController::set_items_window`/`rows_requested` and
+  `TreeTableModel::items_window`, mirroring `DataTable`'s own windowing
+  (#3225).
+- `@quadraui/node/app` and `quadraui.app` gain a `ComboBox` builder: a
+  free-text leaf backed by a fixed `choices` list with a type-ahead
+  filtered dropdown, for a searchable picker alongside `DropdownField`/
+  `Select`'s closed-choice dropdowns (#3229). It is a controlled
+  component: `onTextChange`/`onHighlightChange`/`onCommit`/`onCancel`
+  (Node) and `on_text_change`/`on_highlight_change`/`on_commit`/
+  `on_cancel` (Python) each name the keyword argument the app must feed
+  back (`text`+`open`, `highlighted`, `committed`+`text`+`open`, `text`+
+  `open` respectively) on the next render, through the same
+  `FormEvent::ComboBox*` shapes a `Form`-embedded field would raise.
+
+### Changed
+- TUI px → cell rounding for `padding`/`margin`/`gap` now rounds to the
+  **nearest** whole cell per axis instead of always rounding up:
+  `quantise_spacing_horizontal`/`quantise_spacing_vertical` (and the
+  `quantise_margin_*` wrappers) compute `round(px / nominal_cell_px)`,
+  ties rounding up, so a small native-looking spacing value (a 4px
+  vertical gap) collapses to `0` rows instead of costing a whole blank
+  row on every stacked layout that uses it; a `{x: 12, y: 8}` padding
+  gives `2` columns / `1` row per side. This changes TUI layout output
+  for any app whose px spacing previously sat below half a nominal cell
+  on an axis. A size constraint (`Fixed`,
+  `min`, `max`, a grid track) is unchanged: `quantise_horizontal`/
+  `quantise_vertical` still round up, so a declared size never shrinks
+  below what was asked for. Whole-pixel values on a native backend
+  (GTK/macOS/Win) are unaffected; a sub-pixel value now rounds to the
+  nearest pixel instead of always up.
+
+### Fixed
+- A `Content`-sized `TextDisplay`/`Text` now measures its wrapped height at
+  the width its container actually gives it, instead of always one row per
+  buffer line (#3221): a `Column` sizing a wrapped line to its content no
+  longer under-measures it to a rect too short to paint into, on TUI,
+  native, and every binding (Node, Python) that resolves a layout through
+  `quadraui-binding-core`.
+- The Python and Node bindings now paint `image` leaves with real pixels
+  under `run_tui()` / `startTui()` (#3224): `quadraui-binding-core`,
+  `quadraui-py` and `quadraui-node` enable `quadraui/tui-images`, so a
+  Kitty-protocol terminal (kitty, Ghostty) gets Kitty graphics, any other
+  truecolor terminal gets the half-block mosaic, and only the rest fall back
+  to `fallback_text`. The binding runners already take the same capability
+  detection path as the Rust `TuiBackend`. The extension/addon grows by
+  about 0.85 MB stripped (~380 KB compressed, ~8%); decoders stay limited to
+  PNG, JPEG, GIF and WebP.
+- `Toolbar`'s hover/press highlight no longer goes stale on a TUI bar
+  narrow enough to flatten a `ToolbarButton::Group` (#3259):
+  `Toolbar::part_id`/`Toolbar::interaction_ids` now resolve a painted
+  `ToolbarSubPart`'s index against the same flattened/tiered button list
+  `Primitive::layout` used, instead of the raw `Toolbar::buttons`.
+
 ## [0.15.0] - 2026-12-03
 ### Added
 - `WithFontRole<W>` (`WithFontRole::new(widget, role)`,

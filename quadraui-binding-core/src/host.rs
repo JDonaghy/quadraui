@@ -48,7 +48,7 @@ use crate::render::{
     ScrollMetrics, ScrollSlots,
 };
 use quadraui::layout::stack::{
-    apply_split_gap, quantise_horizontal, quantise_vertical, shrink_main_axis,
+    apply_split_gap, quantise_spacing_horizontal, quantise_spacing_vertical, shrink_main_axis,
 };
 use quadraui::WidgetStateStore;
 
@@ -679,9 +679,9 @@ pub fn resolve_layout_node(
             };
             let horizontal = matches!(native_split.direction, quadraui::SplitDirection::Horizontal);
             let gap = if horizontal {
-                quantise_horizontal(split.spacing.gap, char_width)
+                quantise_spacing_horizontal(split.spacing.gap, char_width)
             } else {
-                quantise_vertical(split.spacing.gap, line_height)
+                quantise_spacing_vertical(split.spacing.gap, line_height)
             };
             let draw_area = shrink_main_axis(inner, horizontal, gap);
             let mut layout = native_split.layout(draw_area, SplitMeasure::new(line_height));

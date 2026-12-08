@@ -5,7 +5,7 @@ name = "quadraui-py"
 # `maturin` actually bakes into the published wheel; see that file's comment
 # for why the Python binding has its own version line. `publish = false`
 # below means this field never goes to crates.io.
-version = "0.15.0"
+version = "0.16.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -51,7 +51,10 @@ gtk-ext = ["gtk"]
 # both the headless `testing::TuiDriver` this crate's default `QuiApp` path
 # wraps and the real `TuiRunner` `QuiApp.run_tui` wraps — one dependency
 # feature, no Python-visible flag, covers both.
-quadraui = { path = "../quadraui", features = ["tui"] }
+# `tui-images` adds the image decoder the TUI `image` leaf paints Kitty
+# graphics and the half-block mosaic from; without it every image paints
+# its `fallback_text`, even on a Kitty-protocol terminal.
+quadraui = { path = "../quadraui", features = ["tui", "tui-images"] }
 # The language-neutral interaction engine (hit testing, semantic event
 # synthesis, text-input/drag controllers, the retained descriptor model,
 # render -> frame assembly) this binding is a thin PyO3 leaf over. See

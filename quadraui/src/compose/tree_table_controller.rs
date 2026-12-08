@@ -42,6 +42,20 @@
 //! with its own [`Self::set_nodes`]/[`Self::set_children`] call, overriding
 //! the default lexicographic-on-cell-text order this method already
 //! applied.
+//!
+//! # Row windowing
+//!
+//! [`Self::set_items_window`] says `roots` (top-level nodes only — a
+//! deeper branch's own `children`, once loaded, are never further
+//! windowed) is the loaded slice `[start, start + roots.len())` of
+//! `total` real top-level nodes, mirroring [`crate::primitives::data_table::DataTable::items_window`].
+//! [`Self::rows_requested`] (what [`TreeTableModel::data_requested`]
+//! answers a [`crate::UiEvent::RowsRequested`] with) asks for the window
+//! around the current scroll position once the loaded slice no longer
+//! covers it — see [`crate::behaviour::row_window`]. Rows outside the
+//! loaded slice are not navigable, the same way a
+//! [`TreeTableNodeData::lazy_branch`]'s not-yet-loaded children aren't:
+//! there is nothing loaded to select or activate there yet.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -50,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive};
 use crate::behaviour::nav::{Edge, HorizontalDir, HorizontalNav, NavOutcome, NavRow, TreeNavCore};
+use crate::behaviour::row_window::{ItemsWindow, RowsRequestLatch};
 use crate::compose::widget_host::{self, ChildHost};
 use crate::interactive::{
     EventCx, FocusSpec, Interactive, PointerKind, RoutedEvent, SubTarget, WidgetAction,
@@ -60,7 +75,7 @@ use crate::primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableModelEvent, TreeTableNode, TreeTablePrimitiveLayout,
     TreeTableState,
 };
-use crate::types::{Decoration, Icon, StyledText, TreePath};
+use crate::types::{Decoration, Icon, SelectionMode, StyledText, TreePath};
 use crate::{Backend, DrawsPrimitives, Handled, Rect, UiEvent, WidgetId};
 
 /// A node's stable identity in [`TreeTableController`]'s hierarchical
@@ -212,6 +227,20 @@ pub enum TreeTableControllerEvent {
     /// `col`'s cell text — see [`TreeTableController::header_clicked`]'s
     /// own doc for how to override the default comparator.
     SortChanged { col: usize, ascending: bool },
+    /// The user asked for `id`'s context menu (right-click); `position` is
+    /// where, in the coordinates [`TreeTableController::render`] laid the
+    /// table out in.
+    ContextMenuRequested {
+        id: NodeId,
+        position: crate::event::Point,
+    },
+    /// User dragged a column divider to resize.
+    ColumnResized { col: usize, width: f32 },
+    /// The full multi-selection changed ([`TreeTableController::selection_mode`]
+    /// `Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move,
+    /// Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. `ids` are
+    /// the complete, de-duplicated node ids now selected.
+    SelectionSet { ids: Vec<NodeId> },
     /// Event consumed (e.g. a scroll) — caller should redraw.
     Consumed,
     /// Event not relevant to this controller.
@@ -261,6 +290,16 @@ pub struct TreeTableController {
     /// the once-per-node guard [`Self::set_expanded`] checks.
     requested: HashSet<NodeId>,
     selected_id: Option<NodeId>,
+    /// [`SelectionMode::Multi`] lets Ctrl/Cmd and Shift clicks, Shift+arrow
+    /// keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection,
+    /// reported as [`TreeTableControllerEvent::SelectionSet`]. Default
+    /// `Single`.
+    selection_mode: SelectionMode,
+    /// The multi-selection to paint, usually the last
+    /// [`TreeTableControllerEvent::SelectionSet`]'s `ids` echoed back.
+    /// Painted with the selection colour alongside `selected_id`; empty
+    /// paints `selected_id` alone.
+    selected_ids: Vec<NodeId>,
     sort: Option<(usize, bool)>,
     folders_first: bool,
     /// Whether `j`/`k` navigate alongside the arrow keys — forwarded to
@@ -272,6 +311,17 @@ pub struct TreeTableController {
     has_focus: bool,
     show_scrollbar: bool,
     bordered: bool,
+    /// Tint every other body row ("zebra striping") — forwarded to the
+    /// flattened [`DataTable::striped`].
+    striped: bool,
+    /// `roots` is only the loaded window `[start, start + roots.len())` of
+    /// `total` real top-level nodes when set — see the module doc's *Row
+    /// windowing* section. `None` means `roots` is the whole collection, as
+    /// every other field above already assumes.
+    items_window: Option<ItemsWindow>,
+    /// Per-controller repeat suppression for the row-window request
+    /// [`Self::rows_requested`] computes.
+    rows_requested: RowsRequestLatch,
 }
 
 impl TreeTableController {
@@ -286,6 +336,8 @@ impl TreeTableController {
             expanded: HashSet::new(),
             requested: HashSet::new(),
             selected_id: None,
+            selection_mode: SelectionMode::default(),
+            selected_ids: Vec::new(),
             sort: None,
             folders_first: false,
             vim_keys: true,
@@ -293,6 +345,9 @@ impl TreeTableController {
             has_focus: true,
             show_scrollbar: true,
             bordered: false,
+            striped: false,
+            items_window: None,
+            rows_requested: RowsRequestLatch::default(),
         }
     }
 
@@ -345,6 +400,34 @@ impl TreeTableController {
         self.bordered = bordered;
     }
 
+    /// Mark `roots` as the loaded slice `[start, start + roots.len())` of
+    /// `total` real top-level nodes, or `None` to mean `roots` already is
+    /// the whole collection — see the module doc's *Row windowing*
+    /// section. A changed window re-arms [`Self::rows_requested`]'s own
+    /// repeat suppression.
+    pub fn set_items_window(&mut self, window: Option<ItemsWindow>) {
+        self.items_window = window;
+    }
+
+    /// The `(start, count)` of top-level nodes the host should load next
+    /// through [`Self::set_nodes`], or `None` while [`Self::items_window`]
+    /// is unset or the loaded slice already covers the visible range —
+    /// what [`TreeTableModel::data_requested`] answers a
+    /// [`crate::UiEvent::RowsRequested`] with, and what a host driving
+    /// this controller directly polls after every [`Self::handle`]/
+    /// navigation call. See [`crate::behaviour::row_window`].
+    pub fn rows_requested(&mut self, viewport_rows: usize) -> Option<(usize, usize)> {
+        let window = self.items_window?;
+        let loaded_len = self.flatten_rows().len();
+        let scroll = self.scroll_offset();
+        self.rows_requested
+            .request(self.id, window, loaded_len, scroll, viewport_rows)
+            .map(|event| match event {
+                UiEvent::RowsRequested { start, count, .. } => (start, count),
+                _ => unreachable!("RowsRequestLatch::request only ever returns RowsRequested"),
+            })
+    }
+
     // ── State accessors ───────────────────────────────────────────────
 
     pub fn selected_id(&self) -> Option<&NodeId> {
@@ -353,6 +436,34 @@ impl TreeTableController {
 
     pub fn set_selected_id(&mut self, id: Option<NodeId>) {
         self.selected_id = id;
+    }
+
+    /// The multi-selection [`Self::flatten`] paints alongside
+    /// `selected_id`, usually the last
+    /// [`TreeTableControllerEvent::SelectionSet`]'s `ids`.
+    pub fn selected_ids(&self) -> &[NodeId] {
+        &self.selected_ids
+    }
+
+    pub fn set_selected_ids(&mut self, ids: Vec<NodeId>) {
+        self.selected_ids = ids;
+    }
+
+    pub fn selection_mode(&self) -> SelectionMode {
+        self.selection_mode
+    }
+
+    /// [`SelectionMode::Multi`] lets Ctrl/Cmd and Shift clicks, Shift+arrow
+    /// keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow [`Self::selected_ids`],
+    /// reported as [`TreeTableControllerEvent::SelectionSet`]. Default
+    /// `Single`.
+    pub fn set_selection_mode(&mut self, mode: SelectionMode) {
+        self.selection_mode = mode;
+    }
+
+    /// Tint every other body row ("zebra striping").
+    pub fn set_striped(&mut self, striped: bool) {
+        self.striped = striped;
     }
 
     pub fn is_expanded(&self, id: &NodeId) -> bool {
@@ -387,20 +498,30 @@ impl TreeTableController {
     /// `set_columns` cached on the controller would across a resize that
     /// doesn't otherwise touch the model.
     pub fn flatten(&self, columns: Vec<Column>) -> TreeTable {
-        self.flatten_with(&self.roots, self.selected_id.as_ref(), columns)
+        self.flatten_with(
+            &self.roots,
+            self.selected_id.as_ref(),
+            &self.selected_ids,
+            columns,
+        )
     }
 
-    /// [`Self::flatten`] for `roots` and `selected` in place of the stored
-    /// model and selection, keeping this controller's expanded set, sort
-    /// indicator, scroll position and flags.
+    /// [`Self::flatten`] for `roots`, `selected` and `selected_ids` in
+    /// place of the stored model and selection, keeping this controller's
+    /// expanded set, sort indicator, scroll position and flags.
     fn flatten_with(
         &self,
         roots: &[TreeTableNodeData],
         selected: Option<&NodeId>,
+        selected_ids: &[NodeId],
         columns: Vec<Column>,
     ) -> TreeTable {
         let rows = self.flatten_rows_of(roots);
         let selected_idx = selected.and_then(|id| rows.iter().position(|r| &r.id == id));
+        let selected_indices: Vec<usize> = selected_ids
+            .iter()
+            .filter_map(|id| rows.iter().position(|r| &r.id == id))
+            .collect();
         let mut table_rows = Vec::with_capacity(rows.len());
         let mut tree = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -430,8 +551,8 @@ impl TreeTableController {
         TreeTable {
             vim_keys: self.vim_keys,
             table: DataTable {
-                selection_mode: Default::default(),
-                selected_indices: Vec::new(),
+                selection_mode: self.selection_mode,
+                selected_indices,
                 id: self.id,
                 columns,
                 rows: table_rows,
@@ -456,7 +577,7 @@ impl TreeTableController {
                 column_overrides: Vec::new(),
                 footer: None,
                 bordered: self.bordered,
-                striped: false,
+                striped: self.striped,
                 glyphs: None,
             },
             tree,
@@ -580,6 +701,7 @@ impl TreeTableController {
             TreeTableEvent::RowSelected { idx, .. } => match id_at(idx) {
                 Some(id) => {
                     self.selected_id = Some(id.clone());
+                    self.selected_ids = vec![id.clone()];
                     TreeTableControllerEvent::RowSelected { id }
                 }
                 None => TreeTableControllerEvent::Consumed,
@@ -588,6 +710,7 @@ impl TreeTableController {
             | TreeTableEvent::RowDoubleClicked { idx, .. } => match id_at(idx) {
                 Some(id) => {
                     self.selected_id = Some(id.clone());
+                    self.selected_ids = vec![id.clone()];
                     TreeTableControllerEvent::RowActivated { id }
                 }
                 None => TreeTableControllerEvent::Consumed,
@@ -598,6 +721,7 @@ impl TreeTableController {
                 };
                 if pressed {
                     self.selected_id = Some(id.clone());
+                    self.selected_ids = vec![id.clone()];
                 }
                 self.set_expanded(id, expand)
             }
@@ -611,15 +735,24 @@ impl TreeTableController {
                 }
                 TreeTableControllerEvent::Consumed
             }
+            TreeTableEvent::SelectionSet { indices, .. } => {
+                let ids: Vec<NodeId> = indices.into_iter().filter_map(id_at).collect();
+                self.selected_ids = ids.clone();
+                TreeTableControllerEvent::SelectionSet { ids }
+            }
             // `set_expanded` already answers a lazy expand with its own
             // once-per-node request.
-            TreeTableEvent::ChildrenRequested { .. }
-            | TreeTableEvent::SelectionSet { .. }
-            | TreeTableEvent::ColumnResized { .. }
-            | TreeTableEvent::Scroll { .. } => TreeTableControllerEvent::Consumed,
-            TreeTableEvent::ContextMenuRequested { .. } | TreeTableEvent::RowClicked { .. } => {
-                TreeTableControllerEvent::Ignored
+            TreeTableEvent::ChildrenRequested { .. } | TreeTableEvent::Scroll { .. } => {
+                TreeTableControllerEvent::Consumed
             }
+            TreeTableEvent::ColumnResized { col, width } => {
+                TreeTableControllerEvent::ColumnResized { col, width }
+            }
+            TreeTableEvent::ContextMenuRequested { idx, position, .. } => match id_at(idx) {
+                Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, position },
+                None => TreeTableControllerEvent::Consumed,
+            },
+            TreeTableEvent::RowClicked { .. } => TreeTableControllerEvent::Ignored,
         }
     }
 
@@ -843,6 +976,7 @@ impl TreeTableController {
         match Self::id_for_path(rows, path) {
             Some(id) => {
                 self.selected_id = Some(id.clone());
+                self.selected_ids = vec![id.clone()];
                 TreeTableControllerEvent::RowSelected { id }
             }
             None => TreeTableControllerEvent::Ignored,
@@ -963,6 +1097,20 @@ pub struct TreeTableModel {
     pub nodes: Vec<TreeTableNodeData>,
     #[serde(default)]
     pub selected_id: Option<NodeId>,
+    /// [`SelectionMode::Multi`] lets Ctrl/Cmd and Shift clicks, Shift+arrow
+    /// keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection,
+    /// reported as [`TreeTableModelEvent::SelectionSet`]. Default
+    /// `Single`.
+    #[serde(default)]
+    pub selection_mode: SelectionMode,
+    /// The multi-selection to paint, whenever the app changes it; between
+    /// changes the user's own selection (the last
+    /// [`TreeTableModelEvent::SelectionSet`]'s `ids` echoed back) stands
+    /// — the same "app wins only when it moves" rule [`Self::selected_id`]
+    /// follows. Painted alongside `selected_id`; empty paints
+    /// `selected_id` alone.
+    #[serde(default)]
+    pub selected_ids: Vec<NodeId>,
     /// Nodes expanded whenever the app changes this set; between changes
     /// the user's own expand/collapse (chevron, Left/Right/Space) stands
     /// — the same "app wins only when it moves" rule [`Self::selected_id`]
@@ -979,6 +1127,10 @@ pub struct TreeTableModel {
     pub show_scrollbar: bool,
     #[serde(default)]
     pub bordered: bool,
+    /// Tint every other body row ("zebra striping"), forwarded to the
+    /// flattened [`DataTable::striped`].
+    #[serde(default)]
+    pub striped: bool,
     /// Sort branches before leaves at every level when a header click
     /// sorts.
     #[serde(default)]
@@ -1000,6 +1152,15 @@ pub struct TreeTableModel {
     /// re-order the rows itself.
     #[serde(default)]
     pub sort_override: bool,
+    /// `nodes` is the loaded slice `[start, start + nodes.len())` of
+    /// `total` real top-level nodes — see the module doc's *Row
+    /// windowing* section. The widget asks for the window it needs next
+    /// through [`crate::UiEvent::RowsRequested`]; answer it the way
+    /// [`Self::expanded`]'s own doc describes a lazy node's
+    /// `ChildrenRequested`, by re-rendering with that slice of `nodes`
+    /// and an updated `items_window`.
+    #[serde(default)]
+    pub items_window: Option<crate::behaviour::row_window::ItemsWindow>,
 }
 
 /// [`Interactive::State`] for [`TreeTableModel`]: the controller holding
@@ -1010,6 +1171,7 @@ pub struct TreeTableModel {
 pub struct TreeTableModelState {
     controller: Option<TreeTableController>,
     adopted_selection: Option<Option<NodeId>>,
+    adopted_selected_ids: Option<Vec<NodeId>>,
     adopted_expanded: Option<HashSet<NodeId>>,
     adopted_sort: Option<Option<(usize, SortDirection)>>,
 }
@@ -1021,7 +1183,9 @@ impl TreeTableModelState {
     /// requests still unanswered.
     fn sync(&mut self, model: &TreeTableModel) -> &mut TreeTableController {
         let selection = model.selection(self).cloned();
+        let selected_ids = model.selected_ids(self).to_vec();
         let adopted = Some(model.selected_id.clone());
+        let adopted_ids = Some(model.selected_ids.clone());
         let expanded: HashSet<NodeId> = model.expanded.iter().cloned().collect();
         let adopt_expanded = self.adopted_expanded.as_ref() != Some(&expanded);
         let adopt_sort = self.adopted_sort.as_ref() != Some(&model.sort);
@@ -1042,16 +1206,21 @@ impl TreeTableModelState {
         ctl.id = model.id;
         ctl.roots = model.ordered_nodes(ctl.sort);
         ctl.selected_id = selection;
+        ctl.selected_ids = selected_ids;
+        ctl.selection_mode = model.selection_mode;
         ctl.folders_first = model.folders_first;
         ctl.has_focus = model.has_focus;
         ctl.show_scrollbar = model.show_scrollbar;
         ctl.bordered = model.bordered;
+        ctl.striped = model.striped;
+        ctl.items_window = model.items_window;
         let roots = &ctl.roots;
         ctl.requested.retain(|id| {
             TreeTableNodeData::find(roots, id)
                 .is_some_and(|n| n.has_children && n.children.is_none())
         });
         self.adopted_selection = adopted;
+        self.adopted_selected_ids = adopted_ids;
         ctl
     }
 }
@@ -1078,6 +1247,18 @@ impl TreeTableModel {
         }
     }
 
+    /// The multi-selection the widget shows: `selected_ids` when the app
+    /// changed it since the widget last adopted it, else the user's own
+    /// selection — [`Self::selection`]'s rule applied to the full set.
+    fn selected_ids<'a>(&'a self, state: &'a TreeTableModelState) -> &'a [NodeId] {
+        match (&state.controller, &state.adopted_selected_ids) {
+            (Some(ctl), Some(adopted)) if adopted.as_slice() == self.selected_ids.as_slice() => {
+                ctl.selected_ids()
+            }
+            _ => self.selected_ids.as_slice(),
+        }
+    }
+
     /// The flat [`TreeTable`] this model shows for `state` (no state yet:
     /// `expanded`/`sort`/`vim_keys` straight from the descriptor, nothing
     /// the widget hasn't been told about yet, scrolled to the top).
@@ -1092,6 +1273,10 @@ impl TreeTableModel {
                     .sort
                     .map(|(col, dir)| (col, dir == SortDirection::Ascending));
                 c.vim_keys = self.vim_keys;
+                c.items_window = self.items_window;
+                c.selected_ids = self.selected_ids.clone();
+                c.selection_mode = self.selection_mode;
+                c.striped = self.striped;
                 fresh = c;
                 &fresh
             }
@@ -1100,8 +1285,12 @@ impl TreeTableModel {
             Some(state) => self.selection(state),
             None => self.selected_id.as_ref(),
         };
+        let selected_ids: Vec<NodeId> = match state {
+            Some(state) => self.selected_ids(state).to_vec(),
+            None => self.selected_ids.clone(),
+        };
         let roots = self.ordered_nodes(ctl.sort);
-        let mut table = ctl.flatten_with(&roots, selected, self.columns.clone());
+        let mut table = ctl.flatten_with(&roots, selected, &selected_ids, self.columns.clone());
         table.table.id = self.id;
         table.table.has_focus = self.has_focus;
         table.table.show_scrollbar = self.show_scrollbar;
@@ -1214,6 +1403,15 @@ impl Interactive for TreeTableModel {
             TreeTableControllerEvent::SortChanged { col, ascending } => {
                 Some(TreeTableModelEvent::SortChanged { col, ascending })
             }
+            TreeTableControllerEvent::ContextMenuRequested { id, position } => {
+                Some(TreeTableModelEvent::ContextMenuRequested { id, position })
+            }
+            TreeTableControllerEvent::ColumnResized { col, width } => {
+                Some(TreeTableModelEvent::ColumnResized { col, width })
+            }
+            TreeTableControllerEvent::SelectionSet { ids } => {
+                Some(TreeTableModelEvent::SelectionSet { ids })
+            }
         };
         // The rows, selection or scroll the widget paints from its own
         // state may have moved even when the app is told nothing.
@@ -1228,20 +1426,28 @@ impl Interactive for TreeTableModel {
     /// ([`TreeTableModelState::sync`]) whose children haven't loaded or
     /// been requested yet — the once-per-node
     /// [`TreeTableModelEvent::ChildrenRequested`] a chevron/key expand on
-    /// the same node would already have fired.
+    /// the same node would already have fired — else, when
+    /// [`TreeTableModel::items_window`] is set and the loaded roots no
+    /// longer cover the visible range, [`TreeTableController::rows_requested`]'s
+    /// own request.
     fn data_requested(
         &self,
         state: &mut TreeTableModelState,
-        _layout: &Self::Layout,
+        layout: &Self::Layout,
     ) -> Option<UiEvent> {
         let ctl = state.controller.as_mut()?;
-        let id = ctl.pending_lazy_expansion()?;
-        match ctl.set_expanded(id, true) {
-            TreeTableControllerEvent::ChildrenRequested { id } => {
-                Some(TreeTableModelEvent::ChildrenRequested { id }.into_ui_event(self.id))
+        if let Some(id) = ctl.pending_lazy_expansion() {
+            if let TreeTableControllerEvent::ChildrenRequested { id } = ctl.set_expanded(id, true) {
+                return Some(TreeTableModelEvent::ChildrenRequested { id }.into_ui_event(self.id));
             }
-            _ => None,
         }
+        let viewport_rows = layout.inner.layout.table.visible_rows;
+        let (start, count) = ctl.rows_requested(viewport_rows)?;
+        Some(UiEvent::RowsRequested {
+            id: self.id,
+            start,
+            count,
+        })
     }
 
     fn a11y_actions(&self, state: &TreeTableModelState) -> Vec<crate::a11y::A11yAction> {
@@ -1486,6 +1692,37 @@ mod tests {
     }
 
     #[test]
+    fn selected_ids_paint_as_the_flattened_tables_selected_indices() {
+        let mut c = controller(vec![leaf("z", "zebra"), leaf("a", "apple")]);
+        c.set_selected_ids(vec!["z".to_string(), "a".to_string()]);
+        let table = c.flatten(columns());
+        assert_eq!(table.table.selected_indices, vec![0, 1]);
+
+        // Stable by id across a sort too — "z" moves to index 1, "a" to 0.
+        c.header_clicked(0); // ascending: apple, zebra
+        assert_eq!(
+            c.flatten(columns()).table.selected_indices,
+            vec![1, 0],
+            "both ids are still selected, just at their new positions"
+        );
+    }
+
+    #[test]
+    fn striped_and_selection_mode_pass_through_to_the_flattened_table() {
+        let c = controller(vec![leaf("a", "a")]);
+        let table = c.flatten(columns());
+        assert!(!table.table.striped);
+        assert_eq!(table.table.selection_mode, SelectionMode::Single);
+
+        let mut c = c;
+        c.set_striped(true);
+        c.set_selection_mode(SelectionMode::Multi);
+        let table = c.flatten(columns());
+        assert!(table.table.striped);
+        assert_eq!(table.table.selection_mode, SelectionMode::Multi);
+    }
+
+    #[test]
     fn selection_survives_expand_and_collapse() {
         let mut c = controller(vec![
             branch("src", "src", vec![leaf("main", "main.rs")]),
@@ -1686,6 +1923,53 @@ mod tests {
         assert_eq!(c.selected_id(), Some(&"remote".to_string()));
     }
 
+    // ── Row windowing ──────────────────────────────────────────────────
+
+    #[test]
+    fn rows_requested_asks_for_the_window_around_the_scroll_once_the_loaded_slice_falls_short() {
+        let nodes: Vec<TreeTableNodeData> = (0..30)
+            .map(|i| leaf(&i.to_string(), &i.to_string()))
+            .collect();
+        let mut c = controller(nodes);
+        c.set_items_window(Some(ItemsWindow::new(0, 50_000)));
+        c.set_scroll_offset(25);
+
+        // 30 loaded, scrolled to 25 with a 10-row viewport: the loaded
+        // slice (`[0, 30)`) doesn't cover the visible range (`[25, 35)`),
+        // so a window is requested — bounded by the viewport, never by
+        // the 50,000-row total.
+        assert_eq!(c.rows_requested(10), Some((15, 30)));
+        // Asking again before the window (or the scroll) changes is a
+        // no-op, not a repeat request.
+        assert_eq!(c.rows_requested(10), None);
+
+        // A scroll that still leaves the same request answered stays
+        // suppressed; one that asks for a genuinely different range
+        // re-arms it.
+        c.set_scroll_offset(26);
+        assert_eq!(c.rows_requested(10), Some((16, 30)));
+    }
+
+    #[test]
+    fn rows_requested_is_none_once_the_loaded_slice_covers_the_total() {
+        let nodes: Vec<TreeTableNodeData> = (0..10)
+            .map(|i| leaf(&i.to_string(), &i.to_string()))
+            .collect();
+        let mut c = controller(nodes);
+        c.set_items_window(Some(ItemsWindow::new(0, 10)));
+        assert_eq!(c.rows_requested(10), None);
+    }
+
+    #[test]
+    fn rows_requested_is_none_without_an_items_window() {
+        let nodes: Vec<TreeTableNodeData> = (0..30)
+            .map(|i| leaf(&i.to_string(), &i.to_string()))
+            .collect();
+        let mut c = controller(nodes);
+        c.set_scroll_offset(25);
+        assert_eq!(c.rows_requested(10), None);
+    }
+
     // ── `handle` — scrollbar drag + wheel scroll ──────────────────────
 
     #[cfg(feature = "tui")]
@@ -1803,6 +2087,132 @@ mod tests {
             assert_eq!(c.scroll_offset(), 3);
         }
 
+        #[test]
+        fn right_click_reports_the_rows_id_and_position() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+            let right_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Right,
+                position: Point::new(2.0, 2.0),
+                modifiers: Modifiers::default(),
+            };
+            let ev = c.handle(&right_click, &mut backend, rect, columns());
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ContextMenuRequested {
+                    id: "beta".into(),
+                    position: Point::new(2.0, 2.0),
+                }
+            );
+        }
+
+        #[test]
+        fn ctrl_click_in_multi_mode_grows_the_selection_set() {
+            let mut c = controller(vec![
+                leaf("a", "alpha"),
+                leaf("b", "beta"),
+                leaf("c", "gamma"),
+            ]);
+            c.set_selection_mode(SelectionMode::Multi);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+
+            // A plain click selects "alpha" alone.
+            let ev = c.handle(&mouse_down(2.0, 1.5), &mut backend, rect, columns());
+            assert_eq!(ev, TreeTableControllerEvent::RowSelected { id: "a".into() });
+
+            // Ctrl-click on "gamma" grows the set instead of replacing it.
+            let ctrl_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(2.0, 3.5),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            };
+            let ev = c.handle(&ctrl_click, &mut backend, rect, columns());
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::SelectionSet {
+                    ids: vec!["a".into(), "c".into()]
+                }
+            );
+            assert_eq!(c.selected_ids(), &["a".to_string(), "c".to_string()]);
+            assert_eq!(c.flatten(columns()).table.selected_indices, vec![0, 2]);
+        }
+
+        #[test]
+        fn plain_click_after_multi_select_clears_the_stale_set() {
+            let mut c = controller(vec![
+                leaf("a", "alpha"),
+                leaf("b", "beta"),
+                leaf("c", "gamma"),
+            ]);
+            c.set_selection_mode(SelectionMode::Multi);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+
+            // Ctrl-click "alpha" and "gamma" to grow the multi-selection.
+            c.handle(&mouse_down(2.0, 1.5), &mut backend, rect, columns());
+            let ctrl_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(2.0, 3.5),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            };
+            c.handle(&ctrl_click, &mut backend, rect, columns());
+            assert_eq!(c.selected_ids(), &["a".to_string(), "c".to_string()]);
+
+            // A plain click on "beta" is a replace gesture: it must drop
+            // "alpha" and "gamma" from the multi-selection, not just move
+            // `selected_id`.
+            let ev = c.handle(&mouse_down(2.0, 2.5), &mut backend, rect, columns());
+            assert_eq!(ev, TreeTableControllerEvent::RowSelected { id: "b".into() });
+            assert_eq!(c.selected_ids(), &["b".to_string()]);
+            assert_eq!(c.flatten(columns()).table.selected_indices, vec![1]);
+        }
+
+        #[test]
+        fn dragging_a_column_divider_reports_the_resize() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+            let two_columns = vec![
+                Column {
+                    title: "Name".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(10.0),
+                    align: crate::ColumnAlign::Left,
+                },
+                Column {
+                    title: "Extra".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(5.0),
+                    align: crate::ColumnAlign::Left,
+                },
+            ];
+            // Column 0's divider sits at its resolved width.
+            let ev = c.handle(
+                &mouse_down(10.0, 0.0),
+                &mut backend,
+                rect,
+                two_columns.clone(),
+            );
+            assert_eq!(ev, TreeTableControllerEvent::Consumed);
+            let ev = c.handle(&mouse_moved(14.0, 0.0), &mut backend, rect, two_columns);
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ColumnResized {
+                    col: 0,
+                    width: 14.0
+                }
+            );
+        }
+
         fn key_with(key: crate::Key, modifiers: Modifiers) -> UiEvent {
             UiEvent::KeyPressed {
                 key,
@@ -1894,14 +2304,18 @@ mod tests {
                 columns: columns(),
                 nodes,
                 selected_id: None,
+                selection_mode: SelectionMode::default(),
+                selected_ids: Vec::new(),
                 expanded: Vec::new(),
                 has_focus: true,
                 show_scrollbar: false,
                 bordered: false,
+                striped: false,
                 folders_first: false,
                 vim_keys: true,
                 sort: None,
                 sort_override: false,
+                items_window: None,
             }
         }
 
@@ -2008,10 +2422,104 @@ mod tests {
         }
 
         #[test]
+        fn ctrl_click_grows_the_multi_selection_and_the_app_can_override_it() {
+            let mut m = model(vec![leaf("a", "a"), leaf("b", "b"), leaf("c", "c")]);
+            m.selection_mode = SelectionMode::Multi;
+            let mut state = TreeTableModelState::default();
+
+            let click_a = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 1.5),
+                mods: Modifiers::default(),
+            };
+            let _ = run(&m, &mut state, click_a);
+
+            let ctrl_click_c = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 3.5),
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(
+                run(&m, &mut state, ctrl_click_c),
+                Handled::Event(TreeTableModelEvent::SelectionSet {
+                    ids: vec!["a".into(), "c".into()]
+                })
+            );
+            assert_eq!(
+                m.selected_ids(&state),
+                ["a".to_string(), "c".to_string()].as_slice()
+            );
+
+            // The app sending a changed `selected_ids` wins over the
+            // user's own set.
+            m.selected_ids = vec!["b".into()];
+            assert_eq!(m.selected_ids(&state), ["b".to_string()].as_slice());
+        }
+
+        #[test]
+        fn plain_click_after_ctrl_click_drops_the_stale_multi_selection() {
+            let mut m = model(vec![leaf("a", "a"), leaf("b", "b"), leaf("c", "c")]);
+            m.selection_mode = SelectionMode::Multi;
+            let mut state = TreeTableModelState::default();
+
+            let click_a = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 1.5),
+                mods: Modifiers::default(),
+            };
+            let _ = run(&m, &mut state, click_a);
+
+            let ctrl_click_c = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 3.5),
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            };
+            let _ = run(&m, &mut state, ctrl_click_c);
+            assert_eq!(
+                m.selected_ids(&state),
+                ["a".to_string(), "c".to_string()].as_slice()
+            );
+
+            // A plain click on "b" is a replace gesture: it must drop "a"
+            // and "c" from the multi-selection, so only "b" paints
+            // selected, not all three.
+            let click_b = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(2.0, 2.5),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, click_b),
+                Handled::Event(TreeTableModelEvent::RowSelected { id: "b".into() })
+            );
+            assert_eq!(m.selected_ids(&state), ["b".to_string()].as_slice());
+            assert_eq!(m.flatten(Some(&state)).table.selected_indices, vec![1]);
+        }
+
+        #[test]
         fn letter_keys_stay_the_apps() {
             let m = model(vec![leaf("a", "a")]);
             let mut state = TreeTableModelState::default();
             assert_eq!(run(&m, &mut state, key(Key::Char('x'))), Handled::Ignored);
+        }
+
+        #[test]
+        fn striped_flag_reaches_the_flattened_table() {
+            let mut m = model(vec![leaf("a", "a")]);
+            assert!(!m.flatten(None).table.striped);
+            m.striped = true;
+            assert!(m.flatten(None).table.striped);
         }
 
         // ── `expanded` ──────────────────────────────────────────────────
@@ -2067,6 +2575,103 @@ mod tests {
             // Already requested once -- asking again is a no-op, not a
             // second `ChildrenRequested`.
             assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
+        }
+
+        // ── `items_window` ───────────────────────────────────────────────
+
+        #[test]
+        fn items_window_requests_the_next_slice_once_scrolled_to_the_loaded_edge() {
+            let nodes: Vec<TreeTableNodeData> = (0..30)
+                .map(|i| leaf(&i.to_string(), &i.to_string()))
+                .collect();
+            let mut m = model(nodes);
+            m.items_window = Some(ItemsWindow::new(0, 50_000));
+            let mut state = TreeTableModelState::default();
+            // Any event forces a sync, standing in for the host's first
+            // render. Selection-driven navigation never scrolls past the
+            // last *loaded* row (there is nothing loaded to land on past
+            // it), so the falls-short scroll this test needs comes from a
+            // host-driven scroll instead — independent of selection, since
+            // the real collection (50,000 rows) is far bigger than the 30
+            // loaded here.
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            state.controller.as_mut().unwrap().set_scroll_offset(28);
+            let lay = layout(&m, &state);
+            let requested = Interactive::data_requested(&m, &mut state, &lay);
+            match requested {
+                Some(crate::UiEvent::RowsRequested { id, start, count }) => {
+                    assert_eq!(id, m.id);
+                    // Only the 30 loaded nodes plus a viewport's worth of
+                    // margin, not anywhere near the 50,000-row total.
+                    assert!(count < 200, "bounded by the viewport: {count}");
+                    assert!(start < 50_000);
+                }
+                other => panic!("expected RowsRequested, got {other:?}"),
+            }
+            // Asking again against the same, unanswered window is a no-op.
+            assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
+        }
+
+        // ── `ContextMenuRequested` / `ColumnResized` ──────────────────────
+
+        #[test]
+        fn right_click_reports_the_rows_id_and_position() {
+            let m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
+            let mut state = TreeTableModelState::default();
+            // Row 0 is the header; "alpha" paints at y 1..2 and "beta" at
+            // y 2..3.
+            let position = Point::new(2.0, 2.0);
+            let right_click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Right),
+                sub: None,
+                local: position,
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, right_click),
+                Handled::Event(TreeTableModelEvent::ContextMenuRequested {
+                    id: "b".into(),
+                    position,
+                })
+            );
+        }
+
+        #[test]
+        fn a_column_divider_drag_reports_on_column_resized() {
+            let mut m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
+            m.columns = vec![
+                Column {
+                    title: "Name".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(10.0),
+                    align: crate::ColumnAlign::Left,
+                },
+                Column {
+                    title: "Extra".into(),
+                    width: crate::primitives::data_table::ColumnWidth::Native(5.0),
+                    align: crate::ColumnAlign::Left,
+                },
+            ];
+            let mut state = TreeTableModelState::default();
+            let press = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Left),
+                sub: None,
+                local: Point::new(10.0, 0.0),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(run(&m, &mut state, press), Handled::Consumed);
+            let drag = RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                sub: None,
+                local: Point::new(14.0, 0.0),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, drag),
+                Handled::Event(TreeTableModelEvent::ColumnResized {
+                    col: 0,
+                    width: 14.0
+                })
+            );
         }
 
         // ── `vim_keys` ──────────────────────────────────────────────────

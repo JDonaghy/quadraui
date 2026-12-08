@@ -2162,6 +2162,10 @@ mod tests {
             default_col_width: 6.0,
             row_heights: Default::default(),
             col_widths: Default::default(),
+            row_height: None,
+            col_width: None,
+            col_sizes: Default::default(),
+            row_sizes: Default::default(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: Default::default(),
@@ -2177,6 +2181,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
 
         let mut layout = ScreenLayout::new();
@@ -2232,6 +2237,10 @@ mod tests {
             default_col_width: 6.0,
             row_heights: Default::default(),
             col_widths: Default::default(),
+            row_height: None,
+            col_width: None,
+            col_sizes: Default::default(),
+            row_sizes: Default::default(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: Default::default(),
@@ -2247,6 +2256,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
 
         let mut layout = ScreenLayout::new();
@@ -2289,6 +2299,10 @@ mod tests {
             default_col_width: 6.0,
             row_heights: Default::default(),
             col_widths: Default::default(),
+            row_height: None,
+            col_width: None,
+            col_sizes: Default::default(),
+            row_sizes: Default::default(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: Default::default(),
@@ -2304,6 +2318,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
 
         struct ShowGrid(CellGrid);
@@ -2423,6 +2438,10 @@ mod tests {
             default_col_width: 6.0,
             row_heights: Default::default(),
             col_widths: Default::default(),
+            row_height: None,
+            col_width: None,
+            col_sizes: Default::default(),
+            row_sizes: Default::default(),
             show_row_headers: false,
             show_col_headers: false,
             row_labels: Default::default(),
@@ -2438,6 +2457,7 @@ mod tests {
             edit_mode: CellEditMode::Enter,
             column_separators: false,
             striped: false,
+            edit_on_click: false,
         };
         let badge_rect = Rect::new(0.0, 6.0, 4.0, 1.0);
         let badge = Badge {
