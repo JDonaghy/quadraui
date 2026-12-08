@@ -239,6 +239,31 @@ mod tests {
         assert_eq!(buf.line(0).as_deref(), Some("héXllo"));
     }
 
+    /// `ropey`'s default features (`unicode_lines`, which pulls in
+    /// `cr_lines`) treat a lone `\r`, `\x0B`, `\x0C`, U+0085, U+2028 and
+    /// U+2029 as line breaks on top of `\n`/`\r\n`. This crate disables
+    /// those (`default-features = false`) so the rope agrees with
+    /// [`TextBuffer::line`]'s own `terminator_len`, with `MarkSet` (which
+    /// splits only on `'\n'`) and with `quadraui-syntax`: a form feed is
+    /// just a character in the line that contains it, not a line break.
+    #[test]
+    fn form_feed_is_not_a_line_break() {
+        let buf = RopeBuffer::from_text("a\x0Cb");
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line(0).as_deref(), Some("a\x0Cb"));
+        assert_eq!(buf.text(), "a\x0Cb");
+    }
+
+    /// A lone `\r` (not followed by `\n`) is likewise not a line break —
+    /// only `\n` and `\r\n` are, matching `terminator_len`.
+    #[test]
+    fn lone_carriage_return_is_not_a_line_break() {
+        let buf = RopeBuffer::from_text("a\rb");
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line(0).as_deref(), Some("a\rb"));
+        assert_eq!(buf.text(), "a\rb");
+    }
+
     /// A line long/chunked enough to exercise `RopeSlice::as_str()`
     /// returning `None` (the owned-`Cow` path) rather than the common
     /// single-chunk case every other test above takes.

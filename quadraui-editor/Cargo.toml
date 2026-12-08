@@ -23,4 +23,4 @@ quadraui-syntax = { path = "../quadraui-syntax", optional = true, default-featur
     "rust",
 ] }
 quadraui = { path = "../quadraui", default-features = false }
-ropey = "1"
+ropey = { version = "1", default-features = false, features = ["simd"] }
