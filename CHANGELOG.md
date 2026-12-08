@@ -61,6 +61,38 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+### Added
+- `TabBar` gains `MenuBar`'s own `&`-prefix Alt-activation mnemonic
+  convention, opt-in via the new `TabBar::mnemonics` field (default
+  `false`, so an existing file-tab bar whose labels may contain a literal
+  `&` keeps painting it unchanged): with `mnemonics: true`, a
+  `TabItem::label` like `"&Overview"` paints as `"Overview"` with the `O`
+  underlined, `TabBar::find_alt_target` resolves which tab an Alt+char key
+  names (mirroring `MenuBar::find_alt_target`), and `Interactive::handle`'s
+  own Alt+char arm activates it directly — the seam `quadracalc`'s ribbon
+  tab strip (`crate::ribbon::tab_strip`) needs to extend the menu-bar
+  mnemonic convention to ribbon tabs (#3262).
+- New `quadraui-syntax` workspace crate (#3264): vimcode's tree-sitter
+  highlighting layer, lifted with no UI dependency. `Syntax::apply_edit`
+  reparses incrementally from the same `quadraui_text::Edit` a buffer
+  applies (or `Syntax::reparse_incremental` from the buffer's new text),
+  and `Syntax::line_highlights` returns `highlights[line] = spans` of
+  `HighlightSpan { start_byte, end_byte, scope }`: line-relative byte
+  ranges named by theme scope, never colours. Each grammar is a cargo
+  feature (all on by default): rust, python, javascript, typescript, go,
+  c, cpp, c-sharp, java, ruby, html, css, json, bash, toml, yaml, lua,
+  markdown, latex, and new `sql` (DerekStride/tree-sitter-sql, published
+  as `tree-sitter-sequel`, MIT, ABI 15).
+- `TreeTableControllerDescriptor` (`TreeTableModel`) gains `selected_ids` /
+  `selection_mode` for a Ctrl/Cmd- and Shift-aware multi-selection, keyed by
+  node id, and a `striped` flag — DataTable parity for the hierarchical
+  tree table (#3285). `TreeTableControllerWireEvent` gains
+  `SelectionSet { ids }` to report the full multi-selection.
+
+### Fixed
+- TUI `DataTable` no longer drops column separators when resolved column widths are fractional: a column's cell bounds now round both edges instead of rounding its start and width independently, so adjacent columns tile without overlap.
+
 ## [0.15.1] - 2026-12-05
 ### Added
 - `TabBar` gains drag-to-reorder within a single bar (#3092): a press on
