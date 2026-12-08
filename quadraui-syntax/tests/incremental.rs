@@ -3,8 +3,9 @@
 //! A property test applies random sequences of `Edit`s (multi-line inserts,
 //! cross-line deletes, multi-byte UTF-8) to a buffer and to a `Syntax`
 //! through `Syntax::apply_edit`, and to a second `Syntax` as whole new texts
-//! through `Syntax::reparse_incremental`. After every edit both must report
-//! exactly the per-line highlights of a fresh parse of the same text.
+//! through `Syntax::reparse_incremental`. After every edit that leaves the
+//! text well-formed, both must report exactly the per-line highlights of a
+//! fresh parse of the same text.
 #![cfg(any(
     feature = "rust",
     feature = "sql",
@@ -130,7 +131,18 @@ fn check_language(language: SyntaxLanguage, seed: &str, ops: &[Op]) {
         by_text.reparse_incremental(&text);
 
         assert_eq!(by_edit.text(), Some(text.as_str()), "step {step}: {edit:?}");
-        let want = fresh(language, &text).line_highlights();
+        let fresh = fresh(language, &text);
+        let want = fresh.line_highlights();
+        if fresh.tree().is_some_and(|t| t.root_node().has_error()) {
+            // Tree-sitter's error recovery depends on which subtrees an
+            // incremental parse reuses, so on text that doesn't parse it
+            // only promises *a* recovery, not the one a fresh parse picks.
+            // Highlights must still cover every line; exact agreement is
+            // checked on every edit that leaves the text well-formed.
+            assert_eq!(by_edit.line_highlights().len(), want.len(), "step {step}");
+            assert_eq!(by_text.line_highlights().len(), want.len(), "step {step}");
+            continue;
+        }
         assert_eq!(
             by_edit.line_highlights(),
             want,
