@@ -2085,6 +2085,7 @@ class Toolbar(TypedDict):
     bg: NotRequired[Optional[Color]]  # Optional background colour.
     buttons: List[ToolbarButton]
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.
+    hovered_index: NotRequired[Optional[int]]  # Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
     id: WidgetId
     orientation: NotRequired[ToolbarOrientation]  # Main-axis direction the buttons flow along.
     overflow: NotRequired[ToolbarOverflow]  # How items that don't fit the bar are handled.
