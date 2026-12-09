@@ -23,3 +23,10 @@ fancy-regex = "0.11"
 # (narrow/wide) to match Neovim's own column math, the same crate quadraui
 # itself uses for the same purpose (`quadraui::text_util::char_cell_width`).
 unicode-width = "0.2"
+
+[dev-dependencies]
+# The conformance runner (`tests/conformance.rs`) deserialises the vendored
+# `tests/corpus/*.toml` fixtures; nothing else in this crate needs either
+# crate.
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"

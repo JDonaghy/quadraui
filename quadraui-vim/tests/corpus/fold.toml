@@ -1,0 +1,1011 @@
+# Vim-behaviour corpus: fold folds (#1006)
+# Generated from tests/nvim_conformance.rs's CATEGORIES by `export_vim_corpus`
+# against Neovim — do not edit by hand. Format: tests/corpus/README.md.
+
+[[case]]
+label = "fold:zfj hides one line"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:zf2j hides two lines"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zf2jj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:zfap folds paragraph"
+lines = ["alpha", "beta", "", "gamma", "delta", ""]
+keys = "zfapj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["alpha", "beta", "", "gamma", "delta", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:zo reopens a closed fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzoj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:zo then zc recloses the same fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzozcj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:za closes an open defined fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzozaj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:za opens a closed fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzaj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:zR opens all folds"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzRj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:zM recloses a defined fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzozMj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:zO opens recursively"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzOj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:zC recloses recursively"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzozCj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:zA recursively toggles nested folds"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "jzfjkzf3jzAj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:zF folds a count of lines"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "3zFj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:zv reveals a cursor hidden by a closed fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zf3j3Gzvj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:zx recomputes and clamps a hidden cursor"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zf3jzojjjzx"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:zj moves to the defined fold header"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjggzj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:zk moves to the defined fold header"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjGzk"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:]z moves to end of open fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zf2jzoj]z"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:[z moves to start of open fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zf2jzo2j[z"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:zd deletes a fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjzdj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:zD deletes a fold recursively"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "jzfjkzf3jzDj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:dd on closed fold deletes every line"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjdd"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "fold:yy p on closed fold yanks every line"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjyyGp"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight", "one", "two"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 8, col = 0 }
+head = { line = 8, col = 0 }
+
+[[case]]
+label = "fold:J on closed fold joins every line"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = "zfjJ"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "fold:C-d skips a closed fold in the viewport"
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+keys = "zf10j<C-d>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 9, col = 0 }
+head = { line = 9, col = 0 }
+
+[case.expect]
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 30, col = 0 }
+head = { line = 30, col = 0 }
+
+[[case]]
+label = "fold:C-e with a closed fold in the viewport"
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+keys = "zf10j<C-e>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 9, col = 0 }
+head = { line = 9, col = 0 }
+
+[case.expect]
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 9, col = 0 }
+head = { line = 9, col = 0 }
+
+[[case]]
+label = "fold:zt then L past a closed fold"
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+keys = "zf10jztL"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 9, col = 0 }
+head = { line = 9, col = 0 }
+
+[case.expect]
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 40, col = 0 }
+head = { line = 40, col = 0 }
+
+[[case]]
+label = "fold:zz then H before a closed fold"
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+keys = "10Gzf10j30GzzH"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 29, col = 0 }
+head = { line = 29, col = 0 }
+
+[case.expect]
+lines = ["L01 a", "L02 b", "L03 c", "L04 d", "L05 e", "L06 f", "L07 g", "L08 h", "L09 i", "L10 j", "L11 k", "L12 l", "L13 m", "L14 n", "L15 o", "L16 p", "L17 q", "L18 r", "L19 s", "L20 t", "L21 u", "L22 v", "L23 w", "L24 x", "L25 y", "L26 z", "L27 a", "L28 b", "L29 c", "L30 d", "L31 e", "L32 f", "L33 g", "L34 h", "L35 i", "L36 j", "L37 k", "L38 l", "L39 m", "L40 n", "L41 o", "L42 p", "L43 q", "L44 r", "L45 s", "L46 t", "L47 u", "L48 v", "L49 w", "L50 x", "L51 y", "L52 z", "L53 a", "L54 b", "L55 c", "L56 d", "L57 e", "L58 f", "L59 g", "L60 h"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 9, col = 0 }
+head = { line = 9, col = 0 }
+
+[[case]]
+label = "fold:indent:set fdm=indent via :set"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = ":set fdm=indent<CR>j"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:indent:foldlevel0 j crosses the whole outer fold"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "j"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'\nvim.o.foldlevel=0"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:indent:foldlevel1 j steps to the nested fold header"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "jjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'\nvim.o.foldlevel=1"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:indent:foldlevel1 j skips the closed nested fold"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "jjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'\nvim.o.foldlevel=1"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 5, col = 0 }
+head = { line = 5, col = 0 }
+
+[[case]]
+label = "fold:indent:foldlevel2 nothing is folded"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "jjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'\nvim.o.foldlevel=2"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:indent:zR opens everything"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "zRjjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:indent:zM recloses after zR"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "zRzMj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:indent:zo opens the level-1 fold, inner stays closed"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "zoj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:indent:zc recloses the level-1 fold"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "zozcj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 7, col = 0 }
+head = { line = 7, col = 0 }
+
+[[case]]
+label = "fold:indent:foldnestmax=1 absorbs the level-2 fold into level-1"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "jjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'\nvim.o.foldnestmax=1\nvim.o.foldlevel=1"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:indent:default foldnestmax leaves the level-2 fold closed"
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+keys = "jjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='indent'\nvim.o.foldlevel=1"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let a = 1;", "    if true {", "        x();", "        y();", "    }", "    let b = 2;", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 5, col = 0 }
+head = { line = 5, col = 0 }
+
+[[case]]
+label = "fold:marker:set fdm=marker via :set"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = ":set fdm=marker<CR>j"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 6, col = 0 }
+head = { line = 6, col = 0 }
+
+[[case]]
+label = "fold:marker:foldlevel0 j crosses the whole outer fold"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "j"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'\nvim.o.foldlevel=0"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 6, col = 0 }
+head = { line = 6, col = 0 }
+
+[[case]]
+label = "fold:marker:foldlevel1 j steps to the nested fold header"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "jj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'\nvim.o.foldlevel=1"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:marker:foldlevel1 j skips the closed nested fold"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "jjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'\nvim.o.foldlevel=1"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 5, col = 0 }
+head = { line = 5, col = 0 }
+
+[[case]]
+label = "fold:marker:foldlevel2 nothing is folded"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "jjjjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'\nvim.o.foldlevel=2"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 6, col = 0 }
+head = { line = 6, col = 0 }
+
+[[case]]
+label = "fold:marker:zR opens everything"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "zRjjjjjj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 6, col = 0 }
+head = { line = 6, col = 0 }
+
+[[case]]
+label = "fold:marker:zM recloses after zR"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "zRzMj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 6, col = 0 }
+head = { line = 6, col = 0 }
+
+[[case]]
+label = "fold:marker:zo opens the level-1 fold, inner stays closed"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "zoj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "fold:marker:zc recloses the level-1 fold"
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+keys = "zozcj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fn main() { // {{{", "    if true { // {{{", "        x();", "        } // }}}", "    let a = 1;", "} // }}}", "// trailing"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 6, col = 0 }
+head = { line = 6, col = 0 }
+
+[[case]]
+label = "fold:marker:custom foldmarker pair"
+lines = ["alpha [[[", "beta", "]]]", "gamma"]
+keys = "j"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.foldmethod='marker'\nvim.o.foldmarker='[[[,]]]'"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["alpha [[[", "beta", "]]]", "gamma"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:ex::fold creates and closes a manual fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":2,4fold<CR>jj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:ex::foldopen with a matching range reopens it"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":2,4fold<CR>:2,4foldopen<CR>jj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:ex::foldopen on a nested range opens only the outer level"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":3,4fold<CR>:2,5fold<CR>:2,5foldopen<CR>jj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "fold:ex::foldclose on a range spanning two nested headers closes only the outer"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":3,4fold<CR>:2,5fold<CR>:2,5foldopen!<CR>:2,3foldclose<CR>2Gzojj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "fold:ex::foldclose! on a nested range closes every level"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":3,4fold<CR>:2,5fold<CR>:2,5foldopen!<CR>:2,3foldclose!<CR>2Gzojj"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "fold:ex::folddoopen only touches lines outside the closed fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":2,4fold<CR>:folddoopen s/^/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Xone", "two", "three", "four", "Xfive", "Xsix", "Xseven", "Xeight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 7, col = 0 }
+head = { line = 7, col = 0 }
+
+[[case]]
+label = "fold:ex::folddoclosed only touches lines inside the closed fold"
+lines = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+keys = ":2,4fold<CR>:folddoclosed s/^/Z/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["one", "Ztwo", "Zthree", "Zfour", "five", "six", "seven", "eight"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
