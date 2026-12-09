@@ -1,0 +1,538 @@
+//! [`VimEngine`]: the vim-specific pieces on top of `quadraui-text`'s
+//! buffer/selection/key/effect seam — the vim [`Mode`] type, the
+//! [`HostContext`] options its grammar reads, and the engine itself.
+//!
+//! The grammar implemented here is deliberately small — `h`/`j`/`k`/`l`
+//! motions, `i` to enter Insert mode, `<Esc>` back to Normal, and `x` with
+//! a count — enough to prove the key → edit → effect loop end to end.
+//! Everything else (operators, text objects, registers, `:`-commands, …)
+//! is later work on top of this same loop.
+
+use quadraui_text::{Edit, Effect, Key, NamedKey, Pos, Range, Selection, Selections, TextBuffer};
+
+/// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
+/// Command-line, …) is a new variant here, not a second mode-like type.
+///
+/// Every mode's cursor/selection state lives in [`VimEngine`]'s own
+/// [`Selections`], not in `Mode` itself: Normal is a collapsed primary
+/// selection, and [`Mode::Visual`] names which kind of selection
+/// (character/line/block) the current anchor-to-head span is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mode {
+    Normal,
+    Insert,
+    Visual(VisualKind),
+}
+
+impl Mode {
+    /// The name [`Effect::ModeChanged`] reports this mode under — the
+    /// string a host reflects (status line, mode indicator) without
+    /// knowing this crate's `Mode` type.
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Normal => "Normal",
+            Mode::Insert => "Insert",
+            Mode::Visual(VisualKind::Char) => "Visual",
+            Mode::Visual(VisualKind::Line) => "VisualLine",
+            Mode::Visual(VisualKind::Block) => "VisualBlock",
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Which kind of selection [`Mode::Visual`] names — vim's three Visual
+/// variants, each a different interpretation of the same anchor/head
+/// selection rather than a different selection shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VisualKind {
+    /// `v` — a character span.
+    Char,
+    /// `V` — whole lines, regardless of the anchor/head columns.
+    Line,
+    /// `Ctrl-V` — a rectangular column span.
+    Block,
+}
+
+/// A host-supplied query for the fold (if any) containing `pos`, returned
+/// as the fold's buffer range. A plain function pointer rather than a
+/// closure: every field on [`HostContext`] stays `Clone`/`PartialEq`/
+/// `Debug` without hand-written impls, and a fold query has no need to
+/// capture per-call state beyond what `pos` already carries.
+pub type FoldQuery = fn(Pos) -> Option<Range>;
+
+/// Host options Vim's grammar reads, named after their `:h` option.
+///
+/// Not every option here is consulted by this crate's current minimal
+/// grammar — `shiftwidth`/`tabstop`/`expandtab`/`joinspaces` are read by
+/// indent and join operators this crate doesn't implement yet. They're
+/// still part of this type now so a host wires its options through one
+/// struct once, rather than this type growing a required field (and every
+/// call site) each time the grammar grows.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct HostContext {
+    /// `'shiftwidth'` — spaces per indent level for `<<`/`>>`.
+    pub shiftwidth: usize,
+    /// `'tabstop'` — screen width of a tab character.
+    pub tabstop: usize,
+    /// `'expandtab'` — whether an inserted tab becomes spaces.
+    pub expandtab: bool,
+    /// `'iskeyword'` — which characters a word motion (`w`, `b`, …) treats
+    /// as part of a keyword, in Vim's own comma-separated spec syntax
+    /// (`:h 'iskeyword'`).
+    pub iskeyword: String,
+    /// `'whichwrap'` — which motions wrap across a line boundary at the
+    /// start/end of a line, as Vim's own comma-separated flag list
+    /// (`:h 'whichwrap'`, e.g. `h`/`l` for the `h`/`l` motions).
+    pub whichwrap: String,
+    /// `'startofline'` — whether a line-wise motion (`j`/`k`, `G`, …)
+    /// moves the cursor to the first non-blank column instead of keeping
+    /// its current column.
+    pub startofline: bool,
+    /// `'joinspaces'` — whether `J` inserts two spaces after a sentence-
+    /// ending character instead of one.
+    pub joinspaces: bool,
+    /// Visible rows in the host's viewport, for `Ctrl-F`/`Ctrl-B`/`H`/`L`-
+    /// style scroll motions.
+    pub viewport_rows: usize,
+    /// Query for the fold (if any) containing a position, for fold-aware
+    /// motions (`zj`/`zk`, line-wise motions skipping a closed fold).
+    /// `None` when the host has no folding.
+    pub fold_query: Option<FoldQuery>,
+}
+
+impl Default for HostContext {
+    /// Vim's own defaults for every option above.
+    fn default() -> Self {
+        Self {
+            shiftwidth: 8,
+            tabstop: 8,
+            expandtab: false,
+            iskeyword: "@,48-57,_,192-255".to_string(),
+            whichwrap: "b,s".to_string(),
+            startofline: true,
+            joinspaces: false,
+            viewport_rows: 24,
+            fold_query: None,
+        }
+    }
+}
+
+impl HostContext {
+    fn wraps(&self, flag: &str) -> bool {
+        self.whichwrap.split(',').any(|f| f == flag)
+    }
+}
+
+/// The vim engine: current [`Mode`], the buffer's [`Selections`]
+/// (cursor/Visual state), and the count prefix (`2` in `2x`) accumulated
+/// so far.
+///
+/// Holds no buffer of its own — every method takes the host's
+/// [`TextBuffer`] by reference, so the same engine can drive any buffer
+/// implementation (the reference [`quadraui_text::VecBuffer`], a rope, …).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VimEngine {
+    mode: Mode,
+    selections: Selections,
+    pending_count: Option<usize>,
+}
+
+impl Default for VimEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VimEngine {
+    /// A fresh engine in Normal mode with a single cursor at `(0, 0)`.
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::Normal,
+            selections: Selections::default(),
+            pending_count: None,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The current cursor/Visual-selection state. Normal mode's primary
+    /// selection is always collapsed (`anchor == head`).
+    pub fn selections(&self) -> &Selections {
+        &self.selections
+    }
+
+    /// Handles one key, applying any resulting [`Edit`]s to `buf` and
+    /// returning the [`Effect`]s the host should carry out, in order.
+    pub fn handle_key<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        key: Key,
+    ) -> Vec<Effect> {
+        match self.mode {
+            Mode::Normal => self.handle_normal_key(buf, ctx, key),
+            Mode::Insert => self.handle_insert_key(buf, key),
+            // Entering/operating in Visual mode isn't part of this
+            // crate's current minimal grammar yet.
+            Mode::Visual(_) => Vec::new(),
+        }
+    }
+
+    /// Notifies the engine that the host applied an edit it didn't itself
+    /// produce (an LSP formatting edit, an external undo/redo, …),
+    /// replacing `range` with `new_len` characters of replacement text —
+    /// shifting every selection so it still names the same logical
+    /// position afterwards.
+    ///
+    /// Assumes the replacement text contains no `\n`: a host applying a
+    /// multi-line replacement should instead rebuild the engine's
+    /// selections directly from its own post-edit cursor policy.
+    pub fn notify_edit(&mut self, range: Range, new_len: usize) {
+        self.selections.map(|sel| {
+            Selection::new(
+                shift_pos_for_edit(sel.anchor, range, new_len),
+                shift_pos_for_edit(sel.head, range, new_len),
+            )
+        });
+    }
+
+    fn primary_pos(&self) -> Pos {
+        self.selections.primary().head
+    }
+
+    /// Replaces every selection with a single collapsed cursor at `pos`.
+    /// Correct as long as this crate's grammar never holds more than one
+    /// selection or a Visual anchor — true of the current minimal
+    /// grammar; a future operator/Visual-mode story that needs to keep an
+    /// anchor or extra cursors will need a less blunt setter.
+    fn set_primary_cursor(&mut self, pos: Pos) {
+        self.selections = Selections::cursor(pos);
+    }
+
+    fn handle_normal_key<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        key: Key,
+    ) -> Vec<Effect> {
+        if let Key::Char(c) = key {
+            if c.is_ascii_digit() && (c != '0' || self.pending_count.is_some()) {
+                let digit = (c as u8 - b'0') as usize;
+                self.pending_count = Some(self.pending_count.unwrap_or(0) * 10 + digit);
+                return Vec::new();
+            }
+        }
+        let count = self.pending_count.take().unwrap_or(1);
+        match key {
+            Key::Char('h') => {
+                self.move_h(buf, ctx, count);
+                Vec::new()
+            }
+            Key::Char('l') => {
+                self.move_l(buf, ctx, count);
+                Vec::new()
+            }
+            Key::Char('j') => {
+                self.move_v(buf, 1, count);
+                Vec::new()
+            }
+            Key::Char('k') => {
+                self.move_v(buf, -1, count);
+                Vec::new()
+            }
+            Key::Char('x') => {
+                self.delete_forward(buf, count);
+                Vec::new()
+            }
+            Key::Char('i') => {
+                self.mode = Mode::Insert;
+                vec![Effect::ModeChanged(self.mode.to_string())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_insert_key<B: TextBuffer>(&mut self, buf: &mut B, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.mode = Mode::Normal;
+                self.clamp_cursor_to_normal(buf);
+                vec![Effect::ModeChanged(self.mode.to_string())]
+            }
+            Key::Char(c) => {
+                self.insert_char(buf, c);
+                Vec::new()
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.insert_char(buf, '\n');
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn insert_char<B: TextBuffer>(&mut self, buf: &mut B, c: char) {
+        let pos = self.primary_pos();
+        let mut text = String::new();
+        text.push(c);
+        if buf.apply(Edit::insert(pos, text)).is_err() {
+            return;
+        }
+        let new_pos = if c == '\n' {
+            Pos::new(pos.line + 1, 0)
+        } else {
+            Pos::new(pos.line, pos.col + 1)
+        };
+        self.set_primary_cursor(new_pos);
+    }
+
+    /// Deletes up to `count` characters forward from the cursor, clamped
+    /// to the current line — vim's `x`, which never crosses a line
+    /// boundary regardless of count.
+    fn delete_forward<B: TextBuffer>(&mut self, buf: &mut B, count: usize) {
+        let pos = self.primary_pos();
+        let line_len = buf.line_len(pos.line);
+        let end_col = (pos.col + count).min(line_len);
+        if end_col > pos.col {
+            let range = Range::new(pos, Pos::new(pos.line, end_col));
+            if buf.apply(Edit::delete(range)).is_err() {
+                return;
+            }
+        }
+        let new_max_col = buf.line_len(pos.line).saturating_sub(1);
+        self.set_primary_cursor(Pos::new(pos.line, pos.col.min(new_max_col)));
+    }
+
+    fn move_h<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+        let mut pos = self.primary_pos();
+        for _ in 0..count {
+            if pos.col > 0 {
+                pos.col -= 1;
+            } else if ctx.wraps("h") && pos.line > 0 {
+                pos.line -= 1;
+                pos.col = buf.line_len(pos.line).saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        self.set_primary_cursor(pos);
+    }
+
+    fn move_l<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+        let mut pos = self.primary_pos();
+        for _ in 0..count {
+            let max_col = buf.line_len(pos.line).saturating_sub(1);
+            if pos.col < max_col {
+                pos.col += 1;
+            } else if ctx.wraps("l") && pos.line + 1 < buf.line_count() {
+                pos.line += 1;
+                pos.col = 0;
+            } else {
+                break;
+            }
+        }
+        self.set_primary_cursor(pos);
+    }
+
+    /// `j` (`dir == 1`) / `k` (`dir == -1`), `count` lines.
+    fn move_v<B: TextBuffer>(&mut self, buf: &B, dir: isize, count: usize) {
+        let mut pos = self.primary_pos();
+        for _ in 0..count {
+            let moved = if dir < 0 {
+                pos.line.checked_sub(1)
+            } else {
+                let next = pos.line + 1;
+                (next < buf.line_count()).then_some(next)
+            };
+            match moved {
+                Some(line) => pos.line = line,
+                None => break,
+            }
+        }
+        let max_col = buf.line_len(pos.line).saturating_sub(1);
+        pos.col = pos.col.min(max_col);
+        self.set_primary_cursor(pos);
+    }
+
+    fn clamp_cursor_to_normal<B: TextBuffer>(&mut self, buf: &B) {
+        let pos = self.primary_pos();
+        let max_col = buf.line_len(pos.line).saturating_sub(1);
+        if pos.col > max_col {
+            self.set_primary_cursor(Pos::new(pos.line, max_col));
+        }
+    }
+}
+
+/// Shifts `pos` for a host-originated edit that replaced `range` with
+/// `new_len` characters of (single-line) replacement text — see
+/// [`VimEngine::notify_edit`].
+fn shift_pos_for_edit(pos: Pos, range: Range, new_len: usize) -> Pos {
+    if pos <= range.start {
+        return pos;
+    }
+    if pos <= range.end {
+        // Inside the removed span: collapses to where the edit started.
+        return range.start;
+    }
+    if pos.line == range.end.line {
+        Pos::new(
+            range.start.line,
+            range.start.col + new_len + (pos.col - range.end.col),
+        )
+    } else {
+        Pos::new(pos.line - (range.end.line - range.start.line), pos.col)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quadraui_text::VecBuffer;
+
+    #[test]
+    fn drives_insert_escape_count_delete_and_motions() {
+        let mut buf = VecBuffer::new();
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let mut mode_changes = Vec::new();
+
+        // `i`
+        for effect in engine.handle_key(&mut buf, &ctx, Key::Char('i')) {
+            mode_changes.push(effect);
+        }
+        assert_eq!(engine.mode(), Mode::Insert);
+
+        // Type "ab\ncd".
+        for c in "ab".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        for c in "cd".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "ab\ncd");
+        assert_eq!(
+            engine.selections().primary(),
+            &Selection::cursor(Pos::new(1, 2))
+        );
+
+        // `<Esc>`
+        for effect in engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape)) {
+            mode_changes.push(effect);
+        }
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(
+            engine.selections().primary(),
+            &Selection::cursor(Pos::new(1, 1))
+        );
+
+        // `2x` on "cd" (len 2): only one char ('d') remains from col 1.
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "ab\nc");
+        assert_eq!(
+            engine.selections().primary(),
+            &Selection::cursor(Pos::new(1, 0))
+        );
+
+        // `h` at col 0 is a no-op (default 'whichwrap' doesn't include `h`).
+        engine.handle_key(&mut buf, &ctx, Key::Char('h'));
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        // `k` up to "ab", clamped into its columns.
+        engine.handle_key(&mut buf, &ctx, Key::Char('k'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        // `l` right onto 'b'.
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+
+        // `j` down to "c" (len 1), clamped to its only column.
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        assert_eq!(buf.text(), "ab\nc");
+        assert_eq!(
+            mode_changes,
+            vec![
+                Effect::ModeChanged("Insert".to_string()),
+                Effect::ModeChanged("Normal".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn x_with_count_clamps_to_end_of_line() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "abef");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+    }
+
+    #[test]
+    fn h_and_l_wrap_across_lines_when_whichwrap_allows_it() {
+        let mut buf = VecBuffer::from_text("ab\ncd");
+        let ctx = HostContext {
+            whichwrap: "h,l".to_string(),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+
+        // `l` off the end of "ab" wraps to the start of "cd".
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        // `h` at the start of "cd" wraps back to the end of "ab".
+        engine.handle_key(&mut buf, &ctx, Key::Char('h'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn notify_edit_shifts_cursor_after_a_host_originated_edit() {
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 10));
+
+        // Host replaced columns 2..5 (3 chars) on line 0 with 2 chars: a
+        // net shrink of 1, so a cursor after the edit moves back by 1.
+        let range = Range::new(Pos::new(0, 2), Pos::new(0, 5));
+        engine.notify_edit(range, 2);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 9));
+    }
+
+    #[test]
+    fn notify_edit_collapses_a_cursor_inside_the_edited_span() {
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 3));
+
+        let range = Range::new(Pos::new(0, 1), Pos::new(0, 5));
+        engine.notify_edit(range, 0);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn mode_display_matches_mode_changed_names() {
+        assert_eq!(Mode::Normal.to_string(), "Normal");
+        assert_eq!(Mode::Insert.to_string(), "Insert");
+        assert_eq!(Mode::Visual(VisualKind::Char).to_string(), "Visual");
+        assert_eq!(Mode::Visual(VisualKind::Line).to_string(), "VisualLine");
+        assert_eq!(Mode::Visual(VisualKind::Block).to_string(), "VisualBlock");
+    }
+}
