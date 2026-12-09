@@ -76,7 +76,7 @@ cargo new two-pane && cd two-pane
 ```toml
 # Cargo.toml
 [dependencies]
-quadraui = { version = "0.16", features = ["tui"] }
+quadraui = { version = "0.17", features = ["tui"] }
 ```
 
 [`INSTALL.md`](INSTALL.md) lists every backend feature and the system
