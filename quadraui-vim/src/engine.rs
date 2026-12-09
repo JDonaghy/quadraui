@@ -2,13 +2,18 @@
 //! buffer/selection/key/effect seam — the vim [`Mode`] type, the
 //! [`HostContext`] options its grammar reads, and the engine itself.
 //!
-//! The grammar implemented here is deliberately small — `h`/`j`/`k`/`l`
-//! motions, `i` to enter Insert mode, `<Esc>` back to Normal, and `x` with
-//! a count — enough to prove the key → edit → effect loop end to end.
-//! Everything else (operators, text objects, registers, `:`-commands, …)
-//! is later work on top of this same loop.
+//! The grammar implemented here covers Normal-mode cursor motions with
+//! counts — `h`/`j`/`k`/`l` (and `<BS>`/`<Space>`/arrows), `w`/`W`/`b`/
+//! `B`/`e`/`E`/`ge`/`gE`, `0`/`^`/`$`/`g_`/`|`, `f`/`F`/`t`/`T`/`;`/`,`,
+//! `%` and `N%`, `(`/`)`/`{`/`}`, `gg`/`G`, `_`/`+`/`-`/`<CR>` — each
+//! delegating to a pure function in [`crate::motion`], plus `i` to enter
+//! Insert mode, `<Esc>` back to Normal, and `x` with a count. Operators
+//! (which will apply [`crate::textobj`]'s ranges), registers,
+//! `:`-commands, … are later work on top of this same loop.
 
 use quadraui_text::{Edit, Effect, Key, NamedKey, Pos, Range, Selection, Selections, TextBuffer};
+
+use crate::motion;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
 /// Command-line, …) is a new variant here, not a second mode-like type.
@@ -69,9 +74,9 @@ pub type FoldQuery = fn(Pos) -> Option<Range>;
 
 /// Host options Vim's grammar reads, named after their `:h` option.
 ///
-/// Not every option here is consulted by this crate's current minimal
-/// grammar — `shiftwidth`/`tabstop`/`expandtab`/`joinspaces` are read by
-/// indent and join operators this crate doesn't implement yet. They're
+/// Not every option here is consulted by this crate's current grammar —
+/// `shiftwidth`/`expandtab`/`joinspaces` are read by indent and join
+/// operators this crate doesn't implement yet. They're
 /// still part of this type now so a host wires its options through one
 /// struct once, rather than this type growing a required field (and every
 /// call site) each time the grammar grows.
@@ -92,9 +97,9 @@ pub struct HostContext {
     /// start/end of a line, as Vim's own comma-separated flag list
     /// (`:h 'whichwrap'`, e.g. `h`/`l` for the `h`/`l` motions).
     pub whichwrap: String,
-    /// `'startofline'` — whether a line-wise motion (`j`/`k`, `G`, …)
+    /// `'startofline'` — whether a line-wise jump (`gg`, `G`, `N%`, …)
     /// moves the cursor to the first non-blank column instead of keeping
-    /// its current column.
+    /// its remembered display column (`curswant`). `j`/`k` always keep it.
     pub startofline: bool,
     /// `'joinspaces'` — whether `J` inserts two spaces after a sentence-
     /// ending character instead of one.
@@ -106,10 +111,28 @@ pub struct HostContext {
     /// motions (`zj`/`zk`, line-wise motions skipping a closed fold).
     /// `None` when the host has no folding.
     pub fold_query: Option<FoldQuery>,
+    /// Display cells a (non-tab) character occupies — `2` for a wide CJK
+    /// character or emoji, `1` for most others. Tabs are expanded with
+    /// [`HostContext::tabstop`] instead. Read by `j`/`k`'s remembered
+    /// display column and `|`, so a host whose renderer measures
+    /// characters differently passes its own measure here.
+    pub display_width: fn(char) -> usize,
+}
+
+/// [`HostContext::display_width`]'s default: terminal cell width, with a
+/// control character shown as `^X` (two cells), as Vim draws it.
+pub fn default_display_width(c: char) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    if c.is_control() {
+        return 2;
+    }
+    c.width().unwrap_or(1)
 }
 
 impl Default for HostContext {
-    /// Vim's own defaults for every option above.
+    /// Neovim's defaults for every option above — the corpus this crate is
+    /// verified against is recorded from Neovim, whose `'startofline'` is
+    /// off (Vim's is on).
     fn default() -> Self {
         Self {
             shiftwidth: 8,
@@ -117,16 +140,18 @@ impl Default for HostContext {
             expandtab: false,
             iskeyword: "@,48-57,_,192-255".to_string(),
             whichwrap: "b,s".to_string(),
-            startofline: true,
+            startofline: false,
             joinspaces: false,
             viewport_rows: 24,
             fold_query: None,
+            display_width: default_display_width,
         }
     }
 }
 
 impl HostContext {
-    fn wraps(&self, flag: &str) -> bool {
+    /// Whether `'whichwrap'` contains `flag`.
+    pub(crate) fn wraps(&self, flag: &str) -> bool {
         self.whichwrap.split(',').any(|f| f == flag)
     }
 }
@@ -143,6 +168,24 @@ pub struct VimEngine {
     mode: Mode,
     selections: Selections,
     pending_count: Option<usize>,
+    /// The display column `j`/`k` aim for (Vim's `w_curswant`);
+    /// `None` when the next vertical motion should take it from the
+    /// cursor (Vim's `w_set_curswant`).
+    curswant: Option<usize>,
+    /// A multi-key command waiting for its next key.
+    pending: Pending,
+    /// The last `f`/`F`/`t`/`T` and its character, for `;`/`,`.
+    last_find: Option<(motion::FindKind, char)>,
+}
+
+/// A Normal-mode command prefix waiting for the key that completes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    None,
+    /// `g`, with the count typed before it.
+    G(Option<usize>),
+    /// `f`/`F`/`t`/`T`, waiting for the character, with its count.
+    Find(motion::FindKind, usize),
 }
 
 impl Default for VimEngine {
@@ -158,6 +201,9 @@ impl VimEngine {
             mode: Mode::Normal,
             selections: Selections::default(),
             pending_count: None,
+            curswant: None,
+            pending: Pending::None,
+            last_find: None,
         }
     }
 
@@ -178,6 +224,9 @@ impl VimEngine {
             mode,
             selections,
             pending_count: None,
+            curswant: None,
+            pending: Pending::None,
+            last_find: None,
         }
     }
 
@@ -245,6 +294,24 @@ impl VimEngine {
         ctx: &HostContext,
         key: Key,
     ) -> Vec<Effect> {
+        match std::mem::replace(&mut self.pending, Pending::None) {
+            Pending::None => {}
+            Pending::Find(kind, count) => {
+                if let Key::Char(target) = key {
+                    self.last_find = Some((kind, target));
+                    let pos = self.primary_pos();
+                    if let Some(to) = motion::find_char(buf, pos, kind, target, count, false) {
+                        self.move_to(to);
+                    }
+                }
+                return Vec::new();
+            }
+            Pending::G(count) => {
+                self.handle_g_key(buf, ctx, key, count);
+                return Vec::new();
+            }
+        }
+
         if let Key::Char(c) = key {
             if c.is_ascii_digit() && (c != '0' || self.pending_count.is_some()) {
                 let digit = (c as u8 - b'0') as usize;
@@ -257,34 +324,174 @@ impl VimEngine {
                 return Vec::new();
             }
         }
-        let count = self.pending_count.take().unwrap_or(1);
+        let explicit_count = self.pending_count.take();
+        let count = explicit_count.unwrap_or(1);
+        let pos = self.primary_pos();
         match key {
-            Key::Char('h') => {
-                self.move_h(buf, ctx, count);
-                Vec::new()
+            Key::Char('h') => self.move_to(motion::left(buf, ctx, pos, count, "h")),
+            Key::Named(NamedKey::Backspace) => {
+                self.move_to(motion::left(buf, ctx, pos, count, "b"))
             }
-            Key::Char('l') => {
-                self.move_l(buf, ctx, count);
-                Vec::new()
+            Key::Named(NamedKey::Left) => self.move_to(motion::left(buf, ctx, pos, count, "<")),
+            Key::Char('l') => self.move_to(motion::right(buf, ctx, pos, count, "l")),
+            Key::Char(' ') => self.move_to(motion::right(buf, ctx, pos, count, "s")),
+            Key::Named(NamedKey::Right) => self.move_to(motion::right(buf, ctx, pos, count, ">")),
+            Key::Char('j') | Key::Named(NamedKey::Down) => self.move_v(buf, ctx, count, true),
+            Key::Char('k') | Key::Named(NamedKey::Up) => self.move_v(buf, ctx, count, false),
+            Key::Char(c @ ('w' | 'W')) => {
+                self.move_to(motion::word_forward(buf, ctx, pos, count, c == 'W'))
             }
-            Key::Char('j') => {
-                self.move_v(buf, 1, count);
-                Vec::new()
+            Key::Char(c @ ('b' | 'B')) => {
+                self.move_to(motion::word_backward(buf, ctx, pos, count, c == 'B'))
             }
-            Key::Char('k') => {
-                self.move_v(buf, -1, count);
-                Vec::new()
+            Key::Char(c @ ('e' | 'E')) => {
+                self.move_to(motion::word_end(buf, ctx, pos, count, c == 'E'))
             }
-            Key::Char('x') => {
-                self.delete_forward(buf, count);
-                Vec::new()
+            Key::Char('0') | Key::Named(NamedKey::Home) => self.move_to(Pos::new(pos.line, 0)),
+            Key::Char('^') => self.move_to(motion::first_non_blank(buf, pos.line)),
+            Key::Char('$') | Key::Named(NamedKey::End) => {
+                if let Some(to) = motion::line_end(buf, pos, count) {
+                    self.set_primary_cursor(to);
+                }
+                self.curswant = Some(motion::CURSWANT_EOL);
             }
+            Key::Char('|') => {
+                self.set_primary_cursor(motion::column(buf, ctx, pos, count));
+                self.curswant = Some(count - 1);
+            }
+            Key::Char(c @ ('f' | 'F' | 't' | 'T')) => {
+                if let Some(kind) = motion::FindKind::from_key(c) {
+                    self.pending = Pending::Find(kind, count);
+                }
+            }
+            Key::Char(c @ (';' | ',')) => {
+                if let Some((kind, target)) = self.last_find {
+                    let kind = if c == ',' { kind.reversed() } else { kind };
+                    if let Some(to) = motion::find_char(buf, pos, kind, target, count, true) {
+                        self.move_to(to);
+                    }
+                }
+            }
+            Key::Char('%') => {
+                let to = match explicit_count {
+                    Some(n) => {
+                        let want = self.curswant(buf, ctx);
+                        motion::percent_line(buf, ctx, n, want)
+                    }
+                    None => motion::match_pair(buf, pos),
+                };
+                if let Some(to) = to {
+                    if explicit_count.is_some() {
+                        let want = self.curswant(buf, ctx);
+                        self.line_jump_to(ctx, to, want);
+                    } else {
+                        self.move_to(to);
+                    }
+                }
+            }
+            Key::Char(c @ ('(' | ')')) => {
+                if let Some(to) = motion::sentence(buf, pos, count, c == ')') {
+                    self.move_to(to);
+                }
+            }
+            Key::Char(c @ ('{' | '}')) => {
+                if let Some(to) = motion::paragraph(buf, pos, count, c == '}') {
+                    self.move_to(to);
+                }
+            }
+            Key::Char('G') => {
+                let want = self.curswant(buf, ctx);
+                let to = motion::goto_line(buf, ctx, explicit_count, true, want);
+                self.line_jump_to(ctx, to, want);
+            }
+            Key::Char('g') => self.pending = Pending::G(explicit_count),
+            Key::Char('_') => self.move_to_line_start(buf, pos, count - 1, true),
+            Key::Char('+') | Key::Named(NamedKey::Enter) => {
+                self.move_to_line_start(buf, pos, count, true)
+            }
+            Key::Char('-') => self.move_to_line_start(buf, pos, count, false),
+            Key::Char('x') => self.delete_forward(buf, count),
             Key::Char('i') => {
                 self.mode = Mode::Insert;
-                vec![Effect::ModeChanged(self.mode.to_string())]
+                self.curswant = None;
+                return vec![Effect::ModeChanged(self.mode.to_string())];
             }
-            _ => Vec::new(),
+            _ => {}
         }
+        Vec::new()
+    }
+
+    /// The key after a `g` prefix in Normal mode; `count` is the count typed
+    /// before the `g`.
+    fn handle_g_key<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        key: Key,
+        count: Option<usize>,
+    ) {
+        let pos = self.primary_pos();
+        let n = count.unwrap_or(1);
+        match key {
+            Key::Char('g') => {
+                let want = self.curswant(buf, ctx);
+                let to = motion::goto_line(buf, ctx, count, false, want);
+                self.line_jump_to(ctx, to, want);
+            }
+            Key::Char(c @ ('e' | 'E')) => {
+                self.move_to(motion::word_end_backward(buf, ctx, pos, n, c == 'E'))
+            }
+            Key::Char('_') => {
+                if let Some(to) = motion::last_non_blank(buf, pos, n) {
+                    self.move_to(to);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The remembered display column `j`/`k` aim for: the one a vertical
+    /// motion left behind, otherwise the cursor's own.
+    fn curswant<B: TextBuffer>(&self, buf: &B, ctx: &HostContext) -> usize {
+        self.curswant
+            .unwrap_or_else(|| motion::display_col(buf, ctx, self.primary_pos()))
+    }
+
+    /// Moves the cursor for a motion that resets `curswant` to wherever it
+    /// lands (every motion but `j`/`k`, `$` and the line-wise jumps).
+    fn move_to(&mut self, pos: Pos) {
+        self.set_primary_cursor(pos);
+        self.curswant = None;
+    }
+
+    /// Moves the cursor for a line-wise jump (`gg`, `G`, `N%`): without
+    /// `'startofline'` it lands on the remembered display column `want`,
+    /// which it keeps even when the line is too short to reach it; with
+    /// it, on the first non-blank, which resets it.
+    fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
+        if ctx.startofline {
+            self.move_to(pos);
+        } else {
+            self.set_primary_cursor(pos);
+            self.curswant = Some(want);
+        }
+    }
+
+    /// `_`/`+`/`<CR>` (`down`) and `-`: `count` lines down/up, onto the
+    /// first non-blank. No move when already on the last/first line.
+    fn move_to_line_start<B: TextBuffer>(&mut self, buf: &B, pos: Pos, count: usize, down: bool) {
+        if let Some(line) = motion::line_offset(buf, pos.line, count, down) {
+            self.move_to(motion::first_non_blank(buf, line));
+        }
+    }
+
+    /// `j` (`down`) / `k`: `count` lines, keeping `curswant`.
+    fn move_v<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize, down: bool) {
+        let want = self.curswant(buf, ctx);
+        if let Some(to) = motion::vertical(buf, ctx, self.primary_pos(), want, count, down) {
+            self.set_primary_cursor(to);
+        }
+        self.curswant = Some(want);
     }
 
     fn handle_insert_key<B: TextBuffer>(&mut self, buf: &mut B, key: Key) -> Vec<Effect> {
@@ -335,58 +542,7 @@ impl VimEngine {
             }
         }
         let new_max_col = buf.line_len(pos.line).saturating_sub(1);
-        self.set_primary_cursor(Pos::new(pos.line, pos.col.min(new_max_col)));
-    }
-
-    fn move_h<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
-        let mut pos = self.primary_pos();
-        for _ in 0..count {
-            if pos.col > 0 {
-                pos.col -= 1;
-            } else if ctx.wraps("h") && pos.line > 0 {
-                pos.line -= 1;
-                pos.col = buf.line_len(pos.line).saturating_sub(1);
-            } else {
-                break;
-            }
-        }
-        self.set_primary_cursor(pos);
-    }
-
-    fn move_l<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
-        let mut pos = self.primary_pos();
-        for _ in 0..count {
-            let max_col = buf.line_len(pos.line).saturating_sub(1);
-            if pos.col < max_col {
-                pos.col += 1;
-            } else if ctx.wraps("l") && pos.line + 1 < buf.line_count() {
-                pos.line += 1;
-                pos.col = 0;
-            } else {
-                break;
-            }
-        }
-        self.set_primary_cursor(pos);
-    }
-
-    /// `j` (`dir == 1`) / `k` (`dir == -1`), `count` lines.
-    fn move_v<B: TextBuffer>(&mut self, buf: &B, dir: isize, count: usize) {
-        let mut pos = self.primary_pos();
-        for _ in 0..count {
-            let moved = if dir < 0 {
-                pos.line.checked_sub(1)
-            } else {
-                let next = pos.line + 1;
-                (next < buf.line_count()).then_some(next)
-            };
-            match moved {
-                Some(line) => pos.line = line,
-                None => break,
-            }
-        }
-        let max_col = buf.line_len(pos.line).saturating_sub(1);
-        pos.col = pos.col.min(max_col);
-        self.set_primary_cursor(pos);
+        self.move_to(Pos::new(pos.line, pos.col.min(new_max_col)));
     }
 
     /// Applies vim's `<Esc>` cursor policy when leaving Insert mode: the
@@ -397,7 +553,7 @@ impl VimEngine {
         let pos = self.primary_pos();
         let max_col = buf.line_len(pos.line).saturating_sub(1);
         let col = pos.col.saturating_sub(1).min(max_col);
-        self.set_primary_cursor(Pos::new(pos.line, col));
+        self.move_to(Pos::new(pos.line, col));
     }
 }
 
@@ -591,6 +747,94 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
         assert_eq!(engine.mode(), Mode::Normal);
         assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+    }
+
+    fn keys<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext, keys: &str) {
+        for c in keys.chars() {
+            engine.handle_key(buf, ctx, Key::Char(c));
+        }
+    }
+
+    fn head(engine: &VimEngine) -> Pos {
+        engine.selections().primary().head
+    }
+
+    #[test]
+    fn j_and_k_remember_a_display_column_across_tabs_and_wide_chars() {
+        let mut buf = VecBuffer::from_text(
+            "abcdefgh
+	x
+日本語xyz
+abcdefgh",
+        );
+        let ctx = HostContext {
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        // Display column 5: 'f'.
+        keys(&mut engine, &mut buf, &ctx, "5l");
+        // "	x": the tab covers columns 0-3, 'x' is column 4 — the line is
+        // too short, so the cursor clamps to 'x'.
+        keys(&mut engine, &mut buf, &ctx, "j");
+        assert_eq!(head(&engine), Pos::new(1, 1));
+        // Column 5 is the second cell of '本'.
+        keys(&mut engine, &mut buf, &ctx, "j");
+        assert_eq!(head(&engine), Pos::new(2, 2));
+        // And the remembered column 5 is still 'f' below.
+        keys(&mut engine, &mut buf, &ctx, "j");
+        assert_eq!(head(&engine), Pos::new(3, 5));
+        // `$` remembers "end of line" through shorter and longer lines.
+        keys(&mut engine, &mut buf, &ctx, "$kk");
+        assert_eq!(head(&engine), Pos::new(1, 1));
+        keys(&mut engine, &mut buf, &ctx, "j");
+        assert_eq!(head(&engine), Pos::new(2, 5));
+    }
+
+    #[test]
+    fn find_char_repeats_with_semicolon_and_comma() {
+        let mut buf = VecBuffer::from_text("a.b.c.d");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "f.");
+        assert_eq!(head(&engine), Pos::new(0, 1));
+        keys(&mut engine, &mut buf, &ctx, ";");
+        assert_eq!(head(&engine), Pos::new(0, 3));
+        keys(&mut engine, &mut buf, &ctx, ",");
+        assert_eq!(head(&engine), Pos::new(0, 1));
+        keys(&mut engine, &mut buf, &ctx, "2t.");
+        assert_eq!(head(&engine), Pos::new(0, 4));
+        // A cancelled `f` leaves the cursor and the next key's meaning alone.
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+        keys(&mut engine, &mut buf, &ctx, "0");
+        assert_eq!(head(&engine), Pos::new(0, 0));
+    }
+
+    #[test]
+    fn gg_and_g_with_counts_and_word_motions() {
+        let mut buf = VecBuffer::from_text(
+            "one two
+  three
+four five",
+        );
+        let ctx = HostContext {
+            startofline: true,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "G");
+        assert_eq!(head(&engine), Pos::new(2, 0));
+        keys(&mut engine, &mut buf, &ctx, "2gg");
+        assert_eq!(head(&engine), Pos::new(1, 2));
+        keys(&mut engine, &mut buf, &ctx, "gg2w");
+        assert_eq!(head(&engine), Pos::new(1, 2));
+        keys(&mut engine, &mut buf, &ctx, "e");
+        assert_eq!(head(&engine), Pos::new(1, 6));
+        keys(&mut engine, &mut buf, &ctx, "ge");
+        assert_eq!(head(&engine), Pos::new(0, 6));
+        keys(&mut engine, &mut buf, &ctx, "}");
+        assert_eq!(head(&engine), Pos::new(2, 8));
     }
 
     #[test]

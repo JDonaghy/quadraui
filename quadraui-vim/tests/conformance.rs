@@ -113,14 +113,13 @@ const AREAS: &[(&str, &str)] = &[
 ];
 
 /// Areas not yet implemented at all by `VimEngine`'s current grammar
-/// (`h`/`j`/`k`/`l`, `i`, `<Esc>`, `x`, counts) — skipped wholesale rather
-/// than silently. A later story (quadraui#1940 for WORD, …) removes an
-/// area from this list once it implements enough of that area's grammar
-/// for the fixtures to run; [`KNOWN_DEVIATIONS`] then covers whatever
-/// still deviates.
+/// (Normal-mode cursor motions, `i`, `<Esc>`, `x`, counts) — skipped
+/// wholesale rather than silently. An area leaves this list once enough of
+/// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
+/// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
     "abbrev", "bool_opt", "dot", "ex", "fold", "ins", "mac", "map", "mark", "misc", "num", "op",
-    "opt", "reg", "scroll", "search", "to", "undo", "vb", "vis", "word",
+    "opt", "reg", "scroll", "search", "to", "undo", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -131,20 +130,75 @@ const SMOKE_SUBSET: &[(&str, &str)] = &[
     ("misc", "misc:deep count 100x"),
     ("misc", "misc:Esc in normal no-op"),
     ("misc", "misc:insert Esc with count 0"),
+    // Motion-only MISC cases.
+    ("misc", "misc:count 0 not a count"),
+    ("misc", "misc:10 then 0"),
+    ("misc", "misc:20|"),
+    ("misc", "misc:count on ) motion"),
+    (
+        "misc",
+        "misc:mb:dollar reports column after multi-byte-final line",
+    ),
+    ("misc", "misc:Q skip"),
+    ("misc", "misc:ZZ skip"),
+    ("misc", "misc:tilde op setting? tildeop skip"),
+    ("misc", "misc:3 then Esc then x"),
+    ("misc", "misc:g then Esc"),
+    ("misc", "misc:f then Esc"),
     ("op", "op:x on tab"),
     ("op", "op:mb:x on emoji"),
     ("opt", "opt:whichwrap h wraps to end of previous line"),
     ("opt", "opt:whichwrap l wraps to start of next line"),
-    ("word", "word:j col memory short"),
-    ("word", "word:x at eol then j"),
-    ("word", "word:i esc then j"),
 ];
 
 /// Cases that run (area not on [`EXPECTED_UNSUPPORTED_AREAS`], or listed in
 /// [`SMOKE_SUBSET`]) but don't currently match Neovim's recorded `expect`.
 /// Bidirectional: a label here that starts passing must be deleted, same as
 /// vimcode's own per-driver gate (`tests/corpus/README.md`).
-const KNOWN_DEVIATIONS: &[(&str, &str)] = &[];
+const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
+    // Section, method, comment and `#if` motions (`]]`, `[(`, `]m`, `]*`, `]#`, …).
+    ("word", "word:]]"),
+    ("word", "word:[["),
+    ("word", "word:[("),
+    ("word", "word:])"),
+    ("word", "word:]["),
+    ("word", "word:[]"),
+    ("word", "word:]m next method start"),
+    ("word", "word:[m previous method start"),
+    ("word", "word:]M next method end"),
+    ("word", "word:[M previous method end"),
+    ("word", "word:]* comment end"),
+    ("word", "word:[* comment start"),
+    ("word", "word:]/ comment end"),
+    ("word", "word:[/ comment start"),
+    ("word", "word:]# forward to matching #else/#endif"),
+    ("word", "word:[# backward to matching #if/#else"),
+    // Screen-line motions (`g0`, `g^`, `g$`, `gm`), which need the host's
+    // window width; `gM` and `go`.
+    ("word", "word:g0"),
+    ("word", "word:g<Home> start of screen line"),
+    ("word", "word:g^ first non-blank of screen line"),
+    ("word", "word:g$ end of screen line"),
+    ("word", "word:g<End> end of screen line"),
+    ("word", "word:gm"),
+    ("word", "word:gM"),
+    ("word", "word:go"),
+    // Operators, `p`, `A`, `>>`, `u`, `:`-commands, `/` search, `H` and `'virtualedit'`.
+    ("word", "word:yyp on empty buffer"),
+    ("word", "word:d$ then j col"),
+    ("word", "word:A esc then j col memory"),
+    ("word", "word:virtualedit=all lets l pass $"),
+    ("word", "word:p then j col"),
+    ("word", "word:dd then j col? (nosol)"),
+    ("word", "word:>> then j col"),
+    ("word", "word:u then j col"),
+    ("word", "word:: then j col"),
+    ("word", "word:/ then j col"),
+    ("word", "word:H then j col"),
+    ("word", "word:cw on last char of word"),
+    ("word", "word:dw over punct at eol"),
+    ("word", "word:cw at eol punct"),
+];
 
 // ---------------------------------------------------------------------
 // Key notation (`tests/corpus/README.md`'s grammar: literal chars, `<Esc>`,
