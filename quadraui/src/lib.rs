@@ -687,7 +687,7 @@ pub use primitives::drop_zone::{
     DropOverlayLayout, DropZone, DropZoneHit, DropZoneKind, DROP_OVERLAY_ZONE_ID,
 };
 pub use primitives::editor::{
-    CursorPos as EditorCursorPos, CursorShape as EditorCursorShape, DiagnosticMark,
+    AnnotationRun, CursorPos as EditorCursorPos, CursorShape as EditorCursorShape, DiagnosticMark,
     DiagnosticSeverity, DiffLine, Editor, EditorCursor, EditorEvent, EditorHit, EditorLayout,
     EditorLine, EditorPaintOptions, EditorSelection, EditorState, EditorStyledSpan, GitLineStatus,
     SelectionCols as EditorSelectionCols, SelectionKind as EditorSelectionKind, SpellMark,
