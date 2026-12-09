@@ -15,6 +15,9 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- `TreeTable(columns, nodes, options)` takes `selectedIds`, `selectionMode`, `striped` and `window` (an `ItemsWindow`), plus `onSelection(ids)` (`SelectionSet`), `onContextMenu(id, position)` (`ContextMenuRequested`), `onColumnResized(col, width)` (`ColumnResized`) and `onRowsRequested(start, count)` (`RowsRequested`) options -- the same `DataTable`-shaped fields and callbacks `Table` already exposes (#3295).
 
 ## [0.16.0] - 2026-12-08
 ### Added
