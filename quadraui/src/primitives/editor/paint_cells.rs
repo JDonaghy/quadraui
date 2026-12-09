@@ -23,6 +23,8 @@
 //! The per-window status line is not painted here: a host reserves a row
 //! below the editor for it.
 
+#[cfg(test)]
+use super::AnnotationRun;
 use super::{
     CursorShape, DiagnosticSeverity, DiffLine, Editor, EditorLayout, EditorLine, EditorSelection,
     GitLineStatus, ANNOTATION_GAP_COLS,
@@ -1141,10 +1143,7 @@ mod tests {
 
     /// Minimal one-line [`EditorLine`] with no decoration, carrying
     /// `annotation_runs` for the gap/colour tests below.
-    fn annotation_test_line(
-        raw_text: &str,
-        annotation_runs: Vec<super::super::AnnotationRun>,
-    ) -> EditorLine {
+    fn annotation_test_line(raw_text: &str, annotation_runs: Vec<AnnotationRun>) -> EditorLine {
         EditorLine {
             raw_text: raw_text.into(),
             gutter_text: String::new(),
@@ -1177,7 +1176,6 @@ mod tests {
     /// in `char_width` units.
     #[test]
     fn annotation_runs_paint_each_in_its_own_colour_with_one_cell_gap() {
-        use super::super::AnnotationRun;
         let run_color = Color::rgb(10, 200, 10);
         let line = annotation_test_line(
             "ab",

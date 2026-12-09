@@ -68,6 +68,11 @@ class Anchor(TypedDict):
     preferred: Side  # Side of `rect` the overlay prefers to open on.
     rect: Rect  # Bounds of the element the overlay is positioned against, in ABSOLUTE (target-surface) coordinates.
 
+class AnnotationRun(TypedDict):
+    """One independently-coloured run of an `EditorLine`'s inline annotation (virtual text, each chunk carrying its own `hl_group` upstream). `fg` falls back to `theme.annotation_fg` when `None`, matching the single-string `EditorLine::annotation` shape this supersedes."""
+    fg: NotRequired[Optional[Color]]
+    text: str
+
 class AppMenu(TypedDict):
     """An application menu bar: the top-level menus, which one is open, and its dropdown and submenu cascade. Serialises with the same shape as a `MenuBar` (`id`, `items`, `open_item`, `focused_item`)."""
     dropdown_selected: NotRequired[int]  # Highlighted item in the open dropdown.
@@ -675,6 +680,7 @@ EditorHit = Union[Literal['VScrollbar', 'HScrollbar', 'Empty'], _EditorHitDict]
 class EditorLine(TypedDict):
     """One visible line in an `Editor` viewport, ready for the rasteriser."""
     annotation: NotRequired[Optional[str]]  # Inline annotation (virtual text — git blame, plugin output, etc.) shown after line content in `annotation_fg`.
+    annotation_runs: NotRequired[List[AnnotationRun]]  # Independently-coloured inline annotation runs — virtual text whose chunks each carry their own colour (e.g.
     colorcolumns: NotRequired[List[int]]  # Column positions where the colorcolumn background should be painted.
     diagnostics: NotRequired[List[DiagnosticMark]]  # LSP diagnostic spans on this line (may be empty).
     diff_status: NotRequired[Optional[DiffLine]]  # Two-way diff status.

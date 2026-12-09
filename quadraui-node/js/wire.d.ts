@@ -64,6 +64,12 @@ export interface Anchor {
   rect: Rect; // Bounds of the element the overlay is positioned against, in ABSOLUTE (target-surface) coordinates.
 }
 
+/** One independently-coloured run of an `EditorLine`'s inline annotation (virtual text, each chunk carrying its own `hl_group` upstream). `fg` falls back to `theme.annotation_fg` when `None`, matching the single-string `EditorLine::annotation` shape this supersedes. */
+export interface AnnotationRun {
+  fg?: Color | null;
+  text: string;
+}
+
 /** An application menu bar: the top-level menus, which one is open, and its dropdown and submenu cascade. Serialises with the same shape as a `MenuBar` (`id`, `items`, `open_item`, `focused_item`). */
 export interface AppMenu {
   dropdown_selected?: number; // Highlighted item in the open dropdown.
@@ -677,6 +683,7 @@ export type EditorHit = ("VScrollbar" | "HScrollbar" | "Empty") | _EditorHitDict
 /** One visible line in an `Editor` viewport, ready for the rasteriser. */
 export interface EditorLine {
   annotation?: string | null; // Inline annotation (virtual text — git blame, plugin output, etc.) shown after line content in `annotation_fg`.
+  annotation_runs?: AnnotationRun[]; // Independently-coloured inline annotation runs — virtual text whose chunks each carry their own colour (e.g.
   colorcolumns?: number[]; // Column positions where the colorcolumn background should be painted.
   diagnostics?: DiagnosticMark[]; // LSP diagnostic spans on this line (may be empty).
   diff_status?: DiffLine | null; // Two-way diff status.
