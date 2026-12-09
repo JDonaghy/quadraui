@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3600,7 +3600,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "jsonschema",
  "quadraui",
@@ -3608,6 +3608,16 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "quadraui-editor"
+version = "0.1.0"
+dependencies = [
+ "quadraui",
+ "quadraui-syntax",
+ "quadraui-text",
+ "ropey",
 ]
 
 [[package]]
@@ -3641,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "jsonschema",
  "mlua",
@@ -3694,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-py"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "objc2",
  "pyo3",
@@ -3747,6 +3757,16 @@ name = "quadraui-text"
 version = "0.1.0"
 dependencies = [
  "quadraui",
+]
+
+[[package]]
+name = "quadraui-vim"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex 0.11.0",
+ "quadraui-text",
+ "regex",
+ "unicode-width",
 ]
 
 [[package]]
@@ -4033,6 +4053,16 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ropey"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93411e420bcd1a75ddd1dc3caf18c23155eda2c090631a85af21ba19e97093b5"
+dependencies = [
+ "smallvec",
+ "str_indices",
 ]
 
 [[package]]
@@ -4509,6 +4539,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "str_indices"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streaming-iterator"

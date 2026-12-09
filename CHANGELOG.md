@@ -61,6 +61,43 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-09
+### Added
+- New `quadraui-vim` crate: a UI-free Vim modal-editing engine
+  (`quadraui_vim::VimEngine`) built on `quadraui-text`'s `TextBuffer`/
+  `Selections`/`Key`/`Effect` seam, with the vim `Mode`
+  (Normal/Insert/Visual, the latter carrying a character/line/block
+  `VisualKind`) and `HostContext` (the `'shiftwidth'`/`'iskeyword'`/
+  `'whichwrap'`/… options its grammar reads). Ships a minimal grammar
+  (`h`/`j`/`k`/`l`, `i`, `<Esc>`, `x` with counts) proving the key → edit →
+  effect loop end to end, plus `vim_regex` (Vim-pattern → Rust `regex`
+  translation) and `digraphs` (the Neovim default digraph table and
+  `:digraphs` grid renderer), ported from vimcode (#1938).
+- New `quadraui-editor` crate: a UI-free editor document model
+  (`quadraui_editor::Document`) combining a rope-backed `TextBuffer`
+  (`RopeBuffer`), undo storage behind one API with a linear and a tree
+  backend (`UndoKind::Linear` / `UndoKind::Tree`, the latter for
+  `:earlier`/`:later`-style branch-preserving undo), range marks that
+  shift across edits and undo/redo (`MarkSet`), and an optionally
+  attached `quadraui-syntax` tree kept in sync on every edit behind the
+  `syntax` feature (#3265).
+- `Toolbar::hovered_index: Option<usize>` lets a host that drives this
+  widget directly (bypassing `Interactive`/`AppLogic::frame_tree` routing)
+  paint a hover highlight, the same host-driven shape `Toolbar::focused_index`
+  already has for keyboard focus (#3287).
+
+### Changed
+- `quadraui-text`'s `Effect::ClipboardSet(String)` is now
+  `Effect::ClipboardSet { text: String, linewise: bool }` (#1938): carries
+  vim's linewise yank/put (`yy`/`p`) and VS Code's whole-line copy
+  (Ctrl+C with no selection) through the same variant instead of losing
+  that distinction. `Effect` also gains `Jump { file: Option<String>, pos:
+  Pos }` for cross-file marks and the jumplist.
+- `quadraui-text`'s `TextBuffer::line` now returns `Cow<'_, str>` instead of
+  `&str` (#3265): a rope-backed buffer can't always borrow a whole line out of
+  its underlying chunks, so the seam now lets an implementation hand back an
+  assembled `Cow::Owned` line when it has to, and a borrowed one when it can.
+
 ## [0.16.0] - 2026-12-08
 ### Added
 - `TabBar` gains `MenuBar`'s own `&`-prefix Alt-activation mnemonic

@@ -4,7 +4,7 @@ name = "quadraui-lua"
 # both the crate's and every other binding leaf's own patch — see
 # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`. Checked in CI by
 # `scripts/release_decide.py check-binding-versions`.
-version = "0.16.0"
+version = "0.17.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -74,7 +74,7 @@ vendored = ["mlua/vendored"]
 # `[package] version` above -- `scripts/release_decide.py
 # check-binding-versions` fails the bump PR if this line ever drifts from
 # the other two.
-quadraui = { path = "../quadraui", version = "0.16" }
+quadraui = { path = "../quadraui", version = "0.17" }
 # `schema` turns on `wire::schema::wire_schema`, the derived JSON Schema
 # this crate validates every Lua-built descriptor against -- the mechanism
 # that keeps this crate from needing a line of per-kind code: a kind added
@@ -84,7 +84,7 @@ quadraui = { path = "../quadraui", version = "0.16" }
 # `quadraui` dependency above -- `quadraui-binding-core` also publishes to
 # crates.io (right before this crate, in `release.yml`), so this crate's
 # verify build and any outside consumer resolve it off the registry too.
-quadraui-binding-core = { path = "../quadraui-binding-core", version = "0.16", features = ["schema"] }
+quadraui-binding-core = { path = "../quadraui-binding-core", version = "0.17", features = ["schema"] }
 # `default-features = false` here is deliberate and independent of this
 # crate's own `[features]` table above: whichever Lua major/implementation
 # the embedder picks (or none, defaulting to `lua54`), `serialize` (the

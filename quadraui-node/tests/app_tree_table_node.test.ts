@@ -2,7 +2,9 @@
 // `quadraui-py/tests/test_app_tree_table_node.py`: the `TreeTableController`
 // contract widget's lazy-children, selection, toggle and sort events reach
 // the matching `on*` callback from the real event a user's gesture
-// produces, with no raw `tree_table_controller` object.
+// produces, with no raw `tree_table_controller` object. Multi-select,
+// striping, a row window and the context-menu/column-resize callbacks
+// mirror `Table`'s own coverage of the same `DataTable`-shaped behaviour.
 //
 // Run against a built addon, e.g.:
 //
@@ -13,6 +15,8 @@ const assert = require("node:assert/strict");
 
 const { App, TreeTable } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
+
+const NO_MODS = { shift: false, ctrl: false, alt: false, cmd: false };
 
 const COLUMNS = [{ title: "Name", width: { Flex: 1.0 } }];
 
@@ -41,6 +45,8 @@ test("every field reaches the descriptor", () => {
   const nodes = [node("dir", "dir", { hasChildren: true })];
   const h = ui(nodes, {
     selectedId: "dir",
+    selectedIds: ["dir"],
+    selectionMode: "Multi",
     expanded: ["dir"],
     foldersFirst: true,
     vimKeys: false,
@@ -49,9 +55,13 @@ test("every field reaches the descriptor", () => {
     bordered: true,
     showScrollbar: false,
     sortOverride: true,
+    striped: true,
+    window: { start: 0, total: 1 },
   });
   const p = payload(h);
   assert.equal(p.get("selected_id"), "dir");
+  assert.deepEqual(p.get("selected_ids"), ["dir"]);
+  assert.equal(p.get("selection_mode"), "Multi");
   assert.deepEqual(p.get("expanded"), ["dir"]);
   assert.equal(p.get("folders_first"), true);
   assert.equal(p.get("vim_keys"), false);
@@ -60,6 +70,8 @@ test("every field reaches the descriptor", () => {
   assert.equal(p.get("bordered"), true);
   assert.equal(p.get("show_scrollbar"), false);
   assert.equal(p.get("sort_override"), true);
+  assert.equal(p.get("striped"), true);
+  assert.deepEqual(p.get("items_window"), { start: 0, total: 1 });
   assert.deepEqual(p.get("nodes"), nodes);
 });
 
@@ -194,4 +206,95 @@ test("onHeaderClick fires with the clicked column", () => {
 test("an id-bearing node accepts an omitted id", () => {
   const h = ui([], { hasFocus: true });
   assert.ok(h.query({ role: "tree_table_controller" }) !== null);
+});
+
+test("striped rows alternate their background", () => {
+  const nodes = [node("a", "alpha"), node("b", "beta"), node("c", "cleo")];
+
+  function bg(h: any, text: string): number[] {
+    const [[x, y]] = h.locateAll(text);
+    const [, back] = h.qui.cellColors(Math.floor(x), Math.floor(y)) as [number[], number[]];
+    return back;
+  }
+
+  const striped = ui(nodes, { striped: true });
+  assert.deepEqual(bg(striped, "alpha"), bg(striped, "cleo"));
+  assert.notDeepEqual(bg(striped, "alpha"), bg(striped, "beta"));
+
+  const plain = ui(nodes, { striped: false });
+  assert.deepEqual(bg(plain, "alpha"), bg(plain, "beta"));
+});
+
+test("a right-click fires onContextMenu", () => {
+  const seen: Array<[string, unknown]> = [];
+  const nodes = [node("a", "alpha"), node("b", "beta")];
+  const h = ui(nodes, { onContextMenu: (id: string, position: unknown) => seen.push([id, position]) });
+  const [x, y] = h.locateAll("beta")[0];
+  const position = { x, y };
+  h.dispatch({ MouseDown: { button: "Right", position, modifiers: NO_MODS } });
+  h.dispatch({ MouseUp: { button: "Right", position } });
+  assert.deepEqual(
+    seen.map(([id]) => id),
+    ["b"],
+  );
+  assert.ok("x" in (seen[0][1] as object) && "y" in (seen[0][1] as object));
+});
+
+test("onColumnResized fires on a divider drag", () => {
+  const seen: Array<[number, number]> = [];
+  const nodes = [node("a", "alpha")];
+  const h = ui(nodes, { onColumnResized: (col: number, width: number) => seen.push([col, width]) });
+  h.dispatch({ TreeTableController: ["tt", { ColumnResized: { col: 0, width: 14.0 } }] });
+  assert.deepEqual(seen, [[0, 14]]);
+});
+
+test("a Ctrl-click after arrow keys grows the selection and fires onSelection", () => {
+  const picked: string[][] = [];
+  const nodes = [node("a", "alpha"), node("b", "beta"), node("c", "cleo"), node("d", "dave")];
+  const h = ui(nodes, {
+    selectionMode: "Multi",
+    hasFocus: true,
+    onSelection: (ids: string[]) => picked.push(ids),
+  });
+  h.clickText("alpha");
+  h.press("Down");
+  h.press("Down");
+  const [x, y] = h.locateAll("dave")[0];
+  const position = { x, y };
+  h.dispatch({ MouseDown: { button: "Left", position, modifiers: { ...NO_MODS, ctrl: true } } });
+  h.dispatch({ MouseUp: { button: "Left", position } });
+  assert.deepEqual(picked[picked.length - 1], ["c", "d"]);
+});
+
+test("a windowed tree table asks for rows through onRowsRequested", () => {
+  const total = 10_000;
+  const state = { start: 0, count: 10 };
+  const requests: Array<[number, number]> = [];
+
+  const view = () => {
+    const start = state.start;
+    const count = state.count;
+    const rowNodes = [];
+    for (let i = start; i < Math.min(total, start + count); i++) rowNodes.push(node(`n${i}`, `n${i}`));
+    return TreeTable(COLUMNS, rowNodes, {
+      id: "tt",
+      window: { start, total },
+      onRowsRequested: (s: number, c: number) => {
+        requests.push([s, c]);
+        state.start = s;
+        state.count = c;
+      },
+    });
+  };
+
+  const h = harness(new App(40, 12, { view }));
+  assert.deepEqual(payload(h).get("items_window"), { start: 0, total });
+  h.press("Tab");
+  h.press("End");
+  h.step();
+  assert.equal(requests.length, 1, JSON.stringify(requests));
+  const [start, count] = requests[0];
+  assert.ok(count > 10, "the widget asks for more than the originally loaded 10 rows");
+  assert.deepEqual(payload(h).get("items_window"), { start, total });
+  assert.equal(payload(h).get("nodes").length, count);
 });

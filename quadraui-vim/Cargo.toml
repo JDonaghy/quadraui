@@ -1,0 +1,25 @@
+[package]
+name = "quadraui-vim"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Vim modal-editing engine for quadraui's editor layers: VimEngine/Mode/HostContext on top of quadraui-text's buffer/selection/effect seam, plus ported Vim-pattern regex translation and digraph lookup"
+# Same policy as quadraui-text/quadraui-editor/quadraui-syntax: the
+# editor-layer crates are versioned and published together once that
+# policy exists, so this one stays out of the release pipeline until then.
+publish = false
+
+[dependencies]
+quadraui-text = { path = "../quadraui-text" }
+# `vim_regex`'s look-around and backreference support needs real
+# backtracking, which `regex`'s linear-time automaton deliberately doesn't
+# provide; `fancy-regex` layers backtracking on top of it only for the
+# patterns that need it (`CompiledRegex::Backref`), keeping every other
+# pattern on `regex`'s faster, catastrophic-backtrack-free path.
+regex = "1"
+fancy-regex = "0.11"
+# `digraphs`'s `:digraphs` grid renderer needs real terminal cell width
+# (narrow/wide) to match Neovim's own column math, the same crate quadraui
+# itself uses for the same purpose (`quadraui::text_util::char_cell_width`).
+unicode-width = "0.2"

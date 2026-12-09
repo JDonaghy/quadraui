@@ -691,6 +691,9 @@ export interface TreeTableOptions extends LayoutOptions {
   id?: string;
   /** Pins the selected node from app state. */
   selectedId?: string;
+  /** The multi-selection to paint -- usually `onSelection`'s last set. */
+  selectedIds?: string[];
+  selectionMode?: SelectionMode;
   /**
    * Pins the set of expanded node ids from app state, the same way
    * `selectedId` pins the selection: the user's own chevron/key expand and
@@ -719,11 +722,19 @@ export interface TreeTableOptions extends LayoutOptions {
    * `SortChanged`, but the widget does not re-order the rows itself.
    */
   sortOverride?: boolean;
+  /** Tint every other visible row. */
+  striped?: boolean;
+  /** `nodes` is the loaded slice `start..` of `total` real top-level nodes. */
+  window?: ItemsWindow;
   onToggleExpand?: (id: string, expand: boolean) => void;
   onChildrenRequested?: (id: string) => void;
   onSelect?: (id: string) => void;
   onActivate?: (id: string) => void;
   onHeaderClick?: (col: number) => void;
+  onSelection?: (ids: string[]) => void;
+  onContextMenu?: (id: string, position: Point) => void;
+  onColumnResized?: (col: number, width: number) => void;
+  onRowsRequested?: (start: number, count: number) => void;
 }
 
 /**
@@ -747,6 +758,21 @@ export interface TreeTableOptions extends LayoutOptions {
  * that column's cell text at every level on its own unless
  * `sortOverride: true`, so this is only needed to mirror the sort elsewhere
  * in the app's own UI.
+ *
+ * `striped` tints every other visible row. With `selectionMode: "Multi"`,
+ * Ctrl/Cmd and Shift clicks, Shift+Up/Down, Ctrl/Cmd+A and
+ * Ctrl+Space/Insert grow a multi-selection and fire `onSelection(ids)`
+ * (`SelectionSet`); pass the set back as `selectedIds` to paint it.
+ * `onContextMenu(id, position)` fires on a right-click
+ * (`ContextMenuRequested`); `onColumnResized(col, width)` fires on a
+ * divider drag (`ColumnResized`) -- pass the reported widths back as that
+ * column's `ColumnDescriptor.width`.
+ *
+ * `window` (an `ItemsWindow`, `{ start, total }`) says `nodes` is the
+ * loaded slice `start..` of `total` real top-level nodes; the widget asks
+ * for more through `onRowsRequested(start, count)` (`RowsRequested`) and
+ * the app re-renders with that slice and `window: { start, ... }`, the
+ * same protocol `Table`'s own `window` follows.
  */
 export function TreeTable(
   columns: ColumnDescriptor[],
@@ -756,6 +782,8 @@ export function TreeTable(
   const {
     id = null,
     selectedId,
+    selectedIds,
+    selectionMode = "Single",
     expanded,
     foldersFirst,
     vimKeys,
@@ -764,11 +792,17 @@ export function TreeTable(
     bordered,
     showScrollbar,
     sortOverride,
+    striped,
+    window,
     onToggleExpand,
     onChildrenRequested,
     onSelect,
     onActivate,
     onHeaderClick,
+    onSelection,
+    onContextMenu,
+    onColumnResized,
+    onRowsRequested,
   } = options;
   const wireSort = sortWire(sort);
 
@@ -778,8 +812,10 @@ export function TreeTable(
       columns,
       nodes,
       has_focus: hasFocus,
+      selection_mode: selectionMode,
     };
     if (selectedId !== undefined) payload.selected_id = selectedId;
+    if (selectedIds !== undefined) payload.selected_ids = selectedIds;
     if (expanded !== undefined) payload.expanded = expanded;
     if (foldersFirst !== undefined) payload.folders_first = foldersFirst;
     if (vimKeys !== undefined) payload.vim_keys = vimKeys;
@@ -787,6 +823,8 @@ export function TreeTable(
     if (bordered !== undefined) payload.bordered = bordered;
     if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
     if (sortOverride !== undefined) payload.sort_override = sortOverride;
+    if (striped !== undefined) payload.striped = striped;
+    if (window !== undefined) payload.items_window = window;
     return { id: nodeId, tree_table_controller: payload };
   }
 
@@ -796,6 +834,10 @@ export function TreeTable(
     on_select: onSelect as AnyCallback | undefined,
     on_activate: onActivate as AnyCallback | undefined,
     on_header_click: onHeaderClick as AnyCallback | undefined,
+    on_selection: onSelection as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_column_resized: onColumnResized as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
   });
   return sized({ kind: "tree_table_controller", id, callbacks, children: {}, build }, options);
 }

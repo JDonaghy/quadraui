@@ -1048,6 +1048,8 @@ def TreeTable(
     *,
     id: Optional[str] = None,
     selected_id: Optional[str] = None,
+    selected_ids: Optional[list[str]] = None,
+    selection_mode: str = "Single",
     expanded: Optional[list[str]] = None,
     folders_first: Optional[bool] = None,
     vim_keys: Optional[bool] = None,
@@ -1056,11 +1058,17 @@ def TreeTable(
     bordered: Optional[bool] = None,
     show_scrollbar: Optional[bool] = None,
     sort_override: Optional[bool] = None,
+    striped: Optional[bool] = None,
+    window: Optional["ItemsWindow"] = None,
     on_toggle_expand: Optional[Callable[[str, bool], None]] = None,
     on_children_requested: Optional[Callable[[str], None]] = None,
     on_select: Optional[Callable[[str], None]] = None,
     on_activate: Optional[Callable[[str], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
+    on_selection: Optional[Callable[[list[str]], None]] = None,
+    on_context_menu: Optional[Callable[[str, Dict[str, float]], None]] = None,
+    on_column_resized: Optional[Callable[[int, float], None]] = None,
+    on_rows_requested: Optional[Callable[[int, int], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1097,6 +1105,22 @@ def TreeTable(
     the header's sort indicator as `(col, ascending)` (or `(col,
     "Ascending"/"Descending")`) the same way `selected_id` seeds the
     selection -- a header click still re-sorts on top of it.
+
+    `striped` tints every other visible row. With
+    `selection_mode="Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
+    Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
+    `on_selection(ids)` (`SelectionSet`); pass the set back as
+    `selected_ids` to paint it. `on_context_menu(id, position)` fires on
+    a right-click (`ContextMenuRequested`); `on_column_resized(col,
+    width)` fires on a divider drag (`ColumnResized`) -- pass the
+    reported widths back as that column's `ColumnDescriptor.width`.
+
+    `window` (an `ItemsWindow`, `{"start": ..., "total": ...}`) says
+    `nodes` is the loaded slice `start..` of `total` real top-level
+    nodes; the widget asks for more through `on_rows_requested(start,
+    count)` (`RowsRequested`) and the app re-renders with that slice and
+    `window={"start": start, ...}`, the same protocol `Table`'s own
+    `window` follows.
     """
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
@@ -1105,9 +1129,12 @@ def TreeTable(
             "columns": columns,
             "nodes": nodes,
             "has_focus": has_focus,
+            "selection_mode": selection_mode,
         }
         if selected_id is not None:
             payload["selected_id"] = selected_id
+        if selected_ids is not None:
+            payload["selected_ids"] = selected_ids
         if expanded is not None:
             payload["expanded"] = expanded
         if folders_first is not None:
@@ -1122,6 +1149,10 @@ def TreeTable(
             payload["show_scrollbar"] = show_scrollbar
         if sort_override is not None:
             payload["sort_override"] = sort_override
+        if striped is not None:
+            payload["striped"] = striped
+        if window is not None:
+            payload["items_window"] = window
         return {"id": node_id, "tree_table_controller": payload}
 
     callbacks = _callbacks(
@@ -1130,6 +1161,10 @@ def TreeTable(
         on_select=on_select,
         on_activate=on_activate,
         on_header_click=on_header_click,
+        on_selection=on_selection,
+        on_context_menu=on_context_menu,
+        on_column_resized=on_column_resized,
+        on_rows_requested=on_rows_requested,
     )
     return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
 

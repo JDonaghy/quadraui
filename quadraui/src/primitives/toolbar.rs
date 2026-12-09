@@ -162,6 +162,20 @@ pub struct Toolbar {
     /// or disabled item.
     #[serde(default)]
     pub focused_index: Option<usize>,
+    /// Index of the button within [`Self::buttons`] a host wants painted
+    /// hovered, for a host that drives this widget directly rather than
+    /// through [`crate::interactive::Interactive`]/`AppLogic::frame_tree`
+    /// routing (so the ambient [`crate::PaintEnv::hovered_sub`] never sees
+    /// a pointer position for this bar at all).
+    ///
+    /// `None` (the default) defers entirely to the ambient hover state —
+    /// setting this has no effect on a bar reached through the ordinary
+    /// widget-contract path, since [`Self::focused_index`] is the only
+    /// other paint-state field with that same host-driven shape. When
+    /// both this and the ambient hover name a button, either one painting
+    /// hovered is enough: the two are not additive.
+    #[serde(default)]
+    pub hovered_index: Option<usize>,
     /// Main-axis direction the buttons flow along. See
     /// [`ToolbarOrientation`].
     ///
@@ -1657,6 +1671,7 @@ impl Toolbar {
             buttons: Vec::new(),
             bg: None,
             focused_index: None,
+            hovered_index: None,
             orientation: ToolbarOrientation::default(),
             overflow: ToolbarOverflow::default(),
             pin_trailing_overflow_to_origin: false,
@@ -1686,6 +1701,15 @@ impl Toolbar {
     #[must_use]
     pub fn with_focused_index(mut self, focused_index: Option<usize>) -> Self {
         self.focused_index = focused_index;
+        self
+    }
+
+    /// Set [`Self::hovered_index`]. Takes `Option<usize>` directly, same
+    /// as [`Self::with_focused_index`], for a host that carries "no
+    /// button hovered" as its own `Option<usize>` state.
+    #[must_use]
+    pub fn with_hovered_index(mut self, hovered_index: Option<usize>) -> Self {
+        self.hovered_index = hovered_index;
         self
     }
 
@@ -2621,9 +2645,10 @@ pub(crate) mod native_surface_paint {
     /// Paint a [`Toolbar`] at its caller-resolved `layout` onto
     /// `surface`. `hovered_id`/`pressed_id` select the live interaction
     /// state; see this module's own doc table for the exact
-    /// fg/bg-per-state contract every backend shares. `options.valign`
-    /// resolves where text paints within a slot taller than one text
-    /// row — see [`valign_offset_y`].
+    /// fg/bg-per-state contract every backend shares. [`Toolbar::hovered_index`]
+    /// is an alternate, host-driven hover source — a button paints hovered
+    /// when either names it. `options.valign` resolves where text paints
+    /// within a slot taller than one text row — see [`valign_offset_y`].
     pub(crate) fn paint(
         bar: &Toolbar,
         layout: &ToolbarLayout,
@@ -2692,7 +2717,8 @@ pub(crate) mod native_surface_paint {
                     spec,
                     ..
                 } => {
-                    let is_hovered = *enabled && hovered_id == Some(id);
+                    let is_hovered = *enabled
+                        && (hovered_id == Some(id) || bar.hovered_index == Some(vis.item_idx));
                     let is_pressed = *enabled && pressed_id == Some(id);
                     let is_focused = *enabled && bar.focused_index == Some(vis.item_idx);
 
@@ -2826,7 +2852,8 @@ pub(crate) mod native_surface_paint {
                 ToolbarButton::MenuButton {
                     id, label, icon, ..
                 } => {
-                    let is_hovered = hovered_id == Some(id);
+                    let is_hovered =
+                        hovered_id == Some(id) || bar.hovered_index == Some(vis.item_idx);
                     let is_pressed = pressed_id == Some(id);
                     let is_focused = bar.focused_index == Some(vis.item_idx);
 
@@ -3308,6 +3335,58 @@ pub(crate) mod native_surface_paint {
                 surface.fills.iter().any(|(_, c)| *c == expected),
                 "a pressed spec-backed action must tint through \
                  `theme.button_pressed_bg`; fills were {:?}",
+                surface.fills,
+            );
+        }
+
+        /// [`Toolbar::hovered_index`] tints the named button's pill with
+        /// `theme.hover_bg` even though neither `hovered_id` nor
+        /// `pressed_id` names it — the host-driven path a widget-contract
+        /// env never reaches (bypassing `Interactive`/`frame_tree`
+        /// routing entirely), mirroring how [`Toolbar::focused_index`]
+        /// already reaches this painter without an env.
+        #[test]
+        fn hovered_index_paints_the_hover_tint_with_no_env_hover() {
+            let action = |id: &str| ToolbarButton::Action {
+                spec: None,
+                id: WidgetId::new(id),
+                label: "Refresh".to_string(),
+                icon: None,
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            };
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![action("tb:a"), action("tb:b")],
+                bg: None,
+                hovered_index: Some(1),
+                ..Default::default()
+            };
+            let layout = bar.layout(0.0, 0.0, 80.0, 1.0, |btn| {
+                ToolbarItemMeasure::new(match btn {
+                    ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
+                    _ => 0.0,
+                })
+            });
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface.fills.iter().any(|(_, c)| *c == theme.hover_bg),
+                "hovered_index must paint the hover pill with no env hover; \
+                 fills were {:?}",
                 surface.fills,
             );
         }
@@ -4527,7 +4606,8 @@ mod tests {
         let bar = Toolbar::new(WidgetId::new("sidebar-action-bar"))
             .with_buttons(vec![mk_action("sidebar:refresh", "Refresh", true)])
             .with_bg(Color::rgb(10, 20, 30))
-            .with_focused_index(Some(0));
+            .with_focused_index(Some(0))
+            .with_hovered_index(Some(1));
 
         assert_eq!(
             bar,
@@ -4536,6 +4616,7 @@ mod tests {
                 buttons: vec![mk_action("sidebar:refresh", "Refresh", true)],
                 bg: Some(Color::rgb(10, 20, 30)),
                 focused_index: Some(0),
+                hovered_index: Some(1),
                 ..Default::default()
             }
         );
@@ -4550,6 +4631,15 @@ mod tests {
         let bar = Toolbar::new(WidgetId::new("bar")).with_focused_index(Some(2));
         assert_eq!(bar.focused_index, Some(2));
         assert_eq!(bar.with_focused_index(None).focused_index, None);
+    }
+
+    /// `with_hovered_index(None)` clears it back to the `new()` default —
+    /// same `Option<usize>`-forwarding shape as [`with_focused_index_accepts_none`].
+    #[test]
+    fn with_hovered_index_accepts_none() {
+        let bar = Toolbar::new(WidgetId::new("bar")).with_hovered_index(Some(2));
+        assert_eq!(bar.hovered_index, Some(2));
+        assert_eq!(bar.with_hovered_index(None).hovered_index, None);
     }
 
     /// `click` on an enabled `Action` reports the matched id with

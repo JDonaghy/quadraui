@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 080ecdadf58f0fd88621fc0a4d41449ba700407a7e78b4bf4eaace4b066b7e33 # shrinks to ops = [Insert { line: 0, col: 0, snippet: 0 }]
+cc 17ab944f02743a69b4714052cd43c7eb61a8ca121f6ecbd5386e728146669b40 # shrinks to ops = [Delete { line: 2799624095096395935, col: 16182147379979722952, len: 9 }, Insert { line: 12400200316479894189, col: 118605364936923749, snippet: 4 }, Delete { line: 11441611153775430550, col: 15197901674980314425, len: 9 }, Delete { line: 266688030725235378, col: 10133357989136453036, len: 5 }, Insert { line: 13977324443180787553, col: 13022878692854788305, snippet: 17 }, Insert { line: 16114212840074840011, col: 17377747596810299116, snippet: 7 }, Delete { line: 2547101924904371409, col: 6420361726963568240, len: 6 }, Insert { line: 3460936865613279377, col: 17495969378276735432, snippet: 21 }]

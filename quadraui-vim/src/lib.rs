@@ -1,0 +1,52 @@
+//! Vim modal-editing engine for quadraui's editor layers.
+//!
+//! [`VimEngine`] turns a sequence of [`quadraui_text::Key`]s into
+//! [`quadraui_text::Edit`]s applied to a host's
+//! [`quadraui_text::TextBuffer`], plus [`quadraui_text::Effect`]s the host
+//! carries out (clipboard, undo, `:`-commands, …). This crate defines
+//! nothing the buffer/selection/key/effect seam already owns — see
+//! `quadraui-text` for `TextBuffer`, `Edit`, `Pos`/`Range`, `Key`,
+//! `Selection`/`Selections` and `Effect` — only what is specific to Vim:
+//! [`VimEngine`] itself, [`Mode`], and [`HostContext`] (the host options
+//! Vim's grammar reads, e.g. `'shiftwidth'`, `'iskeyword'`, `'whichwrap'`).
+//!
+//! Normal mode is a collapsed primary [`quadraui_text::Selection`]; Visual
+//! modes ([`Mode::Visual`]) are a selection with an anchor plus a
+//! vim-side [`VisualKind`] — the same selection model a VS Code-style
+//! keymap uses, so switching which keymap drives a buffer at runtime keeps
+//! cursor and selection state instead of each engine owning an
+//! incompatible one.
+//!
+//! [`vim_regex`] and [`digraphs`] are self-contained utility modules ported
+//! from vimcode: Vim-pattern → Rust-`regex` translation and the Neovim
+//! default digraph table, neither of which needs [`VimEngine`] to be unit
+//! tested.
+//!
+//! # Example
+//!
+//! Drives `i`, some text, `<Esc>`, and a motion through [`VimEngine`]
+//! against the reference [`quadraui_text::VecBuffer`]:
+//!
+//! ```
+//! use quadraui_text::{Key, NamedKey, TextBuffer, VecBuffer};
+//! use quadraui_vim::{HostContext, Mode, VimEngine};
+//!
+//! let mut buf = VecBuffer::new();
+//! let ctx = HostContext::default();
+//! let mut engine = VimEngine::new();
+//!
+//! engine.handle_key(&mut buf, &ctx, Key::Char('i'));
+//! assert_eq!(engine.mode(), Mode::Insert);
+//! for c in "hi".chars() {
+//!     engine.handle_key(&mut buf, &ctx, Key::Char(c));
+//! }
+//! engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+//! assert_eq!(engine.mode(), Mode::Normal);
+//! assert_eq!(buf.text(), "hi");
+//! ```
+
+pub mod digraphs;
+mod engine;
+pub mod vim_regex;
+
+pub use engine::{FoldQuery, HostContext, Mode, VimEngine, VisualKind};

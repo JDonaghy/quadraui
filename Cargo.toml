@@ -3,6 +3,8 @@ members = [
     "quadraui",
     "quadraui-text",
     "quadraui-syntax",
+    "quadraui-editor",
+    "quadraui-vim",
     "quadraui-binding-core",
     "quadraui-ffi",
     "quadraui-py",

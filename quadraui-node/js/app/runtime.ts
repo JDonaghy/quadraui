@@ -431,6 +431,9 @@ const CONTAINER_EVENT_MAP: Record<
     ToggleExpand: ["on_toggle_expand", (p) => [p.id, p.expand]],
     ChildrenRequested: ["on_children_requested", (p) => [p.id]],
     SortChanged: ["on_header_click", (p) => [p.col]],
+    SelectionSet: ["on_selection", (p) => [p.ids]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.id, p.position]],
+    ColumnResized: ["on_column_resized", (p) => [p.col, p.width]],
   },
   IconGrid: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
