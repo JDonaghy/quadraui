@@ -161,6 +161,26 @@ impl VimEngine {
         }
     }
 
+    /// An engine already in `mode` with `selections` as its starting
+    /// cursor/Visual state, no pending count.
+    ///
+    /// For a conformance harness replaying a corpus fixture's starting
+    /// position/selection — [`VimEngine::new`]'s fixed `(0, 0)` Normal-mode
+    /// cursor can't express an arbitrary starting point or an open Visual
+    /// selection.
+    ///
+    /// Doesn't validate `selections` against any buffer: nothing here
+    /// checks that `mode` and `selections` agree (a `Mode::Visual` with a
+    /// collapsed, cursor-only selection is accepted) or that a position is
+    /// in bounds for whatever buffer is paired with this engine later.
+    pub fn from_state(mode: Mode, selections: Selections) -> Self {
+        Self {
+            mode,
+            selections,
+            pending_count: None,
+        }
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }

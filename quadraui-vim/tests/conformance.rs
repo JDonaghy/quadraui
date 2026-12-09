@@ -1,0 +1,622 @@
+//! Conformance runner over the vendored, Neovim-derived corpus in
+//! `tests/corpus/*.toml` — see `tests/corpus/README.md` for where it comes
+//! from and its fixture shape.
+//!
+//! `VimEngine`'s grammar is a small, documented subset of Vim
+//! (`quadraui-vim/src/engine.rs`'s module doc), so most corpus **areas**
+//! can't pass yet; [`EXPECTED_UNSUPPORTED_AREAS`] skips them wholesale,
+//! by name, rather than silently. [`SMOKE_SUBSET`] carves a handful of
+//! individually-verified cases back out of an unsupported area to prove
+//! the fixture → engine → comparison pipeline end to end even while every
+//! area is still listed. [`KNOWN_DEVIATIONS`] is the gate for cases that
+//! *are* run (because their area isn't on the unsupported list, or they're
+//! in the smoke subset) but don't yet match Neovim: both lists are
+//! bidirectional — an entry that stops matching reality (a case that now
+//! passes despite being listed, or a listed label that no longer exists or
+//! was never run) fails the test, so the lists can only shrink honestly.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use quadraui_text::{Key, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer};
+use quadraui_vim::{HostContext, Mode, VimEngine, VisualKind};
+use serde::Deserialize;
+
+// ---------------------------------------------------------------------
+// Fixture shape (mirrors tests/corpus/README.md).
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CorpusFile {
+    #[serde(default, rename = "case")]
+    cases: Vec<Fixture>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fixture {
+    label: String,
+    lines: Vec<String>,
+    keys: String,
+    #[serde(default)]
+    setup: String,
+    #[serde(default)]
+    selections: Vec<SelectionSpec>,
+    expect: Expect,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectionSpec {
+    anchor: PosSpec,
+    head: PosSpec,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+struct PosSpec {
+    line: usize,
+    col: usize,
+}
+
+impl From<PosSpec> for Pos {
+    fn from(spec: PosSpec) -> Self {
+        Pos::new(spec.line, spec.col)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expect {
+    lines: Vec<String>,
+    #[serde(default)]
+    selections: Vec<SelectionSpec>,
+    mode: String,
+    /// Asserted only when present — this runner doesn't implement
+    /// registers yet, so a fixture naming `regs` can never be run.
+    #[serde(default)]
+    regs: Option<toml::Value>,
+    /// Reserved; `tests/vim_corpus.rs` on the vimcode side parses this but
+    /// asserts nothing concrete about it either. Deserialised (so a
+    /// fixture that sets it still parses) but never read — not `dead_code`
+    /// in the usual sense, so it's named explicitly rather than silenced.
+    #[serde(default)]
+    #[allow(dead_code)]
+    effects: Option<toml::Value>,
+}
+
+// ---------------------------------------------------------------------
+// The vendored corpus itself.
+// ---------------------------------------------------------------------
+
+/// One `(area, vendored TOML)` pair per `tests/corpus/*.toml` file.
+const AREAS: &[(&str, &str)] = &[
+    ("abbrev", include_str!("corpus/abbrev.toml")),
+    ("bool_opt", include_str!("corpus/bool_opt.toml")),
+    ("dot", include_str!("corpus/dot.toml")),
+    ("ex", include_str!("corpus/ex.toml")),
+    ("fold", include_str!("corpus/fold.toml")),
+    ("ins", include_str!("corpus/ins.toml")),
+    ("mac", include_str!("corpus/mac.toml")),
+    ("map", include_str!("corpus/map.toml")),
+    ("mark", include_str!("corpus/mark.toml")),
+    ("misc", include_str!("corpus/misc.toml")),
+    ("num", include_str!("corpus/num.toml")),
+    ("op", include_str!("corpus/op.toml")),
+    ("opt", include_str!("corpus/opt.toml")),
+    ("reg", include_str!("corpus/reg.toml")),
+    ("scroll", include_str!("corpus/scroll.toml")),
+    ("search", include_str!("corpus/search.toml")),
+    ("to", include_str!("corpus/to.toml")),
+    ("undo", include_str!("corpus/undo.toml")),
+    ("vb", include_str!("corpus/vb.toml")),
+    ("vis", include_str!("corpus/vis.toml")),
+    ("word", include_str!("corpus/word.toml")),
+];
+
+/// Areas not yet implemented at all by `VimEngine`'s current grammar
+/// (`h`/`j`/`k`/`l`, `i`, `<Esc>`, `x`, counts) — skipped wholesale rather
+/// than silently. A later story (quadraui#1940 for WORD, …) removes an
+/// area from this list once it implements enough of that area's grammar
+/// for the fixtures to run; [`KNOWN_DEVIATIONS`] then covers whatever
+/// still deviates.
+const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
+    "abbrev", "bool_opt", "dot", "ex", "fold", "ins", "mac", "map", "mark", "misc", "num", "op",
+    "opt", "reg", "scroll", "search", "to", "undo", "vb", "vis", "word",
+];
+
+/// Individual cases run (and must pass) despite their area being on
+/// [`EXPECTED_UNSUPPORTED_AREAS`] — verified by hand against this crate's
+/// current grammar, proving the fixture → engine → comparison pipeline
+/// end to end before any whole area is implemented.
+const SMOKE_SUBSET: &[(&str, &str)] = &[
+    ("misc", "misc:deep count 100x"),
+    ("misc", "misc:Esc in normal no-op"),
+    ("misc", "misc:insert Esc with count 0"),
+    ("op", "op:x on tab"),
+    ("op", "op:mb:x on emoji"),
+    ("opt", "opt:whichwrap h wraps to end of previous line"),
+    ("opt", "opt:whichwrap l wraps to start of next line"),
+    ("word", "word:j col memory short"),
+    ("word", "word:x at eol then j"),
+    ("word", "word:i esc then j"),
+];
+
+/// Cases that run (area not on [`EXPECTED_UNSUPPORTED_AREAS`], or listed in
+/// [`SMOKE_SUBSET`]) but don't currently match Neovim's recorded `expect`.
+/// Bidirectional: a label here that starts passing must be deleted, same as
+/// vimcode's own per-driver gate (`tests/corpus/README.md`).
+const KNOWN_DEVIATIONS: &[(&str, &str)] = &[];
+
+// ---------------------------------------------------------------------
+// Key notation (`tests/corpus/README.md`'s grammar: literal chars, `<Esc>`,
+// `<CR>`/`<Enter>`, `<BS>`, `<Tab>`, `<Del>`/`<Delete>`, the four arrows,
+// `<Home>`/`<End>`, `<C-x>` Ctrl-chords).
+// ---------------------------------------------------------------------
+
+/// Parses a fixture's `keys` string into a sequence of
+/// `quadraui_text::Key`s, or `None` if it names something this runner
+/// can't feed to `VimEngine::handle_key` — today that's any `<C-x>`
+/// Ctrl-chord other than `<C-[>`, since `handle_key` takes a bare `Key`
+/// with no `Modifiers` yet. A fixture that returns `None` here is treated
+/// the same as one in an unsupported area: skipped, never compared.
+///
+/// `<` only starts a `<Name>` token when the following character is
+/// uppercase *and* a `>` appears later in the string — mirroring vimcode's
+/// own `tokenize_keys` (`tests/common/vim_driver.rs`), which is how the
+/// corpus was recorded. In every other case `<` is a literal keystroke: the
+/// corpus genuinely contains bare `<` (`<<`, shift-left, is two of them;
+/// `nvim_input` sees it as `<lt>`).
+fn parse_keys(keys: &str) -> Option<Vec<Key>> {
+    let mut out = Vec::new();
+    let mut chars = keys.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '<' {
+            out.push(Key::Char(c));
+            continue;
+        }
+        let rest: String = chars.clone().collect();
+        let starts_name = chars.peek().is_some_and(|c| c.is_ascii_uppercase());
+        if !starts_name || !rest.contains('>') {
+            out.push(Key::Char('<'));
+            continue;
+        }
+        let name: String = chars.by_ref().take_while(|&c2| c2 != '>').collect();
+        out.push(parse_named_key(&name)?);
+    }
+    Some(out)
+}
+
+fn parse_named_key(name: &str) -> Option<Key> {
+    let named = match name {
+        "Esc" | "Escape" => NamedKey::Escape,
+        "CR" | "Enter" | "Return" => NamedKey::Enter,
+        "BS" => NamedKey::Backspace,
+        "Tab" => NamedKey::Tab,
+        "Del" | "Delete" => NamedKey::Delete,
+        "Up" => NamedKey::Up,
+        "Down" => NamedKey::Down,
+        "Left" => NamedKey::Left,
+        "Right" => NamedKey::Right,
+        "Home" => NamedKey::Home,
+        "End" => NamedKey::End,
+        // The one Ctrl-chord this runner can name without `Modifiers`:
+        // `<C-[>` is Vim's other spelling of Escape.
+        "C-[" => NamedKey::Escape,
+        // Any other `<C-x>` Ctrl-chord, and anything else this format
+        // doesn't name above.
+        _ => return None,
+    };
+    Some(Key::Named(named))
+}
+
+#[cfg(test)]
+mod key_notation_tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_less_than_is_two_literal_keys_not_an_unclosed_name() {
+        // "<<" is Vim's shift-left, not a dangling `<Name>` — nvim records
+        // it as two keystrokes, each sent as `<lt>`.
+        assert_eq!(parse_keys("<<"), Some(vec![Key::Char('<'), Key::Char('<')]));
+    }
+
+    #[test]
+    fn a_less_than_followed_by_an_uppercase_name_and_a_literal_less_than() {
+        // The ex command `:<<CR>` runs `:<` (a lowercase-leading, so
+        // literal, `<`) then presses `<CR>`.
+        assert_eq!(
+            parse_keys(":<<CR>"),
+            Some(vec![
+                Key::Char(':'),
+                Key::Char('<'),
+                Key::Named(NamedKey::Enter),
+            ])
+        );
+    }
+
+    #[test]
+    fn marks_and_ex_ranges_keep_their_literal_angle_brackets() {
+        // "'<,'>d<CR>" names the visual-selection range `'<,'>`; neither `<`
+        // starts a name (a lowercase char follows each one), only the
+        // trailing `<CR>` does.
+        assert_eq!(
+            parse_keys("'<,'>d<CR>"),
+            Some(vec![
+                Key::Char('\''),
+                Key::Char('<'),
+                Key::Char(','),
+                Key::Char('\''),
+                Key::Char('>'),
+                Key::Char('d'),
+                Key::Named(NamedKey::Enter),
+            ])
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_is_escape() {
+        assert_eq!(
+            parse_keys("<C-[>"),
+            Some(vec![Key::Named(NamedKey::Escape)])
+        );
+    }
+
+    #[test]
+    fn other_ctrl_chords_are_still_unsupported() {
+        assert_eq!(parse_keys("<C-x>"), None);
+    }
+}
+
+// ---------------------------------------------------------------------
+// `setup` -> `HostContext` (`tests/corpus/README.md`'s narrow
+// `vim.o.<name>=<value>` subset; `vim.g.mapleader`/`vim.keymap.set` lines
+// name mappings this crate doesn't implement and are left unmapped).
+// ---------------------------------------------------------------------
+
+fn host_context_from_setup(setup: &str) -> HostContext {
+    let mut ctx = HostContext::default();
+    for line in setup.lines() {
+        let Some(rest) = line.trim().strip_prefix("vim.o.") else {
+            continue;
+        };
+        let Some((name, value)) = rest.split_once('=') else {
+            continue;
+        };
+        let value = unquote(value.trim());
+        match name.trim() {
+            "shiftwidth" => assign_usize(&mut ctx.shiftwidth, &value),
+            "tabstop" => assign_usize(&mut ctx.tabstop, &value),
+            "expandtab" => ctx.expandtab = parse_lua_bool(&value),
+            "iskeyword" => ctx.iskeyword = value,
+            "whichwrap" => ctx.whichwrap = value,
+            "startofline" => ctx.startofline = parse_lua_bool(&value),
+            "joinspaces" => ctx.joinspaces = parse_lua_bool(&value),
+            // Not read by this crate's current grammar (autoindent,
+            // cindent, backspace, completeopt, fold*, hidden, magic,
+            // nrformats, showmatch, smartindent, smarttab, wrap, …).
+            _ => {}
+        }
+    }
+    ctx
+}
+
+fn assign_usize(field: &mut usize, value: &str) {
+    if let Ok(n) = value.parse() {
+        *field = n;
+    }
+}
+
+fn parse_lua_bool(value: &str) -> bool {
+    value == "true"
+}
+
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && (value.starts_with('\'') || value.starts_with('"')) {
+        let quote = bytes[0];
+        if bytes[bytes.len() - 1] == quote {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+// ---------------------------------------------------------------------
+// Running one fixture.
+// ---------------------------------------------------------------------
+
+fn build_selections(specs: &[SelectionSpec]) -> Selections {
+    let mut specs = specs.iter();
+    let first = specs.next().map_or_else(
+        || Selection::cursor(Pos::default()),
+        |s| Selection::new(s.anchor.into(), s.head.into()),
+    );
+    let mut sels = Selections::single(first);
+    for spec in specs {
+        sels.push(Selection::new(spec.anchor.into(), spec.head.into()));
+    }
+    sels
+}
+
+/// Infers whether a fixture starts in Normal or (charwise) Visual mode from
+/// whether its primary selection is collapsed. No vendored fixture today
+/// starts with an open linewise or blockwise selection, so this can't yet
+/// mis-seed one as charwise; a fixture that does would need its own
+/// `initial_mode` field rather than this inference.
+fn initial_mode(selections: &Selections) -> Mode {
+    let primary = selections.primary();
+    if primary.anchor == primary.head {
+        Mode::Normal
+    } else {
+        Mode::Visual(VisualKind::Char)
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => "normal",
+        Mode::Insert => "insert",
+        Mode::Visual(VisualKind::Char) => "visual",
+        Mode::Visual(VisualKind::Line) => "visual_line",
+        Mode::Visual(VisualKind::Block) => "visual_block",
+        // `Mode` is `#[non_exhaustive]`; a future variant has no
+        // `expect.mode` spelling yet, so no fixture can claim it.
+        _ => "unsupported",
+    }
+}
+
+/// Runs `fixture` against a fresh `VimEngine` + `VecBuffer`, returning
+/// `Ok(())` on an exact match of `expect` or `Err(reason)` describing the
+/// first mismatch. `Err` also covers "can't even be attempted" (an
+/// unsupported key, an `expect.regs`/`effects` assertion, or an
+/// `expect.mode` this crate's `Mode` can't name).
+fn run_fixture(fixture: &Fixture) -> Result<(), String> {
+    if fixture.expect.regs.is_some() {
+        return Err("expect.regs: registers aren't implemented".to_string());
+    }
+    let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
+    let ctx = host_context_from_setup(&fixture.setup);
+    let mut buf = VecBuffer::from_text(&fixture.lines.join("\n"));
+    let selections = build_selections(&fixture.selections);
+    let mode = initial_mode(&selections);
+    let mut engine = VimEngine::from_state(mode, selections);
+    for key in keys {
+        engine.handle_key(&mut buf, &ctx, key);
+    }
+
+    let got_text = buf.text();
+    let want_text = fixture.expect.lines.join("\n");
+    if got_text != want_text {
+        return Err(format!("lines: got {got_text:?}, want {want_text:?}"));
+    }
+
+    let got_mode = mode_name(engine.mode());
+    if got_mode != fixture.expect.mode {
+        return Err(format!(
+            "mode: got {got_mode:?}, want {:?}",
+            fixture.expect.mode
+        ));
+    }
+
+    let got_sels: Vec<(Pos, Pos)> = engine
+        .selections()
+        .iter()
+        .map(|s| (s.anchor, s.head))
+        .collect();
+    let want_sels: Vec<(Pos, Pos)> = fixture
+        .expect
+        .selections
+        .iter()
+        .map(|s| (s.anchor.into(), s.head.into()))
+        .collect();
+    if got_sels != want_sels {
+        return Err(format!("selections: got {got_sels:?}, want {want_sels:?}"));
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// The bidirectional gate: what one run result + one deviation-list
+// membership means for the suite, factored out of the test loop below so
+// it has its own unit tests independent of any real corpus case.
+// ---------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Passed, and wasn't expected to deviate — counts towards the area's
+    /// pass total.
+    Pass,
+    /// Listed in `KNOWN_DEVIATIONS` and still fails, as expected.
+    ExpectedDeviation,
+    /// Listed in `KNOWN_DEVIATIONS` but now passes — the list is stale and
+    /// must shrink.
+    StaleDeviation,
+    /// Not listed anywhere and fails — a regression.
+    Regression(String),
+}
+
+fn classify(result: Result<(), String>, is_known_deviation: bool) -> Outcome {
+    match (result, is_known_deviation) {
+        (Ok(()), false) => Outcome::Pass,
+        (Ok(()), true) => Outcome::StaleDeviation,
+        (Err(_), true) => Outcome::ExpectedDeviation,
+        (Err(reason), false) => Outcome::Regression(reason),
+    }
+}
+
+// ---------------------------------------------------------------------
+// The test.
+// ---------------------------------------------------------------------
+
+#[test]
+fn vim_corpus_conformance() {
+    let mut problems = Vec::new();
+    let mut seen_smoke: HashSet<(&str, String)> = HashSet::new();
+    let mut seen_deviations: HashSet<(&str, String)> = HashSet::new();
+    let mut summary = String::new();
+
+    for &(area, toml_src) in AREAS {
+        let cases: Vec<Fixture> = match toml::from_str::<CorpusFile>(toml_src) {
+            Ok(file) => file.cases,
+            Err(e) => {
+                problems.push(format!("{area}: failed to parse vendored TOML: {e}"));
+                continue;
+            }
+        };
+        let total = cases.len();
+        let area_unsupported = EXPECTED_UNSUPPORTED_AREAS.contains(&area);
+        let mut passed = 0usize;
+        let mut deviations_here = 0usize;
+
+        for fixture in &cases {
+            let label = fixture.label.as_str();
+            let in_smoke_subset = SMOKE_SUBSET.contains(&(area, label));
+            if in_smoke_subset {
+                seen_smoke.insert((area, label.to_string()));
+            }
+            if area_unsupported && !in_smoke_subset {
+                continue;
+            }
+
+            let result = run_fixture(fixture);
+            let is_known_deviation = KNOWN_DEVIATIONS.contains(&(area, label));
+            if is_known_deviation {
+                seen_deviations.insert((area, label.to_string()));
+            }
+
+            match classify(result, is_known_deviation) {
+                Outcome::Pass => passed += 1,
+                Outcome::StaleDeviation => {
+                    problems.push(format!(
+                        "{area}: '{label}' is listed in KNOWN_DEVIATIONS but now passes — remove it"
+                    ));
+                }
+                Outcome::ExpectedDeviation => {
+                    deviations_here += 1;
+                }
+                Outcome::Regression(reason) => {
+                    problems.push(format!(
+                        "{area}: '{label}' failed and is not a known deviation: {reason}"
+                    ));
+                }
+            }
+        }
+
+        let _ = writeln!(
+            summary,
+            "{} {passed}/{total}{}",
+            area.to_uppercase(),
+            if area_unsupported {
+                " (area not yet implemented)".to_string()
+            } else if deviations_here > 0 {
+                format!(" ({deviations_here} known deviation(s))")
+            } else {
+                String::new()
+            }
+        );
+    }
+    print!("{summary}");
+
+    for &(area, label) in SMOKE_SUBSET {
+        if !seen_smoke.contains(&(area, label.to_string())) {
+            problems.push(format!(
+                "SMOKE_SUBSET names '{label}' in area '{area}', but no such case was found in the vendored corpus"
+            ));
+        }
+    }
+    for &(area, label) in KNOWN_DEVIATIONS {
+        if !seen_deviations.contains(&(area, label.to_string())) {
+            problems.push(format!(
+                "KNOWN_DEVIATIONS names '{label}' in area '{area}', but it was never run (not found, or its area is unsupported and it isn't in SMOKE_SUBSET)"
+            ));
+        }
+    }
+
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+// ---------------------------------------------------------------------
+// Unit tests for the bidirectional gate itself, over small synthetic
+// fixtures rather than the real corpus — so the gate's own behaviour is
+// pinned independent of which real cases happen to pass today.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn passing_fixture() -> Fixture {
+        // `x` on "ab" deletes 'a', cursor stays at col 0 on 'b'.
+        Fixture {
+            label: "gate:x deletes first char".to_string(),
+            lines: vec!["ab".to_string()],
+            keys: "x".to_string(),
+            setup: String::new(),
+            selections: vec![SelectionSpec {
+                anchor: PosSpec { line: 0, col: 0 },
+                head: PosSpec { line: 0, col: 0 },
+            }],
+            expect: Expect {
+                lines: vec!["b".to_string()],
+                selections: vec![SelectionSpec {
+                    anchor: PosSpec { line: 0, col: 0 },
+                    head: PosSpec { line: 0, col: 0 },
+                }],
+                mode: "normal".to_string(),
+                regs: None,
+                effects: None,
+            },
+        }
+    }
+
+    fn failing_fixture() -> Fixture {
+        // Same as `passing_fixture` but `expect.lines` names a result `x`
+        // never produces, so `run_fixture` always returns `Err`.
+        let mut fixture = passing_fixture();
+        fixture.label = "gate:deliberately wrong expectation".to_string();
+        fixture.expect.lines = vec!["not what x produces".to_string()];
+        fixture
+    }
+
+    #[test]
+    fn a_correct_fixture_runs_clean() {
+        assert_eq!(run_fixture(&passing_fixture()), Ok(()));
+    }
+
+    #[test]
+    fn a_wrong_expectation_fails() {
+        assert!(run_fixture(&failing_fixture()).is_err());
+    }
+
+    #[test]
+    fn removing_a_case_from_expected_unsupported_keeps_it_green_when_it_passes() {
+        // A future story deleting an area from `EXPECTED_UNSUPPORTED_AREAS`
+        // unskips every case in it; one that already matches `VimEngine`'s
+        // behaviour, and isn't listed in `KNOWN_DEVIATIONS`, must classify
+        // as a plain pass and never fail the suite.
+        let result = run_fixture(&passing_fixture());
+        assert_eq!(classify(result, false), Outcome::Pass);
+    }
+
+    #[test]
+    fn adding_a_passing_case_to_known_deviations_turns_the_suite_red() {
+        // The other half of the bidirectional gate: a case `expect`s a
+        // deviation, but actually passes, must come back as the "list is
+        // stale" outcome, not get silently treated as expected — exactly
+        // what `vim_corpus_conformance` turns into a failed `assert!`.
+        let result = run_fixture(&passing_fixture());
+        assert_eq!(classify(result, true), Outcome::StaleDeviation);
+    }
+
+    #[test]
+    fn a_listed_deviation_that_still_fails_does_not_fail_the_suite() {
+        let result = run_fixture(&failing_fixture());
+        assert_eq!(classify(result, true), Outcome::ExpectedDeviation);
+    }
+
+    #[test]
+    fn an_unlisted_failure_is_a_regression() {
+        let result = run_fixture(&failing_fixture());
+        assert!(matches!(classify(result, false), Outcome::Regression(_)));
+    }
+}
