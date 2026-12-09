@@ -306,7 +306,10 @@ impl Icon {
     /// `"trash"`, `"edit"`, `"save"`, `"git-commit"`, `"git-branch"`,
     /// `"source-control"`, `"terminal"`, `"package"`, `"extensions"`,
     /// `"account"`, `"bug"`, `"debug-alt"`, `"circle-filled"`,
-    /// `"warning"`, `"error"`, `"info"`, `"pass-filled"`.
+    /// `"warning"`, `"error"`, `"info"`, `"pass-filled"`, `"bold"`,
+    /// `"italic"`, `"filter"`, `"link"`, `"link-external"`, `"clippy"`,
+    /// `"paintcan"`, `"arrow-up"`, `"arrow-down"`, `"percentage"`,
+    /// `"table"`, `"graph"`, `"graph-line"`, `"pie-chart"`.
     ///
     /// `glyph` resolves to the exact PUA codepoint the bundled codicon
     /// font (`codicon.rs`'s `FONT_BYTES`) maps that name to. No backend
