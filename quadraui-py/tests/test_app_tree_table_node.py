@@ -2,6 +2,9 @@
 `TreeTableController` contract widget's lazy-children, selection, toggle
 and sort events reach the matching `on_*` callback from the real event a
 user's gesture produces, with no raw `tree_table_controller` dict.
+Multi-select, striping, a row window and the context-menu/column-resize
+callbacks mirror `Table`'s own coverage of the same `DataTable`-shaped
+behaviour.
 
 Run against a built wheel/extension, e.g.:
 
@@ -43,6 +46,8 @@ def test_every_field_reaches_the_descriptor():
     ui = _ui(
         nodes,
         selected_id="dir",
+        selected_ids=["dir"],
+        selection_mode="Multi",
         expanded=["dir"],
         folders_first=True,
         vim_keys=False,
@@ -51,9 +56,13 @@ def test_every_field_reaches_the_descriptor():
         bordered=True,
         show_scrollbar=False,
         sort_override=True,
+        striped=True,
+        window={"start": 0, "total": 1},
     )
     payload = _payload(ui)
     assert payload["selected_id"] == "dir"
+    assert payload["selected_ids"] == ["dir"]
+    assert payload["selection_mode"] == "Multi"
     assert payload["expanded"] == ["dir"]
     assert payload["folders_first"] is True
     assert payload["vim_keys"] is False
@@ -62,6 +71,8 @@ def test_every_field_reaches_the_descriptor():
     assert payload["bordered"] is True
     assert payload["show_scrollbar"] is False
     assert payload["sort_override"] is True
+    assert payload["striped"] is True
+    assert payload["items_window"] == {"start": 0, "total": 1}
     assert payload["nodes"] == nodes
 
 
@@ -238,3 +249,96 @@ def test_testing_harness_row_api_dispatches_select_activate_and_toggle():
     assert selected == ["leaf", "leaf"]
     assert activated == ["leaf"]
     assert toggled == [("dir", True)]
+
+
+def test_striped_rows_alternate_their_background():
+    nodes = [_node("a", "alpha"), _node("b", "beta"), _node("c", "cleo")]
+
+    def bg(ui, text):
+        (x, y), *_ = ui.locate_all(text)
+        return ui.qui.cell_colors(int(x), int(y))[1]
+
+    striped = _ui(nodes, striped=True)
+    assert bg(striped, "alpha") == bg(striped, "cleo")
+    assert bg(striped, "alpha") != bg(striped, "beta")
+
+    plain = _ui(nodes, striped=False)
+    assert bg(plain, "alpha") == bg(plain, "beta")
+
+
+def test_right_click_fires_on_context_menu():
+    seen = []
+    nodes = [_node("a", "alpha"), _node("b", "beta")]
+    ui = _ui(nodes, on_context_menu=lambda node_id, position: seen.append((node_id, position)))
+    x, y = ui.locate_all("beta")[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
+    ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
+    assert [node_id for node_id, _ in seen] == ["b"]
+    assert set(seen[0][1]) >= {"x", "y"}
+
+
+def test_column_resized_fires_on_column_resized():
+    seen = []
+    nodes = [_node("a", "alpha")]
+    ui = _ui(nodes, on_column_resized=lambda col, width: seen.append((col, width)))
+    ui.dispatch({"TreeTableController": ("tt", {"ColumnResized": {"col": 0, "width": 14.0}})})
+    assert seen == [(0, 14.0)]
+
+
+def test_ctrl_click_after_arrow_keys_grows_the_selection_and_fires_on_selection():
+    picked = []
+    nodes = [_node("a", "alpha"), _node("b", "beta"), _node("c", "cleo"), _node("d", "dave")]
+    ui = _ui(
+        nodes,
+        selection_mode="Multi",
+        has_focus=True,
+        on_selection=lambda ids: picked.append(ids),
+    )
+    ui.click_text("alpha")
+    ui.press("Down")
+    ui.press("Down")
+    x, y = ui.locate_all("dave")[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Left", "position": position, "modifiers": {"ctrl": True}}})
+    ui.dispatch({"MouseUp": {"button": "Left", "position": position}})
+    assert picked[-1] == ["c", "d"], picked
+
+
+def test_window_requests_rows_through_on_rows_requested():
+    """A row window narrower than the viewport asks for more, through
+    `on_rows_requested` (`RowsRequested`), once the selection reaches its
+    loaded edge; the app answers by re-rendering a wider slice and an
+    updated `items_window`, and the newly loaded rows paint."""
+    total = 10_000
+    state = {"start": 0, "count": 10}
+    requests = []
+
+    def on_rows_requested(start, count):
+        requests.append((start, count))
+        state["start"] = start
+        state["count"] = count
+
+    def view():
+        start = state["start"]
+        count = state["count"]
+        nodes = [_node(f"n{i}", f"n{i}") for i in range(start, min(total, start + count))]
+        return TreeTable(
+            _COLUMNS,
+            nodes,
+            id="tt",
+            window={"start": start, "total": total},
+            on_rows_requested=on_rows_requested,
+        )
+
+    ui = harness(App(40, 12, view=view))
+    assert _payload(ui)["items_window"] == {"start": 0, "total": total}
+    ui.press("Tab")
+    ui.press("End")
+    ui.step()
+    assert len(requests) == 1, requests
+    start, count = requests[0]
+    assert count > 10, "the widget asks for more than the originally loaded 10 rows"
+    payload = _payload(ui)
+    assert payload["items_window"] == {"start": start, "total": total}
+    assert len(payload["nodes"]) == count

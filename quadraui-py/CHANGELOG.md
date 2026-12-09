@@ -9,6 +9,9 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `quadraui.app.TreeTable` takes `selected_ids`, `selection_mode`, `striped` and `window` (an `ItemsWindow`), plus `on_selection(ids)` (`SelectionSet`), `on_context_menu(id, position)` (`ContextMenuRequested`), `on_column_resized(col, width)` (`ColumnResized`) and `on_rows_requested(start, count)` (`RowsRequested`) callbacks -- the same `DataTable`-shaped fields and callbacks `quadraui.app.Table` already exposes (#3291).
 
 ## [0.16.0] - 2026-12-08
 ## [0.15.1] - 2026-12-05
