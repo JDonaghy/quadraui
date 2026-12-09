@@ -455,6 +455,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ActivityItem`](#wire-activityitem)
 - [`AlignValue`](#wire-alignvalue)
 - [`Anchor`](#wire-anchor)
+- [`AnnotationRun`](#wire-annotationrun)
 - [`AppMenu`](#wire-appmenu)
 - [`AppMenuEvent`](#wire-appmenuevent)
 - [`AppMenuView`](#wire-appmenuview)
@@ -1154,6 +1155,16 @@ Common shape for every overlay primitive that positions a box relative to an anc
 | `margin` | `number` | yes | Gap between `rect` and the overlay along the placement axis. |
 | `preferred` | `Side` | yes | Side of `rect` the overlay prefers to open on. |
 | `rect` | `Rect` | yes | Bounds of the element the overlay is positioned against, in ABSOLUTE (target-surface) coordinates. |
+
+<a id="wire-annotationrun"></a>
+#### `AnnotationRun`
+
+One independently-coloured run of an `EditorLine`'s inline annotation (virtual text, each chunk carrying its own `hl_group` upstream). `fg` falls back to `theme.annotation_fg` when `None`, matching the single-string `EditorLine::annotation` shape this supersedes.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `fg` | `Color \| null` | no |  |
+| `text` | `string` | yes |  |
 
 <a id="wire-appmenu"></a>
 #### `AppMenu`
@@ -2213,6 +2224,7 @@ One visible line in an `Editor` viewport, ready for the rasteriser.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `annotation` | `string \| null` | no | Inline annotation (virtual text — git blame, plugin output, etc.) shown after line content in `annotation_fg`. |
+| `annotation_runs` | `AnnotationRun[]` | no | Independently-coloured inline annotation runs — virtual text whose chunks each carry their own colour (e.g. |
 | `colorcolumns` | `number[]` | no | Column positions where the colorcolumn background should be painted. |
 | `diagnostics` | `DiagnosticMark[]` | no | LSP diagnostic spans on this line (may be empty). |
 | `diff_status` | `DiffLine \| null` | no | Two-way diff status. |
