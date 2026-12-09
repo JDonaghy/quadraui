@@ -25,6 +25,26 @@
 //! below are reachable through [`crate::Icon::codicon`]; extend
 //! [`NAMES`] (with a matching `cmap` entry, checked by this module's
 //! tests) to add more.
+//!
+//! Office-ribbon vocabulary audited against upstream codicon 0.0.46's own
+//! `name -> codepoint` mapping (not just this crate's existing subset):
+//! `"bold"`, `"italic"`, `"filter"`, `"link"` and `"link-external"`
+//! (hyperlink/chain-link) are direct hits, added below under their exact
+//! upstream names. `"clippy"` (the copy-to-clipboard icon), `"paintcan"`,
+//! `"arrow-up"`/`"arrow-down"`, `"table"`, `"graph"`, `"graph-line"` and
+//! `"pie-chart"` are the closest upstream icons to, respectively,
+//! clipboard/paste, format-painter (a paint brush), sort-ascending/
+//! sort-descending, pivot-table, and chart — none of those five concepts
+//! has its own dedicated upstream codicon, so an app reaching for one
+//! composes it from the nearest literal icon above rather than finding a
+//! same-named entry here. Confirmed to have **no** codicon coverage at
+//! all (not added under any name): underline, a dedicated paste icon, a
+//! dedicated chain-link icon distinct from `"link"`, cell-border presets
+//! (all-sides, outside, individual edges), and number-format glyphs other
+//! than `"percentage"` (also added below) — e.g. currency or
+//! decimal-places icons. An app needing one of those draws it from
+//! outside this crate's bundled font (its own glyph, or a user-supplied
+//! Nerd Font covering a donor set codicon doesn't).
 
 pub(crate) const NAMES: &[(&str, char)] = &[
     ("folder", '\u{ea83}'),
@@ -85,6 +105,28 @@ pub(crate) const NAMES: &[(&str, char)] = &[
     ("layout", '\u{ebeb}'),
     ("layers", '\u{ebd2}'),
     ("database", '\u{eace}'),
+    ("bold", '\u{eaa3}'),
+    ("italic", '\u{eb0d}'),
+    ("filter", '\u{eaf1}'),
+    ("link", '\u{eb15}'),
+    ("link-external", '\u{eb14}'),
+    // Upstream's copy-to-clipboard icon — the closest available to a
+    // dedicated clipboard/paste glyph (codicon has no `"paste"` icon).
+    ("clippy", '\u{eac0}'),
+    // A paint can — the closest available to a format-painter/paint-brush
+    // glyph (codicon has no dedicated brush icon).
+    ("paintcan", '\u{eb2a}'),
+    // Generic directional arrows — the closest available to dedicated
+    // sort-ascending/sort-descending glyphs (codicon has neither).
+    ("arrow-up", '\u{eaa1}'),
+    ("arrow-down", '\u{ea9a}'),
+    ("percentage", '\u{ec33}'),
+    // A generic table icon — the closest available to a pivot-table glyph
+    // (codicon has no dedicated pivot-table icon).
+    ("table", '\u{ebb7}'),
+    ("graph", '\u{eb03}'),
+    ("graph-line", '\u{ebe2}'),
+    ("pie-chart", '\u{ebe4}'),
 ];
 
 /// Resolve a codicon.css name (e.g. `"folder"`) to its codepoint in the
