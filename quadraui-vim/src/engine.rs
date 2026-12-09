@@ -228,7 +228,12 @@ impl VimEngine {
         if let Key::Char(c) = key {
             if c.is_ascii_digit() && (c != '0' || self.pending_count.is_some()) {
                 let digit = (c as u8 - b'0') as usize;
-                self.pending_count = Some(self.pending_count.unwrap_or(0) * 10 + digit);
+                let count = self
+                    .pending_count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit);
+                self.pending_count = Some(count);
                 return Vec::new();
             }
         }
@@ -364,12 +369,15 @@ impl VimEngine {
         self.set_primary_cursor(pos);
     }
 
+    /// Applies vim's `<Esc>` cursor policy when leaving Insert mode: the
+    /// cursor steps one column left (`:h i_<Esc>`), unless it is already at
+    /// column 0, and is then clamped to the line's last column — Normal
+    /// mode never leaves the cursor past the end of the line.
     fn clamp_cursor_to_normal<B: TextBuffer>(&mut self, buf: &B) {
         let pos = self.primary_pos();
         let max_col = buf.line_len(pos.line).saturating_sub(1);
-        if pos.col > max_col {
-            self.set_primary_cursor(Pos::new(pos.line, max_col));
-        }
+        let col = pos.col.saturating_sub(1).min(max_col);
+        self.set_primary_cursor(Pos::new(pos.line, col));
     }
 }
 
@@ -380,8 +388,11 @@ fn shift_pos_for_edit(pos: Pos, range: Range, new_len: usize) -> Pos {
     if pos <= range.start {
         return pos;
     }
-    if pos <= range.end {
-        // Inside the removed span: collapses to where the edit started.
+    if pos < range.end {
+        // Strictly inside the removed span: collapses to where the edit
+        // started. `range` is end-exclusive, so a position exactly at
+        // `range.end` sits on the first character after the replaced span
+        // and falls through to the shift below instead.
         return range.start;
     }
     if pos.line == range.end.line {
@@ -525,6 +536,41 @@ mod tests {
         let range = Range::new(Pos::new(0, 1), Pos::new(0, 5));
         engine.notify_edit(range, 0);
         assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn notify_edit_shifts_a_cursor_exactly_at_range_end() {
+        let mut engine = VimEngine::new();
+        // Cursor sits on the first character after the replaced span,
+        // `range.end` being exclusive — it must move with that character,
+        // not collapse into the replaced text.
+        engine.set_primary_cursor(Pos::new(0, 5));
+
+        // Host replaced columns 2..5 (3 chars) on line 0 with 2 chars.
+        let range = Range::new(Pos::new(0, 2), Pos::new(0, 5));
+        engine.notify_edit(range, 2);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 4));
+    }
+
+    #[test]
+    fn esc_steps_cursor_left_mid_line() {
+        // `i` at (0, 0) on "abc", then typing `x` inserts it before the
+        // existing text ("xabc"), leaving the cursor on col 1. `<Esc>`
+        // should step it back onto the 'x' at col 0 — not clamp-only
+        // behaviour, which would leave it on col 1 ('a') since col 1 is
+        // already within the line.
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('i'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "xabc");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
     }
 
     #[test]
