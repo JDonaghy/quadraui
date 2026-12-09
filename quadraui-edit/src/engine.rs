@@ -91,9 +91,12 @@ impl EditEngine {
     /// Every motion below moves `head`; with `Shift` held it extends the
     /// selection (`anchor` stays put), otherwise it collapses to a cursor
     /// at the new position — the VS Code convention this keymap mirrors.
-    /// `Ctrl+L` and `Ctrl+A` set a whole-span selection directly rather
-    /// than moving `head` from where it was, so `mods.shift` plays no part
-    /// in those two.
+    /// Plain `Left`/`Right` (no `Ctrl`) are the one exception: on a
+    /// non-empty selection they collapse to the selection's start/end
+    /// without moving, rather than moving `head` first — also VS Code's
+    /// convention. `Ctrl+L` and `Ctrl+A` set a whole-span selection
+    /// directly rather than moving `head` from where it was, so
+    /// `mods.shift` plays no part in those two.
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -114,10 +117,10 @@ impl EditEngine {
             Key::Named(NamedKey::Home) if mods.ctrl => move_or_extend(sel, shift, |_| doc_start()),
             Key::Named(NamedKey::End) if mods.ctrl => move_or_extend(sel, shift, |_| doc_end(buf)),
             Key::Named(NamedKey::Left) => {
-                move_or_extend(sel, shift, |pos| move_char_left(buf, pos))
+                move_or_collapse(sel, shift, Edge::Start, |pos| move_char_left(buf, pos))
             }
             Key::Named(NamedKey::Right) => {
-                move_or_extend(sel, shift, |pos| move_char_right(buf, pos))
+                move_or_collapse(sel, shift, Edge::End, |pos| move_char_right(buf, pos))
             }
             Key::Named(NamedKey::Up) => move_or_extend(sel, shift, |pos| move_line_up(buf, pos)),
             Key::Named(NamedKey::Down) => {
@@ -131,10 +134,10 @@ impl EditEngine {
             Key::Named(NamedKey::PageDown) => {
                 move_or_extend(sel, shift, |pos| page_down(buf, ctx, pos))
             }
-            Key::Char('l') | Key::Char('L') if mods.ctrl => {
+            Key::Char('l') | Key::Char('L') if mods.ctrl && !mods.shift && !mods.alt => {
                 sel.map(|s| select_line(buf, s));
             }
-            Key::Char('a') | Key::Char('A') if mods.ctrl => {
+            Key::Char('a') | Key::Char('A') if mods.ctrl && !mods.shift && !mods.alt => {
                 *sel = Selections::single(Selection::new(doc_start(), doc_end(buf)));
             }
             _ => {}
@@ -153,6 +156,39 @@ fn move_or_extend(sel: &mut Selections, shift: bool, motion: impl Fn(Pos) -> Pos
             Selection::new(s.anchor, head)
         } else {
             Selection::cursor(head)
+        }
+    });
+}
+
+/// Which end of a non-empty selection a plain, unmodified horizontal arrow
+/// collapses to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Start,
+    End,
+}
+
+/// `Left`/`Right` with no `Ctrl` held: with `Shift` held, extends the
+/// selection by applying `motion` to `head`, same as [`move_or_extend`]. Held
+/// alone on a non-empty selection, collapses to that selection's `edge`
+/// (start for `Left`, end for `Right`) without moving — the transition an
+/// arrow key without `Shift` makes in VS Code, which dismisses the selection
+/// onto the near edge the key points at rather than stepping past it. On an
+/// already-collapsed cursor, falls back to applying `motion` to `head` like
+/// any other unmodified motion.
+fn move_or_collapse(sel: &mut Selections, shift: bool, edge: Edge, motion: impl Fn(Pos) -> Pos) {
+    sel.map(|s| {
+        if shift {
+            let head = motion(s.head);
+            Selection::new(s.anchor, head)
+        } else if s.is_cursor() {
+            Selection::cursor(motion(s.head))
+        } else {
+            let range = s.range();
+            Selection::cursor(match edge {
+                Edge::Start => range.start,
+                Edge::End => range.end,
+            })
         }
     });
 }
@@ -960,10 +996,10 @@ mod tests {
             &Selection::new(Pos::new(0, 1), Pos::new(0, 3))
         );
 
-        // The next motion without Shift collapses to a cursor at the new
-        // head, discarding the anchor the extension built up — the same
-        // "moving off a selection" transition an arrow key without Shift
-        // makes in VS Code.
+        // The next motion without Shift collapses to a cursor at the
+        // selection's end without moving further — the same "dismiss the
+        // selection onto the edge the key points at" transition an arrow
+        // key without Shift makes in VS Code.
         engine.handle_key(
             Key::Named(NamedKey::Right),
             Modifiers::default(),
@@ -971,7 +1007,46 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 4)));
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 3)));
+    }
+
+    #[test]
+    fn a_plain_left_after_extending_collapses_to_the_selection_start() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 3));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Left),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        engine.handle_key(
+            Key::Named(NamedKey::Left),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 3), Pos::new(0, 1))
+        );
+        assert!(sel.primary().is_reversed());
+
+        // The next motion without Shift collapses to a cursor at the
+        // (reversed) selection's start without moving further.
+        engine.handle_key(
+            Key::Named(NamedKey::Left),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 1)));
     }
 
     #[test]
