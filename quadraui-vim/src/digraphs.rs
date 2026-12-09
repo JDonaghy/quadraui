@@ -7,11 +7,12 @@
 //! `nvim --headless -u NONE -i NONE` via `vim.fn.digraph_getlist(1)`, which
 //! returns the same `(mnemonic, result)` pairs `:digraphs` lists. It is data,
 //! not logic; `:h digraph-table` documents ~1400 entries, so this table can
-//! grow over time without touching the dispatch code in `engine/keys.rs`.
+//! grow over time without touching any dispatch logic.
 //!
 //! Section comments mark the boundaries Neovim's own `header_table` uses for
 //! the `:digraphs!` (bang) grouped/headered listing — kept here for
-//! readability even though vimcode's `:digraphs` doesn't render the headers.
+//! readability even though this crate's `:digraphs` doesn't render the
+//! headers.
 //!
 //! Lookup order for a typed pair `(c1, c2)` is: exact match, then the pair
 //! reversed — Vim accepts digraphs typed in either order for the ones where
@@ -1689,7 +1690,8 @@ AK ^F   6    BL ^G   7    BS ^H   8    HT ^I   9    LF ^@  10    VT ^K  11";
 
     #[test]
     fn ex_digraphs_lists_builtin_before_custom() {
-        // Neovim's `listdigraphs` always lists the builtin table before
+        // Neovim's `listdigraphs` always lists the builtin table before any
+        // user-defined digraphs, regardless of insertion order.
         let custom = [('z', 'z', '★')];
         let out = format_digraph_table(BUILTIN_DIGRAPHS.iter().copied().chain(custom));
         let nu_pos = out.find("NU ^@").expect("builtin entry present");
