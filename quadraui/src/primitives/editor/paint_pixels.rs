@@ -30,7 +30,7 @@
 use super::layout::line_runs;
 use super::EditorPaintOptions;
 use super::{CursorShape, DiagnosticSeverity, DiffLine, Editor, EditorLayout, EditorLine};
-use super::{EditorSelection, GitLineStatus, SelectionKind};
+use super::{EditorSelection, GitLineStatus, SelectionKind, ANNOTATION_GAP_COLS};
 use crate::paint_surface::{PaintSurface, PathVerb, TextRunStyle};
 use crate::primitives::scrollbar::{native_surface_paint as scrollbar_paint, Scrollbar};
 use crate::text_util::{char_to_byte_idx, next_char_boundary};
@@ -419,7 +419,8 @@ fn paint_line_text(ctx: &Ctx, s: &mut dyn PaintSurface, rl: &EditorLine, y: f32)
             ghost_w = Some(s.surface_measure_text(ghost).0);
         }
     }
-    if let Some(ann) = &rl.annotation {
+    let ann_runs = rl.resolved_annotation_runs();
+    if !ann_runs.is_empty() {
         let text_end = match ghost_w {
             Some(w) => ctx.text_x + w,
             // `text` may carry a trailing `\n` (`EditorLine::raw_text`'s
@@ -435,8 +436,15 @@ fn paint_line_text(ctx: &Ctx, s: &mut dyn PaintSurface, rl: &EditorLine, y: f32)
                 ctx.x_at(s, text, &runs, visible_len)
             }
         };
-        let ann_x = text_end + ctx.cw * 2.0;
-        draw_plain(s, ann_x, text_y, ann, theme.annotation_fg);
+        // One run per chunk, each in its own colour — `theme.annotation_fg`
+        // when a run carries none — laid out left to right after a
+        // one-cell gap from the line's own content.
+        let mut ann_x = text_end + ctx.cw * f32::from(ANNOTATION_GAP_COLS);
+        for run in ann_runs.iter() {
+            let fg = run.fg.unwrap_or(theme.annotation_fg);
+            draw_plain(s, ann_x, text_y, &run.text, fg);
+            ann_x += s.surface_measure_text(&run.text).0;
+        }
     }
 }
 
@@ -758,6 +766,7 @@ mod gtk_pixel_tests {
             is_wrap_continuation: false,
             segment_col_offset: 0,
             annotation: None,
+            annotation_runs: Vec::new(),
             ghost_suffix: None,
             is_ghost_continuation: false,
             indent_guides: Vec::new(),
@@ -1674,11 +1683,10 @@ mod gtk_pixel_tests {
     }
 
     /// `EditorLine::raw_text` may carry a trailing `\n`. The annotation
-    /// must still start `2 * char_width` right of the line's own text,
-    /// not collapse onto column 0 as it did when the painter measured
-    /// `index_to_pos` one byte past that `\n` — a paragraph-aware shaper
-    /// resolves that index to the next (empty) line, not the end of
-    /// this one.
+    /// must still start one `char_width` right of the line's own text,
+    /// not collapse onto column 0 — a paragraph-aware shaper would
+    /// otherwise resolve `index_to_pos` one byte past that `\n` to the
+    /// next (empty) line, not the end of this one.
     #[test]
     fn annotation_starts_after_line_text_with_a_trailing_newline() {
         let theme = Theme::default();
@@ -1694,9 +1702,9 @@ mod gtk_pixel_tests {
         let row_y = SCROLL_TEST_LINE_H as i32 / 2;
         let text_end_x = annotation_test_text_width(visible).round() as i32;
         let gap_end_x =
-            (annotation_test_text_width(visible) + 2.0 * SCROLL_TEST_CHAR_W).round() as i32;
+            (annotation_test_text_width(visible) + 1.0 * SCROLL_TEST_CHAR_W).round() as i32;
 
-        // The reserved `2 * char_width` gap between the line's text and
+        // The reserved one-`char_width` gap between the line's text and
         // its annotation must stay background.
         let ink_in_gap = first_ink_x(
             &data,
@@ -1753,7 +1761,7 @@ mod gtk_pixel_tests {
         // kerning context as the production call.
         let scroll_px = scroll_left as f64 * SCROLL_TEST_CHAR_W;
         let text_end_x = (annotation_test_text_width(visible) - scroll_px).round() as i32;
-        let gap_end_x = (annotation_test_text_width(visible) - scroll_px + 2.0 * SCROLL_TEST_CHAR_W)
+        let gap_end_x = (annotation_test_text_width(visible) - scroll_px + 1.0 * SCROLL_TEST_CHAR_W)
             .round() as i32;
 
         let ink_in_gap = first_ink_x(
@@ -1803,7 +1811,7 @@ mod gtk_pixel_tests {
         let row_y = SCROLL_TEST_LINE_H as i32 / 2;
         let text_end_x = annotation_test_text_width(text).round() as i32;
         let gap_end_x =
-            (annotation_test_text_width(text) + 2.0 * SCROLL_TEST_CHAR_W).round() as i32;
+            (annotation_test_text_width(text) + 1.0 * SCROLL_TEST_CHAR_W).round() as i32;
 
         let ink_in_gap = first_ink_x(
             &data,
@@ -1829,6 +1837,87 @@ mod gtk_pixel_tests {
         assert!(
             ann_ink.is_some(),
             "the annotation should paint on or after its reserved gap on a wrap-continuation row"
+        );
+    }
+
+    /// The x of the first pixel at row `y` scanning `x_start..x_end`
+    /// within `TOL` of `target` — this test's counterpart to
+    /// `first_ink_x`'s "differs from background" scan, but matching a
+    /// specific colour instead.
+    fn first_pixel_close_to(
+        data: &[u8],
+        stride: i32,
+        x_start: i32,
+        x_end: i32,
+        y: i32,
+        target: Color,
+    ) -> Option<i32> {
+        const TOL: i32 = 24;
+        (x_start..x_end).find(|&x| {
+            let (r, g, b) = scroll_test_pixel(data, stride as usize, x, y);
+            (r as i32 - target.r as i32).abs() <= TOL
+                && (g as i32 - target.g as i32).abs() <= TOL
+                && (b as i32 - target.b as i32).abs() <= TOL
+        })
+    }
+
+    /// Each `AnnotationRun` paints in its own colour: a run with
+    /// `fg: None` falls back to `theme.annotation_fg`; a run with
+    /// `fg: Some(c)` paints in `c` — two runs on the same line must not
+    /// share one colour, which `EditorLine::annotation`'s single string
+    /// could never express.
+    #[test]
+    fn annotation_runs_paint_each_in_its_own_colour() {
+        use super::super::AnnotationRun;
+        let theme = Theme::default();
+        let mut editor = scroll_test_editor(1, 40, 1);
+        let text = "let x = 1;\n";
+        let visible = text.trim_end_matches(['\n', '\r']);
+        let run_color = Color::rgb(10, 220, 10);
+        let mut line = text_line(0, text);
+        line.annotation_runs = vec![
+            AnnotationRun {
+                text: "blame ".into(),
+                fg: None,
+            },
+            AnnotationRun {
+                text: "note".into(),
+                fg: Some(run_color),
+            },
+        ];
+        editor.lines = vec![line];
+        editor.gutter_char_width = 0;
+
+        let (data, stride) = scroll_test_paint(&editor, &theme);
+        let row_y = SCROLL_TEST_LINE_H as i32 / 2;
+        let ann_start_x =
+            (annotation_test_text_width(visible) + 1.0 * SCROLL_TEST_CHAR_W).round() as i32;
+        let run1_end_x = ann_start_x + annotation_test_text_width("blame ").round() as i32;
+
+        let run1_ink = first_pixel_close_to(
+            &data,
+            stride,
+            ann_start_x,
+            run1_end_x,
+            row_y,
+            theme.annotation_fg,
+        );
+        assert!(
+            run1_ink.is_some(),
+            "the first annotation run (no explicit colour) should paint in theme.annotation_fg"
+        );
+        let run1_has_run2_colour = (ann_start_x..run1_end_x)
+            .any(|x| scroll_test_pixel(&data, stride as usize, x, row_y) == rgb(run_color));
+        assert!(
+            !run1_has_run2_colour,
+            "the first run must not pick up the second run's explicit colour"
+        );
+
+        let run2_ink =
+            first_pixel_close_to(&data, stride, run1_end_x, SCROLL_TEST_W, row_y, run_color);
+        assert!(
+            run2_ink.is_some(),
+            "the second annotation run should paint in its own explicit colour"
         );
     }
 }

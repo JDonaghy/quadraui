@@ -36,7 +36,13 @@
 use crate::event::Rect;
 use crate::types::{Color, WidgetId};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// Columns of blank gap painted before the first inline-annotation run,
+/// on every backend. Matches Neovim's one-cell convention for
+/// `virt_text_pos = "eol"` virtual text.
+pub(crate) const ANNOTATION_GAP_COLS: u16 = 1;
 
 mod contract;
 mod layout;
@@ -300,6 +306,21 @@ pub struct EditorStyledSpan {
     pub style: Style,
 }
 
+// ─── AnnotationRun ──────────────────────────────────────────────────────────
+
+/// One independently-coloured run of an [`EditorLine`]'s inline
+/// annotation (virtual text, each chunk carrying its own `hl_group`
+/// upstream). `fg` falls back to `theme.annotation_fg` when `None`,
+/// matching the single-string `EditorLine::annotation` shape this
+/// supersedes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AnnotationRun {
+    pub text: String,
+    #[serde(default)]
+    pub fg: Option<Color>,
+}
+
 // ─── DiagnosticMark ─────────────────────────────────────────────────────────
 
 /// LSP diagnostic span on one line — drives inline underline / squiggle
@@ -388,9 +409,20 @@ pub struct EditorLine {
     #[serde(default)]
     pub segment_col_offset: usize,
     /// Inline annotation (virtual text — git blame, plugin output,
-    /// etc.) shown after line content in `annotation_fg`.
+    /// etc.) shown after line content in `annotation_fg`. Ignored when
+    /// `annotation_runs` is non-empty; kept for callers that paint one
+    /// ambient-coloured string. Read it through
+    /// [`EditorLine::resolved_annotation_runs`], never directly.
     #[serde(default)]
     pub annotation: Option<String>,
+    /// Independently-coloured inline annotation runs — virtual text
+    /// whose chunks each carry their own colour (e.g. one per
+    /// `hl_group`). Each run's `fg` falls back to `theme.annotation_fg`
+    /// when `None`. Takes priority over `annotation` when non-empty;
+    /// both backends paint through
+    /// [`EditorLine::resolved_annotation_runs`].
+    #[serde(default)]
+    pub annotation_runs: Vec<AnnotationRun>,
     /// AI ghost text shown after the cursor on this line (Insert
     /// mode). Rendered in `ghost_text_fg`.
     #[serde(default)]
@@ -408,6 +440,27 @@ pub struct EditorLine {
     /// painted.
     #[serde(default)]
     pub colorcolumns: Vec<usize>,
+}
+
+impl EditorLine {
+    /// Runs to paint for this line's inline annotation: `annotation_runs`
+    /// when non-empty, otherwise `annotation` as a single run with no
+    /// explicit colour — paints in `theme.annotation_fg`, preserving
+    /// every caller that still sets the plain-string field. Both
+    /// backends paint through this, never `annotation`/`annotation_runs`
+    /// directly.
+    pub fn resolved_annotation_runs(&self) -> Cow<'_, [AnnotationRun]> {
+        if !self.annotation_runs.is_empty() {
+            Cow::Borrowed(&self.annotation_runs)
+        } else if let Some(text) = &self.annotation {
+            Cow::Owned(vec![AnnotationRun {
+                text: text.clone(),
+                fg: None,
+            }])
+        } else {
+            Cow::Borrowed(&[])
+        }
+    }
 }
 
 // ─── Editor ─────────────────────────────────────────────────────────────────
@@ -443,6 +496,7 @@ pub struct EditorLine {
 ///     is_wrap_continuation: false,
 ///     segment_col_offset: 0,
 ///     annotation: None,
+///     annotation_runs: vec![],
 ///     ghost_suffix: None,
 ///     is_ghost_continuation: false,
 ///     indent_guides: vec![],
@@ -815,6 +869,7 @@ mod tests {
                 is_wrap_continuation: false,
                 segment_col_offset: 0,
                 annotation: None,
+                annotation_runs: Vec::new(),
                 ghost_suffix: None,
                 is_ghost_continuation: false,
                 indent_guides: vec![],
@@ -1224,6 +1279,7 @@ mod tests {
             is_wrap_continuation: segment_col_offset > 0,
             segment_col_offset,
             annotation: None,
+            annotation_runs: Vec::new(),
             ghost_suffix: None,
             is_ghost_continuation: false,
             indent_guides: Vec::new(),
@@ -1507,6 +1563,7 @@ mod tests {
             is_wrap_continuation: segment_col_offset > 0,
             segment_col_offset,
             annotation: None,
+            annotation_runs: Vec::new(),
             ghost_suffix: None,
             is_ghost_continuation,
             indent_guides: Vec::new(),
