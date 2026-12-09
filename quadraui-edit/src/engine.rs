@@ -2,16 +2,17 @@
 //! `quadraui-text`'s buffer/selection/key/effect seam — the
 //! [`HostContext`] options its grammar reads, and the engine itself.
 //!
-//! The grammar implemented here is deliberately small — char/word/line/
-//! document motions (arrows, `Ctrl+Left`/`Right` word, `Home`/`End` with
-//! smart-Home, `Ctrl+Home`/`End`, `PageUp`/`PageDown`), `Shift+...`
-//! selection extension of each of those motions, and the two whole-span
-//! selection commands (`Ctrl+L` select line, `Ctrl+A` select all) — enough
-//! to prove the key → selection loop end to end plus its extension story.
-//! Editing, clipboard and undo effects are later work on top of this same
-//! loop.
+//! The grammar implemented here covers char/word/line/document motions
+//! (arrows, `Ctrl+Left`/`Right` word, `Home`/`End` with smart-Home,
+//! `Ctrl+Home`/`End`, `PageUp`/`PageDown`), `Shift+...` selection extension
+//! of each of those motions, the two whole-span selection commands
+//! (`Ctrl+L` select line, `Ctrl+A` select all), clipboard copy/cut/paste
+//! (`Ctrl+C`/`Ctrl+X`/`Ctrl+V`), and word-level delete (`Ctrl+Backspace`/
+//! `Ctrl+Delete`). Undo effects are later work on top of this same loop.
 
-use quadraui_text::{Effect, Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer};
+use quadraui_text::{
+    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+};
 
 /// Host options this keymap's grammar reads, named after the VS Code
 /// setting they mirror.
@@ -97,6 +98,16 @@ impl EditEngine {
     /// convention. `Ctrl+L` and `Ctrl+A` set a whole-span selection
     /// directly rather than moving `head` from where it was, so
     /// `mods.shift` plays no part in those two.
+    ///
+    /// `Ctrl+C`/`Ctrl+X` copy/cut every selection (or, for a selection
+    /// collapsed to a cursor, that cursor's whole line) and return an
+    /// [`Effect::ClipboardSet`]; `Ctrl+V` returns [`Effect::ClipboardGet`]
+    /// and expects the host to deliver the clipboard text back out-of-band
+    /// through [`EditEngine::paste`] once it has it, per that effect's own
+    /// contract. `Ctrl+Backspace`/`Ctrl+Delete` delete the word behind/
+    /// ahead of each cursor (or, on a non-empty selection, the selection
+    /// itself), reusing the same word-boundary classification as
+    /// `Ctrl+Left`/`Ctrl+Right`.
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -105,9 +116,24 @@ impl EditEngine {
         sel: &mut Selections,
         ctx: &HostContext,
     ) -> Vec<Effect> {
-        let buf: &B = buf;
         let shift = mods.shift;
+        let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
         match key {
+            Key::Char('c') | Key::Char('C') if plain_ctrl => {
+                return vscode_copy(buf, sel);
+            }
+            Key::Char('x') | Key::Char('X') if plain_ctrl => {
+                return vscode_cut(buf, sel);
+            }
+            Key::Char('v') | Key::Char('V') if plain_ctrl => {
+                return vec![Effect::ClipboardGet];
+            }
+            Key::Named(NamedKey::Delete) if plain_ctrl => {
+                delete_word_forward(buf, ctx, sel);
+            }
+            Key::Named(NamedKey::Backspace) if plain_ctrl => {
+                delete_word_backward(buf, ctx, sel);
+            }
             Key::Named(NamedKey::Left) if mods.ctrl => {
                 move_or_extend(sel, shift, |pos| word_backward(buf, ctx, pos))
             }
@@ -142,6 +168,48 @@ impl EditEngine {
             }
             _ => {}
         }
+        Vec::new()
+    }
+
+    /// Delivers clipboard text back to the engine after `Ctrl+V` requested
+    /// it via [`Effect::ClipboardGet`] — the host's side of that effect's
+    /// "delivered back ... out-of-band" contract, once the host actually
+    /// has the clipboard contents (which may be async). Deletes each
+    /// selection's own text first when it's non-empty, so the paste
+    /// replaces it; a selection already collapsed to a cursor has nothing
+    /// to delete, so `text` is simply inserted there.
+    ///
+    /// `linewise` mirrors [`Effect::ClipboardSet`]'s own flag: a linewise
+    /// paste inserts `text` as whole line(s) above the (possibly now
+    /// collapsed) cursor's line — VS Code's "Paste" with a whole-line copy
+    /// on the clipboard — landing the cursor at the first pasted line's
+    /// start. A charwise paste inserts `text` inline at the cursor and
+    /// advances the cursor past it.
+    pub fn paste<B: TextBuffer>(
+        &mut self,
+        text: &str,
+        linewise: bool,
+        buf: &mut B,
+        sel: &mut Selections,
+    ) -> Vec<Effect> {
+        transform_each_selection_descending(buf, sel, |_buf, s| {
+            let mut edits = Vec::new();
+            let at = if s.is_cursor() {
+                s.head
+            } else {
+                let range = s.range();
+                edits.push(Edit::delete(range));
+                range.start
+            };
+            if linewise {
+                let insert_at = Pos::new(at.line, 0);
+                edits.push(Edit::insert(insert_at, text));
+                (edits, Selection::cursor(insert_at))
+            } else {
+                edits.push(Edit::insert(at, text));
+                (edits, Selection::cursor(end_of_inserted(at, text)))
+            }
+        });
         Vec::new()
     }
 }
@@ -389,6 +457,220 @@ fn word_backward<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
         }
     }
     cur
+}
+
+/// The `[start, end)` range of whole line `line`, including the newline
+/// that follows it so deleting the range doesn't leave an empty line
+/// behind — except on the buffer's last line, which has no following
+/// newline to remove, so that range just spans the line's own content.
+fn whole_line_range<B: TextBuffer>(buf: &B, line: usize) -> Range {
+    if line + 1 < buf.line_count() {
+        Range::new(Pos::new(line, 0), Pos::new(line + 1, 0))
+    } else {
+        Range::new(Pos::new(line, 0), Pos::new(line, buf.line_len(line)))
+    }
+}
+
+/// The buffer's text within `range`, joining the lines it spans with `\n`.
+fn text_in_range<B: TextBuffer>(buf: &B, range: Range) -> String {
+    let Range { start, end } = range;
+    if start.line == end.line {
+        let line = buf.line(start.line).unwrap_or_default();
+        return line
+            .chars()
+            .skip(start.col)
+            .take(end.col - start.col)
+            .collect();
+    }
+    let mut out: String = buf
+        .line(start.line)
+        .unwrap_or_default()
+        .chars()
+        .skip(start.col)
+        .collect();
+    for line in (start.line + 1)..end.line {
+        out.push('\n');
+        out.push_str(&buf.line(line).unwrap_or_default());
+    }
+    out.push('\n');
+    out.extend(buf.line(end.line).unwrap_or_default().chars().take(end.col));
+    out
+}
+
+/// The text `Ctrl+C`/`Ctrl+X` act on for selection `s`: its own text if
+/// non-empty, or the whole line it's collapsed on (with a trailing `\n`,
+/// VS Code's own "copy current line" convention) if it's a cursor —
+/// alongside whether that text is linewise, and the range it came from.
+fn clipboard_source<B: TextBuffer>(buf: &B, s: Selection) -> (String, bool, Range) {
+    if s.is_cursor() {
+        let line = s.head.line;
+        let text = format!("{}\n", buf.line(line).unwrap_or_default());
+        (text, true, whole_line_range(buf, line))
+    } else {
+        let range = s.range();
+        (text_in_range(buf, range), false, range)
+    }
+}
+
+/// `Ctrl+C` — copies every selection's [`clipboard_source`] text into one
+/// [`Effect::ClipboardSet`], joining pieces with `\n` unless every one of
+/// them is a whole-line copy (each of which already carries its own
+/// trailing `\n`, so those simply concatenate). `linewise` is set only when
+/// every selection took the whole-line path — a multi-cursor copy with any
+/// real selection among them is charwise as a whole, matching VS Code.
+/// Reads the buffer only; moves nothing.
+fn vscode_copy<B: TextBuffer>(buf: &B, sel: &Selections) -> Vec<Effect> {
+    let mut linewise = true;
+    let mut pieces = Vec::with_capacity(sel.len());
+    for s in sel.iter() {
+        let (text, is_line, _) = clipboard_source(buf, *s);
+        linewise &= is_line;
+        pieces.push(text);
+    }
+    let text = pieces.join(if linewise { "" } else { "\n" });
+    vec![Effect::ClipboardSet { text, linewise }]
+}
+
+/// `Ctrl+X` — [`vscode_copy`]'s effect, then deletes every selection's
+/// [`clipboard_source`] range, collapsing each to a cursor at its own
+/// range's start.
+fn vscode_cut<B: TextBuffer>(buf: &mut B, sel: &mut Selections) -> Vec<Effect> {
+    let effects = vscode_copy(buf, sel);
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (_, _, range) = clipboard_source(buf, s);
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+    effects
+}
+
+/// Applies `op` to every selection in `sel` — computing, from the host's
+/// still entirely pre-mutation `buf` and that selection's own original
+/// value, the [`Edit`]s to apply and the resulting [`Selection`] — and
+/// carries out those edits in descending order of each selection's own
+/// starting position.
+///
+/// Processing bottom of the buffer up means every edit a selection makes
+/// lands entirely at or after every selection still waiting its turn, so
+/// each of those still finds its own original position untouched when its
+/// own turn comes. The one thing descending order doesn't protect is a
+/// result already settled by an *earlier* (so higher-positioned) turn: a
+/// later edit can still land before it. [`shift_after_edit`] re-maps every
+/// already-settled result across each such edit as it happens, so by the
+/// time every selection has had its turn, every result — not just the one
+/// from its own edits — reflects every edit made after it was settled.
+/// Writes every result back by its original index, so `sel`'s own order
+/// and primary index are unchanged.
+fn transform_each_selection_descending<B: TextBuffer>(
+    buf: &mut B,
+    sel: &mut Selections,
+    mut op: impl FnMut(&B, Selection) -> (Vec<Edit>, Selection),
+) {
+    let original = sel.as_slice().to_vec();
+    let mut order: Vec<usize> = (0..original.len()).collect();
+    order.sort_by(|&a, &b| original[b].range().start.cmp(&original[a].range().start));
+
+    let mut results: Vec<Option<Selection>> = vec![None; original.len()];
+    for idx in order {
+        let (edits, new_sel) = op(buf, original[idx]);
+        for edit in edits {
+            for settled in results.iter_mut().flatten() {
+                *settled = Selection::new(
+                    shift_after_edit(settled.anchor, &edit),
+                    shift_after_edit(settled.head, &edit),
+                );
+            }
+            let _ = buf.apply(edit);
+        }
+        results[idx] = Some(new_sel);
+    }
+
+    let mut next = 0;
+    sel.map(|_| {
+        let result = results[next].take().expect("every selection was processed");
+        next += 1;
+        result
+    });
+}
+
+/// Where `pos` lands once `edit` is applied to the buffer it names a
+/// position in: unchanged if `pos` is before `edit`'s own span; collapsed
+/// to a [`Edit::Delete`]'s own `range.start` if `pos` fell inside the
+/// deleted span; shifted by however many lines/columns `edit` added or
+/// removed otherwise. `Edit` is `#[non_exhaustive]`; a future variant
+/// leaves `pos` untouched rather than failing to compile.
+fn shift_after_edit(pos: Pos, edit: &Edit) -> Pos {
+    match edit {
+        Edit::Insert { pos: at, text } => {
+            if pos < *at {
+                return pos;
+            }
+            let mut lines = text.split('\n');
+            let first_len = lines.next().map_or(0, |l| l.chars().count());
+            let rest: Vec<&str> = lines.collect();
+            if pos.line != at.line {
+                return Pos::new(pos.line + rest.len(), pos.col);
+            }
+            match rest.last() {
+                None => Pos::new(pos.line, pos.col + first_len),
+                Some(last) => Pos::new(
+                    pos.line + rest.len(),
+                    last.chars().count() + (pos.col - at.col),
+                ),
+            }
+        }
+        Edit::Delete { range } => {
+            let Range { start, end } = *range;
+            if pos <= start {
+                pos
+            } else if pos < end {
+                start
+            } else if pos.line == end.line {
+                Pos::new(
+                    pos.line - (end.line - start.line),
+                    start.col + (pos.col - end.col),
+                )
+            } else {
+                Pos::new(pos.line - (end.line - start.line), pos.col)
+            }
+        }
+        _ => pos,
+    }
+}
+
+/// `Ctrl+Delete` — deletes the selection if non-empty, or from the cursor
+/// to [`word_forward`]'s landing position otherwise, reusing the same
+/// word-boundary classification `Ctrl+Right` uses rather than a separate
+/// word-delete grammar.
+fn delete_word_forward<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = if s.is_cursor() {
+            Range::new(s.head, word_forward(buf, ctx, s.head))
+        } else {
+            s.range()
+        };
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+/// `Ctrl+Backspace` — deletes the selection if non-empty, or from
+/// [`word_backward`]'s landing position to the cursor otherwise, reusing
+/// the same word-boundary classification `Ctrl+Left` uses.
+fn delete_word_backward<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = if s.is_cursor() {
+            Range::new(word_backward(buf, ctx, s.head), s.head)
+        } else {
+            s.range()
+        };
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+/// The cursor position after inserting `text` at `pos` — the same
+/// "advance past what was just pasted" landing [`shift_after_edit`] gives
+/// any other position behind `pos` for the same insert.
+fn end_of_inserted(pos: Pos, text: &str) -> Pos {
+    shift_after_edit(pos, &Edit::insert(pos, text))
 }
 
 #[cfg(test)]
@@ -1165,5 +1447,271 @@ mod tests {
             sel.primary(),
             &Selection::new(Pos::new(0, 0), Pos::new(2, 3))
         );
+    }
+
+    #[test]
+    fn ctrl_c_with_no_selection_copies_the_whole_line_linewise() {
+        let mut buf = VecBuffer::from_text("foo\nbar\nbaz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 2));
+
+        let effects = engine.handle_key(Key::Char('c'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "bar\n".to_string(),
+                linewise: true,
+            }]
+        );
+        // Copying never moves the cursor or touches the buffer.
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 2)));
+        assert_eq!(buf.text(), "foo\nbar\nbaz");
+    }
+
+    #[test]
+    fn ctrl_c_with_a_selection_copies_just_that_text_charwise() {
+        let mut buf = VecBuffer::from_text("foobar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 3), Pos::new(0, 6)));
+
+        let effects = engine.handle_key(Key::Char('C'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "bar".to_string(),
+                linewise: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn ctrl_x_with_no_selection_cuts_the_whole_line_and_its_newline() {
+        let mut buf = VecBuffer::from_text("foo\nbar\nbaz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 2));
+
+        let effects = engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "bar\n".to_string(),
+                linewise: true,
+            }]
+        );
+        assert_eq!(buf.text(), "foo\nbaz");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 0)));
+    }
+
+    #[test]
+    fn ctrl_x_on_the_last_line_only_empties_it() {
+        // No further line's newline to remove, so cutting the last line
+        // leaves it present but empty rather than merging upward.
+        let mut buf = VecBuffer::from_text("foo\nbar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 1));
+
+        engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "foo\n");
+        assert_eq!(buf.line_count(), 2);
+    }
+
+    #[test]
+    fn ctrl_x_with_a_selection_cuts_just_that_text() {
+        let mut buf = VecBuffer::from_text("foobar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 3), Pos::new(0, 6)));
+
+        let effects = engine.handle_key(Key::Char('X'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "bar".to_string(),
+                linewise: false,
+            }]
+        );
+        assert_eq!(buf.text(), "foo");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 3)));
+    }
+
+    #[test]
+    fn ctrl_x_cuts_every_selection_bottom_up_so_earlier_ones_stay_valid() {
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(2, 1)));
+
+        let effects = engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "one\nthree\n".to_string(),
+                linewise: true,
+            }]
+        );
+        assert_eq!(buf.text(), "two\n");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(1, 0)]);
+    }
+
+    #[test]
+    fn ctrl_v_requests_the_clipboard_without_touching_the_buffer() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        let effects = engine.handle_key(Key::Char('v'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(effects, vec![Effect::ClipboardGet]);
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 1)));
+    }
+
+    #[test]
+    fn paste_linewise_inserts_above_the_cursor_line() {
+        let mut buf = VecBuffer::from_text("foo\nbar");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 2));
+
+        let effects = engine.paste("baz\n", true, &mut buf, &mut sel);
+        assert!(effects.is_empty());
+        assert_eq!(buf.text(), "foo\nbaz\nbar");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 0)));
+    }
+
+    #[test]
+    fn paste_charwise_inserts_inline_and_advances_the_cursor() {
+        let mut buf = VecBuffer::from_text("foar");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 2));
+
+        engine.paste("ob", false, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "foobar");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 4)));
+    }
+
+    #[test]
+    fn paste_charwise_with_an_embedded_newline_lands_the_cursor_on_the_new_line() {
+        let mut buf = VecBuffer::from_text("ad");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.paste("b\nc", false, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "ab\ncd");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 1)));
+    }
+
+    #[test]
+    fn paste_replaces_a_non_empty_selection() {
+        let mut buf = VecBuffer::from_text("foobar");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 3), Pos::new(0, 6)));
+
+        engine.paste("baz", false, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "foobaz");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 6)));
+    }
+
+    #[test]
+    fn ctrl_delete_deletes_the_word_ahead_of_the_cursor() {
+        let mut buf = VecBuffer::from_text("foo bar.baz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(
+            Key::Named(NamedKey::Delete),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "bar.baz");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 0)));
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_word_behind_the_cursor() {
+        let mut buf = VecBuffer::from_text("foo bar.baz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 11));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "foo bar.");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 8)));
+    }
+
+    #[test]
+    fn ctrl_delete_and_backspace_replace_a_non_empty_selection_instead_of_a_word() {
+        let mut buf = VecBuffer::from_text("foobar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 1), Pos::new(0, 4)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Delete),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "far");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 1)));
+    }
+
+    #[test]
+    fn ctrl_delete_word_crosses_a_blank_line_like_ctrl_right_does() {
+        let mut buf = VecBuffer::from_text("foo\n\nbar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(
+            Key::Named(NamedKey::Delete),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "bar");
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_word_behind_every_cursor() {
+        // Both cursors delete across a line boundary. The second cursor's
+        // own deletion (on line 2) doesn't move the first's position
+        // (unaffected, it's entirely after it), but the first cursor's own
+        // deletion (merging lines 0 and 1) does shift the already-settled
+        // result from the second — exercising `shift_after_edit` rather
+        // than just the "every edit lands after whatever's left" half of
+        // `transform_each_selection_descending`'s invariant.
+        let mut buf = VecBuffer::from_text("foo\nbar\nbaz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+        sel.push(Selection::cursor(Pos::new(2, 3)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "bar\n");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(1, 0)]);
     }
 }
