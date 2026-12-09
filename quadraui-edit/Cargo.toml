@@ -1,0 +1,14 @@
+[package]
+name = "quadraui-edit"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "VS Code-style editing engine for quadraui's editor layers: EditEngine/HostContext on top of quadraui-text's buffer/selection/key/effect seam"
+# Same policy as quadraui-text/quadraui-editor/quadraui-syntax/quadraui-vim:
+# the editor-layer crates are versioned and published together once that
+# policy exists, so this one stays out of the release pipeline until then.
+publish = false
+
+[dependencies]
+quadraui-text = { path = "../quadraui-text" }

@@ -5,6 +5,7 @@ members = [
     "quadraui-syntax",
     "quadraui-editor",
     "quadraui-vim",
+    "quadraui-edit",
     "quadraui-binding-core",
     "quadraui-ffi",
     "quadraui-py",

@@ -3611,6 +3611,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quadraui-edit"
+version = "0.1.0"
+dependencies = [
+ "quadraui-text",
+]
+
+[[package]]
 name = "quadraui-editor"
 version = "0.1.0"
 dependencies = [
