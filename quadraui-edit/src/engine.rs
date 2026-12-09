@@ -4,9 +4,11 @@
 //!
 //! The grammar implemented here is deliberately small — char/word/line/
 //! document motions (arrows, `Ctrl+Left`/`Right` word, `Home`/`End` with
-//! smart-Home, `Ctrl+Home`/`End`, `PageUp`/`PageDown`) — enough to prove
-//! the key → selection loop end to end. Selection extension (`Shift+...`),
-//! editing, clipboard and undo effects are later work on top of this same
+//! smart-Home, `Ctrl+Home`/`End`, `PageUp`/`PageDown`), `Shift+...`
+//! selection extension of each of those motions, and the two whole-span
+//! selection commands (`Ctrl+L` select line, `Ctrl+A` select all) — enough
+//! to prove the key → selection loop end to end plus its extension story.
+//! Editing, clipboard and undo effects are later work on top of this same
 //! loop.
 
 use quadraui_text::{Effect, Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer};
@@ -86,10 +88,12 @@ impl EditEngine {
     /// every selection in `sel` in place and returning the [`Effect`]s the
     /// host should carry out, in order.
     ///
-    /// Every motion below collapses the selection it moves to a cursor at
-    /// the new position — this slice's grammar has no selection-extension
-    /// story yet (`Shift+...` is a no-op), so `sel` always ends with as
-    /// many cursors as it started with, never a span.
+    /// Every motion below moves `head`; with `Shift` held it extends the
+    /// selection (`anchor` stays put), otherwise it collapses to a cursor
+    /// at the new position — the VS Code convention this keymap mirrors.
+    /// `Ctrl+L` and `Ctrl+A` set a whole-span selection directly rather
+    /// than moving `head` from where it was, so `mods.shift` plays no part
+    /// in those two.
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -99,33 +103,80 @@ impl EditEngine {
         ctx: &HostContext,
     ) -> Vec<Effect> {
         let buf: &B = buf;
+        let shift = mods.shift;
         match key {
             Key::Named(NamedKey::Left) if mods.ctrl => {
-                move_selections(sel, |pos| word_backward(buf, ctx, pos))
+                move_or_extend(sel, shift, |pos| word_backward(buf, ctx, pos))
             }
             Key::Named(NamedKey::Right) if mods.ctrl => {
-                move_selections(sel, |pos| word_forward(buf, ctx, pos))
+                move_or_extend(sel, shift, |pos| word_forward(buf, ctx, pos))
             }
-            Key::Named(NamedKey::Home) if mods.ctrl => move_selections(sel, |_| doc_start()),
-            Key::Named(NamedKey::End) if mods.ctrl => move_selections(sel, |_| doc_end(buf)),
-            Key::Named(NamedKey::Left) => move_selections(sel, |pos| move_char_left(buf, pos)),
-            Key::Named(NamedKey::Right) => move_selections(sel, |pos| move_char_right(buf, pos)),
-            Key::Named(NamedKey::Up) => move_selections(sel, |pos| move_line_up(buf, pos)),
-            Key::Named(NamedKey::Down) => move_selections(sel, |pos| move_line_down(buf, pos)),
-            Key::Named(NamedKey::Home) => move_selections(sel, |pos| smart_home(buf, pos)),
-            Key::Named(NamedKey::End) => move_selections(sel, |pos| line_end(buf, pos)),
-            Key::Named(NamedKey::PageUp) => move_selections(sel, |pos| page_up(buf, ctx, pos)),
-            Key::Named(NamedKey::PageDown) => move_selections(sel, |pos| page_down(buf, ctx, pos)),
+            Key::Named(NamedKey::Home) if mods.ctrl => move_or_extend(sel, shift, |_| doc_start()),
+            Key::Named(NamedKey::End) if mods.ctrl => move_or_extend(sel, shift, |_| doc_end(buf)),
+            Key::Named(NamedKey::Left) => {
+                move_or_extend(sel, shift, |pos| move_char_left(buf, pos))
+            }
+            Key::Named(NamedKey::Right) => {
+                move_or_extend(sel, shift, |pos| move_char_right(buf, pos))
+            }
+            Key::Named(NamedKey::Up) => move_or_extend(sel, shift, |pos| move_line_up(buf, pos)),
+            Key::Named(NamedKey::Down) => {
+                move_or_extend(sel, shift, |pos| move_line_down(buf, pos))
+            }
+            Key::Named(NamedKey::Home) => move_or_extend(sel, shift, |pos| smart_home(buf, pos)),
+            Key::Named(NamedKey::End) => move_or_extend(sel, shift, |pos| line_end(buf, pos)),
+            Key::Named(NamedKey::PageUp) => {
+                move_or_extend(sel, shift, |pos| page_up(buf, ctx, pos))
+            }
+            Key::Named(NamedKey::PageDown) => {
+                move_or_extend(sel, shift, |pos| page_down(buf, ctx, pos))
+            }
+            Key::Char('l') | Key::Char('L') if mods.ctrl => {
+                sel.map(|s| select_line(buf, s));
+            }
+            Key::Char('a') | Key::Char('A') if mods.ctrl => {
+                *sel = Selections::single(Selection::new(doc_start(), doc_end(buf)));
+            }
             _ => {}
         }
         Vec::new()
     }
 }
 
-/// Moves every selection in `sel` to a collapsed cursor at `motion` applied
-/// to that selection's current `head`.
-fn move_selections(sel: &mut Selections, motion: impl Fn(Pos) -> Pos) {
-    sel.map(|s| Selection::cursor(motion(s.head)));
+/// Moves every selection in `sel` by applying `motion` to its `head`. With
+/// `shift` extends the selection, keeping `anchor` where it was; without it
+/// collapses to a cursor at the new `head`, discarding any prior `anchor`.
+fn move_or_extend(sel: &mut Selections, shift: bool, motion: impl Fn(Pos) -> Pos) {
+    sel.map(|s| {
+        let head = motion(s.head);
+        if shift {
+            Selection::new(s.anchor, head)
+        } else {
+            Selection::cursor(head)
+        }
+    });
+}
+
+/// `Ctrl+L` — "Select Line": grows `sel` to cover every full line it
+/// currently touches (`anchor` at the first touched line's start, `head`
+/// one line past the last touched line's start). Pressed again on a
+/// selection that already starts and touches full lines this way, it grows
+/// by one further line, so repeated presses walk down the buffer one line
+/// at a time. On the buffer's last line (no further line to extend into),
+/// it instead lands `head` on that line's own end, so repeats there are a
+/// no-op rather than reaching past the buffer.
+fn select_line<B: TextBuffer>(buf: &B, sel: Selection) -> Selection {
+    let range = sel.range();
+    let first_line = range.start.line;
+    let touched_through = range.end.line + 1;
+    let line_count = buf.line_count();
+    let head = if touched_through < line_count {
+        Pos::new(touched_through, 0)
+    } else {
+        let last = line_count.saturating_sub(1);
+        Pos::new(last, buf.line_len(last))
+    };
+    Selection::new(Pos::new(first_line, 0), head)
 }
 
 /// `Left` — one character left, wrapping to the end of the previous line
@@ -312,6 +363,13 @@ mod tests {
     fn ctrl() -> Modifiers {
         Modifiers {
             ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
             ..Modifiers::default()
         }
     }
@@ -827,5 +885,210 @@ mod tests {
         );
         assert!(effects.is_empty());
         assert_eq!(sel.primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn shift_right_extends_the_selection_keeping_the_anchor() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Right),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.primary().anchor, Pos::new(0, 1));
+        assert_eq!(sel.primary().head, Pos::new(0, 2));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Right),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.primary().anchor, Pos::new(0, 1));
+        assert_eq!(sel.primary().head, Pos::new(0, 3));
+    }
+
+    #[test]
+    fn shift_left_extends_backwards_reversing_the_selection() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 3));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Left),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.primary().anchor, Pos::new(0, 3));
+        assert_eq!(sel.primary().head, Pos::new(0, 2));
+        assert!(sel.primary().is_reversed());
+    }
+
+    #[test]
+    fn a_plain_motion_after_extending_collapses_to_the_new_head() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Right),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        engine.handle_key(
+            Key::Named(NamedKey::Right),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 1), Pos::new(0, 3))
+        );
+
+        // The next motion without Shift collapses to a cursor at the new
+        // head, discarding the anchor the extension built up — the same
+        // "moving off a selection" transition an arrow key without Shift
+        // makes in VS Code.
+        engine.handle_key(
+            Key::Named(NamedKey::Right),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 4)));
+    }
+
+    #[test]
+    fn shift_ctrl_right_extends_by_word() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        let mods = Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        engine.handle_key(Key::Named(NamedKey::Right), mods, &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(0, 4))
+        );
+    }
+
+    #[test]
+    fn shift_extends_every_selection_independently() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(0, 4)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Right),
+            shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        let selections: Vec<Selection> = sel.iter().copied().collect();
+        assert_eq!(
+            selections,
+            vec![
+                Selection::new(Pos::new(0, 1), Pos::new(0, 2)),
+                Selection::new(Pos::new(0, 4), Pos::new(0, 5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ctrl_l_selects_the_current_line_and_grows_on_repeat() {
+        let mut buf = VecBuffer::from_text("foo\nbar\nbaz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(Key::Char('l'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(1, 0))
+        );
+
+        // Pressed again on an already whole-line selection, grows by one
+        // more line rather than shrinking back to the first.
+        engine.handle_key(Key::Char('l'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(2, 0))
+        );
+    }
+
+    #[test]
+    fn ctrl_l_on_the_last_line_selects_to_its_end_instead_of_past_the_buffer() {
+        let mut buf = VecBuffer::from_text("foo\nbar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 1));
+
+        engine.handle_key(Key::Char('L'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(1, 0), Pos::new(1, 3))
+        );
+
+        // A second press on this now-final selection is a no-op: there's
+        // no further line to grow into.
+        engine.handle_key(Key::Char('L'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(1, 0), Pos::new(1, 3))
+        );
+    }
+
+    #[test]
+    fn ctrl_l_covers_every_line_a_multi_line_selection_touches() {
+        let mut buf = VecBuffer::from_text("foo\nbar\nbaz\nqux");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 2), Pos::new(2, 1)));
+
+        engine.handle_key(Key::Char('l'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(3, 0))
+        );
+    }
+
+    #[test]
+    fn ctrl_a_selects_the_whole_buffer_and_drops_extra_selections() {
+        let mut buf = VecBuffer::from_text("foo\nbar\nbaz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 1));
+        sel.push(Selection::cursor(Pos::new(2, 0)));
+
+        engine.handle_key(Key::Char('a'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(2, 3))
+        );
     }
 }
