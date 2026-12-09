@@ -33,6 +33,7 @@ struct CorpusFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Fixture {
     label: String,
     lines: Vec<String>,
@@ -63,6 +64,7 @@ impl From<PosSpec> for Pos {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Expect {
     lines: Vec<String>,
     #[serde(default)]
@@ -153,29 +155,31 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[];
 /// Parses a fixture's `keys` string into a sequence of
 /// `quadraui_text::Key`s, or `None` if it names something this runner
 /// can't feed to `VimEngine::handle_key` — today that's any `<C-x>`
-/// Ctrl-chord, since `handle_key` takes a bare `Key` with no `Modifiers`
-/// yet. A fixture that returns `None` here is treated the same as one in
-/// an unsupported area: skipped, never compared.
+/// Ctrl-chord other than `<C-[>`, since `handle_key` takes a bare `Key`
+/// with no `Modifiers` yet. A fixture that returns `None` here is treated
+/// the same as one in an unsupported area: skipped, never compared.
+///
+/// `<` only starts a `<Name>` token when the following character is
+/// uppercase *and* a `>` appears later in the string — mirroring vimcode's
+/// own `tokenize_keys` (`tests/common/vim_driver.rs`), which is how the
+/// corpus was recorded. In every other case `<` is a literal keystroke: the
+/// corpus genuinely contains bare `<` (`<<`, shift-left, is two of them;
+/// `nvim_input` sees it as `<lt>`).
 fn parse_keys(keys: &str) -> Option<Vec<Key>> {
     let mut out = Vec::new();
-    let mut chars = keys.chars();
+    let mut chars = keys.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '<' {
             out.push(Key::Char(c));
             continue;
         }
-        let mut name = String::new();
-        let mut closed = false;
-        for c2 in chars.by_ref() {
-            if c2 == '>' {
-                closed = true;
-                break;
-            }
-            name.push(c2);
+        let rest: String = chars.clone().collect();
+        let starts_name = chars.peek().is_some_and(|c| c.is_ascii_uppercase());
+        if !starts_name || !rest.contains('>') {
+            out.push(Key::Char('<'));
+            continue;
         }
-        if !closed {
-            return None;
-        }
+        let name: String = chars.by_ref().take_while(|&c2| c2 != '>').collect();
         out.push(parse_named_key(&name)?);
     }
     Some(out)
@@ -194,10 +198,72 @@ fn parse_named_key(name: &str) -> Option<Key> {
         "Right" => NamedKey::Right,
         "Home" => NamedKey::Home,
         "End" => NamedKey::End,
-        // `<C-x>` and anything else this format doesn't name above.
+        // The one Ctrl-chord this runner can name without `Modifiers`:
+        // `<C-[>` is Vim's other spelling of Escape.
+        "C-[" => NamedKey::Escape,
+        // Any other `<C-x>` Ctrl-chord, and anything else this format
+        // doesn't name above.
         _ => return None,
     };
     Some(Key::Named(named))
+}
+
+#[cfg(test)]
+mod key_notation_tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_less_than_is_two_literal_keys_not_an_unclosed_name() {
+        // "<<" is Vim's shift-left, not a dangling `<Name>` — nvim records
+        // it as two keystrokes, each sent as `<lt>`.
+        assert_eq!(parse_keys("<<"), Some(vec![Key::Char('<'), Key::Char('<')]));
+    }
+
+    #[test]
+    fn a_less_than_followed_by_an_uppercase_name_and_a_literal_less_than() {
+        // The ex command `:<<CR>` runs `:<` (a lowercase-leading, so
+        // literal, `<`) then presses `<CR>`.
+        assert_eq!(
+            parse_keys(":<<CR>"),
+            Some(vec![
+                Key::Char(':'),
+                Key::Char('<'),
+                Key::Named(NamedKey::Enter),
+            ])
+        );
+    }
+
+    #[test]
+    fn marks_and_ex_ranges_keep_their_literal_angle_brackets() {
+        // "'<,'>d<CR>" names the visual-selection range `'<,'>`; neither `<`
+        // starts a name (a lowercase char follows each one), only the
+        // trailing `<CR>` does.
+        assert_eq!(
+            parse_keys("'<,'>d<CR>"),
+            Some(vec![
+                Key::Char('\''),
+                Key::Char('<'),
+                Key::Char(','),
+                Key::Char('\''),
+                Key::Char('>'),
+                Key::Char('d'),
+                Key::Named(NamedKey::Enter),
+            ])
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_is_escape() {
+        assert_eq!(
+            parse_keys("<C-[>"),
+            Some(vec![Key::Named(NamedKey::Escape)])
+        );
+    }
+
+    #[test]
+    fn other_ctrl_chords_are_still_unsupported() {
+        assert_eq!(parse_keys("<C-x>"), None);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -271,6 +337,11 @@ fn build_selections(specs: &[SelectionSpec]) -> Selections {
     sels
 }
 
+/// Infers whether a fixture starts in Normal or (charwise) Visual mode from
+/// whether its primary selection is collapsed. No vendored fixture today
+/// starts with an open linewise or blockwise selection, so this can't yet
+/// mis-seed one as charwise; a fixture that does would need its own
+/// `initial_mode` field rather than this inference.
 fn initial_mode(selections: &Selections) -> Mode {
     let primary = selections.primary();
     if primary.anchor == primary.head {

@@ -168,6 +168,11 @@ impl VimEngine {
     /// position/selection — [`VimEngine::new`]'s fixed `(0, 0)` Normal-mode
     /// cursor can't express an arbitrary starting point or an open Visual
     /// selection.
+    ///
+    /// Doesn't validate `selections` against any buffer: nothing here
+    /// checks that `mode` and `selections` agree (a `Mode::Visual` with a
+    /// collapsed, cursor-only selection is accepted) or that a position is
+    /// in bounds for whatever buffer is paired with this engine later.
     pub fn from_state(mode: Mode, selections: Selections) -> Self {
         Self {
             mode,
