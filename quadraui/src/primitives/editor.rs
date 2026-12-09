@@ -42,6 +42,12 @@ use std::collections::{HashMap, HashSet};
 /// Columns of blank gap painted before the first inline-annotation run,
 /// on every backend. Matches Neovim's one-cell convention for
 /// `virt_text_pos = "eol"` virtual text.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub(crate) const ANNOTATION_GAP_COLS: u16 = 1;
 
 mod contract;
