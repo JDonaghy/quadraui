@@ -512,22 +512,61 @@ fn clipboard_source<B: TextBuffer>(buf: &B, s: Selection) -> (String, bool, Rang
     }
 }
 
-/// `Ctrl+C` — copies every selection's [`clipboard_source`] text into one
-/// [`Effect::ClipboardSet`], joining pieces with `\n` unless every one of
-/// them is a whole-line copy (each of which already carries its own
+/// Whether ranges `a` and `b` share any text, or are the same range —
+/// two cursors on one line both resolve to that line's identical
+/// [`whole_line_range`], which may be empty on an empty last line.
+fn ranges_overlap_or_equal(a: Range, b: Range) -> bool {
+    a == b || (a.start < b.end && b.start < a.end)
+}
+
+/// Every selection's [`clipboard_source`] piece, with pieces whose ranges
+/// overlap (or coincide) folded into one covering their union, so text
+/// that more than one selection targets appears once — the same text a
+/// cut's merged deletion removes. Pieces keep the order their first
+/// selection has in `sel`. Each is `(text, is_line)`; a folded piece is
+/// linewise only if every piece folded into it was.
+fn clipboard_pieces<B: TextBuffer>(buf: &B, sel: &Selections) -> Vec<(String, bool)> {
+    let mut merged: Vec<(Range, bool, bool)> = Vec::with_capacity(sel.len());
+    for s in sel.iter() {
+        let (_, is_line, range) = clipboard_source(buf, *s);
+        if let Some(m) = merged
+            .iter_mut()
+            .find(|(r, _, _)| ranges_overlap_or_equal(*r, range))
+        {
+            m.0 = Range::new(m.0.start.min(range.start), m.0.end.max(range.end));
+            m.1 &= is_line;
+            m.2 |= is_line;
+        } else {
+            merged.push((range, is_line, is_line));
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(range, all_line, any_line)| {
+            let mut text = text_in_range(buf, range);
+            // A whole-line piece always ends in `\n`, even on the last
+            // line, whose range has no following newline to include.
+            if any_line && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            (text, all_line)
+        })
+        .collect()
+}
+
+/// `Ctrl+C` — copies every selection's [`clipboard_source`] text (via
+/// [`clipboard_pieces`], so text several selections share is copied once)
+/// into one [`Effect::ClipboardSet`], joining pieces with `\n` unless every
+/// one of them is a whole-line copy (each of which already carries its own
 /// trailing `\n`, so those simply concatenate). `linewise` is set only when
 /// every selection took the whole-line path — a multi-cursor copy with any
 /// real selection among them is charwise as a whole, matching VS Code.
 /// Reads the buffer only; moves nothing.
 fn vscode_copy<B: TextBuffer>(buf: &B, sel: &Selections) -> Vec<Effect> {
-    let mut linewise = true;
-    let mut pieces = Vec::with_capacity(sel.len());
-    for s in sel.iter() {
-        let (text, is_line, _) = clipboard_source(buf, *s);
-        linewise &= is_line;
-        pieces.push(text);
-    }
-    let text = pieces.join(if linewise { "" } else { "\n" });
+    let pieces = clipboard_pieces(buf, sel);
+    let linewise = pieces.iter().all(|(_, is_line)| *is_line);
+    let texts: Vec<String> = pieces.into_iter().map(|(t, _)| t).collect();
+    let text = texts.join(if linewise { "" } else { "\n" });
     vec![Effect::ClipboardSet { text, linewise }]
 }
 
@@ -568,7 +607,8 @@ fn ranges_touch_or_overlap(a: Range, b: Range) -> bool {
 /// than one cursor is deleted exactly once and every cursor that targeted
 /// it collapses to the same place. Any other shape (a paste's
 /// delete-then-insert) is applied on its own, as computed, since it never
-/// reaches past its own selection.
+/// reaches past its own selection. Such solo items are assumed never to
+/// overlap each other or a delete group; that is not checked.
 ///
 /// Processing bottom of the buffer up means every edit lands entirely at
 /// or after every operation still waiting its turn, so each of those still
@@ -1849,10 +1889,56 @@ mod tests {
         let mut sel = Selections::cursor(Pos::new(0, 0));
         sel.push(Selection::cursor(Pos::new(0, 1)));
 
-        engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
+        let effects = engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
         assert_eq!(buf.text(), "b\nc");
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "a\n".into(),
+                linewise: true
+            }]
+        );
         let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
         assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(0, 0)]);
+    }
+
+    #[test]
+    fn ctrl_c_with_two_cursors_on_one_line_copies_that_line_once() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(2, 0));
+        sel.push(Selection::cursor(Pos::new(2, 1)));
+        sel.push(Selection::cursor(Pos::new(0, 0)));
+
+        let effects = engine.handle_key(Key::Char('c'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nb\nc");
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "c\na\n".into(),
+                linewise: true
+            }]
+        );
+    }
+
+    #[test]
+    fn ctrl_x_with_a_cursor_inside_a_selection_line_cuts_the_line_once() {
+        let mut buf = VecBuffer::from_text("foo bar\nbaz");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::new(Pos::new(0, 4), Pos::new(0, 7)));
+
+        let effects = engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "baz");
+        assert_eq!(
+            effects,
+            vec![Effect::ClipboardSet {
+                text: "foo bar\n".into(),
+                linewise: false
+            }]
+        );
     }
 
     #[test]
