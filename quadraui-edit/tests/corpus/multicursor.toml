@@ -1,0 +1,218 @@
+# VS Code-behaviour corpus: multi-cursor (Ctrl+D "add selection to next
+# find match", Ctrl+Shift+L "select all occurrences", Ctrl+Alt+Up/Down
+# "add cursor above/below", Escape "remove secondary cursors") and typing/
+# deleting/pasting with more than one selection active. Hand-extracted from
+# vimcode's `src/core/engine/vscode.rs` (`vscode_ctrl_d`,
+# `vscode_select_all_occurrences`, `vscode_add_cursor_above`/
+# `vscode_add_cursor_below`) and its own key bindings in the same file
+# (`Alt_Up`/`Alt_Down` with `ctrl` held, `Ctrl+D`, `Ctrl+Shift+L`); see
+# tests/corpus/README.md for the fixture shape and provenance.
+
+[[case]]
+label = "multicursor:ctrl+d on a plain cursor selects the word under it"
+lines = ["foo bar"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-d>"
+
+[case.expect]
+lines = ["foo bar"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "multicursor:a second ctrl+d adds the next occurrence as a new primary selection"
+lines = ["foo bar foo"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-d><C-d>"
+
+[case.expect]
+lines = ["foo bar foo"]
+mode = "select"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } },
+  { anchor = { line = 0, col = 8 }, head = { line = 0, col = 11 } },
+]
+
+[[case]]
+label = "multicursor:ctrl+d wraps around to the start of the buffer"
+lines = ["foo bar foo"]
+selections = [{ anchor = { line = 0, col = 9 }, head = { line = 0, col = 9 } }]
+keys = "<C-d><C-d>"
+
+[case.expect]
+lines = ["foo bar foo"]
+mode = "select"
+selections = [
+  { anchor = { line = 0, col = 8 }, head = { line = 0, col = 11 } },
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } },
+]
+
+[[case]]
+label = "multicursor:ctrl+d is a no-op once no further occurrence exists"
+lines = ["foo bar"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-d><C-d>"
+
+[case.expect]
+lines = ["foo bar"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "multicursor:ctrl+shift+l selects every occurrence, keeping the first primary"
+lines = ["foo bar foo foo"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<CS-l>"
+
+[case.expect]
+lines = ["foo bar foo foo"]
+mode = "select"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } },
+  { anchor = { line = 0, col = 8 }, head = { line = 0, col = 11 } },
+  { anchor = { line = 0, col = 12 }, head = { line = 0, col = 15 } },
+]
+
+[[case]]
+label = "multicursor:ctrl+alt+down adds a cursor below at the same column"
+lines = ["abc", "abc"]
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+keys = "<CA-Down>"
+
+[case.expect]
+lines = ["abc", "abc"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+]
+
+[[case]]
+label = "multicursor:ctrl+alt+up adds a cursor above at the same column"
+lines = ["abc", "abc"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<CA-Up>"
+
+[case.expect]
+lines = ["abc", "abc"]
+mode = "insert"
+selections = [
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+]
+
+[[case]]
+label = "multicursor:escape with several selections drops every extra one"
+lines = ["foo bar foo"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-d><C-d><Esc>"
+
+[case.expect]
+lines = ["foo bar foo"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 11 } }]
+
+[[case]]
+label = "multicursor:typing with two cursors inserts at both independently"
+lines = ["a", "b"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+]
+keys = "x"
+
+[case.expect]
+lines = ["ax", "bx"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+]
+
+[[case]]
+label = "multicursor:backspace with two cursors deletes one character behind each"
+lines = ["ax", "bx"]
+selections = [
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+]
+keys = "<BS>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+]
+
+[[case]]
+# The two selected occurrences don't touch or overlap (there's " bar "
+# between them), so each one's own deletion stays a separate selection —
+# unlike `multicursor:backspace with two cursors ...` below, there's
+# nothing here for `transform_each_selection_descending`'s delete-group
+# merge to fold into one.
+label = "multicursor:ctrl+d then backspace deletes each occurrence independently"
+lines = ["foo bar foo"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-d><C-d><BS>"
+
+[case.expect]
+lines = [" bar "]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+]
+
+[[case]]
+# A multi-cursor edit followed by Ctrl+A then typing must not leave a stale
+# extra selection around — Ctrl+A always rebuilds the whole-buffer
+# selection from scratch, so there is nothing left for the regression this
+# guards (vimcode's own multi-cursor-edit-then-select-all-then-type crash)
+# to find.
+label = "multicursor:select-all after a multi-cursor edit, then typing, replaces the whole buffer"
+lines = ["foo bar foo"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-d><C-d>x<C-a>!"
+
+[case.expect]
+lines = ["!"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "multicursor:paste distributes one clip per cursor when counts match"
+lines = ["a", "b"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+]
+keys = ""
+paste = { text = "X\nY", linewise = false }
+
+[case.expect]
+lines = ["aX", "bY"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+]
+
+[[case]]
+label = "multicursor:paste repeats the whole clipboard when the piece count does not match"
+lines = ["a", "b"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+]
+keys = ""
+paste = { text = "X\nY\nZ", linewise = false }
+
+[case.expect]
+lines = ["aX", "Y", "Z", "bX", "Y", "Z"]
+mode = "insert"
+selections = [
+  { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
+  { anchor = { line = 5, col = 1 }, head = { line = 5, col = 1 } },
+]

@@ -130,6 +130,7 @@ const AREAS: &[(&str, &str)] = &[
     ("clipboard", include_str!("corpus/clipboard.toml")),
     ("lines", include_str!("corpus/lines.toml")),
     ("comment", include_str!("corpus/comment.toml")),
+    ("multicursor", include_str!("corpus/multicursor.toml")),
 ];
 
 /// Cases whose `expect` records VS Code's real behaviour (per

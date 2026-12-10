@@ -174,6 +174,24 @@ impl EditEngine {
     /// second key is simply ignored. Either way the chord is consumed
     /// after one further keystroke, never left pending across more than
     /// that.
+    ///
+    /// Any plain character (no `Ctrl`/`Alt`/`Cmd`; `Shift` only changes
+    /// which character the host resolved, not how it's handled) and plain
+    /// `Enter` insert that character/`"\n"` in place of every selection's
+    /// own span, same as [`EditEngine::paste`]'s charwise case — including
+    /// with more than one selection active, each cursor typing
+    /// independently of the others. Plain `Backspace`/`Delete` (no
+    /// modifiers) delete one character behind/ahead of each cursor, or
+    /// that selection's own span if it's non-empty.
+    ///
+    /// `Ctrl+D` adds the next occurrence of the primary selection's text as
+    /// a new, primary selection (selecting the word under the cursor
+    /// first, if the primary is still a plain cursor); `Ctrl+Shift+L`
+    /// selects every occurrence at once. `Ctrl+Alt+Up`/`Ctrl+Alt+Down` add
+    /// a cursor directly above/below every cursor already active, at the
+    /// same column. `Escape` with more than one selection drops every
+    /// extra one, keeping only the primary — VS Code's own
+    /// "Remove Secondary Cursors".
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -190,7 +208,20 @@ impl EditEngine {
         let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
         let plain_alt = mods.alt && !mods.ctrl && !mods.shift && !mods.cmd;
         let shift_alt = mods.alt && mods.shift && !mods.ctrl && !mods.cmd;
+        let ctrl_alt = mods.ctrl && mods.alt && !mods.cmd;
+        let no_text_mods = !mods.ctrl && !mods.alt && !mods.cmd;
         match key {
+            Key::Named(NamedKey::Escape) if sel.len() > 1 => {
+                sel.retain_primary_only();
+            }
+            Key::Char('d') | Key::Char('D') if plain_ctrl => {
+                vscode_ctrl_d(buf, ctx, sel);
+            }
+            Key::Char('l') | Key::Char('L') if mods.ctrl && mods.shift && !mods.alt => {
+                vscode_select_all_occurrences(buf, ctx, sel);
+            }
+            Key::Named(NamedKey::Up) if ctrl_alt => vscode_add_cursor_above(buf, sel),
+            Key::Named(NamedKey::Down) if ctrl_alt => vscode_add_cursor_below(buf, sel),
             Key::Char('c') | Key::Char('C') if plain_ctrl => {
                 return vscode_copy(buf, sel);
             }
@@ -260,6 +291,19 @@ impl EditEngine {
             Key::Char('k') | Key::Char('K') if plain_ctrl => {
                 self.pending_ctrl_k = true;
             }
+            Key::Named(NamedKey::Enter) if no_text_mods => {
+                insert_at_each_selection(buf, sel, "\n");
+            }
+            Key::Named(NamedKey::Backspace) if no_text_mods => {
+                vscode_backspace(buf, sel);
+            }
+            Key::Named(NamedKey::Delete) if no_text_mods => {
+                vscode_delete_forward(buf, sel);
+            }
+            Key::Char(c) if no_text_mods => {
+                let mut encoded = [0u8; 4];
+                insert_at_each_selection(buf, sel, c.encode_utf8(&mut encoded));
+            }
             _ => {}
         }
         Vec::new()
@@ -277,8 +321,14 @@ impl EditEngine {
     /// paste inserts `text` as whole line(s) above the (possibly now
     /// collapsed) cursor's line — VS Code's "Paste" with a whole-line copy
     /// on the clipboard — landing the cursor at the first pasted line's
-    /// start. A charwise paste inserts `text` inline at the cursor and
-    /// advances the cursor past it.
+    /// start. A charwise paste ordinarily inserts the whole of `text`
+    /// inline at every cursor and advances each past it — except when
+    /// `sel` holds more than one selection and splitting `text` on `\n`
+    /// yields exactly that many pieces, which is VS Code's own "one clip
+    /// per cursor" convention: that shape only arises from a multi-cursor
+    /// `Ctrl+C`/`Ctrl+X` with the same cursor count (see [`vscode_copy`]),
+    /// so each selection gets its own piece, in `sel`'s own order, rather
+    /// than the whole joined text repeated at every one of them.
     pub fn paste<B: TextBuffer>(
         &mut self,
         text: &str,
@@ -286,7 +336,28 @@ impl EditEngine {
         buf: &mut B,
         sel: &mut Selections,
     ) -> Vec<Effect> {
+        if linewise {
+            transform_each_selection_descending(buf, sel, |_buf, s| {
+                let mut edits = Vec::new();
+                let at = if s.is_cursor() {
+                    s.head
+                } else {
+                    let range = s.range();
+                    edits.push(Edit::delete(range));
+                    range.start
+                };
+                let insert_at = Pos::new(at.line, 0);
+                edits.push(Edit::insert(insert_at, text));
+                (edits, Selection::cursor(insert_at))
+            });
+            return Vec::new();
+        }
+        let pieces: Vec<&str> = text.split('\n').collect();
+        let distribute = sel.len() > 1 && pieces.len() == sel.len();
+        let mut next_piece = 0;
         transform_each_selection_descending(buf, sel, |_buf, s| {
+            let piece = if distribute { pieces[next_piece] } else { text };
+            next_piece += 1;
             let mut edits = Vec::new();
             let at = if s.is_cursor() {
                 s.head
@@ -295,14 +366,8 @@ impl EditEngine {
                 edits.push(Edit::delete(range));
                 range.start
             };
-            if linewise {
-                let insert_at = Pos::new(at.line, 0);
-                edits.push(Edit::insert(insert_at, text));
-                (edits, Selection::cursor(insert_at))
-            } else {
-                edits.push(Edit::insert(at, text));
-                (edits, Selection::cursor(end_of_inserted(at, text)))
-            }
+            edits.push(Edit::insert(at, piece));
+            (edits, Selection::cursor(end_of_inserted(at, piece)))
         });
         Vec::new()
     }
@@ -1073,6 +1138,257 @@ fn delete_word_backward<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut
 /// any other position behind `pos` for the same insert.
 fn end_of_inserted(pos: Pos, text: &str) -> Pos {
     shift_after_edit(pos, &Edit::insert(pos, text))
+}
+
+// ── Typing ───────────────────────────────────────────────────────────────
+
+/// A plain typed character, `Enter`, or any other single piece of literal
+/// `text` a host hands straight to the buffer: replaces every selection's
+/// own non-empty span with `text` (a cursor has nothing to replace), then
+/// lands that selection's cursor just past what was inserted. The same
+/// shape every cursor gets, independently — typing with several cursors
+/// active is exactly this, run once per selection via
+/// [`transform_each_selection_descending`], which is what keeps two
+/// cursors sharing no text from ever seeing each other's edit.
+fn insert_at_each_selection<B: TextBuffer>(buf: &mut B, sel: &mut Selections, text: &str) {
+    transform_each_selection_descending(buf, sel, |_buf, s| {
+        let mut edits = Vec::new();
+        let at = if s.is_cursor() {
+            s.head
+        } else {
+            let range = s.range();
+            edits.push(Edit::delete(range));
+            range.start
+        };
+        edits.push(Edit::insert(at, text));
+        (edits, Selection::cursor(end_of_inserted(at, text)))
+    });
+}
+
+/// `Backspace` — deletes the selection if non-empty, or the one character
+/// behind the cursor otherwise (a no-op at the very start of the buffer).
+fn vscode_backspace<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = if s.is_cursor() {
+            let start = step_backward(buf, s.head).unwrap_or(s.head);
+            Range::new(start, s.head)
+        } else {
+            s.range()
+        };
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+/// `Delete` — deletes the selection if non-empty, or the one character
+/// ahead of the cursor otherwise (a no-op at the very end of the buffer).
+fn vscode_delete_forward<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = if s.is_cursor() {
+            let end = step_forward(buf, s.head).unwrap_or(s.head);
+            Range::new(s.head, end)
+        } else {
+            s.range()
+        };
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+// ── Multi-cursor ─────────────────────────────────────────────────────────
+
+/// Replaces the selection at `index` in place — every other selection,
+/// and which index is primary, is unchanged. [`Selections`] has no direct
+/// "set this one" accessor, only [`Selections::map`] (every selection) and
+/// [`Selections::push`]/[`Selections::set_primary`] (add one, retarget
+/// primary); this is the one place that needs to replace a single
+/// existing selection without touching the rest — `Ctrl+D`'s first press,
+/// which turns the primary cursor into a word selection rather than
+/// adding a second selection next to it.
+fn replace_selection_at(sel: &mut Selections, index: usize, replacement: Selection) {
+    let mut i = 0;
+    sel.map(|s| {
+        let out = if i == index { replacement } else { s };
+        i += 1;
+        out
+    });
+}
+
+/// The `[start, end)` span of the word-class run at `pos` — the same
+/// character class [`word_forward`]/[`word_backward`] walk, read via
+/// [`class_at`] so `pos` one past the buffer's last character (which
+/// names no character) correctly yields `None` rather than a bogus
+/// zero-width word. `None` when `pos` doesn't sit on a word character at
+/// all (blank or separator) — `Ctrl+D`'s own "nothing to select" case.
+fn word_range_at<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Option<Range> {
+    if class_at(buf, ctx, pos) != Some(CharClass::Word) {
+        return None;
+    }
+    let mut start = pos;
+    while let Some(prev) = step_backward(buf, start) {
+        if class_at(buf, ctx, prev) == Some(CharClass::Word) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    let mut end = pos;
+    while class_at(buf, ctx, end) == Some(CharClass::Word) {
+        match step_forward(buf, end) {
+            Some(next) => end = next,
+            None => break,
+        }
+    }
+    Some(Range::new(start, end))
+}
+
+/// The next occurrence of literal `text` starting at or after `after`,
+/// wrapping around to the start of the buffer once the end is reached —
+/// `Ctrl+D`'s own "add next occurrence" search, and
+/// `Ctrl+Shift+L`'s "every occurrence" search run repeatedly from each
+/// match's own end. Case-sensitive, and never matches an empty `text`.
+/// Bounded by the buffer's own total length, so a `text` found nowhere
+/// (or `after` already past every position) terminates rather than
+/// looping forever.
+fn find_next_occurrence<B: TextBuffer>(buf: &B, text: &str, after: Pos) -> Option<Range> {
+    let want_len = text.chars().count();
+    if want_len == 0 {
+        return None;
+    }
+    let total_positions = buf.text().chars().count() + 1;
+    let mut cur = after;
+    for _ in 0..total_positions {
+        if let Some(end) = advance_chars(buf, cur, want_len) {
+            if text_in_range(buf, Range::new(cur, end)) == text {
+                return Some(Range::new(cur, end));
+            }
+        }
+        cur = match step_forward(buf, cur) {
+            Some(next) => next,
+            None => doc_start(),
+        };
+    }
+    None
+}
+
+/// Steps `pos` forward `n` characters, or `None` if the buffer ends first.
+fn advance_chars<B: TextBuffer>(buf: &B, pos: Pos, n: usize) -> Option<Pos> {
+    let mut cur = pos;
+    for _ in 0..n {
+        cur = step_forward(buf, cur)?;
+    }
+    Some(cur)
+}
+
+/// `Ctrl+D` — VS Code's "Add Selection To Next Find Match". The first
+/// press, with the primary selection collapsed to a cursor on a word,
+/// turns it into a selection of that whole word via [`word_range_at`].
+/// Every press after that searches for [`find_next_occurrence`] of the
+/// primary selection's own text, starting after the bottommost selection
+/// already in `sel`, and adds it as a new extra selection that becomes
+/// primary — so a run of `Ctrl+D` presses walks forward through the
+/// buffer, each press's find starting where the last one's match ended.
+/// A no-op once no further (distinct) occurrence exists.
+fn vscode_ctrl_d<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections) {
+    let primary = *sel.primary();
+    if primary.is_cursor() {
+        if let Some(word) = word_range_at(buf, ctx, primary.head) {
+            replace_selection_at(
+                sel,
+                sel.primary_index(),
+                Selection::new(word.start, word.end),
+            );
+        }
+        return;
+    }
+    let text = text_in_range(buf, primary.range());
+    if text.is_empty() {
+        return;
+    }
+    let search_after = sel
+        .iter()
+        .map(|s| s.range().end)
+        .max()
+        .unwrap_or(primary.range().end);
+    let Some(found) = find_next_occurrence(buf, &text, search_after) else {
+        return;
+    };
+    if sel.iter().any(|s| s.range() == found) {
+        return;
+    }
+    let idx = sel.push(Selection::new(found.start, found.end));
+    sel.set_primary(idx);
+}
+
+/// `Ctrl+Shift+L` — VS Code's "Select All Occurrences of Find Match":
+/// selects the word under the primary cursor (or, if it's already a
+/// selection, its own text), then adds one extra selection per further
+/// occurrence in the buffer, in document order starting right after the
+/// first. The original word/selection stays primary. A no-op when
+/// there's no word/selection to search for.
+fn vscode_select_all_occurrences<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections) {
+    let primary = *sel.primary();
+    let target = if primary.is_cursor() {
+        match word_range_at(buf, ctx, primary.head) {
+            Some(range) => range,
+            None => return,
+        }
+    } else {
+        primary.range()
+    };
+    let text = text_in_range(buf, target);
+    if text.is_empty() {
+        return;
+    }
+    let mut ranges = vec![target];
+    let mut cur = target.end;
+    while let Some(found) = find_next_occurrence(buf, &text, cur) {
+        if found == target {
+            break;
+        }
+        ranges.push(found);
+        cur = found.end;
+    }
+    *sel = Selections::single(Selection::new(target.start, target.end));
+    for range in ranges.into_iter().skip(1) {
+        sel.push(Selection::new(range.start, range.end));
+    }
+}
+
+/// `Ctrl+Alt+Up` — adds an extra cursor one line above the topmost cursor
+/// already in `sel`, at the same column as the primary (clamped to that
+/// line's own length), which becomes primary. A no-op already at line
+/// `0`, or when a cursor is already there.
+fn vscode_add_cursor_above<B: TextBuffer>(buf: &B, sel: &mut Selections) {
+    let col = sel.primary().head.col;
+    let min_line = sel.iter().map(|s| s.head.line).min().unwrap_or(0);
+    let Some(line) = min_line.checked_sub(1) else {
+        return;
+    };
+    let pos = Pos::new(line, col.min(buf.line_len(line)));
+    if sel.iter().any(|s| *s == Selection::cursor(pos)) {
+        return;
+    }
+    let idx = sel.push(Selection::cursor(pos));
+    sel.set_primary(idx);
+}
+
+/// `Ctrl+Alt+Down` — adds an extra cursor one line below the bottommost
+/// cursor already in `sel`, at the same column as the primary (clamped to
+/// that line's own length), which becomes primary. A no-op already on the
+/// buffer's last line, or when a cursor is already there.
+fn vscode_add_cursor_below<B: TextBuffer>(buf: &B, sel: &mut Selections) {
+    let col = sel.primary().head.col;
+    let max_line = sel.iter().map(|s| s.head.line).max().unwrap_or(0);
+    let last_line = buf.line_count().saturating_sub(1);
+    if max_line >= last_line {
+        return;
+    }
+    let line = max_line + 1;
+    let pos = Pos::new(line, col.min(buf.line_len(line)));
+    if sel.iter().any(|s| *s == Selection::cursor(pos)) {
+        return;
+    }
+    let idx = sel.push(Selection::cursor(pos));
+    sel.set_primary(idx);
 }
 
 /// `Alt+Up` — moves every merged block of touched lines up by one,
@@ -1970,19 +2286,22 @@ mod tests {
 
     #[test]
     fn an_unhandled_key_leaves_selections_untouched() {
+        // `Tab` has no grammar of its own yet (unlike every plain character,
+        // which `handle_key` now inserts).
         let mut buf = VecBuffer::from_text("abc");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
         let mut sel = Selections::cursor(Pos::new(0, 1));
 
         let effects = engine.handle_key(
-            Key::Char('x'),
+            Key::Named(NamedKey::Tab),
             Modifiers::default(),
             &mut buf,
             &mut sel,
             &ctx,
         );
         assert!(effects.is_empty());
+        assert_eq!(buf.text(), "abc");
         assert_eq!(sel.primary().head, Pos::new(0, 1));
     }
 
@@ -3039,5 +3358,502 @@ mod tests {
         // still runs the plain toggle rather than another chord dispatch.
         engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
         assert_eq!(buf.text(), "// abc");
+    }
+
+    // ── Typing ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn typing_a_plain_character_inserts_it_and_advances_the_cursor() {
+        let mut buf = VecBuffer::from_text("ac");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(
+            Key::Char('b'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 2)));
+    }
+
+    #[test]
+    fn typing_replaces_a_non_empty_selection() {
+        let mut buf = VecBuffer::from_text("foobar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 3), Pos::new(0, 6)));
+
+        engine.handle_key(
+            Key::Char('!'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "foo!");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 4)));
+    }
+
+    #[test]
+    fn plain_enter_splits_the_line_at_the_cursor() {
+        let mut buf = VecBuffer::from_text("abcd");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 2));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ab\ncd");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 0)));
+    }
+
+    #[test]
+    fn plain_backspace_deletes_the_character_behind_the_cursor() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 2));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ac");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 1)));
+    }
+
+    #[test]
+    fn plain_backspace_is_a_no_op_at_the_start_of_the_buffer() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    #[test]
+    fn plain_backspace_deletes_a_non_empty_selection_instead_of_one_character() {
+        let mut buf = VecBuffer::from_text("abcd");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 1), Pos::new(0, 3)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ad");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 1)));
+    }
+
+    #[test]
+    fn plain_delete_removes_the_character_ahead_of_the_cursor() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Delete),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ac");
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 1)));
+    }
+
+    #[test]
+    fn typing_two_cursors_inserts_at_both_independently() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(1, 1)));
+
+        engine.handle_key(
+            Key::Char('x'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ax\nbx");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 2), Pos::new(1, 2)]);
+    }
+
+    // ── Multi-cursor ─────────────────────────────────────────────────────
+
+    fn ctrl_alt() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_d_first_press_selects_the_word_under_the_cursor() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(0, 3))
+        );
+    }
+
+    #[test]
+    fn ctrl_d_again_adds_the_next_occurrence_as_a_new_primary_selection() {
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+
+        assert_eq!(sel.len(), 2);
+        let ranges: Vec<(Pos, Pos)> = sel.iter().map(|s| (s.anchor, s.head)).collect();
+        assert_eq!(
+            ranges,
+            vec![
+                (Pos::new(0, 0), Pos::new(0, 3)),
+                (Pos::new(0, 8), Pos::new(0, 11)),
+            ]
+        );
+        assert_eq!(sel.primary_index(), 1);
+    }
+
+    #[test]
+    fn ctrl_d_wraps_around_to_the_start_of_the_buffer() {
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        // Start on the *second* "foo" so the next occurrence search has to
+        // wrap back around to the first one.
+        let mut sel = Selections::cursor(Pos::new(0, 9));
+
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+
+        assert_eq!(sel.len(), 2);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 0), Pos::new(0, 3))
+        );
+    }
+
+    #[test]
+    fn ctrl_d_is_a_no_op_with_no_further_occurrence() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_shift_l_selects_every_occurrence_of_the_word() {
+        let mut buf = VecBuffer::from_text("foo bar foo foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('l'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 3);
+        let ranges: Vec<(Pos, Pos)> = sel.iter().map(|s| (s.anchor, s.head)).collect();
+        assert_eq!(
+            ranges,
+            vec![
+                (Pos::new(0, 0), Pos::new(0, 3)),
+                (Pos::new(0, 8), Pos::new(0, 11)),
+                (Pos::new(0, 12), Pos::new(0, 15)),
+            ]
+        );
+        // The original word stays primary.
+        assert_eq!(sel.primary_index(), 0);
+    }
+
+    #[test]
+    fn ctrl_alt_down_adds_a_cursor_below_at_the_same_column() {
+        let mut buf = VecBuffer::from_text("abc\nabc\nabc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 2));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Down),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 2)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Down),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 3);
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(2, 2)));
+
+        // No fourth line — a further press is a no-op.
+        engine.handle_key(
+            Key::Named(NamedKey::Down),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 3);
+    }
+
+    #[test]
+    fn ctrl_alt_up_adds_a_cursor_above_at_the_same_column() {
+        let mut buf = VecBuffer::from_text("abc\nabc\nabc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(2, 1));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Up),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel.primary(), &Selection::cursor(Pos::new(1, 1)));
+
+        // Already at line 0 for the topmost cursor — a further press is a
+        // no-op.
+        engine.handle_key(
+            Key::Named(NamedKey::Up),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        engine.handle_key(
+            Key::Named(NamedKey::Up),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 3);
+        engine.handle_key(
+            Key::Named(NamedKey::Up),
+            ctrl_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 3);
+    }
+
+    #[test]
+    fn escape_with_several_selections_drops_every_extra_one() {
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 2);
+
+        engine.handle_key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.len(), 1);
+        assert_eq!(
+            sel.primary(),
+            &Selection::new(Pos::new(0, 8), Pos::new(0, 11))
+        );
+    }
+
+    #[test]
+    fn multi_cursor_delete_removes_each_selection_independently() {
+        // Two selections on the same line, from a Ctrl+D "add next
+        // occurrence" pair — deleting both must remove each one's own text
+        // without the first deletion shifting the second's own range.
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), " bar ");
+    }
+
+    #[test]
+    fn paste_distributes_one_piece_per_cursor_when_counts_match() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(1, 1)));
+
+        engine.paste("X\nY", false, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "aX\nbY");
+    }
+
+    #[test]
+    fn paste_repeats_the_whole_clipboard_when_counts_do_not_match() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(1, 1)));
+
+        // Two cursors, three clipboard lines: no 1:1 mapping, so each
+        // cursor gets the whole text.
+        engine.paste("X\nY\nZ", false, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "aX\nY\nZ\nbX\nY\nZ");
+    }
+
+    #[test]
+    fn select_all_after_a_multi_cursor_edit_then_typing_does_not_panic() {
+        // Regression guard: a multi-cursor edit followed by Ctrl+A then
+        // typing must not leave any stale extra selection around to
+        // underflow a later edit — `Ctrl+A` always rebuilds `sel` from
+        // scratch as a single whole-buffer selection, so there is nothing
+        // left over by the time a further key types over it.
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 2);
+
+        engine.handle_key(
+            Key::Char('x'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+
+        engine.handle_key(Key::Char('a'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.len(), 1);
+
+        engine.handle_key(
+            Key::Char('!'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "!");
+        assert_eq!(sel.len(), 1);
+    }
+}
+
+/// Property: typing the same text with N cursors active, one per line,
+/// produces exactly the outcome N independent single-cursor runs would —
+/// each cursor's own line ends up exactly as it would if it had been the
+/// only cursor in the buffer, since none of their edits can overlap.
+#[cfg(test)]
+mod multicursor_typing_property {
+    use proptest::prelude::*;
+    use quadraui_text::VecBuffer;
+
+    use super::{EditEngine, HostContext};
+    use quadraui_text::{Key, Modifiers, Pos, Selection, Selections, TextBuffer};
+
+    proptest! {
+        #[test]
+        fn n_cursors_typing_matches_n_independent_single_cursor_edits(
+            lines in prop::collection::vec("[a-z]{0,6}", 1..5),
+            cols in prop::collection::vec(0usize..8, 1..5),
+            typed in "[a-zA-Z0-9]{1,5}",
+        ) {
+            let n = lines.len().min(cols.len());
+            let lines: Vec<String> = lines.into_iter().take(n).collect();
+            let cols: Vec<usize> = cols.into_iter().take(n).collect();
+            let positions: Vec<Pos> = lines
+                .iter()
+                .zip(&cols)
+                .enumerate()
+                .map(|(i, (line, col))| Pos::new(i, (*col).min(line.chars().count())))
+                .collect();
+            let buffer_text = lines.join("\n");
+            let ctx = HostContext::default();
+
+            // The multi-cursor run: every position in `positions` is a
+            // cursor active at once.
+            let mut multi_buf = VecBuffer::from_text(&buffer_text);
+            let mut sel = Selections::cursor(positions[0]);
+            for pos in &positions[1..] {
+                sel.push(Selection::cursor(*pos));
+            }
+            let mut engine = EditEngine::new();
+            for ch in typed.chars() {
+                engine.handle_key(Key::Char(ch), Modifiers::default(), &mut multi_buf, &mut sel, &ctx);
+            }
+
+            // N independent runs, each against its own fresh copy of the
+            // buffer with just that one cursor.
+            for (i, pos) in positions.iter().enumerate() {
+                let mut solo_buf = VecBuffer::from_text(&buffer_text);
+                let mut solo_sel = Selections::cursor(*pos);
+                let mut solo_engine = EditEngine::new();
+                for ch in typed.chars() {
+                    solo_engine.handle_key(Key::Char(ch), Modifiers::default(), &mut solo_buf, &mut solo_sel, &ctx);
+                }
+                prop_assert_eq!(
+                    multi_buf.line(i).map(|l| l.into_owned()),
+                    solo_buf.line(i).map(|l| l.into_owned()),
+                );
+            }
+        }
     }
 }

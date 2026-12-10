@@ -132,6 +132,11 @@ impl Keymap for VsCodeKeymap {
 /// engine's back out after, rather than rebuilding the engine via
 /// [`VimEngine::from_state`] (which would also reset mode, any pending
 /// count/chord, and an in-progress Insert session).
+///
+/// Vim mode's own policy for extra selections (`VsCodeKeymap`'s multi-
+/// cursor commands have no vim equivalent): once a key leaves the engine
+/// in Normal mode, every selection beyond the primary is dropped — see
+/// [`Keymap::handle_key`]'s impl below.
 pub struct VimKeymap {
     engine: VimEngine,
     pub ctx: VimHostContext,
@@ -169,6 +174,18 @@ impl Keymap for VimKeymap {
         self.engine.set_selections(selections.clone());
         let effects = self.engine.handle_key_mod(doc, &self.ctx, key, mods);
         *selections = self.engine.selections().clone();
+        // `quadraui-vim`'s own grammar has no multi-cursor commands of its
+        // own (`VimEngine` doesn't add extra selections); the only way
+        // more than one can reach here is inherited from `VsCodeKeymap`
+        // across a runtime keymap swap (e.g. a `Ctrl+D` multi-cursor edit,
+        // then switching to vim mid-session). Vim mode's own documented
+        // policy for that case is to collapse back to the primary as soon
+        // as it returns to Normal — the one mode every vim command leaves
+        // the engine in between keystrokes, so this is never visible
+        // mid-chord, only once a command has actually finished.
+        if self.engine.mode() == quadraui_vim::Mode::Normal && selections.len() > 1 {
+            selections.retain_primary_only();
+        }
         effects
     }
 
@@ -181,7 +198,7 @@ impl Keymap for VimKeymap {
 mod tests {
     use super::*;
     use crate::document::UndoKind;
-    use quadraui_text::{NamedKey, Pos};
+    use quadraui_text::{NamedKey, Pos, Selection};
 
     #[test]
     fn vscode_keymap_moves_the_shared_selections() {
@@ -198,6 +215,29 @@ mod tests {
             &mut sel,
         );
         assert_eq!(sel.primary().head, Pos::new(0, 6));
+    }
+
+    #[test]
+    fn vim_mode_collapses_inherited_extra_selections_once_it_sees_normal_mode() {
+        // Selections carrying more than one entry only ever reach a fresh
+        // `VimKeymap` by inheritance across a runtime keymap swap (a
+        // `VsCodeKeymap` multi-cursor edit, then switching to vim) — vim's
+        // own grammar never adds one. `VimEngine::new` starts in Normal
+        // mode, so even a key it treats as a complete no-op there (an
+        // unmodified `Escape`) still collapses the inherited extras.
+        let mut doc = Document::from_text("hello world", UndoKind::Linear);
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+        sel.push(Selection::cursor(Pos::new(0, 6)));
+        assert_eq!(sel.len(), 2);
+
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.handle_key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+        );
+        assert_eq!(sel.len(), 1);
     }
 
     #[test]

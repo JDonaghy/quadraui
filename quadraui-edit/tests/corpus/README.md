@@ -2,7 +2,8 @@
 
 The `*.toml` files in this directory are a hand-written fixture corpus for
 `EditEngine`, one conformance area per file (`motion.toml`, `clipboard.toml`,
-`lines.toml`, `comment.toml`). Each holds a list of `[[case]]` fixtures:
+`lines.toml`, `comment.toml`, `multicursor.toml`). Each holds a list of
+`[[case]]` fixtures:
 
 ```toml
 [[case]]
