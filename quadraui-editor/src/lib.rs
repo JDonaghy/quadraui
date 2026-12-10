@@ -12,6 +12,17 @@
 //! this crate has no opinion on what produced an edit or how the result is
 //! painted.
 //!
+//! On top of `Document`, [`Editor`] owns a whole editing session by id:
+//! every open document, every [`View`] onto one (several views may show
+//! the same document and stay consistent — [`Editor::handle_key`] re-maps
+//! every other view by the edits one just made), the [`Keymap`] each view
+//! swaps at runtime (vim <-> VS Code, over the same selections), and the
+//! registers/global marks they share. [`EditorHost`] is the one trait a
+//! host implements back: clipboard, save, cross-file jump, unrecognised
+//! commands, and status messages — everything else (undo/redo, mode
+//! tracking, the in-process clipboard fallback) [`Editor`] already
+//! handles by default.
+//!
 //! # Example
 //!
 //! ```
@@ -27,5 +38,13 @@
 //! ```
 
 pub mod document;
+pub mod host;
+pub mod keymap;
+pub mod registers;
+pub mod view;
 
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
+pub use host::EditorHost;
+pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
+pub use registers::{GlobalMarks, Registers};
+pub use view::{DocumentId, Editor, View, ViewId};
