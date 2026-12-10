@@ -411,10 +411,13 @@ selections = [
 ]
 
 [[case]]
+# `Tab` has no grammar of its own yet — every plain character is now typed
+# in place (see multicursor.toml's "typing" cases), so this corpus needs a
+# key that's still genuinely unhandled to pin that "do nothing" case.
 label = "motion:an unhandled key leaves selections untouched"
 lines = ["abc"]
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
-keys = "x"
+keys = "<Tab>"
 
 [case.expect]
 lines = ["abc"]

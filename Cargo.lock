@@ -3614,6 +3614,7 @@ dependencies = [
 name = "quadraui-edit"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "quadraui-text",
  "serde",
  "toml 0.9.12+spec-1.1.0",

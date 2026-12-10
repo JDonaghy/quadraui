@@ -16,11 +16,18 @@
 //! VS Code-style keymap, which never has a separate "Normal mode" cursor
 //! state to reconcile with the editor's.
 //!
-//! This first slice ports only motions: arrow keys, `Ctrl+Left`/`Right`
-//! word motions, `Home`/`End` (with smart-Home), `Ctrl+Home`/`End`, and
-//! `PageUp`/`PageDown`. Every motion collapses each selection to a cursor
-//! at the new position — selection extension (`Shift+...`), editing, and
-//! clipboard/undo effects are later work on top of this same loop.
+//! Covers motions (arrow keys, `Ctrl+Left`/`Right` word motions, `Home`/
+//! `End` with smart-Home, `Ctrl+Home`/`End`, `PageUp`/`PageDown`, each with
+//! a `Shift+...` extend variant), typing (plain characters, `Enter`,
+//! `Backspace`/`Delete`), clipboard (`Ctrl+C`/`Ctrl+X`/`Ctrl+V`), the
+//! line-shaping and comment-toggle commands, and multi-cursor (`Ctrl+D`,
+//! `Ctrl+Shift+L`, `Ctrl+Alt+Up`/`Down`, `Escape`) — every one of them
+//! already generic over however many selections `Selections` holds, since
+//! each operates on the whole set rather than on one cursor it owns
+//! itself. This engine keeps no undo history of its own: every call
+//! applies its edits straight to the buffer it's handed, and grouping
+//! those into one undo step (so a host's `Ctrl+Z` reverts a whole
+//! multi-cursor edit at once) is the host's own job.
 //!
 //! # Example
 //!
