@@ -166,9 +166,12 @@ impl Primitive for Toolbar {
 
     /// The bar's own intrinsic main-axis extent: the summed width of
     /// every item, clamped to `avail`, with one text row on the cross
-    /// axis. A container that stretches its children ignores this; one
-    /// that sizes a toolbar to its content gets a strip exactly as wide
-    /// as the buttons it holds.
+    /// axis — two, on a cell grid, when any top-level
+    /// [`ToolbarButton::Group`] carries a `caption` (see
+    /// [`super::cell_paint::draw_group_horizontal`]'s own caption row). A
+    /// container that stretches its children ignores this; one that
+    /// sizes a toolbar to its content gets a strip exactly as wide (and,
+    /// on TUI, as tall) as the buttons it holds need.
     fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
         // Both arms are unit-agnostic code in the widget module: the
         // cell measurer is `cell_item_width` (which needs no terminal
@@ -188,7 +191,25 @@ impl Primitive for Toolbar {
             }
         };
         let row = match ctx.units() {
-            Units::Cells => 1.0,
+            // A pixel backend has no analogous row growth today — a
+            // captioned `Group` is TUI-only (see this module's own
+            // `caption` field doc) — so `ctx.line_height` is unaffected.
+            Units::Cells => {
+                let has_group_caption = self.buttons.iter().any(|btn| {
+                    matches!(
+                        btn,
+                        ToolbarButton::Group {
+                            caption: Some(_),
+                            ..
+                        }
+                    )
+                });
+                if has_group_caption {
+                    2.0
+                } else {
+                    1.0
+                }
+            }
             Units::Pixels => ctx.line_height,
         };
         crate::NaturalSize::new(Some(total.min(avail.width)), Some(row))
@@ -1097,6 +1118,70 @@ mod tests {
         out
     }
 
+    /// [`Primitive::measure`]'s `Units::Cells` arm reports a 2-row
+    /// natural height once any top-level [`ToolbarButton::Group`] carries
+    /// a `caption`, and the plain 1-row height otherwise — the "extra
+    /// row" accounting [`super::cell_paint::draw_group_horizontal`]'s own
+    /// caption row needs a caller to actually reserve.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn measure_grows_one_row_for_a_captioned_group_on_a_cell_grid() {
+        let plain = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            action("tb:a", "A", true),
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:g"),
+                items: vec![action("tb:g0", "G0", true)],
+                exclusive: false,
+                label: None,
+                caption: None,
+            },
+        ]);
+        let captioned = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            action("tb:a", "A", true),
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:g"),
+                items: vec![action("tb:g0", "G0", true)],
+                exclusive: false,
+                label: None,
+                caption: Some("Caption".to_string()),
+            },
+        ]);
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let avail = Size::new(1000.0, 1000.0);
+        assert_eq!(
+            Primitive::measure(&plain, &ctx, avail).height,
+            Some(1.0),
+            "no captioned group: plain 1-row height"
+        );
+        assert_eq!(
+            Primitive::measure(&captioned, &ctx, avail).height,
+            Some(2.0),
+            "a captioned group reserves the extra caption row"
+        );
+    }
+
+    /// The same captioned bar on a pixel surface keeps the plain 1-row
+    /// natural height — a caption is TUI-only today (see
+    /// [`ToolbarButton::Group`]'s own `caption` field doc), so a pixel
+    /// backend's `ctx.line_height` is unaffected.
+    #[test]
+    fn measure_pixel_height_is_unaffected_by_a_captioned_group() {
+        let captioned =
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+                id: WidgetId::new("tb:g"),
+                items: vec![action("tb:g0", "G0", true)],
+                exclusive: false,
+                label: None,
+                caption: Some("Caption".to_string()),
+            }]);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let avail = Size::new(1000.0, 1000.0);
+        assert_eq!(
+            Primitive::measure(&captioned, &ctx, avail).height,
+            Some(ctx.line_height)
+        );
+    }
+
     fn pointer(kind: PointerKind, x: f32, y: f32) -> RoutedEvent {
         RoutedEvent::Pointer {
             kind,
@@ -1442,6 +1527,7 @@ mod tests {
                 items: vec![action("tb:g0", "G0", true), action("tb:g1", "G1", true)],
                 exclusive: false,
                 label: None,
+                caption: None,
             },
         ]);
         let id = |part| Toolbar::part_id(&bar.buttons, part);
@@ -1517,6 +1603,7 @@ mod tests {
                 ],
                 exclusive: false,
                 label: None,
+                caption: None,
             },
         ]);
         // Full: "X" (5) + the group's own bracket (6*3 + 1 = 19) = 24,

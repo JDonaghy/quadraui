@@ -207,6 +207,7 @@ impl HoverBoard {
                 ],
                 exclusive: false,
                 label: None,
+                caption: None,
             },
             ToolbarButton::MenuButton {
                 id: id("hover:tb:sort"),

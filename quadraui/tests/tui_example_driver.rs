@@ -2625,6 +2625,86 @@ fn toolbar_initial_screen_paints_action_buttons() {
     );
 }
 
+/// The "Align" `Group` paints a visible caption under its shared
+/// bracket, distinct from "Left"/"Right" (the children's own labels) —
+/// the `ToolbarButton::Group::caption` field this demo exercises.
+#[test]
+fn toolbar_group_caption_paints_under_the_bracket() {
+    let driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Align"),
+        "the group's own caption:\n{screen}"
+    );
+    assert!(driver.screen_contains("Left"), "left child:\n{screen}");
+    assert!(driver.screen_contains("Right"), "right child:\n{screen}");
+
+    let (_, caption_y) = driver
+        .find("Align")
+        .unwrap_or_else(|| panic!("caption must be locatable:\n{screen}"));
+    let (_, left_y) = driver
+        .find("Left")
+        .unwrap_or_else(|| panic!("Left child must be locatable:\n{screen}"));
+    assert_ne!(
+        caption_y, left_y,
+        "the caption paints on its own row, separate from the children:\n{screen}"
+    );
+}
+
+/// Clicking either child of the "Align" group flips which one is
+/// `is_active` — the same toggle-group click round-trip a standalone
+/// exclusive `Group` already gets, now with a caption painted alongside
+/// it.
+#[test]
+fn toolbar_group_caption_click_on_child_still_dispatches() {
+    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+
+    let before = driver.screen();
+    let (x, y) = driver
+        .find("Right")
+        .unwrap_or_else(|| panic!("Right child must be visible:\n{before}"));
+    driver.mouse_down(x, y);
+    driver.mouse_up(x, y);
+
+    let after = driver.screen();
+    assert!(
+        after.contains("Align right"),
+        "clicking Right should update the status line:\n{after}"
+    );
+    // The caption must still be there after the click re-render.
+    assert!(
+        after.contains("Align"),
+        "the caption survives a click re-render:\n{after}"
+    );
+}
+
+/// Every [`ToolbarVAlign`] the demo's `v` key cycles through still leaves
+/// the group's caption on screen — [`toolbar_app::ToolbarApp`]'s 3-row
+/// slot has room for it on `Top`, `Center` and `Bottom` alike.
+#[test]
+fn toolbar_group_caption_survives_every_valign() {
+    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+    assert!(
+        driver.screen_contains("Align"),
+        "Top (the initial valign):\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('v');
+    assert!(
+        driver.screen_contains("Align"),
+        "Center:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('v');
+    assert!(
+        driver.screen_contains("Align"),
+        "Bottom:\n{}",
+        driver.screen()
+    );
+}
+
 #[test]
 fn toolbar_tab_moves_focus_to_first_enabled_button() {
     // Initially no button is focused. First Tab should land on the first
@@ -11842,10 +11922,12 @@ fn toolbar_items_pack_left_to_right_in_one_row() {
     // each item's left edge, so any packing drift rewrites this row.
     assert_eq!(
         row_containing(&screen, "Continue").trim_end(),
-        "[ ▶ Continue (1) ][ ⏸ Pause (2) ] │[ * Filter (3) ][ % Reset (4) ] │[ Debug ] running"
+        "[ ▶ Continue (1) ][ ⏸ Pause (2) ] │[ * Filter (3) ][ % Reset (4) ] │[ Debug ][  Left  │  Right  ] running"
     );
 
-    let labels = ["Continue", "Pause", "Filter", "Reset", "Debug"];
+    let labels = [
+        "Continue", "Pause", "Filter", "Reset", "Debug", "Left", "Right",
+    ];
     assert_packed_in_one_row(&bounds_of(&driver, &labels), &labels);
 }
 

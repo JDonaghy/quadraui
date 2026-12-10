@@ -110,11 +110,13 @@ fn tui_tiered_buttons(
                         items,
                         exclusive,
                         label,
+                        caption,
                     } => ToolbarButton::Group {
                         id: *id,
                         items: items.iter().map(tui_group_child_icon_only).collect(),
                         exclusive: *exclusive,
                         label: label.clone(),
+                        caption: caption.clone(),
                     },
                     other => other.clone(),
                 })

@@ -3341,6 +3341,7 @@ class _ToolbarButtonField(TypedDict):
     width: ToolbarItemWidth
 
 class _ToolbarButtonGroup(TypedDict):
+    caption: NotRequired[Optional[str]]  # Optional **visible** caption painted under (or, when there's no room under, over) the group's shared bracket frame — e.g.
     exclusive: NotRequired[bool]  # When true, exactly one child is `is_active` and a click on any child reports `ToolbarEvent::GroupSelected` instead of `ToolbarEvent::ButtonClicked` — see `Toolbar::click`.
     id: WidgetId
     items: List[ToolbarButton]
