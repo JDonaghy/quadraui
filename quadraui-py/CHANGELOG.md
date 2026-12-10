@@ -12,6 +12,7 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ### Added
 
 - `quadraui.app.Table`, `TreeTable`, `List` and `IconGrid` take `draggable=`/`drop_target=` and `on_drag_started(detail)`/`on_drag_over(source, source_detail, target_detail)`/`on_dropped(source, source_detail, target_detail)` callbacks over the generic drag-gesture wire event. Not yet forwarded by the Rust binding (`quadraui-py/src/lib.rs` has no `dispatch_drag_gesture`/`set_drag_roles` wiring), so these callbacks do not fire from a real gesture yet (#3323).
+- `QuiApp.backend_caps()` reports a `"kitty_graphics"` key: whether this headless app's `TuiBackend` currently resolves Kitty-graphics support. `False` by default (there is no real terminal to probe headlessly); set the `QUADRAUI_TUI_GRAPHICS` environment variable to `"kitty"` or `"off"` before constructing `QuiApp` to force it either way, the same override `run_tui()` already honors on a live terminal, so a `quadraui.testing.Harness`-based test can black-box the image-preview wiring without one (#3339).
 
 ## [0.17.0] - 2026-12-09
 ### Added

@@ -86,3 +86,27 @@ def test_backend_caps_reports_the_headless_tui_vocabulary():
     assert isinstance(caps["kitty_keyboard"], bool)
     assert isinstance(caps["sgr_pixel_mouse"], bool)
     assert caps["color_depth"] in ("ansi16", "indexed256", "true_color")
+    assert caps["kitty_graphics"] is False
+
+
+def test_backend_caps_kitty_graphics_defaults_false_with_no_real_terminal(monkeypatch):
+    monkeypatch.delenv("QUADRAUI_TUI_GRAPHICS", raising=False)
+    app = QuiApp(10, 10)
+    assert app.backend_caps()["kitty_graphics"] is False
+
+
+def test_quadraui_tui_graphics_kitty_forces_backend_caps_kitty_graphics_true(monkeypatch):
+    # No real terminal to probe headlessly, so `QUADRAUI_TUI_GRAPHICS=kitty`
+    # -- read at `QuiApp` construction time, the same override
+    # `run_tui()` honors for a live terminal -- is the only way a
+    # `quadraui.testing.Harness`-based test forces Kitty-graphics support
+    # on without one.
+    monkeypatch.setenv("QUADRAUI_TUI_GRAPHICS", "kitty")
+    app = QuiApp(10, 10)
+    assert app.backend_caps()["kitty_graphics"] is True
+
+
+def test_quadraui_tui_graphics_off_keeps_backend_caps_kitty_graphics_false(monkeypatch):
+    monkeypatch.setenv("QUADRAUI_TUI_GRAPHICS", "off")
+    app = QuiApp(10, 10)
+    assert app.backend_caps()["kitty_graphics"] is False
