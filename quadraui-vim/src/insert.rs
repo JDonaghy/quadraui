@@ -401,7 +401,7 @@ pub(crate) fn handle_insert_key<B: TextBuffer>(
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, key);
     }
-    if is_ctrl_at(&key, mods) {
+    if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
         return end_session(engine, buf, ctx);
     }
@@ -424,7 +424,7 @@ pub(crate) fn handle_replace_key<B: TextBuffer>(
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, key);
     }
-    if is_ctrl_at(&key, mods) {
+    if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
         return end_session(engine, buf, ctx);
     }
@@ -447,8 +447,15 @@ fn one_shot_active(engine: &VimEngine) -> bool {
 /// [`ctrl_char`] (and so never ends up in a counted or `.`-repeated
 /// session's keys, which would otherwise call [`end_session`] again
 /// while the first call is still replaying, recursing without end).
-fn is_ctrl_at(key: &Key, mods: Modifiers) -> bool {
-    mods.ctrl && matches!(key, Key::Char('@'))
+/// While a multi-key sequence (`Ctrl-V`, `Ctrl-K`, `Ctrl-R`, `Ctrl-X`) is
+/// waiting for its next key, `Ctrl-@` is that key, not this command, so it
+/// is left to [`continue_pending`] (`Ctrl-V Ctrl-@` inserts `@` literally).
+fn is_ctrl_at(engine: &VimEngine, key: &Key, mods: Modifiers) -> bool {
+    let no_pending = engine
+        .insert
+        .as_ref()
+        .is_none_or(|s| matches!(s.pending, Pending::None));
+    no_pending && mods.ctrl && matches!(key, Key::Char('@'))
 }
 
 /// `Ctrl-O{cmd}`'s one key: feeds `key` to Normal mode's own dispatcher,
@@ -551,7 +558,14 @@ pub(crate) fn repeat_last_change<B: TextBuffer>(
     }
     let mut effects = vec![Effect::UndoGroupBegin];
     for (key, mods) in &last.keys {
-        apply_typed_key(engine, buf, ctx, key.clone(), *mods, is_replace);
+        effects.extend(apply_typed_key(
+            engine,
+            buf,
+            ctx,
+            key.clone(),
+            *mods,
+            is_replace,
+        ));
     }
     replay_repeats(engine, buf, ctx, last.entry, times, &last.keys);
     strip_stale_autoindent(engine, buf);
@@ -573,6 +587,9 @@ pub(crate) fn repeat_last_change<B: TextBuffer>(
     effects
 }
 
+/// Replays one recorded key, returning only the undo-group effects it
+/// produced (an arrow key's `UndoGroupEnd` + `UndoGroupBegin` split), so a
+/// replayed session keeps the same undo grouping the typed one had.
 fn apply_typed_key<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -580,12 +597,16 @@ fn apply_typed_key<B: TextBuffer>(
     key: Key,
     mods: Modifiers,
     is_replace: bool,
-) {
-    if is_replace {
-        type_replace_key(engine, buf, ctx, key, mods);
+) -> Vec<Effect> {
+    let effects = if is_replace {
+        type_replace_key(engine, buf, ctx, key, mods)
     } else {
-        type_insert_key(engine, buf, ctx, key, mods);
-    }
+        type_insert_key(engine, buf, ctx, key, mods)
+    };
+    effects
+        .into_iter()
+        .filter(|e| matches!(e, Effect::UndoGroupBegin | Effect::UndoGroupEnd))
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -1565,6 +1586,29 @@ mod tests {
     }
 
     #[test]
+    fn dot_replays_an_arrow_keys_undo_group_split() {
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('i'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Left));
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        assert_eq!(
+            effects,
+            vec![
+                quadraui_text::Effect::UndoGroupBegin,
+                quadraui_text::Effect::UndoGroupEnd,
+                quadraui_text::Effect::UndoGroupBegin,
+                quadraui_text::Effect::UndoGroupEnd,
+                quadraui_text::Effect::ModeChanged("Normal".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn ctrl_w_deletes_back_to_the_previous_word() {
         let mut buf = VecBuffer::from_text("foo bar");
         let ctx = HostContext::default();
@@ -1701,10 +1745,8 @@ mod tests {
 
     #[test]
     fn a_count_plus_ctrl_at_does_not_recurse() {
-        // `2i<C-@>`: with the old bug, `end_session`'s count replay typed
-        // the just-recorded `Ctrl-@` again, calling `end_session` from
-        // inside itself, forever. This must return instead of overflowing
-        // the stack.
+        // `2i<C-@>`: `Ctrl-@` is never recorded, so `end_session`'s count
+        // replay can't type it again and re-enter `end_session`.
         let mut buf = VecBuffer::from_text("ab");
         let ctx = HostContext::default();
         let mut engine = VimEngine::new();
@@ -1729,6 +1771,51 @@ mod tests {
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('@'), ctrl());
         engine.handle_key(&mut buf, &ctx, Key::Char('.'));
         assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn ctrl_v_ctrl_at_inserts_a_literal_at_and_stays_in_insert() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ifoo");
+        esc(&mut engine, &mut buf, &ctx);
+        keys(&mut engine, &mut buf, &ctx, "0i");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), ctrl());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('@'), ctrl());
+        assert_eq!(engine.mode(), Mode::Insert);
+        keys(&mut engine, &mut buf, &ctx, "x");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "@xfooab");
+    }
+
+    #[test]
+    fn ctrl_r_ctrl_at_is_the_register_key_not_ctrl_at() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ifoo");
+        esc(&mut engine, &mut buf, &ctx);
+        keys(&mut engine, &mut buf, &ctx, "0i");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), ctrl());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('@'), ctrl());
+        // The register wait consumed the key; no reinsert, still inserting.
+        assert_eq!(engine.mode(), Mode::Insert);
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "fooab");
+    }
+
+    #[test]
+    fn ctrl_v_ctrl_at_in_replace_mode_replaces_with_a_literal_at() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "R");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), ctrl());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('@'), ctrl());
+        assert_eq!(engine.mode(), Mode::Replace);
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "@b");
     }
 
     #[test]
