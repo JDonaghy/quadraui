@@ -44,6 +44,8 @@
 //! assert_eq!(sel.primary().head.col, 6);
 //! ```
 
+mod comment;
 mod engine;
 
+pub use comment::CommentStyleOwned;
 pub use engine::{EditEngine, HostContext};
