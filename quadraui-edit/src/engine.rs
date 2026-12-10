@@ -847,6 +847,113 @@ fn transform_each_selection_descending<B: TextBuffer>(
     });
 }
 
+/// Merges every selection's [`selected_line_span`] into disjoint blocks —
+/// each a list of the original indices it covers plus the block's own
+/// `(start, end)` line span — for a line-shaping command whose edits touch
+/// every line a block spans, not just the one line a lone cursor sits on.
+/// Two spans that share a line always merge, since a line two cursors
+/// both touch can only be edited once. When `merge_adjacent` is set, two
+/// spans on directly consecutive lines merge too: a command that swaps a
+/// block with its neighbouring line (`Alt+Up`/`Down`) needs that neighbour
+/// treated as part of one shared swap rather than each block's own,
+/// conflicting swap with it. Returned blocks are sorted ascending by
+/// `start`.
+fn merge_line_blocks(sel: &Selections, merge_adjacent: bool) -> Vec<(Vec<usize>, usize, usize)> {
+    let mut blocks: Vec<(Vec<usize>, usize, usize)> = sel
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let (start, end) = selected_line_span(*s);
+            (vec![idx], start, end)
+        })
+        .collect();
+    blocks.sort_by_key(|(_, start, _)| *start);
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i + 1 < blocks.len() {
+            let touches = if merge_adjacent {
+                blocks[i + 1].1 <= blocks[i].2 + 1
+            } else {
+                blocks[i + 1].1 <= blocks[i].2
+            };
+            if touches {
+                let next = blocks.remove(i + 1);
+                blocks[i].0.extend(next.0);
+                blocks[i].2 = blocks[i].2.max(next.2);
+                merged_any = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !merged_any {
+            break;
+        }
+    }
+    blocks
+}
+
+/// Runs `op` once per [`merge_line_blocks`] block rather than once per
+/// selection — the shape every VS Code line-shaping command
+/// (`Alt+Up`/`Down`, `Shift+Alt+Up`/`Down`, `Ctrl+]`/`[`) needs, since each
+/// works on whole lines and two cursors routinely share or neighbour one
+/// (`Ctrl+D`, `Alt+click`, two `Alt+Up` presses in a row). Computing each
+/// selection's edits independently against the unmutated buffer the way
+/// [`transform_each_selection_descending`] does would recompute the same
+/// line's edit twice, or two neighbouring blocks' conflicting swaps with
+/// the same line; grouping first and running `op` once per block avoids
+/// both.
+///
+/// `op` receives the buffer and the block's own `(start, end)` line span
+/// and returns its `Edit`s together with the function that places any
+/// position of its own once those edits land. That is ordinarily
+/// [`shift_through`] over the same edits, but a command whose edits aren't
+/// unambiguous at every position within the block — an insert landing
+/// exactly where a selection already sits, which [`shift_after_edit`]'s
+/// generic "anything at or after this point moves forward" rule resolves
+/// the wrong way when the selection is meant to stay with what's *before*
+/// the inserted text — supplies its own.
+fn transform_line_blocks<B: TextBuffer>(
+    buf: &mut B,
+    sel: &mut Selections,
+    merge_adjacent: bool,
+    mut op: impl FnMut(&B, usize, usize) -> (Vec<Edit>, Box<dyn Fn(Pos) -> Pos>),
+) {
+    let original = sel.as_slice().to_vec();
+    let mut blocks = merge_line_blocks(sel, merge_adjacent);
+    // Bottom of the buffer up, so a block's own edits never move a block
+    // whose turn hasn't come yet.
+    blocks.sort_by_key(|(_, start, _)| std::cmp::Reverse(*start));
+
+    let mut results: Vec<Option<Selection>> = vec![None; original.len()];
+    for (indices, start, end) in blocks {
+        let (edits, remap) = op(buf, start, end);
+        for settled in results.iter_mut().flatten() {
+            for edit in &edits {
+                *settled = Selection::new(
+                    shift_after_edit(settled.anchor, edit),
+                    shift_after_edit(settled.head, edit),
+                );
+            }
+        }
+        for edit in edits {
+            let applied = buf.apply(edit);
+            debug_assert!(applied.is_ok(), "computed edit must apply");
+        }
+        for idx in indices {
+            let s = original[idx];
+            results[idx] = Some(Selection::new(remap(s.anchor), remap(s.head)));
+        }
+    }
+
+    let mut next = 0;
+    sel.map(|_| {
+        let result = results[next].take().expect("every selection was processed");
+        next += 1;
+        result
+    });
+}
+
 /// Where `pos` lands once `edit` is applied to the buffer it names a
 /// position in: unchanged if `pos` is before `edit`'s own span; collapsed
 /// to a [`Edit::Delete`]'s own `range.start` if `pos` fell inside the
@@ -928,48 +1035,75 @@ fn end_of_inserted(pos: Pos, text: &str) -> Pos {
     shift_after_edit(pos, &Edit::insert(pos, text))
 }
 
-/// `Alt+Up` — moves every selection's touched lines up by one, swapping
-/// places with the line directly above the block. A no-op for a selection
-/// whose block already starts at line `0`. The moved block's own anchor
-/// and head follow their original text up with it (via [`shift_through`]
-/// over the same delete-then-insert this computes), landing one line
-/// higher with their columns unchanged.
+/// `Alt+Up` — moves every merged block of touched lines up by one,
+/// swapping places with the line directly above it (two blocks on
+/// consecutive lines merge into one shared swap via
+/// [`transform_line_blocks`]'s `merge_adjacent`, matching VS Code's own
+/// "the whole run moves together" behaviour rather than each block
+/// swapping with the same neighbour independently). A no-op for a block
+/// that already starts at line `0`. Every selection within the block
+/// follows its own text up with it, landing one line higher with its
+/// columns unchanged.
 fn vscode_move_lines_up<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
-    transform_each_selection_descending(buf, sel, |buf, s| {
-        let (start, end) = selected_line_span(s);
+    transform_line_blocks(buf, sel, true, |buf, start, end| {
         if start == 0 {
-            return (Vec::new(), s);
+            return (Vec::new(), Box::new(|pos| pos));
         }
         let above = start - 1;
         let above_text = buf.line(above).unwrap_or_default().to_string();
-        let delete = Edit::delete(whole_line_range(buf, above));
-        let insert = if end + 1 < buf.line_count() {
-            Edit::insert(Pos::new(end, 0), format!("{above_text}\n"))
-        } else {
-            Edit::insert(
-                Pos::new(end - 1, buf.line_len(end)),
-                format!("\n{above_text}"),
+        if end + 1 < buf.line_count() {
+            let edits = vec![
+                Edit::delete(whole_line_range(buf, above)),
+                Edit::insert(Pos::new(end, 0), format!("{above_text}\n")),
+            ];
+            let remap_edits = edits.clone();
+            (
+                edits,
+                Box::new(move |pos: Pos| shift_through(pos, &remap_edits))
+                    as Box<dyn Fn(Pos) -> Pos>,
             )
-        };
-        let edits = vec![delete, insert];
-        let result = Selection::new(
-            shift_through(s.anchor, &edits),
-            shift_through(s.head, &edits),
-        );
-        (edits, result)
+        } else {
+            // The block already reaches the buffer's last line, which has
+            // no line below it to insert `above_text` at the start of.
+            // Appending it after the block's own last character instead
+            // would land an insert exactly where a selection ending there
+            // already sits — a position `shift_after_edit`'s generic
+            // "at or after this point moves forward" rule pushes past the
+            // appended text, when it should stay with the block's own
+            // content. Replacing the whole above-plus-block span in one
+            // edit and remapping each position by its own line offset
+            // sidesteps that ambiguity entirely.
+            let block_text = line_span_text(buf, start, end);
+            let edits = vec![
+                Edit::delete(Range::new(
+                    Pos::new(above, 0),
+                    Pos::new(end, buf.line_len(end)),
+                )),
+                Edit::insert(Pos::new(above, 0), format!("{block_text}\n{above_text}")),
+            ];
+            (
+                edits,
+                Box::new(move |pos: Pos| {
+                    if pos.line >= start && pos.line <= end {
+                        Pos::new(pos.line - 1, pos.col)
+                    } else {
+                        pos
+                    }
+                }) as Box<dyn Fn(Pos) -> Pos>,
+            )
+        }
     });
 }
 
-/// `Alt+Down` — the mirror of [`vscode_move_lines_up`]: moves every
-/// selection's touched lines down by one, swapping places with the line
-/// directly below the block. A no-op for a selection whose block already
-/// ends on the buffer's last line.
+/// `Alt+Down` — the mirror of [`vscode_move_lines_up`]: moves every merged
+/// block of touched lines down by one, swapping places with the line
+/// directly below it. A no-op for a block that already ends on the
+/// buffer's last line.
 fn vscode_move_lines_down<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
-    transform_each_selection_descending(buf, sel, |buf, s| {
-        let (start, end) = selected_line_span(s);
+    transform_line_blocks(buf, sel, true, |buf, start, end| {
         let below = end + 1;
         if below >= buf.line_count() {
-            return (Vec::new(), s);
+            return (Vec::new(), Box::new(|pos| pos));
         }
         let below_text = buf.line(below).unwrap_or_default().to_string();
         let delete_range = if below + 1 >= buf.line_count() {
@@ -990,46 +1124,44 @@ fn vscode_move_lines_down<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
             Edit::delete(delete_range),
             Edit::insert(Pos::new(start, 0), format!("{below_text}\n")),
         ];
-        let result = Selection::new(
-            shift_through(s.anchor, &edits),
-            shift_through(s.head, &edits),
-        );
-        (edits, result)
+        let remap_edits = edits.clone();
+        (
+            edits,
+            Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
+        )
     });
 }
 
-/// `Shift+Alt+Up` — duplicates every selection's touched lines directly
-/// above themselves. The selection stays at the same line indices, which
-/// the new upper copy now occupies (the original shifts down) — VS Code's
-/// own "the duplicate becomes the thing you're editing" feel, letting
-/// repeated presses keep stacking copies upward.
+/// `Shift+Alt+Up` — duplicates every merged block of touched lines
+/// directly above itself. Every selection within the block stays at the
+/// same line indices, which the new upper copy now occupies (the original
+/// shifts down) — VS Code's own "the duplicate becomes the thing you're
+/// editing" feel, letting repeated presses keep stacking copies upward.
 fn vscode_copy_lines_up<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
-    transform_each_selection_descending(buf, sel, |buf, s| {
-        let (start, end) = selected_line_span(s);
+    transform_line_blocks(buf, sel, false, |buf, start, end| {
         let text = line_span_text(buf, start, end);
         let edits = vec![Edit::insert(Pos::new(start, 0), format!("{text}\n"))];
-        (edits, s)
+        (edits, Box::new(|pos: Pos| pos) as Box<dyn Fn(Pos) -> Pos>)
     });
 }
 
-/// `Shift+Alt+Down` — duplicates every selection's touched lines directly
-/// below themselves. The selection moves down by the block's own line
-/// count, onto the new copy — mirroring [`vscode_copy_lines_up`]'s "follow
-/// the duplicate" behaviour.
+/// `Shift+Alt+Down` — duplicates every merged block of touched lines
+/// directly below itself. Every selection within the block moves down by
+/// the block's own line count, onto the new copy — mirroring
+/// [`vscode_copy_lines_up`]'s "follow the duplicate" behaviour.
 fn vscode_copy_lines_down<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
-    transform_each_selection_descending(buf, sel, |buf, s| {
-        let (start, end) = selected_line_span(s);
+    transform_line_blocks(buf, sel, false, |buf, start, end| {
         let text = line_span_text(buf, start, end);
         let edits = vec![Edit::insert(
             Pos::new(end, buf.line_len(end)),
             format!("\n{text}"),
         )];
         let shift = end - start + 1;
-        let result = Selection::new(
-            Pos::new(s.anchor.line + shift, s.anchor.col),
-            Pos::new(s.head.line + shift, s.head.col),
-        );
-        (edits, result)
+        (
+            edits,
+            Box::new(move |pos: Pos| Pos::new(pos.line + shift, pos.col))
+                as Box<dyn Fn(Pos) -> Pos>,
+        )
     });
 }
 
@@ -1109,30 +1241,32 @@ fn dedent_width<B: TextBuffer>(buf: &B, line: usize, ctx: &HostContext) -> usize
     }
 }
 
-/// `Ctrl+]` — indents every line every selection touches by
-/// [`indent_unit`], shifting every selection's own columns on an affected
-/// line right by its width.
+/// `Ctrl+]` — indents every line every merged block of selections touches
+/// by [`indent_unit`], shifting every selection's own columns on an
+/// affected line right by its width. Two selections sharing a line merge
+/// into one block via [`transform_line_blocks`], so that line is indented
+/// once no matter how many cursors sit on it.
 fn vscode_indent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
     let unit = indent_unit(ctx);
-    transform_each_selection_descending(buf, sel, |_buf, s| {
-        let (start, end) = selected_line_span(s);
+    transform_line_blocks(buf, sel, false, |_buf, start, end| {
         let edits: Vec<Edit> = (start..=end)
             .map(|line| Edit::insert(Pos::new(line, 0), unit.clone()))
             .collect();
-        let result = Selection::new(
-            shift_through(s.anchor, &edits),
-            shift_through(s.head, &edits),
-        );
-        (edits, result)
+        let remap_edits = edits.clone();
+        (
+            edits,
+            Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
+        )
     });
 }
 
-/// `Ctrl+[` — outdents every line every selection touches by
-/// [`dedent_width`], skipping a line with no leading indentation to remove
-/// rather than deleting text that isn't there.
+/// `Ctrl+[` — outdents every line every merged block of selections touches
+/// by [`dedent_width`], skipping a line with no leading indentation to
+/// remove rather than deleting text that isn't there. Shares
+/// [`vscode_indent`]'s block-merging, so a line two cursors share is
+/// outdented once.
 fn vscode_outdent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
-    transform_each_selection_descending(buf, sel, |buf, s| {
-        let (start, end) = selected_line_span(s);
+    transform_line_blocks(buf, sel, false, |buf, start, end| {
         let edits: Vec<Edit> = (start..=end)
             .filter_map(|line| {
                 let width = dedent_width(buf, line, ctx);
@@ -1140,11 +1274,11 @@ fn vscode_outdent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostCo
                     .then(|| Edit::delete(Range::new(Pos::new(line, 0), Pos::new(line, width))))
             })
             .collect();
-        let result = Selection::new(
-            shift_through(s.anchor, &edits),
-            shift_through(s.head, &edits),
-        );
-        (edits, result)
+        let remap_edits = edits.clone();
+        (
+            edits,
+            Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
+        )
     });
 }
 
@@ -2330,6 +2464,46 @@ mod tests {
     }
 
     #[test]
+    fn alt_up_with_two_cursors_on_one_line_moves_the_shared_line_once() {
+        let mut buf = VecBuffer::from_text("x\nbb\ny");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+        sel.push(Selection::cursor(Pos::new(1, 2)));
+
+        engine.handle_key(Key::Named(NamedKey::Up), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "bb\nx\ny");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(0, 2)]);
+    }
+
+    #[test]
+    fn alt_up_with_cursors_on_adjacent_lines_moves_them_as_one_block() {
+        let mut buf = VecBuffer::from_text("l0\nl1\nl2\nl3");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+        sel.push(Selection::cursor(Pos::new(2, 0)));
+
+        engine.handle_key(Key::Named(NamedKey::Up), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "l1\nl2\nl0\nl3");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(1, 0)]);
+    }
+
+    #[test]
+    fn alt_up_on_the_last_line_at_eol_lands_the_cursor_on_the_moved_text() {
+        let mut buf = VecBuffer::from_text("x\na");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 1));
+
+        engine.handle_key(Key::Named(NamedKey::Up), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nx");
+        assert_eq!(sel.primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
     fn alt_down_swaps_the_cursors_line_with_the_one_below_it() {
         let mut buf = VecBuffer::from_text("a\nb\nc\nd");
         let ctx = HostContext::default();
@@ -2399,6 +2573,26 @@ mod tests {
         );
         assert_eq!(buf.text(), "a\na\nb");
         assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn shift_alt_up_with_two_cursors_on_one_line_duplicates_it_once() {
+        let mut buf = VecBuffer::from_text("ab\nc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+        sel.push(Selection::cursor(Pos::new(0, 2)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Up),
+            shift_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ab\nab\nc");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(0, 2)]);
     }
 
     #[test]
@@ -2477,6 +2671,18 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_bracket_right_with_two_cursors_on_one_line_indents_it_once() {
+        let mut buf = VecBuffer::from_text("x");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+        sel.push(Selection::cursor(Pos::new(0, 1)));
+
+        engine.handle_key(Key::Char(']'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "    x");
+    }
+
+    #[test]
     fn ctrl_bracket_right_inserts_a_tab_when_insert_spaces_is_false() {
         let mut buf = VecBuffer::from_text("a");
         let ctx = HostContext {
@@ -2502,6 +2708,18 @@ mod tests {
         assert_eq!(buf.text(), "x\ny");
         assert_eq!(sel.primary().anchor, Pos::new(0, 0));
         assert_eq!(sel.primary().head, Pos::new(1, 1));
+    }
+
+    #[test]
+    fn ctrl_bracket_left_with_two_cursors_on_one_line_outdents_it_once() {
+        let mut buf = VecBuffer::from_text("        x");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+        sel.push(Selection::cursor(Pos::new(0, 8)));
+
+        engine.handle_key(Key::Char('['), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "    x");
     }
 
     #[test]
