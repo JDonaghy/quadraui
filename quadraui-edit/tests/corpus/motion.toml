@@ -1,0 +1,470 @@
+# VS Code-behaviour corpus: cursor motions and selection extension.
+# Hand-written against VS Code's own default keybindings; see
+# tests/corpus/README.md for the fixture shape and provenance.
+
+[[case]]
+label = "motion:right wraps to the next line at the end of a line"
+lines = ["ab", "cd"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Right><Right><Right>"
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "motion:right is a no-op at the end of the buffer"
+lines = ["a"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Right>"
+
+[case.expect]
+lines = ["a"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "motion:left wraps to the end of the previous line"
+lines = ["ab", "cd"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<Left>"
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:left is a no-op at the start of the buffer"
+lines = ["ab"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Left>"
+
+[case.expect]
+lines = ["ab"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:up and down clamp the column to the destination line's length"
+lines = ["abcdef", "hi"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<Down><Up>"
+
+[case.expect]
+lines = ["abcdef", "hi"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:up is a no-op on the first line"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Up>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:down is a no-op on the last line"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<Down>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+
+[[case]]
+label = "motion:home toggles between first-non-blank and column zero"
+lines = ["  abc"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<Home><Home><Home>"
+
+[case.expect]
+lines = ["  abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:home on an all-blank line toggles end and column zero"
+lines = ["   "]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Home><Home>"
+
+[case.expect]
+lines = ["   "]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:end goes to one past the last character"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<End>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+end goes to the very end of the buffer"
+lines = ["abc", "defgh"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-End>"
+
+[case.expect]
+lines = ["abc", "defgh"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 5 }, head = { line = 1, col = 5 } }]
+
+[[case]]
+label = "motion:ctrl+home goes to the very start of the buffer"
+lines = ["abc", "defgh"]
+selections = [{ anchor = { line = 1, col = 5 }, head = { line = 1, col = 5 } }]
+keys = "<C-Home>"
+
+[case.expect]
+lines = ["abc", "defgh"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:page down moves by viewport rows, clamped to the buffer"
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+setup = "editor.viewportRows=10"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<PageDown>"
+
+[case.expect]
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+mode = "insert"
+selections = [{ anchor = { line = 10, col = 0 }, head = { line = 10, col = 0 } }]
+
+[[case]]
+label = "motion:page up clamps to the first line rather than underflowing"
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+setup = "editor.viewportRows=10"
+selections = [{ anchor = { line = 5, col = 0 }, head = { line = 5, col = 0 } }]
+keys = "<PageUp>"
+
+[case.expect]
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:page down clamps to the last line rather than overshooting"
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+setup = "editor.viewportRows=10"
+selections = [{ anchor = { line = 12, col = 0 }, head = { line = 12, col = 0 } }]
+keys = "<PageDown>"
+
+[case.expect]
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+mode = "insert"
+selections = [{ anchor = { line = 14, col = 0 }, head = { line = 14, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+right from the start of a word lands at the next separator"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "motion:ctrl+right stops at a lone separator character"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "motion:ctrl+right from a separator lands on the next word"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+
+[[case]]
+label = "motion:ctrl+right from the last word reaches the end of the buffer"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+
+[[case]]
+label = "motion:ctrl+left from the end of the buffer lands on the last word"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+
+[[case]]
+label = "motion:ctrl+left from a word lands on the separator before it"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "motion:ctrl+left from a separator lands on the previous word's start"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "motion:ctrl+left from a word lands on the first word's start"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+left is a no-op at the start of the buffer"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+right skips a whole blank line as one separator run"
+lines = ["foo", "", "bar"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo", "", "bar"]
+mode = "insert"
+selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+left skips a whole blank line as one separator run"
+lines = ["foo", "", "bar"]
+selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo", "", "bar"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:every selection moves independently"
+lines = ["abcdef"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]
+keys = "<Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+]
+
+[[case]]
+label = "motion:an unhandled key leaves selections untouched"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "x"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+effects = []
+
+[[case]]
+label = "motion:shift+right extends the selection, keeping the anchor"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<S-Right><S-Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:shift+left extends backwards, reversing the selection"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+keys = "<S-Left>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:a plain right after extending collapses to the selection's end"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<S-Right><S-Right><Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:a plain left after extending collapses to the selection's start"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+keys = "<S-Left><S-Left><Left>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "motion:shift+ctrl+right extends by word"
+lines = ["foo bar"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<CS-Right>"
+
+[case.expect]
+lines = ["foo bar"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "motion:shift extends every selection independently"
+lines = ["abcdef"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]
+keys = "<S-Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "select"
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 5 } },
+]
+
+[[case]]
+label = "motion:ctrl+l selects the current line and grows on repeat"
+lines = ["foo", "bar", "baz"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-l><C-l>"
+
+[case.expect]
+lines = ["foo", "bar", "baz"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+l on the last line selects to its end rather than past the buffer"
+lines = ["foo", "bar"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<C-l><C-l>"
+
+[case.expect]
+lines = ["foo", "bar"]
+mode = "select"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+l covers every line a multi-line selection touches"
+lines = ["foo", "bar", "baz", "qux"]
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 2, col = 1 } }]
+keys = "<C-l>"
+
+[case.expect]
+lines = ["foo", "bar", "baz", "qux"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 3, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+a selects the whole buffer and drops extra selections"
+lines = ["foo", "bar", "baz"]
+selections = [
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+  { anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } },
+]
+keys = "<C-a>"
+
+[case.expect]
+lines = ["foo", "bar", "baz"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+g asks the host to go to a line without touching the buffer"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-g>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+effects = [{ kind = "host_command", name = "goToLine", args = [] }]
