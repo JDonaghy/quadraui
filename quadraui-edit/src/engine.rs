@@ -556,11 +556,7 @@ fn line_span_text<B: TextBuffer>(buf: &B, start: usize, end: usize) -> String {
 }
 
 /// Folds [`shift_after_edit`] over `edits` in order, landing `pos` where it
-/// ends up once every one of them has been applied — the position a
-/// multi-[`Edit`] line-shaping command computes its own resulting
-/// [`Selection`] with, since [`transform_each_selection_descending`] applies
-/// a "solo" item's edits as given without re-deriving its caller-supplied
-/// result itself.
+/// ends up once every one of them has been applied.
 fn shift_through(pos: Pos, edits: &[Edit]) -> Pos {
     edits.iter().fold(pos, shift_after_edit)
 }
@@ -1180,8 +1176,9 @@ fn vscode_delete_lines<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
 
 /// `Ctrl+Enter` — inserts a blank line below each selection's own `head`
 /// line, ignoring the rest of its span (VS Code's own behaviour: this
-/// command cares only about the cursor, not what's selected). The
-/// selection itself doesn't move.
+/// command cares only about the cursor, not what's selected), and moves
+/// the cursor onto that new blank line — VS Code's `insertLineAfter`
+/// leaves you ready to type the new line, not back on the original text.
 fn vscode_insert_line_below<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     transform_each_selection_descending(buf, sel, |buf, s| {
         let line = s.head.line;
@@ -1190,26 +1187,21 @@ fn vscode_insert_line_below<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
         } else {
             vec![Edit::insert(Pos::new(line, buf.line_len(line)), "\n")]
         };
-        let result = Selection::new(
-            shift_through(s.anchor, &edits),
-            shift_through(s.head, &edits),
-        );
-        (edits, result)
+        let cursor = Pos::new(line + 1, 0);
+        (edits, Selection::cursor(cursor))
     });
 }
 
 /// `Ctrl+Shift+Enter` — inserts a blank line above each selection's own
 /// `head` line, same "ignores the rest of the span" behaviour as
-/// [`vscode_insert_line_below`]. The selection is pushed down by one line,
-/// keeping it on the same text, which the new blank line now precedes.
+/// [`vscode_insert_line_below`], and moves the cursor onto that new blank
+/// line — VS Code's `insertLineBefore` leaves you ready to type the new
+/// line, not pushed down onto the original text.
 fn vscode_insert_line_above<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     transform_each_selection_descending(buf, sel, |_buf, s| {
-        let edits = vec![Edit::insert(Pos::new(s.head.line, 0), "\n")];
-        let result = Selection::new(
-            shift_through(s.anchor, &edits),
-            shift_through(s.head, &edits),
-        );
-        (edits, result)
+        let line = s.head.line;
+        let edits = vec![Edit::insert(Pos::new(line, 0), "\n")];
+        (edits, Selection::cursor(Pos::new(line, 0)))
     });
 }
 
@@ -2622,7 +2614,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_enter_inserts_a_blank_line_below_without_moving_the_cursor() {
+    fn ctrl_enter_inserts_a_blank_line_below_and_moves_the_cursor_onto_it() {
         let mut buf = VecBuffer::from_text("a\nb");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
@@ -2636,11 +2628,11 @@ mod tests {
             &ctx,
         );
         assert_eq!(buf.text(), "a\n\nb");
-        assert_eq!(sel.primary().head, Pos::new(0, 0));
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
     }
 
     #[test]
-    fn ctrl_shift_enter_inserts_a_blank_line_above_and_follows_the_cursor_down() {
+    fn ctrl_shift_enter_inserts_a_blank_line_above_and_moves_the_cursor_onto_it() {
         let mut buf = VecBuffer::from_text("a\nb");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
@@ -2654,7 +2646,7 @@ mod tests {
             &ctx,
         );
         assert_eq!(buf.text(), "\na\nb");
-        assert_eq!(sel.primary().head, Pos::new(1, 0));
+        assert_eq!(sel.primary().head, Pos::new(0, 0));
     }
 
     #[test]
