@@ -53,8 +53,11 @@
 
 pub mod digraphs;
 mod engine;
+mod insert;
 pub mod motion;
 pub mod textobj;
 pub mod vim_regex;
 
-pub use engine::{default_display_width, FoldQuery, HostContext, Mode, VimEngine, VisualKind};
+pub use engine::{
+    default_autoindent, default_display_width, FoldQuery, HostContext, Mode, VimEngine, VisualKind,
+};

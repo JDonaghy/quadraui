@@ -5,14 +5,19 @@
 //! The grammar implemented here covers Normal-mode cursor motions with
 //! counts — `h`/`j`/`k`/`l` (and `<BS>`/`<Space>`/arrows), `w`/`W`/`b`/
 //! `B`/`e`/`E`/`ge`/`gE`, `0`/`^`/`$`/`g_`/`|`, `f`/`F`/`t`/`T`/`;`/`,`,
-//! `%` and `N%`, `(`/`)`/`{`/`}`, `gg`/`G`, `_`/`+`/`-`/`<CR>` — each
-//! delegating to a pure function in [`crate::motion`], plus `i` to enter
-//! Insert mode, `<Esc>` back to Normal, and `x` with a count. Operators
-//! (which will apply [`crate::textobj`]'s ranges), registers,
-//! `:`-commands, … are later work on top of this same loop.
+//! `%` and `N%`, `(`/`)`/`{`/`}`, `gg`/`G`, `_`/`+`/`-`/`<CR>`, `x` with a
+//! count, and `.` — each delegating to a pure function in
+//! [`crate::motion`]. `i`/`I`/`a`/`A`/`o`/`O`/`gi`/`gI`/`R` enter
+//! [`crate::insert`]'s Insert/Replace mode, which owns the grammar typed
+//! there and the host hooks it reads. Operators (which will apply
+//! [`crate::textobj`]'s ranges), registers, `:`-commands, … are later work
+//! on top of this same loop.
 
-use quadraui_text::{Edit, Effect, Key, NamedKey, Pos, Range, Selection, Selections, TextBuffer};
+use quadraui_text::{
+    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+};
 
+use crate::insert::{self, InsertState, LastChange};
 use crate::motion;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
@@ -27,6 +32,10 @@ use crate::motion;
 pub enum Mode {
     Normal,
     Insert,
+    /// `R` (and optionally `gR`, not yet implemented): typing overwrites
+    /// the character under the cursor instead of pushing it right, and
+    /// `<BS>` restores whatever character it overwrote.
+    Replace,
     Visual(VisualKind),
 }
 
@@ -38,6 +47,7 @@ impl Mode {
         match self {
             Mode::Normal => "Normal",
             Mode::Insert => "Insert",
+            Mode::Replace => "Replace",
             Mode::Visual(VisualKind::Char) => "Visual",
             Mode::Visual(VisualKind::Line) => "VisualLine",
             Mode::Visual(VisualKind::Block) => "VisualBlock",
@@ -117,6 +127,26 @@ pub struct HostContext {
     /// display column and `|`, so a host whose renderer measures
     /// characters differently passes its own measure here.
     pub display_width: fn(char) -> usize,
+    /// `'autoindent'`'s host hook: given the text of the line `<CR>`/`o`/
+    /// `O` is leaving, returns the indent text the new line starts with.
+    /// This crate holds no indent policy of its own — [`default_autoindent`]
+    /// (Vim's own `'autoindent'`, copying the leading whitespace) is this
+    /// field's default, so a host that wants something smarter (an LSP
+    /// formatter, a language-aware indenter) overrides the function
+    /// pointer; one that wants `'noautoindent'` sets it to `None`.
+    pub autoindent: Option<fn(&str) -> String>,
+    /// Host lookup for an `:iabbrev`/`:cabbrev`-style abbreviation: given
+    /// the word just typed, returns its expansion, or `None` if the word
+    /// isn't an abbreviation. This crate owns no abbreviation table — a
+    /// host wanting abbreviations wires its own table through this hook.
+    /// `None` (the default) means no abbreviations are defined.
+    pub abbrev_lookup: Option<fn(&str) -> Option<String>>,
+    /// Host lookup for `Ctrl-R{reg}`'s named register: given the register
+    /// letter typed after `Ctrl-R`, returns its contents to insert, or
+    /// `None` if the register is empty/unknown. This crate owns no
+    /// register store yet (`:h registers>` is a separate, larger area) —
+    /// `None` (the default) means every register reads back empty.
+    pub register_lookup: Option<fn(char) -> Option<String>>,
 }
 
 /// [`HostContext::display_width`]'s default: terminal cell width, with a
@@ -127,6 +157,15 @@ pub fn default_display_width(c: char) -> usize {
         return 2;
     }
     c.width().unwrap_or(1)
+}
+
+/// [`HostContext::autoindent`]'s default: Vim's own `'autoindent'`, which
+/// Neovim enables out of the box — the new line starts with whatever
+/// leading spaces/tabs `line` has.
+pub fn default_autoindent(line: &str) -> String {
+    line.chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .collect()
 }
 
 impl Default for HostContext {
@@ -145,6 +184,9 @@ impl Default for HostContext {
             viewport_rows: 24,
             fold_query: None,
             display_width: default_display_width,
+            autoindent: Some(default_autoindent),
+            abbrev_lookup: None,
+            register_lookup: None,
         }
     }
 }
@@ -165,17 +207,32 @@ impl HostContext {
 /// implementation (the reference [`quadraui_text::VecBuffer`], a rope, …).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VimEngine {
-    mode: Mode,
-    selections: Selections,
-    pending_count: Option<usize>,
+    pub(crate) mode: Mode,
+    pub(crate) selections: Selections,
+    pub(crate) pending_count: Option<usize>,
     /// The display column `j`/`k` aim for (Vim's `w_curswant`);
     /// `None` when the next vertical motion should take it from the
     /// cursor (Vim's `w_set_curswant`).
-    curswant: Option<usize>,
+    pub(crate) curswant: Option<usize>,
     /// A multi-key command waiting for its next key.
     pending: Pending,
     /// The last `f`/`F`/`t`/`T` and its character, for `;`/`,`.
     last_find: Option<(motion::FindKind, char)>,
+    /// The active Insert/Replace session's transient state — multi-key
+    /// pending input (`Ctrl-V{char}`, `Ctrl-K{digraph}`, …), the keys typed
+    /// so far (for the count-at-`<Esc>` repeat and `.`), and whether an
+    /// arrow key has broken it. `None` outside [`Mode::Insert`]/
+    /// [`Mode::Replace`].
+    pub(crate) insert: Option<InsertState>,
+    /// The text inserted by the most recently *completed* Insert/Replace
+    /// session — what `Ctrl-A`/`Ctrl-@` reinsert.
+    pub(crate) last_inserted_text: String,
+    /// Where the cursor was when Insert/Replace mode was last left (before
+    /// `<Esc>`'s own leftward step) — Vim's `` `^ `` mark, what `gi` returns
+    /// to.
+    pub(crate) last_insert_left_pos: Option<Pos>,
+    /// The last completed Insert/Replace session, replayed by `.`.
+    pub(crate) last_change: Option<LastChange>,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -204,6 +261,10 @@ impl VimEngine {
             curswant: None,
             pending: Pending::None,
             last_find: None,
+            insert: None,
+            last_inserted_text: String::new(),
+            last_insert_left_pos: None,
+            last_change: None,
         }
     }
 
@@ -227,6 +288,10 @@ impl VimEngine {
             curswant: None,
             pending: Pending::None,
             last_find: None,
+            insert: None,
+            last_inserted_text: String::new(),
+            last_insert_left_pos: None,
+            last_change: None,
         }
     }
 
@@ -240,17 +305,33 @@ impl VimEngine {
         &self.selections
     }
 
-    /// Handles one key, applying any resulting [`Edit`]s to `buf` and
-    /// returning the [`Effect`]s the host should carry out, in order.
+    /// Handles one key with no modifiers held — shorthand for
+    /// [`VimEngine::handle_key_mod`] with [`Modifiers::default`].
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         buf: &mut B,
         ctx: &HostContext,
         key: Key,
     ) -> Vec<Effect> {
+        self.handle_key_mod(buf, ctx, key, Modifiers::default())
+    }
+
+    /// Handles one key, applying any resulting [`Edit`]s to `buf` and
+    /// returning the [`Effect`]s the host should carry out, in order.
+    /// `mods` names which modifiers were held — Insert mode's `Ctrl-W`/
+    /// `Ctrl-R`/… chords need [`Modifiers::ctrl`]; every other mode in this
+    /// crate's current grammar ignores it.
+    pub fn handle_key_mod<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        key: Key,
+        mods: Modifiers,
+    ) -> Vec<Effect> {
         match self.mode {
             Mode::Normal => self.handle_normal_key(buf, ctx, key),
-            Mode::Insert => self.handle_insert_key(buf, key),
+            Mode::Insert => insert::handle_insert_key(self, buf, ctx, key, mods),
+            Mode::Replace => insert::handle_replace_key(self, buf, ctx, key, mods),
             // Entering/operating in Visual mode isn't part of this
             // crate's current minimal grammar yet.
             Mode::Visual(_) => Vec::new(),
@@ -275,7 +356,7 @@ impl VimEngine {
         });
     }
 
-    fn primary_pos(&self) -> Pos {
+    pub(crate) fn primary_pos(&self) -> Pos {
         self.selections.primary().head
     }
 
@@ -284,11 +365,18 @@ impl VimEngine {
     /// selection or a Visual anchor — true of the current minimal
     /// grammar; a future operator/Visual-mode story that needs to keep an
     /// anchor or extra cursors will need a less blunt setter.
-    fn set_primary_cursor(&mut self, pos: Pos) {
+    pub(crate) fn set_primary_cursor(&mut self, pos: Pos) {
         self.selections = Selections::cursor(pos);
     }
 
-    fn handle_normal_key<B: TextBuffer>(
+    /// Whether a Normal-mode multi-key command (`f`, `g`, …) is still
+    /// waiting for its next key — what `Ctrl-O{cmd}`'s one-shot Normal
+    /// dispatch checks to know a command hasn't finished yet.
+    pub(crate) fn has_normal_pending(&self) -> bool {
+        self.pending != Pending::None
+    }
+
+    pub(crate) fn handle_normal_key<B: TextBuffer>(
         &mut self,
         buf: &mut B,
         ctx: &HostContext,
@@ -307,8 +395,7 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::G(count) => {
-                self.handle_g_key(buf, ctx, key, count);
-                return Vec::new();
+                return self.handle_g_key(buf, ctx, key, count);
             }
         }
 
@@ -412,10 +499,25 @@ impl VimEngine {
             Key::Char('-') => self.move_to_line_start(buf, pos, count, false),
             Key::Char('x') => self.delete_forward(buf, count),
             Key::Char('i') => {
-                self.mode = Mode::Insert;
-                self.curswant = None;
-                return vec![Effect::ModeChanged(self.mode.to_string())];
+                return insert::enter_insert(self, buf, ctx, insert::EntryKind::I, count)
             }
+            Key::Char('I') => {
+                return insert::enter_insert(self, buf, ctx, insert::EntryKind::UpperI, count)
+            }
+            Key::Char('a') => {
+                return insert::enter_insert(self, buf, ctx, insert::EntryKind::A, count)
+            }
+            Key::Char('A') => {
+                return insert::enter_insert(self, buf, ctx, insert::EntryKind::UpperA, count)
+            }
+            Key::Char('o') => {
+                return insert::enter_insert(self, buf, ctx, insert::EntryKind::O, count)
+            }
+            Key::Char('O') => {
+                return insert::enter_insert(self, buf, ctx, insert::EntryKind::UpperO, count)
+            }
+            Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
+            Key::Char('.') => return insert::repeat_last_change(self, buf, ctx, explicit_count),
             _ => {}
         }
         Vec::new()
@@ -425,11 +527,11 @@ impl VimEngine {
     /// before the `g`.
     fn handle_g_key<B: TextBuffer>(
         &mut self,
-        buf: &B,
+        buf: &mut B,
         ctx: &HostContext,
         key: Key,
         count: Option<usize>,
-    ) {
+    ) -> Vec<Effect> {
         let pos = self.primary_pos();
         let n = count.unwrap_or(1);
         match key {
@@ -446,8 +548,16 @@ impl VimEngine {
                     self.move_to(to);
                 }
             }
+            Key::Char('i') => {
+                let target = self.last_insert_left_pos.unwrap_or(pos);
+                return insert::enter_insert_at(self, buf, ctx, target, n);
+            }
+            Key::Char('I') => {
+                return insert::enter_insert_at(self, buf, ctx, Pos::new(pos.line, 0), n);
+            }
             _ => {}
         }
+        Vec::new()
     }
 
     /// The remembered display column `j`/`k` aim for: the one a vertical
@@ -486,7 +596,13 @@ impl VimEngine {
     }
 
     /// `j` (`down`) / `k`: `count` lines, keeping `curswant`.
-    fn move_v<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize, down: bool) {
+    pub(crate) fn move_v<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        count: usize,
+        down: bool,
+    ) {
         let want = self.curswant(buf, ctx);
         if let Some(to) = motion::vertical(buf, ctx, self.primary_pos(), want, count, down) {
             self.set_primary_cursor(to);
@@ -494,26 +610,9 @@ impl VimEngine {
         self.curswant = Some(want);
     }
 
-    fn handle_insert_key<B: TextBuffer>(&mut self, buf: &mut B, key: Key) -> Vec<Effect> {
-        match key {
-            Key::Named(NamedKey::Escape) => {
-                self.mode = Mode::Normal;
-                self.clamp_cursor_to_normal(buf);
-                vec![Effect::ModeChanged(self.mode.to_string())]
-            }
-            Key::Char(c) => {
-                self.insert_char(buf, c);
-                Vec::new()
-            }
-            Key::Named(NamedKey::Enter) => {
-                self.insert_char(buf, '\n');
-                Vec::new()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn insert_char<B: TextBuffer>(&mut self, buf: &mut B, c: char) {
+    /// Inserts `c` (a single character, or `'\n'` for a newline) at the
+    /// cursor, moving it to just after what was inserted.
+    pub(crate) fn insert_char<B: TextBuffer>(&mut self, buf: &mut B, c: char) {
         let pos = self.primary_pos();
         let mut text = String::new();
         text.push(c);
@@ -545,15 +644,27 @@ impl VimEngine {
         self.move_to(Pos::new(pos.line, pos.col.min(new_max_col)));
     }
 
-    /// Applies vim's `<Esc>` cursor policy when leaving Insert mode: the
-    /// cursor steps one column left (`:h i_<Esc>`), unless it is already at
-    /// column 0, and is then clamped to the line's last column — Normal
-    /// mode never leaves the cursor past the end of the line.
-    fn clamp_cursor_to_normal<B: TextBuffer>(&mut self, buf: &B) {
+    /// Applies vim's `<Esc>` cursor policy when leaving Insert/Replace
+    /// mode: the cursor steps one column left (`:h i_<Esc>`), unless it is
+    /// already at column 0, and is then clamped to the line's last column
+    /// — Normal mode never leaves the cursor past the end of the line.
+    pub(crate) fn clamp_cursor_to_normal<B: TextBuffer>(&mut self, buf: &B) {
         let pos = self.primary_pos();
         let max_col = buf.line_len(pos.line).saturating_sub(1);
         let col = pos.col.saturating_sub(1).min(max_col);
         self.move_to(Pos::new(pos.line, col));
+    }
+
+    /// Clamps the cursor's column to the line's last column without
+    /// stepping it left — `Ctrl-O`'s entry into its one-shot Normal-mode
+    /// command, which (unlike `<Esc>`) doesn't move the cursor, only
+    /// reapplies Normal mode's "never past the end of the line" rule to
+    /// wherever Insert mode's cursor (which may sit one past it) already
+    /// is.
+    pub(crate) fn clamp_col_to_line<B: TextBuffer>(&mut self, buf: &B) {
+        let pos = self.primary_pos();
+        let max_col = buf.line_len(pos.line).saturating_sub(1);
+        self.move_to(Pos::new(pos.line, pos.col.min(max_col)));
     }
 }
 
@@ -652,7 +763,9 @@ mod tests {
         assert_eq!(
             mode_changes,
             vec![
+                Effect::UndoGroupBegin,
                 Effect::ModeChanged("Insert".to_string()),
+                Effect::UndoGroupEnd,
                 Effect::ModeChanged("Normal".to_string()),
             ]
         );

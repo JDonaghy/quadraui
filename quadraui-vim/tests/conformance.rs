@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use quadraui_text::{Key, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer};
+use quadraui_text::{Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer};
 use quadraui_vim::{HostContext, Mode, VimEngine, VisualKind};
 use serde::Deserialize;
 
@@ -118,8 +118,8 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "ins", "mac", "map", "mark", "misc", "num", "op",
-    "opt", "reg", "scroll", "search", "to", "undo", "vb", "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "num", "op", "opt",
+    "reg", "scroll", "search", "to", "undo", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -183,10 +183,9 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:gm"),
     ("word", "word:gM"),
     ("word", "word:go"),
-    // Operators, `p`, `A`, `>>`, `u`, `:`-commands, `/` search, `H` and `'virtualedit'`.
+    // Operators, `p`, `>>`, `u`, `:`-commands, `/` search, `H` and `'virtualedit'`.
     ("word", "word:yyp on empty buffer"),
     ("word", "word:d$ then j col"),
-    ("word", "word:A esc then j col memory"),
     ("word", "word:virtualedit=all lets l pass $"),
     ("word", "word:p then j col"),
     ("word", "word:dd then j col? (nosol)"),
@@ -198,6 +197,48 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:cw on last char of word"),
     ("word", "word:dw over punct at eol"),
     ("word", "word:cw at eol punct"),
+    // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
+    // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
+    // always move/insert one character at a time.
+    ("ins", "ins:BS over indent (nvim smarttab)"),
+    ("ins", "ins:BS mid indent"),
+    ("ins", "ins:Tab uses softtabstop not tabstop"),
+    ("ins", "ins:BS over softtabstop removes a whole soft-tab"),
+    ("ins", "ins:BS over softtabstop unaligned leading indent"),
+    ("ins", "ins:BS over softtabstop unaligned mid-line run"),
+    // Backspacing over a line's pre-existing leading whitespace (not an
+    // autoindent this session itself inserted) joins with the previous
+    // line one character early, rather than deleting that whitespace as
+    // one `'backspace'`-"indent" unit first.
+    ("ins", "ins:BS join with autoindent"),
+    // A `:`-command embedded in `keys` (`:set ts=8<CR>`, `:set noet<CR>`,
+    // `:s/a/b/<CR>`) — this crate has no command-line mode yet.
+    ("ins", "ins:Tab at start (nosmarttab)"),
+    ("ins", "ins:Tab mid line ts8"),
+    ("ins", "ins:autoindent with tabs noet"),
+    ("ins", "ins:C-t noet"),
+    ("ins", "ins:C-o :s"),
+    // `Ctrl-O{cmd}` names a Normal-mode command (`dw`, `p`) this crate's
+    // Normal mode doesn't implement yet (operators, paste).
+    ("ins", "ins:C-o dw"),
+    ("ins", "ins:C-o p"),
+    // `Ctrl-E`/`Ctrl-Y` (copy the character below/above the cursor) aren't
+    // part of this issue's Insert-key list and aren't implemented.
+    ("ins", "ins:C-e"),
+    ("ins", "ins:C-y"),
+    // Completion (`Ctrl-N`/`Ctrl-P`/`Ctrl-X{sub}`) is forwarded to the host
+    // as `Effect::HostCommand` and never touches the buffer itself — these
+    // fixtures expect Neovim's own completion engine to have inserted text.
+    ("ins", "ins:C-n completion"),
+    ("ins", "ins:C-p completion"),
+    ("ins", "ins:C-x C-l line completion"),
+    ("ins", "ins:C-x C-f filename completion"),
+    // `Ctrl-R{reg}` reads `HostContext::register_lookup`; these fixtures
+    // populate the register with `yy`, an operator this crate doesn't
+    // implement yet, so the register this runner's host hook would read
+    // from is never actually filled.
+    ("ins", "ins:C-r register linewise mid line"),
+    ("ins", "ins:C-r with tab in register"),
 ];
 
 // ---------------------------------------------------------------------
@@ -207,11 +248,12 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
 // ---------------------------------------------------------------------
 
 /// Parses a fixture's `keys` string into a sequence of
-/// `quadraui_text::Key`s, or `None` if it names something this runner
-/// can't feed to `VimEngine::handle_key` — today that's any `<C-x>`
-/// Ctrl-chord other than `<C-[>`, since `handle_key` takes a bare `Key`
-/// with no `Modifiers` yet. A fixture that returns `None` here is treated
-/// the same as one in an unsupported area: skipped, never compared.
+/// `quadraui_text::Key`s paired with whichever `Modifiers` go with them, or
+/// `None` if it names something this runner can't spell at all (there's
+/// nothing in the vendored corpus's notation left unparsed today, but a
+/// future vendoring could still add one). A fixture that returns `None`
+/// here is treated the same as one in an unsupported area: skipped, never
+/// compared.
 ///
 /// `<` only starts a `<Name>` token when the following character is
 /// uppercase *and* a `>` appears later in the string — mirroring vimcode's
@@ -219,18 +261,18 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
 /// corpus was recorded. In every other case `<` is a literal keystroke: the
 /// corpus genuinely contains bare `<` (`<<`, shift-left, is two of them;
 /// `nvim_input` sees it as `<lt>`).
-fn parse_keys(keys: &str) -> Option<Vec<Key>> {
+fn parse_keys(keys: &str) -> Option<Vec<(Key, Modifiers)>> {
     let mut out = Vec::new();
     let mut chars = keys.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '<' {
-            out.push(Key::Char(c));
+            out.push((Key::Char(c), Modifiers::default()));
             continue;
         }
         let rest: String = chars.clone().collect();
         let starts_name = chars.peek().is_some_and(|c| c.is_ascii_uppercase());
         if !starts_name || !rest.contains('>') {
-            out.push(Key::Char('<'));
+            out.push((Key::Char('<'), Modifiers::default()));
             continue;
         }
         let name: String = chars.by_ref().take_while(|&c2| c2 != '>').collect();
@@ -239,7 +281,28 @@ fn parse_keys(keys: &str) -> Option<Vec<Key>> {
     Some(out)
 }
 
-fn parse_named_key(name: &str) -> Option<Key> {
+fn ctrl_mods() -> Modifiers {
+    Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    }
+}
+
+fn parse_named_key(name: &str) -> Option<(Key, Modifiers)> {
+    if let Some(chord) = name.strip_prefix("C-") {
+        // `<C-[>` is Vim's other spelling of Escape; every other `<C-x>`
+        // is a single lower-case letter/punctuation character held with
+        // `Modifiers::ctrl` — the vendored corpus never spells one with
+        // more than one character after `C-` besides `[`.
+        return match chord {
+            "[" => Some((Key::Named(NamedKey::Escape), Modifiers::default())),
+            _ => {
+                let mut cs = chord.chars();
+                let c = cs.next()?;
+                cs.next().is_none().then(|| (Key::Char(c), ctrl_mods()))
+            }
+        };
+    }
     let named = match name {
         "Esc" | "Escape" => NamedKey::Escape,
         "CR" | "Enter" | "Return" => NamedKey::Enter,
@@ -252,25 +315,27 @@ fn parse_named_key(name: &str) -> Option<Key> {
         "Right" => NamedKey::Right,
         "Home" => NamedKey::Home,
         "End" => NamedKey::End,
-        // The one Ctrl-chord this runner can name without `Modifiers`:
-        // `<C-[>` is Vim's other spelling of Escape.
-        "C-[" => NamedKey::Escape,
-        // Any other `<C-x>` Ctrl-chord, and anything else this format
-        // doesn't name above.
         _ => return None,
     };
-    Some(Key::Named(named))
+    Some((Key::Named(named), Modifiers::default()))
 }
 
 #[cfg(test)]
 mod key_notation_tests {
     use super::*;
 
+    fn plain(k: Key) -> (Key, Modifiers) {
+        (k, Modifiers::default())
+    }
+
     #[test]
     fn a_bare_less_than_is_two_literal_keys_not_an_unclosed_name() {
         // "<<" is Vim's shift-left, not a dangling `<Name>` — nvim records
         // it as two keystrokes, each sent as `<lt>`.
-        assert_eq!(parse_keys("<<"), Some(vec![Key::Char('<'), Key::Char('<')]));
+        assert_eq!(
+            parse_keys("<<"),
+            Some(vec![plain(Key::Char('<')), plain(Key::Char('<'))])
+        );
     }
 
     #[test]
@@ -280,9 +345,9 @@ mod key_notation_tests {
         assert_eq!(
             parse_keys(":<<CR>"),
             Some(vec![
-                Key::Char(':'),
-                Key::Char('<'),
-                Key::Named(NamedKey::Enter),
+                plain(Key::Char(':')),
+                plain(Key::Char('<')),
+                plain(Key::Named(NamedKey::Enter)),
             ])
         );
     }
@@ -295,13 +360,13 @@ mod key_notation_tests {
         assert_eq!(
             parse_keys("'<,'>d<CR>"),
             Some(vec![
-                Key::Char('\''),
-                Key::Char('<'),
-                Key::Char(','),
-                Key::Char('\''),
-                Key::Char('>'),
-                Key::Char('d'),
-                Key::Named(NamedKey::Enter),
+                plain(Key::Char('\'')),
+                plain(Key::Char('<')),
+                plain(Key::Char(',')),
+                plain(Key::Char('\'')),
+                plain(Key::Char('>')),
+                plain(Key::Char('d')),
+                plain(Key::Named(NamedKey::Enter)),
             ])
         );
     }
@@ -310,13 +375,21 @@ mod key_notation_tests {
     fn ctrl_bracket_is_escape() {
         assert_eq!(
             parse_keys("<C-[>"),
-            Some(vec![Key::Named(NamedKey::Escape)])
+            Some(vec![plain(Key::Named(NamedKey::Escape))])
         );
     }
 
     #[test]
-    fn other_ctrl_chords_are_still_unsupported() {
-        assert_eq!(parse_keys("<C-x>"), None);
+    fn other_ctrl_chords_carry_the_ctrl_modifier() {
+        assert_eq!(
+            parse_keys("<C-w>"),
+            Some(vec![(Key::Char('w'), ctrl_mods())])
+        );
+    }
+
+    #[test]
+    fn a_ctrl_chord_naming_more_than_one_character_is_unsupported() {
+        assert_eq!(parse_keys("<C-foo>"), None);
     }
 }
 
@@ -344,9 +417,12 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "whichwrap" => ctx.whichwrap = value,
             "startofline" => ctx.startofline = parse_lua_bool(&value),
             "joinspaces" => ctx.joinspaces = parse_lua_bool(&value),
-            // Not read by this crate's current grammar (autoindent,
-            // cindent, backspace, completeopt, fold*, hidden, magic,
-            // nrformats, showmatch, smartindent, smarttab, wrap, …).
+            "autoindent" => {
+                ctx.autoindent = parse_lua_bool(&value).then_some(quadraui_vim::default_autoindent);
+            }
+            // Not read by this crate's current grammar (cindent,
+            // backspace, completeopt, fold*, hidden, magic, nrformats,
+            // showmatch, smartindent, smarttab, softtabstop, wrap, …).
             _ => {}
         }
     }
@@ -433,8 +509,8 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let selections = build_selections(&fixture.selections);
     let mode = initial_mode(&selections);
     let mut engine = VimEngine::from_state(mode, selections);
-    for key in keys {
-        engine.handle_key(&mut buf, &ctx, key);
+    for (key, mods) in keys {
+        engine.handle_key_mod(&mut buf, &ctx, key, mods);
     }
 
     let got_text = buf.text();
