@@ -68,6 +68,18 @@ selections = [
 ]
 
 [[case]]
+label = "comment:ctrl+/ honours a host comment override"
+lines = ["x = 1"]
+setup = "editor.languageId=rust\neditor.commentOverrides.rust.line=##"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["## x = 1"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
 label = "comment:ctrl+k then ctrl+c comments out the line"
 lines = ["let x = 1;"]
 setup = "editor.languageId=rust"

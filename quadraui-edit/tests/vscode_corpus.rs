@@ -335,14 +335,37 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "indentSize" => assign_usize(&mut ctx.indent_size, value),
             "insertSpaces" => ctx.insert_spaces = value == "true",
             "languageId" => ctx.language_id = value.to_string(),
-            // Not read by this corpus's fixtures today (comment overrides
-            // have no `setup` spelling yet); ignored rather than rejected,
-            // so a future corpus addition can add one without this parser
-            // rejecting the whole fixture file on sight.
+            // `editor.commentOverrides.<lang>.<field>=<value>`, `field` one
+            // of `line`/`blockOpen`/`blockClose` — `HostContext`'s own
+            // per-language override table, keyed by `lang`.
+            _ if name.starts_with("commentOverrides.") => {
+                set_comment_override(&mut ctx, name, value);
+            }
+            // Anything else is ignored rather than rejected, so a future
+            // corpus addition can use a new `editor.*` setting without
+            // this parser rejecting the whole fixture file on sight.
             _ => {}
         }
     }
     ctx
+}
+
+/// Applies one `commentOverrides.<lang>.<field>=<value>` `setup` line to
+/// `ctx.comment_overrides`, creating `lang`'s entry on first use.
+fn set_comment_override(ctx: &mut HostContext, name: &str, value: &str) {
+    let Some(rest) = name.strip_prefix("commentOverrides.") else {
+        return;
+    };
+    let Some((lang, field)) = rest.split_once('.') else {
+        return;
+    };
+    let entry = ctx.comment_overrides.entry(lang.to_string()).or_default();
+    match field {
+        "line" => entry.line = value.to_string(),
+        "blockOpen" => entry.block_open = value.to_string(),
+        "blockClose" => entry.block_close = value.to_string(),
+        _ => {}
+    }
 }
 
 fn assign_usize(field: &mut usize, value: &str) {
