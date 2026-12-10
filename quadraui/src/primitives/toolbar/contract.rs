@@ -249,6 +249,7 @@ impl Primitive for Toolbar {
                         area,
                         options,
                         &self.overflow_priorities,
+                        self.valign,
                     );
                 return ToolbarPrimitiveLayout {
                     area: rect,

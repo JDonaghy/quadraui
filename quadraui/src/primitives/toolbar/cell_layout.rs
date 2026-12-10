@@ -18,8 +18,9 @@
 use ratatui::layout::Rect;
 
 use super::{
-    Toolbar, ToolbarButton, ToolbarItemMeasure, ToolbarLayout, ToolbarLayoutOptions,
-    ToolbarOrientation, ToolbarOverflow, ToolbarOverflowPriorities, ToolbarVAlign,
+    Toolbar, ToolbarButton, ToolbarItemKind, ToolbarItemMeasure, ToolbarLayout,
+    ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow, ToolbarOverflowPriorities,
+    ToolbarVAlign,
 };
 
 /// Resolve which row within `[area.y, area.y + area.height)` button /
@@ -188,18 +189,130 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
     effective
 }
 
+/// Which row within `rows` [`super::cell_paint::draw_group_horizontal`]
+/// paints a [`ToolbarButton::Group`]'s `caption` text on, given the row
+/// the group's own content already paints on (`text_row`): the row
+/// directly under `text_row` when `rows` has one, otherwise the row
+/// directly over it, otherwise `None` (a single-row slot has no second
+/// row to spare — the caption silently doesn't paint, the same graceful
+/// degrade every other TUI chrome in this module falls back to under
+/// width pressure).
+///
+/// The single source of truth for "which row is the caption's" — both
+/// the paint path (which row to paint `caption` on, and which rows to
+/// exclude it from) and [`tui_toolbar_effective_layout`] (which row to
+/// carve out of a captioned `Group`'s own hit-test bounds) resolve it
+/// here, so they can never disagree about where the caption lands.
+pub(super) fn group_caption_row(text_row: u16, rows: &std::ops::Range<u16>) -> Option<u16> {
+    if text_row + 1 < rows.end {
+        Some(text_row + 1)
+    } else if text_row > rows.start {
+        Some(text_row - 1)
+    } else {
+        None
+    }
+}
+
+/// Shrink a captioned [`ToolbarButton::Group`]'s own bounds, and every one
+/// of its children's bounds, down to the side of the caption row that
+/// holds `text_row` — the caption is a row of its own, not a surface a
+/// child's click/hover region also claims. On a bar taller than the 2
+/// rows [`Toolbar::measure`] recommends for a captioned bar (extra rows
+/// a caller reserved for its own reasons — e.g. a multi-`valign` demo),
+/// this also drops whichever padding rows sit on the *other* side of the
+/// caption from `text_row`: a `Rect` can express only one contiguous
+/// span, so the span kept is the one the content row itself is in.
+///
+/// `valign` and `area` resolve the same `text_row`
+/// [`super::cell_paint::draw_toolbar_with_options`] paints content on, so
+/// the row this carves out of the hit-test geometry is the exact row
+/// [`super::cell_paint::draw_group_horizontal`]'s own `content_rows`
+/// carves out of the painted fill — paint and hit-test can't drift apart
+/// on which row is excluded.
+fn exclude_group_caption_rows(
+    layout: &mut ToolbarLayout,
+    bar: &Toolbar,
+    area: Rect,
+    valign: ToolbarVAlign,
+) {
+    if area.height < 2 {
+        // No spare row to carve a caption into — nothing to exclude.
+        return;
+    }
+    let text_row = tui_text_row(valign, area);
+    let rows = area.y..area.y + area.height;
+    let Some(caption_row) = group_caption_row(text_row, &rows) else {
+        return;
+    };
+
+    for vis in &mut layout.visible_items {
+        if vis.kind != ToolbarItemKind::Group {
+            continue;
+        }
+        let has_caption = matches!(
+            bar.buttons.get(vis.item_idx),
+            Some(ToolbarButton::Group {
+                caption: Some(_),
+                ..
+            })
+        );
+        if !has_caption {
+            continue;
+        }
+        trim_caption_row(&mut vis.bounds, text_row, caption_row);
+        for child in &mut vis.group_children {
+            trim_caption_row(&mut child.bounds, text_row, caption_row);
+        }
+    }
+}
+
+/// Shrink `bounds` down to whichever side of `caption_row` holds
+/// `text_row` — the per-`Rect` half of [`exclude_group_caption_rows`].
+/// A no-op when `caption_row` doesn't actually fall inside `bounds`.
+fn trim_caption_row(bounds: &mut crate::event::Rect, text_row: u16, caption_row: u16) {
+    let top = bounds.y.round() as u16;
+    let height = bounds.height.round() as u16;
+    if height == 0 {
+        return;
+    }
+    let bottom = top + height; // exclusive
+    if caption_row < top || caption_row >= bottom {
+        return;
+    }
+    if caption_row > text_row {
+        // Keep [top, caption_row).
+        bounds.height = (caption_row - top) as f32;
+    } else {
+        // Keep [caption_row + 1, bottom).
+        bounds.y = (caption_row + 1) as f32;
+        bounds.height = (bottom - (caption_row + 1)) as f32;
+    }
+}
+
 /// [`tui_toolbar_effective`] plus the layout it produces, computed once so
 /// every caller indexes the same (possibly degraded) button list the
 /// layout's `item_idx`s refer to.
-pub(super) fn tui_toolbar_effective_layout(bar: &Toolbar, area: Rect) -> (Toolbar, ToolbarLayout) {
+///
+/// `valign` is only used to find (and exclude from every captioned
+/// `Group`'s own hit-test bounds) the row its caption paints on — see
+/// [`exclude_group_caption_rows`]. A caller with no real `valign` of its
+/// own (every call site but [`super::cell_paint::draw_toolbar_with_options`])
+/// passes [`ToolbarVAlign::default`], matching the `Top` alignment this
+/// layout already assumed before captions existed.
+pub(super) fn tui_toolbar_effective_layout(
+    bar: &Toolbar,
+    area: Rect,
+    valign: ToolbarVAlign,
+) -> (Toolbar, ToolbarLayout) {
     let effective = tui_toolbar_effective(bar, area.width as f32);
-    let layout = effective.layout(
+    let mut layout = effective.layout(
         area.x as f32,
         area.y as f32,
         area.width as f32,
         area.height.max(1) as f32,
         |btn| ToolbarItemMeasure::new(tui_item_width(btn)),
     );
+    exclude_group_caption_rows(&mut layout, &effective, area, valign);
     (effective, layout)
 }
 
@@ -211,7 +324,7 @@ pub(super) fn tui_toolbar_effective_layout(bar: &Toolbar, area: Rect) -> (Toolba
 /// click router) agrees with whatever [`draw_toolbar_with_options`] last
 /// painted at the same `area`.
 pub fn tui_toolbar_layout(bar: &Toolbar, area: Rect) -> ToolbarLayout {
-    tui_toolbar_effective_layout(bar, area).1
+    tui_toolbar_effective_layout(bar, area, ToolbarVAlign::default()).1
 }
 
 /// [`tui_toolbar_layout_with_options`], plus the effective (possibly
@@ -223,9 +336,10 @@ pub(super) fn tui_toolbar_effective_layout_with_options(
     bar: &Toolbar,
     area: Rect,
     options: ToolbarLayoutOptions,
+    valign: ToolbarVAlign,
 ) -> (Toolbar, ToolbarLayout) {
     match options.orientation {
-        ToolbarOrientation::Horizontal => tui_toolbar_effective_layout(bar, area),
+        ToolbarOrientation::Horizontal => tui_toolbar_effective_layout(bar, area, valign),
         ToolbarOrientation::Vertical => (
             bar.clone(),
             bar.layout_with_options(
@@ -250,7 +364,7 @@ pub fn tui_toolbar_layout_with_options(
     area: Rect,
     options: ToolbarLayoutOptions,
 ) -> ToolbarLayout {
-    tui_toolbar_effective_layout_with_options(bar, area, options).1
+    tui_toolbar_effective_layout_with_options(bar, area, options, ToolbarVAlign::default()).1
 }
 
 /// [`ToolbarLayoutOptions`] for the vertical icon-rail shape
@@ -293,7 +407,14 @@ pub fn tui_toolbar_layout_with_overflow(
     options: ToolbarLayoutOptions,
     priorities: &ToolbarOverflowPriorities,
 ) -> ToolbarLayout {
-    tui_toolbar_effective_layout_with_overflow(bar, area, options, priorities).1
+    tui_toolbar_effective_layout_with_overflow(
+        bar,
+        area,
+        options,
+        priorities,
+        ToolbarVAlign::default(),
+    )
+    .1
 }
 
 /// [`tui_toolbar_layout_with_overflow`], plus the effective (possibly
@@ -302,16 +423,23 @@ pub fn tui_toolbar_layout_with_overflow(
 /// (it defers to [`tui_toolbar_effective_layout_with_options`]); `Wrap`,
 /// `Menu` and a vertical rail have no [`GroupDegradeTier`] of their own,
 /// so their own `effective` is `bar` unchanged.
+///
+/// `valign` reaches only the `Clip` branch — the one whose `area.height`
+/// can be a multi-row captioned `Group`'s own slot (see
+/// [`tui_toolbar_effective_layout`]'s own doc). `Wrap` always measures a
+/// one-row line and `Menu` has no caption-exclusion logic of its own yet,
+/// so `valign` is a no-op for both.
 pub(super) fn tui_toolbar_effective_layout_with_overflow(
     bar: &Toolbar,
     area: Rect,
     options: ToolbarLayoutOptions,
     priorities: &ToolbarOverflowPriorities,
+    valign: ToolbarVAlign,
 ) -> (Toolbar, ToolbarLayout) {
     // `Clip` matches [`tui_toolbar_layout_with_options`] exactly, group
     // degrade tiers included — compute it that way instead of re-deriving.
     if options.overflow == ToolbarOverflow::Clip {
-        return tui_toolbar_effective_layout_with_options(bar, area, options);
+        return tui_toolbar_effective_layout_with_options(bar, area, options, valign);
     }
 
     let line_height: f32 = match options.overflow {
