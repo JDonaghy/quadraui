@@ -1,5 +1,7 @@
 # VS Code-behaviour corpus: Ctrl+/ and the Ctrl+K chord's line-comment
-# toggle. Hand-written against VS Code's own default keybindings; see
+# toggle. Hand-extracted from vimcode's `tests/smoke-spec/catalogue.yaml`
+# (vscode-mode journeys), falling back to EditEngine's own doc comments
+# where the catalogue's prose doesn't pin the exact outcome; see
 # tests/corpus/README.md for the fixture shape and provenance.
 
 [[case]]
@@ -50,6 +52,21 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
 
 [[case]]
+label = "comment:ctrl+/ twice is a round trip, same as pressing it a second time"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-slash-toggle-line-comment
+# "Python buffer, line 'x = 1', cursor on it; press Ctrl+/, then press
+# Ctrl+/ again" -> "First press turns the line into '# x = 1'...; second
+# press removes it, restoring 'x = 1'".
+lines = ["x = 1"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-/><C-/>"
+
+[case.expect]
+lines = ["x = 1"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
 label = "comment:ctrl+/ with two cursors on one line toggles it once"
 lines = ["x"]
 setup = "editor.languageId=rust"
@@ -81,6 +98,7 @@ selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 
 [[case]]
 label = "comment:ctrl+k then ctrl+c comments out the line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-k-ctrl-c-adds-comment
 lines = ["let x = 1;"]
 setup = "editor.languageId=rust"
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
@@ -93,6 +111,7 @@ selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 
 [[case]]
 label = "comment:ctrl+k then ctrl+u uncomments the line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-k-ctrl-u-removes-comment
 lines = ["// let x = 1;"]
 setup = "editor.languageId=rust"
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]

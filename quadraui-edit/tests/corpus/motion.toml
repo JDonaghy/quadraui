@@ -1,5 +1,7 @@
 # VS Code-behaviour corpus: cursor motions and selection extension.
-# Hand-written against VS Code's own default keybindings; see
+# Hand-extracted from vimcode's `tests/smoke-spec/catalogue.yaml`
+# (vscode-mode journeys) and `tests/vscode_mode.rs`, falling back to
+# EditEngine's own doc comments where neither covers a case; see
 # tests/corpus/README.md for the fixture shape and provenance.
 
 [[case]]
@@ -187,6 +189,36 @@ lines = [
 ]
 mode = "insert"
 selections = [{ anchor = { line = 14, col = 0 }, head = { line = 14, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+right twice from a word's start lands two words over"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-right-word-jump
+# "Buffer 'foo bar baz', cursor at column 0; press Ctrl+Right twice" ->
+# "Cursor lands at the start of 'baz' (column 8)". This is the move
+# variant's own "start of next word" convention, distinct from the
+# word-end convention Ctrl+Shift+Right's select variant uses below.
+lines = ["foo bar baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Right><C-Right>"
+
+[case.expect]
+lines = ["foo bar baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+
+[[case]]
+label = "motion:ctrl+left twice from the end lands two words back"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-left-word-jump
+# "Buffer 'foo bar baz', cursor at end of line; press Ctrl+Left twice" ->
+# "Cursor lands at the start of 'bar' (column 4)".
+lines = ["foo bar baz"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<C-Left><C-Left>"
+
+[case.expect]
+lines = ["foo bar baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 
 [[case]]
 label = "motion:ctrl+right from the start of a word lands at the next separator"
@@ -383,15 +415,64 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
 
 [[case]]
-label = "motion:shift+ctrl+right extends by word"
-lines = ["foo bar"]
+label = "motion:shift+ctrl+right extends to the current word's own end"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-shift-right-extends-by-word
+# "Buffer 'foo bar baz', cursor at column 0; press Ctrl+Shift+Right" ->
+# "Selection spans columns 0-3 ('foo')" — the select variant stops at the
+# word's own end rather than continuing into the separator run after it
+# the way the move variant (two cases above) does; `EditEngine` currently
+# reuses the move variant's full `word_forward` for the extend case too,
+# landing on column 4 instead of 3 — see KNOWN_DEVIATIONS.
+lines = ["foo bar baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<CS-Right>"
 
 [case.expect]
-lines = ["foo bar"]
+lines = ["foo bar baz"]
 mode = "select"
-selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 4 } }]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:shift+down extends the selection by one line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-shift-down-extends-selection-one-line
+# "Buffer 'aaa\nbbb\nccc', cursor at 0,0; press Shift+Down" -> "Selection
+# spans from 0,0 to 1,0 (the whole first line plus the newline)".
+lines = ["aaa", "bbb", "ccc"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<S-Down>"
+
+[case.expect]
+lines = ["aaa", "bbb", "ccc"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "motion:shift+home extends to the line's start"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-shift-home-extends-to-line-start
+# "Line 'hello world', cursor at end of line; press Shift+Home" ->
+# "Selection spans from column 0 to the cursor's original position".
+lines = ["hello world"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<S-Home>"
+
+[case.expect]
+lines = ["hello world"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:shift+end extends to the line's end"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-shift-end-extends-to-line-end
+# "Line 'hello world', cursor at column 0; press Shift+End" -> "Selection
+# spans the whole line, from column 0 to column 11".
+lines = ["hello world"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<S-End>"
+
+[case.expect]
+lines = ["hello world"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 11 } }]
 
 [[case]]
 label = "motion:shift extends every selection independently"
@@ -412,6 +493,7 @@ selections = [
 
 [[case]]
 label = "motion:ctrl+l selects the current line and grows on repeat"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-l-selects-line-then-extends
 lines = ["foo", "bar", "baz"]
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
 keys = "<C-l><C-l>"
@@ -445,6 +527,7 @@ selections = [{ anchor = { line = 0, col = 0 }, head = { line = 3, col = 0 } }]
 
 [[case]]
 label = "motion:ctrl+a selects the whole buffer and drops extra selections"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-a-select-all
 lines = ["foo", "bar", "baz"]
 selections = [
   { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
@@ -459,6 +542,7 @@ selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 3 } }]
 
 [[case]]
 label = "motion:ctrl+g asks the host to go to a line without touching the buffer"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-g-goto-line
 lines = ["abc"]
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
 keys = "<C-g>"
