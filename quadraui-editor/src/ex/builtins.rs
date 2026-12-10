@@ -93,6 +93,10 @@ pub fn global(
         state.last_pattern = line_state.last_pattern;
         state.last_substitution = line_state.last_substitution;
         state.ctx = line_state.ctx;
+        // vim leaves the cursor wherever the *last* matched line's own
+        // sub-command left it — each line's sub-command runs against its
+        // own throwaway `ExState`, so that has to come back out here too.
+        state.current_line = line_state.current_line;
         effects.extend(sub_effects);
     }
     Ok(effects)
@@ -358,6 +362,15 @@ pub fn normal(
                 }
             }
         }
+        // vim leaves the cursor wherever the *last* line's own replay left
+        // it; each line gets a fresh `VimEngine`, so that has to be copied
+        // back out explicitly rather than falling out of a shared one.
+        state.current_line = engine
+            .selections()
+            .primary()
+            .head
+            .line
+            .min(doc.line_count().saturating_sub(1));
     }
     doc.end_undo_group();
     Ok(effects)
