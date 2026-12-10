@@ -190,13 +190,40 @@ lines = [
 mode = "insert"
 selections = [{ anchor = { line = 14, col = 0 }, head = { line = 14, col = 0 } }]
 
+# Word motion. VS Code's default bindings are `Ctrl+Right` ->
+# `cursorWordEndRight` (`WordNavigationType.WordEnd`) and `Ctrl+Left` ->
+# `cursorWordLeft` (`WordNavigationType.WordStartFast`), with the same
+# commands on `Alt+Right`/`Alt+Left` on macOS (microsoft/vscode
+# src/vs/editor/contrib/wordOperations/browser/wordOperations.ts). Every
+# expectation below is worked through
+# src/vs/editor/common/cursor/cursorWordOperations.ts's
+# `WordOperations.moveWordRight`/`moveWordLeft` under the default
+# `editor.wordSeparators` (which includes `.`):
+#
+# - `moveWordRight(WordEnd)` lands on the end of the next word on the
+#   current line, skipping a lone separator directly followed by a regular
+#   character (the `.` in `bar.baz`); with no word left on the line it
+#   stops at the line's end, and it only crosses to the next line when the
+#   cursor already sits at the end of the current one.
+# - `moveWordLeft(WordStartFast)` lands on the start of the previous word
+#   on the current line, with the same lone-separator skip; from column 0
+#   it steps to the end of the previous line first and then looks for a
+#   word there, so a blank line is a stop of its own.
+#
+# `EditEngine`'s `word_forward`/`word_backward` instead implement a
+# "start of the next word" convention that treats every separator run
+# (including a lone `.`, and a whole blank line) as a stop or a skip of its
+# own, so the cases it disagrees with are listed in KNOWN_DEVIATIONS.
+
 [[case]]
-label = "motion:ctrl+right twice from a word's start lands two words over"
+label = "motion:ctrl+right twice from a word's start lands on the second word's end"
 # source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-right-word-jump
-# "Buffer 'foo bar baz', cursor at column 0; press Ctrl+Right twice" ->
-# "Cursor lands at the start of 'baz' (column 8)". This is the move
-# variant's own "start of next word" convention, distinct from the
-# word-end convention Ctrl+Shift+Right's select variant uses below.
+# for the journey ("Buffer 'foo bar baz', cursor at column 0; press
+# Ctrl+Right twice"); its `expected` prose ("lands at the start of 'baz'
+# (column 8)") contradicts the command its own `reference_detail` names
+# (`cursorWordRight`, which is `WordEnd` in VS Code's source: 0 -> 3 -> 7),
+# so `expect` follows VS Code's source — see the header above and
+# KNOWN_DEVIATIONS.
 lines = ["foo bar baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Right><C-Right>"
@@ -204,13 +231,14 @@ keys = "<C-Right><C-Right>"
 [case.expect]
 lines = ["foo bar baz"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
 
 [[case]]
 label = "motion:ctrl+left twice from the end lands two words back"
 # source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-left-word-jump
 # "Buffer 'foo bar baz', cursor at end of line; press Ctrl+Left twice" ->
-# "Cursor lands at the start of 'bar' (column 4)".
+# "Cursor lands at the start of 'bar' (column 4)" — agrees with
+# `moveWordLeft(WordStartFast)`: 11 -> 8 -> 4.
 lines = ["foo bar baz"]
 selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
 keys = "<C-Left><C-Left>"
@@ -221,7 +249,10 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 
 [[case]]
-label = "motion:ctrl+right from the start of a word lands at the next separator"
+label = "motion:ctrl+right from a word's start lands on that word's end"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# the next word from column 0 is `foo` itself, so the cursor stops at its
+# end (3), not on the following word's start.
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Right>"
@@ -229,10 +260,12 @@ keys = "<C-Right>"
 [case.expect]
 lines = ["foo bar.baz"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 
 [[case]]
-label = "motion:ctrl+right stops at a lone separator character"
+label = "motion:ctrl+right from a word's start before a separator stops at the word's end"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# `bar` ends at the `.`, column 7.
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 keys = "<C-Right>"
@@ -243,7 +276,11 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
 
 [[case]]
-label = "motion:ctrl+right from a separator lands on the next word"
+label = "motion:ctrl+right skips a lone separator followed by a word"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# the next "word" from column 7 is the one-char separator `.`, followed by
+# a regular character, so it is skipped and the cursor lands on `baz`'s
+# end (11) rather than stopping after the `.`.
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
 keys = "<C-Right>"
@@ -251,10 +288,11 @@ keys = "<C-Right>"
 [case.expect]
 lines = ["foo bar.baz"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
 
 [[case]]
 label = "motion:ctrl+right from the last word reaches the end of the buffer"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd).
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
 keys = "<C-Right>"
@@ -266,6 +304,7 @@ selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }
 
 [[case]]
 label = "motion:ctrl+left from the end of the buffer lands on the last word"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
 keys = "<C-Left>"
@@ -276,7 +315,11 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
 
 [[case]]
-label = "motion:ctrl+left from a word lands on the separator before it"
+label = "motion:ctrl+left skips a lone separator before a word"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast):
+# the previous "word" from column 8 is the one-char separator `.`, followed
+# by a regular character, so with a single cursor it is skipped and the
+# cursor lands on `bar`'s start (4) rather than on the `.` (7).
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
 keys = "<C-Left>"
@@ -284,10 +327,11 @@ keys = "<C-Left>"
 [case.expect]
 lines = ["foo bar.baz"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 
 [[case]]
 label = "motion:ctrl+left from a separator lands on the previous word's start"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
 keys = "<C-Left>"
@@ -299,6 +343,7 @@ selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 
 [[case]]
 label = "motion:ctrl+left from a word lands on the first word's start"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 keys = "<C-Left>"
@@ -310,6 +355,7 @@ selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [[case]]
 label = "motion:ctrl+left is a no-op at the start of the buffer"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Left>"
@@ -320,7 +366,10 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [[case]]
-label = "motion:ctrl+right skips a whole blank line as one separator run"
+label = "motion:ctrl+right stops at the end of the current line before a blank line"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# from column 0 of `foo` the next word is `foo` itself, so the cursor stops
+# at (0, 3); it never jumps over the blank line in one press.
 lines = ["foo", "", "bar"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Right>"
@@ -328,10 +377,13 @@ keys = "<C-Right>"
 [case.expect]
 lines = ["foo", "", "bar"]
 mode = "insert"
-selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 
 [[case]]
-label = "motion:ctrl+left skips a whole blank line as one separator run"
+label = "motion:ctrl+left from a line's start stops on a blank line above it"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast):
+# from column 0 it steps to the end of the previous (blank) line, finds no
+# word there, and stops at that line's column 0 — (1, 0), not (0, 0).
 lines = ["foo", "", "bar"]
 selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
 keys = "<C-Left>"
@@ -339,7 +391,7 @@ keys = "<C-Left>"
 [case.expect]
 lines = ["foo", "", "bar"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
 
 [[case]]
 label = "motion:every selection moves independently"
@@ -418,11 +470,11 @@ selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
 label = "motion:shift+ctrl+right extends to the current word's own end"
 # source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-shift-right-extends-by-word
 # "Buffer 'foo bar baz', cursor at column 0; press Ctrl+Shift+Right" ->
-# "Selection spans columns 0-3 ('foo')" — the select variant stops at the
-# word's own end rather than continuing into the separator run after it
-# the way the move variant (two cases above) does; `EditEngine` currently
-# reuses the move variant's full `word_forward` for the extend case too,
-# landing on column 4 instead of 3 — see KNOWN_DEVIATIONS.
+# "Selection spans columns 0-3 ('foo')" — agrees with VS Code's
+# `cursorWordEndRightSelect` (`WordEnd`, same as the plain `Ctrl+Right`
+# move above). `EditEngine` currently reuses its "start of the next word"
+# `word_forward` for the extend case too, landing on column 4 instead of 3
+# — see KNOWN_DEVIATIONS.
 lines = ["foo bar baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<CS-Right>"

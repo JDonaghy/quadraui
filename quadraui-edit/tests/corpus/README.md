@@ -6,11 +6,11 @@ The `*.toml` files in this directory are a hand-written fixture corpus for
 
 ```toml
 [[case]]
-label = "motion:ctrl+right from a word's start lands on the next word's start"
-# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-right-word-jump
+label = "motion:ctrl+left twice from the end lands two words back"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-left-word-jump
 lines = ["foo bar baz"]
-keys = "<C-Right>"
-selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Left><C-Left>"
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
 
 [case.expect]
 lines = ["foo bar baz"]
@@ -82,8 +82,9 @@ rejecting the whole fixture file on sight.
 
 Unlike `quadraui-vim`'s corpus (vendored byte-for-byte from `JDonaghy/vimcode`'s
 own exporter, run against a real Neovim), there is no equivalent exporter for
-VS Code mode, so this corpus is hand-extracted from three sources, in order of
-authority:
+VS Code mode, so this corpus is hand-extracted from four sources, listed in
+the order they're consulted (VS Code's own source, item 3, overrides the
+others wherever they disagree):
 
 1. **`~/src/vimcode`'s `tests/smoke-spec/catalogue.yaml`** (vimcode#1729),
    whose `area: vscode-mode` journeys describe concrete VS Code journeys
@@ -98,8 +99,24 @@ authority:
    (word-delete's run-only stop, the indent/outdent `ShiftCommand`
    anchor-preservation rule). A fixture resolved this way carries a
    `# source: vimcode <path>::<item>` comment.
-3. This crate's own module docs and `#[cfg(test)]` suite in
-   `quadraui-edit/src/engine.rs`, for the handful of commands neither of the
+3. **VS Code's own source** (`microsoft/vscode`,
+   `src/vs/editor/contrib/wordOperations/browser/wordOperations.ts` for
+   which command and `WordNavigationType` a default key binds to, and
+   `src/vs/editor/common/cursor/cursorWordOperations.ts`'s
+   `WordOperations.moveWordRight`/`moveWordLeft` for what that command
+   does). Word motion is the one area where vimcode's material doesn't
+   settle VS Code's behaviour: the catalogue's
+   `vscode-ctrl-right-word-jump` prose expects "start of the next word"
+   (column 8 after two presses on `foo bar baz`), contradicting the
+   `cursorWordRight`/`WordEnd` command its own `reference_detail` names
+   (column 7), and vimcode's `Ctrl+Right` reuses Vim's `w` motion. Where
+   the two disagree, VS Code's source wins: `motion.toml`'s `Ctrl+Right` /
+   `Ctrl+Left` cases (including the lone-`.` separator and blank-line
+   cases) are worked through that source and carry a
+   `# source: microsoft/vscode cursorWordOperations.ts#<function>`
+   comment; `motion.toml`'s word-motion header spells out the rules.
+4. This crate's own module docs and `#[cfg(test)]` suite in
+   `quadraui-edit/src/engine.rs`, for the handful of commands none of the
    above covers (e.g. `Ctrl+L`'s expand-line-selection repeat count, the
    `Ctrl+K` chord's second-key dispatch) — these fixtures carry no `# source:`
    comment.
@@ -121,8 +138,9 @@ shrink honestly as `EditEngine` bugs get fixed elsewhere.
 ## Adding a case
 
 1. Find the journey in `~/src/vimcode`'s `tests/smoke-spec/catalogue.yaml`
-   (`area: vscode-mode`) or `tests/vscode_mode.rs`, or work out VS Code's
-   real behaviour from `EditEngine`'s own doc comments if neither covers it.
+   (`area: vscode-mode`) or `tests/vscode_mode.rs`, and check its
+   expectation against VS Code's own source for the command the key binds
+   to (source 3 above) — VS Code's source wins if they disagree.
 2. Add a `[[case]]` to the area file it belongs to (or a new file, listed
    in `tests/vscode_corpus.rs`'s `AREAS` constant), with `expect` set to
    that real behaviour and a `# source:` comment if it came from vimcode.

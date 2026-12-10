@@ -185,10 +185,10 @@ selections = [{ anchor = { line = 0, col = 6 }, head = { line = 0, col = 6 } }]
 label = "clipboard:ctrl+delete stops at the current word's own end"
 # source: vimcode src/core/engine/vscode.rs::vscode_delete_word_forward
 # Starting on a word character, it deletes only that word's own run
-# (`is_word` while-loop), stopping before the separator run after it —
-# unlike Ctrl+Right's move, which continues past that run to the next
-# word's start. `EditEngine::handle_key`'s `Ctrl+Delete` currently reuses
-# the move variant's `word_forward` wholesale, over-deleting the trailing
+# (`is_word` while-loop), stopping before the separator run after it,
+# same as VS Code's `deleteWordRight` (`WordEnd`).
+# `EditEngine::handle_key`'s `Ctrl+Delete` currently reuses its
+# "start of the next word" `word_forward` wholesale, over-deleting the trailing
 # space too (producing "bar.baz" instead of " bar.baz") — see
 # KNOWN_DEVIATIONS.
 lines = ["foo bar.baz"]
