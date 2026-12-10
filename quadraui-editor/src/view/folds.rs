@@ -116,14 +116,16 @@ impl View {
         self.folds.clear();
     }
 
-    /// Toggles the fold whose header is `line`: opens it if closed,
-    /// closes it if open and defined, or — when nothing is defined there
-    /// yet — detects and closes an indent-derived range via
+    /// Toggles the fold at `line`, like Vim's `za`: if `line` is inside a
+    /// closed fold (its header or any hidden line), opens the outermost
+    /// one — the fold actually drawn there; otherwise closes the
+    /// innermost defined fold containing it, or — when nothing is defined
+    /// there yet — detects and closes an indent-derived range via
     /// [`detect_indent_fold_range`]. Returns `true` if the view's fold
     /// state changed.
     pub fn toggle_fold(&mut self, doc: &Document, line: usize) -> bool {
-        if self.fold_at(line).is_some() {
-            self.open_fold(line);
+        if let Some(closed) = self.enclosing_closed_fold(line).copied() {
+            self.open_fold(closed.start);
             return true;
         }
         if let Some(def) = self.enclosing_fold_def(line).copied() {
@@ -410,6 +412,28 @@ mod tests {
 
         assert!(v.toggle_fold(&doc, 0));
         assert!(v.fold_at(0).is_none());
+    }
+
+    #[test]
+    fn toggle_fold_on_a_hidden_line_opens_the_closed_fold_around_it() {
+        let doc = Document::from_text("a\nb\nc\nd\ne\nf\ng", UndoKind::Linear);
+        let mut v = view();
+        v.close_fold(1, 5);
+        assert!(v.toggle_fold(&doc, 3));
+        assert!(v.fold_at(1).is_none());
+        assert!(!v.is_line_hidden(3));
+    }
+
+    #[test]
+    fn toggle_fold_inside_nested_closed_folds_opens_only_the_outermost() {
+        let doc = Document::from_text("a\nb\nc\nd\ne\nf\ng\nh", UndoKind::Linear);
+        let mut v = view();
+        v.close_fold(2, 4);
+        v.close_fold(0, 6);
+        assert!(v.toggle_fold(&doc, 3));
+        assert!(v.fold_at(0).is_none());
+        assert_eq!(v.fold_at(2), Some(&FoldRegion { start: 2, end: 4 }));
+        assert!(v.is_line_hidden(3));
     }
 
     #[test]
