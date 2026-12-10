@@ -111,7 +111,12 @@ fn default_icon_gap() -> f32 {
 /// toolbar's own area has one, falling back to a single row — icon and
 /// label fitted into that same stack-sized slot, the label truncated
 /// with `…` if it still doesn't fit, `key_hint` dropped either way —
-/// when the area is only one row tall. A standalone [`Button`] — and
+/// when the area is only one row tall. Stacking onto two rows applies
+/// only to a top-level `Action` on a horizontal toolbar: a `Large`
+/// child of a [`crate::primitives::toolbar::ToolbarButton::Group`] keeps
+/// its stack-sized slot but always paints that same single-row fitted
+/// fallback, and a vertical (rail) toolbar paints a `Large` action
+/// exactly like a [`Self::Normal`] one. A standalone [`Button`] — and
 /// every other `spec`-carrying kind
 /// ([`crate::DialogButton`]/[`crate::ToastButton`]/
 /// [`crate::ButtonRowItem`]) — keeps painting through its existing

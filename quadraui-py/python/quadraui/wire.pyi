@@ -206,7 +206,7 @@ class ButtonRowItem(TypedDict):
     label: str
     spec: NotRequired[Optional[ButtonSpec]]  # Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a tooltip) this item's own legacy fields above can't express.
 
-# Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks `ButtonSpec::icon` above `ButtonSpec::label` on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
+# Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks an icon above a label on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
 ButtonSize = Literal['Normal', 'Large']
 
 class ButtonSpec(TypedDict):

@@ -3062,6 +3062,40 @@ fn toolbar_button_size_click_open_fires() {
     );
 }
 
+/// The `Large` "New" button is one clickable item spanning both of its
+/// rows: a click on the icon row and a click on the label row each
+/// dispatch `demo:new`, which names "New" on the status line.
+#[test]
+fn toolbar_button_size_click_large_new_fires_from_either_row() {
+    fn status_line(driver: &TuiDriver<ToolbarButtonSizeDemo>) -> String {
+        driver
+            .screen()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    for target in ["+", "New"] {
+        let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+        let before = status_line(&driver);
+        assert!(
+            !before.contains("New"),
+            "status line must not already name the button: {before:?}"
+        );
+        let (x, y) = driver
+            .find(target)
+            .unwrap_or_else(|| panic!("{target:?} must be visible:\n{}", driver.screen()));
+        driver.click(x, y);
+        let after = status_line(&driver);
+        assert!(
+            after.contains("New"),
+            "click on {target:?} at ({x}, {y}) must fire demo:new: {after:?}\n{}",
+            driver.screen()
+        );
+    }
+}
+
 // ─── ToolbarOverflowDemo: Clip / Wrap / Menu ────────────────────────────────
 
 /// A 50-column driver makes the demo's (viewport-width/2, floored at 24)

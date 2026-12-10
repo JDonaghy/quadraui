@@ -214,7 +214,7 @@ export interface ButtonRowItem {
   spec?: ButtonSpec | null; // Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a tooltip) this item's own legacy fields above can't express.
 }
 
-/** Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks `ButtonSpec::icon` above `ButtonSpec::label` on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one. */
+/** Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks an icon above a label on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one. */
 export type ButtonSize = "Normal" | "Large";
 
 /** Shared, kind-agnostic button description — the fields `Button` itself carries beyond `id`/`focused` (which only make sense on a standalone control), lifted out so `crate::ToolbarButton::Action`, `crate::ButtonRowItem`, `crate::DialogButton` and `crate::ToastButton` can each carry one through an optional `spec` field without pulling in `Button`'s own id/focus-tracking concerns. */

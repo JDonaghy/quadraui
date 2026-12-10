@@ -552,6 +552,29 @@ fn draw_stacked_action_fallback_row(
     if content_w == 0 {
         return;
     }
+    let mut col = item_x + 2;
+    for ch in stacked_action_fallback_content(icon, label, content_w) {
+        surface.put_char(col, text_row, ch, style);
+        col += char_cell_width(ch);
+    }
+}
+
+/// The content cells a [`crate::primitives::button::ButtonSize::Large`]
+/// `Action` paints on a single row inside its stack-sized slot, with
+/// `content_w` cells left once the slot's 2-cell padding on either side
+/// is taken out — shared by [`draw_stacked_action_fallback_row`] (a
+/// top-level action on a 1-row bar) and [`draw_group_horizontal`] (a
+/// `Large` child of a [`ToolbarButton::Group`], whose child slot
+/// [`super::cell_item_width`] also measures at the stacked width).
+///
+/// `icon label` side by side when both fit in `content_w`; otherwise
+/// `label` alone, truncated with `…` by [`fit_chars_to_cells`] only if
+/// it is wider than `content_w`. `key_hint` is never included. The
+/// returned cells never span more than `content_w` columns.
+fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u16) -> Vec<char> {
+    if content_w == 0 {
+        return Vec::new();
+    }
     let label_w = display_width(label) as u16;
     let icon_w = icon.map(|s| display_width(s) as u16).unwrap_or(0);
     // Mirrors `action_content_cells`'s icon-only compaction: no label
@@ -562,27 +585,16 @@ fn draw_stacked_action_fallback_row(
         } else {
             icon_w + 1 + label_w <= content_w
         };
-
-    let mut col = item_x + 2;
     if icon_and_label_fit {
-        for ch in action_content_cells(icon, label, None) {
-            surface.put_char(col, text_row, ch, style);
-            col += char_cell_width(ch);
-        }
-        return;
+        return action_content_cells(icon, label, None);
     }
 
     let (fit_chars, ellipsis, _fit_w) = fit_chars_to_cells(label, content_w);
-    for (i, ch) in label.chars().enumerate() {
-        if i as u16 >= fit_chars {
-            break;
-        }
-        surface.put_char(col, text_row, ch, style);
-        col += char_cell_width(ch);
-    }
+    let mut out: Vec<char> = label.chars().take(fit_chars as usize).collect();
     if ellipsis {
-        surface.put_char(col, text_row, '…', style);
+        out.push('…');
     }
+    out
 }
 
 /// Paint one [`ToolbarButton::Group`] slot (`vis`, whose `kind` is
@@ -645,20 +657,28 @@ fn draw_group_horizontal(
         let Some(btn) = items.get(child.item_idx) else {
             continue;
         };
-        let (label, icon, key_hint, enabled): (&str, Option<&str>, Option<&str>, bool) = match btn {
+        let (label, icon, key_hint, enabled, large): (
+            &str,
+            Option<&str>,
+            Option<&str>,
+            bool,
+            bool,
+        ) = match btn {
             ToolbarButton::Action {
                 label,
                 icon,
                 key_hint,
                 enabled,
+                spec,
                 ..
             } => (
                 label.as_str(),
                 icon.as_deref(),
                 key_hint.as_deref(),
                 *enabled,
+                is_large_action(spec),
             ),
-            ToolbarButton::Label { text, .. } => (text.as_str(), None, None, true),
+            ToolbarButton::Label { text, .. } => (text.as_str(), None, None, true, false),
             _ => continue,
         };
 
@@ -687,9 +707,22 @@ fn draw_group_horizontal(
         // bracket pair (painted above) and the `│` divider between
         // children are the only brackets drawn, matching
         // `crate::tui::form`'s `draw_field_segmented_control`.
+        //
+        // A `Large` child's slot is the narrow stacked width
+        // `cell_item_width` measures for it, but a group paints one row
+        // per child, so its content is fitted into that slot the same
+        // way a top-level `Large` action's 1-row fallback is.
         let is_action = matches!(btn, ToolbarButton::Action { .. });
         let mut cells: Vec<char> = Vec::with_capacity(cw as usize);
-        if is_action {
+        if large {
+            cells.push(' ');
+            cells.push(' ');
+            cells.extend(stacked_action_fallback_content(
+                icon,
+                label,
+                cw.saturating_sub(4),
+            ));
+        } else if is_action {
             cells.push(' ');
             cells.push(' ');
             cells.extend(action_content_cells(icon, label, key_hint));
@@ -2123,6 +2156,79 @@ mod tests {
             ']',
             "closing bracket must land at item_w - 1, got {row0:?}"
         );
+    }
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] child of a
+    /// [`ToolbarButton::Group`] gets the stacked-width child slot, but a
+    /// group paints one row per child — its multi-cell icon is dropped
+    /// rather than pushing the label past the slot, and the key hint is
+    /// never shown.
+    #[test]
+    fn large_action_inside_a_group_keeps_its_full_label() {
+        let area = Rect::new(0, 0, 30, 1);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Open");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("g"),
+                exclusive: false,
+                label: None,
+                items: vec![
+                    ToolbarButton::Action {
+                        spec: Some(spec),
+                        id: WidgetId::new("open"),
+                        label: "Open".into(),
+                        icon: Some("\u{1F4C2}".into()),
+                        key_hint: Some("Ctrl+O".into()),
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("save"),
+                        label: "Save".into(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(
+            row0.contains("Open"),
+            "full label must be visible, got {row0:?}"
+        );
+        assert!(row0.contains("Save"), "got {row0:?}");
+        assert!(
+            !row0.contains("Ctrl"),
+            "key hint must not paint, got {row0:?}"
+        );
+
+        // "Open" sits wholly inside the Large child's own slot.
+        let child = &layout.visible_items[0].group_children[0];
+        let cx = child.bounds.x.round() as u16;
+        let cw = child.bounds.width.round() as u16;
+        let slot: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(slot.contains("Open"), "got slot {slot:?} in {row0:?}");
     }
 
     /// A [`crate::primitives::button::ButtonSize::Large`] action with no
