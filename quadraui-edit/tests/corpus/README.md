@@ -70,10 +70,12 @@ key; a second `<...>` token completes it, e.g. `<C-k><C-c>`).
 
 `setup`'s `editor.<name>=<value>` lines map to `HostContext` fields read by
 this corpus: `editor.wordSeparators`, `editor.viewportRows`,
-`editor.indentSize`, `editor.insertSpaces`, `editor.languageId`. A line
-naming anything else is ignored rather than rejected, so a future corpus
-addition can use a new one without this crate's parser rejecting the whole
-fixture file on sight.
+`editor.indentSize`, `editor.insertSpaces`, `editor.languageId`, and
+`editor.commentOverrides.<lang>.<field>=<value>` (`field` one of
+`line`/`blockOpen`/`blockClose`) for a `HostContext::comment_overrides`
+entry. A line naming anything else is ignored rather than rejected, so a
+future corpus addition can use a new one without this crate's parser
+rejecting the whole fixture file on sight.
 
 ## Provenance and the `KNOWN_DEVIATIONS` gate
 
