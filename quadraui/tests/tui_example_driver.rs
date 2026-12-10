@@ -57,6 +57,10 @@ mod tui_mcp_demo_ex;
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
 
+#[path = "../examples/common/toolbar_button_size_demo.rs"]
+mod toolbar_button_size_demo;
+use toolbar_button_size_demo::ToolbarButtonSizeDemo;
+
 #[path = "../examples/common/toolbar_overflow_demo.rs"]
 mod toolbar_overflow_demo;
 use toolbar_overflow_demo::ToolbarOverflowDemo;
@@ -2955,6 +2959,86 @@ fn toolbar_v_cycles_valign_and_moves_the_button_row() {
     assert_eq!(
         wrapped_y, top_y,
         "cycling back to Top should repaint at the original row"
+    );
+}
+
+// ─── ToolbarButtonSizeDemo: `ButtonSize::Large` stacked Action ──────────────
+
+/// Both actions are visible on first paint, and `size:Large` (the demo's
+/// initial state) is already named on the status line.
+#[test]
+fn toolbar_button_size_initial_screen_paints_both_actions() {
+    let driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("New"), "New button:\n{screen}");
+    assert!(driver.screen_contains("Open"), "Open button:\n{screen}");
+    assert!(
+        driver.screen_contains("size:Large"),
+        "status line:\n{screen}"
+    );
+}
+
+/// `ButtonSize::Large` stacks the "New" button's icon and label onto two
+/// different rows — `find_bounds` locates each independently, so the
+/// label's row must sit strictly below the icon's.
+#[test]
+fn toolbar_button_size_large_stacks_icon_above_label() {
+    let driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let icon_y = driver
+        .find_bounds("+")
+        .unwrap_or_else(|| panic!("icon must be visible:\n{}", driver.screen()))
+        .y;
+    let label_y = driver
+        .find_bounds("New")
+        .unwrap_or_else(|| panic!("label must be visible:\n{}", driver.screen()))
+        .y;
+    assert!(
+        label_y > icon_y,
+        "label row ({label_y}) must paint below the icon row ({icon_y}):\n{}",
+        driver.screen()
+    );
+}
+
+/// `l` toggles the "New" button back to `ButtonSize::Normal` — its icon
+/// and label return to the same (single) row.
+#[test]
+fn toolbar_button_size_l_toggles_back_to_normal() {
+    let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    driver.type_char('l');
+    assert!(
+        driver.screen_contains("size:Normal"),
+        "status line after toggling:\n{}",
+        driver.screen()
+    );
+    let icon_y = driver
+        .find_bounds("+")
+        .unwrap_or_else(|| panic!("icon must be visible:\n{}", driver.screen()))
+        .y;
+    let label_y = driver
+        .find_bounds("New")
+        .unwrap_or_else(|| panic!("label must be visible:\n{}", driver.screen()))
+        .y;
+    assert_eq!(
+        label_y,
+        icon_y,
+        "Normal size paints icon and label on the same row:\n{}",
+        driver.screen()
+    );
+}
+
+/// Clicking the "Open" button (plain side-by-side `Action`, never
+/// affected by the "New" button's own size toggle) still fires.
+#[test]
+fn toolbar_button_size_click_open_fires() {
+    let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let (x, y) = driver
+        .find("Open")
+        .unwrap_or_else(|| panic!("Open button must be visible:\n{}", driver.screen()));
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("Open"),
+        "status line after click:\n{}",
+        driver.screen()
     );
 }
 

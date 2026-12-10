@@ -1589,6 +1589,10 @@ pub fn measure_button(
 /// Action layout:
 /// - icon-only (label empty): `[ {icon} ]` = 4 + icon_w cells
 /// - normal: `[ {icon }{label}{ (key)} ]` = 4 + icon_block + label_w + hint_block
+/// - [`crate::primitives::button::ButtonSize::Large`] (via `spec`):
+///   [`cell_stacked_action_width`] — icon and label stack on two rows
+///   instead of packing side by side, so the slot is as wide as
+///   whichever row is wider rather than both combined.
 ///
 /// Separator: 2 cells (` │`). Label: text width (double-width aware).
 pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
@@ -1597,8 +1601,15 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
             label,
             icon,
             key_hint,
+            spec,
             ..
         } => {
+            if matches!(
+                spec.as_ref().map(|s| s.size),
+                Some(crate::primitives::button::ButtonSize::Large)
+            ) {
+                return cell_stacked_action_width(label, icon.as_deref());
+            }
             let label_w = display_width(label);
             let icon_w = icon.as_ref().map(|s| display_width(s)).unwrap_or(0);
             // Icon-only: drop the trailing space after the icon — pack
@@ -1652,6 +1663,18 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
             (4 + icon_block + label_w + 2) as f32
         }
     }
+}
+
+/// Cell-unit width of a [`crate::primitives::button::ButtonSize::Large`]
+/// stacked `Action`: the same `[ ` / ` ]` bracket chrome
+/// [`cell_item_width`]'s other `Action` arm uses, wrapped around
+/// whichever of `icon`/`label` is wider — the two paint on separate
+/// rows (see `cell_paint`'s own `Action` painter), so the slot need
+/// only fit the wider of the two, not both side by side.
+pub(crate) fn cell_stacked_action_width(label: &str, icon: Option<&str>) -> f32 {
+    let label_w = display_width(label);
+    let icon_w = icon.map(display_width).unwrap_or(0);
+    (4 + label_w.max(icon_w).max(1)) as f32
 }
 
 /// An empty toolbar with an empty `WidgetId` — the `new(required…)`/
@@ -4852,6 +4875,41 @@ mod tests {
             .resolved_button_spec(),
             None
         );
+    }
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] action's
+    /// cell width is `4 + max(icon_w, label_w)` — the bracket chrome
+    /// around whichever row is wider — not `4 + icon_w + label_w` the
+    /// way a normal, side-by-side `Action` measures.
+    #[test]
+    fn cell_item_width_of_a_large_action_fits_the_wider_row_not_both() {
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let btn = ToolbarButton::Action {
+            spec: Some(spec),
+            id: WidgetId::new("a"),
+            label: "Save".to_string(),
+            icon: Some("S".to_string()),
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+        };
+        // label "Save" (4 cells) is wider than icon "S" (1 cell).
+        assert_eq!(cell_item_width(&btn), 4.0 + 4.0);
+
+        let normal = ToolbarButton::Action {
+            spec: None,
+            id: WidgetId::new("b"),
+            label: "Save".to_string(),
+            icon: Some("S".to_string()),
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+        };
+        // the plain side-by-side layout reserves icon + label together.
+        assert_eq!(cell_item_width(&normal), 4.0 + 1.0 + 1.0 + 4.0);
     }
 
     // ── `ToolbarRailStyle` ───────────────────────────────────────────────
