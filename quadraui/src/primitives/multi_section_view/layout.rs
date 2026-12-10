@@ -1205,11 +1205,28 @@ mod contract_layout {
             // The section's gutter draws the scrollbar for a tree or list
             // body, so the body widget does not draw a second one.
             let gutter = s.scrollbar_bounds.is_some();
+            // On a cell grid, a tree only needs an owned, adjusted copy
+            // when `skipped > 0` shifts its `scroll_offset` — suppressing
+            // its own gutter-duplicated scrollbar is a `layout`-only
+            // concern there (`TreeView::paint_cells` reads
+            // `layout.vscrollbar`, never the descriptor's style), so
+            // `layout_with_scrollbar_override` below gets it without
+            // cloning every row. A pixel surface's shared painter still
+            // re-derives its scrollbar from the descriptor's own style at
+            // paint time, so it keeps needing the clone.
+            let cells = units == Units::Cells;
             let adjusted = match &section.body {
-                SectionBody::Tree(t) if (gutter && t.style.show_scrollbar) || skipped > 0 => {
+                SectionBody::Tree(t) if skipped > 0 => {
                     let mut t = t.clone();
-                    t.style.show_scrollbar &= !gutter;
+                    if !cells {
+                        t.style.show_scrollbar &= !gutter;
+                    }
                     t.scroll_offset = t.scroll_offset.saturating_add(skipped);
+                    Some(SectionBody::Tree(t))
+                }
+                SectionBody::Tree(t) if !cells && gutter && t.style.show_scrollbar => {
+                    let mut t = t.clone();
+                    t.style.show_scrollbar = false;
                     Some(SectionBody::Tree(t))
                 }
                 SectionBody::List(l) if (gutter && l.show_v_scrollbar) || skipped > 0 => {
@@ -1222,6 +1239,13 @@ mod contract_layout {
             };
             let body = adjusted.as_ref().unwrap_or(&section.body);
             let layout = match body {
+                SectionBody::Tree(t) if cells && gutter && t.style.show_scrollbar => {
+                    SectionBodyLayout::Tree(t.layout_with_scrollbar_override(
+                        ctx,
+                        rect,
+                        Some(false),
+                    ))
+                }
                 SectionBody::Tree(t) => SectionBodyLayout::Tree(Primitive::layout(t, ctx, rect)),
                 SectionBody::List(l) => SectionBodyLayout::List(Primitive::layout(l, ctx, rect)),
                 SectionBody::Form(f) => SectionBodyLayout::Form(Primitive::layout(f, ctx, rect)),
