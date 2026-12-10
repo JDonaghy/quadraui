@@ -3214,7 +3214,11 @@ impl TreeView {
             TreeKey::ToggleExpand(Some(path)) => {
                 return Handled::Event(TreeEvent::RowToggleExpand { path })
             }
-            TreeKey::ToggleExpand(None) => return Handled::Consumed,
+            // Space on a selected leaf has nothing to toggle: leave it
+            // unclaimed, like `Activate(None)` above, so the key still
+            // reaches the host's own shortcut handling instead of being
+            // silently swallowed.
+            TreeKey::ToggleExpand(None) => return Handled::Ignored,
             TreeKey::Unhandled => {}
         }
         match &event.key {
@@ -4735,6 +4739,27 @@ mod interactive_tests {
             modifiers: Modifiers::default(),
             repeat: false,
         })
+    }
+
+    #[test]
+    fn space_on_a_selected_leaf_row_is_left_unclaimed() {
+        let mut t = tree(3);
+        t.selected_path = Some(vec![1]); // a leaf, nothing to expand/collapse
+        let mut state = TreeViewState::default();
+        let space = RoutedEvent::Key(crate::interactive::KeyEvent {
+            key: Key::Char(' '),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        let (handled, host) = run(&t, &mut state, space, 10.0);
+        assert_eq!(
+            handled,
+            Handled::Ignored,
+            "a leaf has nothing to expand/collapse, so Space must stay \
+             unclaimed instead of being swallowed, so the host's own \
+             shortcut handling still sees it"
+        );
+        assert!(host.emitted.is_empty());
     }
 
     #[test]
