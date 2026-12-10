@@ -47,6 +47,34 @@
 //!         self.messages.push(text);
 //!     }
 //! }
+//!
+//! // Drive an `Editor` through this host: select "hello" and copy it —
+//! // `Effect::ClipboardSet` routes to `DemoHost::clipboard_set` without the
+//! // caller ever touching an `Effect` itself.
+//! use quadraui_editor::{Editor, UndoKind, VsCodeKeymap};
+//! use quadraui_text::{Key, Modifiers, Selection, Selections};
+//!
+//! let mut editor = Editor::new();
+//! let doc = editor.open_document("hello world", UndoKind::Linear);
+//! let view = editor.new_view(doc, Box::new(VsCodeKeymap::new(Default::default())));
+//! let mut host = DemoHost {
+//!     saved: HashMap::new(),
+//!     files: HashMap::new(),
+//!     messages: Vec::new(),
+//!     clipboard: None,
+//! };
+//!
+//! editor
+//!     .view_mut(view)
+//!     .unwrap()
+//!     .set_selections(Selections::single(Selection::new(Pos::new(0, 0), Pos::new(0, 5))));
+//! editor.handle_key(
+//!     &mut host,
+//!     view,
+//!     Key::Char('c'),
+//!     Modifiers { ctrl: true, ..Default::default() },
+//! );
+//! assert_eq!(host.clipboard, Some(("hello".to_string(), false)));
 //! ```
 use crate::view::DocumentId;
 use quadraui_text::Pos;

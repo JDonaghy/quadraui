@@ -111,20 +111,84 @@ impl Editor {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        let effects = self.drive_keymap(view, |v, doc| {
+            v.keymap.handle_key(key, mods, doc, &mut v.selections)
+        });
+        self.propagate_edits(view);
+        self.apply_effects(host, view, effects)
+    }
+
+    /// Swaps which [`Keymap`] drives `view`, keeping its [`View::selections`]
+    /// exactly as [`View::set_keymap`] does, but first calls the outgoing
+    /// keymap's [`Keymap::detach`] and applies whatever it returns through
+    /// the same default handling as [`Self::handle_key`] — closing a vim
+    /// Insert session's open undo group before the swap, so
+    /// [`Document::undo`]/[`Document::redo`] keep working for every view on
+    /// the document afterwards. Also clears [`View::mode_label`]: the
+    /// outgoing keymap's last reported mode means nothing once a different
+    /// keymap starts driving the view. Returns whichever effects default
+    /// handling didn't recognise, same as [`Self::handle_key`].
+    pub fn set_keymap(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        keymap: Box<dyn Keymap>,
+    ) -> Vec<Effect> {
+        let Some(detach_effects) = self.views.get_mut(&view).map(|v| v.keymap.detach()) else {
+            return Vec::new();
+        };
+        let unhandled = self.apply_effects(host, view, detach_effects);
+        if let Some(v) = self.views.get_mut(&view) {
+            v.set_keymap(keymap);
+            v.mode_label.clear();
+        }
+        unhandled
+    }
+
+    /// Runs `f` — a call into `view`'s keymap ([`Keymap::handle_key`] or
+    /// [`Keymap::paste`]) — with the document's undo group held open around
+    /// it, closing exactly as wide as `f` made it. Any `Effect::UndoGroupBegin`/
+    /// `Effect::UndoGroupEnd` `f` itself returns is applied *before* this
+    /// wrapper's own close, so it nests inside: an edit made before a
+    /// keymap emits its own `UndoGroupBegin` (vim's `o`/`O`, which inserts
+    /// the new line before `begin_session` returns the effect) still lands
+    /// in the same undo step as what follows, and a keymap's own group
+    /// that stays open past this one call (vim's Insert mode, across many
+    /// `handle_key` calls) keeps the document's group depth above zero
+    /// because this wrapper only ever removes the one level it itself
+    /// added. Returns every other effect `f` returned, unchanged.
+    fn drive_keymap(
+        &mut self,
+        view_id: ViewId,
+        f: impl FnOnce(&mut View, &mut Document) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        self.with_document(view_id, |doc| doc.begin_undo_group());
         let effects = {
             let Editor {
                 views, documents, ..
             } = self;
-            let Some(v) = views.get_mut(&view) else {
-                return Vec::new();
-            };
-            let Some(doc) = documents.get_mut(&v.document) else {
-                return Vec::new();
-            };
-            v.keymap.handle_key(key, mods, doc, &mut v.selections)
+            match views.get_mut(&view_id) {
+                Some(v) => match documents.get_mut(&v.document) {
+                    Some(doc) => f(v, doc),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            }
         };
-        self.propagate_edits(view);
-        self.apply_effects(host, view, effects)
+        let mut remaining = Vec::with_capacity(effects.len());
+        for effect in effects {
+            match effect {
+                Effect::UndoGroupBegin => {
+                    self.with_document(view_id, |doc| doc.begin_undo_group());
+                }
+                Effect::UndoGroupEnd => {
+                    self.with_document(view_id, |doc| doc.end_undo_group());
+                }
+                other => remaining.push(other),
+            }
+        }
+        self.with_document(view_id, |doc| doc.end_undo_group());
+        remaining
     }
 
     /// Re-maps every other view on `from_view`'s document by the edits
@@ -216,15 +280,11 @@ impl Editor {
                         .clipboard_get()
                         .or_else(|| self.local_clipboard.clone());
                     if let Some((text, linewise)) = clip {
-                        let Editor {
-                            views, documents, ..
-                        } = self;
-                        if let Some(v) = views.get_mut(&view_id) {
-                            if let Some(doc) = documents.get_mut(&v.document) {
-                                v.keymap.paste(&text, linewise, doc, &mut v.selections);
-                            }
-                        }
+                        let paste_effects = self.drive_keymap(view_id, |v, doc| {
+                            v.keymap.paste(&text, linewise, doc, &mut v.selections)
+                        });
                         self.propagate_edits(view_id);
+                        unhandled.extend(self.apply_effects(host, view_id, paste_effects));
                     }
                 }
                 Effect::Message(text) => host.message(text),
@@ -434,5 +494,103 @@ mod tests {
         // not at column 2 of a line that no longer has one.
         assert!(editor.view(a).unwrap().selections().primary().head.col <= 2);
         assert!(editor.view(b).unwrap().selections().primary().head.col <= 2);
+    }
+
+    /// `ofoo<Esc>` opens a new line *before* the session's `UndoGroupBegin`
+    /// effect is even returned (`quadraui-vim`'s `open_line`), so a single
+    /// `Document::undo()` must remove the new line and the typed text
+    /// together, the way one vim `u` would.
+    #[test]
+    fn vim_open_line_then_escape_undoes_as_one_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        for key in [
+            Key::Char('o'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "hi\nfoo");
+
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hi",
+            "one undo must remove the whole o/type/Esc session, not just the typed text"
+        );
+    }
+
+    /// A VS Code paste over a non-empty selection
+    /// (`EditEngine::paste`, reached through `Effect::ClipboardGet`)
+    /// deletes the selection then inserts the clipboard text as two
+    /// separate `Edit`s. Both must land in the same undo step, or undoing
+    /// a paste only reverses half of it.
+    #[test]
+    fn vscode_paste_over_a_selection_undoes_as_one_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello world", UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let mut host = NullHost;
+
+        // Copy "world" onto the clipboard, then paste it over "hello".
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        editor.handle_key(&mut host, view, Key::Char('c'), ctrl());
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        editor.handle_key(&mut host, view, Key::Char('v'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "world world");
+
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hello world",
+            "one undo must restore the selection's original text, not leave it half-pasted"
+        );
+    }
+
+    #[test]
+    fn switching_keymaps_mid_vim_insert_closes_the_open_undo_group() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('i'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "xhi");
+
+        // Switching away from vim mid-Insert must close the session's open
+        // undo group — otherwise `Document::group_depth` stays above zero
+        // and every later undo/redo on this document (from any view) keeps
+        // failing, forever.
+        editor.set_keymap(
+            &mut host,
+            view,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        assert_eq!(editor.view(view).unwrap().keymap_name(), "vscode");
+
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi");
     }
 }

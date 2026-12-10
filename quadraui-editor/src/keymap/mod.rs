@@ -64,6 +64,21 @@ pub trait Keymap {
         let _ = (text, linewise, doc, selections);
         Vec::new()
     }
+
+    /// Called right before this keymap stops driving its view — a runtime
+    /// vim <-> VS Code switch (`crate::view::Editor::set_keymap`). Closes
+    /// anything this keymap's own grammar left open across calls that the
+    /// swap would otherwise abandon: vim's Insert/Replace session keeps its
+    /// undo group open from one [`Self::handle_key`] call to the next, and
+    /// dropping the keymap mid-session without closing it would leave
+    /// [`Document`]'s undo depth stuck above zero for good. Returns the
+    /// effects that closing needs, applied through the same default
+    /// handling as [`Self::handle_key`]'s. The default does nothing: a
+    /// keymap with no cross-call state to close (`VsCodeKeymap`) never
+    /// needs it.
+    fn detach(&mut self) -> Vec<Effect> {
+        Vec::new()
+    }
 }
 
 /// Adapts `quadraui-edit`'s [`EditEngine`] to [`Keymap`]. Every call is a
@@ -155,6 +170,10 @@ impl Keymap for VimKeymap {
         let effects = self.engine.handle_key_mod(doc, &self.ctx, key, mods);
         *selections = self.engine.selections().clone();
         effects
+    }
+
+    fn detach(&mut self) -> Vec<Effect> {
+        self.engine.abandon_insert_session()
     }
 }
 

@@ -316,6 +316,25 @@ impl VimEngine {
         self.selections = selections;
     }
 
+    /// Closes an active Insert/Replace session's undo group immediately,
+    /// without the rest of a normal `<Esc>` (replaying a count/`.`'s
+    /// further repeats, stripping a stale autoindent, recording
+    /// [`Self::last_change`] for `.`) — for a host abandoning this engine
+    /// outright (a runtime keymap switch away from vim), not an ordinary
+    /// session end. Returns `Effect::UndoGroupEnd` plus the mode's
+    /// `ModeChanged` back to Normal when a session was open; an empty list
+    /// outside Insert/Replace, since there's nothing to close.
+    pub fn abandon_insert_session(&mut self) -> Vec<Effect> {
+        if self.insert.take().is_none() {
+            return Vec::new();
+        }
+        self.mode = Mode::Normal;
+        vec![
+            Effect::UndoGroupEnd,
+            Effect::ModeChanged(self.mode.to_string()),
+        ]
+    }
+
     /// Handles one key with no modifiers held — shorthand for
     /// [`VimEngine::handle_key_mod`] with [`Modifiers::default`].
     pub fn handle_key<B: TextBuffer>(
