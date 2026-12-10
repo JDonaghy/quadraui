@@ -2678,6 +2678,32 @@ fn toolbar_group_caption_click_on_child_still_dispatches() {
     );
 }
 
+/// A click on the "Align" caption's own text must never fire the group —
+/// the caption is a label, not a button, even though it paints inside
+/// the group's shared bracket on a row the children themselves own in
+/// the demo's 3-row toolbar slot.
+#[test]
+fn toolbar_group_caption_click_dispatches_nothing() {
+    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+
+    let before = driver.screen();
+    let (x, y) = driver
+        .find("Align")
+        .unwrap_or_else(|| panic!("caption must be visible:\n{before}"));
+    driver.mouse_down(x, y);
+    driver.mouse_up(x, y);
+
+    let after = driver.screen();
+    assert_eq!(
+        before, after,
+        "clicking the caption text must not change anything on screen"
+    );
+    assert!(
+        !after.contains("Align left") && !after.contains("Align right"),
+        "clicking the caption must not dispatch either child:\n{after}"
+    );
+}
+
 /// Every [`ToolbarVAlign`] the demo's `v` key cycles through still leaves
 /// the group's caption on screen — [`toolbar_app::ToolbarApp`]'s 3-row
 /// slot has room for it on `Top`, `Center` and `Bottom` alike.

@@ -47,7 +47,7 @@
 use ratatui::layout::Rect;
 
 use super::cell_layout::{
-    rail_layout_options, tui_text_row, tui_toolbar_effective_layout,
+    group_caption_row, rail_layout_options, tui_text_row, tui_toolbar_effective_layout,
     tui_toolbar_layout_with_options, tui_toolbar_layout_with_overflow,
 };
 use super::{
@@ -156,7 +156,7 @@ pub fn draw_toolbar_with_options(
         ));
     }
 
-    let (effective, layout) = tui_toolbar_effective_layout(bar, area);
+    let (effective, layout) = tui_toolbar_effective_layout(bar, area, options.valign);
 
     let bar_bg = bar.bg.unwrap_or(theme.header_bg);
     let fg = theme.foreground;
@@ -609,23 +609,6 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
     out
 }
 
-/// Which row within `rows` [`draw_group_horizontal`] paints `caption`
-/// text on, given the row the group's own content already paints on
-/// (`text_row`): the row directly under `text_row` when `rows` has one,
-/// otherwise the row directly over it, otherwise `None` (a single-row
-/// slot has no second row to spare — the caption silently doesn't
-/// paint, the same graceful degrade every other TUI chrome in this
-/// module falls back to under width pressure).
-fn group_caption_row(text_row: u16, rows: &std::ops::Range<u16>) -> Option<u16> {
-    if text_row + 1 < rows.end {
-        Some(text_row + 1)
-    } else if text_row > rows.start {
-        Some(text_row - 1)
-    } else {
-        None
-    }
-}
-
 /// Paint one [`ToolbarButton::Group`] slot (`vis`, whose `kind` is
 /// [`ToolbarItemKind::Group`]) as one shared `[ a │ b │ c ]` frame: the
 /// group's own leading/trailing bracket cells, plus a `│` divider
@@ -647,6 +630,15 @@ fn group_caption_row(text_row: u16, rows: &std::ops::Range<u16>) -> Option<u16> 
 /// [`Toolbar::measure`]'s extra caption row, or one that ignores it)
 /// still paints the bracket/children unchanged; the caption just has
 /// nowhere to go.
+///
+/// The caption's own row is excluded from the bracket/divider/child fill
+/// below — it is a row of its own, not a surface the children's
+/// background or the bracket frame also claims — via `content_rows`
+/// (see [`caption_rows_excluding`]). [`tui_toolbar_effective_layout`]
+/// carves the matching hit-test region (each child's own
+/// [`GroupChildBounds::bounds`]) the same way, so a click on the caption
+/// text never resolves to a child, and an active/hovered child's
+/// highlight never shows a `bar_bg` gap where the caption paints.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_horizontal(
     surface: &mut dyn CellSurface,
@@ -670,8 +662,11 @@ fn draw_group_horizontal(
         return;
     }
 
+    let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows));
+    let content_rows = caption_rows_excluding(&rows, text_row, caption_row);
+
     // The group's own leading/trailing bracket cells.
-    for y in rows.clone() {
+    for y in content_rows.clone() {
         surface.put_char(item_x, y, '[', solid_style(muted, bar_bg));
         if item_w >= 2 {
             surface.put_char(item_x + item_w - 1, y, ']', solid_style(muted, bar_bg));
@@ -688,7 +683,7 @@ fn draw_group_horizontal(
         // Divider cell immediately before this child (every child but
         // the first).
         if child.item_idx > 0 && cx > item_x {
-            for y in rows.clone() {
+            for y in content_rows.clone() {
                 surface.put_char(cx - 1, y, '│', solid_style(muted, bar_bg));
             }
         }
@@ -733,7 +728,7 @@ fn draw_group_horizontal(
             (fg, bar_bg)
         };
 
-        for y in rows.clone() {
+        for y in content_rows.clone() {
             for dx in 0..cw {
                 surface.put_char(cx + dx, y, ' ', solid_style(cell_fg, cell_bg));
             }
@@ -783,22 +778,47 @@ fn draw_group_horizontal(
     }
 
     // The caption row, inset one cell from each bracket so it never
-    // overwrites them — painted last so it lands on top of every
-    // child's own background fill above rather than under it.
-    if let (Some(caption), true) = (caption, item_w >= 3) {
-        if let Some(caption_row) = group_caption_row(text_row, &rows) {
-            let start_x = item_x + 1;
-            let max_w = item_w - 2;
-            let mut col: u16 = 0;
-            for ch in caption.chars() {
-                let cw = char_cell_width(ch);
-                if col + cw > max_w {
-                    break;
-                }
-                surface.put_char(start_x + col, caption_row, ch, solid_style(muted, bar_bg));
-                col += cw;
+    // overwrites them. Painted last, but onto a row the fill loops above
+    // never touch (see `content_rows`), so it never lands on top of a
+    // child's own background — the row stays whatever the caller's own
+    // bar-background fill already painted it.
+    if let (Some(caption), Some(caption_row), true) = (caption, caption_row, item_w >= 3) {
+        let start_x = item_x + 1;
+        let max_w = item_w - 2;
+        let mut col: u16 = 0;
+        for ch in caption.chars() {
+            let cw = char_cell_width(ch);
+            if col + cw > max_w {
+                break;
             }
+            surface.put_char(start_x + col, caption_row, ch, solid_style(muted, bar_bg));
+            col += cw;
         }
+    }
+}
+
+/// `rows` shrunk down to whichever side of `caption_row` holds
+/// `text_row` — the range [`draw_group_horizontal`] actually paints the
+/// bracket frame, dividers and child fills into, so none of them touch
+/// the caption's own row. `None` falls back to `rows` unchanged (no
+/// caption to exclude).
+///
+/// A `Range` can express only one contiguous span, so on a bar taller
+/// than the 2 rows a caption needs, whichever padding rows sit on the
+/// far side of `caption_row` from `text_row` are dropped too, along with
+/// `caption_row` itself. [`super::cell_layout`]'s own layout-time caption
+/// exclusion (run before this ever paints) carves the matching
+/// hit-test region the same way, so paint and hit-test agree on exactly
+/// this span.
+fn caption_rows_excluding(
+    rows: &std::ops::Range<u16>,
+    text_row: u16,
+    caption_row: Option<u16>,
+) -> std::ops::Range<u16> {
+    match caption_row {
+        Some(r) if r > text_row => rows.start..r,
+        Some(r) if r < text_row => r + 1..rows.end,
+        _ => rows.clone(),
     }
 }
 
@@ -1692,7 +1712,7 @@ mod tests {
     /// `ToolbarVAlign::Bottom` puts `text_row` on the slot's last row, so
     /// the caption falls back to the row *over* it instead (there's no
     /// room under) — the "under, else over" rule
-    /// [`super::group_caption_row`] documents.
+    /// [`super::cell_layout::group_caption_row`] documents.
     #[test]
     fn group_caption_falls_back_to_painting_over_the_bracket_when_bottom_aligned() {
         let area = Rect::new(0, 0, 20, 2);
@@ -1735,6 +1755,186 @@ mod tests {
         assert!(
             row1.contains("Left"),
             "content paints on the bottom row, got {row1:?}"
+        );
+    }
+
+    /// A click on the caption's own row must never resolve to a child —
+    /// the caption is a row of its own, not a surface the child painted
+    /// under it also claims. Covers the review finding that the
+    /// caption's cells sat inside the first child's hit rect.
+    #[test]
+    fn clicking_the_caption_row_hits_nothing() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(row1.contains("Align"), "caption must paint: {row1:?}");
+
+        // Every cell on the caption's own row (row 1, top valign) misses
+        // every child, including the leading/trailing bracket columns.
+        for x in 0..area.width {
+            assert_eq!(
+                layout.hit_test(x as f32, 1.0),
+                ToolbarHit::Empty,
+                "clicking caption cell x={x} must not hit a child"
+            );
+        }
+        // The content row (row 0) still hits its own children normally.
+        let group = &layout.visible_items[0];
+        let left = &group.group_children[0];
+        let hit = layout.hit_test(left.bounds.x + 1.0, left.bounds.y);
+        match hit {
+            ToolbarHit::Button(id) => assert_eq!(id.as_str(), "left"),
+            _ => panic!("expected the \"left\" child's own id, got {hit:?}"),
+        }
+    }
+
+    /// A bar taller than the 2 rows a caption needs (the `tui_toolbar`
+    /// demo reserves 3, so `v` can also cycle `Center`/`Bottom`) still
+    /// excludes the caption's row from every child's hit bounds — top
+    /// `valign` puts `text_row` on row 0 and the caption on row 1, the
+    /// *middle* row, not an edge of `rows`. Covers the case
+    /// [`clicking_the_caption_row_hits_nothing`]'s 2-row area can't: the
+    /// caption row isn't adjacent to either end of the painted area.
+    #[test]
+    fn clicking_the_caption_row_hits_nothing_on_a_three_row_bar() {
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(
+            row1.contains("Align"),
+            "caption must paint on row 1 (the middle row): {row1:?}"
+        );
+
+        for x in 0..area.width {
+            assert_eq!(
+                layout.hit_test(x as f32, 1.0),
+                ToolbarHit::Empty,
+                "clicking the caption's row (x={x}) must not hit a child"
+            );
+        }
+        // Row 0 (the content row) and row 2 (padding on the far side of
+        // the caption from the content row) are unaffected: row 0 still
+        // hits its children.
+        let group = &layout.visible_items[0];
+        let left = &group.group_children[0];
+        let hit = layout.hit_test(left.bounds.x + 1.0, 0.0);
+        match hit {
+            ToolbarHit::Button(id) => assert_eq!(id.as_str(), "left"),
+            _ => panic!("expected the \"left\" child's own id, got {hit:?}"),
+        }
+    }
+
+    /// An active child's `selected_bg` highlight must stop at the content
+    /// row — the caption row stays `bar_bg` underneath `theme.muted_fg`
+    /// text, never a `selected_bg` strip with a `bar_bg` hole cut where
+    /// the caption text paints. Covers the review finding that an
+    /// active/hovered child's column painted `selected_bg`/`hover_bg`
+    /// clear through the caption row too.
+    #[test]
+    fn active_child_highlight_never_reaches_the_caption_row() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let mut left = mk_action("left", "Left", true);
+        if let ToolbarButton::Action { is_active, .. } = &mut left {
+            *is_active = true;
+        }
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: true,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![left, mk_action("right", "Right", true)],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let group = &layout.visible_items[0];
+        let active_x = group.group_children[0].bounds.x.round() as u16;
+        assert_eq!(
+            cell_bg(&buf, active_x, 0),
+            qc(theme.selected_bg),
+            "the active child still paints selected_bg on its own content row"
+        );
+        let bar_bg = bar.bg.unwrap_or(theme.header_bg);
+        for x in 0..area.width {
+            assert_eq!(
+                cell_bg(&buf, x, 1),
+                qc(bar_bg),
+                "caption row (x={x}) must stay bar_bg, never selected_bg"
+            );
+        }
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(row1.contains("Align"), "caption must still paint: {row1:?}");
+        // The caption's own text cells paint `theme.muted_fg`, not the
+        // active child's `fg`/`selected_bg` pair.
+        let group_x = group.bounds.x.round() as u16;
+        assert_eq!(
+            cell_fg(&buf, group_x + 1, 1),
+            qc(theme.muted_fg),
+            "caption text must paint theme.muted_fg"
         );
     }
 
