@@ -132,14 +132,57 @@ const AREAS: &[(&str, &str)] = &[
     ("comment", include_str!("corpus/comment.toml")),
 ];
 
-/// Cases that run but don't currently match VS Code's documented
-/// behaviour. Empty today — every fixture in this corpus is expected to
-/// pass against the current [`EditEngine`] — but kept (and exercised by
-/// [`gate_tests`] against synthetic fixtures) so a future divergent case
-/// has somewhere to be recorded rather than silently skipped. Bidirectional
-/// with [`classify`]: a listed label that starts passing, or that was never
-/// run at all, fails the suite.
-const KNOWN_DEVIATIONS: &[(&str, &str)] = &[];
+/// Cases whose `expect` records VS Code's real behaviour (per
+/// `tests/corpus/README.md`'s Provenance section) but that currently fail
+/// against [`EditEngine`] — recording a real mismatch rather than silently
+/// skipping it. Bidirectional with [`classify`] (mirroring
+/// `quadraui-vim/tests/conformance.rs`'s own `KNOWN_DEVIATIONS`): a listed
+/// label that starts passing, or that was never run at all, fails the
+/// suite too, so this list can only shrink honestly as the underlying
+/// `EditEngine` bug gets fixed.
+const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
+    // `Ctrl+Delete`/`Ctrl+Backspace` reuse `Ctrl+Right`/`Ctrl+Left`'s full
+    // `word_forward`/`word_backward` (which also skips the separator run,
+    // or an entire blank line, after/before the word) instead of stopping
+    // at the current run's own end the way VS Code's
+    // `deleteWordRight`/`deleteWordLeft` do.
+    (
+        "clipboard",
+        "clipboard:ctrl+delete stops at the current word's own end",
+    ),
+    (
+        "clipboard",
+        "clipboard:ctrl+delete from mid-line does not cross into a following blank line",
+    ),
+    (
+        "clipboard",
+        "clipboard:ctrl+delete at end of line only joins with the next line",
+    ),
+    // VS Code's `getPlainTextToCopy` drops an empty range once at least
+    // one other range is non-empty, rather than falling back to that
+    // empty range's whole-line copy; `EditEngine` currently merges a
+    // cursor into any selection sharing its line into one whole-line cut.
+    (
+        "clipboard",
+        "clipboard:ctrl+x with a cursor beside a selection on its line only cuts the selection",
+    ),
+    // `Ctrl+Shift+Right`'s select variant stops at the current word's own
+    // end in VS Code, unlike `Ctrl+Right`'s move variant (which continues
+    // past the separator run to the next word's start); `EditEngine`
+    // reuses the move variant's `word_forward` for both.
+    (
+        "motion",
+        "motion:shift+ctrl+right extends to the current word's own end",
+    ),
+    // VS Code's `ShiftCommand` keeps a selection's start column unchanged
+    // when it begins at or before the line's first non-blank column,
+    // rather than shifting it right with the newly inserted indent;
+    // `EditEngine`'s `Ctrl+]` shifts every selection endpoint uniformly.
+    (
+        "lines",
+        "lines:ctrl+] indents every touched line with spaces by default",
+    ),
+];
 
 // ---------------------------------------------------------------------
 // Key notation: `<...>` tokens — a named key, or a single character,
@@ -319,7 +362,16 @@ mod key_notation_tests {
 // lines).
 // ---------------------------------------------------------------------
 
-fn host_context_from_setup(setup: &str) -> HostContext {
+/// Parses `setup` into a [`HostContext`]. An unrecognised `editor.<name>`
+/// is ignored rather than rejected, so a future corpus addition can use a
+/// new setting without this parser rejecting the whole fixture file on
+/// sight — but a *recognised* name with a value this parser can't make
+/// sense of (an unparseable `viewportRows`, an `insertSpaces` that's
+/// neither `true` nor `false`, an unknown `commentOverrides` field) is an
+/// `Err` rather than silently falling back to that field's default, so a
+/// typo in a fixture's `setup` fails loudly instead of quietly running
+/// under defaults and passing for the wrong reason.
+fn host_context_from_setup(setup: &str) -> Result<HostContext, String> {
     let mut ctx = HostContext::default();
     for line in setup.lines() {
         let Some(rest) = line.trim().strip_prefix("editor.") else {
@@ -328,49 +380,60 @@ fn host_context_from_setup(setup: &str) -> HostContext {
         let Some((name, value)) = rest.split_once('=') else {
             continue;
         };
+        let name = name.trim();
         let value = value.trim();
-        match name.trim() {
+        match name {
             "wordSeparators" => ctx.word_separators = value.to_string(),
-            "viewportRows" => assign_usize(&mut ctx.viewport_rows, value),
-            "indentSize" => assign_usize(&mut ctx.indent_size, value),
-            "insertSpaces" => ctx.insert_spaces = value == "true",
+            "viewportRows" => ctx.viewport_rows = parse_usize(name, value)?,
+            "indentSize" => ctx.indent_size = parse_usize(name, value)?,
+            "insertSpaces" => ctx.insert_spaces = parse_bool(name, value)?,
             "languageId" => ctx.language_id = value.to_string(),
             // `editor.commentOverrides.<lang>.<field>=<value>`, `field` one
             // of `line`/`blockOpen`/`blockClose` — `HostContext`'s own
             // per-language override table, keyed by `lang`.
             _ if name.starts_with("commentOverrides.") => {
-                set_comment_override(&mut ctx, name, value);
+                set_comment_override(&mut ctx, name, value)?;
             }
-            // Anything else is ignored rather than rejected, so a future
-            // corpus addition can use a new `editor.*` setting without
-            // this parser rejecting the whole fixture file on sight.
             _ => {}
         }
     }
-    ctx
+    Ok(ctx)
 }
 
 /// Applies one `commentOverrides.<lang>.<field>=<value>` `setup` line to
-/// `ctx.comment_overrides`, creating `lang`'s entry on first use.
-fn set_comment_override(ctx: &mut HostContext, name: &str, value: &str) {
-    let Some(rest) = name.strip_prefix("commentOverrides.") else {
-        return;
-    };
-    let Some((lang, field)) = rest.split_once('.') else {
-        return;
-    };
+/// `ctx.comment_overrides`, creating `lang`'s entry on first use. `Err` on
+/// a `field` that isn't `line`/`blockOpen`/`blockClose`, or a line missing
+/// the `<lang>.<field>` shape entirely.
+fn set_comment_override(ctx: &mut HostContext, name: &str, value: &str) -> Result<(), String> {
+    let rest = name
+        .strip_prefix("commentOverrides.")
+        .ok_or_else(|| format!("setup: malformed commentOverrides line {name:?}"))?;
+    let (lang, field) = rest
+        .split_once('.')
+        .ok_or_else(|| format!("setup: commentOverrides.{rest} is missing its <field>"))?;
     let entry = ctx.comment_overrides.entry(lang.to_string()).or_default();
     match field {
         "line" => entry.line = value.to_string(),
         "blockOpen" => entry.block_open = value.to_string(),
         "blockClose" => entry.block_close = value.to_string(),
-        _ => {}
+        _ => return Err(format!("setup: unknown commentOverrides field {field:?}")),
     }
+    Ok(())
 }
 
-fn assign_usize(field: &mut usize, value: &str) {
-    if let Ok(n) = value.parse() {
-        *field = n;
+fn parse_usize(name: &str, value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .map_err(|_| format!("setup: editor.{name}={value:?} isn't a non-negative integer"))
+}
+
+fn parse_bool(name: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!(
+            "setup: editor.{name}={value:?} isn't \"true\" or \"false\""
+        )),
     }
 }
 
@@ -407,14 +470,14 @@ fn mode_name(sel: &Selections) -> &'static str {
 /// Runs `fixture` against a fresh `EditEngine` + `VecBuffer`, returning
 /// `Ok(())` on an exact match of `expect` or `Err(reason)` describing the
 /// first mismatch. `Err` also covers "can't even be attempted" (an
-/// unsupported key, or an `expect.regs` assertion — this engine has no
-/// registers).
+/// unsupported key, a `setup` line `host_context_from_setup` rejects, or
+/// an `expect.regs` assertion — this engine has no registers).
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     if fixture.expect.regs.is_some() {
         return Err("expect.regs: registers aren't implemented".to_string());
     }
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
-    let ctx = host_context_from_setup(&fixture.setup);
+    let ctx = host_context_from_setup(&fixture.setup)?;
     let mut buf = VecBuffer::from_text(&fixture.lines.join("\n"));
     let mut sel = build_selections(&fixture.selections);
     let mut engine = EditEngine::new();

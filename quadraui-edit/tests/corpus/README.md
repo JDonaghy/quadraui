@@ -6,15 +6,16 @@ The `*.toml` files in this directory are a hand-written fixture corpus for
 
 ```toml
 [[case]]
-label = "motion:ctrl+right from mid-word lands on the next word's start"
-lines = ["foo.bar baz"]
+label = "motion:ctrl+right from a word's start lands on the next word's start"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-right-word-jump
+lines = ["foo bar baz"]
 keys = "<C-Right>"
-selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [case.expect]
-lines = ["foo.bar baz"]
+lines = ["foo bar baz"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
 ```
 
 Positions are 0-based and `col` is counted in `char`s, same convention as
@@ -80,24 +81,53 @@ rejecting the whole fixture file on sight.
 ## Provenance and the `KNOWN_DEVIATIONS` gate
 
 Unlike `quadraui-vim`'s corpus (vendored byte-for-byte from `JDonaghy/vimcode`'s
-own exporter, run against a real Neovim), this one is hand-written directly
-against VS Code's own documented default keybindings and editor behaviour —
-the "VS Code defaults as oracle" `EditEngine`'s own module doc already names
-as the convention it mirrors — cross-checked against `EditEngine`'s doc
-comments and its own `#[cfg(test)]` suite in `quadraui-edit/src/engine.rs`.
-Every case here is expected to pass against the current `EditEngine`;
-`tests/vscode_corpus.rs`'s `KNOWN_DEVIATIONS` constant is the gate for a
-future case that's added *because* it's known-divergent (recording a real
-mismatch rather than silently skipping it) — empty today, exercised by that
-file's own `gate_tests` module against synthetic fixtures rather than a
-real corpus entry.
+own exporter, run against a real Neovim), there is no equivalent exporter for
+VS Code mode, so this corpus is hand-extracted from three sources, in order of
+authority:
+
+1. **`~/src/vimcode`'s `tests/smoke-spec/catalogue.yaml`** (vimcode#1729),
+   whose `area: vscode-mode` journeys describe concrete VS Code journeys
+   (`steps`/`expected`) checked against real VS Code during that project's
+   own cross-platform bug-bash. A fixture lifted from one of these carries a
+   `# source: vimcode tests/smoke-spec/catalogue.yaml#<id>` comment above it.
+2. **`~/src/vimcode`'s `tests/vscode_mode.rs`**, whose assertions pin exact
+   buffer/cursor outcomes for the same VS Code-mode commands, and
+   **`~/src/vimcode`'s own `src/core/engine/vscode.rs`** (its hand-written VS
+   Code-emulation implementation, e.g. `vscode_delete_word_forward`), used to
+   resolve a boundary case the catalogue's prose doesn't pin precisely enough
+   (word-delete's run-only stop, the indent/outdent `ShiftCommand`
+   anchor-preservation rule). A fixture resolved this way carries a
+   `# source: vimcode <path>::<item>` comment.
+3. This crate's own module docs and `#[cfg(test)]` suite in
+   `quadraui-edit/src/engine.rs`, for the handful of commands neither of the
+   above covers (e.g. `Ctrl+L`'s expand-line-selection repeat count, the
+   `Ctrl+K` chord's second-key dispatch) — these fixtures carry no `# source:`
+   comment.
+
+A fixture's `expect` always records what VS Code itself does, per the above,
+**not** what `EditEngine` currently does. Most fixtures happen to match the
+engine (that's the point: a passing suite is a real conformance check), but
+where they don't, the case stays in the corpus with VS Code's real behaviour
+as `expect` and its label is added to `tests/vscode_corpus.rs`'s
+`KNOWN_DEVIATIONS` constant, with a comment there explaining the divergence —
+e.g. `Ctrl+Delete`/`Ctrl+Backspace` reuse `Ctrl+Right`/`Ctrl+Left`'s full
+word-motion (which also skips the separator run after the word) instead of
+stopping at the current run's own end the way VS Code's `deleteWordRight`
+does. `KNOWN_DEVIATIONS` is bidirectional with the suite (see
+`tests/vscode_corpus.rs`'s module doc): a listed label that starts passing,
+or one that's never run at all, fails the suite too, so the list can only
+shrink honestly as `EditEngine` bugs get fixed elsewhere.
 
 ## Adding a case
 
-1. Add a `[[case]]` to the area file it belongs to (or a new file, listed
-   in `tests/vscode_corpus.rs`'s `AREAS` constant).
-2. Run `cargo test -p quadraui-edit --test vscode_corpus`. A case that fails
+1. Find the journey in `~/src/vimcode`'s `tests/smoke-spec/catalogue.yaml`
+   (`area: vscode-mode`) or `tests/vscode_mode.rs`, or work out VS Code's
+   real behaviour from `EditEngine`'s own doc comments if neither covers it.
+2. Add a `[[case]]` to the area file it belongs to (or a new file, listed
+   in `tests/vscode_corpus.rs`'s `AREAS` constant), with `expect` set to
+   that real behaviour and a `# source:` comment if it came from vimcode.
+3. Run `cargo test -p quadraui-edit --test vscode_corpus`. A case that fails
    and is a genuine `EditEngine` bug belongs in that crate's own issue
-   tracker, not this corpus; a case that fails because `EditEngine` and VS
-   Code genuinely disagree gets added to `KNOWN_DEVIATIONS` alongside it,
+   tracker, not this corpus — but `expect` still records VS Code's real
+   behaviour, and the label gets added to `KNOWN_DEVIATIONS` alongside it,
    with a comment saying why.

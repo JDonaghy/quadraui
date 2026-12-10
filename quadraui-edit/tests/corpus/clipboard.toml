@@ -1,9 +1,14 @@
 # VS Code-behaviour corpus: clipboard copy/cut/paste and word delete.
-# Hand-written against VS Code's own default keybindings; see
+# Hand-extracted from vimcode's `tests/smoke-spec/catalogue.yaml`
+# (vscode-mode journeys) and `src/core/engine/vscode.rs`'s own
+# `vscode_delete_word_forward`/`vscode_delete_word_backward` (no catalogue
+# journey pins Ctrl+Delete/Ctrl+Backspace's exact stop point), falling back
+# to EditEngine's own doc comments where neither covers a case; see
 # tests/corpus/README.md for the fixture shape and provenance.
 
 [[case]]
 label = "clipboard:ctrl+c with no selection copies the whole line linewise"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-c-no-selection-copies-whole-line
 lines = ["foo", "bar", "baz"]
 selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
 keys = "<C-c>"
@@ -28,6 +33,7 @@ effects = [{ kind = "clipboard_set", text = "bar", linewise = false }]
 
 [[case]]
 label = "clipboard:ctrl+x with no selection cuts the whole line and its newline"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-x-no-selection-cuts-whole-line
 lines = ["foo", "bar", "baz"]
 selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
 keys = "<C-x>"
@@ -93,6 +99,41 @@ selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
 effects = [{ kind = "clipboard_get" }]
 
 [[case]]
+label = "clipboard:ctrl+v's host round trip pastes the clipboard's own text"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-v-pastes
+# "Clipboard holds 'xyz'; buffer 'ab', cursor at column 1; press Ctrl+V"
+# -> "Buffer becomes 'axyzb'; cursor right after the pasted text" — the
+# host's side of the `Ctrl+V` -> `Effect::ClipboardGet` -> `paste` round
+# trip tests/corpus/README.md's `paste` field simulates.
+lines = ["ab"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-v>"
+paste = { text = "xyz", linewise = false }
+
+[case.expect]
+lines = ["axyzb"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+effects = [{ kind = "clipboard_get" }]
+
+[[case]]
+label = "clipboard:ctrl+c copies exactly the selected characters, not one extra"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-c-copies-selection-exact-length
+# "Buffer 'hello world', Ctrl+Home, Shift+Right x6 (selects 'hello ' --
+# 6 chars including the trailing space); press Ctrl+C" -> "the pasted
+# text is exactly the 6 selected characters, not 7 (copying must not
+# include one extra trailing character past the selection)".
+lines = ["hello world"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<C-Home><S-Right><S-Right><S-Right><S-Right><S-Right><S-Right><C-c>"
+
+[case.expect]
+lines = ["hello world"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 6 } }]
+effects = [{ kind = "clipboard_set", text = "hello ", linewise = false }]
+
+[[case]]
 label = "clipboard:paste linewise inserts above the cursor's line"
 lines = ["foo", "bar"]
 selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
@@ -141,13 +182,21 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 6 }, head = { line = 0, col = 6 } }]
 
 [[case]]
-label = "clipboard:ctrl+delete deletes the word ahead of the cursor"
+label = "clipboard:ctrl+delete stops at the current word's own end"
+# source: vimcode src/core/engine/vscode.rs::vscode_delete_word_forward
+# Starting on a word character, it deletes only that word's own run
+# (`is_word` while-loop), stopping before the separator run after it —
+# unlike Ctrl+Right's move, which continues past that run to the next
+# word's start. `EditEngine::handle_key`'s `Ctrl+Delete` currently reuses
+# the move variant's `word_forward` wholesale, over-deleting the trailing
+# space too (producing "bar.baz" instead of " bar.baz") — see
+# KNOWN_DEVIATIONS.
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Delete>"
 
 [case.expect]
-lines = ["bar.baz"]
+lines = [" bar.baz"]
 mode = "insert"
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
@@ -174,15 +223,40 @@ mode = "insert"
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
 
 [[case]]
-label = "clipboard:ctrl+delete word crosses a blank line like ctrl+right does"
+label = "clipboard:ctrl+delete from mid-line does not cross into a following blank line"
+# source: vimcode src/core/engine/vscode.rs::vscode_delete_word_forward
+# Same "current word's own run only" rule as the case above: starting
+# inside "foo" (not already at the line's end), it deletes just "foo",
+# leaving the line empty rather than also consuming the blank line after
+# it. `EditEngine` currently reuses `word_forward`'s full move semantics
+# here too, swallowing the blank line and landing on "bar" — see
+# KNOWN_DEVIATIONS.
 lines = ["foo", "", "bar"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Delete>"
 
 [case.expect]
-lines = ["bar"]
+lines = ["", "", "bar"]
 mode = "insert"
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "clipboard:ctrl+delete at end of line only joins with the next line"
+# source: vimcode src/core/engine/vscode.rs::vscode_delete_word_forward
+# Starting exactly at a line's end (`col >= line_len`) is its own case:
+# it deletes only the newline, joining with the next line, however blank
+# that next line is — it never continues past it into the word beyond.
+# `EditEngine`'s `word_forward`-based `Ctrl+Delete` skips the *whole*
+# blank-line run instead of stopping after the first line break — see
+# KNOWN_DEVIATIONS.
+lines = ["foo", "", "bar"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+keys = "<C-Delete>"
+
+[case.expect]
+lines = ["foo", "bar"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 
 [[case]]
 label = "clipboard:ctrl+backspace deletes the word behind every cursor"
@@ -240,7 +314,14 @@ selections = [
 effects = [{ kind = "clipboard_set", text = "c\na\n", linewise = true }]
 
 [[case]]
-label = "clipboard:ctrl+x with a cursor inside a selection's line cuts the line once"
+label = "clipboard:ctrl+x with a cursor beside a selection on its line only cuts the selection"
+# VS Code's `getPlainTextToCopy` drops any *empty* range once at least one
+# range is non-empty, rather than falling back to that empty range's
+# whole-line copy — a cursor that merely shares a line with a real
+# selection contributes no text and nothing is deleted at its own
+# position; only the real selection ("bar") is cut. `EditEngine` currently
+# merges a cursor into any selection whose line it shares into one
+# whole-line cut instead — see KNOWN_DEVIATIONS.
 lines = ["foo bar", "baz"]
 selections = [
   { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
@@ -249,13 +330,13 @@ selections = [
 keys = "<C-x>"
 
 [case.expect]
-lines = ["baz"]
+lines = ["foo ", "baz"]
 mode = "insert"
 selections = [
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
 ]
-effects = [{ kind = "clipboard_set", text = "foo bar\n", linewise = false }]
+effects = [{ kind = "clipboard_set", text = "bar", linewise = false }]
 
 [[case]]
 label = "clipboard:ctrl+backspace with two cursors in one word deletes it only once"
