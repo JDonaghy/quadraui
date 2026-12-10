@@ -109,6 +109,7 @@ impl ToolbarDemo {
                     id: WidgetId::new("gallery:toolbar:nav"),
                     exclusive: false,
                     label: Some("History navigation".into()),
+                    caption: None,
                     items: vec![
                         ToolbarButton::Action {
                             spec: None,
@@ -138,6 +139,7 @@ impl ToolbarDemo {
                     id: WidgetId::new("gallery:toolbar:view"),
                     exclusive: true,
                     label: Some("View mode".into()),
+                    caption: None,
                     items: VIEW_MODES
                         .iter()
                         .map(|(id, text, icon)| ToolbarButton::Action {
@@ -228,6 +230,7 @@ impl ToolbarDemo {
                     id: WidgetId::new("gallery:toolbar:nav"),
                     exclusive: false,
                     label: Some("History navigation".into()),
+                    caption: None,
                     items: vec![
                         ToolbarButton::Action {
                             spec: None,
@@ -255,6 +258,7 @@ impl ToolbarDemo {
                     id: WidgetId::new("gallery:toolbar:view"),
                     exclusive: true,
                     label: Some("View mode".into()),
+                    caption: None,
                     items: VIEW_MODES
                         .iter()
                         .map(|(id, text, icon)| ToolbarButton::Action {

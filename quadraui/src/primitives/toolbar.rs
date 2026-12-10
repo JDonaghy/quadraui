@@ -574,9 +574,22 @@ pub enum ToolbarButton {
         exclusive: bool,
         /// Optional accessibility name for the group as a whole — a11y
         /// role `group` (`exclusive: false`) or `radiogroup`
-        /// (`exclusive: true`); see `a11y::tree`'s `Toolbar` impl.
+        /// (`exclusive: true`); see `a11y::tree`'s `Toolbar` impl. Never
+        /// painted — a sighted user never sees this text, only an
+        /// assistive technology reading the tree. See `caption` below
+        /// for the visible counterpart.
         #[serde(default)]
         label: Option<String>,
+        /// Optional **visible** caption painted under (or, when there's
+        /// no room under, over) the group's shared bracket frame — e.g.
+        /// "Font", "Alignment" — distinct from `label` above, which only
+        /// an assistive technology reads. `None` (the default) paints no
+        /// caption row at all, matching every existing `Group` unchanged
+        /// — see `cell_paint::draw_group_horizontal` (the TUI rasteriser
+        /// that paints it) and [`Toolbar::measure`]'s `Units::Cells` arm
+        /// (which reserves the extra row it needs).
+        #[serde(default)]
+        caption: Option<String>,
     },
     /// An embedded [`crate::primitives::text_field::TextField`] — the
     /// Finder-style trailing-edge search box. `width` resolves how much
@@ -1390,6 +1403,7 @@ fn toolbar_button_to_menu_item(
             items,
             exclusive,
             label,
+            caption: _,
         } => {
             let children: Vec<ContextMenuItem> = items
                 .iter()
@@ -3650,6 +3664,7 @@ pub(crate) mod native_surface_paint {
                     id: WidgetId::new("view"),
                     exclusive: true,
                     label: None,
+                    caption: None,
                     items: vec![
                         ToolbarButton::Action {
                             spec: None,
@@ -3980,6 +3995,7 @@ mod tests {
                 id: WidgetId::new("nav"),
                 exclusive: false,
                 label: None,
+                caption: None,
                 items: vec![
                     mk_action("back", "Back", true),
                     mk_action("forward", "Forward", true),
@@ -4478,6 +4494,7 @@ mod tests {
             id: WidgetId::new("view"),
             exclusive: true,
             label: None,
+            caption: None,
             items: vec![
                 mk_icon_action("icons", "Icons", Some("~")),
                 mk_icon_action("list", "List", Some("-")),
@@ -4724,6 +4741,7 @@ mod tests {
             id: WidgetId::new("view"),
             exclusive: true,
             label: None,
+            caption: None,
             items: vec![
                 mk_action("icons", "Icons", true),
                 mk_action("list", "List", true),
@@ -4747,6 +4765,7 @@ mod tests {
             id: WidgetId::new("nav"),
             exclusive: false,
             label: None,
+            caption: None,
             items: vec![
                 mk_action("back", "Back", true),
                 mk_action("forward", "Forward", true),
@@ -5013,6 +5032,7 @@ mod tests {
                 items: vec![mk_action("c", "C", true), mk_action("d", "D", true)],
                 exclusive: false,
                 label: None,
+                caption: None,
             },
             mk_action("e", "E", true),
         ]);
@@ -5131,6 +5151,7 @@ mod tests {
                 ],
                 exclusive: true,
                 label: Some("Align".to_string()),
+                caption: None,
             },
         ]);
         let priorities = ToolbarOverflowPriorities::new().with(WidgetId::new("g"), -1);

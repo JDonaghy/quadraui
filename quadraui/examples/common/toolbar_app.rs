@@ -18,6 +18,10 @@
 //!   `Bottom` and visually confirm all three — `Top`'s row 0 + padding
 //!   below, `Center`'s pre-#260 middle row, `Bottom`'s padding above +
 //!   last row.
+//! - **Captioned `Group`**: an exclusive "Left"/"Right" pair shares one
+//!   bracket, with "Align" painted as a visible caption under (or, at
+//!   `Bottom` valign, over) that bracket — the toolbar's reserved 3 rows
+//!   leave it room regardless of `valign`.
 //!
 //! Controls:
 //! - Click an action button       fire it
@@ -60,6 +64,9 @@ pub struct ToolbarApp {
     /// Vertical alignment of the toolbar's button/label text within its
     /// (3-row) slot. `v` cycles this Top → Center → Bottom.
     valign: ToolbarVAlign,
+    /// Which side of the captioned "Align" group is active — flips on a
+    /// click on either child.
+    align_left: bool,
 }
 
 impl ToolbarApp {
@@ -72,6 +79,7 @@ impl ToolbarApp {
             focused_index: None,
             nerd_fonts: false,
             valign: ToolbarVAlign::Top,
+            align_left: true,
         }
     }
 
@@ -164,6 +172,34 @@ impl ToolbarApp {
                     is_active: false,
                     tooltip: "Disabled in this build".into(),
                 },
+                ToolbarButton::Group {
+                    id: WidgetId::new("demo:align"),
+                    exclusive: true,
+                    label: None,
+                    caption: Some("Align".into()),
+                    items: vec![
+                        ToolbarButton::Action {
+                            spec: None,
+                            id: WidgetId::new("demo:align:left"),
+                            label: "Left".into(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: self.align_left,
+                            tooltip: "Align left".into(),
+                        },
+                        ToolbarButton::Action {
+                            spec: None,
+                            id: WidgetId::new("demo:align:right"),
+                            label: "Right".into(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: !self.align_left,
+                            tooltip: "Align right".into(),
+                        },
+                    ],
+                },
                 ToolbarButton::Label {
                     text: if self.running {
                         " running".into()
@@ -235,6 +271,14 @@ impl ToolbarApp {
                 self.filter_active = false;
                 self.running = true;
                 self.last_message = "Reset".into();
+            }
+            "demo:align:left" => {
+                self.align_left = true;
+                self.last_message = "Align left".into();
+            }
+            "demo:align:right" => {
+                self.align_left = false;
+                self.last_message = "Align right".into();
             }
             other => {
                 self.last_message = format!("Unknown action: {}", other);

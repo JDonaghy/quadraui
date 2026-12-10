@@ -6813,6 +6813,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `caption` | `string \| null` | no | Optional **visible** caption painted under (or, when there's no room under, over) the group's shared bracket frame — e.g. |
 | `exclusive` | `boolean` | no | When true, exactly one child is `is_active` and a click on any child reports `ToolbarEvent::GroupSelected` instead of `ToolbarEvent::ButtonClicked` — see `Toolbar::click`. |
 | `id` | `WidgetId` | yes |  |
 | `items` | `ToolbarButton[]` | yes |  |

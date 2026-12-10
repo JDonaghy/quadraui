@@ -381,10 +381,22 @@ fn draw_toolbar_item(
         // fill loop above), and it is never clickable, so there is
         // nothing further to draw here.
         ToolbarButton::Spacer => {}
-        ToolbarButton::Group { items, .. } => {
+        ToolbarButton::Group { items, caption, .. } => {
             draw_group_horizontal(
-                surface, rows, vis, items, hovered_id, pressed_id, text_row, bar_bg, fg, muted,
-                hover_bg, hover_fg, active_bg,
+                surface,
+                rows,
+                vis,
+                items,
+                hovered_id,
+                pressed_id,
+                text_row,
+                bar_bg,
+                fg,
+                muted,
+                hover_bg,
+                hover_fg,
+                active_bg,
+                caption.as_deref(),
             );
         }
         ToolbarButton::Field { field, .. } => {
@@ -597,6 +609,23 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
     out
 }
 
+/// Which row within `rows` [`draw_group_horizontal`] paints `caption`
+/// text on, given the row the group's own content already paints on
+/// (`text_row`): the row directly under `text_row` when `rows` has one,
+/// otherwise the row directly over it, otherwise `None` (a single-row
+/// slot has no second row to spare — the caption silently doesn't
+/// paint, the same graceful degrade every other TUI chrome in this
+/// module falls back to under width pressure).
+fn group_caption_row(text_row: u16, rows: &std::ops::Range<u16>) -> Option<u16> {
+    if text_row + 1 < rows.end {
+        Some(text_row + 1)
+    } else if text_row > rows.start {
+        Some(text_row - 1)
+    } else {
+        None
+    }
+}
+
 /// Paint one [`ToolbarButton::Group`] slot (`vis`, whose `kind` is
 /// [`ToolbarItemKind::Group`]) as one shared `[ a │ b │ c ]` frame: the
 /// group's own leading/trailing bracket cells, plus a `│` divider
@@ -609,6 +638,15 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
 /// [`ToolbarButton::Action`]'s own arm above uses, scoped to
 /// `child.action_id` instead of `bar.focused_index` (a `Group` child is
 /// never a keyboard focus target today).
+///
+/// `caption` is the group's own visible caption (see
+/// [`ToolbarButton::Group`]'s `caption` field) — painted in
+/// `theme.muted_fg`, inset one cell from each bracket, on
+/// [`group_caption_row`]'s pick within `rows`. A caller painting a
+/// single-row slot (every bar without
+/// [`Toolbar::measure`]'s extra caption row, or one that ignores it)
+/// still paints the bracket/children unchanged; the caption just has
+/// nowhere to go.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_horizontal(
     surface: &mut dyn CellSurface,
@@ -624,6 +662,7 @@ fn draw_group_horizontal(
     hover_bg: Color,
     hover_fg: Color,
     active_bg: Color,
+    caption: Option<&str>,
 ) {
     let item_x = vis.bounds.x.round() as u16;
     let item_w = vis.bounds.width.round() as u16;
@@ -740,6 +779,25 @@ fn draw_group_horizontal(
             }
             surface.put_char(cx + col, text_row, ch, solid_style(cell_fg, cell_bg));
             col += cw2;
+        }
+    }
+
+    // The caption row, inset one cell from each bracket so it never
+    // overwrites them — painted last so it lands on top of every
+    // child's own background fill above rather than under it.
+    if let (Some(caption), true) = (caption, item_w >= 3) {
+        if let Some(caption_row) = group_caption_row(text_row, &rows) {
+            let start_x = item_x + 1;
+            let max_w = item_w - 2;
+            let mut col: u16 = 0;
+            for ch in caption.chars() {
+                let cw = char_cell_width(ch);
+                if col + cw > max_w {
+                    break;
+                }
+                surface.put_char(start_x + col, caption_row, ch, solid_style(muted, bar_bg));
+                col += cw;
+            }
         }
     }
 }
@@ -884,7 +942,12 @@ pub fn draw_toolbar_oriented(
             // The spacer's rows are already bar-background from the fill
             // loop above; nothing more to paint, and it's never clickable.
             ToolbarButton::Spacer => {}
-            ToolbarButton::Group { items, .. } => {
+            // A vertical rail's `row_h` is always 1 (one item per row —
+            // see this function's own doc), so `draw_group_horizontal`'s
+            // caption row never finds the extra row it needs here; the
+            // group's own `caption` is still threaded through so a
+            // future taller rail slot gets it for free.
+            ToolbarButton::Group { items, caption, .. } => {
                 draw_group_horizontal(
                     surface,
                     row..row + row_h,
@@ -899,6 +962,7 @@ pub fn draw_toolbar_oriented(
                     hover_bg,
                     hover_fg,
                     active_bg,
+                    caption.as_deref(),
                 );
             }
             // Neither shape a vertical icon-rail (`ActivityBar`'s own
@@ -1399,6 +1463,7 @@ mod tests {
             id: WidgetId::new(id),
             exclusive,
             label: None,
+            caption: None,
             items,
         }
     }
@@ -1533,6 +1598,143 @@ mod tests {
             cell_bg(&buf2, icons2.bounds.x.round() as u16, 0),
             qc(theme.selected_bg),
             "\"Icons\" must lose the active fill once it's no longer the active child"
+        );
+    }
+
+    /// A [`ToolbarButton::Group`] with a `caption` set paints it one row
+    /// under the bracket row when the toolbar's own area has a spare
+    /// row — top `valign` (the default) leaves `text_row` at row 0, so
+    /// the caption lands on row 1, inset one cell from each bracket.
+    #[test]
+    fn group_caption_paints_under_the_bracket_when_the_slot_has_room() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let _ = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0 = row_text(&buf, 0, 0, area.width);
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(row0.contains('['), "bracket must paint on row 0: {row0:?}");
+        assert!(row0.contains("Left"), "children paint on row 0: {row0:?}");
+        assert!(
+            row1.contains("Align"),
+            "caption must paint on row 1, got {row1:?}"
+        );
+        assert!(
+            !row0.contains("Align"),
+            "caption must not also paint on the content row: {row0:?}"
+        );
+    }
+
+    /// With no spare row (a single-row toolbar, the common case), the
+    /// caption has nowhere to paint — the bracket and children still
+    /// paint exactly as they would with `caption: None`.
+    #[test]
+    fn group_caption_is_skipped_without_a_second_row() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let _ = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0 = row_text(&buf, 0, 0, area.width);
+        assert!(row0.contains('['), "bracket must still paint: {row0:?}");
+        assert!(row0.contains("Left"), "children must still paint: {row0:?}");
+        assert!(
+            !row0.contains("Align"),
+            "caption must not overwrite the one content row: {row0:?}"
+        );
+    }
+
+    /// `ToolbarVAlign::Bottom` puts `text_row` on the slot's last row, so
+    /// the caption falls back to the row *over* it instead (there's no
+    /// room under) — the "under, else over" rule
+    /// [`super::group_caption_row`] documents.
+    #[test]
+    fn group_caption_falls_back_to_painting_over_the_bracket_when_bottom_aligned() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let options = ToolbarPaintOptions {
+            valign: ToolbarVAlign::Bottom,
+        };
+        let _ = draw_toolbar_with_options(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+            options,
+        );
+
+        let row0 = row_text(&buf, 0, 0, area.width);
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(
+            row0.contains("Align"),
+            "bottom valign must put the caption on the row above, got {row0:?}"
+        );
+        assert!(
+            row1.contains("Left"),
+            "content paints on the bottom row, got {row1:?}"
         );
     }
 
@@ -2175,6 +2377,7 @@ mod tests {
                 id: WidgetId::new("g"),
                 exclusive: false,
                 label: None,
+                caption: None,
                 items: vec![
                     ToolbarButton::Action {
                         spec: Some(spec),
