@@ -635,8 +635,8 @@ pub use primitives::breadcrumbs::{
     BreadcrumbsState, BreadcrumbsSubPart, Crumb, VisibleToken,
 };
 pub use primitives::button::{
-    Button, ButtonEvent, ButtonHit, ButtonIconPosition, ButtonLayout, ButtonMetrics, ButtonSpec,
-    ButtonVariant,
+    Button, ButtonEvent, ButtonHit, ButtonIconPosition, ButtonLayout, ButtonMetrics, ButtonSize,
+    ButtonSpec, ButtonVariant,
 };
 pub use primitives::canvas::{
     Canvas, CanvasCursor, CanvasHit, CanvasLayout, CanvasRegion, CanvasState, DrawOp,

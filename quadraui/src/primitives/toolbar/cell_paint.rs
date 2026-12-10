@@ -56,7 +56,7 @@ use super::{
     ToolbarPaintOptions, ToolbarRailStyle, VisibleToolbarItem,
 };
 use crate::cell_surface::{solid_style, CellModifier, CellSurface};
-use crate::text_util::{char_cell_width, display_width};
+use crate::text_util::{char_cell_width, display_width, fit_chars_to_cells};
 use crate::theme::Theme;
 use crate::types::{Color, WidgetId};
 
@@ -284,6 +284,39 @@ fn draw_toolbar_item(
                 (fg, bar_bg)
             };
 
+            // Paint background across every row of the item so the
+            // hover/active highlight reads as one solid button on
+            // multi-row toolbars (Gap 1).
+            for y in rows.clone() {
+                for dx in 0..item_w {
+                    surface.put_char(item_x + dx, y, ' ', solid_style(cell_fg, cell_bg));
+                }
+            }
+
+            // `ButtonSize::Large` stacks the icon above the label on
+            // its own second row when the toolbar's own area actually
+            // has one (`label_row` past `rows.end`, e.g. a 1-row bar,
+            // falls back to the plain bracketed single-row layout
+            // below instead).
+            let stacked = matches!(
+                spec.as_ref().map(|s| s.size),
+                Some(crate::primitives::button::ButtonSize::Large)
+            );
+            if stacked && text_row + 1 < rows.end {
+                draw_stacked_action_rows(
+                    surface,
+                    item_x,
+                    item_w,
+                    text_row,
+                    text_row + 1,
+                    icon.as_deref(),
+                    label,
+                    cell_fg,
+                    cell_bg,
+                );
+                return;
+            }
+
             // Build the rendered cells. Icon-only buttons compact
             // to `[ icon ]` (no trailing space after the icon).
             let mut cells: Vec<char> = Vec::with_capacity(item_w as usize);
@@ -296,15 +329,6 @@ fn draw_toolbar_item(
             ));
             cells.push(' ');
             cells.push(']');
-
-            // Paint background across every row of the item so the
-            // hover/active highlight reads as one solid button on
-            // multi-row toolbars (Gap 1).
-            for y in rows.clone() {
-                for dx in 0..item_w {
-                    surface.put_char(item_x + dx, y, ' ', solid_style(cell_fg, cell_bg));
-                }
-            }
 
             // Paint text on the vertically-centred row, advancing
             // by the wide-char-aware cell width of each glyph.
@@ -415,6 +439,65 @@ fn draw_toolbar_item(
                 col += cw;
             }
         }
+    }
+}
+
+/// Paint a [`crate::primitives::button::ButtonSize::Large`] `Action`'s
+/// two content rows: `icon` centred on `icon_row`, `label` centred
+/// (truncated with `…` via [`fit_chars_to_cells`]) on `label_row`, each
+/// wrapped in its own `[`/`]` pair so the stacked item still reads as
+/// one bracketed button. The caller ([`draw_toolbar_item`]) has already
+/// painted `fg`/`bg` across both rows — this only places the chrome and
+/// glyphs inside them.
+#[allow(clippy::too_many_arguments)]
+fn draw_stacked_action_rows(
+    surface: &mut dyn CellSurface,
+    item_x: u16,
+    item_w: u16,
+    icon_row: u16,
+    label_row: u16,
+    icon: Option<&str>,
+    label: &str,
+    fg: Color,
+    bg: Color,
+) {
+    let style = solid_style(fg, bg);
+    for row in [icon_row, label_row] {
+        if item_w >= 1 {
+            surface.put_char(item_x, row, '[', style);
+        }
+        if item_w >= 2 {
+            surface.put_char(item_x + item_w - 1, row, ']', style);
+        }
+    }
+    let inner_w = item_w.saturating_sub(2);
+    if inner_w == 0 {
+        return;
+    }
+    let inner_x = item_x + 1;
+
+    if let Some(icon) = icon {
+        let icon_w = display_width(icon) as u16;
+        if icon_w <= inner_w {
+            let mut col = inner_x + (inner_w - icon_w) / 2;
+            for ch in icon.chars() {
+                surface.put_char(col, icon_row, ch, style);
+                col += char_cell_width(ch);
+            }
+        }
+    }
+
+    let (fit_chars, ellipsis, fit_w) = fit_chars_to_cells(label, inner_w);
+    let mut col = inner_x + inner_w.saturating_sub(fit_w) / 2;
+    for (i, ch) in label.chars().enumerate() {
+        if i as u16 >= fit_chars {
+            break;
+        }
+        surface.put_char(col, label_row, ch, style);
+        col += char_cell_width(ch);
+    }
+    if ellipsis {
+        surface.put_char(col, label_row, '…', style);
     }
 }
 
@@ -1851,6 +1934,101 @@ mod tests {
         );
 
         assert_eq!(cell_fg(&buf, 2, 0), qc(theme.foreground));
+    }
+
+    // ── `ButtonSize::Large` stacked `Action` ────────────────────────────
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] `Action`
+    /// painted into a 2-row area puts its icon on the first row and
+    /// its label on the second, both inside their own `[`/`]` pair.
+    #[test]
+    fn large_action_stacks_icon_over_label_on_a_two_row_bar() {
+        let area = Rect::new(0, 0, 10, 2);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Save".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        let row1: String = (0..area.width).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row0.contains('S'),
+            "icon row must show the glyph, got {row0:?}"
+        );
+        assert!(
+            row1.contains("Save"),
+            "label row must show the label, got {row1:?}"
+        );
+        assert_eq!(cell_char(&buf, 0, 0), '[');
+        assert_eq!(cell_char(&buf, 0, 1), '[');
+    }
+
+    /// The same [`crate::primitives::button::ButtonSize::Large`] action
+    /// on a 1-row bar has no second row to stack into, so it falls back
+    /// to the plain single-row `[ icon label ]` layout instead of
+    /// overlapping two rows of content onto one.
+    #[test]
+    fn large_action_falls_back_to_one_row_when_the_bar_has_no_second_row() {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Save".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        // One row only, so this is the plain `[ icon label ]` layout
+        // (possibly clipped against the item's own, stack-sized slot) —
+        // never two rows of content folded onto the single row it has.
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(row0.contains("Save"), "got {row0:?}");
+        assert_eq!(cell_char(&buf, 0, 0), '[');
     }
 
     // ── `ToolbarOrientation::Vertical` / `ToolbarButton::Spacer` ───────

@@ -478,6 +478,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ButtonIconPosition`](#wire-buttoniconposition)
 - [`ButtonMask`](#wire-buttonmask)
 - [`ButtonRowItem`](#wire-buttonrowitem)
+- [`ButtonSize`](#wire-buttonsize)
 - [`ButtonSpec`](#wire-buttonspec)
 - [`ButtonVariant`](#wire-buttonvariant)
 - [`CalendarDate`](#wire-calendardate)
@@ -1403,6 +1404,13 @@ One button in a `FieldKind::ButtonRow`.
 | `label` | `string` | yes |  |
 | `spec` | `ButtonSpec \| null` | no | Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a tooltip) this item's own legacy fields above can't express. |
 
+<a id="wire-buttonsize"></a>
+#### `ButtonSize`
+
+Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks `ButtonSpec::icon` above `ButtonSpec::label` on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
+
+Alias for `"Normal" | "Large"`.
+
 <a id="wire-buttonspec"></a>
 #### `ButtonSpec`
 
@@ -1415,6 +1423,7 @@ Shared, kind-agnostic button description — the fields `Button` itself carries 
 | `icon_gap` | `number` | no |  |
 | `icon_position` | `ButtonIconPosition` | no |  |
 | `label` | `string` | yes |  |
+| `size` | `ButtonSize` | no | Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today. |
 | `tooltip` | `string \| null` | no |  |
 | `variant` | `ButtonVariant` | no |  |
 
