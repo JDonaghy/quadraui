@@ -11,13 +11,18 @@
 //! `Ctrl+Delete`), the line-shaping commands (`Alt+Up`/`Down` move,
 //! `Shift+Alt+Up`/`Down` copy, `Ctrl+Shift+K` delete, `Ctrl+Enter`/
 //! `Ctrl+Shift+Enter` insert below/above, `Ctrl+]`/`Ctrl+[` indent/outdent),
+//! comment toggling (`Ctrl+/`, plus the `Ctrl+K` chord's `Ctrl+C`/`Ctrl+U`),
 //! and `Ctrl+G` go-to-line, handed to the host as an [`Effect::HostCommand`]
 //! since this engine has no text input of its own to collect a line number.
 //! Undo effects are later work on top of this same loop.
 
+use std::collections::HashMap;
+
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
 };
+
+use crate::comment::{self, CommentStyleOwned};
 
 /// Host options this keymap's grammar reads, named after the VS Code
 /// setting they mirror.
@@ -45,18 +50,31 @@ pub struct HostContext {
     /// dedents the same way under either setting), falling back to up to
     /// `indent_size` leading spaces only when there's no leading `\t`.
     pub insert_spaces: bool,
+    /// The buffer's LSP language ID (`"rust"`, `"python"`, ...), read by
+    /// `Ctrl+/` and the `Ctrl+K` chord's `Ctrl+C`/`Ctrl+U` to resolve this
+    /// language's comment markers via [`comment::resolve_comment_style`].
+    /// An ID this crate's built-in table and `comment_overrides` both miss
+    /// falls back to a `#` line comment.
+    pub language_id: String,
+    /// Per-language comment-marker overrides, consulted before the
+    /// built-in table — a host's own language configuration (or one this
+    /// crate's table doesn't yet name) takes precedence this way.
+    pub comment_overrides: HashMap<String, CommentStyleOwned>,
 }
 
 impl Default for HostContext {
     /// VS Code's own default `editor.wordSeparators`, `editor.indentSize`
     /// and `editor.insertSpaces` values, and a reasonable terminal/editor
-    /// viewport height.
+    /// viewport height. No language ID or comment overrides — a host sets
+    /// `language_id` once it knows the buffer's language.
     fn default() -> Self {
         Self {
             word_separators: "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".to_string(),
             viewport_rows: 24,
             indent_size: 4,
             insert_spaces: true,
+            language_id: String::new(),
+            comment_overrides: HashMap::new(),
         }
     }
 }
@@ -85,19 +103,24 @@ impl HostContext {
     }
 }
 
-/// The edit engine: no fields yet — this first slice is motions only, which
-/// need no state beyond the host's own [`Selections`]. A later slice
-/// (pending multi-key chords, a sticky goal column, …) grows this struct;
-/// callers must not assume it stays empty.
+/// The edit engine. Holds no buffer or selections of its own — every call
+/// takes the host's [`TextBuffer`] and [`Selections`] by reference, so one
+/// engine can drive any buffer/selection pair — but does hold the one bit
+/// of state a multi-key chord needs: whether the previous key was `Ctrl+K`,
+/// awaiting the chord's second key. A later slice (a sticky goal column,
+/// …) grows this struct further; callers must not assume it stays this
+/// shape.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditEngine {
-    _private: (),
+    /// Set by a plain `Ctrl+K`; the next [`EditEngine::handle_key`] call
+    /// consumes it (whether or not that key completes a known chord) and
+    /// clears it, so a chord is never left pending across more than one
+    /// further keystroke.
+    pending_ctrl_k: bool,
 }
 
 impl EditEngine {
-    /// A fresh engine. Holds no buffer or selections of its own — every
-    /// call takes the host's [`TextBuffer`] and [`Selections`] by
-    /// reference, so one engine can drive any buffer/selection pair.
+    /// A fresh engine, with no `Ctrl+K` chord pending.
     pub fn new() -> Self {
         Self::default()
     }
@@ -138,6 +161,19 @@ impl EditEngine {
     /// engine has no text input of its own to collect the target line
     /// number, so the host prompts for it and drives the jump itself (e.g.
     /// via [`Effect::Jump`] once it has the number).
+    ///
+    /// `Ctrl+/` toggles line (or, for a language with none, block) comments
+    /// on every touched line, per [`HostContext::language_id`]'s resolved
+    /// comment style. A plain `Ctrl+K` marks a chord as pending rather than
+    /// acting immediately; the very next call checks that first and, if
+    /// it's set, dispatches on this call's own key instead of running the
+    /// match below — `Ctrl+C`/`Ctrl+U` both run the same toggle as
+    /// `Ctrl+/` (VS Code's `Ctrl+K Ctrl+C` "Add Line Comment" and
+    /// `Ctrl+K Ctrl+U` "Remove Line Comment" bottom out in the same toggle
+    /// any other editor's single comment command would), and every other
+    /// second key is simply ignored. Either way the chord is consumed
+    /// after one further keystroke, never left pending across more than
+    /// that.
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -146,6 +182,10 @@ impl EditEngine {
         sel: &mut Selections,
         ctx: &HostContext,
     ) -> Vec<Effect> {
+        if self.pending_ctrl_k {
+            self.pending_ctrl_k = false;
+            return vscode_ctrl_k_dispatch(key, mods, buf, sel, ctx);
+        }
         let shift = mods.shift;
         let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
         let plain_alt = mods.alt && !mods.ctrl && !mods.shift && !mods.cmd;
@@ -215,6 +255,10 @@ impl EditEngine {
             Key::Char('[') if plain_ctrl => vscode_outdent(buf, sel, ctx),
             Key::Char('g') | Key::Char('G') if plain_ctrl => {
                 return vec![Effect::HostCommand("goToLine".to_string(), Vec::new())];
+            }
+            Key::Char('/') if plain_ctrl => vscode_toggle_comment(buf, sel, ctx),
+            Key::Char('k') | Key::Char('K') if plain_ctrl => {
+                self.pending_ctrl_k = true;
             }
             _ => {}
         }
@@ -1272,6 +1316,119 @@ fn vscode_outdent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostCo
             Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
         )
     });
+}
+
+/// The minimal [`Edit`] pair — a delete of the span where `old_text` and
+/// `new_text` differ, then an insert of `new_text`'s own version of that
+/// span at the same spot — that turns one into the other on line `line`.
+/// Empty when the two already match.
+///
+/// A whole-line replace (delete everything, insert the new text) would
+/// collapse every column on the line to the delete's start and then move
+/// all of them forward by the *entire* new line's length, losing each
+/// cursor's own position relative to text the toggle didn't touch. Diffing
+/// down to just the changed span keeps any column before or after it
+/// exactly where [`shift_after_edit`]'s generic rules already put it, and
+/// shifts only a column that actually sat inside the changed span — the
+/// comment marker's own width, not the whole line's.
+fn line_diff_edit(line: usize, old_text: &str, new_text: &str) -> Vec<Edit> {
+    if old_text == new_text {
+        return Vec::new();
+    }
+    let old: Vec<char> = old_text.chars().collect();
+    let new: Vec<char> = new_text.chars().collect();
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid_start = prefix;
+    let old_mid_end = old.len() - suffix;
+    let mut edits = Vec::new();
+    if old_mid_end > old_mid_start {
+        edits.push(Edit::delete(Range::new(
+            Pos::new(line, old_mid_start),
+            Pos::new(line, old_mid_end),
+        )));
+    }
+    let new_mid: String = new[prefix..new.len() - suffix].iter().collect();
+    if !new_mid.is_empty() {
+        edits.push(Edit::insert(Pos::new(line, old_mid_start), new_mid));
+    }
+    edits
+}
+
+/// `Ctrl+/` — toggles comments on every line every merged block of
+/// selections touches, using [`comment::resolve_comment_style`] for
+/// [`HostContext::language_id`]. Shares [`vscode_indent`]'s block-merging,
+/// so a line two cursors share is toggled once rather than twice (which,
+/// for a toggle, would comment it back out). A block with nothing to
+/// toggle (every line blank) is left untouched — [`comment::compute_toggle_edits`]
+/// returns `None` for it.
+fn vscode_toggle_comment<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    let style = comment::resolve_comment_style(&ctx.language_id, &ctx.comment_overrides);
+    transform_line_blocks(buf, sel, false, |buf, start, end| {
+        let old_lines: Vec<String> = (start..=end)
+            .map(|line| buf.line(line).unwrap_or_default().to_string())
+            .collect();
+        let line_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+        let Some(line_edits) = comment::compute_toggle_edits(
+            &line_refs,
+            &style.line,
+            &style.block_open,
+            &style.block_close,
+        ) else {
+            return (
+                Vec::new(),
+                Box::new(|pos: Pos| pos) as Box<dyn Fn(Pos) -> Pos>,
+            );
+        };
+
+        let mut edits = Vec::new();
+        for line_edit in &line_edits {
+            let line = start + line_edit.line_idx;
+            edits.extend(line_diff_edit(
+                line,
+                &old_lines[line_edit.line_idx],
+                &line_edit.new_text,
+            ));
+        }
+        let remap_edits = edits.clone();
+        (
+            edits,
+            Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
+        )
+    });
+}
+
+/// The `Ctrl+K` chord's second key: `Ctrl+C` ("Add Line Comment") and
+/// `Ctrl+U` ("Remove Line Comment") both run [`vscode_toggle_comment`] —
+/// this engine has one comment-toggle grammar, same as `Ctrl+/`, rather
+/// than separate force-add/force-remove passes. Any other second key, or
+/// one not held with `Ctrl`, is ignored.
+fn vscode_ctrl_k_dispatch<B: TextBuffer>(
+    key: Key,
+    mods: Modifiers,
+    buf: &mut B,
+    sel: &mut Selections,
+    ctx: &HostContext,
+) -> Vec<Effect> {
+    let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
+    if plain_ctrl {
+        match key {
+            Key::Char('c') | Key::Char('C') | Key::Char('u') | Key::Char('U') => {
+                vscode_toggle_comment(buf, sel, ctx);
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -2740,5 +2897,147 @@ mod tests {
         );
         assert_eq!(buf.text(), "abc");
         assert_eq!(sel.primary().head, Pos::new(0, 1));
+    }
+
+    fn rust_ctx() -> HostContext {
+        HostContext {
+            language_id: "rust".to_string(),
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_slash_comments_out_the_cursors_line_and_shifts_the_cursor_past_the_marker() {
+        let mut buf = VecBuffer::from_text("let x = 1;");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 4));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "// let x = 1;");
+        assert_eq!(sel.primary().head, Pos::new(0, 7));
+    }
+
+    #[test]
+    fn ctrl_slash_uncomments_an_already_commented_line() {
+        let mut buf = VecBuffer::from_text("// let x = 1;");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 7));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "let x = 1;");
+        assert_eq!(sel.primary().head, Pos::new(0, 4));
+    }
+
+    #[test]
+    fn ctrl_slash_toggles_every_line_a_selection_spans() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 0), Pos::new(1, 1)));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "// a\n// b\nc");
+    }
+
+    #[test]
+    fn ctrl_slash_with_no_language_id_falls_back_to_hash_comments() {
+        let mut buf = VecBuffer::from_text("x = 1");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "# x = 1");
+    }
+
+    #[test]
+    fn ctrl_slash_uses_block_comments_for_a_block_only_language() {
+        let mut buf = VecBuffer::from_text("<div>");
+        let ctx = HostContext {
+            language_id: "html".to_string(),
+            ..HostContext::default()
+        };
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "<!-- <div> -->");
+    }
+
+    #[test]
+    fn ctrl_slash_with_two_cursors_on_one_line_toggles_it_once() {
+        let mut buf = VecBuffer::from_text("x");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+        sel.push(Selection::cursor(Pos::new(0, 1)));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "// x");
+    }
+
+    #[test]
+    fn ctrl_slash_honours_a_host_comment_override() {
+        let mut buf = VecBuffer::from_text("x = 1");
+        let mut ctx = HostContext {
+            language_id: "rust".to_string(),
+            ..HostContext::default()
+        };
+        ctx.comment_overrides.insert(
+            "rust".to_string(),
+            CommentStyleOwned {
+                line: "##".to_string(),
+                block_open: String::new(),
+                block_close: String::new(),
+            },
+        );
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "## x = 1");
+    }
+
+    #[test]
+    fn ctrl_k_then_ctrl_c_comments_out_the_line() {
+        let mut buf = VecBuffer::from_text("let x = 1;");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('c'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "// let x = 1;");
+    }
+
+    #[test]
+    fn ctrl_k_then_ctrl_u_uncomments_the_line() {
+        let mut buf = VecBuffer::from_text("// let x = 1;");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('u'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "let x = 1;");
+    }
+
+    #[test]
+    fn ctrl_k_with_an_unrecognised_second_key_is_a_noop_and_clears_the_pending_chord() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = rust_ctx();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "abc");
+
+        // The chord was consumed, not left pending — a later `Ctrl+/`
+        // still runs the plain toggle rather than another chord dispatch.
+        engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "// abc");
     }
 }
