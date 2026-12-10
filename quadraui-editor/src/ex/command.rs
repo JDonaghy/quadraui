@@ -8,7 +8,7 @@ use crate::document::Document;
 use super::builtins;
 use super::range::{self, LineRange};
 use super::substitute;
-use super::ExState;
+use super::{BuiltinSet, ExState};
 
 /// Parses and runs one ex command line (its leading `:`, if any, is
 /// optional and stripped) against `doc`, mutating `state` with whatever
@@ -18,9 +18,18 @@ use super::ExState;
 /// A built-in's own error (an out-of-range `:m` destination, an invalid
 /// pattern, …) comes back as a single [`Effect::Message`] rather than
 /// panicking or silently doing nothing.
+///
+/// Every edit this one call makes — `:s`'s per-line delete-then-insert,
+/// `:g`'s whole run of sub-commands, `:m`'s delete-then-reinsert — commits
+/// as a single undo step: vim's own `u` undoes one whole ex command, never
+/// half of one. [`builtins::normal`] and `:g` each open their own nested
+/// group too, which only extends this one rather than splitting it.
 pub fn execute_line(line: &str, doc: &mut Document, state: &mut ExState) -> Vec<Effect> {
     let line = line.strip_prefix(':').unwrap_or(line);
-    match execute_inner(line, doc, state) {
+    doc.begin_undo_group();
+    let result = execute_inner(line, doc, state);
+    doc.end_undo_group();
+    match result {
         Ok(effects) => effects,
         Err(message) => vec![Effect::Message(message)],
     }
@@ -47,12 +56,15 @@ pub(super) fn execute_inner(
 /// A bare range with no command (`:5`, `:.+3`, `:'<,'>`) moves the cursor
 /// to its last line — [`Effect::Jump`] with `file: None`, the same shape
 /// vim's own marks/jumplist addresses use for "stay in this document".
+///
+/// A no-op (not a host command — there's no command name left to hand
+/// one) when [`BuiltinSet::GOTO_LINE`] is turned off in `state.builtins`.
 fn goto_range(
     range: &LineRange,
     doc: &mut Document,
     state: &mut ExState,
 ) -> Result<Vec<Effect>, String> {
-    if matches!(range, LineRange::Default) {
+    if matches!(range, LineRange::Default) || !state.builtins.contains(BuiltinSet::GOTO_LINE) {
         return Ok(Vec::new());
     }
     let (_, end) =
@@ -88,6 +100,34 @@ fn matches_abbrev(name: &str, full: &str, min_len: usize) -> bool {
     name.len() >= min_len && !name.is_empty() && full.starts_with(name)
 }
 
+/// Does `name` spell `:g[lobal]` or `:v[global]` under the same
+/// abbreviation rule? Shared with [`is_known_builtin`] since `:g`/`:v`'s
+/// own sub-command needs the same recursive classification `super::corpus`
+/// gives the outer command. `cfg(test)`: `super::corpus` is this function's
+/// only caller.
+#[cfg(test)]
+pub(super) fn is_global_name(name: &str) -> bool {
+    matches_abbrev(name, "global", 1) || matches_abbrev(name, "vglobal", 1)
+}
+
+/// Does `name` name one of this crate's ex built-ins at all — regardless
+/// of whether [`ExState::builtins`] currently has it turned on? Used by
+/// `super::corpus`'s fixture filter to decide whether a corpus case's
+/// command is one this layer can ever execute. `cfg(test)`: `super::corpus`
+/// is this function's only caller.
+#[cfg(test)]
+pub(super) fn is_known_builtin(name: &str) -> bool {
+    matches_abbrev(name, "substitute", 1)
+        || is_global_name(name)
+        || matches_abbrev(name, "nohlsearch", 3)
+        || matches_abbrev(name, "set", 2)
+        || matches_abbrev(name, "delete", 1)
+        || matches_abbrev(name, "move", 1)
+        || matches_abbrev(name, "copy", 2)
+        || name == "t"
+        || matches_abbrev(name, "normal", 4)
+}
+
 pub(super) fn dispatch(
     name: &str,
     bang: bool,
@@ -96,23 +136,27 @@ pub(super) fn dispatch(
     doc: &mut Document,
     state: &mut ExState,
 ) -> Result<Vec<Effect>, String> {
-    if matches_abbrev(name, "substitute", 1) {
+    if matches_abbrev(name, "substitute", 1) && state.builtins.contains(BuiltinSet::SUBSTITUTE) {
         substitute::substitute(range, args, bang, state, doc)
-    } else if matches_abbrev(name, "global", 1) {
+    } else if matches_abbrev(name, "global", 1) && state.builtins.contains(BuiltinSet::GLOBAL) {
         builtins::global(range, args, bang, state, doc)
-    } else if matches_abbrev(name, "vglobal", 1) {
+    } else if matches_abbrev(name, "vglobal", 1) && state.builtins.contains(BuiltinSet::GLOBAL) {
         builtins::global(range, args, true, state, doc)
-    } else if matches_abbrev(name, "nohlsearch", 3) {
+    } else if matches_abbrev(name, "nohlsearch", 3)
+        && state.builtins.contains(BuiltinSet::NOHLSEARCH)
+    {
         Ok(builtins::noh())
-    } else if matches_abbrev(name, "set", 2) {
+    } else if matches_abbrev(name, "set", 2) && state.builtins.contains(BuiltinSet::SET) {
         Ok(builtins::set_option(&mut state.ctx, args))
-    } else if matches_abbrev(name, "delete", 1) {
+    } else if matches_abbrev(name, "delete", 1) && state.builtins.contains(BuiltinSet::DELETE) {
         builtins::delete(range, state, doc)
-    } else if matches_abbrev(name, "move", 1) {
+    } else if matches_abbrev(name, "move", 1) && state.builtins.contains(BuiltinSet::MOVE) {
         builtins::move_lines(range, args, state, doc)
-    } else if matches_abbrev(name, "copy", 2) || name == "t" {
+    } else if (matches_abbrev(name, "copy", 2) || name == "t")
+        && state.builtins.contains(BuiltinSet::COPY)
+    {
         builtins::copy(range, args, state, doc)
-    } else if matches_abbrev(name, "normal", 4) {
+    } else if matches_abbrev(name, "normal", 4) && state.builtins.contains(BuiltinSet::NORMAL) {
         builtins::normal(range, args, bang, state, doc)
     } else {
         Ok(passthrough(name, bang, args))

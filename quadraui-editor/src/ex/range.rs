@@ -52,11 +52,13 @@ pub enum LineRange {
     Default,
     /// A single address, naming one line.
     Single(Address),
-    /// Two addresses separated by `,` (or `;`, treated the same here —
-    /// this module resolves both sides against the same starting current
-    /// line rather than vim's own behaviour of moving the cursor to the
-    /// first address before resolving the second).
-    Pair(Address, Address),
+    /// Two addresses separated by `,` or `;`. The `bool` is `true` for
+    /// `;` — vim's own spelling for "resolve the first address, move the
+    /// cursor there, *then* resolve the second relative to it" (`2;+1`
+    /// means "line 2, then one past wherever that landed", not "one past
+    /// wherever the cursor already was"), as opposed to `,`'s "resolve
+    /// both ends against the same starting cursor line".
+    Pair(Address, Address, bool),
 }
 
 /// Parses a leading range off `input`, returning it (or
@@ -73,6 +75,7 @@ pub fn parse_range(input: &str) -> (LineRange, &str) {
                 base: LineRef::Last,
                 offset: 0,
             },
+            false,
         );
         return (whole, rest);
     }
@@ -80,13 +83,14 @@ pub fn parse_range(input: &str) -> (LineRange, &str) {
     let Some(first) = first else {
         return (LineRange::Default, input);
     };
+    let semicolon = rest.starts_with(';');
     if let Some(after_sep) = rest.strip_prefix(',').or_else(|| rest.strip_prefix(';')) {
         let (second, rest2) = parse_address(after_sep);
         let second = second.unwrap_or(Address {
             base: LineRef::Current,
             offset: 0,
         });
-        (LineRange::Pair(first, second), rest2)
+        (LineRange::Pair(first, second, semicolon), rest2)
     } else {
         (LineRange::Single(first), rest)
     }
@@ -224,10 +228,19 @@ pub fn resolve_range(
             let line = resolve_address(a, state, doc)?;
             (line, line)
         }
-        LineRange::Pair(a, b) => (
-            resolve_address(a, state, doc)?,
-            resolve_address(b, state, doc)?,
-        ),
+        LineRange::Pair(a, b, semicolon) => {
+            let first = resolve_address(a, state, doc)?;
+            let second = if *semicolon {
+                let moved = ExState {
+                    current_line: first,
+                    ..state.clone()
+                };
+                resolve_address(b, &moved, doc)?
+            } else {
+                resolve_address(b, state, doc)?
+            };
+            (first, second)
+        }
     };
     Ok(if start <= end {
         (start, end)
@@ -302,7 +315,8 @@ mod tests {
                 Address {
                     base: LineRef::Last,
                     offset: 0
-                }
+                },
+                false
             )
         );
     }
@@ -321,7 +335,8 @@ mod tests {
                 Address {
                     base: LineRef::Last,
                     offset: 0
-                }
+                },
+                false
             )
         );
 
@@ -337,7 +352,8 @@ mod tests {
                 Address {
                     base: LineRef::Number(7),
                     offset: 0
-                }
+                },
+                false
             )
         );
     }
@@ -366,7 +382,8 @@ mod tests {
                 Address {
                     base: LineRef::Last,
                     offset: 0
-                }
+                },
+                false
             )
         );
     }
@@ -407,5 +424,29 @@ mod tests {
         let (range, _) = parse_range("4,2d");
         let (start, end) = resolve_range(&range, (0, 0), &state, &doc).unwrap();
         assert_eq!((start, end), (1, 3));
+    }
+
+    #[test]
+    fn a_semicolon_resolves_the_second_address_from_the_first() {
+        let doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let state = state_at(0);
+        // The cursor starts on line 0, but `;` moves it to line 1 (`2`)
+        // before resolving `+1` — so the second address is line 2, not
+        // line 1 (which is what a `,` here would have given).
+        let (range, _) = parse_range("2;+1d");
+        let (start, end) = resolve_range(&range, (0, 0), &state, &doc).unwrap();
+        assert_eq!((start, end), (1, 2));
+    }
+
+    #[test]
+    fn a_comma_resolves_both_addresses_from_the_original_cursor() {
+        let doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let state = state_at(0);
+        // Same addresses as the `;` test above, but `,` resolves `+1`
+        // against the cursor's *original* line (0), not where `2`
+        // resolved to — giving line 1 on both ends instead of 1 and 2.
+        let (range, _) = parse_range("2,+1d");
+        let (start, end) = resolve_range(&range, (0, 0), &state, &doc).unwrap();
+        assert_eq!((start, end), (1, 1));
     }
 }

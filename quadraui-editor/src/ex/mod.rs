@@ -13,7 +13,11 @@
 //!
 //! Built-ins: `:s` (via `quadraui-vim`'s `vim_regex`), `:g`/`:v`, `:noh`,
 //! `:set` (the options [`quadraui_vim::HostContext`] exposes), a bare
-//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, and `:norm`.
+//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, and `:norm`. An app
+//! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
+//! say — shrinks [`ExState::builtins`] down from its default
+//! [`BuiltinSet::ALL`]; anything turned off falls through to
+//! [`crate::EditorHost`] exactly as an unrecognised command would.
 //!
 //! This module has no opinion on *how* a host collects a command line from
 //! the user (a dedicated command-line widget, a `:`-triggered mode in its
@@ -34,6 +38,77 @@ pub use range::{Address, LineRange, LineRef};
 
 use quadraui_vim::HostContext;
 
+/// Which of this crate's ex built-ins [`ExState`] will dispatch to.
+/// Anything not in the set falls through to [`crate::EditorHost`] exactly
+/// as an unrecognised command would — so an app embedding a narrow
+/// command line (a SQL box accepting only `:w`/`:q`, say) can shrink the
+/// set down from [`Self::ALL`] rather than forking the dispatcher.
+///
+/// A bitset over a handful of flags rather than a `bitflags`-crate type:
+/// this is the only place in the crate that needs one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinSet(u16);
+
+impl BuiltinSet {
+    /// `:s`/`:substitute`.
+    pub const SUBSTITUTE: BuiltinSet = BuiltinSet(1 << 0);
+    /// `:g`/`:global` and `:v`/`:vglobal`.
+    pub const GLOBAL: BuiltinSet = BuiltinSet(1 << 1);
+    /// `:noh`/`:nohlsearch`.
+    pub const NOHLSEARCH: BuiltinSet = BuiltinSet(1 << 2);
+    /// `:se`/`:set`.
+    pub const SET: BuiltinSet = BuiltinSet(1 << 3);
+    /// A bare range with no command (`:5`, `:.+3`, `:'<,'>`) — jumps to
+    /// its last line.
+    pub const GOTO_LINE: BuiltinSet = BuiltinSet(1 << 4);
+    /// `:d`/`:delete`.
+    pub const DELETE: BuiltinSet = BuiltinSet(1 << 5);
+    /// `:m`/`:move`.
+    pub const MOVE: BuiltinSet = BuiltinSet(1 << 6);
+    /// `:t`/`:co`/`:copy`.
+    pub const COPY: BuiltinSet = BuiltinSet(1 << 7);
+    /// `:norm`/`:normal`.
+    pub const NORMAL: BuiltinSet = BuiltinSet(1 << 8);
+
+    /// Every built-in this crate implements — [`ExState`]'s default.
+    pub const ALL: BuiltinSet = BuiltinSet(
+        Self::SUBSTITUTE.0
+            | Self::GLOBAL.0
+            | Self::NOHLSEARCH.0
+            | Self::SET.0
+            | Self::GOTO_LINE.0
+            | Self::DELETE.0
+            | Self::MOVE.0
+            | Self::COPY.0
+            | Self::NORMAL.0,
+    );
+    /// No built-ins at all — every ex command line surfaces to the host
+    /// unexecuted (a bare range still just jumps nowhere and reports
+    /// nothing, since there's no command name left to hand the host).
+    pub const NONE: BuiltinSet = BuiltinSet(0);
+
+    /// Does this set include every flag in `other`?
+    pub const fn contains(self, other: BuiltinSet) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// `self` with every flag in `other` also set.
+    pub const fn with(self, other: BuiltinSet) -> BuiltinSet {
+        BuiltinSet(self.0 | other.0)
+    }
+
+    /// `self` with every flag in `other` cleared.
+    pub const fn without(self, other: BuiltinSet) -> BuiltinSet {
+        BuiltinSet(self.0 & !other.0)
+    }
+}
+
+impl Default for BuiltinSet {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Everything one [`execute_line`] call needs beyond the
 /// [`crate::Document`] itself, and the state that persists from one call
 /// to the next (vim's "last search pattern", "last substitution", …).
@@ -53,7 +128,8 @@ pub struct ExState {
     /// range address — what an empty pattern in any of those reuses.
     pub last_pattern: Option<String>,
     /// The last `:s` call's `(pattern, replacement, flags)`, reused by a
-    /// bare `:s` (no args at all, or just new flags).
+    /// bare `:s` (no args at all, or just new flags) and by the `&` flag
+    /// (which merges the previous call's flags into this one's).
     pub last_substitution: Option<(String, String, String)>,
     /// The options `:set` reads and writes — the same struct a
     /// [`crate::keymap::VimKeymap`] drives its engine with. This crate
@@ -61,6 +137,9 @@ pub struct ExState {
     /// wiring `:set` into a vim session copies the fields it cares about
     /// back out after each [`execute_line`] call.
     pub ctx: HostContext,
+    /// Which built-ins [`execute_line`] will run — see [`BuiltinSet`].
+    /// Defaults to [`BuiltinSet::ALL`].
+    pub builtins: BuiltinSet,
 }
 
 impl ExState {
@@ -112,6 +191,76 @@ mod tests {
         assert_eq!(
             effects,
             vec![Effect::HostCommand("w".to_string(), Vec::new())]
+        );
+    }
+
+    #[test]
+    fn a_substitution_is_a_single_undo_step() {
+        let mut doc = Document::from_text("foo", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("s/foo/bar/", &mut doc, &mut state);
+        assert_eq!(doc.text(), "bar");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "foo");
+        assert!(!doc.undo(), "there should be nothing left to undo");
+    }
+
+    #[test]
+    fn a_multiline_substitution_is_a_single_undo_step() {
+        let mut doc = Document::from_text("a\na\na", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("%s/a/b/", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b\nb\nb");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "a\na\na");
+        assert!(!doc.undo(), "there should be nothing left to undo");
+    }
+
+    #[test]
+    fn a_global_delete_is_a_single_undo_step() {
+        let mut doc = Document::from_text("keep\ndrop\nkeep\ndrop", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("g/drop/d", &mut doc, &mut state);
+        assert_eq!(doc.text(), "keep\nkeep");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "keep\ndrop\nkeep\ndrop");
+        assert!(!doc.undo(), "there should be nothing left to undo");
+    }
+
+    #[test]
+    fn disabled_builtins_fall_through_to_the_host() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::DELETE),
+            ..ExState::new()
+        };
+        let effects = execute_line("d", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb", "d should not have run");
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("d".to_string(), Vec::new())]
+        );
+
+        // Substitute is still enabled, and unaffected by disabling delete.
+        execute_line("s/a/x/", &mut doc, &mut state);
+        assert_eq!(doc.text(), "x\nb");
+    }
+
+    #[test]
+    fn an_empty_builtin_set_passes_every_command_through() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::NONE,
+            ..ExState::new()
+        };
+        let effects = execute_line("s/a/x/", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb");
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "s".to_string(),
+                vec!["/a/x/".to_string()]
+            )]
         );
     }
 }
