@@ -217,7 +217,9 @@ impl EditEngine {
             Key::Char('d') | Key::Char('D') if plain_ctrl => {
                 vscode_ctrl_d(buf, ctx, sel);
             }
-            Key::Char('l') | Key::Char('L') if mods.ctrl && mods.shift && !mods.alt => {
+            Key::Char('l') | Key::Char('L')
+                if mods.ctrl && mods.shift && !mods.alt && !mods.cmd =>
+            {
                 vscode_select_all_occurrences(buf, ctx, sel);
             }
             Key::Named(NamedKey::Up) if ctrl_alt => vscode_add_cursor_above(buf, sel),
@@ -1240,15 +1242,22 @@ fn word_range_at<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Option<
     Some(Range::new(start, end))
 }
 
-/// The next occurrence of literal `text` starting at or after `after`,
-/// wrapping around to the start of the buffer once the end is reached —
-/// `Ctrl+D`'s own "add next occurrence" search, and
-/// `Ctrl+Shift+L`'s "every occurrence" search run repeatedly from each
-/// match's own end. Case-sensitive, and never matches an empty `text`.
-/// Bounded by the buffer's own total length, so a `text` found nowhere
-/// (or `after` already past every position) terminates rather than
-/// looping forever.
-fn find_next_occurrence<B: TextBuffer>(buf: &B, text: &str, after: Pos) -> Option<Range> {
+/// The next occurrence of literal `text` starting at or after `after` —
+/// `Ctrl+D`'s own "add next occurrence" search. When `wrap` is `true`
+/// (`Ctrl+D`'s case), reaching the end of the buffer wraps around to its
+/// start rather than stopping. When `wrap` is `false`
+/// (`Ctrl+Shift+L`'s "every occurrence" case, which scans the whole buffer
+/// in one forward pass from its start and must not revisit a position),
+/// reaching the end terminates the search. Case-sensitive, and never
+/// matches an empty `text`. Bounded by the buffer's own total length, so a
+/// `text` found nowhere (or `after` already past every position)
+/// terminates rather than looping forever.
+fn find_next_occurrence<B: TextBuffer>(
+    buf: &B,
+    text: &str,
+    after: Pos,
+    wrap: bool,
+) -> Option<Range> {
     let want_len = text.chars().count();
     if want_len == 0 {
         return None;
@@ -1263,7 +1272,8 @@ fn find_next_occurrence<B: TextBuffer>(buf: &B, text: &str, after: Pos) -> Optio
         }
         cur = match step_forward(buf, cur) {
             Some(next) => next,
-            None => doc_start(),
+            None if wrap => doc_start(),
+            None => return None,
         };
     }
     None
@@ -1282,11 +1292,13 @@ fn advance_chars<B: TextBuffer>(buf: &B, pos: Pos, n: usize) -> Option<Pos> {
 /// press, with the primary selection collapsed to a cursor on a word,
 /// turns it into a selection of that whole word via [`word_range_at`].
 /// Every press after that searches for [`find_next_occurrence`] of the
-/// primary selection's own text, starting after the bottommost selection
-/// already in `sel`, and adds it as a new extra selection that becomes
-/// primary — so a run of `Ctrl+D` presses walks forward through the
-/// buffer, each press's find starting where the last one's match ended.
-/// A no-op once no further (distinct) occurrence exists.
+/// primary selection's own text, starting after the primary selection
+/// itself — the most recently added one — and adds the match as a new
+/// extra selection that becomes primary in turn, so a run of `Ctrl+D`
+/// presses walks forward through the buffer, each press's find starting
+/// where the previous press's own match ended (not where some other,
+/// already-wrapped selection happens to end). A no-op once no further
+/// (distinct) occurrence exists.
 fn vscode_ctrl_d<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections) {
     let primary = *sel.primary();
     if primary.is_cursor() {
@@ -1303,12 +1315,8 @@ fn vscode_ctrl_d<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections
     if text.is_empty() {
         return;
     }
-    let search_after = sel
-        .iter()
-        .map(|s| s.range().end)
-        .max()
-        .unwrap_or(primary.range().end);
-    let Some(found) = find_next_occurrence(buf, &text, search_after) else {
+    let search_after = primary.range().end;
+    let Some(found) = find_next_occurrence(buf, &text, search_after, true) else {
         return;
     };
     if sel.iter().any(|s| s.range() == found) {
@@ -1321,9 +1329,16 @@ fn vscode_ctrl_d<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections
 /// `Ctrl+Shift+L` — VS Code's "Select All Occurrences of Find Match":
 /// selects the word under the primary cursor (or, if it's already a
 /// selection, its own text), then adds one extra selection per further
-/// occurrence in the buffer, in document order starting right after the
-/// first. The original word/selection stays primary. A no-op when
-/// there's no word/selection to search for.
+/// occurrence in the buffer, in document order. The original
+/// word/selection stays primary. A no-op when there's no word/selection
+/// to search for.
+///
+/// Scans the buffer exactly once, forward from its start with no
+/// wrapping, collecting every non-overlapping occurrence as it goes.
+/// Overlapping occurrences (e.g. selecting one `a` out of `"aaa"`) never
+/// land the scan back on `target` by equality, so a wrapping, "stop when
+/// we see `target` again" search can run forever; a single non-wrapping
+/// pass has nothing to wrap back onto and always terminates.
 fn vscode_select_all_occurrences<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections) {
     let primary = *sel.primary();
     let target = if primary.is_cursor() {
@@ -1338,17 +1353,17 @@ fn vscode_select_all_occurrences<B: TextBuffer>(buf: &B, ctx: &HostContext, sel:
     if text.is_empty() {
         return;
     }
-    let mut ranges = vec![target];
-    let mut cur = target.end;
-    while let Some(found) = find_next_occurrence(buf, &text, cur) {
-        if found == target {
-            break;
-        }
+    let mut ranges = Vec::new();
+    let mut cur = doc_start();
+    while let Some(found) = find_next_occurrence(buf, &text, cur, false) {
         ranges.push(found);
         cur = found.end;
     }
     *sel = Selections::single(Selection::new(target.start, target.end));
-    for range in ranges.into_iter().skip(1) {
+    for range in ranges {
+        if range == target {
+            continue;
+        }
         sel.push(Selection::new(range.start, range.end));
     }
 }
@@ -3574,6 +3589,39 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_finds_the_middle_occurrence_after_the_search_has_wrapped() {
+        // Starting on the *last* "foo" forces the second press to wrap
+        // (to the first "foo"), so by the third press the bottommost
+        // selection's end ((0,11), from the first "foo"'s wrapped-to
+        // match) sits *before* the primary's own end ((0,3)). Searching
+        // from the bottommost selection's end re-finds that same wrapped
+        // match and gets stuck; searching from the primary's own end (the
+        // most recently added selection) correctly walks on to the middle
+        // "foo" instead.
+        let mut buf = VecBuffer::from_text("foo foo foo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 9));
+
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('d'), ctrl(), &mut buf, &mut sel, &ctx);
+
+        assert_eq!(sel.len(), 3);
+        let mut ranges: Vec<(Pos, Pos)> = sel.iter().map(|s| (s.anchor, s.head)).collect();
+        ranges.sort();
+        assert_eq!(
+            ranges,
+            vec![
+                (Pos::new(0, 0), Pos::new(0, 3)),
+                (Pos::new(0, 4), Pos::new(0, 7)),
+                (Pos::new(0, 8), Pos::new(0, 11)),
+            ]
+        );
+    }
+
+    #[test]
     fn ctrl_d_is_a_no_op_with_no_further_occurrence() {
         let mut buf = VecBuffer::from_text("foo bar");
         let ctx = HostContext::default();
@@ -3604,6 +3652,36 @@ mod tests {
             ]
         );
         // The original word stays primary.
+        assert_eq!(sel.primary_index(), 0);
+    }
+
+    #[test]
+    fn ctrl_shift_l_terminates_on_overlapping_occurrences_without_hanging() {
+        // Selecting the *second* "aa" in "aaa" ((0,1)-(0,3)) makes the
+        // target text overlap with the "aa" at (0,0)-(0,2). A search that
+        // keeps wrapping until it lands exactly back on the target by
+        // equality never does, since the forward scan only ever lands on
+        // (0,0)-(0,2) — so the old implementation looped forever. A single
+        // non-wrapping forward pass always terminates instead.
+        let mut buf = VecBuffer::from_text("aaa");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 1), Pos::new(0, 3)));
+
+        engine.handle_key(Key::Char('l'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+
+        // The forward scan finds (0,0)-(0,2), then has no room left for a
+        // second non-overlapping "aa" — so the target plus that one match.
+        assert_eq!(sel.len(), 2);
+        let ranges: Vec<(Pos, Pos)> = sel.iter().map(|s| (s.anchor, s.head)).collect();
+        assert_eq!(
+            ranges,
+            vec![
+                (Pos::new(0, 1), Pos::new(0, 3)),
+                (Pos::new(0, 0), Pos::new(0, 2)),
+            ]
+        );
+        // The original selection stays primary.
         assert_eq!(sel.primary_index(), 0);
     }
 
