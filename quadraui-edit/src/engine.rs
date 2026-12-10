@@ -543,45 +543,166 @@ fn vscode_cut<B: TextBuffer>(buf: &mut B, sel: &mut Selections) -> Vec<Effect> {
     effects
 }
 
+/// Whether ranges `a` and `b` overlap, or merely touch (one's end sits
+/// exactly at the other's start, with no gap between them).
+fn ranges_touch_or_overlap(a: Range, b: Range) -> bool {
+    a.start <= b.end && b.start <= a.end
+}
+
 /// Applies `op` to every selection in `sel` — computing, from the host's
-/// still entirely pre-mutation `buf` and that selection's own original
-/// value, the [`Edit`]s to apply and the resulting [`Selection`] — and
-/// carries out those edits in descending order of each selection's own
-/// starting position.
+/// pre-mutation `buf` and that selection's own original value, the
+/// [`Edit`]s to apply and the resulting [`Selection`] — and carries out
+/// those edits in descending order of position.
 ///
-/// Processing bottom of the buffer up means every edit a selection makes
-/// lands entirely at or after every selection still waiting its turn, so
-/// each of those still finds its own original position untouched when its
-/// own turn comes. The one thing descending order doesn't protect is a
-/// result already settled by an *earlier* (so higher-positioned) turn: a
-/// later edit can still land before it. [`shift_after_edit`] re-maps every
-/// already-settled result across each such edit as it happens, so by the
-/// time every selection has had its turn, every result — not just the one
-/// from its own edits — reflects every edit made after it was settled.
-/// Writes every result back by its original index, so `sel`'s own order
-/// and primary index are unchanged.
+/// Every selection's own `(edits, result)` pair is computed up front
+/// against that same unmutated `buf`, so a selection whose computed range
+/// reaches back past a neighbouring selection — a whole line two cursors
+/// both sit on, or a word two cursors both sit inside — still sees that
+/// neighbour's own original text rather than whatever an earlier-applied
+/// edit already left behind.
+///
+/// When that computed shape is a single [`Edit::Delete`] collapsing to its
+/// own range's start — the shape every call site but [`EditEngine::paste`]
+/// uses — any two such ranges that overlap or touch are merged
+/// (transitively) into one deletion, so a line or word targeted by more
+/// than one cursor is deleted exactly once and every cursor that targeted
+/// it collapses to the same place. Any other shape (a paste's
+/// delete-then-insert) is applied on its own, as computed, since it never
+/// reaches past its own selection.
+///
+/// Processing bottom of the buffer up means every edit lands entirely at
+/// or after every operation still waiting its turn, so each of those still
+/// finds its own original position untouched when its own turn comes. The
+/// one thing descending order doesn't protect is a result already settled
+/// by an *earlier* (so higher-positioned) turn: a later edit can still land
+/// before it. [`shift_after_edit`] re-maps every already-settled result
+/// across each such edit as it happens, so by the time every operation has
+/// had its turn, every result reflects every edit made after it was
+/// settled. Writes every result back by its original index, so `sel`'s own
+/// order and primary index are unchanged.
 fn transform_each_selection_descending<B: TextBuffer>(
     buf: &mut B,
     sel: &mut Selections,
     mut op: impl FnMut(&B, Selection) -> (Vec<Edit>, Selection),
 ) {
     let original = sel.as_slice().to_vec();
-    let mut order: Vec<usize> = (0..original.len()).collect();
-    order.sort_by(|&a, &b| original[b].range().start.cmp(&original[a].range().start));
+    let computed: Vec<(Vec<Edit>, Selection)> = original.iter().map(|s| op(buf, *s)).collect();
+
+    struct DeleteGroup {
+        indices: Vec<usize>,
+        range: Range,
+    }
+    let mut groups: Vec<DeleteGroup> = Vec::new();
+    let mut solo: Vec<usize> = Vec::new();
+    for (idx, (edits, result)) in computed.iter().enumerate() {
+        match edits.as_slice() {
+            [Edit::Delete { range }] if *result == Selection::cursor(range.start) => {
+                groups.push(DeleteGroup {
+                    indices: vec![idx],
+                    range: *range,
+                });
+            }
+            _ => solo.push(idx),
+        }
+    }
+    // Merge any two delete groups whose ranges overlap or touch,
+    // transitively, until no further pair combines — a chain of adjacent
+    // ranges (e.g. three cursors sharing one line) collapses to one span.
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i < groups.len() {
+            let mut j = i + 1;
+            while j < groups.len() {
+                if ranges_touch_or_overlap(groups[i].range, groups[j].range) {
+                    let other = groups.remove(j);
+                    groups[i].range = Range::new(
+                        groups[i].range.start.min(other.range.start),
+                        groups[i].range.end.max(other.range.end),
+                    );
+                    groups[i].indices.extend(other.indices);
+                    merged_any = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged_any {
+            break;
+        }
+    }
+
+    enum Pending {
+        Delete {
+            indices: Vec<usize>,
+            range: Range,
+        },
+        Solo {
+            index: usize,
+            edits: Vec<Edit>,
+            result: Selection,
+        },
+    }
+    let mut pending: Vec<Pending> = Vec::new();
+    for g in groups {
+        pending.push(Pending::Delete {
+            indices: g.indices,
+            range: g.range,
+        });
+    }
+    for idx in solo {
+        let (edits, result) = computed[idx].clone();
+        pending.push(Pending::Solo {
+            index: idx,
+            edits,
+            result,
+        });
+    }
+    pending.sort_by(|a, b| {
+        let start = |p: &Pending| match p {
+            Pending::Delete { range, .. } => range.start,
+            Pending::Solo { index, .. } => original[*index].range().start,
+        };
+        start(b).cmp(&start(a))
+    });
 
     let mut results: Vec<Option<Selection>> = vec![None; original.len()];
-    for idx in order {
-        let (edits, new_sel) = op(buf, original[idx]);
-        for edit in edits {
-            for settled in results.iter_mut().flatten() {
-                *settled = Selection::new(
-                    shift_after_edit(settled.anchor, &edit),
-                    shift_after_edit(settled.head, &edit),
-                );
+    for item in pending {
+        match item {
+            Pending::Delete { indices, range } => {
+                let edit = Edit::delete(range);
+                for settled in results.iter_mut().flatten() {
+                    *settled = Selection::new(
+                        shift_after_edit(settled.anchor, &edit),
+                        shift_after_edit(settled.head, &edit),
+                    );
+                }
+                let applied = buf.apply(edit);
+                debug_assert!(applied.is_ok(), "computed delete range must apply");
+                let cursor = Selection::cursor(range.start);
+                for idx in indices {
+                    results[idx] = Some(cursor);
+                }
             }
-            let _ = buf.apply(edit);
+            Pending::Solo {
+                index,
+                edits,
+                result,
+            } => {
+                for edit in edits {
+                    for settled in results.iter_mut().flatten() {
+                        *settled = Selection::new(
+                            shift_after_edit(settled.anchor, &edit),
+                            shift_after_edit(settled.head, &edit),
+                        );
+                    }
+                    let applied = buf.apply(edit);
+                    debug_assert!(applied.is_ok(), "computed edit must apply");
+                }
+                results[index] = Some(result);
+            }
         }
-        results[idx] = Some(new_sel);
     }
 
     let mut next = 0;
@@ -1713,5 +1834,51 @@ mod tests {
         assert_eq!(buf.text(), "bar\n");
         let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
         assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(1, 0)]);
+    }
+
+    #[test]
+    fn ctrl_x_with_two_cursors_on_one_line_removes_that_line_only_once() {
+        // Both cursors collapse to the same whole-line range (line 0), so
+        // naively processing them bottom-up against an already-mutated
+        // buffer re-reads the range on the one-line-shorter buffer and
+        // deletes the *next* line too. The two ranges are identical, so
+        // they merge into a single deletion of line 0 only.
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+        sel.push(Selection::cursor(Pos::new(0, 1)));
+
+        engine.handle_key(Key::Char('x'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "b\nc");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(0, 0)]);
+    }
+
+    #[test]
+    fn ctrl_backspace_with_two_cursors_in_one_word_deletes_it_only_once() {
+        // The second cursor's own word-backward range reaches back past
+        // the first cursor's position. Computed against the mutated
+        // buffer, the first cursor's own landing position no longer
+        // exists on the shortened line and `word_backward` walks past it
+        // into the start of the word, wiping more than either cursor
+        // targeted. Computed against the original buffer, both ranges
+        // overlap and merge into a single deletion of "bar".
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 5));
+        sel.push(Selection::cursor(Pos::new(0, 7)));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "foo ");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(0, 4), Pos::new(0, 4)]);
     }
 }
