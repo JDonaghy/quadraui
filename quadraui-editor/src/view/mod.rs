@@ -111,6 +111,13 @@ impl View {
     /// keymap starts with no chord/count/mode state of its own; it reads
     /// this view's current selections on its very first [`Keymap::handle_key`]
     /// call.
+    ///
+    /// This swap alone never calls the outgoing keymap's [`Keymap::detach`],
+    /// since a bare `View` has no [`crate::Document`] to apply its closing
+    /// effects to. A caller driving this view through a document (almost
+    /// every host) should swap through [`crate::Editor::set_keymap`]
+    /// instead, which does call it — otherwise a vim Insert session's open
+    /// undo group is left open for good.
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
         self.keymap = keymap;
     }
