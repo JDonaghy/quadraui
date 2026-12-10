@@ -1407,7 +1407,7 @@ One button in a `FieldKind::ButtonRow`.
 <a id="wire-buttonsize"></a>
 #### `ButtonSize`
 
-Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks `ButtonSpec::icon` above `ButtonSpec::label` on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
+Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks an icon above a label on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
 
 Alias for `"Normal" | "Large"`.
 
