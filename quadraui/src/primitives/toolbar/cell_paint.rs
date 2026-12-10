@@ -51,9 +51,9 @@ use super::cell_layout::{
     tui_toolbar_layout_with_options, tui_toolbar_layout_with_overflow,
 };
 use super::{
-    overflow_indicator_button, Toolbar, ToolbarButton, ToolbarItemKind, ToolbarLayout,
-    ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow, ToolbarOverflowPriorities,
-    ToolbarPaintOptions, ToolbarRailStyle, VisibleToolbarItem,
+    is_large_action, overflow_indicator_button, Toolbar, ToolbarButton, ToolbarItemKind,
+    ToolbarLayout, ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow,
+    ToolbarOverflowPriorities, ToolbarPaintOptions, ToolbarRailStyle, VisibleToolbarItem,
 };
 use crate::cell_surface::{solid_style, CellModifier, CellSurface};
 use crate::text_util::{char_cell_width, display_width, fit_chars_to_cells};
@@ -259,11 +259,11 @@ fn draw_toolbar_item(
             // paints a standalone `Danger`/`Warning` `Button` — see
             // that module's doc. Lowest priority: pressed/hovered/
             // focused/is_active all still win, same as a focused
-            // `Button` wins over its own intent colour. Only
-            // `variant` is honoured here today — `icon`/
-            // `icon_position`/`icon_gap`/`tooltip`/`disabled` on the
-            // spec have no TUI toolbar effect yet; this button keeps
-            // painting through its own legacy `icon`/`enabled` fields.
+            // `Button` wins over its own intent colour. `variant` and
+            // `size` are honoured here; `icon`/`icon_position`/
+            // `icon_gap`/`tooltip`/`disabled` on the spec have no TUI
+            // toolbar effect yet — this button keeps painting through
+            // its own legacy `icon`/`enabled` fields.
             let intent_fg = spec.as_ref().and_then(|s| match s.variant {
                 crate::primitives::button::ButtonVariant::Danger => Some(theme.error_fg),
                 crate::primitives::button::ButtonVariant::Warning => Some(theme.warning_fg),
@@ -296,24 +296,34 @@ fn draw_toolbar_item(
             // `ButtonSize::Large` stacks the icon above the label on
             // its own second row when the toolbar's own area actually
             // has one (`label_row` past `rows.end`, e.g. a 1-row bar,
-            // falls back to the plain bracketed single-row layout
-            // below instead).
-            let stacked = matches!(
-                spec.as_ref().map(|s| s.size),
-                Some(crate::primitives::button::ButtonSize::Large)
-            );
-            if stacked && text_row + 1 < rows.end {
-                draw_stacked_action_rows(
-                    surface,
-                    item_x,
-                    item_w,
-                    text_row,
-                    text_row + 1,
-                    icon.as_deref(),
-                    label,
-                    cell_fg,
-                    cell_bg,
-                );
+            // falls back to a single-row `[ icon label ]` fitted into
+            // the same narrow, stack-sized slot `cell_item_width`
+            // already gave it instead).
+            if is_large_action(spec) {
+                if text_row + 1 < rows.end {
+                    draw_stacked_action_rows(
+                        surface,
+                        item_x,
+                        item_w,
+                        text_row,
+                        text_row + 1,
+                        icon.as_deref(),
+                        label,
+                        cell_fg,
+                        cell_bg,
+                    );
+                } else {
+                    draw_stacked_action_fallback_row(
+                        surface,
+                        item_x,
+                        item_w,
+                        text_row,
+                        icon.as_deref(),
+                        label,
+                        cell_fg,
+                        cell_bg,
+                    );
+                }
                 return;
             }
 
@@ -498,6 +508,80 @@ fn draw_stacked_action_rows(
     }
     if ellipsis {
         surface.put_char(col, label_row, '…', style);
+    }
+}
+
+/// Paint a [`crate::primitives::button::ButtonSize::Large`] `Action`
+/// on a single row — the fallback [`draw_toolbar_item`] takes when the
+/// bar has no second row to stack `icon` over `label` into.
+///
+/// `item_w` is [`super::cell_item_width`]'s `Large` arm width (the
+/// *stacked* width: `4 + max(icon_w, label_w, 1)`), sized to fit
+/// whichever of `icon`/`label` is wider, not both side by side. So
+/// this always paints the leading `[` and trailing `]` first, then
+/// prefers `label` as the slot's primary content — the label always
+/// fits in full, since the slot is at least `label_w` wide by
+/// construction — and only adds `icon` ahead of it when there is
+/// still room for both. When there isn't, the label is truncated with
+/// an ellipsis via [`fit_chars_to_cells`] rather than letting the
+/// closing `]` run off the end of the slot the way building
+/// `"[ " + content + " ]"` and clipping it to `item_w` would.
+/// `key_hint` is never shown here, matching
+/// [`draw_stacked_action_rows`]'s two-row layout.
+#[allow(clippy::too_many_arguments)]
+fn draw_stacked_action_fallback_row(
+    surface: &mut dyn CellSurface,
+    item_x: u16,
+    item_w: u16,
+    text_row: u16,
+    icon: Option<&str>,
+    label: &str,
+    fg: Color,
+    bg: Color,
+) {
+    let style = solid_style(fg, bg);
+    if item_w >= 1 {
+        surface.put_char(item_x, text_row, '[', style);
+    }
+    if item_w >= 2 {
+        surface.put_char(item_x + item_w - 1, text_row, ']', style);
+    }
+    // Content sits between `[ ` and ` ]` — 4 cells of chrome either
+    // side of whatever's left.
+    let content_w = item_w.saturating_sub(4);
+    if content_w == 0 {
+        return;
+    }
+    let label_w = display_width(label) as u16;
+    let icon_w = icon.map(|s| display_width(s) as u16).unwrap_or(0);
+    // Mirrors `action_content_cells`'s icon-only compaction: no label
+    // means no trailing space after the icon.
+    let icon_and_label_fit = icon.is_some()
+        && if label_w == 0 {
+            icon_w <= content_w
+        } else {
+            icon_w + 1 + label_w <= content_w
+        };
+
+    let mut col = item_x + 2;
+    if icon_and_label_fit {
+        for ch in action_content_cells(icon, label, None) {
+            surface.put_char(col, text_row, ch, style);
+            col += char_cell_width(ch);
+        }
+        return;
+    }
+
+    let (fit_chars, ellipsis, _fit_w) = fit_chars_to_cells(label, content_w);
+    for (i, ch) in label.chars().enumerate() {
+        if i as u16 >= fit_chars {
+            break;
+        }
+        surface.put_char(col, text_row, ch, style);
+        col += char_cell_width(ch);
+    }
+    if ellipsis {
+        surface.put_char(col, text_row, '…', style);
     }
 }
 
@@ -1989,8 +2073,12 @@ mod tests {
 
     /// The same [`crate::primitives::button::ButtonSize::Large`] action
     /// on a 1-row bar has no second row to stack into, so it falls back
-    /// to the plain single-row `[ icon label ]` layout instead of
-    /// overlapping two rows of content onto one.
+    /// to a single-row layout fitted into its own stack-sized slot
+    /// (`4 + max(icon_w, label_w, 1)` = 8 cells here): the full label,
+    /// bracketed on both ends, with the icon dropped since `"S Save"`
+    /// side by side would not fit — never two rows of content folded
+    /// onto the single row it has, and never a slot with no closing
+    /// `]`.
     #[test]
     fn large_action_falls_back_to_one_row_when_the_bar_has_no_second_row() {
         let area = Rect::new(0, 0, 10, 1);
@@ -2023,12 +2111,65 @@ mod tests {
             None,
         );
 
-        // One row only, so this is the plain `[ icon label ]` layout
-        // (possibly clipped against the item's own, stack-sized slot) —
-        // never two rows of content folded onto the single row it has.
+        // `cell_stacked_action_width("Save", Some("S"))` = 4 + max(4, 1)
+        // = 8, so the item's own slot is 8 cells wide: `[`/`]` at 0/7,
+        // "Save" fully visible in between.
+        let item_w = 8u16;
         let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
         assert!(row0.contains("Save"), "got {row0:?}");
         assert_eq!(cell_char(&buf, 0, 0), '[');
+        assert_eq!(
+            cell_char(&buf, item_w - 1, 0),
+            ']',
+            "closing bracket must land at item_w - 1, got {row0:?}"
+        );
+    }
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] action with no
+    /// label falls back the same way — icon-only, bracketed, on the one
+    /// row it has.
+    #[test]
+    fn large_icon_only_action_falls_back_to_one_row_bracketed() {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: String::new(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        // `cell_stacked_action_width("", Some("S"))` = 4 + max(0, 1, 1) = 5.
+        let item_w = 5u16;
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(row0.contains('S'), "got {row0:?}");
+        assert_eq!(cell_char(&buf, 0, 0), '[');
+        assert_eq!(
+            cell_char(&buf, item_w - 1, 0),
+            ']',
+            "closing bracket must land at item_w - 1, got {row0:?}"
+        );
     }
 
     // ── `ToolbarOrientation::Vertical` / `ToolbarButton::Spacer` ───────

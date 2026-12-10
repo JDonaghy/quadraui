@@ -95,17 +95,24 @@ fn default_icon_gap() -> f32 {
 
 /// Overall button size/shape. [`Self::Normal`] (the default) is the
 /// existing single-row `[ icon label ]` layout every rasteriser already
-/// paints; [`Self::Large`] stacks [`ButtonSpec::icon`] above
-/// [`ButtonSpec::label`] on two rows instead — a toolbar "big button"
-/// variant (e.g. a ribbon-style action) rather than a pill-shaped one.
+/// paints; [`Self::Large`] stacks an icon above a label on two rows
+/// instead — a toolbar "big button" variant (e.g. a ribbon-style
+/// action) rather than a pill-shaped one.
 ///
 /// **TUI story: [`crate::primitives::toolbar::ToolbarButton::Action`]
 /// only, today.** [`super::toolbar::cell_paint`]'s `Action` painter
-/// reads a [`ButtonSpec::size`] of [`Self::Large`] and paints the icon
-/// on the item's text row and the label on the row below, falling back
-/// to the single-row layout when the toolbar's own area is only one row
-/// tall (there is no second row to paint into). A standalone [`Button`]
-/// — and every other `spec`-carrying kind
+/// reads only [`ButtonSpec::size`] (and
+/// [`ButtonSpec::variant`](ButtonVariant) for colour) off the `spec` —
+/// the icon/label it actually paints are the `Action`'s own legacy
+/// `icon`/`label` fields, not `ButtonSpec::icon`/`ButtonSpec::label`,
+/// same as every other `Action` field this painter already reads
+/// straight off the enum variant. A [`Self::Large`] action stacks its
+/// icon on the item's text row and its label on the row below when the
+/// toolbar's own area has one, falling back to a single row — icon and
+/// label fitted into that same stack-sized slot, the label truncated
+/// with `…` if it still doesn't fit, `key_hint` dropped either way —
+/// when the area is only one row tall. A standalone [`Button`] — and
+/// every other `spec`-carrying kind
 /// ([`crate::DialogButton`]/[`crate::ToastButton`]/
 /// [`crate::ButtonRowItem`]) — keeps painting through its existing
 /// single-row layout regardless of this field; same "a new field is
