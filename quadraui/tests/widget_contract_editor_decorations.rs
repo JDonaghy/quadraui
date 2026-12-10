@@ -152,11 +152,19 @@ fn spell_errors_layer_underlines_the_misspelled_word() {
     assert_eq!(style.fg, ratatui_color(theme.spell_error));
 }
 
+/// A gutter sign or blame line's anchor convention: the full-line range
+/// `(line_idx, 0)..(line_idx + 1, 0)`, not a zero-width point — so
+/// deleting the line drops the decoration instead of relocating it onto
+/// whatever line slides into its place.
+fn whole_line(line_idx: usize) -> Range {
+    Range::new(Pos::new(line_idx, 0), Pos::new(line_idx + 1, 0))
+}
+
 #[test]
 fn gutter_signs_layer_paints_the_git_column() {
     let mut decorations = Decorations::new();
     decorations.gutter_signs.insert(
-        Range::at(Pos::new(0, 0)),
+        whole_line(0),
         GutterSign {
             status: GitLineStatus::Modified,
         },
@@ -215,7 +223,7 @@ fn blame_layer_paints_as_a_trailing_annotation() {
     let mut decorations = Decorations::new();
     decorations
         .blame
-        .insert(Range::at(Pos::new(0, 0)), "jdoe, 2 days ago".to_string());
+        .insert(whole_line(0), "jdoe, 2 days ago".to_string());
 
     let mut line = base_line(0, "fn main() {}");
     render::apply_line(&mut line, &decorations, 4, plain_style(255, 255, 0));
@@ -228,6 +236,51 @@ fn blame_layer_paints_as_a_trailing_annotation() {
 
     assert!(
         driver.screen_contains("jdoe, 2 days ago"),
+        "{}",
+        driver.screen()
+    );
+}
+
+/// Acceptance: a gutter sign and a blame annotation are dropped — not
+/// relocated onto the line that slides into their place — when the line
+/// they're anchored to is deleted from the document.
+#[test]
+fn gutter_sign_and_blame_are_dropped_when_their_line_is_deleted() {
+    let mut decorations = Decorations::new();
+    decorations.gutter_signs.insert(
+        whole_line(1),
+        GutterSign {
+            status: GitLineStatus::Modified,
+        },
+    );
+    decorations
+        .blame
+        .insert(whole_line(1), "jdoe, 2 days ago".to_string());
+
+    // Line 1 ("bbb") is deleted outright; line 2 ("ccc") slides up to
+    // take its place and must come up with no gutter sign or blame.
+    decorations.notify_edit(&quadraui_text::Edit::delete(whole_line(1)));
+
+    let mut line0 = base_line(0, "aaa");
+    let mut line1 = base_line(1, "ccc");
+    render::apply_line(&mut line0, &decorations, 4, plain_style(255, 255, 0));
+    render::apply_line(&mut line1, &decorations, 4, plain_style(255, 255, 0));
+
+    assert_eq!(line0.git_diff, None);
+    assert!(line0.annotation_runs.is_empty());
+    assert_eq!(line1.git_diff, None);
+    assert!(line1.annotation_runs.is_empty());
+
+    let editor = Editor::new(editor_id(), AREA)
+        .with_lines(vec![line0, line1])
+        .with_total_lines(2)
+        .with_gutter_char_width(1)
+        .with_has_git_diff(true)
+        .with_is_active(true);
+    let driver = driver(editor);
+
+    assert!(
+        !driver.screen_contains("jdoe, 2 days ago"),
         "{}",
         driver.screen()
     );

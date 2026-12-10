@@ -293,6 +293,40 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_line_sign_is_dropped_when_its_own_line_is_deleted() {
+        // A gutter sign (or blame line) anchors to the full-line range
+        // `(line_idx, 0)..(line_idx + 1, 0)`, not a zero-width point, so
+        // that deleting exactly that line drops the sign instead of
+        // relocating it onto whatever line slides up to take its place.
+        let mut layer = RangeLayer::new();
+        let id = layer.insert(
+            range((3, 0), (4, 0)),
+            GutterSign {
+                status: GitLineStatus::Modified,
+            },
+        );
+        layer.notify_edit(&Edit::delete(range((3, 0), (4, 0))));
+        assert!(layer.get(id).is_none());
+        assert!(layer.is_empty());
+    }
+
+    #[test]
+    fn a_whole_line_sign_is_dropped_when_deleted_by_a_wider_multiline_edit() {
+        let mut layer = RangeLayer::new();
+        let id = layer.insert(
+            range((3, 0), (4, 0)),
+            GutterSign {
+                status: GitLineStatus::Modified,
+            },
+        );
+        // Deletes lines 2-3 together; the sign on line 3 must still be
+        // dropped, not collapsed onto line 2.
+        layer.notify_edit(&Edit::delete(range((2, 0), (4, 0))));
+        assert!(layer.get(id).is_none());
+        assert!(layer.is_empty());
+    }
+
+    #[test]
     fn edits_on_other_layers_are_untouched_by_notify_edit() {
         let mut decorations = Decorations::new();
         let diag = decorations.diagnostics.insert(
