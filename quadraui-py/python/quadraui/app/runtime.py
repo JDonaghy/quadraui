@@ -873,6 +873,33 @@ class App:
         resolve(event["MessageDialogResolved"])
         return True
 
+    def _dispatch_drag_gesture(self, event: Dict[str, Any]) -> bool:
+        """`DragGestureWireEvent`'s own wire shape -- flat and tagged by its
+        own `kind` (`"drag_started"`/`"drag_over"`/`"dropped"`), unlike
+        every `_CONTAINER_EVENT_MAP` entry's `{"<Container>": [id,
+        {<variant>: ...}]}` shape, since this event names no single
+        widget's own id at its outer level: `source` is the leaf a
+        `draggable=True` gesture started on, `target` the `drop_target=True`
+        leaf the pointer is currently over (`drag_over`) or released onto
+        (`dropped`). `on_drag_started(detail)` is looked up on `source`;
+        `on_drag_over`/`on_dropped` on `target`, both with `(source,
+        source_detail)` -- the dragged leaf's own id and `HitDetail`."""
+        kind = event.get("kind")
+        if kind == "drag_started":
+            callback = self._registry.get(event["source"], {}).get("on_drag_started")
+            if callback is None:
+                return False
+            self._invoke_callback(callback, event["source_detail"])
+            return True
+        if kind in ("drag_over", "dropped"):
+            callback_name = "on_drag_over" if kind == "drag_over" else "on_dropped"
+            callback = self._registry.get(event["target"], {}).get(callback_name)
+            if callback is None:
+                return False
+            self._invoke_callback(callback, event["source"], event["source_detail"])
+            return True
+        return False
+
     def _dispatch(self, event: Any) -> bool:
         """Tries every node-callback dispatch path in turn; `True` means the
         event was claimed -- a callback ran, or (see
@@ -953,6 +980,9 @@ class App:
 
         if "MessageDialogResolved" in event:
             return self._dispatch_message_dialog_resolved(event)
+
+        if "kind" in event and event["kind"] in ("drag_started", "drag_over", "dropped"):
+            return self._dispatch_drag_gesture(event)
 
         # A windowed widget asking for another slice of its rows: a
         # top-level event keyed by the payload's own widget id.
