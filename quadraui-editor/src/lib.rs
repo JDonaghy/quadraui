@@ -29,6 +29,13 @@
 //! surfacing anything else (`:w`, `:wq`, `:e foo`, …) unexecuted for
 //! [`EditorHost::unknown_command`].
 //!
+//! [`decorations`] layers diagnostics, gutter signs, spell errors, ghost
+//! text, semantic tokens, blame and search matches onto a `Document`,
+//! each host-owned and independently replaceable, anchored the same way
+//! marks are; [`decorations::render`] turns them into the fields
+//! `quadraui`'s `Editor`/`EditorLine` widget primitive already has for
+//! exactly this purpose.
+//!
 //! # Example
 //!
 //! ```
@@ -43,6 +50,7 @@
 //! assert_eq!(doc.text(), "hello");
 //! ```
 
+pub mod decorations;
 pub mod document;
 pub mod ex;
 pub mod host;
@@ -50,6 +58,9 @@ pub mod keymap;
 pub mod registers;
 pub mod view;
 
+pub use decorations::{
+    DecorationId, Decorations, Diagnostic, GutterSign, RangeLayer, SemanticToken,
+};
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
 pub use ex::{execute_line, ExState};
 pub use host::EditorHost;
