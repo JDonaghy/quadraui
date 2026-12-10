@@ -1604,10 +1604,7 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
             spec,
             ..
         } => {
-            if matches!(
-                spec.as_ref().map(|s| s.size),
-                Some(crate::primitives::button::ButtonSize::Large)
-            ) {
+            if is_large_action(spec) {
                 return cell_stacked_action_width(label, icon.as_deref());
             }
             let label_w = display_width(label);
@@ -1675,6 +1672,18 @@ pub(crate) fn cell_stacked_action_width(label: &str, icon: Option<&str>) -> f32 
     let label_w = display_width(label);
     let icon_w = icon.map(display_width).unwrap_or(0);
     (4 + label_w.max(icon_w).max(1)) as f32
+}
+
+/// Whether `spec` marks an `Action` as
+/// [`crate::primitives::button::ButtonSize::Large`] — the one check
+/// [`cell_item_width`] (measure) and `cell_paint`'s `Action` arm
+/// (paint) must agree on, so both sides of that measure/paint split
+/// stay in sync.
+pub(crate) fn is_large_action(spec: &Option<crate::primitives::button::ButtonSpec>) -> bool {
+    matches!(
+        spec.as_ref().map(|s| s.size),
+        Some(crate::primitives::button::ButtonSize::Large)
+    )
 }
 
 /// An empty toolbar with an empty `WidgetId` — the `new(required…)`/

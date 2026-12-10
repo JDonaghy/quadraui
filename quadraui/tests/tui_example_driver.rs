@@ -3027,18 +3027,38 @@ fn toolbar_button_size_l_toggles_back_to_normal() {
 }
 
 /// Clicking the "Open" button (plain side-by-side `Action`, never
-/// affected by the "New" button's own size toggle) still fires.
+/// affected by the "New" button's own size toggle) still fires. The
+/// "Open" button's own label is on screen (in the toolbar row)
+/// whether or not the click landed, so this reads the status-line row
+/// specifically — `dispatch`'s `last_message` — rather than
+/// `screen_contains`, which can't tell a fired click apart from an
+/// unfired one here.
 #[test]
 fn toolbar_button_size_click_open_fires() {
     let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let status_line_before = driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !status_line_before.contains("Open"),
+        "status line must not already name the button before any click: {status_line_before:?}"
+    );
     let (x, y) = driver
         .find("Open")
         .unwrap_or_else(|| panic!("Open button must be visible:\n{}", driver.screen()));
     driver.click(x, y);
+    let status_line_after = driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string();
     assert!(
-        driver.screen_contains("Open"),
-        "status line after click:\n{}",
-        driver.screen()
+        status_line_after.contains("Open"),
+        "status line after click must name the fired button: {status_line_after:?}"
     );
 }
 
