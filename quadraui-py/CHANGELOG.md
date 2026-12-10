@@ -9,6 +9,9 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `quadraui.app.Table`, `TreeTable`, `List` and `IconGrid` take `draggable=`/`drop_target=` and `on_drag_started(detail)`/`on_drag_over(source, detail)`/`on_dropped(source, detail)` callbacks over the generic drag-gesture wire event (#3323).
 
 ## [0.17.0] - 2026-12-09
 ### Added
