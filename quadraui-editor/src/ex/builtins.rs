@@ -1,0 +1,602 @@
+//! The built-in verbs beyond `:s` (which lives in [`super::substitute`]):
+//! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, and `:norm`.
+
+use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selections, TextBuffer};
+use quadraui_vim::{vim_regex, HostContext, VimEngine};
+
+use crate::document::Document;
+
+use super::command;
+use super::range::{self, LineRange};
+use super::substitute::split_delimited;
+use super::ExState;
+
+/// `:g[lobal][!]/pattern/[cmd]` and `:v[global]/pattern/[cmd]` — `invert`
+/// is `true` for `:v` (and for `:g!`, vim's own spelling of the same
+/// thing).
+///
+/// Candidate lines are snapshotted as zero-width marks before `cmd` runs
+/// against any of them, so a `cmd` that changes the line count (`:d`,
+/// `:m`, `:t`) doesn't throw off which *original* line a later iteration
+/// targets — [`crate::document::MarkSet::notify_edit`] keeps each
+/// remaining mark pointing at its own line as earlier ones are edited.
+pub fn global(
+    range: &LineRange,
+    args: &str,
+    invert: bool,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let trimmed = args.trim_start();
+    let delim = trimmed
+        .chars()
+        .next()
+        .filter(|c| !c.is_alphanumeric())
+        .ok_or_else(|| "E148: Regular expression missing from global".to_string())?;
+    let body = &trimmed[delim.len_utf8()..];
+    let parts = split_delimited(body, delim, 2);
+    let pattern = parts.first().cloned().unwrap_or_default();
+    let subcmd = parts.get(1).cloned().unwrap_or_default();
+    let subcmd = subcmd.trim();
+
+    let pattern = if pattern.is_empty() {
+        state
+            .last_pattern
+            .clone()
+            .ok_or_else(|| "E35: No previous regular expression".to_string())?
+    } else {
+        pattern
+    };
+    state.last_pattern = Some(pattern.clone());
+
+    let compiled = vim_regex::compile_with_keyword_class(
+        &pattern,
+        false,
+        false,
+        false,
+        "",
+        None,
+        ("0-9A-Za-z_", "A-Za-z_"),
+        true,
+    )?;
+
+    let whole_file = (0, doc.line_count().saturating_sub(1));
+    let (start, end) = range::resolve_range(range, whole_file, state, doc)?;
+
+    let mut marks = Vec::new();
+    for line in start..=end {
+        let Some(text) = doc.line(line) else {
+            continue;
+        };
+        if compiled.is_match(&text) != invert {
+            marks.push(doc.insert_mark(Range::at(Pos::new(line, 0)), None));
+        }
+    }
+
+    let mut effects = Vec::new();
+    for id in marks {
+        let Some(line) = doc.mark(id).map(|m| m.range.start.line) else {
+            continue;
+        };
+        doc.remove_mark(id);
+        if subcmd.is_empty() {
+            if let Some(text) = doc.line(line) {
+                effects.push(Effect::Message(text.into_owned()));
+            }
+            continue;
+        }
+        let mut line_state = ExState {
+            current_line: line,
+            ..state.clone()
+        };
+        let sub_effects = command::execute_inner(subcmd, doc, &mut line_state)?;
+        state.last_pattern = line_state.last_pattern;
+        state.last_substitution = line_state.last_substitution;
+        state.ctx = line_state.ctx;
+        effects.extend(sub_effects);
+    }
+    Ok(effects)
+}
+
+/// `:noh[lsearch]` — clears the temporary "last search" highlight. This
+/// crate doesn't paint one ([`crate::document::MarkSet`] marks are a
+/// general-purpose span, not a search-highlight concept of their own), so
+/// there's nothing to clear yet; the command is still recognised here
+/// rather than falling through to [`crate::EditorHost::unknown_command`].
+pub fn noh() -> Vec<Effect> {
+    Vec::new()
+}
+
+/// `:se[t] {option}[={value}] ...` — one or more space-separated option
+/// assignments/queries/toggles against [`HostContext`], the same struct a
+/// [`crate::keymap::VimKeymap`] drives its engine with.
+pub fn set_option(ctx: &mut HostContext, args: &str) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    for token in args.split_whitespace() {
+        match apply_set_token(ctx, token) {
+            Ok(Some(message)) => effects.push(Effect::Message(message)),
+            Ok(None) => {}
+            Err(message) => effects.push(Effect::Message(message)),
+        }
+    }
+    effects
+}
+
+enum SetAction<'a> {
+    Assign(&'a str),
+    Toggle,
+    SetBool(bool),
+    Query,
+    Default,
+}
+
+fn classify_token(token: &str) -> (&str, SetAction<'_>) {
+    if let Some(name) = token.strip_prefix("no") {
+        if !name.is_empty() {
+            return (name, SetAction::SetBool(false));
+        }
+    }
+    if let Some(name) = token.strip_prefix("inv") {
+        if !name.is_empty() {
+            return (name, SetAction::Toggle);
+        }
+    }
+    if let Some(name) = token.strip_suffix('!') {
+        return (name, SetAction::Toggle);
+    }
+    if let Some(name) = token.strip_suffix('?') {
+        return (name, SetAction::Query);
+    }
+    if let Some(eq) = token.find('=') {
+        return (&token[..eq], SetAction::Assign(&token[eq + 1..]));
+    }
+    (token, SetAction::Default)
+}
+
+fn canonical_option_name(name: &str) -> Option<&'static str> {
+    match name {
+        "shiftwidth" | "sw" => Some("shiftwidth"),
+        "tabstop" | "ts" => Some("tabstop"),
+        "expandtab" | "et" => Some("expandtab"),
+        "iskeyword" | "isk" => Some("iskeyword"),
+        "whichwrap" | "ww" => Some("whichwrap"),
+        "startofline" | "sol" => Some("startofline"),
+        "joinspaces" | "js" => Some("joinspaces"),
+        _ => None,
+    }
+}
+
+fn apply_set_token(ctx: &mut HostContext, token: &str) -> Result<Option<String>, String> {
+    let (name, action) = classify_token(token);
+    let canonical =
+        canonical_option_name(name).ok_or_else(|| format!("E518: Unknown option: {name}"))?;
+    match canonical {
+        "shiftwidth" => apply_uint(&mut ctx.shiftwidth, canonical, action),
+        "tabstop" => apply_uint(&mut ctx.tabstop, canonical, action),
+        "expandtab" => apply_bool(&mut ctx.expandtab, canonical, action),
+        "iskeyword" => apply_str(&mut ctx.iskeyword, canonical, action),
+        "whichwrap" => apply_str(&mut ctx.whichwrap, canonical, action),
+        "startofline" => apply_bool(&mut ctx.startofline, canonical, action),
+        "joinspaces" => apply_bool(&mut ctx.joinspaces, canonical, action),
+        _ => unreachable!("canonical_option_name only returns names handled above"),
+    }
+}
+
+fn apply_uint(
+    field: &mut usize,
+    name: &str,
+    action: SetAction<'_>,
+) -> Result<Option<String>, String> {
+    match action {
+        SetAction::Assign(v) => {
+            *field = v
+                .parse()
+                .map_err(|_| format!("E521: Number required after =: {name}={v}"))?;
+            Ok(None)
+        }
+        SetAction::Query | SetAction::Default => Ok(Some(format!("{name}={field}"))),
+        SetAction::Toggle | SetAction::SetBool(_) => Err(format!("E474: Invalid argument: {name}")),
+    }
+}
+
+fn apply_bool(
+    field: &mut bool,
+    name: &str,
+    action: SetAction<'_>,
+) -> Result<Option<String>, String> {
+    match action {
+        SetAction::Assign(v) => {
+            *field = match v {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => return Err(format!("E474: Invalid argument: {name}={v}")),
+            };
+            Ok(None)
+        }
+        SetAction::Toggle => {
+            *field = !*field;
+            Ok(None)
+        }
+        SetAction::SetBool(value) => {
+            *field = value;
+            Ok(None)
+        }
+        SetAction::Default => {
+            *field = true;
+            Ok(None)
+        }
+        SetAction::Query => Ok(Some(if *field {
+            name.to_string()
+        } else {
+            format!("no{name}")
+        })),
+    }
+}
+
+fn apply_str(
+    field: &mut String,
+    name: &str,
+    action: SetAction<'_>,
+) -> Result<Option<String>, String> {
+    match action {
+        SetAction::Assign(v) => {
+            *field = v.to_string();
+            Ok(None)
+        }
+        SetAction::Query | SetAction::Default => Ok(Some(format!("{name}={field}"))),
+        SetAction::Toggle | SetAction::SetBool(_) => Err(format!("E474: Invalid argument: {name}")),
+    }
+}
+
+/// `:d[elete]` — deletes every whole line in `range`.
+pub fn delete(
+    range: &LineRange,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let (start, end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    let edit_range = whole_lines_range(doc, start, end);
+    doc.apply(Edit::delete(edit_range))
+        .map_err(|e| e.to_string())?;
+    state.current_line = start.min(doc.line_count().saturating_sub(1));
+    Ok(Vec::new())
+}
+
+/// `:t`/`:co[py] {dest}` — copies `range`'s lines to just after `dest`
+/// (`dest` of `0` means "before the first line"), leaving the original in
+/// place.
+pub fn copy(
+    range: &LineRange,
+    args: &str,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let (start, end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    let dest = parse_destination(args, state, doc)?;
+    let text = line_span_text(doc, start, end);
+    let span = end as i64 - start as i64 + 1;
+    insert_lines_after(doc, dest, &text)?;
+    state.current_line =
+        last_line_of_block(dest, span).min(doc.line_count().saturating_sub(1) as i64) as usize;
+    Ok(Vec::new())
+}
+
+/// `:m[ove] {dest}` — moves `range`'s lines to just after `dest`, the same
+/// destination syntax as [`copy`]. Errs if `dest` falls inside `range`
+/// itself (vim's `E134`).
+pub fn move_lines(
+    range: &LineRange,
+    args: &str,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let (start, end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    let dest = parse_destination(args, state, doc)?;
+    if dest >= start as i64 && dest <= end as i64 {
+        return Err("E134: Move lines into themselves".to_string());
+    }
+    let text = line_span_text(doc, start, end);
+    let deleted = whole_lines_range(doc, start, end);
+    doc.apply(Edit::delete(deleted))
+        .map_err(|e| e.to_string())?;
+    let span = end as i64 - start as i64 + 1;
+    let adjusted_dest = if dest > end as i64 { dest - span } else { dest };
+    insert_lines_after(doc, adjusted_dest, &text)?;
+    state.current_line = last_line_of_block(adjusted_dest, span)
+        .min(doc.line_count().saturating_sub(1) as i64) as usize;
+    Ok(Vec::new())
+}
+
+/// The 0-based index of the last line of a `span`-line block just inserted
+/// right after 0-based line `dest` (`dest < 0` meaning "before the first
+/// line") — where the cursor lands after `:m`/`:t`, per vim.
+fn last_line_of_block(dest: i64, span: i64) -> i64 {
+    if dest < 0 {
+        span - 1
+    } else {
+        dest + span
+    }
+}
+
+/// `:norm[al][!] {keys}` — replays `keys` as Normal-mode input, once per
+/// line in `range` (the current line alone when no range is given), each
+/// time starting a fresh [`VimEngine`] with the cursor at that line's
+/// column 0. `<Esc>`/`<CR>`/… angle-bracket notation is recognised for a
+/// small set of named keys; everything else is a literal character.
+pub fn normal(
+    range: &LineRange,
+    args: &str,
+    bang: bool,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    // Real vim's `!` suppresses mapping/abbreviation expansion while
+    // replaying `keys`; this crate's `VimEngine` has neither yet, so
+    // there's nothing for it to change.
+    let _ = bang;
+    let keys_text = args.strip_prefix(' ').unwrap_or(args);
+    let keys = parse_key_sequence(keys_text);
+    let (start, end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+
+    let mut effects = Vec::new();
+    doc.begin_undo_group();
+    for line in start..=end {
+        if line >= doc.line_count() {
+            break;
+        }
+        let mut engine = VimEngine::new();
+        engine.set_selections(Selections::cursor(Pos::new(line, 0)));
+        for (key, mods) in &keys {
+            for effect in engine.handle_key_mod(doc, &state.ctx, key.clone(), *mods) {
+                match effect {
+                    Effect::UndoGroupBegin | Effect::UndoGroupEnd => {}
+                    other => effects.push(other),
+                }
+            }
+        }
+    }
+    doc.end_undo_group();
+    Ok(effects)
+}
+
+fn parse_key_sequence(s: &str) -> Vec<(Key, Modifiers)> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            if let Some(offset) = chars[i..].iter().position(|&c| c == '>') {
+                let token: String = chars[i + 1..i + offset].iter().collect();
+                if let Some(named) = named_key(&token) {
+                    out.push((Key::Named(named), Modifiers::default()));
+                    i += offset + 1;
+                    continue;
+                }
+            }
+        }
+        out.push((Key::Char(chars[i]), Modifiers::default()));
+        i += 1;
+    }
+    out
+}
+
+fn named_key(token: &str) -> Option<NamedKey> {
+    match token.to_ascii_lowercase().as_str() {
+        "esc" | "escape" => Some(NamedKey::Escape),
+        "cr" | "enter" | "return" => Some(NamedKey::Enter),
+        "tab" => Some(NamedKey::Tab),
+        "bs" | "backspace" => Some(NamedKey::Backspace),
+        "del" | "delete" => Some(NamedKey::Delete),
+        "up" => Some(NamedKey::Up),
+        "down" => Some(NamedKey::Down),
+        "left" => Some(NamedKey::Left),
+        "right" => Some(NamedKey::Right),
+        _ => None,
+    }
+}
+
+/// Parses a `:m`/`:t` destination address — the same address grammar as a
+/// range endpoint, except `0` names the line *before* the first (there's
+/// no such line to resolve through [`range::resolve_address`], which
+/// treats `0` and `1` identically).
+fn parse_destination(args: &str, state: &ExState, doc: &Document) -> Result<i64, String> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok(state.current_line as i64);
+    }
+    let (addr, _) = range::parse_address(args);
+    let Some(addr) = addr else {
+        return Err(format!("E14: Invalid address: {args}"));
+    };
+    if addr.offset == 0 && matches!(addr.base, range::LineRef::Number(0)) {
+        return Ok(-1);
+    }
+    range::resolve_address(&addr, state, doc).map(|line| line as i64)
+}
+
+/// The range spanning whole lines `start..=end`, extended to swallow
+/// whichever adjacent newline keeps it from leaving a phantom empty line
+/// behind: the one that follows the block, normally — or, when `end` is
+/// the buffer's last line (so there's no following newline to remove) and
+/// `start > 0`, the one that precedes it instead. Deleting the whole
+/// buffer (`start == 0` and `end` the last line) has no newline to take
+/// either way; `Document` always keeps at least one empty line.
+fn whole_lines_range(doc: &Document, start: usize, end: usize) -> Range {
+    if end + 1 < doc.line_count() {
+        Range::new(Pos::new(start, 0), Pos::new(end + 1, 0))
+    } else if start > 0 {
+        Range::new(
+            Pos::new(start - 1, doc.line_len(start - 1)),
+            Pos::new(end, doc.line_len(end)),
+        )
+    } else {
+        Range::new(Pos::new(start, 0), Pos::new(end, doc.line_len(end)))
+    }
+}
+
+/// The text of lines `start..=end`, joined with `\n`, no trailing `\n`.
+fn line_span_text(doc: &Document, start: usize, end: usize) -> String {
+    (start..=end)
+        .map(|line| doc.line(line).map(|c| c.into_owned()).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Inserts `text` as whole line(s) right after 0-based line `dest`
+/// (`dest < 0` means before the very first line).
+fn insert_lines_after(doc: &mut Document, dest: i64, text: &str) -> Result<(), String> {
+    if dest < 0 {
+        doc.apply(Edit::insert(Pos::new(0, 0), format!("{text}\n")))
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let dest = dest as usize;
+    if dest + 1 < doc.line_count() {
+        doc.apply(Edit::insert(Pos::new(dest + 1, 0), format!("{text}\n")))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let last = doc.line_count().saturating_sub(1);
+        doc.apply(Edit::insert(
+            Pos::new(last, doc.line_len(last)),
+            format!("\n{text}"),
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::UndoKind;
+
+    fn state() -> ExState {
+        ExState::new()
+    }
+
+    #[test]
+    fn global_deletes_every_matching_line_regardless_of_shifting() {
+        let mut doc = Document::from_text("keep\ndrop\nkeep\ndrop\nkeep", UndoKind::Linear);
+        let mut st = state();
+        global(&LineRange::Default, "/drop/d", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "keep\nkeep\nkeep");
+    }
+
+    #[test]
+    fn vglobal_runs_on_non_matching_lines() {
+        let mut doc = Document::from_text("a\nbb\nc\ndd", UndoKind::Linear);
+        let mut st = state();
+        // `:v` on single-character lines (invert of `/../`, which matches
+        // any line with at least one char — so it never matches a line
+        // with none, making `:v/../d` a no-op here; instead delete lines
+        // that do *not* contain two chars).
+        global(&LineRange::Default, "/^..$/d", true, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "bb\ndd");
+    }
+
+    #[test]
+    fn global_with_no_subcommand_messages_each_matching_line() {
+        let mut doc = Document::from_text("x\nyes\nz\nyes", UndoKind::Linear);
+        let mut st = state();
+        let effects = global(&LineRange::Default, "/yes/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Message("yes".to_string()),
+                Effect::Message("yes".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn set_assigns_queries_and_toggles_host_context_options() {
+        let mut ctx = HostContext::default();
+        let effects = set_option(&mut ctx, "sw=2 et");
+        assert!(effects.is_empty());
+        assert_eq!(ctx.shiftwidth, 2);
+        assert!(ctx.expandtab);
+
+        let effects = set_option(&mut ctx, "noet");
+        assert!(effects.is_empty());
+        assert!(!ctx.expandtab);
+
+        let effects = set_option(&mut ctx, "sw?");
+        assert_eq!(effects, vec![Effect::Message("shiftwidth=2".to_string())]);
+    }
+
+    #[test]
+    fn delete_removes_whole_lines_in_range() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("2,3");
+        delete(&range, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nd");
+    }
+
+    #[test]
+    fn delete_through_the_last_line_leaves_no_phantom_empty_line() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("2,3");
+        delete(&range, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a");
+        assert_eq!(doc.line_count(), 1);
+    }
+
+    #[test]
+    fn copy_duplicates_lines_without_removing_the_original() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("1t3");
+        copy(&range, &rest[1..], &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nb\nc\na");
+    }
+
+    #[test]
+    fn move_relocates_lines_after_the_destination() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("1m3");
+        move_lines(&range, &rest[1..], &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "b\nc\na\nd");
+    }
+
+    #[test]
+    fn move_into_its_own_range_is_rejected() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("1,2m1");
+        let err = move_lines(&range, &rest[1..], &mut st, &mut doc).unwrap_err();
+        assert!(err.contains("E134"));
+    }
+
+    #[test]
+    fn move_to_zero_relocates_before_the_first_line() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("3m0");
+        move_lines(&range, &rest[1..], &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "c\na\nb");
+    }
+
+    #[test]
+    fn normal_runs_the_same_keys_on_every_line_in_range() {
+        let mut doc = Document::from_text("abc\ndef\nghi", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("1,3norm x");
+        normal(&range, &rest[4..], false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "bc\nef\nhi");
+    }
+
+    #[test]
+    fn normal_understands_escape_notation() {
+        let mut doc = Document::from_text("", UndoKind::Linear);
+        let mut st = state();
+        normal(&LineRange::Default, " ihi<Esc>", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "hi");
+    }
+}

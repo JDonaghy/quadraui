@@ -23,6 +23,12 @@
 //! tracking, the in-process clipboard fallback) [`Editor`] already
 //! handles by default.
 //!
+//! [`ex::execute_line`] is a separate, minimal ex (`:`) command layer on
+//! top of [`Document`] — range syntax plus a small built-in verb set
+//! (`:s`, `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`),
+//! surfacing anything else (`:w`, `:wq`, `:e foo`, …) unexecuted for
+//! [`EditorHost::unknown_command`].
+//!
 //! # Example
 //!
 //! ```
@@ -38,12 +44,14 @@
 //! ```
 
 pub mod document;
+pub mod ex;
 pub mod host;
 pub mod keymap;
 pub mod registers;
 pub mod view;
 
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
+pub use ex::{execute_line, ExState};
 pub use host::EditorHost;
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
 pub use registers::{GlobalMarks, Registers};
