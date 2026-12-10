@@ -1,0 +1,227 @@
+//! [`Keymap`]: the trait object a [`crate::View`] swaps at runtime between
+//! vim-style and VS Code-style editing — [`VimKeymap`] and [`VsCodeKeymap`]
+//! each adapt one L1 engine (`quadraui-vim`'s `VimEngine`,
+//! `quadraui-edit`'s `EditEngine`) to the same object-safe shape, so a view
+//! holds a `Box<dyn Keymap>` without knowing which engine is behind it.
+//!
+//! Neither L1 engine depends on this crate or on the other: this module is
+//! where the two get adapted onto one seam. `EditEngine` already takes its
+//! host's [`Selections`] by reference on every call, so its adapter is a
+//! thin pass-through; `VimEngine` keeps its own `Selections` internally
+//! (it needs them to survive across calls that don't touch a shared
+//! view), so [`VimKeymap`] copies the view's `Selections` in before each
+//! call and copies the engine's back out after — the mechanism that keeps
+//! the cursor in the same place across a vim <-> VS Code switch, since the
+//! view's own `Selections` (not either engine's) is what survives the
+//! swap.
+
+use quadraui_edit::EditEngine;
+use quadraui_text::{Effect, Key, Modifiers, Selections};
+use quadraui_vim::VimEngine;
+
+use crate::document::Document;
+
+pub use quadraui_edit::HostContext as VsCodeHostContext;
+pub use quadraui_vim::HostContext as VimHostContext;
+
+/// One keymap instance per [`crate::View`], holding whatever per-view
+/// state its own grammar needs (vim's mode, a pending chord/count, …).
+///
+/// Object-safe by construction: every method is concrete over
+/// [`Document`], not generic over `TextBuffer` the way the L1 engines'
+/// own methods are — each adapter below picks `Document` as that generic
+/// parameter once, inside its own impl.
+pub trait Keymap {
+    /// This keymap's own name, reported to a host unchanged — `"vim"` or
+    /// `"vscode"` for this module's two adapters.
+    fn name(&self) -> &'static str;
+
+    /// Handles one key, applying any edit it makes to `doc` (so
+    /// [`Document::apply`]'s own undo/mark bookkeeping sees it) and moving
+    /// `selections` to match, returning the [`Effect`]s the host should
+    /// carry out.
+    fn handle_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        doc: &mut Document,
+        selections: &mut Selections,
+    ) -> Vec<Effect>;
+
+    /// Delivers clipboard text back to this keymap out-of-band, in
+    /// response to the [`Effect::ClipboardGet`] a prior [`Self::handle_key`]
+    /// call returned. The default does nothing: a keymap whose grammar
+    /// has no paste of its own (`quadraui-vim`'s register store is later
+    /// work — see `quadraui_text::RegisterStore`) never emits
+    /// `ClipboardGet` in the first place, so this is never called for it.
+    fn paste(
+        &mut self,
+        text: &str,
+        linewise: bool,
+        doc: &mut Document,
+        selections: &mut Selections,
+    ) -> Vec<Effect> {
+        let _ = (text, linewise, doc, selections);
+        Vec::new()
+    }
+}
+
+/// Adapts `quadraui-edit`'s [`EditEngine`] to [`Keymap`]. Every call is a
+/// direct pass-through: `EditEngine` already takes the host's `Selections`
+/// by reference and owns no selection state of its own.
+pub struct VsCodeKeymap {
+    engine: EditEngine,
+    pub ctx: VsCodeHostContext,
+}
+
+impl VsCodeKeymap {
+    pub fn new(ctx: VsCodeHostContext) -> Self {
+        Self {
+            engine: EditEngine::new(),
+            ctx,
+        }
+    }
+}
+
+impl Keymap for VsCodeKeymap {
+    fn name(&self) -> &'static str {
+        "vscode"
+    }
+
+    fn handle_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        doc: &mut Document,
+        selections: &mut Selections,
+    ) -> Vec<Effect> {
+        self.engine
+            .handle_key(key, mods, doc, selections, &self.ctx)
+    }
+
+    fn paste(
+        &mut self,
+        text: &str,
+        linewise: bool,
+        doc: &mut Document,
+        selections: &mut Selections,
+    ) -> Vec<Effect> {
+        self.engine.paste(text, linewise, doc, selections)
+    }
+}
+
+/// Adapts `quadraui-vim`'s [`VimEngine`] to [`Keymap`]. `VimEngine` keeps
+/// its own `Selections` so it survives across calls that pass no view
+/// through — this adapter copies the view's `Selections` in with
+/// [`VimEngine::set_selections`] before every call and copies the
+/// engine's back out after, rather than rebuilding the engine via
+/// [`VimEngine::from_state`] (which would also reset mode, any pending
+/// count/chord, and an in-progress Insert session).
+pub struct VimKeymap {
+    engine: VimEngine,
+    pub ctx: VimHostContext,
+}
+
+impl VimKeymap {
+    pub fn new(ctx: VimHostContext) -> Self {
+        Self {
+            engine: VimEngine::new(),
+            ctx,
+        }
+    }
+
+    /// The engine's current mode (`Normal`, `Insert`, …) — also reflected
+    /// to a host-generic caller via [`Effect::ModeChanged`], but exposed
+    /// directly here for a caller that already knows it's holding a
+    /// [`VimKeymap`].
+    pub fn mode(&self) -> quadraui_vim::Mode {
+        self.engine.mode()
+    }
+}
+
+impl Keymap for VimKeymap {
+    fn name(&self) -> &'static str {
+        "vim"
+    }
+
+    fn handle_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        doc: &mut Document,
+        selections: &mut Selections,
+    ) -> Vec<Effect> {
+        self.engine.set_selections(selections.clone());
+        let effects = self.engine.handle_key_mod(doc, &self.ctx, key, mods);
+        *selections = self.engine.selections().clone();
+        effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::UndoKind;
+    use quadraui_text::{NamedKey, Pos};
+
+    #[test]
+    fn vscode_keymap_moves_the_shared_selections() {
+        let mut doc = Document::from_text("hello world", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut keymap = VsCodeKeymap::new(VsCodeHostContext::default());
+        keymap.handle_key(
+            Key::Named(NamedKey::Right),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &mut doc,
+            &mut sel,
+        );
+        assert_eq!(sel.primary().head, Pos::new(0, 6));
+    }
+
+    #[test]
+    fn vim_keymap_drives_the_document_through_its_undo_history() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut keymap = VimKeymap::new(VimHostContext::default());
+        keymap.handle_key(Key::Char('x'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(doc.text(), "i");
+        assert!(doc.can_undo());
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "hi");
+    }
+
+    #[test]
+    fn switching_keymap_preserves_the_views_cursor() {
+        // The adapter, not the view, is what's swapped in this test —
+        // `view::tests` covers the full `View::set_keymap` round trip.
+        let mut doc = Document::from_text("hello world", UndoKind::Linear);
+        let mut sel = Selections::default();
+
+        let mut vscode = VsCodeKeymap::new(VsCodeHostContext::default());
+        vscode.handle_key(
+            Key::Named(NamedKey::Right),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &mut doc,
+            &mut sel,
+        );
+        assert_eq!(sel.primary().head, Pos::new(0, 6));
+
+        // Switching to vim: a fresh `VimKeymap` reads `sel` (unchanged by
+        // the switch itself) on its first call.
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.handle_key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+        );
+        assert_eq!(sel.primary().head, Pos::new(0, 6));
+        assert_eq!(vim.mode(), quadraui_vim::Mode::Normal);
+    }
+}

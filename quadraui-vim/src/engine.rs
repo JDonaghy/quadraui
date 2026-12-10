@@ -305,6 +305,17 @@ impl VimEngine {
         &self.selections
     }
 
+    /// Overwrites the current cursor/Visual-selection state, leaving every
+    /// other field (mode, pending count/chord, Insert session, `.`
+    /// repeat, …) untouched — a host swapping which keymap drives a
+    /// buffer at runtime hands its own externally-held [`Selections`] in
+    /// here before each call, rather than rebuilding the whole engine via
+    /// [`Self::from_state`] (which would also reset mode and discard an
+    /// in-progress Insert session or pending count).
+    pub fn set_selections(&mut self, selections: Selections) {
+        self.selections = selections;
+    }
+
     /// Handles one key with no modifiers held — shorthand for
     /// [`VimEngine::handle_key_mod`] with [`Modifiers::default`].
     pub fn handle_key<B: TextBuffer>(

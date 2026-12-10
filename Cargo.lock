@@ -3624,8 +3624,10 @@ name = "quadraui-editor"
 version = "0.1.0"
 dependencies = [
  "quadraui",
+ "quadraui-edit",
  "quadraui-syntax",
  "quadraui-text",
+ "quadraui-vim",
  "ropey",
 ]
 

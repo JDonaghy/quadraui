@@ -57,6 +57,12 @@ pub struct Document {
     /// (explicit or the implicit one-edit kind) made its first change.
     /// `None` between groups.
     group_start: Option<Snapshot>,
+    /// Every [`Edit`] applied through [`Self::apply`] since the last
+    /// [`Self::take_pending_edits`] call. `crate::view::Editor` drains
+    /// this after driving a keymap so it can re-map every *other* open
+    /// view on this document by the same edits, keeping their selections
+    /// pointing at the same text a view that didn't make the edit.
+    pending_edits: Vec<Edit>,
 }
 
 impl Document {
@@ -76,6 +82,7 @@ impl Document {
             syntax: None,
             group_depth: 0,
             group_start: None,
+            pending_edits: Vec::new(),
         }
     }
 
@@ -192,10 +199,24 @@ impl Document {
             // would only cost staler highlights, never a wrong document.
             let _ = syntax.apply_edit(&edit);
         }
+        self.pending_edits.push(edit);
         if self.group_depth == 0 {
             self.commit_group();
         }
         Ok(())
+    }
+
+    /// Drains every [`Edit`] applied through [`Self::apply`] since the
+    /// last call. `crate::view::Editor` calls this right after driving one
+    /// view's keymap, so it can shift every *other* view open on this
+    /// document by the same edits, keeping them pointed at the same text.
+    ///
+    /// `undo()`/`redo()`/[`Self::undo_tree_jump_to`] restore a whole
+    /// snapshot rather than replaying edits, so they produce none of these
+    /// — a jump across undo history re-points other views by clamping
+    /// them into the restored document instead (see `crate::view::Editor`).
+    pub fn take_pending_edits(&mut self) -> Vec<Edit> {
+        std::mem::take(&mut self.pending_edits)
     }
 
     /// Starts (or extends) a group of edits the undo history treats as one
@@ -298,6 +319,30 @@ impl Document {
             }
             None => false,
         }
+    }
+}
+
+/// Lets a keymap engine (`VimEngine`, `EditEngine`) drive a `Document`
+/// directly as its `TextBuffer`: every `buf.apply(edit)` call it makes
+/// then goes through [`Document::apply`] itself, so undo history and
+/// marks stay in sync with no separate bookkeeping step on `crate::view`'s
+/// part. Delegates to the inherent methods of the same name/signature;
+/// adds nothing of its own.
+impl TextBuffer for Document {
+    fn line_count(&self) -> usize {
+        self.line_count()
+    }
+
+    fn line(&self, index: usize) -> Option<Cow<'_, str>> {
+        self.line(index)
+    }
+
+    fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
+        self.apply(edit)
+    }
+
+    fn text(&self) -> String {
+        self.text()
     }
 }
 
