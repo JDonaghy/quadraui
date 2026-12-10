@@ -146,6 +146,58 @@ pub enum IconGridHit {
     Empty,
 }
 
+/// A named part of an [`IconGrid`], carried in a
+/// [`crate::interactive::SubTarget`] so the runtime reports hover and
+/// press per tile — the same addressing [`crate::primitives::list::ListViewSubPart`]
+/// gives `ListView`.
+///
+/// Round-trips through [`Self::sub_target`]/[`Self::from_sub_target`].
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IconGridSubPart {
+    /// A tile. Index is into `IconGrid.items`.
+    Item(usize),
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl IconGridSubPart {
+    /// This part's [`crate::interactive::SubTarget`]: the kind in the
+    /// high 32 bits, the item index in the low 32.
+    pub fn sub_target(self) -> crate::interactive::SubTarget {
+        let (kind, idx) = match self {
+            Self::Item(i) => (1u64, i as u64),
+        };
+        crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
+    }
+
+    /// The part `sub` names, or `None` for a target this widget never
+    /// produces.
+    pub fn from_sub_target(sub: crate::interactive::SubTarget) -> Option<Self> {
+        let idx = (sub.0 & 0xffff_ffff) as usize;
+        match sub.0 >> 32 {
+            1 => Some(Self::Item(idx)),
+            _ => None,
+        }
+    }
+
+    /// The item this part belongs to, if any.
+    pub fn item(self) -> Option<usize> {
+        match self {
+            Self::Item(i) => Some(i),
+        }
+    }
+}
+
 /// Fully-resolved icon-grid layout.
 ///
 /// `#[non_exhaustive]`: a backend-returned value, never constructed by a
@@ -1178,6 +1230,22 @@ impl crate::interactive::Interactive for IconGrid {
         crate::interactive::StateSummary::scroll(self.scroll_offset)
             .with_selected_idx(Some(self.resolved_selection(state)))
     }
+
+    /// Every visible tile as [`IconGridSubPart::Item`], widget-local, so
+    /// the runtime's hover and press name the tile under the pointer —
+    /// built straight from [`IconGridLayout::hit_regions`], which is
+    /// already in that space (see [`IconGridPrimitiveLayout::hit_test`]).
+    fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
+        layout
+            .layout
+            .hit_regions
+            .iter()
+            .filter_map(|(rect, hit)| match hit {
+                IconGridHit::Item(idx) => Some((*rect, IconGridSubPart::Item(*idx).sub_target())),
+                IconGridHit::Empty => None,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1366,6 +1434,42 @@ mod tests {
         use crate::interactive::{FocusSpec, Interactive};
         let g = grid(3);
         assert_eq!(Interactive::focus(&g), FocusSpec::Stop);
+    }
+
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn sub_regions_address_every_visible_tile() {
+        use crate::interactive::Interactive;
+        let g = grid(20);
+        let ctx = crate::primitive::LayoutCtx::new(16.0, 8.0, false);
+        let layout = crate::primitive::Primitive::layout(&g, &ctx, Rect::new(0.0, 0.0, 40.0, 20.0));
+        let regions = Interactive::sub_regions(&g, &layout);
+        assert_eq!(regions.len(), layout.layout.visible_tiles.len());
+        for tile in &layout.layout.visible_tiles {
+            assert!(regions.iter().any(|(rect, sub)| *rect == tile.bounds
+                && *sub == IconGridSubPart::Item(tile.item_idx).sub_target()));
+        }
+    }
+
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn sub_regions_round_trip_through_sub_target() {
+        let target = IconGridSubPart::Item(7).sub_target();
+        assert_eq!(
+            IconGridSubPart::from_sub_target(target),
+            Some(IconGridSubPart::Item(7))
+        );
+        assert_eq!(IconGridSubPart::Item(7).item(), Some(7));
     }
 
     // ── icon_grid_move_selection ─────────────────────────────────────
