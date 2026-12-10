@@ -2,14 +2,14 @@
 //! `tests/corpus/*.toml` — see `tests/corpus/README.md` for the fixture
 //! shape and provenance.
 //!
-//! Every fixture here is expected to pass against the current
-//! [`EditEngine`]; [`KNOWN_DEVIATIONS`] is the gate for a future fixture
-//! added *because* it's known-divergent from VS Code, not a reason to skip
-//! one that simply hasn't been checked. It's bidirectional, same as
-//! `quadraui-vim`'s own corpus gate (`quadraui-vim/tests/conformance.rs`):
-//! an entry that stops matching reality (a case that now passes despite
-//! being listed, or a listed label that no longer exists or was never run)
-//! fails the test, so the list can only shrink honestly.
+//! Every fixture's `expect` records VS Code's own behaviour, not the
+//! current [`EditEngine`]'s. A fixture that fails because the engine
+//! diverges is listed in [`KNOWN_DEVIATIONS`] with the reason. The gate is
+//! bidirectional, same as `quadraui-vim`'s own corpus gate
+//! (`quadraui-vim/tests/conformance.rs`): an entry that stops matching
+//! reality (a case that now passes despite being listed, or a listed label
+//! that no longer exists or was never run) fails the test, so the list can
+//! only shrink honestly.
 
 use std::fmt::Write as _;
 
@@ -166,13 +166,43 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
         "clipboard",
         "clipboard:ctrl+x with a cursor beside a selection on its line only cuts the selection",
     ),
-    // `Ctrl+Shift+Right`'s select variant stops at the current word's own
-    // end in VS Code, unlike `Ctrl+Right`'s move variant (which continues
-    // past the separator run to the next word's start); `EditEngine`
-    // reuses the move variant's `word_forward` for both.
+    // VS Code's `Ctrl+Right` (`cursorWordEndRight`) and its
+    // `Ctrl+Shift+Right` select variant both use `WordNavigationType::WordEnd`,
+    // landing on the current/next word's end and skipping a lone separator
+    // followed by a word; `EditEngine`'s `word_forward` lands on the start
+    // of the next word or separator run instead (and skips a whole blank
+    // line in one press).
+    (
+        "motion",
+        "motion:ctrl+right twice from a word's start lands on the second word's end",
+    ),
+    (
+        "motion",
+        "motion:ctrl+right from a word's start lands on that word's end",
+    ),
+    (
+        "motion",
+        "motion:ctrl+right skips a lone separator followed by a word",
+    ),
+    (
+        "motion",
+        "motion:ctrl+right stops at the end of the current line before a blank line",
+    ),
     (
         "motion",
         "motion:shift+ctrl+right extends to the current word's own end",
+    ),
+    // VS Code's `Ctrl+Left` (`cursorWordLeft`, `WordStartFast`) skips a
+    // lone separator directly before a word and, from column 0, stops on a
+    // blank line above; `EditEngine`'s `word_backward` stops on the lone
+    // separator and skips the whole blank line.
+    (
+        "motion",
+        "motion:ctrl+left skips a lone separator before a word",
+    ),
+    (
+        "motion",
+        "motion:ctrl+left from a line's start stops on a blank line above it",
     ),
     // VS Code's `ShiftCommand` keeps a selection's start column unchanged
     // when it begins at or before the line's first non-blank column,
