@@ -43,6 +43,9 @@ pub struct ViewId(pub(crate) u64);
 pub struct View {
     pub(crate) document: DocumentId,
     pub(crate) selections: Selections,
+    /// First row shown in the viewport, as an index into
+    /// [`wrap::visible_rows`] — a display row, not a buffer line. The two
+    /// coincide exactly while nothing is wrapped or folded.
     pub(crate) scroll_top: usize,
     pub(crate) scroll_left: usize,
     pub(crate) viewport_rows: usize,
@@ -97,6 +100,9 @@ impl View {
         self.selections = selections;
     }
 
+    /// First display row shown in the viewport — an index into
+    /// [`Self::visible_rows`], equal to a buffer line only while nothing
+    /// is wrapped or folded.
     pub fn scroll_top(&self) -> usize {
         self.scroll_top
     }
@@ -105,8 +111,9 @@ impl View {
         self.scroll_left
     }
 
-    /// Sets the first visible line/column directly — a host's own
-    /// scrollbar drag or mouse wheel, outside any keymap's own grammar.
+    /// Sets the first visible display row ([`Self::scroll_top`]) and
+    /// column directly — a host's own scrollbar drag or mouse wheel,
+    /// outside any keymap's own grammar.
     pub fn set_scroll(&mut self, top: usize, left: usize) {
         self.scroll_top = top;
         self.scroll_left = left;
