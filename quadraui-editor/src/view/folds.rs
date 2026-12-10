@@ -1,0 +1,421 @@
+//! Fold regions on a [`View`]: manual (`zf`/`zc`/`zo`/`za`-style) and
+//! indent-derived, ported from vimcode's `core/view.rs` `View` fold fields
+//! and `core/engine/motions.rs`'s `detect_fold_range`.
+//!
+//! A fold hides a run of lines under one header line. `View::folds`
+//! holds the *closed* regions (what's actually hidden right now);
+//! `View::fold_defs` holds every region ever defined, open or closed, so
+//! reopening one (`zo`) and later reclosing it (`zc`) recloses the exact
+//! same span instead of forcing a fresh detection. Ephemeral like
+//! vimcode's: neither list is part of a document's own state, so it isn't
+//! persisted or shared across [`View`]s on the same document.
+
+use crate::document::Document;
+
+use super::View;
+
+/// A closed fold region. Lines `start+1 ..= end` are hidden; `start` is
+/// the visible header line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldRegion {
+    /// Fold header line (always visible).
+    pub start: usize,
+    /// Last hidden line (inclusive). Always `> start`.
+    pub end: usize,
+}
+
+impl View {
+    /// Returns `true` if `line` is hidden inside a fold body (not the
+    /// header).
+    pub fn is_line_hidden(&self, line: usize) -> bool {
+        self.folds.iter().any(|f| line > f.start && line <= f.end)
+    }
+
+    /// The closed fold whose header is `line`, if any.
+    pub fn fold_at(&self, line: usize) -> Option<&FoldRegion> {
+        self.folds.iter().find(|f| f.start == line)
+    }
+
+    /// Records `start..=end` in the fold hierarchy without changing
+    /// whether anything is currently closed. A no-op if the exact region
+    /// is already defined; overlapping/nested regions are otherwise
+    /// allowed (folds nest).
+    pub fn define_fold(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        if self
+            .fold_defs
+            .iter()
+            .any(|f| f.start == start && f.end == end)
+        {
+            return;
+        }
+        let pos = self.fold_defs.partition_point(|f| f.start < start);
+        self.fold_defs.insert(pos, FoldRegion { start, end });
+    }
+
+    /// The innermost defined fold (open or closed) containing `line` —
+    /// the region `zc`/`za` would close when the cursor sits anywhere
+    /// inside it. `None` if no fold is defined there at all.
+    pub fn enclosing_fold_def(&self, line: usize) -> Option<&FoldRegion> {
+        self.fold_defs
+            .iter()
+            .filter(|f| f.start <= line && line <= f.end)
+            .min_by_key(|f| f.end - f.start)
+    }
+
+    /// The outermost *closed* fold containing `line`, if any — mirrors
+    /// Vim's `foldclosed()` (which reports the outermost, not a nested
+    /// one). A linewise command that touches a closed fold's header
+    /// extends its range to the whole fold this way.
+    pub fn enclosing_closed_fold(&self, line: usize) -> Option<&FoldRegion> {
+        self.folds
+            .iter()
+            .filter(|f| f.start <= line && line <= f.end)
+            .max_by_key(|f| f.end - f.start)
+    }
+
+    /// Closes a fold spanning `start..=end`, keeping `Self::folds`
+    /// sorted by `start`. Also records the region in
+    /// `Self::fold_defs` so a later `zo` then `zc` recloses exactly
+    /// this region.
+    ///
+    /// Deliberately does **not** drop an existing closed fold that's
+    /// fully contained in the new one: closing a *nested* fold's parent
+    /// must not silently reopen the child. [`Self::is_line_hidden`] only
+    /// needs *any* closed entry to match, and
+    /// [`Self::next_visible_line`]/[`Self::prev_visible_line`] take the
+    /// outermost (widest) match rather than the first one found, so
+    /// keeping both entries closed at once is safe — losing the inner
+    /// entry when the outer one closes is the bug class this guards
+    /// against (two folds can go out of sync about what's actually
+    /// hidden).
+    pub fn close_fold(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        self.define_fold(start, end);
+        if self.folds.iter().any(|f| f.start == start && f.end == end) {
+            return;
+        }
+        let pos = self.folds.partition_point(|f| f.start < start);
+        self.folds.insert(pos, FoldRegion { start, end });
+    }
+
+    /// Opens (removes) the fold whose header is `start`. The definition
+    /// is kept in `Self::fold_defs` — only its closed/open display
+    /// state changes.
+    pub fn open_fold(&mut self, start: usize) {
+        self.folds.retain(|f| f.start != start);
+    }
+
+    /// Removes all folds in this view. Definitions are kept; opening
+    /// every fold does not forget them.
+    pub fn open_all_folds(&mut self) {
+        self.folds.clear();
+    }
+
+    /// Toggles the fold whose header is `line`: opens it if closed,
+    /// closes it if open and defined, or — when nothing is defined there
+    /// yet — detects and closes an indent-derived range via
+    /// [`detect_indent_fold_range`]. Returns `true` if the view's fold
+    /// state changed.
+    pub fn toggle_fold(&mut self, doc: &Document, line: usize) -> bool {
+        if self.fold_at(line).is_some() {
+            self.open_fold(line);
+            return true;
+        }
+        if let Some(def) = self.enclosing_fold_def(line).copied() {
+            self.close_fold(def.start, def.end);
+            return true;
+        }
+        if let Some((start, end)) = detect_indent_fold_range(doc, line) {
+            self.close_fold(start, end);
+            return true;
+        }
+        false
+    }
+
+    /// Removes the fold whose header is `start`, permanently (both its
+    /// closed state and its definition). Returns `true` if found.
+    pub fn delete_fold_at(&mut self, start: usize) -> bool {
+        let len = self.folds.len();
+        self.folds.retain(|f| f.start != start);
+        let def_len = self.fold_defs.len();
+        self.fold_defs.retain(|f| f.start != start);
+        len != self.folds.len() || def_len != self.fold_defs.len()
+    }
+
+    /// Removes every fold whose header falls within `start..=end`,
+    /// permanently (both closed state and definition).
+    pub fn delete_folds_in_range(&mut self, start: usize, end: usize) {
+        self.folds.retain(|f| !(f.start >= start && f.start <= end));
+        self.fold_defs
+            .retain(|f| !(f.start >= start && f.start <= end));
+    }
+
+    /// Opens (removes) every fold whose header falls within
+    /// `start..=end`, keeping their definitions.
+    pub fn open_folds_in_range(&mut self, start: usize, end: usize) {
+        self.folds.retain(|f| !(f.start >= start && f.start <= end));
+    }
+
+    /// Advances `count` visible lines forward from `from`, skipping fold
+    /// bodies — the piece a `j`/`Down` motion needs to land on the next
+    /// line a host actually shows, not one hidden inside a closed fold.
+    /// Clamped to `max_line`.
+    pub fn next_visible_line(&self, from: usize, count: usize, max_line: usize) -> usize {
+        let mut line = from;
+        let mut remaining = count;
+        while remaining > 0 && line < max_line {
+            line += 1;
+            // Several closed folds can contain the same line when
+            // they're nested — take the outermost (largest `end`), or a
+            // nested fold's own end would land back inside its
+            // still-closed parent.
+            if let Some(end) = self
+                .folds
+                .iter()
+                .filter(|f| line > f.start && line <= f.end)
+                .map(|f| f.end)
+                .max()
+            {
+                line = end + 1;
+            }
+            if line > max_line {
+                return max_line;
+            }
+            remaining -= 1;
+        }
+        line.min(max_line)
+    }
+
+    /// Goes back `count` visible lines from `from`, skipping fold bodies.
+    pub fn prev_visible_line(&self, from: usize, count: usize) -> usize {
+        let mut line = from;
+        let mut remaining = count;
+        while remaining > 0 && line > 0 {
+            line -= 1;
+            // Outermost (smallest `start`) match, see `next_visible_line`.
+            if let Some(start) = self
+                .folds
+                .iter()
+                .filter(|f| line > f.start && line <= f.end)
+                .map(|f| f.start)
+                .min()
+            {
+                line = start;
+            }
+            remaining -= 1;
+        }
+        line
+    }
+}
+
+/// A line's indentation, counting a tab as 4 columns — the same measure
+/// [`detect_indent_fold_range`] compares consecutive lines by.
+fn line_indent(doc: &Document, line: usize) -> usize {
+    const TAB_WIDTH: usize = 4;
+    let Some(text) = doc.line(line) else {
+        return 0;
+    };
+    let mut indent = 0usize;
+    for ch in text.chars() {
+        match ch {
+            ' ' => indent += 1,
+            '\t' => indent += TAB_WIDTH,
+            _ => break,
+        }
+    }
+    indent
+}
+
+/// Detects a syntax/indent-derived fold range starting at `start_line`:
+/// `Some((start, end))` once at least one following line is indented
+/// strictly deeper than `start_line` (blank lines are absorbed into the
+/// body rather than ending it early). `None` when nothing after
+/// `start_line` is more indented — the gutter's fold control and `za`'s
+/// fallback (no fold explicitly defined there yet) both use this to find
+/// what a bare "fold the block under the cursor" should mean.
+pub fn detect_indent_fold_range(doc: &Document, start_line: usize) -> Option<(usize, usize)> {
+    let total = doc.line_count();
+    if start_line + 1 >= total {
+        return None;
+    }
+    let base_indent = line_indent(doc, start_line);
+    let mut end = start_line;
+    for idx in (start_line + 1)..total {
+        let text = doc.line(idx).unwrap_or_default();
+        if text.trim().is_empty() {
+            end = idx;
+            continue;
+        }
+        if line_indent(doc, idx) > base_indent {
+            end = idx;
+        } else {
+            break;
+        }
+    }
+    if end > start_line {
+        Some((start_line, end))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::UndoKind;
+    use crate::keymap::{VsCodeHostContext, VsCodeKeymap};
+    use crate::view::DocumentId;
+
+    fn view() -> View {
+        View::new(
+            DocumentId(0),
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        )
+    }
+
+    #[test]
+    fn is_line_hidden_covers_only_the_body() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        assert!(!v.is_line_hidden(2));
+        assert!(v.is_line_hidden(3));
+        assert!(v.is_line_hidden(4));
+        assert!(v.is_line_hidden(5));
+        assert!(!v.is_line_hidden(1));
+        assert!(!v.is_line_hidden(6));
+    }
+
+    #[test]
+    fn fold_at_only_matches_the_header() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        assert!(v.fold_at(2).is_some());
+        assert!(v.fold_at(3).is_none());
+        assert!(v.fold_at(1).is_none());
+    }
+
+    #[test]
+    fn open_fold_keeps_the_definition_for_a_later_reclose() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        v.open_fold(2);
+        assert!(v.fold_at(2).is_none());
+        assert!(!v.is_line_hidden(3));
+
+        v.close_fold(2, 5);
+        assert_eq!(v.fold_at(2), Some(&FoldRegion { start: 2, end: 5 }));
+    }
+
+    #[test]
+    fn open_all_folds_clears_every_closed_region() {
+        let mut v = view();
+        v.close_fold(0, 3);
+        v.close_fold(5, 8);
+        v.open_all_folds();
+        assert!(v.folds.is_empty());
+    }
+
+    #[test]
+    fn close_fold_keeps_folds_sorted_by_start() {
+        let mut v = view();
+        v.close_fold(5, 8);
+        v.close_fold(1, 3);
+        assert_eq!(v.folds[0].start, 1);
+        assert_eq!(v.folds[1].start, 5);
+    }
+
+    #[test]
+    fn delete_fold_at_removes_state_and_definition() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        v.close_fold(8, 12);
+        assert!(v.delete_fold_at(2));
+        assert_eq!(v.folds.len(), 1);
+        assert_eq!(v.folds[0].start, 8);
+        assert!(!v.delete_fold_at(99));
+    }
+
+    #[test]
+    fn delete_folds_in_range_sweeps_every_header_in_the_span() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        v.close_fold(8, 12);
+        v.close_fold(15, 20);
+        v.delete_folds_in_range(2, 12);
+        assert_eq!(v.folds.len(), 1);
+        assert_eq!(v.folds[0].start, 15);
+    }
+
+    #[test]
+    fn open_folds_in_range_keeps_the_definitions() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        v.close_fold(3, 4);
+        v.close_fold(10, 15);
+        v.open_folds_in_range(2, 5);
+        assert_eq!(v.folds.len(), 1);
+        assert_eq!(v.folds[0].start, 10);
+        // Still defined, so reclosing finds the exact same span.
+        assert!(v.enclosing_fold_def(2).is_some());
+    }
+
+    #[test]
+    fn next_and_prev_visible_line_skip_a_closed_folds_body() {
+        let mut v = view();
+        v.close_fold(2, 5);
+        assert_eq!(v.next_visible_line(1, 1, 10), 2);
+        assert_eq!(v.next_visible_line(2, 1, 10), 6);
+        assert_eq!(v.prev_visible_line(6, 1), 2);
+    }
+
+    /// Reopening an outer fold must not silently reopen a still-closed
+    /// nested fold inside it — the gutter marker and `foldclosed()`-style
+    /// query [`View::enclosing_closed_fold`] must keep agreeing about
+    /// what's hidden even when two closed regions overlap. Regression
+    /// guard for the vimcode fold reopen bug class this module's
+    /// `close_fold` doc comment describes.
+    #[test]
+    fn reopening_an_outer_fold_does_not_reopen_a_still_closed_nested_fold() {
+        let mut v = view();
+        v.close_fold(3, 8); // inner, closed first
+        v.close_fold(0, 10); // outer, wraps the inner one
+
+        v.open_fold(0); // reopen only the outer header's own fold
+
+        // The inner fold is still closed: its body stays hidden and its
+        // header still reports as a fold header.
+        assert!(v.fold_at(0).is_none());
+        assert!(v.fold_at(3).is_some());
+        assert!(v.is_line_hidden(5));
+        assert_eq!(
+            v.enclosing_closed_fold(5),
+            Some(&FoldRegion { start: 3, end: 8 })
+        );
+    }
+
+    #[test]
+    fn toggle_fold_detects_an_indent_derived_range_when_nothing_is_defined() {
+        let doc = Document::from_text(
+            "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter",
+            UndoKind::Linear,
+        );
+        let mut v = view();
+        assert!(v.toggle_fold(&doc, 0));
+        assert_eq!(v.fold_at(0), Some(&FoldRegion { start: 0, end: 2 }));
+
+        assert!(v.toggle_fold(&doc, 0));
+        assert!(v.fold_at(0).is_none());
+    }
+
+    #[test]
+    fn detect_indent_fold_range_absorbs_blank_lines_into_the_body() {
+        let doc = Document::from_text("if x {\n    a\n\n    b\n}\nafter", UndoKind::Linear);
+        assert_eq!(detect_indent_fold_range(&doc, 0), Some((0, 3)));
+        assert_eq!(detect_indent_fold_range(&doc, 4), None);
+    }
+}

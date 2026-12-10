@@ -7,10 +7,18 @@
 //! Modelled on vimcode's `Window { buffer_id, view }` (`src/core/window.rs`,
 //! `src/core/view.rs`): a window there is a `View` here, and
 //! `Window::buffer_id` is [`View::document`].
+//!
+//! [`folds`] and [`wrap`] carry vimcode's fold-region and soft-wrap
+//! bookkeeping onto `View` — per-viewport display state, same as scroll
+//! position, that several views on one document don't have to share.
 
 mod editor;
+pub mod folds;
+pub mod wrap;
 
 pub use editor::Editor;
+pub use folds::FoldRegion;
+pub use wrap::VisualRow;
 
 use quadraui_text::Selections;
 
@@ -45,6 +53,18 @@ pub struct View {
     /// default handling — a host reads it without knowing which keymap
     /// produced it. Empty until the keymap reports a mode at least once.
     pub(crate) mode_label: String,
+    /// Closed fold regions, sorted by `start` — see the [`folds`] module.
+    pub(crate) folds: Vec<FoldRegion>,
+    /// Every fold region ever defined for this view, open or closed — see
+    /// [`Self::close_fold`].
+    pub(crate) fold_defs: Vec<FoldRegion>,
+    /// `'wrap'`/`editor.wordWrap`: soft-wrap lines longer than
+    /// [`Self::viewport_cols`] instead of scrolling horizontally.
+    pub(crate) wrap: bool,
+    /// `'linebreak'`: when [`Self::wrap`] is also on, prefer breaking a
+    /// soft-wrapped line at a word boundary at or before the wrap column
+    /// over splitting mid-word. No-op when `wrap` is off.
+    pub(crate) linebreak: bool,
 }
 
 impl View {
@@ -58,6 +78,10 @@ impl View {
             viewport_cols: 80,
             keymap,
             mode_label: String::new(),
+            folds: Vec::new(),
+            fold_defs: Vec::new(),
+            wrap: false,
+            linebreak: false,
         }
     }
 
