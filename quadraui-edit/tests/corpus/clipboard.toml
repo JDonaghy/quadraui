@@ -1,0 +1,275 @@
+# VS Code-behaviour corpus: clipboard copy/cut/paste and word delete.
+# Hand-written against VS Code's own default keybindings; see
+# tests/corpus/README.md for the fixture shape and provenance.
+
+[[case]]
+label = "clipboard:ctrl+c with no selection copies the whole line linewise"
+lines = ["foo", "bar", "baz"]
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+keys = "<C-c>"
+
+[case.expect]
+lines = ["foo", "bar", "baz"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+effects = [{ kind = "clipboard_set", text = "bar\n", linewise = true }]
+
+[[case]]
+label = "clipboard:ctrl+c with a selection copies just that text charwise"
+lines = ["foobar"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 6 } }]
+keys = "<C-c>"
+
+[case.expect]
+lines = ["foobar"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 6 } }]
+effects = [{ kind = "clipboard_set", text = "bar", linewise = false }]
+
+[[case]]
+label = "clipboard:ctrl+x with no selection cuts the whole line and its newline"
+lines = ["foo", "bar", "baz"]
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+keys = "<C-x>"
+
+[case.expect]
+lines = ["foo", "baz"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+effects = [{ kind = "clipboard_set", text = "bar\n", linewise = true }]
+
+[[case]]
+label = "clipboard:ctrl+x on the last line only empties it"
+lines = ["foo", "bar"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<C-x>"
+
+[case.expect]
+lines = ["foo", ""]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+effects = [{ kind = "clipboard_set", text = "bar\n", linewise = true }]
+
+[[case]]
+label = "clipboard:ctrl+x with a selection cuts just that text"
+lines = ["foobar"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 6 } }]
+keys = "<C-x>"
+
+[case.expect]
+lines = ["foo"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+effects = [{ kind = "clipboard_set", text = "bar", linewise = false }]
+
+[[case]]
+label = "clipboard:ctrl+x cuts every selection bottom-up so earlier ones stay valid"
+lines = ["one", "two", "three"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
+]
+keys = "<C-x>"
+
+[case.expect]
+lines = ["two", ""]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+]
+effects = [{ kind = "clipboard_set", text = "one\nthree\n", linewise = true }]
+
+[[case]]
+label = "clipboard:ctrl+v requests the clipboard without touching the buffer"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-v>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+effects = [{ kind = "clipboard_get" }]
+
+[[case]]
+label = "clipboard:paste linewise inserts above the cursor's line"
+lines = ["foo", "bar"]
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+keys = ""
+paste = { text = "baz\n", linewise = true }
+
+[case.expect]
+lines = ["foo", "baz", "bar"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "clipboard:paste charwise inserts inline and advances the cursor"
+lines = ["foar"]
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+keys = ""
+paste = { text = "ob", linewise = false }
+
+[case.expect]
+lines = ["foobar"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "clipboard:paste charwise with an embedded newline lands the cursor on the new line"
+lines = ["ad"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = ""
+paste = { text = "b\nc", linewise = false }
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+
+[[case]]
+label = "clipboard:paste replaces a non-empty selection"
+lines = ["foobar"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 6 } }]
+keys = ""
+paste = { text = "baz", linewise = false }
+
+[case.expect]
+lines = ["foobaz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 6 }, head = { line = 0, col = 6 } }]
+
+[[case]]
+label = "clipboard:ctrl+delete deletes the word ahead of the cursor"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Delete>"
+
+[case.expect]
+lines = ["bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "clipboard:ctrl+backspace deletes the word behind the cursor"
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<C-BS>"
+
+[case.expect]
+lines = ["foo bar."]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+
+[[case]]
+label = "clipboard:ctrl+delete replaces a non-empty selection instead of a word"
+lines = ["foobar"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 4 } }]
+keys = "<C-Delete>"
+
+[case.expect]
+lines = ["far"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "clipboard:ctrl+delete word crosses a blank line like ctrl+right does"
+lines = ["foo", "", "bar"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Delete>"
+
+[case.expect]
+lines = ["bar"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "clipboard:ctrl+backspace deletes the word behind every cursor"
+lines = ["foo", "bar", "baz"]
+selections = [
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+  { anchor = { line = 2, col = 3 }, head = { line = 2, col = 3 } },
+]
+keys = "<C-BS>"
+
+[case.expect]
+lines = ["bar", ""]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+]
+
+[[case]]
+label = "clipboard:ctrl+x with two cursors on one line removes that line only once"
+lines = ["a", "b", "c"]
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+]
+keys = "<C-x>"
+
+[case.expect]
+lines = ["b", "c"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+]
+effects = [{ kind = "clipboard_set", text = "a\n", linewise = true }]
+
+[[case]]
+label = "clipboard:ctrl+c with two cursors on one line copies that line once"
+lines = ["a", "b", "c"]
+selections = [
+  { anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } },
+  { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+]
+keys = "<C-c>"
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "insert"
+selections = [
+  { anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } },
+  { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+]
+effects = [{ kind = "clipboard_set", text = "c\na\n", linewise = true }]
+
+[[case]]
+label = "clipboard:ctrl+x with a cursor inside a selection's line cuts the line once"
+lines = ["foo bar", "baz"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 7 } },
+]
+keys = "<C-x>"
+
+[case.expect]
+lines = ["baz"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+]
+effects = [{ kind = "clipboard_set", text = "foo bar\n", linewise = false }]
+
+[[case]]
+label = "clipboard:ctrl+backspace with two cursors in one word deletes it only once"
+lines = ["foo bar"]
+selections = [
+  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+  { anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } },
+]
+keys = "<C-BS>"
+
+[case.expect]
+lines = ["foo "]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]

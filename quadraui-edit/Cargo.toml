@@ -12,3 +12,10 @@ publish = false
 
 [dependencies]
 quadraui-text = { path = "../quadraui-text" }
+
+[dev-dependencies]
+# The VS Code fixture-corpus runner (`tests/vscode_corpus.rs`) deserialises
+# the `tests/corpus/*.toml` fixtures; nothing else in this crate needs
+# either crate.
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
