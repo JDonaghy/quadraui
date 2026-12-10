@@ -883,7 +883,11 @@ class App:
         leaf the pointer is currently over (`drag_over`) or released onto
         (`dropped`). `on_drag_started(detail)` is looked up on `source`;
         `on_drag_over`/`on_dropped` on `target`, both with `(source,
-        source_detail)` -- the dragged leaf's own id and `HitDetail`."""
+        source_detail, target_detail)` -- the dragged leaf's own id and
+        `HitDetail`, plus where on `target` itself the gesture landed (e.g.
+        reordering a `List`'s own backing collection from `source_detail`'s
+        row index to `target_detail`'s -- see `DragGestureWireEvent::Dropped`'s
+        own doc)."""
         kind = event.get("kind")
         if kind == "drag_started":
             callback = self._registry.get(event["source"], {}).get("on_drag_started")
@@ -896,7 +900,7 @@ class App:
             callback = self._registry.get(event["target"], {}).get(callback_name)
             if callback is None:
                 return False
-            self._invoke_callback(callback, event["source"], event["source_detail"])
+            self._invoke_callback(callback, event["source"], event["source_detail"], event["target_detail"])
             return True
         return False
 
@@ -981,6 +985,10 @@ class App:
         if "MessageDialogResolved" in event:
             return self._dispatch_message_dialog_resolved(event)
 
+        # `DragGestureWireEvent` is the only event reaching this method
+        # tagged by a flat top-level `"kind"` rather than wrapped under its
+        # own container key -- a new event shape that also uses `"kind"`
+        # as a top-level key would collide with this check.
         if "kind" in event and event["kind"] in ("drag_started", "drag_over", "dropped"):
             return self._dispatch_drag_gesture(event)
 

@@ -990,8 +990,8 @@ def Table(
     draggable: Optional[bool] = None,
     drop_target: Optional[bool] = None,
     on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1028,10 +1028,14 @@ def Table(
     independent of the row-level click/selection semantics above, which
     still fire for the same press. `on_drag_started(detail)` fires once a
     drag starts, with this table's own `HitDetail` dict; `on_drag_over(source,
-    detail)` fires each time the pointer enters it while a drag from
-    elsewhere is armed, and `on_dropped(source, detail)` once, on release
-    over it -- both carrying the dragged leaf's own id and `HitDetail`
-    dict."""
+    source_detail, target_detail)` fires each time the pointer enters it
+    while a drag from elsewhere is armed, and `on_dropped(source,
+    source_detail, target_detail)` once, on release over it -- `source` is
+    the dragged leaf's own id, `source_detail` its `HitDetail`, and
+    `target_detail` this table's own `HitDetail` for wherever on itself the
+    pointer landed (e.g. which row to drop onto). Not yet forwarded by the
+    Rust binding, so none of these three callbacks fires from a real
+    gesture yet."""
 
     sort_wire = _sort_wire(sort)
 
@@ -1109,8 +1113,8 @@ def TreeTable(
     draggable: Optional[bool] = None,
     drop_target: Optional[bool] = None,
     on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1449,8 +1453,8 @@ def List(
     draggable: Optional[bool] = None,
     drop_target: Optional[bool] = None,
     on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1518,8 +1522,8 @@ def IconGrid(
     draggable: Optional[bool] = None,
     drop_target: Optional[bool] = None,
     on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,

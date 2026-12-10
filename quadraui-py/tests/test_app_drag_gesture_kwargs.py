@@ -71,8 +71,8 @@ def test_draggable_and_drop_target_reach_the_wire_dict_as_sibling_keys(factory):
 def test_drag_callbacks_register_under_the_nodes_own_id(factory):
     node = factory(
         on_drag_started=lambda detail: None,
-        on_drag_over=lambda source, detail: None,
-        on_dropped=lambda source, detail: None,
+        on_drag_over=lambda source, source_detail, target_detail: None,
+        on_dropped=lambda source, source_detail, target_detail: None,
     )
     assert set(node.callbacks) == {"on_drag_started", "on_drag_over", "on_dropped"}
 
@@ -106,8 +106,12 @@ def _ui_with_source_and_target(**extra_source_kwargs):
                 [],
                 id="tgt",
                 drop_target=True,
-                on_drag_over=lambda source, detail: over.append((source, detail)),
-                on_dropped=lambda source, detail: dropped.append((source, detail)),
+                on_drag_over=lambda source, source_detail, target_detail: over.append(
+                    (source, source_detail, target_detail)
+                ),
+                on_dropped=lambda source, source_detail, target_detail: dropped.append(
+                    (source, source_detail, target_detail)
+                ),
             ),
         )
 
@@ -126,19 +130,35 @@ def test_drag_started_fires_on_the_source_nodes_own_callback():
 
 def test_drag_over_and_dropped_fire_on_the_target_nodes_own_callback_with_the_source():
     app, _started, over, dropped = _ui_with_source_and_target()
-    detail = {"WidgetBody": None}
+    # Deliberately different from each other, so a test that only checks
+    # `source_detail` came through can't pass by accident on `target_detail`'s
+    # value (or vice versa).
+    source_detail = {"WidgetBody": None}
+    target_detail = {"ListRow": {"index": 3}}
 
     claimed = app._dispatch(
-        {"kind": "drag_over", "source": "src", "source_detail": detail, "target": "tgt", "target_detail": detail}
+        {
+            "kind": "drag_over",
+            "source": "src",
+            "source_detail": source_detail,
+            "target": "tgt",
+            "target_detail": target_detail,
+        }
     )
     assert claimed is True
-    assert over == [("src", detail)]
+    assert over == [("src", source_detail, target_detail)]
 
     claimed = app._dispatch(
-        {"kind": "dropped", "source": "src", "source_detail": detail, "target": "tgt", "target_detail": detail}
+        {
+            "kind": "dropped",
+            "source": "src",
+            "source_detail": source_detail,
+            "target": "tgt",
+            "target_detail": target_detail,
+        }
     )
     assert claimed is True
-    assert dropped == [("src", detail)]
+    assert dropped == [("src", source_detail, target_detail)]
 
 
 def test_an_unregistered_drag_gesture_event_is_unclaimed():
