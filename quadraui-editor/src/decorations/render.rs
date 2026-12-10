@@ -104,9 +104,12 @@ pub fn spell_errors_for_line(
 }
 
 /// The gutter sign anchored to buffer line `line_idx`, if any. A gutter
-/// sign is a whole-line decoration — its range's `start.line` is the only
-/// part that matters here, by convention a zero-width range at
-/// `(line_idx, 0)`.
+/// sign is a whole-line decoration, by convention the *full-line* range
+/// `(line_idx, 0)..(line_idx + 1, 0)` — not a zero-width point. Only the
+/// range's `start.line` matters for this lookup, but the range must be
+/// non-empty and span the whole line so [`super::RangeLayer::notify_edit`]
+/// drops the entry (rather than relocating it to whatever line slides
+/// into `line_idx`'s place) when the line it names is deleted.
 pub fn gutter_sign_for_line(decorations: &Decorations, line_idx: usize) -> Option<GitLineStatus> {
     decorations
         .gutter_signs
@@ -116,7 +119,7 @@ pub fn gutter_sign_for_line(decorations: &Decorations, line_idx: usize) -> Optio
 }
 
 /// The blame annotation anchored to buffer line `line_idx`, if any — same
-/// whole-line convention as [`gutter_sign_for_line`].
+/// full-line convention as [`gutter_sign_for_line`].
 pub fn blame_for_line(decorations: &Decorations, line_idx: usize) -> Option<String> {
     decorations
         .blame
@@ -125,10 +128,14 @@ pub fn blame_for_line(decorations: &Decorations, line_idx: usize) -> Option<Stri
         .map(|(_, _, text)| text.clone())
 }
 
-/// The ghost/inline text anchored to buffer line `line_idx`, if any —
-/// same whole-line convention as [`gutter_sign_for_line`]. A host that
-/// anchors ghost text to a column within the line (an AI completion
-/// starting right after the cursor, say) still gets it back here; this
+/// The ghost/inline text anchored to buffer line `line_idx`, if any.
+/// Unlike [`gutter_sign_for_line`] and [`blame_for_line`], ghost text is
+/// anchored to a *point* (by convention `Range::at(pos)`, zero-width), not
+/// a full-line range: it marks an insertion point (right after the
+/// cursor, say), not a span of existing text, so it is meant to survive a
+/// delete around it rather than being dropped — see
+/// [`super::RangeLayer::notify_edit`]'s module doc. A host that anchors
+/// ghost text to a column within the line still gets it back here; this
 /// crate doesn't need the column to know *which* line to paint it on,
 /// and `EditorLine::ghost_suffix` itself carries no column either —
 /// the rasteriser always paints it starting right after the cursor.
@@ -307,18 +314,25 @@ mod tests {
         assert_eq!(line.indent_guides, vec![4]);
     }
 
+    /// A gutter sign or blame line's convention: the full-line range
+    /// `(line_idx, 0)..(line_idx + 1, 0)`, not a zero-width point — see
+    /// [`gutter_sign_for_line`]'s doc for why.
+    fn whole_line(line_idx: usize) -> Range {
+        range((line_idx, 0), (line_idx + 1, 0))
+    }
+
     #[test]
     fn apply_line_fills_gutter_sign_blame_and_ghost_text() {
         let mut decorations = Decorations::new();
         decorations.gutter_signs.insert(
-            Range::at(pos(2, 0)),
+            whole_line(2),
             GutterSign {
                 status: GitLineStatus::Modified,
             },
         );
         decorations
             .blame
-            .insert(Range::at(pos(2, 0)), "jdoe, 2 days ago".to_string());
+            .insert(whole_line(2), "jdoe, 2 days ago".to_string());
         decorations
             .ghost_text
             .insert(Range::at(pos(2, 5)), " fn body".to_string());
@@ -335,6 +349,51 @@ mod tests {
             }]
         );
         assert_eq!(line.ghost_suffix, Some(" fn body".to_string()));
+    }
+
+    #[test]
+    fn gutter_sign_and_blame_are_dropped_not_relocated_when_their_line_is_deleted() {
+        let mut decorations = Decorations::new();
+        decorations.gutter_signs.insert(
+            whole_line(3),
+            GutterSign {
+                status: GitLineStatus::Modified,
+            },
+        );
+        decorations
+            .blame
+            .insert(whole_line(3), "jdoe, 2 days ago".to_string());
+
+        // Deleting exactly line 3 (`Edit::delete((3,0)..(4,0))`) must drop
+        // both entries outright, not shift them onto what was line 4.
+        decorations.notify_edit(&quadraui_text::Edit::delete(whole_line(3)));
+
+        assert_eq!(gutter_sign_for_line(&decorations, 3), None);
+        assert_eq!(blame_for_line(&decorations, 3), None);
+        assert!(decorations.gutter_signs.is_empty());
+        assert!(decorations.blame.is_empty());
+    }
+
+    #[test]
+    fn gutter_sign_and_blame_are_dropped_when_deleted_by_a_wider_multiline_edit() {
+        let mut decorations = Decorations::new();
+        decorations.gutter_signs.insert(
+            whole_line(3),
+            GutterSign {
+                status: GitLineStatus::Modified,
+            },
+        );
+        decorations
+            .blame
+            .insert(whole_line(3), "jdoe, 2 days ago".to_string());
+
+        // Deleting lines 2-3 together (`(2,0)..(4,0)`) must still drop the
+        // line-3 entries rather than collapsing them onto line 2.
+        decorations.notify_edit(&quadraui_text::Edit::delete(range((2, 0), (4, 0))));
+
+        assert_eq!(gutter_sign_for_line(&decorations, 2), None);
+        assert!(decorations.gutter_signs.is_empty());
+        assert!(decorations.blame.is_empty());
     }
 
     #[test]
