@@ -9,11 +9,15 @@
 //!
 //! A session's typed keys are recorded (see [`InsertState`]) for two
 //! things: the count given to its entry key (`3ix<Esc>` inserts `x` three
-//! times) and `.` ([`repeat_last_change`]), which replays the same keys at
-//! the cursor's new position. Both are cancelled by an arrow key during
-//! the session — Vim can't safely re-expand a session whose cursor moved
-//! around inside it — which also ends the session's undo group early
-//! ([`Effect::UndoGroupEnd`]) instead of at `<Esc>`.
+//! times) and `.` ([`repeat_last_change`]), which replays the same keys,
+//! re-running the session's own [`EntryKind`] rather than always
+//! behaving like `i` — `o`/`O` open a fresh autoindented line before each
+//! repeat, `a`/`A` reposition relative to the new cursor. The count/`.`
+//! repeat is cancelled by an arrow key during the session — Vim can't
+//! safely re-expand a session whose cursor moved around inside it —
+//! which also closes the session's undo group early
+//! ([`Effect::UndoGroupEnd`]) and opens a fresh one, so edits typed after
+//! the arrow still end up inside a group `<Esc>` can close.
 
 use std::collections::HashMap;
 
@@ -45,12 +49,28 @@ pub(crate) enum EntryKind {
     UpperO,
 }
 
+/// How a session was entered — what a counted or `.`-repeated session
+/// re-runs instead of always behaving like `i` ([`EntryKind`] for
+/// Insert's own commands; Replace (`R`) has no `EntryKind` of its own, so
+/// this carries that case too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionEntry {
+    Insert(EntryKind),
+    Replace,
+}
+
+impl SessionEntry {
+    fn is_replace(self) -> bool {
+        matches!(self, SessionEntry::Replace)
+    }
+}
+
 /// One Insert/Replace session's transient state: multi-key input waiting
 /// for its next key, the keys typed so far, and whether an arrow key broke
 /// the count/`.`-repeat.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InsertState {
-    is_replace: bool,
+    entry: SessionEntry,
     count: usize,
     recorded: Vec<(Key, Modifiers)>,
     broken: bool,
@@ -110,9 +130,9 @@ enum Pending {
 }
 
 impl InsertState {
-    fn new(is_replace: bool, count: usize, session_start: Pos) -> Self {
+    fn new(entry: SessionEntry, count: usize, session_start: Pos) -> Self {
         Self {
-            is_replace,
+            entry,
             count,
             recorded: Vec::new(),
             broken: false,
@@ -127,14 +147,29 @@ impl InsertState {
     }
 }
 
-/// The session replayed by `.` — what [`repeat_last_change`] needs: which
-/// mode it was, how many times it repeats, and the keys typed in it
+/// The session replayed by `.` — what [`repeat_last_change`] needs: how
+/// it was entered, how many times it repeats, and the keys typed in it
 /// (everything after the entry key, up to but not including `<Esc>`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LastChange {
-    is_replace: bool,
+    entry: SessionEntry,
     count: usize,
     keys: Vec<(Key, Modifiers)>,
+}
+
+/// Where `kind` positions the cursor for `i`/`I`/`a`/`A`, relative to
+/// `pos` — `o`/`O` open a new line instead ([`insert_open_line`]), so
+/// they aren't covered here. Shared by a fresh entry key and `.`'s
+/// re-entry, so both apply the same rule (`:h .`: `.` re-enters with the
+/// original command, not always `i`).
+fn entry_target<B: TextBuffer>(buf: &B, kind: EntryKind, pos: Pos) -> Pos {
+    match kind {
+        EntryKind::I => pos,
+        EntryKind::UpperI => motion::first_non_blank(buf, pos.line),
+        EntryKind::A => Pos::new(pos.line, (pos.col + 1).min(buf.line_len(pos.line))),
+        EntryKind::UpperA => Pos::new(pos.line, buf.line_len(pos.line)),
+        EntryKind::O | EntryKind::UpperO => pos,
+    }
 }
 
 /// `i`/`I`/`a`/`A`/`o`/`O` with `count` (the Normal-mode count prefix,
@@ -147,23 +182,19 @@ pub(crate) fn enter_insert<B: TextBuffer>(
     count: usize,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
-    let target = match kind {
-        EntryKind::I => pos,
-        EntryKind::UpperI => motion::first_non_blank(buf, pos.line),
-        EntryKind::A => Pos::new(pos.line, (pos.col + 1).min(buf.line_len(pos.line))),
-        EntryKind::UpperA => Pos::new(pos.line, buf.line_len(pos.line)),
-        EntryKind::O | EntryKind::UpperO => pos,
-    };
     match kind {
         EntryKind::O => return open_line(engine, buf, ctx, pos.line, true, count),
         EntryKind::UpperO => return open_line(engine, buf, ctx, pos.line, false, count),
         _ => {}
     }
-    begin_session(engine, target, false, count)
+    let target = entry_target(buf, kind, pos);
+    begin_session(engine, target, SessionEntry::Insert(kind), count)
 }
 
 /// `gi`/`gI`: insert at an explicit `target` position (where `gi`/`gI`
-/// computed it already needs no buffer edit, unlike `o`/`O`).
+/// computed it already needs no buffer edit, unlike `o`/`O`). Recorded as
+/// a plain `i`-style entry for `.`'s purposes: `.` after `gi`/`gI`
+/// continues typing from the cursor, the same as `.` after `i`.
 pub(crate) fn enter_insert_at<B: TextBuffer>(
     engine: &mut VimEngine,
     _buf: &mut B,
@@ -171,7 +202,7 @@ pub(crate) fn enter_insert_at<B: TextBuffer>(
     target: Pos,
     count: usize,
 ) -> Vec<Effect> {
-    begin_session(engine, target, false, count)
+    begin_session(engine, target, SessionEntry::Insert(EntryKind::I), count)
 }
 
 /// `R` with `count`.
@@ -182,40 +213,42 @@ pub(crate) fn enter_replace<B: TextBuffer>(
     count: usize,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
-    begin_session(engine, pos, true, count)
+    begin_session(engine, pos, SessionEntry::Replace, count)
 }
 
 fn begin_session(
     engine: &mut VimEngine,
     target: Pos,
-    is_replace: bool,
+    entry: SessionEntry,
     count: usize,
 ) -> Vec<Effect> {
     engine.set_primary_cursor(target);
     engine.curswant = None;
-    engine.mode = if is_replace {
+    engine.mode = if entry.is_replace() {
         Mode::Replace
     } else {
         Mode::Insert
     };
-    engine.insert = Some(InsertState::new(is_replace, count.max(1), target));
+    engine.insert = Some(InsertState::new(entry, count.max(1), target));
     vec![
         Effect::UndoGroupBegin,
         Effect::ModeChanged(engine.mode.to_string()),
     ]
 }
 
-/// `o`/`O`: opens a new, empty line below/above `line` and starts a
-/// session on it, auto-indented from `line`'s current text
-/// ([`HostContext::autoindent`]).
-fn open_line<B: TextBuffer>(
+/// The shared edit behind `o`/`O`: inserts a new, empty line below/above
+/// `line`, auto-indented from its current text
+/// ([`HostContext::autoindent`]), and moves the cursor onto it. Returns
+/// the new line's number and its indent text, or `None` if the edit
+/// failed. Used both for a fresh `o`/`O` entry and for each later repeat
+/// of a counted or `.`-repeated one ([`repeat_open_line`], [`reenter`]).
+fn insert_open_line<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
     line: usize,
     below: bool,
-    count: usize,
-) -> Vec<Effect> {
+) -> Option<(usize, String)> {
     let indent = ctx
         .autoindent
         .map(|f| f(&buf.line(line).unwrap_or_default()))
@@ -233,17 +266,122 @@ fn open_line<B: TextBuffer>(
         (Pos::new(line, 0), text)
     };
     if buf.apply(Edit::insert(insert_at, text)).is_err() {
-        return Vec::new();
+        return None;
     }
     let new_line = if below { line + 1 } else { line };
+    engine.set_primary_cursor(Pos::new(new_line, indent.chars().count()));
+    Some((new_line, indent))
+}
+
+/// `o`/`O`: opens a new, empty line below/above `line` and starts a
+/// session on it, auto-indented from `line`'s current text.
+fn open_line<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    line: usize,
+    below: bool,
+    count: usize,
+) -> Vec<Effect> {
+    let kind = if below {
+        EntryKind::O
+    } else {
+        EntryKind::UpperO
+    };
+    let Some((new_line, indent)) = insert_open_line(engine, buf, ctx, line, below) else {
+        return Vec::new();
+    };
     let target = Pos::new(new_line, indent.chars().count());
-    let effects = begin_session(engine, target, false, count);
+    let effects = begin_session(engine, target, SessionEntry::Insert(kind), count);
     if let Some(state) = engine.insert.as_mut() {
         if !indent.is_empty() {
             state.pending_autoindent = Some((new_line, indent));
         }
     }
     effects
+}
+
+/// Opens another autoindented line for the next repeat of a counted
+/// `o`/`O` session (`3ofoo<Esc>`), reusing [`insert_open_line`]'s edit —
+/// unlike [`open_line`], the session already exists, so this only updates
+/// its `pending_autoindent`.
+fn repeat_open_line<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    below: bool,
+) {
+    let line = engine.primary_pos().line;
+    let Some((new_line, indent)) = insert_open_line(engine, buf, ctx, line, below) else {
+        return;
+    };
+    if let Some(state) = engine.insert.as_mut() {
+        state.pending_autoindent = if indent.is_empty() {
+            None
+        } else {
+            Some((new_line, indent))
+        };
+    }
+}
+
+/// `.`'s re-entry: recomputes where the next pass starts from `pos`,
+/// performing `o`/`O`'s line-opening edit when that's the stored
+/// [`EntryKind`] — the same cursor logic a fresh entry key applies,
+/// rather than always behaving like `i` (`:h .`). Replace (`R`) always
+/// resumes exactly at the cursor, so it just returns `pos`.
+fn reenter<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    entry: SessionEntry,
+    pos: Pos,
+) -> (Pos, Option<(usize, String)>) {
+    let kind = match entry {
+        SessionEntry::Replace => return (pos, None),
+        SessionEntry::Insert(kind) => kind,
+    };
+    match kind {
+        EntryKind::O | EntryKind::UpperO => {
+            let below = kind == EntryKind::O;
+            match insert_open_line(engine, buf, ctx, pos.line, below) {
+                Some((new_line, indent)) => {
+                    let target = Pos::new(new_line, indent.chars().count());
+                    (target, Some((new_line, indent)))
+                }
+                None => (pos, None),
+            }
+        }
+        _ => (entry_target(buf, kind, pos), None),
+    }
+}
+
+/// Replays `keys` for `times - 1` more repeats beyond the one already
+/// applied (live, by the time `<Esc>` runs; or by [`reenter`], for `.`),
+/// reopening a new autoindented line before each one when `entry` is
+/// `o`/`O` — a plain `i`/`a`/`A` repeat instead just continues typing
+/// wherever the previous one left the cursor.
+fn replay_repeats<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    entry: SessionEntry,
+    times: usize,
+    keys: &[(Key, Modifiers)],
+) {
+    let is_replace = entry.is_replace();
+    let open_below = match entry {
+        SessionEntry::Insert(EntryKind::O) => Some(true),
+        SessionEntry::Insert(EntryKind::UpperO) => Some(false),
+        _ => None,
+    };
+    for _ in 1..times {
+        if let Some(below) = open_below {
+            repeat_open_line(engine, buf, ctx, below);
+        }
+        for (key, mods) in keys {
+            apply_typed_key(engine, buf, ctx, key.clone(), *mods, is_replace);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -262,6 +400,10 @@ pub(crate) fn handle_insert_key<B: TextBuffer>(
     }
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, key);
+    }
+    if is_ctrl_at(&key, mods) {
+        reinsert(engine, buf, engine.last_inserted_text.clone());
+        return end_session(engine, buf, ctx);
     }
     if let Some(state) = engine.insert.as_mut() {
         state.recorded.push((key.clone(), mods));
@@ -282,6 +424,10 @@ pub(crate) fn handle_replace_key<B: TextBuffer>(
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, key);
     }
+    if is_ctrl_at(&key, mods) {
+        reinsert(engine, buf, engine.last_inserted_text.clone());
+        return end_session(engine, buf, ctx);
+    }
     if let Some(state) = engine.insert.as_mut() {
         state.recorded.push((key.clone(), mods));
     }
@@ -293,6 +439,16 @@ fn one_shot_active(engine: &VimEngine) -> bool {
         engine.insert.as_ref().map(|s| &s.pending),
         Some(Pending::OneShotNormal)
     )
+}
+
+/// `Ctrl-@`: Vim's own special case, not a key that can be replayed —
+/// reinserts the previous session's text and ends this one immediately.
+/// Intercepted here, before the key is recorded, so it never reaches
+/// [`ctrl_char`] (and so never ends up in a counted or `.`-repeated
+/// session's keys, which would otherwise call [`end_session`] again
+/// while the first call is still replaying, recursing without end).
+fn is_ctrl_at(key: &Key, mods: Modifiers) -> bool {
+    mods.ctrl && matches!(key, Key::Char('@'))
 }
 
 /// `Ctrl-O{cmd}`'s one key: feeds `key` to Normal mode's own dispatcher,
@@ -332,18 +488,14 @@ fn end_session<B: TextBuffer>(
     let Some(state) = engine.insert.clone() else {
         return Vec::new();
     };
-    let is_replace = state.is_replace;
+    let is_replace = state.entry.is_replace();
     if !is_replace {
         let kw = motion::Keyword::parse(&ctx.iskeyword);
         maybe_expand_abbrev(engine, buf, ctx, &kw);
     }
     let repeats = if state.broken { 1 } else { state.count };
-    for _ in 1..repeats {
-        for (key, mods) in state.recorded.clone() {
-            apply_typed_key(engine, buf, ctx, key, mods, is_replace);
-        }
-    }
-    finish_untyped_autoindent(engine, buf);
+    replay_repeats(engine, buf, ctx, state.entry, repeats, &state.recorded);
+    strip_stale_autoindent(engine, buf);
     let mut effects = Vec::new();
     if let Some(state) = engine.insert.as_ref() {
         if state.undo_group_open {
@@ -357,7 +509,7 @@ fn end_session<B: TextBuffer>(
         .unwrap_or_default();
     engine.last_insert_left_pos = Some(engine.primary_pos());
     engine.last_change = Some(LastChange {
-        is_replace,
+        entry: state.entry,
         count: repeats,
         keys: state.recorded,
     });
@@ -368,9 +520,10 @@ fn end_session<B: TextBuffer>(
     effects
 }
 
-/// `.`: replays the last completed Insert/Replace session's typed keys at
-/// the current cursor, `count_override` times if given (otherwise the
-/// session's own recorded count).
+/// `.`: re-enters the last completed Insert/Replace session the same way
+/// its own [`EntryKind`] did — not always at the bare cursor like `i` —
+/// and replays its typed keys there, `count_override` times if given
+/// (otherwise the session's own recorded count).
 pub(crate) fn repeat_last_change<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -381,21 +534,27 @@ pub(crate) fn repeat_last_change<B: TextBuffer>(
         return Vec::new();
     };
     let times = count_override.unwrap_or(last.count).max(1);
+    let is_replace = last.entry.is_replace();
     let pos = engine.primary_pos();
-    engine.mode = if last.is_replace {
+    engine.mode = if is_replace {
         Mode::Replace
     } else {
         Mode::Insert
     };
-    engine.insert = Some(InsertState::new(last.is_replace, times, pos));
-    engine.set_primary_cursor(pos);
-    let mut effects = vec![Effect::UndoGroupBegin];
-    for _ in 0..times {
-        for (key, mods) in &last.keys {
-            apply_typed_key(engine, buf, ctx, key.clone(), *mods, last.is_replace);
+    let (target, autoindent) = reenter(engine, buf, ctx, last.entry, pos);
+    engine.insert = Some(InsertState::new(last.entry, times, target));
+    engine.set_primary_cursor(target);
+    if let Some((line, indent)) = autoindent {
+        if let Some(state) = engine.insert.as_mut() {
+            state.pending_autoindent = Some((line, indent));
         }
     }
-    finish_untyped_autoindent(engine, buf);
+    let mut effects = vec![Effect::UndoGroupBegin];
+    for (key, mods) in &last.keys {
+        apply_typed_key(engine, buf, ctx, key.clone(), *mods, is_replace);
+    }
+    replay_repeats(engine, buf, ctx, last.entry, times, &last.keys);
+    strip_stale_autoindent(engine, buf);
     if let Some(state) = engine.insert.as_ref() {
         if state.undo_group_open {
             effects.push(Effect::UndoGroupEnd);
@@ -429,13 +588,6 @@ fn apply_typed_key<B: TextBuffer>(
     }
 }
 
-/// `:h 'autoindent'`: an indent inserted by `<CR>`/`o`/`O` that nothing
-/// else was typed onto is removed again when the line is left (another
-/// `<CR>`, or here, at `<Esc>`/session end).
-fn finish_untyped_autoindent<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
-    strip_stale_autoindent(engine, buf);
-}
-
 // ---------------------------------------------------------------------
 // Insert mode's own keys.
 // ---------------------------------------------------------------------
@@ -450,15 +602,16 @@ fn type_insert_key<B: TextBuffer>(
     if let Some(effects) = continue_pending(engine, buf, ctx, &key, false) {
         return effects;
     }
+    let mut effects = Vec::new();
     match key {
-        Key::Named(NamedKey::Left) => move_horizontal(engine, buf, -1),
-        Key::Named(NamedKey::Right) => move_horizontal(engine, buf, 1),
+        Key::Named(NamedKey::Left) => effects = move_horizontal(engine, buf, -1),
+        Key::Named(NamedKey::Right) => effects = move_horizontal(engine, buf, 1),
         Key::Named(NamedKey::Up) => {
-            break_session(engine);
+            effects = break_session(engine);
             engine.move_v(buf, ctx, 1, false);
         }
         Key::Named(NamedKey::Down) => {
-            break_session(engine);
+            effects = break_session(engine);
             engine.move_v(buf, ctx, 1, true);
         }
         Key::Named(NamedKey::Home) => {
@@ -477,20 +630,27 @@ fn type_insert_key<B: TextBuffer>(
         _ => {}
     }
     mark_zero_caret(engine, &key, mods);
-    Vec::new()
+    effects
 }
 
 /// Arrow keys (and only arrow keys) break the session's count/`.`-repeat
-/// and close its undo group early.
-fn break_session(engine: &mut VimEngine) {
-    if let Some(state) = engine.insert.as_mut() {
-        state.broken = true;
-        state.undo_group_open = false;
+/// and close its undo group early — then reopen a fresh one, so
+/// whatever's typed after the arrow still ends up inside a group
+/// `<Esc>` can close, rather than one the host never hears the end of.
+fn break_session(engine: &mut VimEngine) -> Vec<Effect> {
+    let Some(state) = engine.insert.as_mut() else {
+        return Vec::new();
+    };
+    state.broken = true;
+    if state.undo_group_open {
+        vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin]
+    } else {
+        Vec::new()
     }
 }
 
-fn move_horizontal<B: TextBuffer>(engine: &mut VimEngine, buf: &B, delta: isize) {
-    break_session(engine);
+fn move_horizontal<B: TextBuffer>(engine: &mut VimEngine, buf: &B, delta: isize) -> Vec<Effect> {
+    let effects = break_session(engine);
     let pos = engine.primary_pos();
     let max_col = buf.line_len(pos.line);
     let col = if delta < 0 {
@@ -499,6 +659,7 @@ fn move_horizontal<B: TextBuffer>(engine: &mut VimEngine, buf: &B, delta: isize)
         (pos.col + 1).min(max_col)
     };
     engine.set_primary_cursor(Pos::new(pos.line, col));
+    effects
 }
 
 fn insert_literal<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext, c: char) {
@@ -607,8 +768,11 @@ fn newline<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext
     }
 }
 
-/// Clears and, if the recorded autoindent is still untouched, deletes
-/// line `line`'s whitespace-only content.
+/// `:h 'autoindent'`: an indent inserted by `<CR>`/`o`/`O` that nothing
+/// else was typed onto is removed again when the line is left — another
+/// `<CR>`, or (this fn's other call sites) `<Esc>`/session end. Clears
+/// the pending autoindent and, if it's still untouched, deletes the
+/// line's whitespace-only content.
 fn strip_stale_autoindent<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
     let Some(state) = engine.insert.as_mut() else {
         return;
@@ -746,10 +910,8 @@ fn ctrl_char<B: TextBuffer>(
             reinsert(engine, buf, engine.last_inserted_text.clone());
             Vec::new()
         }
-        '@' => {
-            reinsert(engine, buf, engine.last_inserted_text.clone());
-            end_session(engine, buf, ctx)
-        }
+        // `Ctrl-@` is intercepted in `handle_insert_key`/`handle_replace_key`
+        // before a key ever reaches here.
         'v' | 'V' => {
             if let Some(state) = engine.insert.as_mut() {
                 state.pending = Pending::CtrlV;
@@ -782,7 +944,8 @@ fn ctrl_char<B: TextBuffer>(
             newline(engine, buf, ctx);
             Vec::new()
         }
-        'e' | 'E' | 'y' | 'Y' => Vec::new(),
+        // `Ctrl-E`/`Ctrl-Y` (scroll a character in from the line below/above)
+        // aren't implemented.
         _ => Vec::new(),
     }
 }
@@ -1120,15 +1283,16 @@ fn type_replace_key<B: TextBuffer>(
     if let Some(effects) = continue_pending(engine, buf, ctx, &key, true) {
         return effects;
     }
+    let mut effects = Vec::new();
     match key {
-        Key::Named(NamedKey::Left) => move_horizontal(engine, buf, -1),
-        Key::Named(NamedKey::Right) => move_horizontal(engine, buf, 1),
+        Key::Named(NamedKey::Left) => effects = move_horizontal(engine, buf, -1),
+        Key::Named(NamedKey::Right) => effects = move_horizontal(engine, buf, 1),
         Key::Named(NamedKey::Up) => {
-            break_session(engine);
+            effects = break_session(engine);
             engine.move_v(buf, ctx, 1, false);
         }
         Key::Named(NamedKey::Down) => {
-            break_session(engine);
+            effects = break_session(engine);
             engine.move_v(buf, ctx, 1, true);
         }
         Key::Named(NamedKey::Home) => {
@@ -1147,7 +1311,7 @@ fn type_replace_key<B: TextBuffer>(
         _ => {}
     }
     mark_zero_caret(engine, &key, mods);
-    Vec::new()
+    effects
 }
 
 fn replace_char<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, c: char) {
@@ -1310,6 +1474,28 @@ mod tests {
     }
 
     #[test]
+    fn a_count_on_o_opens_a_separate_line_per_repeat() {
+        // `3ofoo<Esc>` opens three new lines below, each holding "foo" —
+        // not one line holding "foofoofoo".
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "3ofoo");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "ab\nfoo\nfoo\nfoo");
+    }
+
+    #[test]
+    fn a_count_on_upper_o_opens_a_separate_line_per_repeat() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "3Ofoo");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "foo\nfoo\nfoo\nab");
+    }
+
+    #[test]
     fn gi_resumes_at_the_position_insert_was_last_left() {
         let mut buf = VecBuffer::from_text("abc");
         let ctx = HostContext::default();
@@ -1349,6 +1535,33 @@ mod tests {
         esc(&mut engine, &mut buf, &ctx);
         assert_eq!(buf.text(), "yxa");
         assert_eq!(head(&engine), Pos::new(0, 0));
+    }
+
+    #[test]
+    fn an_arrow_key_closes_and_reopens_the_undo_group() {
+        // `ix<Left>y<Esc>`: the arrow splits the session's undo group into
+        // two, both of which must be closed — the host must never see an
+        // `UndoGroupBegin` with no matching `UndoGroupEnd`.
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let mut effects = engine.handle_key(&mut buf, &ctx, Key::Char('i'));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char('x')));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Left)));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char('y')));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape)));
+        assert_eq!(
+            effects,
+            vec![
+                quadraui_text::Effect::UndoGroupBegin,
+                quadraui_text::Effect::ModeChanged("Insert".to_string()),
+                quadraui_text::Effect::UndoGroupEnd,
+                quadraui_text::Effect::UndoGroupBegin,
+                quadraui_text::Effect::UndoGroupEnd,
+                quadraui_text::Effect::ModeChanged("Normal".to_string()),
+            ]
+        );
+        assert_eq!(buf.text(), "yxa");
     }
 
     #[test]
@@ -1487,6 +1700,38 @@ mod tests {
     }
 
     #[test]
+    fn a_count_plus_ctrl_at_does_not_recurse() {
+        // `2i<C-@>`: with the old bug, `end_session`'s count replay typed
+        // the just-recorded `Ctrl-@` again, calling `end_session` from
+        // inside itself, forever. This must return instead of overflowing
+        // the stack.
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('i'));
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('@'), ctrl());
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn ctrl_at_is_not_replayed_by_dot() {
+        // `Ctrl-@` ends its own session directly rather than being
+        // recorded; `.` later replaying that session's keys must not call
+        // `end_session` again mid-replay.
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ifoo");
+        esc(&mut engine, &mut buf, &ctx);
+        keys(&mut engine, &mut buf, &ctx, "A");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('@'), ctrl());
+        engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    #[test]
     fn ctrl_r_inserts_the_hosts_register_text() {
         let mut buf = VecBuffer::from_text("ab");
         let ctx = HostContext {
@@ -1512,6 +1757,48 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('.'));
         assert_eq!(buf.text(), "xxxa");
         assert_eq!(head(&engine), Pos::new(0, 0));
+    }
+
+    #[test]
+    fn dot_repeats_a_lowercase_a_session_inserting_after_the_cursor() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "aX");
+        esc(&mut engine, &mut buf, &ctx); // "aXb", cursor back on 'X' (col 1)
+        engine.handle_key(&mut buf, &ctx, Key::Char('0')); // back to col 0, on 'a'
+        engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        // `.` re-runs `a`'s own "insert after the cursor" rule, not `i`'s
+        // "insert before it" — the new `X` lands after the 'a', not before.
+        assert_eq!(buf.text(), "aXXb");
+    }
+
+    #[test]
+    fn dot_repeats_an_uppercase_a_session_at_the_new_lines_end() {
+        let mut buf = VecBuffer::from_text("ab\ncd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "AX");
+        esc(&mut engine, &mut buf, &ctx); // "abX\ncd"
+        engine.handle_key(&mut buf, &ctx, Key::Char('0'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        // `.` re-runs `A`'s own "append at the line's end" rule on the new
+        // line, not wherever `j` happened to leave the cursor.
+        assert_eq!(buf.text(), "abX\ncdX");
+    }
+
+    #[test]
+    fn dot_repeats_an_o_session_by_opening_a_new_line() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ofoo");
+        esc(&mut engine, &mut buf, &ctx); // "ab\nfoo"
+        engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        // `.` re-runs `o`'s own "open a new line" rule instead of typing
+        // "foo" onto the line the previous session left the cursor on.
+        assert_eq!(buf.text(), "ab\nfoo\nfoo");
     }
 
     #[test]
