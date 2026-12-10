@@ -138,6 +138,22 @@ fn row_index_for(rows: &[VisualRow], line: usize, col: usize) -> usize {
     best
 }
 
+/// `rows[idx]`'s highest column that still maps back onto `idx` itself
+/// through [`row_index_for`]: `seg_end` on the last wrap segment of its
+/// line (or a fold header, which never has a sibling segment), but
+/// `seg_end - 1` on a *non-final* segment, since `seg_end` there is also
+/// the next segment's `seg_start` and `row_index_for` would resolve it to
+/// that following row instead.
+fn max_col_in_row(rows: &[VisualRow], idx: usize) -> usize {
+    let row = &rows[idx];
+    let is_final_segment = rows.get(idx + 1).is_none_or(|next| next.line != row.line);
+    if is_final_segment {
+        row.seg_end
+    } else {
+        row.seg_end.saturating_sub(1).max(row.seg_start)
+    }
+}
+
 impl View {
     pub fn wrap(&self) -> bool {
         self.wrap
@@ -171,13 +187,14 @@ impl View {
     /// row.
     pub fn hit_test(&self, doc: &Document, screen_row: usize, screen_col: usize) -> Option<Pos> {
         let rows = visible_rows(doc, self);
-        let row = rows.get(self.scroll_top.checked_add(screen_row)?)?;
+        let row_idx = self.scroll_top.checked_add(screen_row)?;
+        let row = rows.get(row_idx)?;
         let base_col = if self.wrap {
             row.seg_start
         } else {
             row.seg_start + self.scroll_left
         };
-        let col = (base_col + screen_col).min(row.seg_end);
+        let col = (base_col + screen_col).min(max_col_in_row(&rows, row_idx));
         Some(Pos::new(row.line, col))
     }
 
@@ -207,7 +224,7 @@ impl View {
             let offset = sel.head.col.saturating_sub(rows[idx].seg_start);
             let target = (idx as isize + delta).clamp(0, last) as usize;
             let row = &rows[target];
-            let col = (row.seg_start + offset).min(row.seg_end);
+            let col = (row.seg_start + offset).min(max_col_in_row(&rows, target));
             let head = Pos::new(row.line, col);
             if extend {
                 Selection::new(sel.anchor, head)
@@ -327,6 +344,41 @@ mod tests {
 
         v.move_visual_line(&doc, 1, false);
         assert_eq!(v.selections().primary().head, Pos::new(1, 3));
+    }
+
+    #[test]
+    fn move_visual_line_up_from_eol_lands_on_the_shorter_earlier_segment_not_past_it() {
+        // Regression: segments (0,10),(10,20); cursor at the EOL column
+        // 20 (end of the second segment). `gk` must land somewhere on the
+        // first segment (col < 10), not bounce back onto the second
+        // segment's start column (10) and get stuck there forever.
+        let doc = Document::from_text("aaaaaaaaaaaaaaaaaaaa", UndoKind::Linear);
+        let mut v = view(10);
+        v.set_wrap(true);
+        v.set_selections(Selections::cursor(Pos::new(0, 20)));
+
+        v.move_visual_line(&doc, -1, false);
+        let head = v.selections().primary().head;
+        assert_eq!(head, Pos::new(0, 9));
+
+        // From there, `gk` again is a no-op clamp (already on the first
+        // row) rather than sliding back down to row 1.
+        v.move_visual_line(&doc, -1, false);
+        assert_eq!(v.selections().primary().head, Pos::new(0, 9));
+    }
+
+    #[test]
+    fn hit_test_clicking_past_a_non_final_segments_end_stays_on_that_segment() {
+        let doc = Document::from_text("aaaaaaaaaaaaaaaaaaaa", UndoKind::Linear);
+        let mut v = view(10);
+        v.set_wrap(true);
+        // Screen row 0 is segment (0,10); clicking at col 10 (one past
+        // its last real char) must not resolve to col 10, which is the
+        // next segment's `seg_start` and belongs to screen row 1.
+        assert_eq!(v.hit_test(&doc, 0, 10), Some(Pos::new(0, 9)));
+        // Screen row 1 is the final segment (10,20); clicking at its end
+        // is legitimately an EOL position and stays there.
+        assert_eq!(v.hit_test(&doc, 1, 10), Some(Pos::new(0, 20)));
     }
 
     #[test]
