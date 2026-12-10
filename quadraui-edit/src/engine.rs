@@ -7,8 +7,13 @@
 //! `Ctrl+Home`/`End`, `PageUp`/`PageDown`), `Shift+...` selection extension
 //! of each of those motions, the two whole-span selection commands
 //! (`Ctrl+L` select line, `Ctrl+A` select all), clipboard copy/cut/paste
-//! (`Ctrl+C`/`Ctrl+X`/`Ctrl+V`), and word-level delete (`Ctrl+Backspace`/
-//! `Ctrl+Delete`). Undo effects are later work on top of this same loop.
+//! (`Ctrl+C`/`Ctrl+X`/`Ctrl+V`), word-level delete (`Ctrl+Backspace`/
+//! `Ctrl+Delete`), the line-shaping commands (`Alt+Up`/`Down` move,
+//! `Shift+Alt+Up`/`Down` copy, `Ctrl+Shift+K` delete, `Ctrl+Enter`/
+//! `Ctrl+Shift+Enter` insert below/above, `Ctrl+]`/`Ctrl+[` indent/outdent),
+//! and `Ctrl+G` go-to-line, handed to the host as an [`Effect::HostCommand`]
+//! since this engine has no text input of its own to collect a line number.
+//! Undo effects are later work on top of this same loop.
 
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
@@ -31,15 +36,27 @@ pub struct HostContext {
     pub word_separators: String,
     /// Visible rows in the host's viewport, for `PageUp`/`PageDown`.
     pub viewport_rows: usize,
+    /// `editor.indentSize` — columns one `Ctrl+]`/`Ctrl+[` step adds or
+    /// removes when a line's leading whitespace is spaces.
+    pub indent_size: usize,
+    /// `editor.insertSpaces` — `Ctrl+]` inserts `indent_size` spaces when
+    /// `true`, or a single `\t` when `false`. `Ctrl+[` always removes a
+    /// leading `\t` first regardless of this setting (a tab-indented line
+    /// dedents the same way under either setting), falling back to up to
+    /// `indent_size` leading spaces only when there's no leading `\t`.
+    pub insert_spaces: bool,
 }
 
 impl Default for HostContext {
-    /// VS Code's own default `editor.wordSeparators` value, and a
-    /// reasonable terminal/editor viewport height.
+    /// VS Code's own default `editor.wordSeparators`, `editor.indentSize`
+    /// and `editor.insertSpaces` values, and a reasonable terminal/editor
+    /// viewport height.
     fn default() -> Self {
         Self {
             word_separators: "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".to_string(),
             viewport_rows: 24,
+            indent_size: 4,
+            insert_spaces: true,
         }
     }
 }
@@ -108,6 +125,19 @@ impl EditEngine {
     /// ahead of each cursor (or, on a non-empty selection, the selection
     /// itself), reusing the same word-boundary classification as
     /// `Ctrl+Left`/`Ctrl+Right`.
+    ///
+    /// `Alt+Up`/`Alt+Down` move every selection's touched lines up/down by
+    /// one; `Shift+Alt+Up`/`Shift+Alt+Down` duplicate them in place, above
+    /// or below. `Ctrl+Shift+K` deletes every touched line outright.
+    /// `Ctrl+Enter`/`Ctrl+Shift+Enter` insert a blank line below/above each
+    /// selection's own `head` line, ignoring the rest of its span (VS
+    /// Code's own behaviour — these two don't care what's selected).
+    /// `Ctrl+]`/`Ctrl+[` indent/outdent every touched line by
+    /// [`HostContext::indent_size`]. `Ctrl+G` returns
+    /// [`Effect::HostCommand`] naming `"goToLine"` with no arguments: this
+    /// engine has no text input of its own to collect the target line
+    /// number, so the host prompts for it and drives the jump itself (e.g.
+    /// via [`Effect::Jump`] once it has the number).
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -118,6 +148,8 @@ impl EditEngine {
     ) -> Vec<Effect> {
         let shift = mods.shift;
         let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
+        let plain_alt = mods.alt && !mods.ctrl && !mods.shift && !mods.cmd;
+        let shift_alt = mods.alt && mods.shift && !mods.ctrl && !mods.cmd;
         match key {
             Key::Char('c') | Key::Char('C') if plain_ctrl => {
                 return vscode_copy(buf, sel);
@@ -142,6 +174,10 @@ impl EditEngine {
             }
             Key::Named(NamedKey::Home) if mods.ctrl => move_or_extend(sel, shift, |_| doc_start()),
             Key::Named(NamedKey::End) if mods.ctrl => move_or_extend(sel, shift, |_| doc_end(buf)),
+            Key::Named(NamedKey::Up) if plain_alt => vscode_move_lines_up(buf, sel),
+            Key::Named(NamedKey::Down) if plain_alt => vscode_move_lines_down(buf, sel),
+            Key::Named(NamedKey::Up) if shift_alt => vscode_copy_lines_up(buf, sel),
+            Key::Named(NamedKey::Down) if shift_alt => vscode_copy_lines_down(buf, sel),
             Key::Named(NamedKey::Left) => {
                 move_or_collapse(sel, shift, Edge::Start, |pos| move_char_left(buf, pos))
             }
@@ -165,6 +201,20 @@ impl EditEngine {
             }
             Key::Char('a') | Key::Char('A') if mods.ctrl && !mods.shift && !mods.alt => {
                 *sel = Selections::single(Selection::new(doc_start(), doc_end(buf)));
+            }
+            Key::Char('k') | Key::Char('K') if mods.ctrl && mods.shift && !mods.alt => {
+                vscode_delete_lines(buf, sel);
+            }
+            Key::Named(NamedKey::Enter) if mods.ctrl && !mods.shift && !mods.alt => {
+                vscode_insert_line_below(buf, sel);
+            }
+            Key::Named(NamedKey::Enter) if mods.ctrl && mods.shift && !mods.alt => {
+                vscode_insert_line_above(buf, sel);
+            }
+            Key::Char(']') if plain_ctrl => vscode_indent(buf, sel, ctx),
+            Key::Char('[') if plain_ctrl => vscode_outdent(buf, sel, ctx),
+            Key::Char('g') | Key::Char('G') if plain_ctrl => {
+                return vec![Effect::HostCommand("goToLine".to_string(), Vec::new())];
             }
             _ => {}
         }
@@ -464,11 +514,55 @@ fn word_backward<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
 /// behind — except on the buffer's last line, which has no following
 /// newline to remove, so that range just spans the line's own content.
 fn whole_line_range<B: TextBuffer>(buf: &B, line: usize) -> Range {
-    if line + 1 < buf.line_count() {
-        Range::new(Pos::new(line, 0), Pos::new(line + 1, 0))
+    whole_lines_range(buf, line, line)
+}
+
+/// The `[start, end)` range of every whole line from `start` through `end`
+/// (inclusive), including the newline that follows the block — except when
+/// `end` is the buffer's last line, which has no following newline to
+/// remove, so that range just spans the block's own content.
+fn whole_lines_range<B: TextBuffer>(buf: &B, start: usize, end: usize) -> Range {
+    if end + 1 < buf.line_count() {
+        Range::new(Pos::new(start, 0), Pos::new(end + 1, 0))
     } else {
-        Range::new(Pos::new(line, 0), Pos::new(line, buf.line_len(line)))
+        Range::new(Pos::new(start, 0), Pos::new(end, buf.line_len(end)))
     }
+}
+
+/// The inclusive `(first, last)` line indices selection `s` touches — the
+/// VS Code line-shaping commands' (`Alt+Up`/`Down`, `Ctrl+Shift+K`,
+/// `Ctrl+]`/`[`) notion of "the selected lines". A plain cursor touches
+/// just its own line. A [`select_line`]-style selection whose `head` sits
+/// at column `0` of the line past its last touched one (a whole-line
+/// selection's own shape) doesn't touch that line — it's only there to
+/// mark where the selection ends, not a line the selection covers.
+fn selected_line_span(s: Selection) -> (usize, usize) {
+    let range = s.range();
+    let last = if range.end.col == 0 && range.end.line > range.start.line {
+        range.end.line - 1
+    } else {
+        range.end.line
+    };
+    (range.start.line, last)
+}
+
+/// The text of every line from `start` through `end` (inclusive), joined
+/// with `\n` and with no trailing `\n` of its own.
+fn line_span_text<B: TextBuffer>(buf: &B, start: usize, end: usize) -> String {
+    text_in_range(
+        buf,
+        Range::new(Pos::new(start, 0), Pos::new(end, buf.line_len(end))),
+    )
+}
+
+/// Folds [`shift_after_edit`] over `edits` in order, landing `pos` where it
+/// ends up once every one of them has been applied — the position a
+/// multi-[`Edit`] line-shaping command computes its own resulting
+/// [`Selection`] with, since [`transform_each_selection_descending`] applies
+/// a "solo" item's edits as given without re-deriving its caller-supplied
+/// result itself.
+fn shift_through(pos: Pos, edits: &[Edit]) -> Pos {
+    edits.iter().fold(pos, shift_after_edit)
 }
 
 /// The buffer's text within `range`, joining the lines it spans with `\n`.
@@ -834,6 +928,226 @@ fn end_of_inserted(pos: Pos, text: &str) -> Pos {
     shift_after_edit(pos, &Edit::insert(pos, text))
 }
 
+/// `Alt+Up` — moves every selection's touched lines up by one, swapping
+/// places with the line directly above the block. A no-op for a selection
+/// whose block already starts at line `0`. The moved block's own anchor
+/// and head follow their original text up with it (via [`shift_through`]
+/// over the same delete-then-insert this computes), landing one line
+/// higher with their columns unchanged.
+fn vscode_move_lines_up<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (start, end) = selected_line_span(s);
+        if start == 0 {
+            return (Vec::new(), s);
+        }
+        let above = start - 1;
+        let above_text = buf.line(above).unwrap_or_default().to_string();
+        let delete = Edit::delete(whole_line_range(buf, above));
+        let insert = if end + 1 < buf.line_count() {
+            Edit::insert(Pos::new(end, 0), format!("{above_text}\n"))
+        } else {
+            Edit::insert(
+                Pos::new(end - 1, buf.line_len(end)),
+                format!("\n{above_text}"),
+            )
+        };
+        let edits = vec![delete, insert];
+        let result = Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        );
+        (edits, result)
+    });
+}
+
+/// `Alt+Down` — the mirror of [`vscode_move_lines_up`]: moves every
+/// selection's touched lines down by one, swapping places with the line
+/// directly below the block. A no-op for a selection whose block already
+/// ends on the buffer's last line.
+fn vscode_move_lines_down<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (start, end) = selected_line_span(s);
+        let below = end + 1;
+        if below >= buf.line_count() {
+            return (Vec::new(), s);
+        }
+        let below_text = buf.line(below).unwrap_or_default().to_string();
+        let delete_range = if below + 1 >= buf.line_count() {
+            // `below` is the buffer's last line: `whole_line_range` would
+            // only empty it (it has no trailing newline of its own to
+            // remove), leaving a stray blank line behind once the block
+            // lands below it. Deleting from the end of the block's own
+            // last line through the end of `below`'s content removes the
+            // separator between them along with `below`, merging cleanly.
+            Range::new(
+                Pos::new(end, buf.line_len(end)),
+                Pos::new(below, buf.line_len(below)),
+            )
+        } else {
+            whole_line_range(buf, below)
+        };
+        let edits = vec![
+            Edit::delete(delete_range),
+            Edit::insert(Pos::new(start, 0), format!("{below_text}\n")),
+        ];
+        let result = Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        );
+        (edits, result)
+    });
+}
+
+/// `Shift+Alt+Up` — duplicates every selection's touched lines directly
+/// above themselves. The selection stays at the same line indices, which
+/// the new upper copy now occupies (the original shifts down) — VS Code's
+/// own "the duplicate becomes the thing you're editing" feel, letting
+/// repeated presses keep stacking copies upward.
+fn vscode_copy_lines_up<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (start, end) = selected_line_span(s);
+        let text = line_span_text(buf, start, end);
+        let edits = vec![Edit::insert(Pos::new(start, 0), format!("{text}\n"))];
+        (edits, s)
+    });
+}
+
+/// `Shift+Alt+Down` — duplicates every selection's touched lines directly
+/// below themselves. The selection moves down by the block's own line
+/// count, onto the new copy — mirroring [`vscode_copy_lines_up`]'s "follow
+/// the duplicate" behaviour.
+fn vscode_copy_lines_down<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (start, end) = selected_line_span(s);
+        let text = line_span_text(buf, start, end);
+        let edits = vec![Edit::insert(
+            Pos::new(end, buf.line_len(end)),
+            format!("\n{text}"),
+        )];
+        let shift = end - start + 1;
+        let result = Selection::new(
+            Pos::new(s.anchor.line + shift, s.anchor.col),
+            Pos::new(s.head.line + shift, s.head.col),
+        );
+        (edits, result)
+    });
+}
+
+/// `Ctrl+Shift+K` — deletes every line every selection touches outright.
+/// Shares [`whole_lines_range`]'s "collapse to the deleted range's start"
+/// shape with [`vscode_cut`], so [`transform_each_selection_descending`]
+/// merges two selections that touch the same or adjacent lines into one
+/// deletion rather than deleting past where either cursor landed.
+fn vscode_delete_lines<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (start, end) = selected_line_span(s);
+        let range = whole_lines_range(buf, start, end);
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+/// `Ctrl+Enter` — inserts a blank line below each selection's own `head`
+/// line, ignoring the rest of its span (VS Code's own behaviour: this
+/// command cares only about the cursor, not what's selected). The
+/// selection itself doesn't move.
+fn vscode_insert_line_below<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let line = s.head.line;
+        let edits = if line + 1 < buf.line_count() {
+            vec![Edit::insert(Pos::new(line + 1, 0), "\n")]
+        } else {
+            vec![Edit::insert(Pos::new(line, buf.line_len(line)), "\n")]
+        };
+        let result = Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        );
+        (edits, result)
+    });
+}
+
+/// `Ctrl+Shift+Enter` — inserts a blank line above each selection's own
+/// `head` line, same "ignores the rest of the span" behaviour as
+/// [`vscode_insert_line_below`]. The selection is pushed down by one line,
+/// keeping it on the same text, which the new blank line now precedes.
+fn vscode_insert_line_above<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |_buf, s| {
+        let edits = vec![Edit::insert(Pos::new(s.head.line, 0), "\n")];
+        let result = Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        );
+        (edits, result)
+    });
+}
+
+/// The text one `Ctrl+]` step inserts at a line's start —
+/// [`HostContext::indent_size`] spaces when [`HostContext::insert_spaces`]
+/// is `true`, or a single `\t` otherwise.
+fn indent_unit(ctx: &HostContext) -> String {
+    if ctx.insert_spaces {
+        " ".repeat(ctx.indent_size)
+    } else {
+        "\t".to_string()
+    }
+}
+
+/// How many leading characters `Ctrl+[` removes from `line`: one `\t` if
+/// the line starts with one (regardless of [`HostContext::insert_spaces`]
+/// — a tab-indented line dedents the same way either way), else up to
+/// [`HostContext::indent_size`] leading spaces, however many of them are
+/// actually there, else `0`.
+fn dedent_width<B: TextBuffer>(buf: &B, line: usize, ctx: &HostContext) -> usize {
+    let text = buf.line(line).unwrap_or_default();
+    if text.starts_with('\t') {
+        1
+    } else {
+        text.chars()
+            .take(ctx.indent_size)
+            .take_while(|&c| c == ' ')
+            .count()
+    }
+}
+
+/// `Ctrl+]` — indents every line every selection touches by
+/// [`indent_unit`], shifting every selection's own columns on an affected
+/// line right by its width.
+fn vscode_indent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    let unit = indent_unit(ctx);
+    transform_each_selection_descending(buf, sel, |_buf, s| {
+        let (start, end) = selected_line_span(s);
+        let edits: Vec<Edit> = (start..=end)
+            .map(|line| Edit::insert(Pos::new(line, 0), unit.clone()))
+            .collect();
+        let result = Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        );
+        (edits, result)
+    });
+}
+
+/// `Ctrl+[` — outdents every line every selection touches by
+/// [`dedent_width`], skipping a line with no leading indentation to remove
+/// rather than deleting text that isn't there.
+fn vscode_outdent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let (start, end) = selected_line_span(s);
+        let edits: Vec<Edit> = (start..=end)
+            .filter_map(|line| {
+                let width = dedent_width(buf, line, ctx);
+                (width > 0)
+                    .then(|| Edit::delete(Range::new(Pos::new(line, 0), Pos::new(line, width))))
+            })
+            .collect();
+        let result = Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        );
+        (edits, result)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,6 +1162,29 @@ mod tests {
 
     fn shift() -> Modifiers {
         Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn alt() -> Modifiers {
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn shift_alt() -> Modifiers {
+        Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn ctrl_shift() -> Modifiers {
+        Modifiers {
+            ctrl: true,
             shift: true,
             ..Modifiers::default()
         }
@@ -1966,5 +2303,232 @@ mod tests {
         assert_eq!(buf.text(), "foo ");
         let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
         assert_eq!(heads, vec![Pos::new(0, 4), Pos::new(0, 4)]);
+    }
+
+    #[test]
+    fn alt_up_swaps_the_cursors_line_with_the_one_above_it() {
+        let mut buf = VecBuffer::from_text("x\na\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(2, 1));
+
+        engine.handle_key(Key::Named(NamedKey::Up), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "x\nb\na\nc");
+        assert_eq!(sel.primary().head, Pos::new(1, 1));
+    }
+
+    #[test]
+    fn alt_up_is_a_noop_on_the_first_line() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Named(NamedKey::Up), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nb");
+        assert_eq!(sel.primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn alt_down_swaps_the_cursors_line_with_the_one_below_it() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+
+        engine.handle_key(Key::Named(NamedKey::Down), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nc\nb\nd");
+        assert_eq!(sel.primary().head, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn alt_down_is_a_noop_on_the_last_line() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+
+        engine.handle_key(Key::Named(NamedKey::Down), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nb");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn alt_down_onto_the_buffers_last_line_leaves_no_stray_blank_line() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+
+        engine.handle_key(Key::Named(NamedKey::Down), alt(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nc\nb");
+        assert_eq!(sel.primary().head, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn shift_alt_up_duplicates_the_line_above_itself_and_stays_put() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Up),
+            shift_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "a\nb\nb");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn shift_alt_down_duplicates_the_line_below_itself_and_follows_it() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Down),
+            shift_alt(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "a\na\nb");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn ctrl_shift_k_deletes_the_cursors_line() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+
+        engine.handle_key(Key::Char('k'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nc");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn ctrl_shift_k_with_two_cursors_on_adjacent_lines_deletes_both_once() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+        sel.push(Selection::cursor(Pos::new(2, 0)));
+
+        engine.handle_key(Key::Char('k'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "a\nd");
+        let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![Pos::new(1, 0), Pos::new(1, 0)]);
+    }
+
+    #[test]
+    fn ctrl_enter_inserts_a_blank_line_below_without_moving_the_cursor() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Enter),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "a\n\nb");
+        assert_eq!(sel.primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn ctrl_shift_enter_inserts_a_blank_line_above_and_follows_the_cursor_down() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(
+            Key::Named(NamedKey::Enter),
+            ctrl_shift(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "\na\nb");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn ctrl_bracket_right_indents_every_touched_line_with_spaces_by_default() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 0), Pos::new(1, 1)));
+
+        engine.handle_key(Key::Char(']'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "    a\n    b");
+        assert_eq!(sel.primary().anchor, Pos::new(0, 4));
+        assert_eq!(sel.primary().head, Pos::new(1, 5));
+    }
+
+    #[test]
+    fn ctrl_bracket_right_inserts_a_tab_when_insert_spaces_is_false() {
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext {
+            insert_spaces: false,
+            ..HostContext::default()
+        };
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char(']'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "\ta");
+        assert_eq!(sel.primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn ctrl_bracket_left_removes_a_leading_tab_or_up_to_indent_size_spaces() {
+        let mut buf = VecBuffer::from_text("\tx\n    y");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 0), Pos::new(1, 5)));
+
+        engine.handle_key(Key::Char('['), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "x\ny");
+        assert_eq!(sel.primary().anchor, Pos::new(0, 0));
+        assert_eq!(sel.primary().head, Pos::new(1, 1));
+    }
+
+    #[test]
+    fn ctrl_bracket_left_is_a_noop_on_a_line_with_no_leading_whitespace() {
+        let mut buf = VecBuffer::from_text("x");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('['), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(buf.text(), "x");
+        assert_eq!(sel.primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn ctrl_g_asks_the_host_to_go_to_a_line_without_touching_the_buffer() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+
+        let effects = engine.handle_key(Key::Char('g'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("goToLine".to_string(), Vec::new())]
+        );
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(sel.primary().head, Pos::new(0, 1));
     }
 }
