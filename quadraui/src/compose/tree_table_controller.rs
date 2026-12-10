@@ -2288,6 +2288,21 @@ mod tests {
                 }
             );
         }
+
+        /// A selected leaf has nothing to expand/collapse, so a bare Space
+        /// must stay `Ignored` through the full `handle` entry point
+        /// rather than being swallowed as `Consumed` — the latter would
+        /// drop the key before it ever reaches the host's own handler.
+        #[test]
+        fn space_on_a_selected_leaf_row_stays_ignored() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            down(&mut c);
+            assert_eq!(c.selected_id(), Some(&"alpha".to_string()));
+            assert_eq!(
+                press_key(&mut c, crate::Key::Char(' ')),
+                TreeTableControllerEvent::Ignored
+            );
+        }
     }
 
     // ── TreeTableModel: the descriptor is content, the state is the user's ──
