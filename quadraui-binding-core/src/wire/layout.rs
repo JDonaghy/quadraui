@@ -51,20 +51,10 @@ fn split_direction(context: &str, orientation: &str) -> Result<SplitDirection, D
     }
 }
 
-/// Rejects `value` carrying either of [`DRAG_ROLE_KEYS`] at the *outer*
-/// node-dict level — a sibling of the container kind key itself — when
-/// `value` is also one of [`LAYOUT_NODE_KEYS`]'s container kinds. A leaf
-/// dict (no container kind key present) is left alone here, since
-/// [`super::leaf::layout_leaf_from_value`] is the one place `"draggable"`/
-/// `"drop_target"` are valid at that level. `"sidebar_panel"` additionally
-/// accepts both nested one level down, inside its own chrome dict — see
-/// [`layout_sidebar_panel_from_value`] — which this outer check never sees,
-/// since it only looks at `value`'s own top-level keys. Every other
-/// container kind setting either at this outer level is a structurally
-/// invalid dict, not merely an unrecognised sibling key — a hard
-/// [`DecodeError`] regardless of [`DecodeDiagnostics`]'s warn/strict
-/// policy, the same way a leaf naming two descriptor kinds at once is
-/// unconditional rather than policy-gated.
+/// Rejects `value` carrying either of [`DRAG_ROLE_KEYS`] when it is also
+/// one of [`LAYOUT_NODE_KEYS`]'s container kinds — a leaf dict is left
+/// alone, and a `"sidebar_panel"` reads both inside its chrome dict
+/// instead. A hard [`DecodeError`] regardless of the warn/strict policy.
 fn reject_drag_role_keys_on_container(what: &str, value: &Value) -> Result<(), DecodeError> {
     if !LAYOUT_NODE_KEYS
         .iter()
@@ -655,16 +645,8 @@ fn layout_split_from_value(
 /// Decodes a `"sidebar_panel"` node: the chrome dict decoded generically
 /// into a [`SidebarPanel`] (optional `toolbar`/`toolbar_height`) plus a
 /// required `"content"` child node, recursively decoded by
-/// [`layout_node_from_value`]. Also reads this chrome dict's own optional
-/// `"draggable"`/`"drop_target"` [`DRAG_ROLE_KEYS`] -- unlike every other
-/// container kind, a `"sidebar_panel"` is id-addressable (its chrome dict
-/// already carries `"id"`), so it can opt into either drag role the same
-/// way an id-addressable leaf does, recording a
-/// [`super::value::DragRole`] against its own id in `diagnostics`'s side
-/// table when either is set. [`reject_drag_role_keys_on_container`] still
-/// rejects either key at the outer node-dict level (a sibling of the
-/// `"sidebar_panel"` key itself) -- only inside this chrome dict are they
-/// valid.
+/// [`layout_node_from_value`]. The chrome dict may also set
+/// [`DRAG_ROLE_KEYS`], recorded against the panel's own id.
 fn layout_sidebar_panel_from_value(
     what: &str,
     value: &Value,
@@ -1472,12 +1454,10 @@ pub mod schema {
         pub toolbar: Option<Toolbar>,
         #[serde(default)]
         pub toolbar_height: Option<f32>,
-        /// Whether this panel can be picked up and dragged, the same
-        /// `"draggable"` flag a leaf's `LeafCommon` carries.
+        /// Same `"draggable"` flag a leaf's `LeafCommon` carries.
         #[serde(default)]
         pub draggable: Option<bool>,
-        /// Whether this panel accepts a drop, the same `"drop_target"`
-        /// flag a leaf's `LeafCommon` carries.
+        /// Same `"drop_target"` flag a leaf's `LeafCommon` carries.
         #[serde(default)]
         pub drop_target: Option<bool>,
         pub content: Box<LayoutNode>,
