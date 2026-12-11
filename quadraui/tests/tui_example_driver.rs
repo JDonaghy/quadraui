@@ -1478,6 +1478,81 @@ fn file_dialog_demo_folder_cancelled_returns_none_on_tui() {
     );
 }
 
+/// `m` drives `show_file_open_dialog_multi` with `FilePicker`'s
+/// multi-select on: `Tab` marks the highlighted row without closing the
+/// picker, and `Enter` resolves to every marked row — not just the one
+/// Enter lands on.
+#[test]
+fn file_dialog_demo_multi_confirms_every_marked_path_on_tui() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("alpha.rs"), b"").expect("write alpha");
+    std::fs::write(tmp.path().join("beta.rs"), b"").expect("write beta");
+    let mut driver = TuiDriver::new(FileDialogDemo::with_initial_dir(tmp.path()), 100, 20);
+    let key = |key| UiEvent::KeyPressed {
+        key,
+        modifiers: Modifiers::default(),
+        repeat: false,
+    };
+    driver.queue_dialog_events(vec![
+        // Rows are "..", "alpha.rs", "beta.rs" — move onto "alpha.rs" and
+        // mark it, then "beta.rs" and mark that too, then confirm.
+        key(Key::Named(NamedKey::Down)),
+        key(Key::Named(NamedKey::Tab)),
+        key(Key::Named(NamedKey::Down)),
+        key(Key::Named(NamedKey::Tab)),
+        key(Key::Named(NamedKey::Enter)),
+    ]);
+    driver.type_char('m');
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Opened 2 file(s)")
+            && screen.contains("alpha.rs")
+            && screen.contains("beta.rs"),
+        "Tab-marking two rows then Enter must confirm both, not just the \
+         highlighted one:\n{screen}"
+    );
+}
+
+/// With nothing marked, `m` still resolves to the single highlighted
+/// row — a user who never touches `Tab` sees the same single-file
+/// behavior `o` gives them.
+#[test]
+fn file_dialog_demo_multi_falls_back_to_single_path_without_marks_on_tui() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("target.rs"), b"").expect("write file");
+    let mut driver = TuiDriver::new(FileDialogDemo::with_initial_dir(tmp.path()), 100, 20);
+    driver.queue_dialog_events(vec![UiEvent::KeyPressed {
+        key: Key::Named(NamedKey::Down),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    }]);
+    driver.queue_dialog_events(vec![UiEvent::KeyPressed {
+        key: Key::Named(NamedKey::Enter),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    }]);
+    driver.type_char('m');
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Opened 1 file(s)") && screen.contains("target.rs"),
+        "no marks means the single highlighted row is still confirmed:\n{screen}"
+    );
+}
+
+/// With no scripted input, the nested loop's first event synthesizes
+/// Escape — the multi-select dialog cancels to `None` exactly like the
+/// single-select one.
+#[test]
+fn file_dialog_demo_multi_cancelled_returns_none_on_tui() {
+    let mut driver = TuiDriver::new(FileDialogDemo::new(), 100, 20);
+    driver.type_char('m');
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Open (multi) cancelled"),
+        "an un-driven multi-open dialog must cancel (None):\n{screen}"
+    );
+}
+
 #[test]
 fn file_dialog_demo_escape_exits() {
     let mut driver = TuiDriver::new(FileDialogDemo::new(), 100, 20);

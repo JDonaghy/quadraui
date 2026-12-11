@@ -793,4 +793,142 @@ mod tests {
         );
         assert_eq!(stored(), None, "a dismissed picker leaves no state behind");
     }
+
+    // ── Multi-select (`with_multi_select`) ──────────────────────────────
+
+    /// `Tab` is a no-op (ignored, not consumed) unless the picker opted
+    /// into multi-select — the toggle key must never surprise an existing
+    /// single-select host.
+    #[test]
+    fn tab_is_ignored_without_multi_select() {
+        let tmp = scratch_dir_with(&["a.rs"], &[]);
+        let mut picker = FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]);
+        let tab = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Ignored);
+        assert!(picker.paths.marked.is_empty());
+    }
+
+    /// `Tab` marks the highlighted row without closing the picker; a
+    /// second `Tab` on the same row unmarks it. With no marks, `Enter`
+    /// still confirms the single highlighted row exactly as it always
+    /// has — a user who never touches `Tab` sees no behavior change.
+    #[test]
+    fn multi_select_tab_toggles_the_highlighted_row() {
+        let tmp = scratch_dir_with(&["a.rs", "b.rs"], &[]);
+        let mut picker =
+            FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]).with_multi_select(true);
+        let idx = picker
+            .paths
+            .filtered
+            .iter()
+            .position(|p| p == &PathBuf::from("a.rs"))
+            .expect("a.rs listed");
+        picker.paths.selected = idx;
+
+        let tab = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        assert_eq!(picker.paths.marked, vec![PathBuf::from("a.rs")]);
+
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        assert!(picker.paths.marked.is_empty(), "a second Tab unmarks it");
+
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        let result = confirm_applied(&mut picker);
+        assert_eq!(
+            result,
+            Handled::Event(PathPickerAction::Confirmed {
+                path: tmp.path().join("a.rs")
+            }),
+            "Enter still confirms the single highlighted row; a host reads \
+             the marked set itself when it wants every mark"
+        );
+    }
+
+    /// `..` can never be marked — it is a navigation shortcut, not a
+    /// selectable row.
+    #[test]
+    fn multi_select_cannot_mark_the_parent_row() {
+        let parent = tempfile::tempdir().expect("parent tempdir");
+        let sub = parent.path().join("child");
+        std::fs::create_dir_all(&sub).expect("mkdir child");
+        let mut picker = FilePicker::new(FilePickerMode::Open, sub, vec![]).with_multi_select(true);
+        assert_eq!(picker.paths.filtered.first(), Some(&PathBuf::from("..")));
+        let tab = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        assert!(picker.paths.marked.is_empty());
+    }
+
+    /// A mark is tracked by path identity, not list index, so it survives
+    /// a fuzzy filter that reorders or narrows `filtered` out from under
+    /// it.
+    #[test]
+    fn multi_select_marks_survive_the_fuzzy_filter_reordering_rows() {
+        let tmp = scratch_dir_with(&["alpha.rs", "beta.rs"], &[]);
+        let mut picker =
+            FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]).with_multi_select(true);
+        let idx = picker
+            .paths
+            .filtered
+            .iter()
+            .position(|p| p == &PathBuf::from("beta.rs"))
+            .expect("beta.rs listed");
+        picker.paths.selected = idx;
+        let tab = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        assert!(picker.paths.is_marked(Path::new("beta.rs")));
+
+        picker.paths.set_query("alpha".into());
+        assert!(
+            !picker.paths.filtered.contains(&PathBuf::from("beta.rs")),
+            "the query narrows beta.rs out of the visible rows"
+        );
+        assert!(
+            picker.paths.is_marked(Path::new("beta.rs")),
+            "the mark survives being filtered out of `filtered`"
+        );
+    }
+
+    /// Navigating to a new root drops every mark — a mark's identity is a
+    /// path relative to the *old* root, and the new root's own `sub` row
+    /// (say) means something else entirely.
+    #[test]
+    fn navigating_clears_marks() {
+        let tmp = scratch_dir_with(&[], &["sub"]);
+        let mut picker =
+            FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]).with_multi_select(true);
+        picker.paths.marked = vec![PathBuf::from("sub")];
+        picker.navigate_to(tmp.path().join("sub"));
+        assert!(picker.paths.marked.is_empty());
+    }
+
+    /// [`PathPicker::marked_paths`] resolves every mark to its absolute
+    /// path under the current root — the multi-select counterpart of
+    /// [`PathPicker::selected_path`].
+    #[test]
+    fn marked_paths_resolves_to_absolute_paths() {
+        let tmp = scratch_dir_with(&["a.rs", "b.rs"], &[]);
+        let mut picker =
+            FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]).with_multi_select(true);
+        picker.paths.marked = vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")];
+        assert_eq!(
+            picker.marked_paths(),
+            vec![tmp.path().join("a.rs"), tmp.path().join("b.rs")]
+        );
+    }
 }

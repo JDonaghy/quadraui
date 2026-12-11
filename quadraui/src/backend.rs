@@ -3060,6 +3060,24 @@ pub trait PlatformServices {
     /// same `Some(path)`/`None` contract as a native chooser.
     fn show_file_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf>;
 
+    /// Show a native file-open dialog that lets the user pick more than
+    /// one file (blocking). Returns `None` if the user cancelled,
+    /// otherwise every path they picked — one entry for a single
+    /// selection, matching [`Self::show_file_open_dialog`]'s `Some(path)`
+    /// for that case.
+    ///
+    /// Default: falls back to [`Self::show_file_open_dialog`] and wraps
+    /// its single path in a one-element `Vec`, so no backend is forced to
+    /// grow real multi-select support to keep compiling. TUI overrides
+    /// this with a genuine multi-select nested draw-and-read loop over
+    /// [`crate::compose::FilePicker`] (`Tab` marks/unmarks the
+    /// highlighted row — see `tui::services`'s module doc); GTK, macOS and
+    /// Win keep this default until they grow a native multi-select
+    /// chooser of their own.
+    fn show_file_open_dialog_multi(&self, opts: FileDialogOptions) -> Option<Vec<PathBuf>> {
+        self.show_file_open_dialog(opts).map(|path| vec![path])
+    }
+
     /// Show a native file-save dialog.
     fn show_file_save_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf>;
 
