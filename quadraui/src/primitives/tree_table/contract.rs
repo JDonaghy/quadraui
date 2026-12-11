@@ -651,6 +651,9 @@ impl TreeTable {
             }),
             DataTableEvent::RowClicked { .. } => Handled::Consumed,
             DataTableEvent::ColumnFocused { .. } => Handled::Consumed,
+            DataTableEvent::KeyPressed { key, modifiers } => {
+                Handled::Event(TreeTableEvent::KeyPressed { key, modifiers })
+            }
         }
     }
 }
@@ -1110,6 +1113,26 @@ mod tests {
              shortcut handling still sees it"
         );
         assert!(emitted_tree_events(&host).is_empty());
+    }
+
+    /// A printable key the tree's own navigation has no use for forwards
+    /// to the wrapped table, whose typeahead consumes it — and still
+    /// reports it as `KeyPressed` (via the wrapped
+    /// `DataTableEvent::KeyPressed`, forwarded unchanged), so an app with
+    /// its own shortcut on the same key sees it either way.
+    #[test]
+    fn an_unmatched_typeahead_key_still_bubbles_as_key_pressed() {
+        let tt = tree_table(4);
+        let mut state = TreeTableState::default();
+        let (handled, host) = run(&tt, &mut state, key(Key::Char('z')), 10.0);
+        assert_eq!(handled, Handled::Consumed);
+        assert_eq!(
+            emitted_tree_events(&host),
+            vec![TreeTableEvent::KeyPressed {
+                key: "z".to_string(),
+                modifiers: Modifiers::default()
+            }]
+        );
     }
 
     #[test]

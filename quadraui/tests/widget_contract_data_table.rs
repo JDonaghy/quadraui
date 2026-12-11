@@ -309,6 +309,37 @@ fn typing_jumps_to_the_first_matching_row() {
     assert_eq!(driver.app().widget.selected_idx, Some(20));
 }
 
+/// A typeahead-consumed printable key is still reported as `KeyPressed`,
+/// so an app with its own shortcut on the same key (a filter box, a
+/// rename session) sees it even though the table's own typeahead also
+/// jumped the cursor.
+#[test]
+fn typeahead_key_is_also_reported_as_key_pressed() {
+    let mut driver = driver();
+    let y = row_y(&driver, 0);
+    driver.click(TABLE.x + 2.0, y);
+    driver.type_char('r');
+    assert!(applied(&driver).iter().any(|ev| matches!(
+        ev,
+        DataTableEvent::KeyPressed { key, .. } if key == "r"
+    )));
+}
+
+/// A key the table claims for nothing at all (no nav, no typeahead match
+/// target, no column cursor) still bubbles out as `KeyPressed` rather
+/// than being silently swallowed.
+#[test]
+fn an_unclaimed_named_key_is_reported_as_key_pressed() {
+    let mut driver = driver();
+    let y = row_y(&driver, 0);
+    driver.click(TABLE.x + 2.0, y);
+    driver.press_named(NamedKey::Tab);
+    assert!(applied(&driver).iter().any(|ev| matches!(
+        ev,
+        DataTableEvent::KeyPressed { key, .. } if key == "Tab"
+    )));
+}
+
 #[test]
 fn wheel_scrolls_and_the_scrollbar_track_pages() {
     let mut driver = driver();

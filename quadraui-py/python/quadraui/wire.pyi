@@ -524,6 +524,7 @@ class DataTableEvent(TypedDict):
     ColumnFocused: NotRequired[_DataTableEventColumnFocused]  # Left/Right moved the keyboard's column cursor to `col`.
     ContextMenuRequested: NotRequired[_DataTableEventContextMenuRequested]  # The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in.
     RowClicked: NotRequired[_DataTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button.
+    KeyPressed: NotRequired[_DataTableEventKeyPressed]  # A key was pressed while the table had focus.
 
 class DataTableGlyphs(TypedDict):
     """Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title."""
@@ -2145,7 +2146,7 @@ class TreeEvent(TypedDict):
     RowDoubleClicked: NotRequired[_TreeEventRowDoubleClicked]  # Double-click on a row (typically "open" / "activate").
     RowToggleExpand: NotRequired[_TreeEventRowToggleExpand]  # The chevron was clicked, or Space/arrow-keys expanded/collapsed a branch.
     SelectionChanged: NotRequired[_TreeEventSelectionChanged]  # Keyboard selection moved to a new row.
-    KeyPressed: NotRequired[_TreeEventKeyPressed]  # A key was pressed while the tree had focus and the primitive did not consume it.
+    KeyPressed: NotRequired[_TreeEventKeyPressed]  # A key was pressed while the tree had focus.
     SelectionSet: NotRequired[_TreeEventSelectionSet]  # The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd click toggled a row, Shift click/extend selected a range, or a keyboard extension grew the set.
     RowRenameChanged: NotRequired[_TreeEventRowRenameChanged]  # A keystroke was applied to the row at `path`'s `TreeRow::edit` — a character typed/deleted, or the cursor/selection moved.
     RowRenameCommitted: NotRequired[_TreeEventRowRenameCommitted]  # Enter was pressed while renaming the row at `path`: the app should apply `text` as the row's new name and clear `edit` back to `None`.
@@ -2241,6 +2242,7 @@ class TreeTableEvent(TypedDict):
     ChildrenRequested: NotRequired[_TreeTableEventChildrenRequested]  # Expanding a `TreeTableNode::children_pending` branch: the app should load its children and supply them, clearing the flag.
     ContextMenuRequested: NotRequired[_TreeTableEventContextMenuRequested]  # The user asked for row `idx`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
     RowClicked: NotRequired[_TreeTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones.
+    KeyPressed: NotRequired[_TreeTableEventKeyPressed]  # A key was pressed while the table had focus and tree navigation had no use for it.
 
 class TreeTableNode(TypedDict):
     """Per-row tree metadata for one `TreeTable` row, parallel to `DataTable::rows` on `TreeTable::table`."""
@@ -2504,6 +2506,10 @@ class _DataTableEventContextMenuRequested(TypedDict):
 
 class _DataTableEventHeaderClicked(TypedDict):
     col: int
+
+class _DataTableEventKeyPressed(TypedDict):
+    key: str
+    modifiers: Modifiers
 
 class _DataTableEventRowActivated(TypedDict):
     idx: int
@@ -3477,6 +3483,10 @@ class _TreeTableEventContextMenuRequested(TypedDict):
     idx: int
     path: List[int]
     position: Point
+
+class _TreeTableEventKeyPressed(TypedDict):
+    key: str
+    modifiers: Modifiers
 
 class _TreeTableEventRowActivated(TypedDict):
     idx: int
