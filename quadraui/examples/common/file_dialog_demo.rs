@@ -39,8 +39,9 @@
 //! - `f` — open-folder dialog
 //! - `Esc` / `q` — quit
 //!
-//! The status bar shows the full confirmed path(s) on the left and just
-//! the last one's final component on the right — see
+//! The status bar shows the full confirmed path (or, for a multi-select,
+//! every picked file name) on the left and just the last one's final
+//! component on the right — see
 //! [`FileDialogDemo::status_bar`] for why that split matters.
 //! [`FileDialogDemo::with_initial_dir`] roots every dialog somewhere other
 //! than the backend's default.
@@ -114,14 +115,22 @@ impl FileDialogDemo {
 
     /// [`Self::record`]'s multi-select counterpart —
     /// `show_file_open_dialog_multi` resolves to every marked path, so the
-    /// left segment lists them all; the right segment still shows just
-    /// the last one's final component (see [`Self::status_bar`]).
+    /// left segment lists them all by file name; the right segment still
+    /// shows just the last one's final component (see
+    /// [`Self::status_bar`]). File names rather than full paths, because
+    /// several full paths under a deep directory (macOS temp dirs live
+    /// under `/var/folders/…`) overflow any realistic terminal width and
+    /// push the earlier picks off-screen.
     fn record_multi(&mut self, paths: Option<Vec<PathBuf>>) {
         match paths {
             Some(paths) => {
                 let joined = paths
                     .iter()
-                    .map(|p| p.display().to_string())
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 self.status = format!("Opened {} file(s): {joined}", paths.len());
