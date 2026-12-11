@@ -529,6 +529,12 @@ pub enum TreeTableEvent {
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
+    /// A key was pressed while the table had focus and tree navigation
+    /// had no use for it. Reported whether or not the wrapped table
+    /// claimed the key itself, forwarded unchanged from the wrapped
+    /// table's own [`crate::DataTableEvent::KeyPressed`] — see that
+    /// variant's doc.
+    KeyPressed { key: String, modifiers: Modifiers },
 }
 
 impl TreeTableEvent {

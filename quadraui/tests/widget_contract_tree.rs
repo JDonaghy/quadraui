@@ -357,6 +357,21 @@ mod tui {
         assert_eq!(driver.app().selected_label().as_deref(), Some("gamma"));
     }
 
+    /// A typeahead-consumed printable key is still reported as
+    /// `KeyPressed`, so an app with its own shortcut on the same key (a
+    /// filter box, a rename session) sees it even though the tree's own
+    /// typeahead also jumped the selection.
+    #[test]
+    fn typeahead_key_is_also_reported_as_key_pressed() {
+        let mut driver = driver();
+        click_label(&mut driver, "src");
+        driver.type_char('g');
+        assert!(driver.app().events.iter().any(|ev| matches!(
+            ev,
+            TreeEvent::KeyPressed { key, .. } if key == "g"
+        )));
+    }
+
     #[test]
     fn typeahead_accumulates_a_prefix_within_the_debounce_window() {
         let mut driver = driver();

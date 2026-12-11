@@ -451,6 +451,14 @@ pub enum DataTableEvent {
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
+    /// A key was pressed while the table had focus. Reported whether or
+    /// not the table also claimed the key itself — an unmodified
+    /// printable char that fed the typeahead jump is reported here too,
+    /// alongside whatever event the jump itself resolves to — so an app
+    /// with its own shortcut on the same key (a filter box's `/`, a
+    /// rename session's letters) always sees it. Mirrors
+    /// [`crate::TreeEvent::KeyPressed`].
+    KeyPressed { key: String, modifiers: Modifiers },
 }
 
 impl DataTableEvent {
@@ -3174,6 +3182,7 @@ impl DataTable {
     ) -> crate::Handled<DataTableEvent> {
         use crate::behaviour::nav::{FlatNav, NavKey};
         use crate::event::{Key, NamedKey};
+        use crate::interactive::WidgetAction;
         use crate::Handled;
 
         let mods = event.modifiers;
@@ -3227,8 +3236,19 @@ impl DataTable {
                 _ => Handled::Ignored,
             },
             // Typeahead matches the loaded rows only, which a windowed
-            // table's absolute cursor does not index.
+            // table's absolute cursor does not index. Reported via
+            // `KeyPressed` too, alongside whatever the jump itself
+            // resolves to, so an app with its own shortcut on the same
+            // key (a filter box's `/`, a rename session's letters) still
+            // sees it.
             Key::Char(c) if no_accel && !c.is_control() && self.items_window.is_none() => {
+                cx.emit(
+                    DataTableEvent::KeyPressed {
+                        key: c.to_string(),
+                        modifiers: event.modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
                 let labels: Vec<String> = self
                     .rows
                     .iter()
@@ -3248,7 +3268,16 @@ impl DataTable {
                     None => Handled::Consumed,
                 }
             }
-            _ => Handled::Ignored,
+            key => {
+                cx.emit(
+                    DataTableEvent::KeyPressed {
+                        key: crate::primitives::list::key_to_event_string(key),
+                        modifiers: event.modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
+                Handled::Ignored
+            }
         }
     }
 
