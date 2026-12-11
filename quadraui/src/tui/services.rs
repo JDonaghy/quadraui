@@ -1824,19 +1824,9 @@ impl TuiPlatformServices {
 
     /// Run `picker` through [`Self::run_nested_dialog_loop`]: paint it
     /// over the whole dialog viewport, resolve each event through its own
-    /// input handling, apply every browsing change, and resolve a
-    /// confirmation through `resolve_confirmed` (`None` when dismissed).
-    ///
-    /// `resolve_confirmed` is the one difference between
-    /// [`Self::show_file_open_dialog`]'s single-path contract and
-    /// [`Self::show_file_open_dialog_multi`]'s: the former just returns the
-    /// confirmed path unchanged, the latter checks the picker's own
-    /// [`PathPicker::marked_paths`] first.
-    fn run_path_picker<K: PickerKind, T>(
-        &self,
-        picker: PathPicker<K>,
-        resolve_confirmed: impl Fn(&PathPicker<K>, PathBuf) -> T,
-    ) -> Option<T> {
+    /// input handling, apply every browsing change, and return every
+    /// confirmed path ([`PathPicker::confirmed_paths`]; `None` when dismissed).
+    fn run_path_picker<K: PickerKind>(&self, picker: PathPicker<K>) -> Option<Vec<PathBuf>> {
         let picker = RefCell::new(picker);
         self.run_nested_dialog_loop(
             |backend, viewport| {
@@ -1847,7 +1837,7 @@ impl TuiPlatformServices {
                 let handled = picker.borrow().handle_event(event, visible_rows);
                 match handled {
                     Handled::Event(PathPickerAction::Confirmed { path }) => {
-                        NestedDialogStep::Resolved(resolve_confirmed(&picker.borrow(), path))
+                        NestedDialogStep::Resolved(picker.borrow().confirmed_paths(path))
                     }
                     Handled::Event(PathPickerAction::Cancelled) => NestedDialogStep::Cancelled,
                     Handled::Event(change) => {
@@ -1927,39 +1917,18 @@ impl PlatformServices for TuiPlatformServices {
     /// [`Self::show_file_save_dialog`] types those characters, so the
     /// destination filename can contain them.
     fn show_file_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        self.run_path_picker(
-            FilePicker::new(FilePickerMode::Open, root, opts.filters),
-            |_picker, path| path,
-        )
+        self.run_path_picker(FilePicker::from_dialog_options(FilePickerMode::Open, opts))?
+            .pop()
     }
 
     /// Nested draw-and-read loop over a [`FilePicker`] in
     /// [`FilePickerMode::Open`] with [`FilePicker::with_multi_select`]
     /// turned on — see [`Self::show_file_open_dialog`]'s doc for the
-    /// shared shape. `Tab` marks/unmarks the highlighted row without
-    /// closing the picker (painted as a `[x]`/`[ ]` prefix); `Enter`
-    /// resolves to every marked row ([`PathPicker::marked_paths`]) once at
-    /// least one is marked, falling back to the single highlighted row —
-    /// the same resolution [`Self::show_file_open_dialog`] uses — when
-    /// nothing has been marked, so a user who never touches `Tab` gets
-    /// exactly the single-file behavior they'd expect.
+    /// shared shape. `Tab` marks/unmarks the highlighted row; `Enter`
+    /// resolves through [`PathPicker::confirmed_paths`].
     fn show_file_open_dialog_multi(&self, opts: FileDialogOptions) -> Option<Vec<PathBuf>> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let picker =
-            FilePicker::new(FilePickerMode::Open, root, opts.filters).with_multi_select(true);
-        self.run_path_picker(picker, |picker, path| {
-            let marked = picker.marked_paths();
-            if marked.is_empty() {
-                vec![path]
-            } else {
-                marked
-            }
-        })
+        let picker = FilePicker::from_dialog_options(FilePickerMode::Open, opts);
+        self.run_path_picker(picker.with_multi_select(true))
     }
 
     /// Nested draw-and-read loop over a [`FilePicker`] in
@@ -1973,14 +1942,8 @@ impl PlatformServices for TuiPlatformServices {
     /// unchanged (`journal.md`, `my-notes.txt`, `Makefile-k8s`). Arrow
     /// keys still move the selection.
     fn show_file_save_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let mut picker = FilePicker::new(FilePickerMode::Save, root, opts.filters);
-        if let Some(name) = opts.initial_filename {
-            picker = picker.with_initial_filename(name);
-        }
-        self.run_path_picker(picker, |_picker, path| path)
+        let picker = FilePicker::from_dialog_options(FilePickerMode::Save, opts);
+        self.run_path_picker(picker)?.pop()
     }
 
     /// Nested draw-and-read loop over a [`FolderPicker`] — see
@@ -1997,13 +1960,8 @@ impl PlatformServices for TuiPlatformServices {
     /// and `k` as navigation before typing, so a folder named e.g.
     /// `my-app` can't be typed into the filter — arrow keys still reach it.
     fn show_folder_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        self.run_path_picker(
-            FolderPicker::rooted_at(root, Vec::new()),
-            |_picker, path| path,
-        )
+        self.run_path_picker(FolderPicker::from_dialog_options(opts))?
+            .pop()
     }
 
     /// Nested draw-and-read loop over a [`crate::compose::MessageDialog`] —

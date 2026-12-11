@@ -191,6 +191,22 @@ impl PathPicker<FileKind> {
         Self::with_kind(FileKind { mode, filters }, root)
     }
 
+    /// A file picker set up from a file dialog's options: rooted at
+    /// `opts.initial_dir` (else the process's current directory), listing
+    /// only `opts.filters`, and — in [`FilePickerMode::Save`] only — seeded
+    /// with `opts.initial_filename`. `opts.title` is not shown.
+    pub fn from_dialog_options(
+        mode: FilePickerMode,
+        opts: crate::backend::FileDialogOptions,
+    ) -> Self {
+        let root = dialog_root(opts.initial_dir);
+        let picker = Self::new(mode, root, opts.filters);
+        match opts.initial_filename {
+            Some(name) if mode == FilePickerMode::Save => picker.with_initial_filename(name),
+            _ => picker,
+        }
+    }
+
     /// Seed the query (the Save-mode destination filename), mirroring
     /// [`crate::backend::FileDialogOptions::initial_filename`]. The list
     /// stays unfiltered. Returns `self` for builder-style chaining.
@@ -203,6 +219,12 @@ impl PathPicker<FileKind> {
     pub fn mode(&self) -> FilePickerMode {
         self.kind.mode
     }
+}
+
+/// A dialog's browsing root: `initial_dir`, else the process's current
+/// directory.
+pub(crate) fn dialog_root(initial_dir: Option<PathBuf>) -> PathBuf {
+    initial_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
 // ── Filters ───────────────────────────────────────────────────────────────
@@ -268,6 +290,36 @@ mod tests {
         assert!(picker.paths.all_entries.contains(&PathBuf::from("a.rs")));
         assert!(picker.paths.all_entries.contains(&PathBuf::from("b.txt")));
         assert!(picker.paths.all_entries.contains(&PathBuf::from("sub")));
+    }
+
+    /// `from_dialog_options` seeds the query from `initial_filename` in
+    /// Save mode only, and lists the files under `initial_dir`.
+    #[test]
+    fn from_dialog_options_seeds_filename_only_in_save_mode() {
+        let tmp = scratch_dir_with(&["a.rs"], &[]);
+        let opts = crate::backend::FileDialogOptions {
+            initial_dir: Some(tmp.path().to_path_buf()),
+            initial_filename: Some("out.txt".into()),
+            ..Default::default()
+        };
+        let save = FilePicker::from_dialog_options(FilePickerMode::Save, opts.clone());
+        assert_eq!(save.paths.query, "out.txt");
+        assert!(save.paths.all_entries.contains(&PathBuf::from("a.rs")));
+        let open = FilePicker::from_dialog_options(FilePickerMode::Open, opts);
+        assert_eq!(open.paths.query, "");
+    }
+
+    /// `confirmed_paths` returns the marks when any exist, else just the
+    /// confirmed path.
+    #[test]
+    fn confirmed_paths_prefers_marks_over_the_confirmed_row() {
+        let tmp = scratch_dir_with(&["a.rs", "b.rs"], &[]);
+        let mut picker =
+            FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]).with_multi_select(true);
+        let row = tmp.path().join("a.rs");
+        assert_eq!(picker.confirmed_paths(row.clone()), vec![row.clone()]);
+        picker.paths.marked.push(PathBuf::from("b.rs"));
+        assert_eq!(picker.confirmed_paths(row), vec![tmp.path().join("b.rs")]);
     }
 
     /// A directory row's icon is `Icon::codicon("folder", "📁")` and a
