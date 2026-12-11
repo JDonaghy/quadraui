@@ -474,7 +474,7 @@ fn drag_row_detail(
     match widget {
         Some((widget, area)) if detail == HitDetail::WidgetBody => {
             let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
-            widget_row_at(widget.as_ref(), layout.as_ref(), point)
+            widget_row_at(widget.as_ref(), layout.as_ref(), area, point)
                 .map_or(detail, |index| HitDetail::Row { index })
         }
         _ => detail,
@@ -8808,6 +8808,9 @@ mod tests {
     /// [`DataTableLogic`], swapping the data-table band for a list one.
     struct ListLogic {
         list: quadraui::ListView,
+        /// Rows left blank above the list; non-zero paints the list as a
+        /// layout leaf below that header band instead of in its flat band.
+        top: f32,
         engine: InteractionEngine,
         sink: RefCell<RecordingSink>,
     }
@@ -8817,6 +8820,20 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             let mut hits = Vec::new();
+            if self.top > 0.0 {
+                let viewport = backend.viewport();
+                let area = Rect::new(0.0, self.top, viewport.width, viewport.height - self.top);
+                let node = LayoutNode::Leaf(LayoutLeaf {
+                    id: "list".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "list",
+                        widget: Rc::new(self.list.clone()),
+                    },
+                });
+                paint_layout(backend, area, &node, &mut hits);
+                self.engine.set_hits(hits);
+                return;
+            }
             draw_bands(
                 backend,
                 &{
@@ -8872,6 +8889,7 @@ mod tests {
         };
         let logic = ListLogic {
             list,
+            top: 0.0,
             engine: InteractionEngine::new(),
             sink: RefCell::new(RecordingSink::default()),
         };
@@ -9017,6 +9035,51 @@ mod tests {
             }),
             "expected a DragOver onto row 2: {:?}",
             dispatched
+        );
+    }
+
+    /// A `List` painted below a header band (its `area.y` is non-zero)
+    /// still reports the row actually under the pointer: the drag's
+    /// [`HitDetail::Row`] resolves the absolute press position against the
+    /// list's widget-local row rects, not the frame origin.
+    #[test]
+    fn drag_on_a_list_painted_below_a_header_carries_the_pressed_rows_detail() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.app_mut().top = 3.0;
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+            },
+        )]));
+
+        let (x1, y1) = driver.find("item 1").expect("item 1 is painted");
+        assert!(y1 >= 3.0, "item 1 is painted below the header band");
+        driver.mouse_down(x1, y1);
+        let (x2, y2) = driver.find("item 2").expect("item 2 is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.first(),
+            Some(&DragGestureWireEvent::DragStarted {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 1 },
+            }),
+            "{dispatched:?}"
+        );
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 1 },
+                target: WidgetId::new("list"),
+                target_detail: HitDetail::Row { index: 2 },
+            }),
+            "expected a DragOver onto row 2: {dispatched:?}"
         );
     }
 
