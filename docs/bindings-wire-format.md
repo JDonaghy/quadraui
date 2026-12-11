@@ -794,6 +794,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_DataTableEventColumnResized`](#wire-_datatableeventcolumnresized)
 - [`_DataTableEventContextMenuRequested`](#wire-_datatableeventcontextmenurequested)
 - [`_DataTableEventHeaderClicked`](#wire-_datatableeventheaderclicked)
+- [`_DataTableEventKeyPressed`](#wire-_datatableeventkeypressed)
 - [`_DataTableEventRowActivated`](#wire-_datatableeventrowactivated)
 - [`_DataTableEventRowClicked`](#wire-_datatableeventrowclicked)
 - [`_DataTableEventRowDoubleClicked`](#wire-_datatableeventrowdoubleclicked)
@@ -1018,6 +1019,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableEventChildrenRequested`](#wire-_treetableeventchildrenrequested)
 - [`_TreeTableEventColumnResized`](#wire-_treetableeventcolumnresized)
 - [`_TreeTableEventContextMenuRequested`](#wire-_treetableeventcontextmenurequested)
+- [`_TreeTableEventKeyPressed`](#wire-_treetableeventkeypressed)
 - [`_TreeTableEventRowActivated`](#wire-_treetableeventrowactivated)
 - [`_TreeTableEventRowClicked`](#wire-_treetableeventrowclicked)
 - [`_TreeTableEventRowDoubleClicked`](#wire-_treetableeventrowdoubleclicked)
@@ -1947,6 +1949,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ColumnFocused` | `_DataTableEventColumnFocused` | Left/Right moved the keyboard's column cursor to `col`. |
 | `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
+| `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
 
 <a id="wire-datatableglyphs"></a>
 #### `DataTableGlyphs`
@@ -4518,7 +4521,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowDoubleClicked` | `_TreeEventRowDoubleClicked` | Double-click on a row (typically "open" / "activate"). |
 | `RowToggleExpand` | `_TreeEventRowToggleExpand` | The chevron was clicked, or Space/arrow-keys expanded/collapsed a branch. |
 | `SelectionChanged` | `_TreeEventSelectionChanged` | Keyboard selection moved to a new row. |
-| `KeyPressed` | `_TreeEventKeyPressed` | A key was pressed while the tree had focus and the primitive did not consume it. |
+| `KeyPressed` | `_TreeEventKeyPressed` | A key was pressed while the tree had focus. |
 | `SelectionSet` | `_TreeEventSelectionSet` | The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd click toggled a row, Shift click/extend selected a range, or a keyboard extension grew the set. |
 | `RowRenameChanged` | `_TreeEventRowRenameChanged` | A keystroke was applied to the row at `path`'s `TreeRow::edit` — a character typed/deleted, or the cursor/selection moved. |
 | `RowRenameCommitted` | `_TreeEventRowRenameCommitted` | Enter was pressed while renaming the row at `path`: the app should apply `text` as the row's new name and clear `edit` back to `None`. |
@@ -4658,6 +4661,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ChildrenRequested` | `_TreeTableEventChildrenRequested` | Expanding a `TreeTableNode::children_pending` branch: the app should load its children and supply them, clearing the flag. |
 | `ContextMenuRequested` | `_TreeTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
 | `RowClicked` | `_TreeTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones. |
+| `KeyPressed` | `_TreeTableEventKeyPressed` | A key was pressed while the table had focus and tree navigation had no use for it. |
 
 <a id="wire-treetablenode"></a>
 #### `TreeTableNode`
@@ -5174,6 +5178,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
+
+<a id="wire-_datatableeventkeypressed"></a>
+#### `_DataTableEventKeyPressed`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `key` | `string` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
 
 <a id="wire-_datatableeventrowactivated"></a>
 #### `_DataTableEventRowActivated`
@@ -7074,6 +7086,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `idx` | `number` | yes |  |
 | `path` | `number[]` | yes |  |
 | `position` | `Point` | yes |  |
+
+<a id="wire-_treetableeventkeypressed"></a>
+#### `_TreeTableEventKeyPressed`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `key` | `string` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
 
 <a id="wire-_treetableeventrowactivated"></a>
 #### `_TreeTableEventRowActivated`
