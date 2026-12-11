@@ -903,6 +903,22 @@ fn service_result(what: &str, result: ServiceResult<()>) -> PyResult<()> {
     result.map_err(|err| InternalError::new_err(format!("{what}: {err:?}")))
 }
 
+/// Runs `f` against the lazily constructed, lifetime-persistent clipboard
+/// `TuiBackend` behind `cell` -- shared by [`QuiApp::clipboard_backend`]
+/// and [`QuiAppActions`]'s own clipboard methods, which hold a clone of
+/// the same `Rc` so a handler can reach the clipboard without re-borrowing
+/// the `QuiApp` pyclass instance itself. See [`QuiApp`]'s `clipboard`
+/// field doc for why the backend is constructed once and kept alive
+/// rather than fresh per call.
+fn with_clipboard_backend<R>(
+    cell: &Rc<RefCell<Option<TuiBackend>>>,
+    f: impl FnOnce(&TuiBackend) -> R,
+) -> R {
+    let mut slot = cell.borrow_mut();
+    let backend = slot.get_or_insert_with(TuiBackend::new);
+    f(backend)
+}
+
 /// Maps a [`quadraui_binding_core::services`] call's [`ServiceError`] to
 /// this binding's own exception taxonomy, prefixed with `what` -- the one
 /// place every `quadraui-py` platform-services method (update, power-save
@@ -2275,7 +2291,15 @@ struct QuiApp {
     /// X11/Wayland clipboard-serving thread to keep running: constructing
     /// and dropping a fresh `TuiBackend` per call would risk the clipboard
     /// being silently cleared again right after a write.
-    clipboard: Option<TuiBackend>,
+    ///
+    /// `Rc<RefCell<..>>`, not a bare field, so [`QuiApp::actions`] can hand
+    /// a [`QuiAppActions`] a clone of the same cell: clipboard access never
+    /// touches `self.driver` (the live `(Backend, PyAppLogic)` pair a
+    /// handler's own dispatch already holds borrowed), so
+    /// `QuiAppActions`'s clipboard methods apply straight through this
+    /// cell instead of going through the deferred-action queue every
+    /// other `QuiAppActions` method uses.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
     /// Set once `run_native` has moved this app's [`PyAppLogic`] into a
     /// native window. A later `run_native` call on the same `QuiApp` raises
     /// `NativeAlreadyRunError` instead of silently opening a window backed
@@ -2506,9 +2530,19 @@ impl QuiAppWaker {
 /// equally under `step`/`run`, `run_tui`, and `run_native` (`gtk`/`macos`/
 /// `win`): whichever live [`Backend`] that dispatch was given is the one
 /// each queued action lands on.
+///
+/// `clipboard_write_text`/`clipboard_read_file_list`/
+/// `clipboard_write_file_list` are the one exception to "queued, applied
+/// after the handler returns": see
+/// [`QuiAppActions::clipboard_write_text`]'s own doc for why those apply
+/// immediately instead.
 #[pyclass(module = "quadraui", unsendable)]
 struct QuiAppActions {
     queue: Rc<RefCell<VecDeque<DeferredAction>>>,
+    /// Shares `QuiApp`'s own lazily constructed clipboard `TuiBackend` —
+    /// see that field's doc comment on [`QuiApp`] for why clipboard access
+    /// never needs to go through `queue`.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
 }
 
 #[pymethods]
@@ -2890,6 +2924,58 @@ impl QuiAppActions {
             ));
         Ok(())
     }
+
+    /// Writes `text` to the system clipboard — same effect as
+    /// [`QuiApp::clipboard_write_text`], usable from inside a registered
+    /// event/tick handler where calling that method directly on `QuiApp`
+    /// raises PyO3's raw `RuntimeError: Already borrowed`.
+    ///
+    /// Unlike every other method on this type, this does not queue a
+    /// [`DeferredAction`] for [`flush_deferred_actions`] to apply once the
+    /// handler returns: clipboard access only ever touches this app's own
+    /// standalone clipboard `TuiBackend` (see [`QuiApp`]'s `clipboard`
+    /// field doc), never the live `(Backend, PyAppLogic)` pair a handler's
+    /// dispatch already holds borrowed, so there is nothing that needs
+    /// deferring — this calls straight through the `Rc<RefCell<..>>` cell
+    /// shared with `QuiApp`, which is exactly how `QuiApp`'s own
+    /// `clipboard_write_text` reaches it.
+    fn clipboard_write_text(&self, text: &str) -> PyResult<()> {
+        with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().write_text(text)
+        });
+        Ok(())
+    }
+
+    /// Reads the list of file paths currently on the clipboard (a
+    /// Finder/Explorer copy), as a list of their string representations —
+    /// same effect, same `None` collapsing of "empty" and "unsupported",
+    /// as [`QuiApp::clipboard_read_file_list`]. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_read_file_list(&self) -> PyResult<Option<Vec<String>>> {
+        Ok(with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().read_file_list()
+        })
+        .ok()
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        }))
+    }
+
+    /// Writes `paths` to the clipboard as a file-path list — same effect
+    /// as [`QuiApp::clipboard_write_file_list`]. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_write_file_list(&self, paths: Vec<String>) -> PyResult<()> {
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().write_file_list(&paths)
+        })
+        .map_err(|err| InternalError::new_err(format!("clipboard_write_file_list: {err:?}")))
+    }
 }
 
 /// Applies every action queued on `app_logic.deferred_actions` directly
@@ -3069,7 +3155,7 @@ impl QuiApp {
             driver,
             pending_events: VecDeque::new(),
             poisoned: false,
-            clipboard: None,
+            clipboard: Rc::new(RefCell::new(None)),
             #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
             native_consumed: false,
             current_waker,
@@ -3334,13 +3420,17 @@ impl QuiApp {
     /// Returns a [`QuiAppActions`] handle: an object a registered event
     /// handler can call `show_overlay`/`dismiss_overlay`/`send_notification`/
     /// `open_path`/
-    /// `reveal_in_file_manager`/`move_to_trash`/`restore_from_trash` on
-    /// instead of this `QuiApp` itself, since the handler already holds
-    /// this app's one mutable borrow for the whole dispatch that invoked
-    /// it and a direct call on `self` from there raises "already
-    /// borrowed" — see [`QuiAppActions`]'s own doc for the full story and
-    /// [`flush_deferred_actions`] for when and how a queued action is
-    /// actually applied.
+    /// `reveal_in_file_manager`/`move_to_trash`/`restore_from_trash`/
+    /// `clipboard_write_text`/`clipboard_read_file_list`/
+    /// `clipboard_write_file_list` on instead of this `QuiApp` itself,
+    /// since the handler already holds this app's one mutable borrow for
+    /// the whole dispatch that invoked it and a direct call on `self` from
+    /// there raises "already borrowed" — see [`QuiAppActions`]'s own doc
+    /// for the full story and [`flush_deferred_actions`] for when and how
+    /// a queued action is actually applied. The clipboard methods are the
+    /// one exception: they apply immediately rather than through that
+    /// queue — see [`QuiAppActions::clipboard_write_text`]'s own doc for
+    /// why that is still sound.
     ///
     /// Call this once up front, same restriction [`Self::waker`]'s own doc
     /// gives for the same reason: `QuiApp` is `unsendable` and blocks the
@@ -3356,6 +3446,7 @@ impl QuiApp {
         }
         Ok(QuiAppActions {
             queue: self.driver.app().deferred_actions.clone(),
+            clipboard: self.clipboard.clone(),
         })
     }
 
@@ -4124,10 +4215,7 @@ impl QuiApp {
     /// `run_tui(mouse=False)` to leave that native selection usable too.
     fn clipboard_write_text(&mut self, text: &str) -> PyResult<()> {
         self.guarded(|app| {
-            app.clipboard_backend()
-                .services()
-                .clipboard()
-                .write_text(text);
+            app.clipboard_backend(|backend| backend.services().clipboard().write_text(text));
             Ok(())
         })
     }
@@ -4135,7 +4223,9 @@ impl QuiApp {
     /// Reads the system clipboard's current plain-text contents, or `None`
     /// on an empty / non-text clipboard, or a platform error reading it.
     fn clipboard_read_text(&mut self) -> PyResult<Option<String>> {
-        self.guarded(|app| Ok(app.clipboard_backend().services().clipboard().read_text()))
+        self.guarded(|app| {
+            Ok(app.clipboard_backend(|backend| backend.services().clipboard().read_text()))
+        })
     }
 
     /// Reads the X11/Wayland PRIMARY selection — the platform convention
@@ -4147,11 +4237,9 @@ impl QuiApp {
     /// `run_native` backend (if any) is active.
     fn clipboard_read_primary_selection(&mut self) -> PyResult<Option<String>> {
         self.guarded(|app| {
-            Ok(app
-                .clipboard_backend()
-                .services()
-                .clipboard()
-                .read_primary_selection())
+            Ok(app.clipboard_backend(|backend| {
+                backend.services().clipboard().read_primary_selection()
+            }))
         })
     }
 
@@ -4175,10 +4263,7 @@ impl QuiApp {
     fn clipboard_read_image(&mut self) -> PyResult<Option<(u32, u32, Vec<u8>)>> {
         self.guarded(|app| {
             Ok(app
-                .clipboard_backend()
-                .services()
-                .clipboard()
-                .read_image()
+                .clipboard_backend(|backend| backend.services().clipboard().read_image())
                 .ok()
                 .map(|img| (img.width, img.height, img.pixels)))
         })
@@ -4211,15 +4296,14 @@ impl QuiApp {
                     pixels.len()
                 )));
             }
-            app.clipboard_backend()
-                .services()
-                .clipboard()
-                .write_image(&RgbaImage {
+            app.clipboard_backend(|backend| {
+                backend.services().clipboard().write_image(&RgbaImage {
                     width,
                     height,
                     pixels,
                 })
-                .map_err(|err| InternalError::new_err(format!("clipboard_write_image: {err:?}")))
+            })
+            .map_err(|err| InternalError::new_err(format!("clipboard_write_image: {err:?}")))
         })
     }
 
@@ -4229,11 +4313,10 @@ impl QuiApp {
     /// `Unsupported` on TUI, which has no HTML clipboard channel.
     fn clipboard_write_html(&mut self, html: &str, alt_text: &str) -> PyResult<()> {
         self.guarded(|app| {
-            app.clipboard_backend()
-                .services()
-                .clipboard()
-                .write_html(html, alt_text)
-                .map_err(|err| InternalError::new_err(format!("clipboard_write_html: {err:?}")))
+            app.clipboard_backend(|backend| {
+                backend.services().clipboard().write_html(html, alt_text)
+            })
+            .map_err(|err| InternalError::new_err(format!("clipboard_write_html: {err:?}")))
         })
     }
 
@@ -4246,10 +4329,7 @@ impl QuiApp {
     fn clipboard_read_file_list(&mut self) -> PyResult<Option<Vec<String>>> {
         self.guarded(|app| {
             Ok(app
-                .clipboard_backend()
-                .services()
-                .clipboard()
-                .read_file_list()
+                .clipboard_backend(|backend| backend.services().clipboard().read_file_list())
                 .ok()
                 .map(|paths| {
                     paths
@@ -4257,6 +4337,24 @@ impl QuiApp {
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect()
                 }))
+        })
+    }
+
+    /// Writes `paths` to the clipboard as a file-path list (the write
+    /// twin of [`Self::clipboard_read_file_list`]), for a Python app that
+    /// wants to hand another app (a Finder/Explorer window, a terminal
+    /// drop target) a multi-file copy rather than plain text. Raises
+    /// `InternalError` on failure, including `Unsupported` on every
+    /// backend today — see [`quadraui::Clipboard::write_file_list`]'s own
+    /// doc: it is a backend-neutral seam only, with no native
+    /// implementation (TUI, GTK, macOS, Win) wired up yet.
+    fn clipboard_write_file_list(&mut self, paths: Vec<String>) -> PyResult<()> {
+        self.guarded(|app| {
+            let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+            app.clipboard_backend(|backend| backend.services().clipboard().write_file_list(&paths))
+                .map_err(|err| {
+                    InternalError::new_err(format!("clipboard_write_file_list: {err:?}"))
+                })
         })
     }
 
@@ -5829,11 +5927,14 @@ impl QuiApp {
         )
     }
 
-    /// Returns this app's lazily constructed, lifetime-persistent
+    /// Runs `f` against this app's lazily constructed, lifetime-persistent
     /// clipboard backend — see the `clipboard` field's doc comment for why
-    /// it must not be constructed fresh per call.
-    fn clipboard_backend(&mut self) -> &TuiBackend {
-        self.clipboard.get_or_insert_with(TuiBackend::new)
+    /// it must not be constructed fresh per call. A thin wrapper over
+    /// [`with_clipboard_backend`], the same free function
+    /// [`QuiAppActions`]'s own clipboard methods call directly on their
+    /// cloned `Rc`.
+    fn clipboard_backend<R>(&self, f: impl FnOnce(&TuiBackend) -> R) -> R {
+        with_clipboard_backend(&self.clipboard, f)
     }
 
     /// Shared body of `show_overlay`: runs `open` against this app's live
@@ -6675,6 +6776,7 @@ def render():
             let mut app_logic = PyAppLogic::default();
             let actions = QuiAppActions {
                 queue: app_logic.deferred_actions.clone(),
+                clipboard: Rc::new(RefCell::new(None)),
             };
             let locals = PyDict::new(py);
             locals

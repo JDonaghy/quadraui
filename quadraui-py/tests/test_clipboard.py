@@ -82,6 +82,7 @@ def test_richer_clipboard_bindings_are_present():
     assert hasattr(app, "clipboard_write_image")
     assert hasattr(app, "clipboard_write_html")
     assert hasattr(app, "clipboard_read_file_list")
+    assert hasattr(app, "clipboard_write_file_list")
     assert hasattr(app, "clipboard_read_primary_selection")
 
 
@@ -123,3 +124,14 @@ def test_clipboard_read_file_list_is_none_on_a_text_only_backend():
 def test_clipboard_read_primary_selection_is_none_on_a_text_only_backend():
     app = QuiApp(40, 20)
     assert app.clipboard_read_primary_selection() is None
+
+
+def test_clipboard_write_file_list_raises_internal_error_on_unsupported_backend():
+    # `Clipboard::write_file_list` is a backend-neutral seam with no
+    # per-backend override yet (see its doc in `quadraui/src/backend.rs`),
+    # so every backend -- including the headless `TuiBackend` this binding's
+    # `clipboard_backend` always wraps -- takes the trait's `Unsupported`
+    # default, deterministically.
+    app = QuiApp(40, 20)
+    with pytest.raises(InternalError):
+        app.clipboard_write_file_list(["/tmp/a.txt", "/tmp/b.txt"])
