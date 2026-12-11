@@ -1095,8 +1095,8 @@ export interface LayoutSidebarPanelNode {
 
 export interface LayoutSidebarPanelPayload {
   content: LayoutNode;
-  draggable?: boolean | null; // Whether this panel can be picked up and dragged, the same `"draggable"` flag a leaf's `LeafCommon` carries.
-  drop_target?: boolean | null; // Whether this panel accepts a drop, the same `"drop_target"` flag a leaf's `LeafCommon` carries.
+  draggable?: boolean | null; // Same `"draggable"` flag a leaf's `LeafCommon` carries.
+  drop_target?: boolean | null; // Same `"drop_target"` flag a leaf's `LeafCommon` carries.
   id: string;
   toolbar?: Toolbar | null;
   toolbar_height?: number | null;
