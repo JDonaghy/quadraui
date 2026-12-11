@@ -25,13 +25,17 @@
 //! `TuiBackend` answers with `BackendError::Unsupported` for every one.
 //!
 //! `openPath`/`revealInFileManager`/`moveToTrash`/`restoreFromTrash`/
-//! `sendNotification` each has a deferred-queue twin on [`QuiAppActions`]
+//! `sendNotification`/`showFileOpenDialog`/`showFileSaveDialog`/
+//! `showFolderDialog` each has a deferred-queue twin on [`QuiAppActions`]
 //! for use from inside a registered handler/tick callback (which cannot
 //! call back into `QuiApp` itself -- see [`QuiApp::check_not_dispatching`]).
-//! The methods below are the direct, top-level-script-only versions.
+//! The methods below are the direct, top-level-script-only versions. A
+//! dialog's twin is applied by [`flush_deferred_dialogs`] rather than
+//! [`flush_deferred_actions`] (`lib.rs`), since it is the one deferred call
+//! that must hand a result back to script code once it resolves, rather
+//! than firing and forgetting.
 
 use super::*;
-use quadraui::FileDialogOptions;
 use std::path::Path;
 
 #[napi]
@@ -62,6 +66,13 @@ impl QuiApp {
     /// immediately, with nothing queued). Returns the confirmed path, or
     /// `null` on cancel. `filters` is an array of `[label, [ext, ...]]`
     /// pairs, e.g. `[["Rust", ["rs"]]]`.
+    ///
+    /// Calling this from inside the registered event handler or render
+    /// callback raises `ReentrantCallError` -- call
+    /// [`QuiAppActions::show_file_open_dialog`] (via `QuiApp::actions()`)
+    /// from a handler instead; that one takes a callback instead of
+    /// returning the path, since the dialog only actually opens once the
+    /// current dispatch returns.
     #[napi(js_name = "showFileOpenDialog")]
     pub fn show_file_open_dialog(
         &mut self,
@@ -91,7 +102,9 @@ impl QuiApp {
     /// [`quadraui::PlatformServices::show_file_save_dialog`]. Same
     /// nested-loop/`queueDialogEvents` story as
     /// [`Self::show_file_open_dialog`]; `initial_filename` seeds the
-    /// picker's query field.
+    /// picker's query field. Same handler restriction as
+    /// [`Self::show_file_open_dialog`] -- call
+    /// [`QuiAppActions::show_file_save_dialog`] from a handler instead.
     #[napi(js_name = "showFileSaveDialog")]
     pub fn show_file_save_dialog(
         &mut self,
@@ -123,7 +136,9 @@ impl QuiApp {
     /// nested-loop/`queueDialogEvents` story as
     /// [`Self::show_file_open_dialog`], but drives
     /// [`quadraui::compose::FolderPicker`] instead of
-    /// `FilePicker`.
+    /// `FilePicker`. Same handler restriction as
+    /// [`Self::show_file_open_dialog`] -- call
+    /// [`QuiAppActions::show_folder_dialog`] from a handler instead.
     #[napi(js_name = "showFolderDialog")]
     pub fn show_folder_dialog(
         &mut self,
@@ -786,4 +801,91 @@ pub fn install_crash_handler_js(cfg: Unknown) -> Result<()> {
     let cfg = to_descriptor_value(cfg)
         .map_err(|detail| invalid_descriptor_error(format!("installCrashHandler: {detail}")))?;
     install_crash_handler(cfg).map_err(|err| service_error_to_napi("installCrashHandler", err))
+}
+
+#[napi]
+impl QuiAppActions {
+    /// Queues a [`DeferredDialog`] opening a file-open picker -- the
+    /// deferred-queue twin of [`QuiApp::show_file_open_dialog`], for use
+    /// from inside a registered handler/tick callback, which can't call
+    /// that method directly (it needs this `QuiApp`'s own `&mut self`,
+    /// already held for the whole dispatch). `callback` is called with the
+    /// confirmed path, or `null` on cancel, once [`flush_deferred_dialogs`]
+    /// opens the dialog right after the current dispatch finishes -- the
+    /// same calling convention [`QuiApp::set_handler`]'s registered
+    /// handler itself gets, one JS value, not a Node-style
+    /// `(err, result)` pair, since opening a dialog cannot itself raise
+    /// the way e.g. a filesystem read can.
+    #[napi(js_name = "showFileOpenDialog")]
+    pub fn show_file_open_dialog(
+        &self,
+        title: Option<String>,
+        initial_dir: Option<String>,
+        filters: Option<Vec<(String, Vec<String>)>>,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        let opts = FileDialogOptions {
+            title,
+            initial_dir: initial_dir.map(PathBuf::from),
+            initial_filename: None,
+            filters: filters.unwrap_or_default(),
+        };
+        self.dialogs.borrow_mut().push_back(DeferredDialog {
+            kind: DialogKind::FileOpen,
+            opts,
+            callback: callback.create_ref()?,
+        });
+        Ok(())
+    }
+
+    /// Queues a [`DeferredDialog`] opening a file-save picker -- the
+    /// deferred-queue twin of [`QuiApp::show_file_save_dialog`]. Same
+    /// calling convention as [`Self::show_file_open_dialog`];
+    /// `initial_filename` seeds the picker's query field.
+    #[napi(js_name = "showFileSaveDialog")]
+    pub fn show_file_save_dialog(
+        &self,
+        title: Option<String>,
+        initial_dir: Option<String>,
+        initial_filename: Option<String>,
+        filters: Option<Vec<(String, Vec<String>)>>,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        let opts = FileDialogOptions {
+            title,
+            initial_dir: initial_dir.map(PathBuf::from),
+            initial_filename,
+            filters: filters.unwrap_or_default(),
+        };
+        self.dialogs.borrow_mut().push_back(DeferredDialog {
+            kind: DialogKind::FileSave,
+            opts,
+            callback: callback.create_ref()?,
+        });
+        Ok(())
+    }
+
+    /// Queues a [`DeferredDialog`] opening a directory picker -- the
+    /// deferred-queue twin of [`QuiApp::show_folder_dialog`]. Same calling
+    /// convention as [`Self::show_file_open_dialog`].
+    #[napi(js_name = "showFolderDialog")]
+    pub fn show_folder_dialog(
+        &self,
+        title: Option<String>,
+        initial_dir: Option<String>,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        let opts = FileDialogOptions {
+            title,
+            initial_dir: initial_dir.map(PathBuf::from),
+            initial_filename: None,
+            filters: Vec::new(),
+        };
+        self.dialogs.borrow_mut().push_back(DeferredDialog {
+            kind: DialogKind::FolderOpen,
+            opts,
+            callback: callback.create_ref()?,
+        });
+        Ok(())
+    }
 }

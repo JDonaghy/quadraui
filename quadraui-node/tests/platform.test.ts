@@ -156,6 +156,81 @@ test("showFileSaveDialog seeds the initial filename", () => {
   assert.equal(result, path.join(dir, "untitled.txt"));
 });
 
+// ─── Deferred dialog twin (QuiAppActions) ───────────────────────────────
+//
+// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog` called
+// directly from inside a registered handler raise `ReentrantCallError`
+// (`tests/reentrant_call_guard.test.ts` covers that message) -- exactly
+// the button-click-handler scenario a real app needs a file dialog from.
+// `actions().showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`
+// are each callable from there instead: this section proves the dialog
+// still opens and resolves -- via the callback argument, since the
+// dialog itself only actually runs once the handler's own dispatch
+// returns -- for a confirmed path and for a cancelled one.
+
+test("actions().showFileOpenDialog resolves the picked path via its callback, queued from a handler", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "report.txt"), "hi");
+  const app = new QuiApp(60, 20);
+  const actions = app.actions();
+
+  app.queueDialogEvents([
+    keyChar("r"),
+    keyChar("e"),
+    keyChar("p"),
+    keyChar("o"),
+    keyChar("r"),
+    keyChar("t"),
+    keyEnter(),
+  ]);
+
+  let resolved: unknown = "callback never ran";
+  app.setHandler(() => {
+    actions.showFileOpenDialog(undefined, dir, null, (result: unknown) => {
+      resolved = result;
+    });
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+
+  assert.equal(resolved, path.join(dir, "report.txt"));
+});
+
+test("actions().showFileSaveDialog seeds the initial filename and resolves it via its callback", () => {
+  const dir = tmpDir();
+  const app = new QuiApp(60, 20);
+  const actions = app.actions();
+  app.queueDialogEvents([keyEnter()]);
+
+  let resolved: unknown = "callback never ran";
+  app.setHandler(() => {
+    actions.showFileSaveDialog(undefined, dir, "untitled.txt", null, (result: unknown) => {
+      resolved = result;
+    });
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+
+  assert.equal(resolved, path.join(dir, "untitled.txt"));
+});
+
+test("actions().showFolderDialog resolves null via its callback when cancelled", () => {
+  const dir = tmpDir();
+  const app = new QuiApp(40, 20);
+  const actions = app.actions();
+  app.queueDialogEvents([keyEscape()]);
+
+  let resolved: unknown = "callback never ran";
+  app.setTickHandler(() => {
+    actions.showFolderDialog(undefined, dir, (result: unknown) => {
+      resolved = result;
+    });
+  });
+  app.step();
+
+  assert.equal(resolved, null);
+});
+
 // ─── System theme / platform identity ──────────────────────────────────
 
 test("systemTheme reports dark from COLORFGBG", () => {
