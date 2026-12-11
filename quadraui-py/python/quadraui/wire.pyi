@@ -876,7 +876,7 @@ HeaderHit = Union[Literal['Chevron', 'TitleArea'], _HeaderHitDict]
 HelpOverlayAction = Literal['Opened', 'Closed']
 
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
-HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter]
+HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow]
 
 # `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
 Icon = Union[_Icon1, _Icon2]
@@ -2887,6 +2887,11 @@ class _FormEventToolbarButtonClicked(TypedDict):
 
 class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
+
+class _HitDetailRow(TypedDict):
+    """Landed on row `index` of a `quadraui::ListView`/`quadraui::DataTable`/ `quadraui::TreeTable` leaf, refining that leaf's own `Self::WidgetBody` with the row address a drag needs (e.g. reordering a `List` by its own backing index). Built only by `widget_row_at`, called from the two `crate::drag::GestureDrag` arm (`MouseDown`) and continue (`MouseMoved`) sites in `crate::engine::InteractionEngine::handle` — never by `hit_test_painted` itself, which keeps resolving every other click/hover through the existing `WidgetBody` gate unchanged, so a row's own click/selection semantics are unaffected by this refinement."""
+    index: int
+    kind: Literal['row']
 
 class _HitDetailScrollBody(TypedDict):
     """Landed inside a `crate::layout::LayoutNode::Scroll`'s viewport but on no more specific descendant hit — e.g. empty space between stacked content items. Carries no sub-region detail, mirroring `Self::WidgetBody`; the binding's own wheel routing uses this to resolve which `Scroll` a wheel event targets."""

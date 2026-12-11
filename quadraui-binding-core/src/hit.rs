@@ -214,6 +214,60 @@ pub enum HitDetail {
     ScrollScrollbarThumb,
     /// Landed after a `Scroll`'s own scrollbar thumb (page-down/right zone).
     ScrollScrollbarTrackAfter,
+    /// Landed on row `index` of a [`quadraui::ListView`]/[`quadraui::DataTable`]/
+    /// [`quadraui::TreeTable`] leaf, refining that leaf's own
+    /// [`Self::WidgetBody`] with the row address a drag needs (e.g.
+    /// reordering a `List` by its own backing index). Built only by
+    /// [`widget_row_at`], called from the two
+    /// [`crate::drag::GestureDrag`] arm (`MouseDown`) and continue
+    /// (`MouseMoved`) sites in
+    /// [`crate::engine::InteractionEngine::handle`] — never by
+    /// [`hit_test_painted`] itself, which keeps resolving every other
+    /// click/hover through the existing `WidgetBody` gate unchanged, so a
+    /// row's own click/selection semantics are unaffected by this
+    /// refinement.
+    Row {
+        index: usize,
+    },
+}
+
+/// The row index `point` (same ABSOLUTE frame as [`PaintedHit::Widget::area`])
+/// lands on within `widget`'s own `layout`, for whichever of
+/// [`quadraui::ListView`]/[`quadraui::DataTable`]/[`quadraui::TreeTable`]
+/// `widget` downcasts to via [`DynWidget::downcast_ref`] — `None` for every
+/// other widget kind, or when `point` lands on a non-row sub-part (a header,
+/// a scrollbar, a tree row's own expand chevron isn't addressed by this
+/// list, since [`crate::drag::GestureDrag`] only ever needs the row it
+/// belongs to, which `TreeTableSubPart::row` already folds a chevron hit
+/// into).
+///
+/// Reads `widget.sub_regions(layout)` — the same per-row rects
+/// [`quadraui::Interactive::sub_regions`] already exposes for hover/press —
+/// rather than re-deriving row geometry; `layout` must be `widget`'s own
+/// layout for the same `area` [`PaintedHit::Widget`] carries, same
+/// convention `hit_test_painted` and every other hit helper in this module
+/// follow.
+pub fn widget_row_at(
+    widget: &dyn DynWidget,
+    layout: &dyn quadraui::primitive::PrimitiveLayout,
+    point: Point,
+) -> Option<usize> {
+    let (_, sub) = widget
+        .sub_regions(layout)
+        .into_iter()
+        .rev()
+        .find(|(rect, _)| rect.contains(point))?;
+    if widget.downcast_ref::<quadraui::ListView>().is_some() {
+        quadraui::ListViewSubPart::from_sub_target(sub).and_then(quadraui::ListViewSubPart::item)
+    } else if widget.downcast_ref::<quadraui::DataTable>().is_some() {
+        quadraui::primitives::data_table::DataTableSubPart::from_sub_target(sub)
+            .and_then(quadraui::primitives::data_table::DataTableSubPart::row)
+    } else if widget.downcast_ref::<quadraui::TreeTable>().is_some() {
+        quadraui::primitives::tree_table::TreeTableSubPart::from_sub_target(sub)
+            .and_then(quadraui::primitives::tree_table::TreeTableSubPart::row)
+    } else {
+        None
+    }
 }
 
 /// Hit-tests `point` (in the backend's native absolute coordinate space,
@@ -337,7 +391,11 @@ pub fn set_event_widget(event: &mut UiEvent, id: WidgetId) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quadraui::Button;
+    use quadraui::primitive::{LayoutCtx, Primitive, PrimitiveLayout};
+    use quadraui::{
+        Button, Column, ColumnAlign, ColumnWidth, DataRow, DataTable, Decoration, ListItem,
+        ListView, ListViewSubPart, StyledText, TreeTable, TreeTableNode,
+    };
 
     /// A widget hit whose `area` reaches well past `viewport` on every
     /// side, standing in for a scroll's oversized atomic content.
@@ -500,5 +558,174 @@ mod tests {
     #[test]
     fn drag_roles_by_widget_id_of_an_empty_table_is_empty() {
         assert!(drag_roles_by_widget_id(&HashMap::new()).is_empty());
+    }
+
+    fn two_item_list() -> ListView {
+        ListView {
+            id: WidgetId::new("list:drag"),
+            title: None,
+            items: vec![
+                ListItem {
+                    text: StyledText::plain("alpha"),
+                    icon: None,
+                    detail: None,
+                    decoration: Decoration::Normal,
+                },
+                ListItem {
+                    text: StyledText::plain("beta"),
+                    icon: None,
+                    detail: None,
+                    decoration: Decoration::Normal,
+                },
+            ],
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    fn two_row_table(id: &str) -> DataTable {
+        DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
+            id: WidgetId::new(id),
+            columns: vec![Column {
+                title: "Name".into(),
+                width: ColumnWidth::Flex(1.0),
+                align: ColumnAlign::Left,
+            }],
+            rows: vec![
+                DataRow {
+                    cells: vec![StyledText::plain("alpha")],
+                    decoration: Decoration::Normal,
+                },
+                DataRow {
+                    cells: vec![StyledText::plain("beta")],
+                    decoration: Decoration::Normal,
+                },
+            ],
+            selected_idx: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: None,
+            has_focus: true,
+            show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: vec![],
+            footer: None,
+            bordered: false,
+            striped: false,
+            glyphs: None,
+        }
+    }
+
+    fn two_row_tree_table() -> TreeTable {
+        TreeTable::new(
+            two_row_table("tree_table:drag"),
+            vec![
+                TreeTableNode::new(vec![0], 0),
+                TreeTableNode::new(vec![1], 0),
+            ],
+        )
+    }
+
+    /// The absolute center point of `widget`'s own row `index` sub-region,
+    /// read back from [`DynWidget::sub_regions`] itself — never a
+    /// hardcoded coordinate — so a layout change to any of these widgets'
+    /// row geometry can't make this test pass for the wrong reason.
+    fn row_center(
+        widget: &dyn DynWidget,
+        layout: &dyn PrimitiveLayout,
+        sub: quadraui::interactive::SubTarget,
+    ) -> Point {
+        let (rect, _) = widget
+            .sub_regions(layout)
+            .into_iter()
+            .find(|(_, s)| *s == sub)
+            .expect("row sub-region is present");
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    /// [`widget_row_at`]'s whole contract for a [`ListView`]: a point inside
+    /// row 1's own painted sub-region resolves to that row's index.
+    #[test]
+    fn widget_row_at_resolves_a_list_items_own_row() {
+        let list = two_item_list();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&list, &ctx, Rect::new(0.0, 0.0, 20.0, 10.0));
+        let widget: &dyn DynWidget = &list;
+        let point = row_center(widget, &layout, ListViewSubPart::Item(1).sub_target());
+        assert_eq!(widget_row_at(widget, &layout, point), Some(1));
+    }
+
+    /// Same contract for a [`DataTable`]: lands on `DataTableSubPart::Row`,
+    /// decoded through that type's own `row()` rather than `ListViewSubPart`'s.
+    #[test]
+    fn widget_row_at_resolves_a_data_tables_own_row() {
+        let table = two_row_table("table:drag");
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&table, &ctx, Rect::new(0.0, 0.0, 20.0, 10.0));
+        let widget: &dyn DynWidget = &table;
+        let point = row_center(
+            widget,
+            &layout,
+            quadraui::primitives::data_table::DataTableSubPart::Row(1).sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, point), Some(1));
+    }
+
+    /// Same contract for a [`TreeTable`]: lands on the wrapped table's own
+    /// row, decoded through `TreeTableSubPart::row()`.
+    #[test]
+    fn widget_row_at_resolves_a_tree_tables_own_row() {
+        let tree_table = two_row_tree_table();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&tree_table, &ctx, Rect::new(0.0, 0.0, 30.0, 10.0));
+        let widget: &dyn DynWidget = &tree_table;
+        let point = row_center(
+            widget,
+            &layout,
+            quadraui::primitives::tree_table::TreeTableSubPart::Table(
+                quadraui::primitives::data_table::DataTableSubPart::Row(1),
+            )
+            .sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, point), Some(1));
+    }
+
+    /// A point that misses every sub-region entirely (far outside the
+    /// widget's own painted area) resolves to no row, not a panic or a
+    /// stale index.
+    #[test]
+    fn widget_row_at_misses_a_point_outside_every_sub_region() {
+        let list = two_item_list();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&list, &ctx, Rect::new(0.0, 0.0, 20.0, 10.0));
+        let widget: &dyn DynWidget = &list;
+        assert_eq!(
+            widget_row_at(widget, &layout, Point::new(1000.0, 1000.0)),
+            None
+        );
+    }
+
+    /// A widget kind this function doesn't special-case (a plain
+    /// [`Button`]) never resolves to a row, whatever `point` is — the
+    /// downcast chain simply finds nothing to decode.
+    #[test]
+    fn widget_row_at_is_none_for_a_widget_kind_with_no_row_concept() {
+        let button = Button::new(WidgetId::new("btn:drag"), "Go");
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&button, &ctx, Rect::new(0.0, 0.0, 10.0, 1.0));
+        let widget: &dyn DynWidget = &button;
+        assert_eq!(widget_row_at(widget, &layout, Point::new(1.0, 0.0)), None);
     }
 }

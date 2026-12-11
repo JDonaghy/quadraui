@@ -32,7 +32,9 @@ use crate::drag::{
     enclosing_scroll_child, find_split_layout, find_split_tree_layout, gesture_target_at,
     scroll_scrollbar, scroll_view_at, ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
 };
-use crate::hit::{event_position, hit_test_painted, set_event_widget, HitDetail, PaintedHit};
+use crate::hit::{
+    event_position, hit_test_painted, set_event_widget, widget_row_at, HitDetail, PaintedHit,
+};
 use crate::host::{apply_scroll_offset, apply_split_divider_drag};
 use crate::layout::LayoutNode;
 use crate::render::paint_layout;
@@ -449,6 +451,43 @@ fn dyn_widget_layout(
         .with_style(&style)
         .with_paint_state(&painted);
     (ctx.units(), widget.layout(&ctx, area))
+}
+
+/// Refines `(id, detail)` — as [`hit_test_painted`]/[`gesture_target_at`]
+/// resolved it for `point` — into [`HitDetail::Row`] when `detail` is
+/// [`HitDetail::WidgetBody`] and the [`PaintedHit::Widget`] painted at `id`
+/// is a `List`/`DataTable`/`TreeTable` whose own row `point` lands on;
+/// returns `detail` unchanged for every other hit kind, or when `point`
+/// misses every row (a header, a scrollbar, the gap below the last row).
+/// Called only from [`InteractionEngine`]'s two [`GestureDrag`] arm
+/// (`MouseDown`) and continue (`MouseMoved`) sites — see
+/// [`HitDetail::Row`]'s own doc for why this refinement is gated that
+/// narrowly rather than folded into [`hit_test_painted`] itself.
+fn drag_row_detail(
+    hit_map: &[PaintedHit],
+    id: WidgetId,
+    detail: HitDetail,
+    point: Point,
+    backend: &mut dyn Backend,
+) -> HitDetail {
+    if detail != HitDetail::WidgetBody {
+        return detail;
+    }
+    let Some((widget, area)) = hit_map.iter().rev().find_map(|hit| match hit {
+        PaintedHit::Widget {
+            id: hit_id,
+            area,
+            widget,
+        } if *hit_id == id => Some((widget.clone(), *area)),
+        _ => None,
+    }) else {
+        return detail;
+    };
+    let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+    match widget_row_at(widget.as_ref(), layout.as_ref(), point) {
+        Some(index) => HitDetail::Row { index },
+        None => detail,
+    }
 }
 
 /// The key a generic leaf's persistent state is stored under: the
@@ -3501,7 +3540,17 @@ impl InteractionEngine {
                         &self.hit_map.borrow(),
                         &self.drag_roles.borrow(),
                         *position,
-                    );
+                    )
+                    .map(|(target, target_detail)| {
+                        let target_detail = drag_row_detail(
+                            &self.hit_map.borrow(),
+                            target,
+                            target_detail,
+                            *position,
+                            backend,
+                        );
+                        (target, target_detail)
+                    });
                     if new_target == active.target {
                         return None;
                     }
@@ -3620,13 +3669,20 @@ impl InteractionEngine {
         // of one press). Mirrors `Self::active_drag`'s own arm timing,
         // right after `hit`/`set_event_widget` resolve the id this
         // `MouseDown` landed on.
-        if let (UiEvent::MouseDown { .. }, Some((id, detail))) = (&event, &hit) {
+        if let (UiEvent::MouseDown { position, .. }, Some((id, detail))) = (&event, &hit) {
             if self
                 .drag_roles
                 .borrow()
                 .get(id)
                 .is_some_and(|role| role.draggable)
             {
+                let detail = drag_row_detail(
+                    &self.hit_map.borrow(),
+                    *id,
+                    detail.clone(),
+                    *position,
+                    backend,
+                );
                 *self.gesture_drag.borrow_mut() = Some(GestureDrag {
                     source: *id,
                     source_detail: detail.clone(),
@@ -3635,7 +3691,7 @@ impl InteractionEngine {
                 drag_started_reaction =
                     sink.dispatch_drag_gesture(DragGestureWireEvent::DragStarted {
                         source: *id,
-                        source_detail: detail.clone(),
+                        source_detail: detail,
                     });
             }
         }
@@ -8906,6 +8962,77 @@ mod tests {
                 UiEvent::List(_, ListViewEvent::ItemActivated { .. })
             )),
             "no items means no row to activate: {:?}",
+            dispatched
+        );
+    }
+
+    /// A `MouseDown` landing on a `List` row [`InteractionEngine::set_drag_roles`]
+    /// marks [`DragRole::draggable`] arms the gesture with
+    /// [`HitDetail::Row`] — not the generic [`HitDetail::WidgetBody`]
+    /// every other click/hover on that same row still resolves to — so a
+    /// host's own `DragStarted` handler gets the row index without
+    /// re-deriving it from a raw pixel position.
+    #[test]
+    fn drag_started_on_a_draggable_list_row_carries_its_own_row_detail() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+            },
+        )]));
+
+        let (x, y) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.as_slice(),
+            [DragGestureWireEvent::DragStarted {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 1 },
+            }]
+        );
+    }
+
+    /// A `MouseMoved` continuing an armed gesture onto a different row of
+    /// the SAME `List` (both `draggable` and `drop_target`, the reordering
+    /// shape) reports `DragOver` with that new row's own
+    /// [`HitDetail::Row`] as `target_detail` — distinct from the gesture's
+    /// own `source_detail`, even though both addresses share one
+    /// `WidgetId`.
+    #[test]
+    fn drag_over_a_different_row_of_the_same_list_carries_its_own_row_detail() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+            },
+        )]));
+
+        let (x0, y0) = driver.find("item 0").expect("item 0 is painted");
+        driver.mouse_down(x0, y0);
+        let (x2, y2) = driver.find("item 2").expect("item 2 is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 0 },
+                target: WidgetId::new("list"),
+                target_detail: HitDetail::Row { index: 2 },
+            }),
+            "expected a DragOver onto row 2: {:?}",
             dispatched
         );
     }

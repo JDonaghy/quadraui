@@ -873,6 +873,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_FormEventToggleChanged`](#wire-_formeventtogglechanged)
 - [`_FormEventToolbarButtonClicked`](#wire-_formeventtoolbarbuttonclicked)
 - [`_HeaderHitDict`](#wire-_headerhitdict)
+- [`_HitDetailRow`](#wire-_hitdetailrow)
 - [`_HitDetailScrollBody`](#wire-_hitdetailscrollbody)
 - [`_HitDetailScrollScrollbarThumb`](#wire-_hitdetailscrollscrollbarthumb)
 - [`_HitDetailScrollScrollbarTrackAfter`](#wire-_hitdetailscrollscrollbartrackafter)
@@ -2537,7 +2538,7 @@ Alias for `"Opened" | "Closed"`.
 
 The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 
-Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter`.
+Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow`.
 
 <a id="wire-icon"></a>
 #### `Icon`
@@ -5880,6 +5881,16 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Tag | Payload type | Description |
 | --- | --- | --- |
 | `Action` | `string` | Right-aligned action button. |
+
+<a id="wire-_hitdetailrow"></a>
+#### `_HitDetailRow`
+
+Landed on row `index` of a `quadraui::ListView`/`quadraui::DataTable`/ `quadraui::TreeTable` leaf, refining that leaf's own `Self::WidgetBody` with the row address a drag needs (e.g. reordering a `List` by its own backing index). Built only by `widget_row_at`, called from the two `crate::drag::GestureDrag` arm (`MouseDown`) and continue (`MouseMoved`) sites in `crate::engine::InteractionEngine::handle` — never by `hit_test_painted` itself, which keeps resolving every other click/hover through the existing `WidgetBody` gate unchanged, so a row's own click/selection semantics are unaffected by this refinement.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+| `kind` | `"row"` | yes |  |
 
 <a id="wire-_hitdetailscrollbody"></a>
 #### `_HitDetailScrollBody`
