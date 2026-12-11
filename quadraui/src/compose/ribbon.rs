@@ -5,20 +5,31 @@
 //! # Shape
 //!
 //! [`Ribbon::toolbars`] is index-aligned with [`TabBar::tabs`]: whichever
-//! tab is `is_active` picks [`Ribbon::active_toolbar`], the only toolbar
-//! painted and routed this frame. An out-of-range or missing entry still
-//! reserves the toolbar's row — nothing paints there, but the tab strip
-//! doesn't shift height as the active tab changes.
+//! tab the tab strip resolves as active picks the only toolbar painted
+//! and routed this frame. The resolution is the tab strip's own —
+//! [`TabBar::resolved_active`], the tab bar's last activation
+//! ([`RibbonState::tab_bar`], a [`crate::behaviour::row_window::HostLatch`])
+//! against the descriptor's `is_active`, the descriptor's otherwise — so
+//! a host that never echoes [`crate::primitives::tab_bar::TabBarEvent::TabActivated`]
+//! back into [`crate::primitives::tab_bar::TabItem::is_active`] still sees
+//! the tab strip and toolbar switch. An out-of-range or missing entry
+//! still reserves the toolbar's row — nothing paints there, but the tab
+//! strip doesn't shift height as the active tab changes.
 //!
 //! # Widget contract
 //!
-//! [`Primitive::layout`] stacks the two rows with
+//! [`Primitive::layout`] resolves the active tab against this ribbon's
+//! own [`RibbonState`] (read from the runtime's per-thread store, keyed
+//! by [`Ribbon::id`]) before stacking the two rows with
 //! [`crate::layout::stack::stack_rects`] (one native-unit row each: one
 //! cell on TUI, [`crate::primitive::LayoutCtx::line_height`] on a pixel
 //! surface), then resolves each child's own [`Primitive::layout`] inside
-//! its row. [`Primitive::paint`]/[`Primitive::paint_cells`] paint each
-//! child through its own painter, re-addressing ambient hover/press from
-//! the ribbon's id to the child's with
+//! its row — the tab strip laid out as [`TabBar::live`] already marks it.
+//! [`Primitive::paint`]/[`Primitive::paint_cells`] paint each child
+//! through its own painter, handing each its own sub-state out of this
+//! ribbon's [`RibbonState`] (the same sub-state swap
+//! [`crate::compose::sidebar::Sidebar`]'s own view does) and re-addressing
+//! ambient hover/press from the ribbon's id to the child's with
 //! [`crate::PaintEnv::child_interaction`] — no backend code of the
 //! ribbon's own.
 //!
@@ -109,8 +120,13 @@ impl Ribbon {
         }
     }
 
-    /// Index of the active tab — the first [`TabItem::is_active`] —
-    /// [`crate::primitives::tab_bar::TabItem`].
+    /// Index of the active tab the descriptor marks — the first
+    /// [`crate::primitives::tab_bar::TabItem::is_active`]. This is the
+    /// tab a host that always echoes
+    /// [`crate::primitives::tab_bar::TabBarEvent::TabActivated`] back
+    /// into the descriptor sees; see [`Self::resolved_active_tab_index`]
+    /// for the index this ribbon actually paints and routes against,
+    /// which still tracks an activation the host hasn't echoed yet.
     pub fn active_tab_index(&self) -> Option<usize> {
         self.tab_bar.tabs.iter().position(|t| t.is_active)
     }
@@ -118,6 +134,42 @@ impl Ribbon {
     /// The toolbar for [`Self::active_tab_index`], if the tab has one.
     pub fn active_toolbar(&self) -> Option<&Toolbar> {
         self.active_tab_index().and_then(|i| self.toolbars.get(i))
+    }
+
+    /// The active tab index this ribbon paints and routes against this
+    /// frame: the tab strip's own last activation (`state.tab_bar`, a
+    /// [`crate::behaviour::row_window::HostLatch`]) against the
+    /// descriptor's [`Self::active_tab_index`], the descriptor's
+    /// otherwise — see [`TabBar::resolved_active`]. `state` is `None`
+    /// for a ribbon that has never received an event.
+    fn resolved_active_tab_index(&self, state: Option<&RibbonState>) -> Option<usize> {
+        self.tab_bar.resolved_active(state.map(|s| &s.tab_bar))
+    }
+
+    /// The toolbar at `index`, if there is one — the toolbar
+    /// [`Self::resolved_active_tab_index`] picks.
+    fn toolbar_at(&self, index: Option<usize>) -> Option<&Toolbar> {
+        index.and_then(|i| self.toolbars.get(i))
+    }
+
+    /// `env` with the tab strip's own [`TabBarState`] (out of this
+    /// ribbon's own [`RibbonState`]) in place of the ribbon's — the same
+    /// sub-state swap [`crate::compose::sidebar::Sidebar`]'s own view
+    /// does for its descriptor.
+    fn tab_bar_env<'a>(&self, env: &PaintEnv<'a>) -> PaintEnv<'a> {
+        let state = env
+            .widget_state_as::<RibbonState>()
+            .map(|s| &s.tab_bar as &dyn std::any::Any);
+        env.with_widget_state(state)
+    }
+
+    /// `env` with the active toolbar's own [`ToolbarState`] in place of
+    /// the ribbon's — see [`Self::tab_bar_env`].
+    fn toolbar_env<'a>(&self, env: &PaintEnv<'a>) -> PaintEnv<'a> {
+        let state = env
+            .widget_state_as::<RibbonState>()
+            .map(|s| &s.toolbar as &dyn std::any::Any);
+        env.with_widget_state(state)
     }
 
     /// One native-unit row: a cell on TUI, [`LayoutCtx::line_height`] on
@@ -143,12 +195,17 @@ pub struct RibbonLayout {
     /// Bounds of the tab strip row.
     pub tab_bar_bounds: Rect,
     /// Bounds of the toolbar row — reserved even when
-    /// [`Ribbon::active_toolbar`] is `None`.
+    /// [`Self::active_tab_index`] has no toolbar.
     pub toolbar_bounds: Rect,
-    /// The tab strip's own resolved layout.
+    /// The tab strip's own resolved layout, laid out as
+    /// [`TabBar::live`] already marks [`Self::active_tab_index`] active.
     pub tab_bar: TabBarPrimitiveLayout,
     /// The active toolbar's own resolved layout, when there is one.
     pub toolbar: Option<ToolbarPrimitiveLayout>,
+    /// The active tab index this frame resolved to — see
+    /// [`Ribbon::resolved_active_tab_index`]. [`Self::toolbar`] is
+    /// [`Ribbon::toolbars`] at this index, when in range.
+    pub active_tab_index: Option<usize>,
 }
 
 impl Primitive for Ribbon {
@@ -159,9 +216,12 @@ impl Primitive for Ribbon {
         Some(&self.id)
     }
 
-    /// Stacks the tab strip over the toolbar row with
-    /// [`stack_rects`], then resolves each child's own
-    /// [`Primitive::layout`] inside its row.
+    /// Resolves the active tab against this ribbon's own [`RibbonState`]
+    /// (read from the runtime's per-thread store, keyed by [`Ribbon::id`]
+    /// — see [`Self::resolved_active_tab_index`]), stacks the tab strip
+    /// over the toolbar row with [`stack_rects`], then resolves each
+    /// child's own [`Primitive::layout`] inside its row — the tab strip
+    /// laid out as [`TabBar::live`] already marks active.
     fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> Self::Layout {
         let row = Self::row_height(ctx);
         let children = [
@@ -187,9 +247,19 @@ impl Primitive for Ribbon {
         );
         let tab_bar_bounds = rects[0];
         let toolbar_bounds = rects[1];
-        let tab_bar = Primitive::layout(&self.tab_bar, ctx, tab_bar_bounds);
+
+        let (active_tab_index, tab_bar_live) =
+            crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+                let state = state.and_then(|s| s.downcast_ref::<RibbonState>());
+                (
+                    self.resolved_active_tab_index(state),
+                    self.tab_bar.live(state.map(|s| &s.tab_bar)).into_owned(),
+                )
+            });
+
+        let tab_bar = Primitive::layout(&tab_bar_live, ctx, tab_bar_bounds);
         let toolbar = self
-            .active_toolbar()
+            .toolbar_at(active_tab_index)
             .map(|bar| Primitive::layout(bar, ctx, toolbar_bounds));
         RibbonLayout {
             area: rect,
@@ -197,26 +267,31 @@ impl Primitive for Ribbon {
             toolbar_bounds,
             tab_bar,
             toolbar,
+            active_tab_index,
         }
     }
 
-    /// Each child through its own pixel painter, with ambient hover/press
-    /// re-addressed from this ribbon's id to the child's own.
+    /// Each child through its own pixel painter, handed its own
+    /// sub-state out of this ribbon's [`RibbonState`] (see
+    /// [`Self::tab_bar_env`]/[`Self::toolbar_env`]) with ambient
+    /// hover/press re-addressed from this ribbon's id to the child's own.
     fn paint(&self, layout: &Self::Layout, surface: &mut dyn PaintSurface, env: &PaintEnv) {
         let tab_bar_interaction = env.child_interaction(&self.id, &self.tab_bar.id);
         Primitive::paint(
             &self.tab_bar,
             &layout.tab_bar,
             surface,
-            &env.with_interaction(&tab_bar_interaction),
+            &self.tab_bar_env(env).with_interaction(&tab_bar_interaction),
         );
-        if let (Some(toolbar), Some(toolbar_layout)) = (self.active_toolbar(), &layout.toolbar) {
+        if let (Some(toolbar), Some(toolbar_layout)) =
+            (self.toolbar_at(layout.active_tab_index), &layout.toolbar)
+        {
             let toolbar_interaction = env.child_interaction(&self.id, &toolbar.id);
             Primitive::paint(
                 toolbar,
                 toolbar_layout,
                 surface,
-                &env.with_interaction(&toolbar_interaction),
+                &self.toolbar_env(env).with_interaction(&toolbar_interaction),
             );
         }
     }
@@ -229,15 +304,17 @@ impl Primitive for Ribbon {
             &self.tab_bar,
             &layout.tab_bar,
             cells,
-            &env.with_interaction(&tab_bar_interaction),
+            &self.tab_bar_env(env).with_interaction(&tab_bar_interaction),
         );
-        if let (Some(toolbar), Some(toolbar_layout)) = (self.active_toolbar(), &layout.toolbar) {
+        if let (Some(toolbar), Some(toolbar_layout)) =
+            (self.toolbar_at(layout.active_tab_index), &layout.toolbar)
+        {
             let toolbar_interaction = env.child_interaction(&self.id, &toolbar.id);
             Primitive::paint_cells(
                 toolbar,
                 toolbar_layout,
                 cells,
-                &env.with_interaction(&toolbar_interaction),
+                &self.toolbar_env(env).with_interaction(&toolbar_interaction),
             );
         }
     }
@@ -386,7 +463,9 @@ impl Interactive for Ribbon {
     /// down by the tab strip's height.
     fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, SubTarget)> {
         let mut regions = Interactive::sub_regions(&self.tab_bar, &layout.tab_bar);
-        if let (Some(toolbar), Some(toolbar_layout)) = (self.active_toolbar(), &layout.toolbar) {
+        if let (Some(toolbar), Some(toolbar_layout)) =
+            (self.toolbar_at(layout.active_tab_index), &layout.toolbar)
+        {
             let dy = layout.tab_bar_bounds.height;
             regions.extend(
                 Interactive::sub_regions(toolbar, toolbar_layout)
@@ -446,7 +525,8 @@ impl Interactive for Ribbon {
             }
         }
         if row != Row::Toolbar {
-            if let (Some(toolbar), Some(toolbar_layout)) = (self.active_toolbar(), &layout.toolbar)
+            if let (Some(toolbar), Some(toolbar_layout)) =
+                (self.toolbar_at(layout.active_tab_index), &layout.toolbar)
             {
                 if let Some(leave) = leave_at(event) {
                     let _ = Interactive::handle(
@@ -474,7 +554,7 @@ impl Interactive for Ribbon {
             }),
             Row::Toolbar => {
                 let (Some(toolbar), Some(toolbar_layout)) =
-                    (self.active_toolbar(), &layout.toolbar)
+                    (self.toolbar_at(layout.active_tab_index), &layout.toolbar)
                 else {
                     return Handled::Ignored;
                 };
@@ -671,6 +751,73 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// A host that never echoes [`TabBarEvent::TabActivated`] back into
+    /// [`TabItem::is_active`] — the case
+    /// [`crate::primitives::tab_bar::TabBarState::active`]'s
+    /// [`crate::behaviour::row_window::HostLatch`] exists for — still
+    /// sees the next frame's layout resolve the clicked tab active and
+    /// swap in its toolbar, because [`Ribbon::layout`]/[`Ribbon::paint`]
+    /// read the tab strip's own latched activation back out of this
+    /// ribbon's [`RibbonState`] instead of trusting only the unchanged
+    /// descriptor.
+    #[test]
+    fn layout_resolves_the_clicked_tab_even_when_the_host_never_echoes_it() {
+        let r = ribbon();
+        let area = Rect::new(0.0, 0.0, 30.0, 10.0);
+        let layout = r.layout(&cells(), area);
+        let insert = layout
+            .tab_bar
+            .layout
+            .visible_tabs
+            .iter()
+            .find(|t| t.tab_idx == 1)
+            .expect("the Insert tab fits in the strip")
+            .bounds;
+
+        let mut state = RibbonState::default();
+        let mut host = MockHost::default();
+        let out = handle(
+            &r,
+            &mut state,
+            &layout,
+            &mut host,
+            pointer(
+                PointerKind::Down(MouseButton::Left),
+                insert.x + insert.width / 2.0,
+                insert.y,
+            ),
+        );
+        assert_eq!(
+            out,
+            Handled::Event(RibbonAction::TabBar {
+                id: WidgetId::new("ribbon:tabs"),
+                event: TabBarEvent::TabActivated { index: 1 },
+            })
+        );
+
+        // The host drops the reported event on the floor: `r`'s own
+        // descriptor still marks "Home" active.
+        assert_eq!(r.active_tab_index(), Some(0));
+
+        // Lending `state` to the runtime's per-thread store stands in
+        // for the routing engine persisting it across frames — the same
+        // store `Ribbon::layout` reads through `with_widget_state_ref`
+        // and `Ribbon::paint`/`paint_cells` read through
+        // `PaintEnv::widget_state`.
+        let (_, next_layout) =
+            crate::widget_state::lend_widget_state(r.id, state, || r.layout(&cells(), area));
+
+        assert_eq!(next_layout.active_tab_index, Some(1));
+        assert_eq!(
+            r.toolbar_at(next_layout.active_tab_index).map(|t| t.id),
+            Some(WidgetId::new("ribbon:insert"))
+        );
+        assert_eq!(
+            next_layout.toolbar.as_ref().map(|t| t.area),
+            Some(next_layout.toolbar_bounds)
+        );
     }
 
     #[test]
