@@ -26,9 +26,9 @@ use super::frame::{all_node_kind_keys, unknown_node_kind_key};
 use super::leaf::layout_leaf_from_value;
 use super::style::{style_classes_from_value, style_override_from_value, StyleContext};
 use super::value::{
-    check_node_sibling_keys, check_unknown_keys, must_be_dict, obj_get, opt_bool, opt_f32,
-    opt_usize, required_dict, required_f32, required_list, required_str, DecodeDiagnostics,
-    DRAG_ROLE_KEYS,
+    check_node_sibling_keys, check_unknown_keys, drag_role_from_leaf_value, must_be_dict, obj_get,
+    opt_bool, opt_f32, opt_usize, required_dict, required_f32, required_list, required_str,
+    DecodeDiagnostics, DRAG_ROLE_KEYS,
 };
 
 /// `"horizontal"`/`"vertical"` → [`SplitDirection`], shared by a top-level
@@ -51,15 +51,20 @@ fn split_direction(context: &str, orientation: &str) -> Result<SplitDirection, D
     }
 }
 
-/// Rejects `value` carrying either of [`DRAG_ROLE_KEYS`] when it is also
-/// one of [`LAYOUT_NODE_KEYS`]'s nine container kinds — a leaf dict (no
-/// container kind key present) is left alone here, since
+/// Rejects `value` carrying either of [`DRAG_ROLE_KEYS`] at the *outer*
+/// node-dict level — a sibling of the container kind key itself — when
+/// `value` is also one of [`LAYOUT_NODE_KEYS`]'s container kinds. A leaf
+/// dict (no container kind key present) is left alone here, since
 /// [`super::leaf::layout_leaf_from_value`] is the one place `"draggable"`/
-/// `"drop_target"` are valid. Both are leaf-only wire keys, so a container
-/// setting one is a structurally invalid dict, not merely an unrecognised
-/// sibling key — a hard [`DecodeError`] regardless of [`DecodeDiagnostics`]'s
-/// warn/strict policy, the same way a leaf naming two descriptor kinds at
-/// once is unconditional rather than policy-gated.
+/// `"drop_target"` are valid at that level. `"sidebar_panel"` additionally
+/// accepts both nested one level down, inside its own chrome dict — see
+/// [`layout_sidebar_panel_from_value`] — which this outer check never sees,
+/// since it only looks at `value`'s own top-level keys. Every other
+/// container kind setting either at this outer level is a structurally
+/// invalid dict, not merely an unrecognised sibling key — a hard
+/// [`DecodeError`] regardless of [`DecodeDiagnostics`]'s warn/strict
+/// policy, the same way a leaf naming two descriptor kinds at once is
+/// unconditional rather than policy-gated.
 fn reject_drag_role_keys_on_container(what: &str, value: &Value) -> Result<(), DecodeError> {
     if !LAYOUT_NODE_KEYS
         .iter()
@@ -650,7 +655,16 @@ fn layout_split_from_value(
 /// Decodes a `"sidebar_panel"` node: the chrome dict decoded generically
 /// into a [`SidebarPanel`] (optional `toolbar`/`toolbar_height`) plus a
 /// required `"content"` child node, recursively decoded by
-/// [`layout_node_from_value`].
+/// [`layout_node_from_value`]. Also reads this chrome dict's own optional
+/// `"draggable"`/`"drop_target"` [`DRAG_ROLE_KEYS`] -- unlike every other
+/// container kind, a `"sidebar_panel"` is id-addressable (its chrome dict
+/// already carries `"id"`), so it can opt into either drag role the same
+/// way an id-addressable leaf does, recording a
+/// [`super::value::DragRole`] against its own id in `diagnostics`'s side
+/// table when either is set. [`reject_drag_role_keys_on_container`] still
+/// rejects either key at the outer node-dict level (a sibling of the
+/// `"sidebar_panel"` key itself) -- only inside this chrome dict are they
+/// valid.
 fn layout_sidebar_panel_from_value(
     what: &str,
     value: &Value,
@@ -665,8 +679,18 @@ fn layout_sidebar_panel_from_value(
         &context,
         "sidebar_panel",
         value,
-        &["id", "toolbar", "toolbar_height", "content"],
+        &[
+            "id",
+            "toolbar",
+            "toolbar_height",
+            "content",
+            "draggable",
+            "drop_target",
+        ],
     )?;
+    if let Some(role) = drag_role_from_leaf_value(&context, value)? {
+        diagnostics.record_drag_role(&id, role);
+    }
     let content_value = required_dict(value, "content", &context)?;
     let content = layout_node_from_value(
         &format!("{context} › content"),
@@ -1448,6 +1472,14 @@ pub mod schema {
         pub toolbar: Option<Toolbar>,
         #[serde(default)]
         pub toolbar_height: Option<f32>,
+        /// Whether this panel can be picked up and dragged, the same
+        /// `"draggable"` flag a leaf's `LeafCommon` carries.
+        #[serde(default)]
+        pub draggable: Option<bool>,
+        /// Whether this panel accepts a drop, the same `"drop_target"`
+        /// flag a leaf's `LeafCommon` carries.
+        #[serde(default)]
+        pub drop_target: Option<bool>,
         pub content: Box<LayoutNode>,
     }
 

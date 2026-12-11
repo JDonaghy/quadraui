@@ -1,5 +1,8 @@
 use serde_json::json;
 
+use quadraui::Theme;
+
+use crate::layout::StyleSets;
 use crate::wire::test_support::{decode, err};
 
 use super::*;
@@ -516,6 +519,108 @@ fn round_trips_a_sidebar_panel_node() {
     };
     assert_eq!(sidebar.sidebar_panel.id.as_str(), "sb1");
     assert!(matches!(*sidebar.content, LayoutNode::Leaf(_)));
+}
+
+/// A `"sidebar_panel"` chrome dict's own `"draggable"`/`"drop_target"`
+/// keys round-trip into `diagnostics.drag_roles()` under the panel's own
+/// id -- the same side table a leaf's drag-role keys land in.
+#[test]
+fn sidebar_panel_drag_role_keys_round_trip_into_the_id_keyed_side_table() {
+    use crate::wire::value::DragRole;
+    use crate::wire::{decode_layout_node_with_styles, StyleContext};
+
+    let sets = StyleSets::new();
+    let theme = Theme::default();
+    let diagnostics = DecodeDiagnostics::warn();
+    let value = json!({
+        "sidebar_panel": {
+            "id": "sb1",
+            "content": {"id": "sb1-leaf", "button": {"id": "sb1-leaf", "label": "Go"}},
+            "draggable": true,
+            "drop_target": true,
+        }
+    });
+    let node = decode_layout_node_with_styles(
+        "test",
+        &value,
+        StyleContext::new(&sets, &theme),
+        &diagnostics,
+    )
+    .expect("sidebar_panel with draggable/drop_target decodes cleanly");
+    assert!(matches!(node, LayoutNode::SidebarPanel(_)));
+
+    assert_eq!(
+        diagnostics.drag_roles().get("sb1"),
+        Some(&DragRole {
+            draggable: true,
+            drop_target: true,
+        })
+    );
+}
+
+/// A `"sidebar_panel"` whose chrome dict sets neither drag-role key gets
+/// no side-table entry at all -- the same absent-means-nothing-recorded
+/// convention a plain leaf already follows.
+#[test]
+fn sidebar_panel_with_neither_drag_role_key_records_no_side_table_entry() {
+    let diagnostics = DecodeDiagnostics::warn();
+    let value = json!({
+        "sidebar_panel": {
+            "id": "sb1",
+            "content": {"id": "sb1-leaf", "button": {"id": "sb1-leaf", "label": "Go"}},
+        }
+    });
+    layout_sidebar_panel_from_value(
+        "test",
+        value.get("sidebar_panel").unwrap(),
+        StyleContext::new(&StyleSets::new(), &Theme::default()),
+        &diagnostics,
+    )
+    .expect("plain sidebar_panel decodes cleanly");
+    assert_eq!(diagnostics.drag_roles().get("sb1"), None);
+}
+
+/// `"draggable"` set to a non-bool inside a `"sidebar_panel"` chrome dict
+/// is a type-mismatch decode error, not a silently-dropped or defaulted
+/// flag -- the same check a leaf's own `"draggable"` already gets.
+#[test]
+fn a_non_bool_draggable_value_on_a_sidebar_panel_is_a_decode_error() {
+    let diagnostics = DecodeDiagnostics::warn();
+    let value = json!({
+        "sidebar_panel": {
+            "id": "sb1",
+            "content": {"id": "sb1-leaf", "button": {"id": "sb1-leaf", "label": "Go"}},
+            "draggable": "yes",
+        }
+    });
+    let error = err(layout_sidebar_panel_from_value(
+        "test",
+        value.get("sidebar_panel").unwrap(),
+        StyleContext::new(&StyleSets::new(), &Theme::default()),
+        &diagnostics,
+    ));
+    assert!(error.to_string().contains("draggable"), "{error}");
+}
+
+/// A `"sidebar_panel"` carrying `"draggable"` at the *outer* node-dict
+/// level -- a sibling of the `"sidebar_panel"` key itself, rather than
+/// nested inside its chrome dict -- is still rejected: only the nested
+/// position is valid for this container kind.
+#[test]
+fn a_sidebar_panel_carrying_a_drag_role_key_at_the_outer_level_is_still_a_decode_error() {
+    let value = json!({
+        "sidebar_panel": {
+            "id": "sb1",
+            "content": {"id": "sb1-leaf", "button": {"id": "sb1-leaf", "label": "Go"}},
+        },
+        "draggable": true,
+    });
+    let error = err(decode(&value));
+    assert!(
+        error.to_string().contains("draggable") && error.to_string().contains("leaf"),
+        "{}",
+        error.to_string()
+    );
 }
 
 /// A `"split_tree"` node builds a `SplitTree` geometry with one leaf

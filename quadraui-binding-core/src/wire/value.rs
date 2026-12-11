@@ -187,28 +187,35 @@ impl<'de> Visitor<'de> for ValueVisitor {
 pub(super) const UNIVERSAL_NODE_SIBLING_KEYS: [&str; 6] =
     ["style", "class", "size", "min", "max", "wire_version"];
 
-/// The two leaf-only drag-role wire keys [`drag_role_from_leaf_value`]
-/// reads: `"draggable"` (this leaf can be picked up and dragged) and
-/// `"drop_target"` (this leaf accepts a drop). Both are optional and
-/// independent — a leaf may set either, both, or neither. Valid only on an
-/// id-addressable leaf node dict (folded into [`super::leaf`]'s own
-/// known-key list alongside `"id"`); a container dict carrying either is a
-/// hard [`DecodeError`], checked by [`super::layout`] unconditionally
-/// rather than through the warn/strict [`DecodeDiagnostics`] policy.
+/// The two drag-role wire keys [`drag_role_from_leaf_value`] reads:
+/// `"draggable"` (this node can be picked up and dragged) and
+/// `"drop_target"` (this node accepts a drop). Both are optional and
+/// independent — a node may set either, both, or neither. Valid only on an
+/// id-addressable node dict: an id-addressable leaf (folded into
+/// [`super::leaf`]'s own known-key list alongside `"id"`), or the one
+/// id-addressable container kind that also accepts them, a
+/// `"sidebar_panel"` chrome dict (folded into [`super::layout`]'s own
+/// known-key list for that kind alongside its own `"id"`). Every other
+/// container dict carrying either is a hard [`DecodeError`], checked by
+/// [`super::layout`]'s [`super::layout::reject_drag_role_keys_on_container`]
+/// unconditionally rather than through the warn/strict
+/// [`DecodeDiagnostics`] policy.
 pub(super) const DRAG_ROLE_KEYS: [&str; 2] = ["draggable", "drop_target"];
 
-/// One leaf's decoded drag-role flags — see [`DRAG_ROLE_KEYS`]. Recorded
+/// One node's decoded drag-role flags — see [`DRAG_ROLE_KEYS`]. Recorded
 /// into [`DecodeDiagnostics::drag_roles`]'s id-keyed side table rather than
-/// onto `LayoutLeaf` itself; no paint or dispatch path reads it yet.
+/// onto `LayoutLeaf`/`LayoutSidebarPanel` itself; no paint or dispatch path
+/// reads it yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DragRole {
     pub draggable: bool,
     pub drop_target: bool,
 }
 
-/// Reads the leaf-only [`DRAG_ROLE_KEYS`] off a leaf dict `value`, returning
-/// `Ok(None)` when neither key is present (the overwhelmingly common case —
-/// no leaf opts into either drag role) rather than a [`DragRole`] that's
+/// Reads the [`DRAG_ROLE_KEYS`] off an id-addressable node dict `value`
+/// (a leaf, or a `"sidebar_panel"` chrome dict), returning `Ok(None)` when
+/// neither key is present (the overwhelmingly common case — no node opts
+/// into either drag role) rather than a [`DragRole`] that's
 /// `Default`-equal to "neither". Each key present must be a JSON bool; a
 /// non-bool value is a [`DecodeError::type_mismatch`].
 pub(super) fn drag_role_from_leaf_value(
@@ -370,20 +377,22 @@ impl DecodeDiagnostics {
         self.warned.borrow().clone()
     }
 
-    /// Records leaf `id`'s decoded [`DragRole`] — called by
-    /// [`super::leaf::layout_leaf_from_value`] once per leaf dict that sets
-    /// at least one of [`DRAG_ROLE_KEYS`]. A later call for the same `id`
-    /// overwrites the earlier entry, matching how a re-decoded frame's
-    /// other diagnostics state (the warned-key set) is also carried
-    /// forward rather than reset.
+    /// Records node `id`'s decoded [`DragRole`] — called by
+    /// [`super::leaf::layout_leaf_from_value`] once per leaf dict, and by
+    /// [`super::layout`]'s `"sidebar_panel"` decode once per chrome dict,
+    /// that sets at least one of [`DRAG_ROLE_KEYS`]. A later call for the
+    /// same `id` overwrites the earlier entry, matching how a re-decoded
+    /// frame's other diagnostics state (the warned-key set) is also
+    /// carried forward rather than reset.
     pub(super) fn record_drag_role(&self, id: &str, role: DragRole) {
         self.drag_roles.borrow_mut().insert(id.to_string(), role);
     }
 
     /// The id-keyed side table [`Self::record_drag_role`] has built up over
-    /// this session's decode(s) so far — every leaf id whose dict set at
-    /// least one of [`DRAG_ROLE_KEYS`], mapped to its resolved [`DragRole`].
-    /// A leaf that set neither key has no entry here at all.
+    /// this session's decode(s) so far — every leaf or `"sidebar_panel"`
+    /// id whose dict set at least one of [`DRAG_ROLE_KEYS`], mapped to its
+    /// resolved [`DragRole`]. A node that set neither key has no entry here
+    /// at all.
     pub fn drag_roles(&self) -> HashMap<String, DragRole> {
         self.drag_roles.borrow().clone()
     }
