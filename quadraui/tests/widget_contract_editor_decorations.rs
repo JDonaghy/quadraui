@@ -1,23 +1,39 @@
 #![cfg(feature = "tui")]
-//! Black-box `TuiDriver` screen tests for `quadraui_editor::decorations`:
-//! the "L3 widget render path" that turns a host-owned decoration layer
-//! into fields the real `Editor`/`EditorLine` widget already paints.
+//! Black-box `TuiDriver` screen tests for [`render`], this crate's own
+//! "L3 widget render path" adapter that turns a `quadraui_editor`
+//! decoration layer into fields the real `Editor`/`EditorLine` widget
+//! already paints.
+//!
+//! [`render`] lives in this test file rather than on `quadraui_editor`
+//! itself: that crate carries no dependency on `quadraui` (so it has no
+//! way to build an `EditorLine`), and `quadraui` carries no *regular*
+//! dependency on `quadraui_editor` (so it has no way to read a
+//! `Decorations`) — only this crate's dev-dependencies see both sides.
+//! `render::severity`/`git_status`/`style` are the whole of that
+//! boundary, converting `quadraui_editor`'s own decoration-severity/
+//! style types into this crate's widget-primitive ones.
 //!
 //! Each `#[test]` here is one decoration layer's screen test; the last
-//! two cover the documented z-order `decorations::render`'s module doc
-//! promises (semantic tokens over syntax, search matches over both).
+//! two cover the documented z-order [`render`]'s module doc promises
+//! (semantic tokens over syntax, search matches over both).
 
 use quadraui::tui::ratatui_color;
 use quadraui::tui::testing::{Modifier, TuiDriver};
 use quadraui::{
-    AppLogic, Backend, Color, DiagnosticSeverity, Editor, EditorCursor, EditorCursorPos,
-    EditorCursorShape, EditorLine, EditorStyle, EditorStyledSpan, FrameTree, GitLineStatus,
-    Reaction, Rect, ScreenLayout, Surface, Theme, UiEvent, WidgetId,
+    AppLogic, Backend, Color, Editor, EditorCursor, EditorCursorPos, EditorCursorShape, EditorLine,
+    EditorStyle, EditorStyledSpan, FrameTree, GitLineStatus, Reaction, Rect, ScreenLayout, Surface,
+    Theme, UiEvent, WidgetId,
 };
-use quadraui_editor::decorations::{bracket_match, indent_guides, render};
-use quadraui_editor::{Decorations, Diagnostic, GutterSign, SemanticToken};
+use quadraui_editor::decorations::{bracket_match, indent_guides};
+use quadraui_editor::{DecorationStyle, Decorations, Diagnostic, GutterSign, SemanticToken};
+use quadraui_editor::{
+    DiagnosticSeverity as EdDiagnosticSeverity, GitLineStatus as EdGitLineStatus,
+};
 use quadraui_editor::{Document, UndoKind};
 use quadraui_text::{Pos, Range};
+
+#[path = "support/editor_decorations_render.rs"]
+mod render;
 
 const COLS: u16 = 30;
 const ROWS: u16 = 6;
@@ -64,6 +80,19 @@ fn plain_style(r: u8, g: u8, b: u8) -> EditorStyle {
     }
 }
 
+/// `quadraui_editor::DecorationStyle` version of [`plain_style`], for a
+/// [`SemanticToken`] — [`render::style`] is the boundary that converts
+/// it into [`EditorStyle`].
+fn plain_decoration_style(r: u8, g: u8, b: u8) -> DecorationStyle {
+    DecorationStyle {
+        fg: (r, g, b, 255),
+        bg: None,
+        bold: false,
+        italic: false,
+        font_scale: 1.0,
+    }
+}
+
 /// One editor drawn as a `Surface::Widget`, no event handling needed —
 /// every test here only reads the painted screen.
 struct DecorationsApp {
@@ -103,7 +132,7 @@ fn diagnostics_layer_underlines_its_range_and_marks_the_gutter() {
     decorations.diagnostics.insert(
         Range::new(Pos::new(0, 4), Pos::new(0, 7)),
         Diagnostic {
-            severity: DiagnosticSeverity::Error,
+            severity: EdDiagnosticSeverity::Error,
             message: "unused".into(),
         },
     );
@@ -166,7 +195,7 @@ fn gutter_signs_layer_paints_the_git_column() {
     decorations.gutter_signs.insert(
         whole_line(0),
         GutterSign {
-            status: GitLineStatus::Modified,
+            status: EdGitLineStatus::Modified,
         },
     );
 
@@ -250,7 +279,7 @@ fn gutter_sign_and_blame_are_dropped_when_their_line_is_deleted() {
     decorations.gutter_signs.insert(
         whole_line(1),
         GutterSign {
-            status: GitLineStatus::Modified,
+            status: EdGitLineStatus::Modified,
         },
     );
     decorations
@@ -342,7 +371,7 @@ fn semantic_tokens_and_search_matches_compose_in_the_documented_z_order() {
     decorations.semantic_tokens.insert(
         Range::new(Pos::new(0, 0), Pos::new(0, 6)),
         SemanticToken {
-            style: plain_style(0, 255, 0),
+            style: plain_decoration_style(0, 255, 0),
         },
     );
     // A search hit on columns 2..4, inside the semantic token's range,

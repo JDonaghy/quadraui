@@ -1003,16 +1003,16 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # `[dev-dependencies]` tables and unifies with whatever this crate's own
 # build already activated, since it's the same path-dependency package.
 quadraui-mcp = { path = "../quadraui-mcp" }
-# `tests/widget_contract_editor_decorations.rs` screen-tests
-# `quadraui_editor::decorations` against the real `Editor`/`EditorLine`
-# widget this crate owns, through `tui::testing::TuiDriver` — this
-# crate's own `tui` feature, activated by that test run
-# (`cargo test -p quadraui --features tui`), not anything this entry
-# needs to ask for. `quadraui-editor` already depends on this crate
-# (`default-features = false`, for `quadraui::undo::UndoStack`), so
-# this entry closes a dev-only cycle the same way `quadraui-mcp`'s
-# above does — a dev-dependency builds only this crate's own tests,
-# never the library `quadraui-editor` links against.
+# `tests/widget_contract_editor_decorations.rs` screen-tests that file's
+# own local `render` adapter (`Decorations` -> `EditorLine` fields)
+# against the real `Editor`/`EditorLine` widget this crate owns, through
+# `tui::testing::TuiDriver` — this crate's own `tui` feature, activated
+# by that test run (`cargo test -p quadraui --features tui`), not
+# anything this entry needs to ask for. `quadraui-editor` carries no
+# dependency back on this crate (a regular one would be a package-graph
+# cycle); a dev-dependency has no such restriction since it builds only
+# this crate's own tests, never the library `quadraui-editor` links
+# against.
 quadraui-editor = { path = "../quadraui-editor" }
 # Same test: builds `quadraui_text::{Pos, Range}` decoration ranges
 # directly, rather than going through `quadraui-editor`'s own re-export

@@ -32,9 +32,13 @@
 //! [`decorations`] layers diagnostics, gutter signs, spell errors, ghost
 //! text, semantic tokens, blame and search matches onto a `Document`,
 //! each host-owned and independently replaceable, anchored the same way
-//! marks are; [`decorations::render`] turns them into the fields
-//! `quadraui`'s `Editor`/`EditorLine` widget primitive already has for
-//! exactly this purpose.
+//! marks are. This crate carries no dependency on `quadraui`, so a
+//! layer's severity/style payload (`DiagnosticSeverity`, `GitLineStatus`,
+//! `DecorationStyle`) is this crate's own copy rather than `quadraui`'s
+//! widget-primitive type; a host that paints through `quadraui`'s
+//! `Editor`/`EditorLine` widget primitive converts between the two at
+//! its own boundary, the same place it already turns a `Decorations`
+//! into that primitive's fields.
 //!
 //! # Example
 //!
@@ -59,7 +63,8 @@ pub mod registers;
 pub mod view;
 
 pub use decorations::{
-    DecorationId, Decorations, Diagnostic, GutterSign, RangeLayer, SemanticToken,
+    DecorationId, DecorationStyle, Decorations, Diagnostic, DiagnosticSeverity, GitLineStatus,
+    GutterSign, RangeLayer, SemanticToken,
 };
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
 pub use ex::{execute_line, ExState};
