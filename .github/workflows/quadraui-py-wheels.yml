@@ -280,8 +280,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-4-dev
           python -m pip install "maturin>=1.5,<2.0" "auditwheel>=6.1" patchelf
       - name: Build the GTK extension variant
+        # `+stable` pins this invocation to the toolchain `dtolnay/
+        # rust-toolchain@stable` already installed above instead of letting
+        # rustup's directory-based override pick up rust-toolchain.toml's
+        # pinned channel. This job only produces a release artifact (no
+        # clippy, no fmt, no `-D warnings`), so it doesn't need that pin's
+        # protection against lint drift, and it avoids rustup installing the
+        # pinned toolchain's `rustfmt`/`clippy` components from scratch on
+        # top of whatever toolchain the runner image ships — on the aarch64
+        # runner that install conflicts with an already-present
+        # `bin/cargo-clippy` and fails the job outright.
         run: |
-          cargo build --release -p quadraui-py --lib \
+          cargo +stable build --release -p quadraui-py --lib \
             --features pyo3/extension-module,gtk-ext
           cp target/release/libquadraui_py.so \
             quadraui-py/python/quadraui/_quadraui_gtk.abi3.so
