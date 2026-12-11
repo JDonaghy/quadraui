@@ -16,6 +16,10 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+### Added
+
+- `QuiAppActions.showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`, the deferred-queue twins of `QuiApp`'s own direct file/folder dialog methods, for use from inside a registered handler/tick callback -- same calling convention as `openPath`/`revealInFileManager`/`moveToTrash`/`restoreFromTrash`, plus a callback argument the dialog's resolved path (or `null` on cancel) is handed to once it opens, right after the current dispatch returns (#3239).
+
 ## [0.18.0] - 2026-12-10
 ## [0.17.0] - 2026-12-09
 ### Added

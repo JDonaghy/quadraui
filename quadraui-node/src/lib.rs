@@ -277,9 +277,9 @@ use quadraui::tui::{RunConfig, StepOutcome, TuiRunner};
 use quadraui::DrawsPrimitives;
 use quadraui::{
     A11yChild, A11yInfo, AppLogic, Backend, BackendCaps, BottomPanelEvent, CanvasRegion,
-    ContextMenuItem, DrawOp, ImageSource, LayoutCtx, Notification, PointerShape, Reaction, Rect,
-    RgbaImage, ShellApp, ShellConfig, ShellContext, ShellEvent, ShellLayout, UiEvent, UserPayload,
-    WidgetId,
+    ContextMenuItem, DrawOp, FileDialogOptions, ImageSource, LayoutCtx, Notification, PointerShape,
+    Reaction, Rect, RgbaImage, ShellApp, ShellConfig, ShellContext, ShellEvent, ShellLayout,
+    UiEvent, UserPayload, WidgetId,
 };
 #[cfg(test)]
 use quadraui_binding_core::callback_reaction;
@@ -652,6 +652,17 @@ struct NodeAppLogic {
     /// action must be applied as a direct Rust call rather than through
     /// another `QuiApp` method call.
     deferred_actions: Rc<RefCell<VecDeque<DeferredAction>>>,
+    /// File/folder dialogs a [`QuiAppActions`] method queued (same calling
+    /// convention as [`Self::deferred_actions`]) and not yet opened.
+    /// Drained by [`flush_deferred_dialogs`] right after
+    /// [`Self::deferred_actions`] itself, against the same live `backend`.
+    /// Kept as its own queue, distinct from [`Self::deferred_actions`]
+    /// (whose [`DeferredAction`] vocabulary is shared with `quadraui-py`
+    /// through `quadraui-binding-core`), because a dialog -- unlike every
+    /// other deferred action -- must hand a result back to script code
+    /// once it resolves, which only this napi-rs leaf's own
+    /// [`NodeCallback`] can do.
+    deferred_dialogs: Rc<RefCell<VecDeque<DeferredDialog>>>,
     /// The live `Env` for whichever `QuiApp` method call is currently
     /// driving this app, set by [`QuiApp::guarded`] right before it steps
     /// into the driver and read back out by [`Self::handle`]/[`Self::tick`]/
@@ -1436,6 +1447,7 @@ impl AppLogic for NodeAppLogic {
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
         let applied = flush_deferred_actions(backend, self);
+        let applied = flush_deferred_dialogs(backend, self) || applied;
         reaction.merge(if applied {
             Reaction::Redraw
         } else {
@@ -1443,10 +1455,11 @@ impl AppLogic for NodeAppLogic {
         })
     }
 
-    /// Same [`flush_deferred_actions`] drain as [`Self::handle`] -- a
-    /// deferred action can be queued from a tick callback too, since
-    /// `QuiApp::actions()` is obtained once and shared with whatever
-    /// callback the app registers, not just the event handler.
+    /// Same [`flush_deferred_actions`]/[`flush_deferred_dialogs`] drain as
+    /// [`Self::handle`] -- a deferred action or dialog can be queued from a
+    /// tick callback too, since `QuiApp::actions()` is obtained once and
+    /// shared with whatever callback the app registers, not just the event
+    /// handler.
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let reaction = match (self.on_tick.as_ref(), self.env.get()) {
             (Some(on_tick), Some(env)) => {
@@ -1463,6 +1476,7 @@ impl AppLogic for NodeAppLogic {
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
         let applied = flush_deferred_actions(backend, self);
+        let applied = flush_deferred_dialogs(backend, self) || applied;
         reaction.merge(if applied {
             Reaction::Redraw
         } else {
@@ -1772,6 +1786,85 @@ fn flush_deferred_actions(backend: &mut dyn Backend, app: &mut NodeAppLogic) -> 
             "showOverlay",
         ) {
             record_error(&app.pending_error, deferred_error_to_napi(err));
+        }
+    }
+    applied
+}
+
+/// Opens every file/folder dialog queued on `app.deferred_dialogs`, in
+/// order, against the live `backend`, then hands each one's resolved path
+/// (or `null` on cancel) to the JS callback its `QuiAppActions` call was
+/// given -- the deferred-queue twin [`flush_deferred_actions`] can't
+/// provide, since every [`DeferredAction`] variant is fire-and-forget and
+/// a dialog's caller needs the path back. Called from
+/// [`NodeAppLogic::handle`]/[`NodeAppLogic::tick`] right after
+/// [`flush_deferred_actions`] itself, against the same `backend`, the same
+/// "already holds a plain Rust `&mut`, never another napi-rs method call"
+/// story that function's own doc describes -- `backend.services()` takes
+/// `&self`, not `&mut self`, so opening a dialog here needs no more of
+/// `backend` than [`flush_deferred_actions`] already borrows.
+///
+/// Calling the callback with no live `Env` (there always is one here --
+/// [`DeferredDialog`] is only ever queued from inside a call `QuiApp::guarded`
+/// already set [`NodeAppLogic::env`] for) or the callback itself raising
+/// records the failure on `app.pending_error`, the same cell
+/// `handle`/`tick`/the render callback already use to report one back out
+/// of `step`/`run`; a dialog that opened but whose callback failed is still
+/// counted as applied, since the dialog itself did run.
+///
+/// Returns whether anything was applied, the same
+/// [`flush_deferred_actions`]-shaped contract.
+fn flush_deferred_dialogs(backend: &mut dyn Backend, app: &mut NodeAppLogic) -> bool {
+    let mut applied = false;
+    loop {
+        let dialog = app.deferred_dialogs.borrow_mut().pop_front();
+        let Some(DeferredDialog {
+            kind,
+            opts,
+            callback,
+        }) = dialog
+        else {
+            break;
+        };
+        applied = true;
+        let (what, path) = match kind {
+            DialogKind::FileOpen => (
+                "showFileOpenDialog",
+                backend.services().show_file_open_dialog(opts),
+            ),
+            DialogKind::FileSave => (
+                "showFileSaveDialog",
+                backend.services().show_file_save_dialog(opts),
+            ),
+            DialogKind::FolderOpen => (
+                "showFolderDialog",
+                backend.services().show_folder_open_dialog(opts),
+            ),
+        };
+        let path = path.map(|p| p.display().to_string());
+        let Some(env) = app.env.get() else {
+            record_error(
+                &app.pending_error,
+                internal_error(format!("{what}: flushing a dialog with no live Env")),
+            );
+            continue;
+        };
+        let arg = match encode_via_json(env, what, &path) {
+            Ok(value) => value,
+            Err(err) => {
+                record_error(&app.pending_error, err);
+                continue;
+            }
+        };
+        let func = match callback.borrow_back(&env) {
+            Ok(func) => func,
+            Err(err) => {
+                record_error(&app.pending_error, err);
+                continue;
+            }
+        };
+        if let Err(err) = func.call(arg) {
+            record_error(&app.pending_error, err);
         }
     }
     applied
@@ -2247,15 +2340,39 @@ fn bytes_to_value(bytes: &[u8]) -> JsonValue {
     )
 }
 
+/// Which [`quadraui::PlatformServices`] dialog a queued [`DeferredDialog`]
+/// opens.
+enum DialogKind {
+    FileOpen,
+    FileSave,
+    FolderOpen,
+}
+
+/// A file/folder dialog [`QuiAppActions::show_file_open_dialog`]/
+/// [`QuiAppActions::show_file_save_dialog`]/
+/// [`QuiAppActions::show_folder_dialog`] queued, for
+/// [`flush_deferred_dialogs`] to open against the live backend right after
+/// the dispatch that queued it finishes, then hand the resolved path (or
+/// `null` on cancel) to `callback` -- see [`NodeAppLogic::deferred_dialogs`]'s
+/// own doc for why this is a queue of its own rather than another
+/// [`DeferredAction`] variant.
+struct DeferredDialog {
+    kind: DialogKind,
+    opts: FileDialogOptions,
+    callback: NodeCallback,
+}
+
 /// A handle, returned by `QuiApp::actions()`, that queues a dialog/
 /// context-menu/toast/notification/file action for `flush_deferred_actions`
-/// to apply right after the dispatch that queued it finishes -- the
-/// napi-rs analog of `quadraui-py`'s own `QuiAppActions`, exposing the
-/// subset of its methods [`DeferredAction`]'s own doc names. A registered
-/// event handler already holds this `QuiApp`'s one `&mut self` for the
-/// whole dispatch that invoked it, so calling, say,
-/// `app.showOverlay("toast", ...)` straight from inside it raises
-/// `ReentrantCallError` -- see
+/// (or, for a file/folder dialog, [`flush_deferred_dialogs`]) to apply
+/// right after the dispatch that queued it finishes -- the napi-rs analog
+/// of `quadraui-py`'s own `QuiAppActions`, exposing the subset of its
+/// methods [`DeferredAction`]'s own doc names, plus
+/// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`, which have
+/// no `quadraui-py` counterpart yet. A registered event handler already
+/// holds this `QuiApp`'s one `&mut self` for the whole dispatch that
+/// invoked it, so calling, say, `app.showOverlay("toast", ...)` straight
+/// from inside it raises `ReentrantCallError` -- see
 /// `QuiApp::check_not_dispatching`. Calling the matching method here
 /// instead touches no borrow of `QuiApp` itself: each method below decodes
 /// and validates its arguments immediately (so a malformed descriptor still
@@ -2269,6 +2386,11 @@ fn bytes_to_value(bytes: &[u8]) -> JsonValue {
 #[napi]
 pub struct QuiAppActions {
     queue: Rc<RefCell<VecDeque<DeferredAction>>>,
+    /// Shares [`NodeAppLogic::deferred_dialogs`] the same way `queue`
+    /// shares [`NodeAppLogic::deferred_actions`] -- see
+    /// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`
+    /// (`platform.rs`).
+    dialogs: Rc<RefCell<VecDeque<DeferredDialog>>>,
 }
 
 #[napi]
@@ -3025,6 +3147,7 @@ impl QuiApp {
         self.check_not_live()?;
         Ok(QuiAppActions {
             queue: Rc::clone(&self.driver.app().deferred_actions),
+            dialogs: Rc::clone(&self.driver.app().deferred_dialogs),
         })
     }
 
