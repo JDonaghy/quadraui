@@ -3544,6 +3544,16 @@ impl QuiApp {
     /// and both win over `win` — the branches below never run for whichever
     /// features lose that precedence.
     ///
+    /// `client_side_titlebar` (default `False`) opts into
+    /// `quadraui::macos::RunConfig::client_side_titlebar` on the `macos`
+    /// feature: the window's content extends under a transparent title
+    /// bar, with AppKit's native traffic lights still floating over its
+    /// leading edge — query [`Self::titlebar_control_inset`] for the
+    /// region they occupy. GTK's and Win-GUI's runners have no
+    /// client-side-titlebar mode, so on the `gtk` and `win` features the
+    /// flag is accepted and silently ignored, the same way `app_id`,
+    /// `icon_name` and `single_instance` are on `macos`.
+    ///
     /// Raises `NativeAlreadyRunError` if this `QuiApp` already ran
     /// `run_native` once before — see that exception's doc for why a
     /// second call can't just open another window. Raises `NoDisplayError`
@@ -3676,7 +3686,13 @@ impl QuiApp {
     /// raised while the window was open, or a `KeyboardInterrupt` from a
     /// Ctrl-C the pump loop observed.
     #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
-    #[pyo3(signature = (title=None, app_id=None, icon_name=None, single_instance=false))]
+    #[pyo3(signature = (
+        title=None,
+        app_id=None,
+        icon_name=None,
+        single_instance=false,
+        client_side_titlebar=false
+    ))]
     fn run_native(
         &mut self,
         py: Python<'_>,
@@ -3684,6 +3700,7 @@ impl QuiApp {
         app_id: Option<String>,
         icon_name: Option<String>,
         single_instance: bool,
+        client_side_titlebar: bool,
     ) -> PyResult<()> {
         self.guarded(|app| {
             if app.native_consumed {
@@ -3696,6 +3713,10 @@ impl QuiApp {
 
             #[cfg(feature = "gtk")]
             {
+                // `GtkRunner` has no client-side-titlebar mode; accepted
+                // for signature parity with the `macos` build and
+                // silently ignored here.
+                let _ = client_side_titlebar;
                 if !quadraui::gtk::display_available() {
                     return Err(NoDisplayError::new_err(
                         "run_native found no display to open a window on (no \
@@ -3841,7 +3862,8 @@ impl QuiApp {
                 let captured_waker = app_logic.captured_waker.clone();
                 let config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
-                );
+                )
+                .with_client_side_titlebar(client_side_titlebar);
                 // Built before `py.detach` below (not inside its closure)
                 // specifically so this call can read `captured_waker` back
                 // and swap it onto `app.current_waker` for the pump loop's
@@ -3931,7 +3953,14 @@ impl QuiApp {
                 // Every argument the two real arms consume, discarded in one
                 // place: this arm opens no window, so each would otherwise
                 // be an unused-variable warning under `-D warnings`.
-                let _ = (py, &app_id, &icon_name, single_instance, &title);
+                let _ = (
+                    py,
+                    &app_id,
+                    &icon_name,
+                    single_instance,
+                    client_side_titlebar,
+                    &title,
+                );
                 Err(InternalError::new_err(
                     "run_native with the `macos` feature requires building for a \
                     macOS target_os; this binary was built for a different platform",
@@ -3954,8 +3983,10 @@ impl QuiApp {
                 // `RunConfig::single_instance` is only ever consumed by
                 // `win::run::run` (the mutex guard and `WM_COPYDATA`
                 // forwarding live there), not by `WinRunner::new_with`,
-                // which this binding uses instead.
-                let _ = (&app_id, &icon_name, single_instance);
+                // which this binding uses instead. `client_side_titlebar`
+                // is ignored as well: `WinRunner` keeps its window controls
+                // in native chrome and has no client-side-titlebar mode.
+                let _ = (&app_id, &icon_name, single_instance, client_side_titlebar);
 
                 app.native_consumed = true;
 
@@ -4067,7 +4098,14 @@ impl QuiApp {
                 not(target_os = "windows")
             ))]
             {
-                let _ = (py, &app_id, &icon_name, single_instance, &title);
+                let _ = (
+                    py,
+                    &app_id,
+                    &icon_name,
+                    single_instance,
+                    client_side_titlebar,
+                    &title,
+                );
                 Err(InternalError::new_err(
                     "run_native with the `win` feature requires building for a \
                     Windows target_os; this binary was built for a different platform",
@@ -4633,6 +4671,23 @@ impl QuiApp {
                 app.driver.backend().kitty_graphics().is_some(),
             )?;
             Ok(dict.unbind())
+        })
+    }
+
+    /// The leading-edge region of the title-bar band occupied by
+    /// backend-drawn window controls -- [`Backend::titlebar_control_inset`]
+    /// -- as an `(x, y, width, height)` tuple in the backend's native
+    /// units. `(0.0, 0.0, 0.0, 0.0)` means the backend puts nothing of its
+    /// own into that band, so the app may paint its whole width. That is
+    /// always the answer on the headless backend this `QuiApp` wraps
+    /// (a terminal has no window controls), and on GTK/Win-GUI. On macOS
+    /// with `run_native(client_side_titlebar=True)` a non-empty rect marks
+    /// where AppKit's native traffic lights float, which the app must
+    /// leave unpainted.
+    fn titlebar_control_inset(&mut self) -> PyResult<(f32, f32, f32, f32)> {
+        self.guarded(|app| {
+            let r = app.driver.backend().titlebar_control_inset();
+            Ok((r.x, r.y, r.width, r.height))
         })
     }
 
