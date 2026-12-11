@@ -166,12 +166,12 @@ impl Primitive for Toolbar {
 
     /// The bar's own intrinsic main-axis extent: the summed width of
     /// every item, clamped to `avail`, with one text row on the cross
-    /// axis — two, on a cell grid, when any top-level
-    /// [`ToolbarButton::Group`] carries a `caption` (see
-    /// [`super::cell_paint::draw_group_horizontal`]'s own caption row). A
-    /// container that stretches its children ignores this; one that
-    /// sizes a toolbar to its content gets a strip exactly as wide (and,
-    /// on TUI, as tall) as the buttons it holds need.
+    /// axis — two, when any top-level [`ToolbarButton::Group`] carries a
+    /// `caption` (see [`super::cell_paint::draw_group_horizontal`]'s own
+    /// caption row on a cell grid, [`super::native_surface_paint::paint_group`]'s
+    /// on a pixel surface). A container that stretches its children
+    /// ignores this; one that sizes a toolbar to its content gets a strip
+    /// exactly as wide (and as tall) as the buttons it holds need.
     fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
         // Both arms are unit-agnostic code in the widget module: the
         // cell measurer is `cell_item_width` (which needs no terminal
@@ -190,27 +190,33 @@ impl Primitive for Toolbar {
                     .sum()
             }
         };
+        // Shared by both arms: a caption needs one extra text line on
+        // top of whatever a plain bar already reserves, regardless of
+        // which unit that line is counted in.
+        let has_group_caption = self.buttons.iter().any(|btn| {
+            matches!(
+                btn,
+                ToolbarButton::Group {
+                    caption: Some(_),
+                    ..
+                }
+            )
+        });
         let row = match ctx.units() {
-            // A pixel backend has no analogous row growth today — a
-            // captioned `Group` is TUI-only (see this module's own
-            // `caption` field doc) — so `ctx.line_height` is unaffected.
             Units::Cells => {
-                let has_group_caption = self.buttons.iter().any(|btn| {
-                    matches!(
-                        btn,
-                        ToolbarButton::Group {
-                            caption: Some(_),
-                            ..
-                        }
-                    )
-                });
                 if has_group_caption {
                     2.0
                 } else {
                     1.0
                 }
             }
-            Units::Pixels => ctx.line_height,
+            Units::Pixels => {
+                if has_group_caption {
+                    ctx.line_height * 2.0
+                } else {
+                    ctx.line_height
+                }
+            }
         };
         crate::NaturalSize::new(Some(total.min(avail.width)), Some(row))
     }
@@ -293,6 +299,14 @@ impl Primitive for Toolbar {
         // its rect) but marked un-clickable, matching what `paint`'s own
         // clip actually puts on screen.
         layout.demote_lines_past(options, rect.height);
+        // Captions only paint on a horizontal `Group` (see
+        // [`super::native_surface_paint::paint_group`]'s own doc); a
+        // vertical rail stacks each item at its own main-axis size, so
+        // there is no shared cross-axis slot height to carve a caption
+        // strip out of.
+        if options.orientation == super::ToolbarOrientation::Horizontal {
+            exclude_group_caption_from_children(&mut layout, self, line_height, ctx.line_height);
+        }
         ToolbarPrimitiveLayout {
             area: rect,
             layout,
@@ -392,6 +406,69 @@ impl Primitive for Toolbar {
                 options,
                 &self.overflow_priorities,
             );
+        }
+    }
+}
+
+// ── Pixel group-caption layout ───────────────────────────────────────
+
+/// Shrink every captioned top-level [`ToolbarButton::Group`]'s own
+/// children down to whichever side of its slot has room for a one-line
+/// caption strip, on a pixel surface — the continuous-px/DIPs
+/// counterpart of [`super::cell_layout`]'s own row-carving (see that
+/// module's `group_caption_row`/`trim_caption_row`). `slot_height` is
+/// the uniform cross-axis extent every top-level item shares
+/// ([`Primitive::layout`]'s own `line_height`); `line_h` is one text
+/// line's height (`ctx.line_height`) — the caption's own strip.
+///
+/// A slot shorter than two lines has no spare line to carve into, so
+/// the children keep their full slot height and the caption silently
+/// doesn't paint, the same graceful degrade a single-row TUI bar falls
+/// back to. [`super::native_surface_paint::paint_group`] derives "is
+/// there a caption strip" by comparing a child's own (possibly carved)
+/// bounds against the group's own full slot, so this is the only place
+/// that decision gets made — paint never re-derives it.
+///
+/// [`Toolbar::valign`] picks which side: `Bottom` puts the caption above
+/// the content (content flush to the slot's own bottom edge, matching
+/// where `Bottom` already paints every other item's text); every other
+/// value puts it below, under the content.
+///
+/// The group's own [`VisibleToolbarItem::bounds`] is left untouched —
+/// a `Group` slot is never itself clickable (only its children are, via
+/// [`ToolbarLayout::hit_test`]), so there is nothing to carve there, and
+/// [`super::native_surface_paint::paint_group`] needs the full slot to
+/// stroke its shared border around.
+pub(super) fn exclude_group_caption_from_children(
+    layout: &mut ToolbarLayout,
+    bar: &Toolbar,
+    slot_height: f32,
+    line_h: f32,
+) {
+    if line_h <= 0.0 || slot_height < line_h * 2.0 {
+        return;
+    }
+    let content_height = slot_height - line_h;
+    for vis in &mut layout.visible_items {
+        if vis.kind != ToolbarItemKind::Group || vis.group_children.is_empty() {
+            continue;
+        }
+        let has_caption = matches!(
+            bar.buttons.get(vis.item_idx),
+            Some(ToolbarButton::Group {
+                caption: Some(_),
+                ..
+            })
+        );
+        if !has_caption {
+            continue;
+        }
+        let top = vis.bounds.y + (slot_height - content_height);
+        for child in &mut vis.group_children {
+            child.bounds.height = content_height;
+            if bar.valign == ToolbarVAlign::Bottom {
+                child.bounds.y = top;
+            }
         }
     }
 }
@@ -1161,12 +1238,21 @@ mod tests {
         );
     }
 
-    /// The same captioned bar on a pixel surface keeps the plain 1-row
-    /// natural height — a caption is TUI-only today (see
-    /// [`ToolbarButton::Group`]'s own `caption` field doc), so a pixel
-    /// backend's `ctx.line_height` is unaffected.
+    /// [`Primitive::measure`]'s `Units::Pixels` arm reports a 2-line
+    /// natural height once any top-level [`ToolbarButton::Group`] carries
+    /// a `caption`, the exact pixel counterpart of the `Units::Cells`
+    /// arm's own 2-row growth above — the "extra line" accounting
+    /// [`super::native_surface_paint::paint_group`]'s own caption strip
+    /// needs a caller to actually reserve.
     #[test]
-    fn measure_pixel_height_is_unaffected_by_a_captioned_group() {
+    fn measure_grows_one_line_for_a_captioned_group_on_a_pixel_surface() {
+        let plain = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("tb:g"),
+            items: vec![action("tb:g0", "G0", true)],
+            exclusive: false,
+            label: None,
+            caption: None,
+        }]);
         let captioned =
             Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
                 id: WidgetId::new("tb:g"),
@@ -1178,8 +1264,64 @@ mod tests {
         let ctx = LayoutCtx::new(24.0, 8.0, false);
         let avail = Size::new(1000.0, 1000.0);
         assert_eq!(
+            Primitive::measure(&plain, &ctx, avail).height,
+            Some(ctx.line_height),
+            "no captioned group: plain 1-line height"
+        );
+        assert_eq!(
             Primitive::measure(&captioned, &ctx, avail).height,
-            Some(ctx.line_height)
+            Some(ctx.line_height * 2.0),
+            "a captioned group reserves the extra caption line"
+        );
+    }
+
+    /// On a pixel surface with two full text lines of room, a captioned
+    /// top-level [`ToolbarButton::Group`]'s own children are carved down
+    /// to the top line, leaving the bottom line free for
+    /// [`super::native_surface_paint::paint_group`]'s caption strip —
+    /// the pixel counterpart of `cell_layout`'s own row-carving. A bar
+    /// given only one line of room keeps every child at the group's own
+    /// full height — there's no spare line to carve into, so the
+    /// caption silently doesn't paint.
+    #[test]
+    fn pixel_layout_carves_a_caption_strip_out_of_a_captioned_groups_children() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("tb:g"),
+            items: vec![action("tb:g0", "G0", true)],
+            exclusive: false,
+            label: None,
+            caption: Some("Caption".to_string()),
+        }]);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+
+        let tall = Primitive::layout(&bar, &ctx, Rect::new(0.0, 0.0, 200.0, 48.0));
+        let group = tall
+            .layout
+            .visible_items
+            .iter()
+            .find(|v| v.kind == ToolbarItemKind::Group)
+            .expect("the group lays out");
+        assert_eq!(
+            group.bounds.height, 48.0,
+            "the group's own slot keeps its full height"
+        );
+        let child = group.group_children.first().expect("the child lays out");
+        assert_eq!(
+            child.bounds.height, 24.0,
+            "the child is carved down to the content line"
+        );
+
+        let cramped = Primitive::layout(&bar, &ctx, Rect::new(0.0, 0.0, 200.0, 24.0));
+        let group = cramped
+            .layout
+            .visible_items
+            .iter()
+            .find(|v| v.kind == ToolbarItemKind::Group)
+            .expect("the group lays out");
+        let child = group.group_children.first().expect("the child lays out");
+        assert_eq!(
+            child.bounds.height, 24.0,
+            "no spare line: the child keeps the group's full height"
         );
     }
 
