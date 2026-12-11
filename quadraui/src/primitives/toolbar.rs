@@ -585,9 +585,11 @@ pub enum ToolbarButton {
         /// "Font", "Alignment" — distinct from `label` above, which only
         /// an assistive technology reads. `None` (the default) paints no
         /// caption row at all, matching every existing `Group` unchanged
-        /// — see `cell_paint::draw_group_horizontal` (the TUI rasteriser
-        /// that paints it) and [`Toolbar::measure`]'s `Units::Cells` arm
-        /// (which reserves the extra row it needs).
+        /// — see `cell_paint::draw_group_horizontal` (the TUI rasteriser)
+        /// and [`native_surface_paint::paint_group`] (the GTK/macOS/Win
+        /// one, the Excel ribbon "labelled group box" look), plus
+        /// [`Toolbar::measure`]'s own arm for each unit (which reserves
+        /// the extra line it needs).
         #[serde(default)]
         caption: Option<String>,
     },
@@ -2880,7 +2882,7 @@ pub(crate) mod native_surface_paint {
                 // Invisible by definition — see `ToolbarButton::Spacer`'s
                 // own doc.
                 ToolbarButton::Spacer => {}
-                ToolbarButton::Group { items, .. } => {
+                ToolbarButton::Group { items, caption, .. } => {
                     paint_group(
                         item,
                         &vis.group_children,
@@ -2890,6 +2892,7 @@ pub(crate) mod native_surface_paint {
                         hovered_id,
                         pressed_id,
                         options,
+                        caption.as_deref(),
                     );
                 }
                 ToolbarButton::Field { field, .. } => {
@@ -3018,10 +3021,23 @@ pub(crate) mod native_surface_paint {
     /// Paint one [`ToolbarButton::Group`] slot: a shared border around
     /// `item` (the group's own bounds), a 1px divider between adjacent
     /// children, the active child filled with `theme.selected_bg` (the
-    /// VS Code / Finder segmented look), and each child's own
+    /// VS Code / Finder segmented look), each child's own
     /// icon/label/key-hint text — the same content
     /// [`ToolbarButton::Action`]'s own arm above paints, just scoped to
-    /// the child's bounds instead of the whole slot.
+    /// the child's bounds instead of the whole slot — and, when `caption`
+    /// is set and there's a spare strip to paint it into, the group's own
+    /// visible caption underneath, in `theme.muted_fg` — the Excel
+    /// ribbon "labelled group box" look.
+    ///
+    /// Whether there *is* a spare strip is read straight off the
+    /// children's own bounds rather than re-derived here: a group whose
+    /// slot [`super::contract::exclude_group_caption_from_children`]
+    /// carved leaves every child shorter than `item` itself, and the
+    /// leftover band between a child's bounds and `item`'s own is
+    /// exactly where the caption paints — so paint can never disagree
+    /// with layout about whether (or where) it fits. A `caption: None`
+    /// group, or one whose slot had no room, carved nothing, every
+    /// child's bounds fill `item` exactly, and this paints no caption.
     #[allow(clippy::too_many_arguments)]
     fn paint_group(
         item: Rect,
@@ -3032,8 +3048,11 @@ pub(crate) mod native_surface_paint {
         hovered_id: Option<&WidgetId>,
         pressed_id: Option<&WidgetId>,
         options: ToolbarPaintOptions,
+        caption: Option<&str>,
     ) {
         surface.surface_stroke_rect(item, theme.separator, 1.0);
+
+        let content_bounds = group_children.first().map(|c| c.bounds).unwrap_or(item);
 
         for child in group_children {
             let r = child.bounds;
@@ -3042,7 +3061,7 @@ pub(crate) mod native_surface_paint {
             }
             if child.item_idx > 0 {
                 surface.surface_fill_rect(
-                    Rect::new(r.x - 1.0, item.y, 1.0, item.height),
+                    Rect::new(r.x - 1.0, content_bounds.y, 1.0, content_bounds.height),
                     theme.separator,
                 );
             }
@@ -3095,6 +3114,30 @@ pub(crate) mod native_surface_paint {
             let tx = r.x + (r.width - tw) / 2.0;
             let ty = valign_offset_y(options.valign, r.y, r.height, th);
             surface.surface_draw_text_run(Rect::new(tx, ty, tw.max(0.0), th.max(0.0)), &text, fg);
+        }
+
+        if let Some(caption) = caption {
+            if content_bounds.height < item.height {
+                let caption_rect = if content_bounds.y > item.y {
+                    Rect::new(item.x, item.y, item.width, content_bounds.y - item.y)
+                } else {
+                    let caption_y = content_bounds.y + content_bounds.height;
+                    Rect::new(
+                        item.x,
+                        caption_y,
+                        item.width,
+                        (item.y + item.height) - caption_y,
+                    )
+                };
+                let (tw, th) = surface.surface_measure_text(caption);
+                let tx = caption_rect.x + (caption_rect.width - tw) / 2.0;
+                let ty = caption_rect.y + (caption_rect.height - th) / 2.0;
+                surface.surface_draw_text_run(
+                    Rect::new(tx, ty, tw.max(0.0), th.max(0.0)),
+                    caption,
+                    theme.muted_fg,
+                );
+            }
         }
     }
 
@@ -3745,6 +3788,116 @@ pub(crate) mod native_surface_paint {
             assert!(
                 labels.iter().any(|t| t.contains("List")),
                 "the inactive child's own label must still paint: {labels:?}"
+            );
+        }
+
+        fn mk_captioned_group_bar(caption: Option<&str>) -> Toolbar {
+            Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![ToolbarButton::Group {
+                    id: WidgetId::new("align"),
+                    exclusive: false,
+                    label: None,
+                    caption: caption.map(str::to_string),
+                    items: vec![ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("left"),
+                        label: "Left".to_string(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    }],
+                }],
+                bg: None,
+                focused_index: None,
+                ..Default::default()
+            }
+        }
+
+        fn captioned_group_measure(btn: &ToolbarButton) -> ToolbarItemMeasure {
+            ToolbarItemMeasure::new(match btn {
+                ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
+                ToolbarButton::Group { items, .. } => {
+                    let inner = |b: &ToolbarButton| match b {
+                        ToolbarButton::Action { label, .. } => {
+                            label.chars().count() as f32 * 7.0 + 8.0
+                        }
+                        _ => 0.0,
+                    };
+                    items.iter().map(inner).sum::<f32>()
+                        + crate::primitives::toolbar::GROUP_CHROME_PX * (items.len() as f32 + 1.0)
+                }
+                _ => 0.0,
+            })
+        }
+
+        /// A captioned [`ToolbarButton::Group`] whose child's own bounds
+        /// leave a spare strip under (or over) them — the geometry
+        /// [`super::contract::exclude_group_caption_from_children`]
+        /// produces once a pixel slot has room for two text lines —
+        /// paints `caption` into it, in `theme.muted_fg`, the Excel
+        /// ribbon "labelled group box" look. `paint_group` reads this
+        /// strip straight off the carved child bounds, so this test
+        /// stands in for that carve without depending on it.
+        #[test]
+        fn group_caption_paints_in_the_strip_a_carved_childs_bounds_leave_spare() {
+            let bar = mk_captioned_group_bar(Some("Align"));
+            let mut layout = bar.layout(0.0, 0.0, 200.0, 48.0, captioned_group_measure);
+            for vis in &mut layout.visible_items {
+                if vis.kind == ToolbarItemKind::Group {
+                    for child in &mut vis.group_children {
+                        child.bounds.height = 24.0;
+                    }
+                }
+            }
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface.text_runs.iter().any(|(_, t, _)| t == "Align"),
+                "the caption must paint in the carved strip; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// The same bar, but with no spare strip carved (every child
+        /// still fills the group's own full height) — the shape a
+        /// `caption: None` group, or a captioned one whose slot had no
+        /// room, actually produces. The caption must not paint: there is
+        /// nowhere for it to go without overwriting a child.
+        #[test]
+        fn group_caption_does_not_paint_without_a_carved_strip() {
+            let bar = mk_captioned_group_bar(Some("Align"));
+            let layout = bar.layout(0.0, 0.0, 200.0, 48.0, captioned_group_measure);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "Align"),
+                "no carved strip: the caption must not paint; text runs were {:?}",
+                surface.text_runs,
             );
         }
 
