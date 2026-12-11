@@ -460,6 +460,7 @@ widget's own input handling lives in its `Interactive` impl, not here:
 | `BottomPanel` | A tabbed, dockable panel along the bottom of a `ShellView`. |
 | `Workspace` | Many open documents, one visible: open, switch, close, preview tabs. |
 | `TabGroup` | Tabbed split panes with divider and tab drags. |
+| `Ribbon` | A tab strip stacked over the active tab's toolbar, Office-style; clicks arrive as the children's own `TabBar`/`Toolbar` events. |
 | `AppMenu` | Menu bar + dropdowns: Alt-key activation, arrows, hover-to-switch, modal stack. |
 | `ContextMenuController` | One call for a context menu, native or painted per platform. |
 | `Sidebar` | Multi-section sidebar widget: per-section scroll and selection, Tab cycling, scrollbar drag. |

@@ -717,6 +717,39 @@ capability check.
 
 ---
 
+## `Ribbon` — `src/compose/ribbon.rs`
+
+**Owns:** the Office-style "tab strip above a command strip" chrome — a
+`TabBar` stacked over the active tab's `Toolbar`, one native-unit row each.
+It lays out both rows, paints each child through its own painter, and routes
+a pointer gesture to whichever row it landed in (with a synthetic `Leave` to
+the other row so hover never lingers). Keyboard focus belongs to the tab
+strip.
+
+**Widget:** `Ribbon::new(id, tab_bar, toolbars)` with `toolbars`
+index-aligned to `tab_bar.tabs`; the `is_active` tab picks the toolbar shown
+(`State` = `RibbonState`). Its `RibbonAction` reaches the app as the plain
+`UiEvent::TabBar(child_id, ..)` / `UiEvent::Toolbar(child_id, ..)` a
+standalone `TabBar`/`Toolbar` would send — switching the active tab and
+running a toolbar action stay the app's job.
+
+**Smallest wiring:**
+
+```rust,ignore
+fn frame_tree(&self, _area: ()) -> FrameTree {
+    let mut tree = FrameTree::new();
+    tree.push(self.ribbon.id, self.ribbon_rect, Box::new(self.ribbon.clone()));
+    tree
+}
+// in handle():
+UiEvent::TabBar(_, TabBarEvent::TabActivated { index }) => self.active = index,
+UiEvent::Toolbar(_, ev) => self.run_toolbar(ev),
+```
+
+**Example:** `examples/tui_ribbon.rs` (`examples/common/ribbon_demo.rs`).
+
+---
+
 ## `Sidebar` — `src/compose/sidebar.rs`
 
 **Owns:** a multi-section sidebar (VS Code's Explorer/Outline/Timeline
