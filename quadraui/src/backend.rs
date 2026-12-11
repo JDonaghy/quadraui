@@ -4207,6 +4207,20 @@ pub trait Clipboard {
         Err(BackendError::Unsupported)
     }
 
+    /// Write a list of file paths to the clipboard — the write twin of
+    /// [`Self::read_file_list`], for a caller that wants to hand another
+    /// app (or itself, via a later [`Self::read_file_list`]) a
+    /// Finder/Explorer-style file-list copy rather than a plain-text path.
+    ///
+    /// Default: `Err(BackendError::Unsupported)` — see [`Self::read_image`].
+    /// Backend-neutral seam only: writing a real native file-list format
+    /// (`CF_HDROP` on Windows, `NSFilenamesPboardType`/`writeObjects` on
+    /// macOS, `text/uri-list` on Linux, whatever OSC 52 can carry on TUI)
+    /// is a per-backend follow-up; none of them override this yet.
+    fn write_file_list(&self, _paths: &[PathBuf]) -> ServiceResult<()> {
+        Err(BackendError::Unsupported)
+    }
+
     /// Which formats the clipboard currently holds.
     ///
     /// Default: probes [`Self::read_text`], [`Self::read_image`], and

@@ -9,13 +9,24 @@ the matching `QuiApp` method directly from inside the handler would.
 `apply_tab_activated` is the one method here with no restricted `QuiApp`
 counterpart at all -- see its own doc.
 
+`clipboard_write_text`/`clipboard_read_file_list`/`clipboard_write_file_list`
+are the exception to "queued, applied after dispatch": they touch this
+app's own standalone clipboard backend, never the live `(Backend,
+PyAppLogic)` pair a handler's dispatch holds borrowed, so they apply
+immediately and are usable from inside a handler for that reason alone --
+calling the matching `QuiApp` clipboard method directly from inside a
+handler raises PyO3's raw `RuntimeError: Already borrowed` instead (no
+`ReentrantCallError` guard covers those, unlike `show_overlay`/...).
+
 Run against a built wheel/extension, e.g.:
 
     maturin develop
     pytest quadraui-py/tests/test_deferred_actions.py
 """
 
-from quadraui import QuiApp
+import pytest
+
+from quadraui import InternalError, QuiApp
 
 
 def _key_char(ch):
@@ -344,3 +355,96 @@ def test_apply_tab_activated_persists_without_a_click_or_pinning_the_descriptor(
     app.run(1)
 
     assert app.widget_state("deferred-test:tabs")["active_tab"] == 1
+
+
+# ── Clipboard methods: applied immediately, not queued ──────────────────
+
+
+def test_direct_clipboard_write_text_from_a_handler_raises_already_borrowed():
+    """Calling `QuiApp.clipboard_write_text` directly on `app` from inside
+    its own handler re-enters the same pyclass instance `app.run` already
+    holds borrowed for this dispatch -- PyO3's own raw `RuntimeError`, not
+    `ReentrantCallError`, since no `guard_against_reentrant_call` wraps the
+    clipboard methods. This is the failure `actions.clipboard_write_text`
+    (below) exists to avoid."""
+    app = QuiApp(40, 20)
+    errors = []
+
+    def on_event(_event):
+        try:
+            app.clipboard_write_text("should not get here")
+        except RuntimeError as err:
+            errors.append(err)
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert len(errors) == 1
+    assert "borrow" in str(errors[0]).lower()
+
+
+def test_clipboard_write_text_is_usable_from_a_handler():
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    calls = []
+
+    def on_event(_event):
+        actions.clipboard_write_text("quadraui-py clipboard-from-handler marker")
+        calls.append(True)
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert calls == [True]
+
+
+def test_clipboard_read_file_list_from_a_handler_matches_the_direct_result():
+    # The headless `TuiBackend` this binding's clipboard always wraps has
+    # no file-list channel at all, so both the deferred-free `actions`
+    # call and the direct `QuiApp` call collapse to `None`, deterministically
+    # (see `test_clipboard.py`'s own "richer clipboard formats" section).
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(_event):
+        results.append(actions.clipboard_read_file_list())
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert results == [None]
+    assert app.clipboard_read_file_list() is None
+
+
+def test_clipboard_write_file_list_from_a_handler_raises_internal_error_not_already_borrowed():
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    errors = []
+
+    def on_event(_event):
+        try:
+            actions.clipboard_write_file_list(["/tmp/a.txt"])
+        except InternalError as err:
+            errors.append(err)
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert len(errors) == 1
+
+
+def test_clipboard_methods_on_actions_do_not_require_app_run_to_apply():
+    # Unlike every other `QuiAppActions` method, the clipboard ones never
+    # go through `flush_deferred_actions` -- calling them outside a
+    # handler, with no `app.run`/`app.step` in between, still takes effect
+    # immediately rather than silently queuing for later.
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    actions.clipboard_write_text("quadraui-py clipboard-from-actions-directly marker")
+    with pytest.raises(InternalError):
+        actions.clipboard_write_file_list(["/tmp/a.txt"])
