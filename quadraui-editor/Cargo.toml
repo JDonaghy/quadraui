@@ -24,7 +24,6 @@ quadraui-syntax = { path = "../quadraui-syntax", optional = true, default-featur
 ] }
 quadraui-edit = { path = "../quadraui-edit" }
 quadraui-vim = { path = "../quadraui-vim" }
-quadraui = { path = "../quadraui", default-features = false }
 ropey = { version = "1", default-features = false, features = ["simd"] }
 
 [dev-dependencies]
