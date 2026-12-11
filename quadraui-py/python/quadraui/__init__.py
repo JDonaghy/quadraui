@@ -182,6 +182,7 @@ if _ext.native_unavailable_reason is not None and not hasattr(QuiApp, "run_nativ
         app_id: "str | None" = None,
         icon_name: "str | None" = None,
         single_instance: bool = False,
+        client_side_titlebar: bool = False,
     ) -> None:
         """Raises ``UnsupportedError`` naming why no native backend loaded."""
         raise UnsupportedError(_ext.native_unavailable_reason)
