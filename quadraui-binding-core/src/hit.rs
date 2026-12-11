@@ -214,39 +214,17 @@ pub enum HitDetail {
     ScrollScrollbarThumb,
     /// Landed after a `Scroll`'s own scrollbar thumb (page-down/right zone).
     ScrollScrollbarTrackAfter,
-    /// Landed on row `index` of a [`quadraui::ListView`]/[`quadraui::DataTable`]/
-    /// [`quadraui::TreeTable`] leaf, refining that leaf's own
-    /// [`Self::WidgetBody`] with the row address a drag needs (e.g.
-    /// reordering a `List` by its own backing index). Built only by
-    /// [`widget_row_at`], called from the two
-    /// [`crate::drag::GestureDrag`] arm (`MouseDown`) and continue
-    /// (`MouseMoved`) sites in
-    /// [`crate::engine::InteractionEngine::handle`] — never by
-    /// [`hit_test_painted`] itself, which keeps resolving every other
-    /// click/hover through the existing `WidgetBody` gate unchanged, so a
-    /// row's own click/selection semantics are unaffected by this
-    /// refinement.
+    /// Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built
+    /// only for drag gestures (via [`widget_row_at`]); [`hit_test_painted`]
+    /// still reports [`Self::WidgetBody`] for clicks and hover.
     Row {
         index: usize,
     },
 }
 
-/// The row index `point` (same ABSOLUTE frame as [`PaintedHit::Widget::area`])
-/// lands on within `widget`'s own `layout`, for whichever of
-/// [`quadraui::ListView`]/[`quadraui::DataTable`]/[`quadraui::TreeTable`]
-/// `widget` downcasts to via [`DynWidget::downcast_ref`] — `None` for every
-/// other widget kind, or when `point` lands on a non-row sub-part (a header,
-/// a scrollbar, a tree row's own expand chevron isn't addressed by this
-/// list, since [`crate::drag::GestureDrag`] only ever needs the row it
-/// belongs to, which `TreeTableSubPart::row` already folds a chevron hit
-/// into).
-///
-/// Reads `widget.sub_regions(layout)` — the same per-row rects
-/// [`quadraui::Interactive::sub_regions`] already exposes for hover/press —
-/// rather than re-deriving row geometry; `layout` must be `widget`'s own
-/// layout for the same `area` [`PaintedHit::Widget`] carries, same
-/// convention `hit_test_painted` and every other hit helper in this module
-/// follow.
+/// The row `point` (absolute, same frame as `layout`) lands on in a
+/// `ListView`/`DataTable`/`TreeTable`, read from the widget's own
+/// `sub_regions`; `None` for other widgets or non-row sub-parts.
 pub fn widget_row_at(
     widget: &dyn DynWidget,
     layout: &dyn quadraui::primitive::PrimitiveLayout,
