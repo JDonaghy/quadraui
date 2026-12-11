@@ -453,16 +453,9 @@ fn dyn_widget_layout(
     (ctx.units(), widget.layout(&ctx, area))
 }
 
-/// Refines `(id, detail)` — as [`hit_test_painted`]/[`gesture_target_at`]
-/// resolved it for `point` — into [`HitDetail::Row`] when `detail` is
-/// [`HitDetail::WidgetBody`] and the [`PaintedHit::Widget`] painted at `id`
-/// is a `List`/`DataTable`/`TreeTable` whose own row `point` lands on;
-/// returns `detail` unchanged for every other hit kind, or when `point`
-/// misses every row (a header, a scrollbar, the gap below the last row).
-/// Called only from [`InteractionEngine`]'s two [`GestureDrag`] arm
-/// (`MouseDown`) and continue (`MouseMoved`) sites — see
-/// [`HitDetail::Row`]'s own doc for why this refinement is gated that
-/// narrowly rather than folded into [`hit_test_painted`] itself.
+/// Refines a [`HitDetail::WidgetBody`] hit on the [`PaintedHit::Widget`]
+/// `id` into [`HitDetail::Row`] when `point` lands on one of its rows
+/// (see [`widget_row_at`]); any other `detail` is returned unchanged.
 fn drag_row_detail(
     hit_map: &[PaintedHit],
     id: WidgetId,
@@ -470,23 +463,21 @@ fn drag_row_detail(
     point: Point,
     backend: &mut dyn Backend,
 ) -> HitDetail {
-    if detail != HitDetail::WidgetBody {
-        return detail;
-    }
-    let Some((widget, area)) = hit_map.iter().rev().find_map(|hit| match hit {
+    let widget = hit_map.iter().rev().find_map(|hit| match hit {
         PaintedHit::Widget {
-            id: hit_id,
+            id: i,
             area,
             widget,
-        } if *hit_id == id => Some((widget.clone(), *area)),
+        } if *i == id => Some((widget.clone(), *area)),
         _ => None,
-    }) else {
-        return detail;
-    };
-    let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
-    match widget_row_at(widget.as_ref(), layout.as_ref(), point) {
-        Some(index) => HitDetail::Row { index },
-        None => detail,
+    });
+    match widget {
+        Some((widget, area)) if detail == HitDetail::WidgetBody => {
+            let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+            widget_row_at(widget.as_ref(), layout.as_ref(), point)
+                .map_or(detail, |index| HitDetail::Row { index })
+        }
+        _ => detail,
     }
 }
 
@@ -3541,15 +3532,11 @@ impl InteractionEngine {
                         &self.drag_roles.borrow(),
                         *position,
                     )
-                    .map(|(target, target_detail)| {
-                        let target_detail = drag_row_detail(
-                            &self.hit_map.borrow(),
-                            target,
-                            target_detail,
-                            *position,
-                            backend,
-                        );
-                        (target, target_detail)
+                    .map(|(t, d)| {
+                        (
+                            t,
+                            drag_row_detail(&self.hit_map.borrow(), t, d, *position, backend),
+                        )
                     });
                     if new_target == active.target {
                         return None;
@@ -3676,13 +3663,9 @@ impl InteractionEngine {
                 .get(id)
                 .is_some_and(|role| role.draggable)
             {
-                let detail = drag_row_detail(
-                    &self.hit_map.borrow(),
-                    *id,
-                    detail.clone(),
-                    *position,
-                    backend,
-                );
+                let hit_map = self.hit_map.borrow();
+                let detail = drag_row_detail(&hit_map, *id, detail.clone(), *position, backend);
+                drop(hit_map);
                 *self.gesture_drag.borrow_mut() = Some(GestureDrag {
                     source: *id,
                     source_detail: detail.clone(),
