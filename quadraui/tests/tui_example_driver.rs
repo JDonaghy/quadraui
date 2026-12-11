@@ -189,6 +189,8 @@ mod palette_dual_mode_app;
 mod pipeline_app;
 #[path = "../examples/common/platform_seams_demo.rs"]
 mod platform_seams_demo;
+#[path = "../examples/common/ribbon_demo.rs"]
+mod ribbon_demo;
 #[path = "../examples/common/search_panel.rs"]
 mod search_panel;
 #[path = "../examples/common/selection_app.rs"]
@@ -299,6 +301,7 @@ use multi_tree::DebugSidebar;
 use palette_dual_mode_app::PaletteDualModeApp;
 use pipeline_app::PipelineApp;
 use platform_seams_demo::PlatformSeamsDemo;
+use ribbon_demo::RibbonDemo;
 use search_panel::SearchPanelApp;
 use selection_app::SelectionDemo;
 use shell_menu_demo::ShellMenuDemo;
@@ -13739,4 +13742,89 @@ mod tab_bar_descriptor_fields {
             "the default close glyph is not the override: {default_glyphs:?}"
         );
     }
+}
+
+// ─── RibbonDemo: tab click swaps the painted toolbar row ───────────────────
+//
+// `Ribbon::layout` stacks the tab strip over the active tab's toolbar with
+// `stack_rects`, and `Ribbon::paint`/`paint_cells` paint each child through
+// its own primitive painter. These tests drive the real
+// `event -> handle -> render` path: a tab click must swap which toolbar's
+// buttons are on screen, and a button click on the now-active toolbar must
+// reach the app as `UiEvent::Toolbar` — a ribbon that painted both
+// toolbars at once, or routed a click to the wrong row, would leave stale
+// buttons on screen or silently no-op here.
+
+fn ribbon_demo_bar_id() -> quadraui::WidgetId {
+    quadraui::WidgetId::new(ribbon_demo::RIBBON_ID)
+}
+
+#[test]
+fn ribbon_demo_starts_on_home_with_its_own_toolbar_painted() {
+    let driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Home"),
+        "the Home tab must paint:\n{screen}"
+    );
+    assert!(
+        screen.contains("New") && screen.contains("Save") && screen.contains("Bold"),
+        "Home's own toolbar buttons must paint:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Image"),
+        "Insert's toolbar must not paint while Home is active:\n{screen}"
+    );
+}
+
+#[test]
+fn ribbon_demo_clicking_a_tab_swaps_the_painted_toolbar() {
+    let mut driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
+    let bar = ribbon_demo_bar_id();
+    let (x, y) = driver
+        .tab_center(&bar, 1)
+        .expect("the Insert tab should have painted geometry");
+    driver.click(x, y);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Switched to Insert"),
+        "the status line must report the new active tab:\n{screen}"
+    );
+    assert!(
+        screen.contains("Image") && screen.contains("Table") && screen.contains("Link"),
+        "Insert's own toolbar buttons must now paint:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Save"),
+        "Home's toolbar must no longer paint once Insert is active:\n{screen}"
+    );
+}
+
+#[test]
+fn ribbon_demo_clicking_a_toolbar_button_on_the_active_tab_dispatches_it() {
+    let mut driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
+    let bar = ribbon_demo_bar_id();
+    let (x, y) = driver
+        .tab_center(&bar, 1)
+        .expect("the Insert tab should have painted geometry");
+    driver.click(x, y);
+
+    let (x, y) = driver
+        .find("Image")
+        .unwrap_or_else(|| panic!("Image button not painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Ran: ribbon-demo:insert:image"),
+        "clicking the active toolbar's button must dispatch its own id:\n{screen}"
+    );
+}
+
+#[test]
+fn ribbon_demo_q_exits() {
+    let mut driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should exit the ribbon demo");
 }

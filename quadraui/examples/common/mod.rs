@@ -169,6 +169,7 @@ pub mod native_menu;
 pub mod palette_dual_mode_app;
 pub mod pipeline_app;
 pub mod platform_seams_demo;
+pub mod ribbon_demo;
 pub mod right_click_demo;
 #[cfg(any(feature = "gtk", feature = "win"))]
 pub mod scroll_view_demo;
@@ -306,6 +307,7 @@ pub use multi_tree::DebugSidebar;
 pub use native_menu::NativeMenuApp;
 pub use palette_dual_mode_app::PaletteDualModeApp;
 pub use pipeline_app::PipelineApp;
+pub use ribbon_demo::RibbonDemo;
 pub use right_click_demo::RightClickDemo;
 #[cfg(any(feature = "gtk", feature = "win"))]
 pub use scroll_view_demo::ScrollViewDemo;
