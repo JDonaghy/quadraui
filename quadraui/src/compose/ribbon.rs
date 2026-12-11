@@ -622,26 +622,55 @@ mod tests {
         Interactive::handle(r, state, &event, layout, &mut cx)
     }
 
+    /// Every layout grid the ribbon resolves on in this build: a pixel
+    /// grid always, plus the cell grid when the `tui` feature compiles
+    /// `TabBar`'s cell measurer in (without it a `TabBar` lays out in
+    /// pixel metrics, which leave no room for a tab in a 30-unit strip).
+    fn grids() -> Vec<(LayoutCtx<'static>, Rect)> {
+        let mut grids = vec![(
+            LayoutCtx::new(8.0, 20.0, false),
+            Rect::new(0.0, 0.0, 600.0, 200.0),
+        )];
+        if cfg!(feature = "tui") {
+            grids.push((cells(), Rect::new(0.0, 0.0, 30.0, 10.0)));
+        }
+        grids
+    }
+
     #[test]
     fn a_click_on_the_tab_strip_reports_tab_activated() {
         let r = ribbon();
-        let layout = r.layout(&cells(), Rect::new(0.0, 0.0, 30.0, 10.0));
-        let mut state = RibbonState::default();
-        let mut host = MockHost::default();
-        let out = handle(
-            &r,
-            &mut state,
-            &layout,
-            &mut host,
-            pointer(PointerKind::Down(MouseButton::Left), 8.0, 0.0),
-        );
-        assert_eq!(
-            out,
-            Handled::Event(RibbonAction::TabBar {
-                id: WidgetId::new("ribbon:tabs"),
-                event: TabBarEvent::TabActivated { index: 1 },
-            })
-        );
+        for (ctx, area) in grids() {
+            let layout = r.layout(&ctx, area);
+            let insert = layout
+                .tab_bar
+                .layout
+                .visible_tabs
+                .iter()
+                .find(|t| t.tab_idx == 1)
+                .expect("the Insert tab fits in the strip")
+                .bounds;
+            let mut state = RibbonState::default();
+            let mut host = MockHost::default();
+            let out = handle(
+                &r,
+                &mut state,
+                &layout,
+                &mut host,
+                pointer(
+                    PointerKind::Down(MouseButton::Left),
+                    insert.x + insert.width / 2.0,
+                    insert.y,
+                ),
+            );
+            assert_eq!(
+                out,
+                Handled::Event(RibbonAction::TabBar {
+                    id: WidgetId::new("ribbon:tabs"),
+                    event: TabBarEvent::TabActivated { index: 1 },
+                })
+            );
+        }
     }
 
     #[test]
@@ -742,9 +771,14 @@ mod tests {
     #[test]
     fn sub_regions_combine_both_rows_without_overlap() {
         let r = ribbon();
-        let layout = r.layout(&cells(), Rect::new(0.0, 0.0, 30.0, 10.0));
-        let regions = Interactive::sub_regions(&r, &layout);
-        assert!(regions.iter().any(|(rect, _)| rect.y < 1.0));
-        assert!(regions.iter().any(|(rect, _)| rect.y >= 1.0));
+        for (ctx, area) in grids() {
+            let layout = r.layout(&ctx, area);
+            let split = layout.toolbar_bounds.y;
+            let regions = Interactive::sub_regions(&r, &layout);
+            assert!(regions
+                .iter()
+                .any(|(rect, _)| rect.y + rect.height <= split));
+            assert!(regions.iter().any(|(rect, _)| rect.y >= split));
+        }
     }
 }
