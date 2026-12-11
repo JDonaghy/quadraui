@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "jsonschema",
  "quadraui",
@@ -3667,7 +3667,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "jsonschema",
  "mlua",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-py"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "objc2",
  "pyo3",
