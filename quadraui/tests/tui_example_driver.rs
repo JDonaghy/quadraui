@@ -1505,9 +1505,7 @@ fn file_dialog_demo_multi_confirms_every_marked_path_on_tui() {
     driver.type_char('m');
     let screen = driver.screen();
     assert!(
-        screen.contains("Opened 2 file(s)")
-            && screen.contains("alpha.rs")
-            && screen.contains("beta.rs"),
+        screen.contains("Opened 2 file(s): alpha.rs, beta.rs"),
         "Tab-marking two rows then Enter must confirm both, not just the \
          highlighted one:\n{screen}"
     );
