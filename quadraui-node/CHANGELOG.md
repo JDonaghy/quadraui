@@ -16,6 +16,7 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-10
 ## [0.17.0] - 2026-12-09
 ### Added
 
