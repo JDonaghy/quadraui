@@ -753,6 +753,7 @@ impl TreeTableController {
                 None => TreeTableControllerEvent::Consumed,
             },
             TreeTableEvent::RowClicked { .. } => TreeTableControllerEvent::Ignored,
+            TreeTableEvent::KeyPressed { .. } => TreeTableControllerEvent::Ignored,
         }
     }
 
