@@ -765,59 +765,60 @@ mod tests {
     #[test]
     fn layout_resolves_the_clicked_tab_even_when_the_host_never_echoes_it() {
         let r = ribbon();
-        let area = Rect::new(0.0, 0.0, 30.0, 10.0);
-        let layout = r.layout(&cells(), area);
-        let insert = layout
-            .tab_bar
-            .layout
-            .visible_tabs
-            .iter()
-            .find(|t| t.tab_idx == 1)
-            .expect("the Insert tab fits in the strip")
-            .bounds;
+        for (ctx, area) in grids() {
+            let layout = r.layout(&ctx, area);
+            let insert = layout
+                .tab_bar
+                .layout
+                .visible_tabs
+                .iter()
+                .find(|t| t.tab_idx == 1)
+                .expect("the Insert tab fits in the strip")
+                .bounds;
 
-        let mut state = RibbonState::default();
-        let mut host = MockHost::default();
-        let out = handle(
-            &r,
-            &mut state,
-            &layout,
-            &mut host,
-            pointer(
-                PointerKind::Down(MouseButton::Left),
-                insert.x + insert.width / 2.0,
-                insert.y,
-            ),
-        );
-        assert_eq!(
-            out,
-            Handled::Event(RibbonAction::TabBar {
-                id: WidgetId::new("ribbon:tabs"),
-                event: TabBarEvent::TabActivated { index: 1 },
-            })
-        );
+            let mut state = RibbonState::default();
+            let mut host = MockHost::default();
+            let out = handle(
+                &r,
+                &mut state,
+                &layout,
+                &mut host,
+                pointer(
+                    PointerKind::Down(MouseButton::Left),
+                    insert.x + insert.width / 2.0,
+                    insert.y,
+                ),
+            );
+            assert_eq!(
+                out,
+                Handled::Event(RibbonAction::TabBar {
+                    id: WidgetId::new("ribbon:tabs"),
+                    event: TabBarEvent::TabActivated { index: 1 },
+                })
+            );
 
-        // The host drops the reported event on the floor: `r`'s own
-        // descriptor still marks "Home" active.
-        assert_eq!(r.active_tab_index(), Some(0));
+            // The host drops the reported event on the floor: `r`'s own
+            // descriptor still marks "Home" active.
+            assert_eq!(r.active_tab_index(), Some(0));
 
-        // Lending `state` to the runtime's per-thread store stands in
-        // for the routing engine persisting it across frames — the same
-        // store `Ribbon::layout` reads through `with_widget_state_ref`
-        // and `Ribbon::paint`/`paint_cells` read through
-        // `PaintEnv::widget_state`.
-        let (_, next_layout) =
-            crate::widget_state::lend_widget_state(r.id, state, || r.layout(&cells(), area));
+            // Lending `state` to the runtime's per-thread store stands in
+            // for the routing engine persisting it across frames — the same
+            // store `Ribbon::layout` reads through `with_widget_state_ref`
+            // and `Ribbon::paint`/`paint_cells` read through
+            // `PaintEnv::widget_state`.
+            let (_, next_layout) =
+                crate::widget_state::lend_widget_state(r.id, state, || r.layout(&ctx, area));
 
-        assert_eq!(next_layout.active_tab_index, Some(1));
-        assert_eq!(
-            r.toolbar_at(next_layout.active_tab_index).map(|t| t.id),
-            Some(WidgetId::new("ribbon:insert"))
-        );
-        assert_eq!(
-            next_layout.toolbar.as_ref().map(|t| t.area),
-            Some(next_layout.toolbar_bounds)
-        );
+            assert_eq!(next_layout.active_tab_index, Some(1));
+            assert_eq!(
+                r.toolbar_at(next_layout.active_tab_index).map(|t| t.id),
+                Some(WidgetId::new("ribbon:insert"))
+            );
+            assert_eq!(
+                next_layout.toolbar.as_ref().map(|t| t.area),
+                Some(next_layout.toolbar_bounds)
+            );
+        }
     }
 
     #[test]
