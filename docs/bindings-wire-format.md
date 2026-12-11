@@ -2886,6 +2886,8 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `content` | `LayoutNode` | yes |  |
+| `draggable` | `boolean \| null` | no | Same `"draggable"` flag a leaf's `LeafCommon` carries. |
+| `drop_target` | `boolean \| null` | no | Same `"drop_target"` flag a leaf's `LeafCommon` carries. |
 | `id` | `string` | yes |  |
 | `toolbar` | `Toolbar \| null` | no |  |
 | `toolbar_height` | `number \| null` | no |  |

@@ -1126,6 +1126,8 @@ LayoutSidebarPanelNode = TypedDict(
 
 class LayoutSidebarPanelPayload(TypedDict):
     content: LayoutNode
+    draggable: NotRequired[Optional[bool]]  # Same `"draggable"` flag a leaf's `LeafCommon` carries.
+    drop_target: NotRequired[Optional[bool]]  # Same `"drop_target"` flag a leaf's `LeafCommon` carries.
     id: str
     toolbar: NotRequired[Optional[Toolbar]]
     toolbar_height: NotRequired[Optional[float]]
