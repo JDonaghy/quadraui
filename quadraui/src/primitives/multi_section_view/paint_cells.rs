@@ -786,6 +786,36 @@ mod tests {
         }
     }
 
+    /// A cell-grid section whose gutter already draws the scrollbar
+    /// suppresses the tree's own through `TreeView::layout`'s override
+    /// path, not by cloning the whole tree (every row's text) to flip
+    /// one style flag — `SectionBodyView::body` stays `None` for this
+    /// case, and the tree's own layout still reports no vscrollbar.
+    #[test]
+    fn overflowing_cell_grid_tree_suppresses_its_scrollbar_without_cloning_the_body() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        let area = TuiRect::new(0, 0, 20, 6);
+        let v = view_with(vec![tree_section(
+            "lots",
+            &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
+            SectionSize::EqualShare,
+        )]);
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&v, &ctx, q_rect(area));
+        let body = layout.body(0).expect("an expanded, overflowing tree body");
+        assert!(
+            body.body.is_none(),
+            "a cell grid needs no adjusted clone to suppress the tree's own scrollbar"
+        );
+        match &body.layout {
+            SectionBodyLayout::Tree(l) => assert!(
+                l.vscrollbar.is_none(),
+                "the gutter owns the scrollbar; the tree's own layout must not reserve one too"
+            ),
+            other => panic!("expected a tree body layout, got {other:?}"),
+        }
+    }
+
     /// Painted scrollbar thumb lands at the y range the layout computed
     /// from `(scroll_offset, content_rows, viewport_rows)` — this is the
     /// *Primitive Authoring Rule #6* test for state-derived paint geometry.

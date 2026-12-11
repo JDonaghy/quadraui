@@ -47,16 +47,16 @@
 use ratatui::layout::Rect;
 
 use super::cell_layout::{
-    rail_layout_options, tui_text_row, tui_toolbar_effective_layout,
+    group_caption_row, rail_layout_options, tui_text_row, tui_toolbar_effective_layout,
     tui_toolbar_layout_with_options, tui_toolbar_layout_with_overflow,
 };
 use super::{
-    overflow_indicator_button, Toolbar, ToolbarButton, ToolbarItemKind, ToolbarLayout,
-    ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow, ToolbarOverflowPriorities,
-    ToolbarPaintOptions, ToolbarRailStyle, VisibleToolbarItem,
+    is_large_action, overflow_indicator_button, Toolbar, ToolbarButton, ToolbarItemKind,
+    ToolbarLayout, ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow,
+    ToolbarOverflowPriorities, ToolbarPaintOptions, ToolbarRailStyle, VisibleToolbarItem,
 };
 use crate::cell_surface::{solid_style, CellModifier, CellSurface};
-use crate::text_util::{char_cell_width, display_width};
+use crate::text_util::{char_cell_width, display_width, fit_chars_to_cells};
 use crate::theme::Theme;
 use crate::types::{Color, WidgetId};
 
@@ -156,7 +156,7 @@ pub fn draw_toolbar_with_options(
         ));
     }
 
-    let (effective, layout) = tui_toolbar_effective_layout(bar, area);
+    let (effective, layout) = tui_toolbar_effective_layout(bar, area, options.valign);
 
     let bar_bg = bar.bg.unwrap_or(theme.header_bg);
     let fg = theme.foreground;
@@ -259,11 +259,11 @@ fn draw_toolbar_item(
             // paints a standalone `Danger`/`Warning` `Button` — see
             // that module's doc. Lowest priority: pressed/hovered/
             // focused/is_active all still win, same as a focused
-            // `Button` wins over its own intent colour. Only
-            // `variant` is honoured here today — `icon`/
-            // `icon_position`/`icon_gap`/`tooltip`/`disabled` on the
-            // spec have no TUI toolbar effect yet; this button keeps
-            // painting through its own legacy `icon`/`enabled` fields.
+            // `Button` wins over its own intent colour. `variant` and
+            // `size` are honoured here; `icon`/`icon_position`/
+            // `icon_gap`/`tooltip`/`disabled` on the spec have no TUI
+            // toolbar effect yet — this button keeps painting through
+            // its own legacy `icon`/`enabled` fields.
             let intent_fg = spec.as_ref().and_then(|s| match s.variant {
                 crate::primitives::button::ButtonVariant::Danger => Some(theme.error_fg),
                 crate::primitives::button::ButtonVariant::Warning => Some(theme.warning_fg),
@@ -284,6 +284,49 @@ fn draw_toolbar_item(
                 (fg, bar_bg)
             };
 
+            // Paint background across every row of the item so the
+            // hover/active highlight reads as one solid button on
+            // multi-row toolbars (Gap 1).
+            for y in rows.clone() {
+                for dx in 0..item_w {
+                    surface.put_char(item_x + dx, y, ' ', solid_style(cell_fg, cell_bg));
+                }
+            }
+
+            // `ButtonSize::Large` stacks the icon above the label on
+            // its own second row when the toolbar's own area actually
+            // has one (`label_row` past `rows.end`, e.g. a 1-row bar,
+            // falls back to a single-row `[ icon label ]` fitted into
+            // the same narrow, stack-sized slot `cell_item_width`
+            // already gave it instead).
+            if is_large_action(spec) {
+                if text_row + 1 < rows.end {
+                    draw_stacked_action_rows(
+                        surface,
+                        item_x,
+                        item_w,
+                        text_row,
+                        text_row + 1,
+                        icon.as_deref(),
+                        label,
+                        cell_fg,
+                        cell_bg,
+                    );
+                } else {
+                    draw_stacked_action_fallback_row(
+                        surface,
+                        item_x,
+                        item_w,
+                        text_row,
+                        icon.as_deref(),
+                        label,
+                        cell_fg,
+                        cell_bg,
+                    );
+                }
+                return;
+            }
+
             // Build the rendered cells. Icon-only buttons compact
             // to `[ icon ]` (no trailing space after the icon).
             let mut cells: Vec<char> = Vec::with_capacity(item_w as usize);
@@ -296,15 +339,6 @@ fn draw_toolbar_item(
             ));
             cells.push(' ');
             cells.push(']');
-
-            // Paint background across every row of the item so the
-            // hover/active highlight reads as one solid button on
-            // multi-row toolbars (Gap 1).
-            for y in rows.clone() {
-                for dx in 0..item_w {
-                    surface.put_char(item_x + dx, y, ' ', solid_style(cell_fg, cell_bg));
-                }
-            }
 
             // Paint text on the vertically-centred row, advancing
             // by the wide-char-aware cell width of each glyph.
@@ -347,10 +381,22 @@ fn draw_toolbar_item(
         // fill loop above), and it is never clickable, so there is
         // nothing further to draw here.
         ToolbarButton::Spacer => {}
-        ToolbarButton::Group { items, .. } => {
+        ToolbarButton::Group { items, caption, .. } => {
             draw_group_horizontal(
-                surface, rows, vis, items, hovered_id, pressed_id, text_row, bar_bg, fg, muted,
-                hover_bg, hover_fg, active_bg,
+                surface,
+                rows,
+                vis,
+                items,
+                hovered_id,
+                pressed_id,
+                text_row,
+                bar_bg,
+                fg,
+                muted,
+                hover_bg,
+                hover_fg,
+                active_bg,
+                caption.as_deref(),
             );
         }
         ToolbarButton::Field { field, .. } => {
@@ -418,6 +464,151 @@ fn draw_toolbar_item(
     }
 }
 
+/// Paint a [`crate::primitives::button::ButtonSize::Large`] `Action`'s
+/// two content rows: `icon` centred on `icon_row`, `label` centred
+/// (truncated with `…` via [`fit_chars_to_cells`]) on `label_row`, each
+/// wrapped in its own `[`/`]` pair so the stacked item still reads as
+/// one bracketed button. The caller ([`draw_toolbar_item`]) has already
+/// painted `fg`/`bg` across both rows — this only places the chrome and
+/// glyphs inside them.
+#[allow(clippy::too_many_arguments)]
+fn draw_stacked_action_rows(
+    surface: &mut dyn CellSurface,
+    item_x: u16,
+    item_w: u16,
+    icon_row: u16,
+    label_row: u16,
+    icon: Option<&str>,
+    label: &str,
+    fg: Color,
+    bg: Color,
+) {
+    let style = solid_style(fg, bg);
+    for row in [icon_row, label_row] {
+        if item_w >= 1 {
+            surface.put_char(item_x, row, '[', style);
+        }
+        if item_w >= 2 {
+            surface.put_char(item_x + item_w - 1, row, ']', style);
+        }
+    }
+    let inner_w = item_w.saturating_sub(2);
+    if inner_w == 0 {
+        return;
+    }
+    let inner_x = item_x + 1;
+
+    if let Some(icon) = icon {
+        let icon_w = display_width(icon) as u16;
+        if icon_w <= inner_w {
+            let mut col = inner_x + (inner_w - icon_w) / 2;
+            for ch in icon.chars() {
+                surface.put_char(col, icon_row, ch, style);
+                col += char_cell_width(ch);
+            }
+        }
+    }
+
+    let (fit_chars, ellipsis, fit_w) = fit_chars_to_cells(label, inner_w);
+    let mut col = inner_x + inner_w.saturating_sub(fit_w) / 2;
+    for (i, ch) in label.chars().enumerate() {
+        if i as u16 >= fit_chars {
+            break;
+        }
+        surface.put_char(col, label_row, ch, style);
+        col += char_cell_width(ch);
+    }
+    if ellipsis {
+        surface.put_char(col, label_row, '…', style);
+    }
+}
+
+/// Paint a [`crate::primitives::button::ButtonSize::Large`] `Action`
+/// on a single row — the fallback [`draw_toolbar_item`] takes when the
+/// bar has no second row to stack `icon` over `label` into.
+///
+/// `item_w` is [`super::cell_item_width`]'s `Large` arm width (the
+/// *stacked* width: `4 + max(icon_w, label_w, 1)`), sized to fit
+/// whichever of `icon`/`label` is wider, not both side by side. So
+/// this always paints the leading `[` and trailing `]` first, then
+/// prefers `label` as the slot's primary content — the label always
+/// fits in full, since the slot is at least `label_w` wide by
+/// construction — and only adds `icon` ahead of it when there is
+/// still room for both. When there isn't, the label is truncated with
+/// an ellipsis via [`fit_chars_to_cells`] rather than letting the
+/// closing `]` run off the end of the slot the way building
+/// `"[ " + content + " ]"` and clipping it to `item_w` would.
+/// `key_hint` is never shown here, matching
+/// [`draw_stacked_action_rows`]'s two-row layout.
+#[allow(clippy::too_many_arguments)]
+fn draw_stacked_action_fallback_row(
+    surface: &mut dyn CellSurface,
+    item_x: u16,
+    item_w: u16,
+    text_row: u16,
+    icon: Option<&str>,
+    label: &str,
+    fg: Color,
+    bg: Color,
+) {
+    let style = solid_style(fg, bg);
+    if item_w >= 1 {
+        surface.put_char(item_x, text_row, '[', style);
+    }
+    if item_w >= 2 {
+        surface.put_char(item_x + item_w - 1, text_row, ']', style);
+    }
+    // Content sits between `[ ` and ` ]` — 4 cells of chrome either
+    // side of whatever's left.
+    let content_w = item_w.saturating_sub(4);
+    if content_w == 0 {
+        return;
+    }
+    let mut col = item_x + 2;
+    for ch in stacked_action_fallback_content(icon, label, content_w) {
+        surface.put_char(col, text_row, ch, style);
+        col += char_cell_width(ch);
+    }
+}
+
+/// The content cells a [`crate::primitives::button::ButtonSize::Large`]
+/// `Action` paints on a single row inside its stack-sized slot, with
+/// `content_w` cells left once the slot's 2-cell padding on either side
+/// is taken out — shared by [`draw_stacked_action_fallback_row`] (a
+/// top-level action on a 1-row bar) and [`draw_group_horizontal`] (a
+/// `Large` child of a [`ToolbarButton::Group`], whose child slot
+/// [`super::cell_item_width`] also measures at the stacked width).
+///
+/// `icon label` side by side when both fit in `content_w`; otherwise
+/// `label` alone, truncated with `…` by [`fit_chars_to_cells`] only if
+/// it is wider than `content_w`. `key_hint` is never included. The
+/// returned cells never span more than `content_w` columns.
+fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u16) -> Vec<char> {
+    if content_w == 0 {
+        return Vec::new();
+    }
+    let label_w = display_width(label) as u16;
+    let icon_w = icon.map(|s| display_width(s) as u16).unwrap_or(0);
+    // Mirrors `action_content_cells`'s icon-only compaction: no label
+    // means no trailing space after the icon.
+    let icon_and_label_fit = icon.is_some()
+        && if label_w == 0 {
+            icon_w <= content_w
+        } else {
+            icon_w + 1 + label_w <= content_w
+        };
+    if icon_and_label_fit {
+        return action_content_cells(icon, label, None);
+    }
+
+    let (fit_chars, ellipsis, _fit_w) = fit_chars_to_cells(label, content_w);
+    let mut out: Vec<char> = label.chars().take(fit_chars as usize).collect();
+    if ellipsis {
+        out.push('…');
+    }
+    out
+}
+
 /// Paint one [`ToolbarButton::Group`] slot (`vis`, whose `kind` is
 /// [`ToolbarItemKind::Group`]) as one shared `[ a │ b │ c ]` frame: the
 /// group's own leading/trailing bracket cells, plus a `│` divider
@@ -430,6 +621,24 @@ fn draw_toolbar_item(
 /// [`ToolbarButton::Action`]'s own arm above uses, scoped to
 /// `child.action_id` instead of `bar.focused_index` (a `Group` child is
 /// never a keyboard focus target today).
+///
+/// `caption` is the group's own visible caption (see
+/// [`ToolbarButton::Group`]'s `caption` field) — painted in
+/// `theme.muted_fg`, inset one cell from each bracket, on
+/// [`group_caption_row`]'s pick within `rows`. A caller painting a
+/// single-row slot (every bar without
+/// [`Toolbar::measure`]'s extra caption row, or one that ignores it)
+/// still paints the bracket/children unchanged; the caption just has
+/// nowhere to go.
+///
+/// The caption's own row is excluded from the bracket/divider/child fill
+/// below — it is a row of its own, not a surface the children's
+/// background or the bracket frame also claims — via `content_rows`
+/// (see [`caption_rows_excluding`]). [`tui_toolbar_effective_layout`]
+/// carves the matching hit-test region (each child's own
+/// [`GroupChildBounds::bounds`]) the same way, so a click on the caption
+/// text never resolves to a child, and an active/hovered child's
+/// highlight never shows a `bar_bg` gap where the caption paints.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_horizontal(
     surface: &mut dyn CellSurface,
@@ -445,6 +654,7 @@ fn draw_group_horizontal(
     hover_bg: Color,
     hover_fg: Color,
     active_bg: Color,
+    caption: Option<&str>,
 ) {
     let item_x = vis.bounds.x.round() as u16;
     let item_w = vis.bounds.width.round() as u16;
@@ -452,8 +662,11 @@ fn draw_group_horizontal(
         return;
     }
 
+    let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows));
+    let content_rows = caption_rows_excluding(&rows, text_row, caption_row);
+
     // The group's own leading/trailing bracket cells.
-    for y in rows.clone() {
+    for y in content_rows.clone() {
         surface.put_char(item_x, y, '[', solid_style(muted, bar_bg));
         if item_w >= 2 {
             surface.put_char(item_x + item_w - 1, y, ']', solid_style(muted, bar_bg));
@@ -470,7 +683,7 @@ fn draw_group_horizontal(
         // Divider cell immediately before this child (every child but
         // the first).
         if child.item_idx > 0 && cx > item_x {
-            for y in rows.clone() {
+            for y in content_rows.clone() {
                 surface.put_char(cx - 1, y, '│', solid_style(muted, bar_bg));
             }
         }
@@ -478,20 +691,28 @@ fn draw_group_horizontal(
         let Some(btn) = items.get(child.item_idx) else {
             continue;
         };
-        let (label, icon, key_hint, enabled): (&str, Option<&str>, Option<&str>, bool) = match btn {
+        let (label, icon, key_hint, enabled, large): (
+            &str,
+            Option<&str>,
+            Option<&str>,
+            bool,
+            bool,
+        ) = match btn {
             ToolbarButton::Action {
                 label,
                 icon,
                 key_hint,
                 enabled,
+                spec,
                 ..
             } => (
                 label.as_str(),
                 icon.as_deref(),
                 key_hint.as_deref(),
                 *enabled,
+                is_large_action(spec),
             ),
-            ToolbarButton::Label { text, .. } => (text.as_str(), None, None, true),
+            ToolbarButton::Label { text, .. } => (text.as_str(), None, None, true, false),
             _ => continue,
         };
 
@@ -507,7 +728,7 @@ fn draw_group_horizontal(
             (fg, bar_bg)
         };
 
-        for y in rows.clone() {
+        for y in content_rows.clone() {
             for dx in 0..cw {
                 surface.put_char(cx + dx, y, ' ', solid_style(cell_fg, cell_bg));
             }
@@ -520,9 +741,22 @@ fn draw_group_horizontal(
         // bracket pair (painted above) and the `│` divider between
         // children are the only brackets drawn, matching
         // `crate::tui::form`'s `draw_field_segmented_control`.
+        //
+        // A `Large` child's slot is the narrow stacked width
+        // `cell_item_width` measures for it, but a group paints one row
+        // per child, so its content is fitted into that slot the same
+        // way a top-level `Large` action's 1-row fallback is.
         let is_action = matches!(btn, ToolbarButton::Action { .. });
         let mut cells: Vec<char> = Vec::with_capacity(cw as usize);
-        if is_action {
+        if large {
+            cells.push(' ');
+            cells.push(' ');
+            cells.extend(stacked_action_fallback_content(
+                icon,
+                label,
+                cw.saturating_sub(4),
+            ));
+        } else if is_action {
             cells.push(' ');
             cells.push(' ');
             cells.extend(action_content_cells(icon, label, key_hint));
@@ -541,6 +775,50 @@ fn draw_group_horizontal(
             surface.put_char(cx + col, text_row, ch, solid_style(cell_fg, cell_bg));
             col += cw2;
         }
+    }
+
+    // The caption row, inset one cell from each bracket so it never
+    // overwrites them. Painted last, but onto a row the fill loops above
+    // never touch (see `content_rows`), so it never lands on top of a
+    // child's own background — the row stays whatever the caller's own
+    // bar-background fill already painted it.
+    if let (Some(caption), Some(caption_row), true) = (caption, caption_row, item_w >= 3) {
+        let start_x = item_x + 1;
+        let max_w = item_w - 2;
+        let mut col: u16 = 0;
+        for ch in caption.chars() {
+            let cw = char_cell_width(ch);
+            if col + cw > max_w {
+                break;
+            }
+            surface.put_char(start_x + col, caption_row, ch, solid_style(muted, bar_bg));
+            col += cw;
+        }
+    }
+}
+
+/// `rows` shrunk down to whichever side of `caption_row` holds
+/// `text_row` — the range [`draw_group_horizontal`] actually paints the
+/// bracket frame, dividers and child fills into, so none of them touch
+/// the caption's own row. `None` falls back to `rows` unchanged (no
+/// caption to exclude).
+///
+/// A `Range` can express only one contiguous span, so on a bar taller
+/// than the 2 rows a caption needs, whichever padding rows sit on the
+/// far side of `caption_row` from `text_row` are dropped too, along with
+/// `caption_row` itself. [`super::cell_layout`]'s own layout-time caption
+/// exclusion (run before this ever paints) carves the matching
+/// hit-test region the same way, so paint and hit-test agree on exactly
+/// this span.
+fn caption_rows_excluding(
+    rows: &std::ops::Range<u16>,
+    text_row: u16,
+    caption_row: Option<u16>,
+) -> std::ops::Range<u16> {
+    match caption_row {
+        Some(r) if r > text_row => rows.start..r,
+        Some(r) if r < text_row => r + 1..rows.end,
+        _ => rows.clone(),
     }
 }
 
@@ -684,7 +962,12 @@ pub fn draw_toolbar_oriented(
             // The spacer's rows are already bar-background from the fill
             // loop above; nothing more to paint, and it's never clickable.
             ToolbarButton::Spacer => {}
-            ToolbarButton::Group { items, .. } => {
+            // A vertical rail's `row_h` is always 1 (one item per row —
+            // see this function's own doc), so `draw_group_horizontal`'s
+            // caption row never finds the extra row it needs here; the
+            // group's own `caption` is still threaded through so a
+            // future taller rail slot gets it for free.
+            ToolbarButton::Group { items, caption, .. } => {
                 draw_group_horizontal(
                     surface,
                     row..row + row_h,
@@ -699,6 +982,7 @@ pub fn draw_toolbar_oriented(
                     hover_bg,
                     hover_fg,
                     active_bg,
+                    caption.as_deref(),
                 );
             }
             // Neither shape a vertical icon-rail (`ActivityBar`'s own
@@ -1199,6 +1483,7 @@ mod tests {
             id: WidgetId::new(id),
             exclusive,
             label: None,
+            caption: None,
             items,
         }
     }
@@ -1333,6 +1618,323 @@ mod tests {
             cell_bg(&buf2, icons2.bounds.x.round() as u16, 0),
             qc(theme.selected_bg),
             "\"Icons\" must lose the active fill once it's no longer the active child"
+        );
+    }
+
+    /// A [`ToolbarButton::Group`] with a `caption` set paints it one row
+    /// under the bracket row when the toolbar's own area has a spare
+    /// row — top `valign` (the default) leaves `text_row` at row 0, so
+    /// the caption lands on row 1, inset one cell from each bracket.
+    #[test]
+    fn group_caption_paints_under_the_bracket_when_the_slot_has_room() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let _ = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0 = row_text(&buf, 0, 0, area.width);
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(row0.contains('['), "bracket must paint on row 0: {row0:?}");
+        assert!(row0.contains("Left"), "children paint on row 0: {row0:?}");
+        assert!(
+            row1.contains("Align"),
+            "caption must paint on row 1, got {row1:?}"
+        );
+        assert!(
+            !row0.contains("Align"),
+            "caption must not also paint on the content row: {row0:?}"
+        );
+    }
+
+    /// With no spare row (a single-row toolbar, the common case), the
+    /// caption has nowhere to paint — the bracket and children still
+    /// paint exactly as they would with `caption: None`.
+    #[test]
+    fn group_caption_is_skipped_without_a_second_row() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let _ = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0 = row_text(&buf, 0, 0, area.width);
+        assert!(row0.contains('['), "bracket must still paint: {row0:?}");
+        assert!(row0.contains("Left"), "children must still paint: {row0:?}");
+        assert!(
+            !row0.contains("Align"),
+            "caption must not overwrite the one content row: {row0:?}"
+        );
+    }
+
+    /// `ToolbarVAlign::Bottom` puts `text_row` on the slot's last row, so
+    /// the caption falls back to the row *over* it instead (there's no
+    /// room under) — the "under, else over" rule
+    /// [`super::cell_layout::group_caption_row`] documents.
+    #[test]
+    fn group_caption_falls_back_to_painting_over_the_bracket_when_bottom_aligned() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let options = ToolbarPaintOptions {
+            valign: ToolbarVAlign::Bottom,
+        };
+        let _ = draw_toolbar_with_options(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+            options,
+        );
+
+        let row0 = row_text(&buf, 0, 0, area.width);
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(
+            row0.contains("Align"),
+            "bottom valign must put the caption on the row above, got {row0:?}"
+        );
+        assert!(
+            row1.contains("Left"),
+            "content paints on the bottom row, got {row1:?}"
+        );
+    }
+
+    /// A click on the caption's own row must never resolve to a child —
+    /// the caption is a row of its own, not a surface the child painted
+    /// under it also claims. Covers the review finding that the
+    /// caption's cells sat inside the first child's hit rect.
+    #[test]
+    fn clicking_the_caption_row_hits_nothing() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(row1.contains("Align"), "caption must paint: {row1:?}");
+
+        // Every cell on the caption's own row (row 1, top valign) misses
+        // every child, including the leading/trailing bracket columns.
+        for x in 0..area.width {
+            assert_eq!(
+                layout.hit_test(x as f32, 1.0),
+                ToolbarHit::Empty,
+                "clicking caption cell x={x} must not hit a child"
+            );
+        }
+        // The content row (row 0) still hits its own children normally.
+        let group = &layout.visible_items[0];
+        let left = &group.group_children[0];
+        let hit = layout.hit_test(left.bounds.x + 1.0, left.bounds.y);
+        match hit {
+            ToolbarHit::Button(id) => assert_eq!(id.as_str(), "left"),
+            _ => panic!("expected the \"left\" child's own id, got {hit:?}"),
+        }
+    }
+
+    /// A bar taller than the 2 rows a caption needs (the `tui_toolbar`
+    /// demo reserves 3, so `v` can also cycle `Center`/`Bottom`) still
+    /// excludes the caption's row from every child's hit bounds — top
+    /// `valign` puts `text_row` on row 0 and the caption on row 1, the
+    /// *middle* row, not an edge of `rows`. Covers the case
+    /// [`clicking_the_caption_row_hits_nothing`]'s 2-row area can't: the
+    /// caption row isn't adjacent to either end of the painted area.
+    #[test]
+    fn clicking_the_caption_row_hits_nothing_on_a_three_row_bar() {
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: false,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![
+                    mk_action("left", "Left", true),
+                    mk_action("right", "Right", true),
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(
+            row1.contains("Align"),
+            "caption must paint on row 1 (the middle row): {row1:?}"
+        );
+
+        for x in 0..area.width {
+            assert_eq!(
+                layout.hit_test(x as f32, 1.0),
+                ToolbarHit::Empty,
+                "clicking the caption's row (x={x}) must not hit a child"
+            );
+        }
+        // Row 0 (the content row) and row 2 (padding on the far side of
+        // the caption from the content row) are unaffected: row 0 still
+        // hits its children.
+        let group = &layout.visible_items[0];
+        let left = &group.group_children[0];
+        let hit = layout.hit_test(left.bounds.x + 1.0, 0.0);
+        match hit {
+            ToolbarHit::Button(id) => assert_eq!(id.as_str(), "left"),
+            _ => panic!("expected the \"left\" child's own id, got {hit:?}"),
+        }
+    }
+
+    /// An active child's `selected_bg` highlight must stop at the content
+    /// row — the caption row stays `bar_bg` underneath `theme.muted_fg`
+    /// text, never a `selected_bg` strip with a `bar_bg` hole cut where
+    /// the caption text paints. Covers the review finding that an
+    /// active/hovered child's column painted `selected_bg`/`hover_bg`
+    /// clear through the caption row too.
+    #[test]
+    fn active_child_highlight_never_reaches_the_caption_row() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let mut left = mk_action("left", "Left", true);
+        if let ToolbarButton::Action { is_active, .. } = &mut left {
+            *is_active = true;
+        }
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("align"),
+                exclusive: true,
+                label: None,
+                caption: Some("Align".to_string()),
+                items: vec![left, mk_action("right", "Right", true)],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let group = &layout.visible_items[0];
+        let active_x = group.group_children[0].bounds.x.round() as u16;
+        assert_eq!(
+            cell_bg(&buf, active_x, 0),
+            qc(theme.selected_bg),
+            "the active child still paints selected_bg on its own content row"
+        );
+        let bar_bg = bar.bg.unwrap_or(theme.header_bg);
+        for x in 0..area.width {
+            assert_eq!(
+                cell_bg(&buf, x, 1),
+                qc(bar_bg),
+                "caption row (x={x}) must stay bar_bg, never selected_bg"
+            );
+        }
+        let row1 = row_text(&buf, 0, 1, area.width);
+        assert!(row1.contains("Align"), "caption must still paint: {row1:?}");
+        // The caption's own text cells paint `theme.muted_fg`, not the
+        // active child's `fg`/`selected_bg` pair.
+        let group_x = group.bounds.x.round() as u16;
+        assert_eq!(
+            cell_fg(&buf, group_x + 1, 1),
+            qc(theme.muted_fg),
+            "caption text must paint theme.muted_fg"
         );
     }
 
@@ -1851,6 +2453,232 @@ mod tests {
         );
 
         assert_eq!(cell_fg(&buf, 2, 0), qc(theme.foreground));
+    }
+
+    // ── `ButtonSize::Large` stacked `Action` ────────────────────────────
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] `Action`
+    /// painted into a 2-row area puts its icon on the first row and
+    /// its label on the second, both inside their own `[`/`]` pair.
+    #[test]
+    fn large_action_stacks_icon_over_label_on_a_two_row_bar() {
+        let area = Rect::new(0, 0, 10, 2);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Save".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        let row1: String = (0..area.width).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row0.contains('S'),
+            "icon row must show the glyph, got {row0:?}"
+        );
+        assert!(
+            row1.contains("Save"),
+            "label row must show the label, got {row1:?}"
+        );
+        assert_eq!(cell_char(&buf, 0, 0), '[');
+        assert_eq!(cell_char(&buf, 0, 1), '[');
+    }
+
+    /// The same [`crate::primitives::button::ButtonSize::Large`] action
+    /// on a 1-row bar has no second row to stack into, so it falls back
+    /// to a single-row layout fitted into its own stack-sized slot
+    /// (`4 + max(icon_w, label_w, 1)` = 8 cells here): the full label,
+    /// bracketed on both ends, with the icon dropped since `"S Save"`
+    /// side by side would not fit — never two rows of content folded
+    /// onto the single row it has, and never a slot with no closing
+    /// `]`.
+    #[test]
+    fn large_action_falls_back_to_one_row_when_the_bar_has_no_second_row() {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Save".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        // `cell_stacked_action_width("Save", Some("S"))` = 4 + max(4, 1)
+        // = 8, so the item's own slot is 8 cells wide: `[`/`]` at 0/7,
+        // "Save" fully visible in between.
+        let item_w = 8u16;
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(row0.contains("Save"), "got {row0:?}");
+        assert_eq!(cell_char(&buf, 0, 0), '[');
+        assert_eq!(
+            cell_char(&buf, item_w - 1, 0),
+            ']',
+            "closing bracket must land at item_w - 1, got {row0:?}"
+        );
+    }
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] child of a
+    /// [`ToolbarButton::Group`] gets the stacked-width child slot, but a
+    /// group paints one row per child — its multi-cell icon is dropped
+    /// rather than pushing the label past the slot, and the key hint is
+    /// never shown.
+    #[test]
+    fn large_action_inside_a_group_keeps_its_full_label() {
+        let area = Rect::new(0, 0, 30, 1);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Open");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Group {
+                id: WidgetId::new("g"),
+                exclusive: false,
+                label: None,
+                caption: None,
+                items: vec![
+                    ToolbarButton::Action {
+                        spec: Some(spec),
+                        id: WidgetId::new("open"),
+                        label: "Open".into(),
+                        icon: Some("\u{1F4C2}".into()),
+                        key_hint: Some("Ctrl+O".into()),
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("save"),
+                        label: "Save".into(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                ],
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(
+            row0.contains("Open"),
+            "full label must be visible, got {row0:?}"
+        );
+        assert!(row0.contains("Save"), "got {row0:?}");
+        assert!(
+            !row0.contains("Ctrl"),
+            "key hint must not paint, got {row0:?}"
+        );
+
+        // "Open" sits wholly inside the Large child's own slot.
+        let child = &layout.visible_items[0].group_children[0];
+        let cx = child.bounds.x.round() as u16;
+        let cw = child.bounds.width.round() as u16;
+        let slot: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(slot.contains("Open"), "got slot {slot:?} in {row0:?}");
+    }
+
+    /// A [`crate::primitives::button::ButtonSize::Large`] action with no
+    /// label falls back the same way — icon-only, bracketed, on the one
+    /// row it has.
+    #[test]
+    fn large_icon_only_action_falls_back_to_one_row_bracketed() {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        let mut spec = crate::primitives::button::ButtonSpec::new("");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: String::new(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        // `cell_stacked_action_width("", Some("S"))` = 4 + max(0, 1, 1) = 5.
+        let item_w = 5u16;
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(row0.contains('S'), "got {row0:?}");
+        assert_eq!(cell_char(&buf, 0, 0), '[');
+        assert_eq!(
+            cell_char(&buf, item_w - 1, 0),
+            ']',
+            "closing bracket must land at item_w - 1, got {row0:?}"
+        );
     }
 
     // ── `ToolbarOrientation::Vertical` / `ToolbarButton::Spacer` ───────

@@ -2359,12 +2359,49 @@ impl TreeViewSubPart {
     all(feature = "macos", target_os = "macos")
 ))]
 impl TreeView {
-    /// The unwindowed layout at an explicit sub-row `scroll_px`.
+    /// [`crate::primitive::Primitive::layout`] for this tree, with
+    /// [`crate::types::TreeStyle::show_scrollbar`] overridden to
+    /// `scrollbar_override` when set. `None` resolves exactly as
+    /// `Primitive::layout` does.
+    ///
+    /// `MultiSectionView`'s own gutter needs this when it already draws a
+    /// section's scrollbar itself: suppressing the tree's own thumb this
+    /// way costs nothing per row, unlike cloning the whole descriptor
+    /// (every row's text and badges) just to flip one style flag.
+    pub(crate) fn layout_with_scrollbar_override(
+        &self,
+        ctx: &crate::primitive::LayoutCtx,
+        rect: Rect,
+        scrollbar_override: Option<bool>,
+    ) -> TreeViewPrimitiveLayout {
+        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
+            match self.live(state) {
+                std::borrow::Cow::Owned(live) => Some(live),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        });
+        let live = live.as_ref().unwrap_or(self);
+        // The paint state's `scroll_px` shifts the rows and the thumb
+        // exactly as the painters shift them, and wins over the
+        // descriptor's own.
+        let scroll_px = ctx.paint_state().scroll_px().or(live.scroll_px);
+        let show_scrollbar = scrollbar_override.unwrap_or(live.style.show_scrollbar);
+        match live.items_window {
+            None => live.layout_at(ctx, rect, scroll_px, show_scrollbar),
+            Some(window) => live.windowed_layout(ctx, rect, scroll_px, window, show_scrollbar),
+        }
+    }
+
+    /// The unwindowed layout at an explicit sub-row `scroll_px`, with
+    /// [`crate::types::TreeStyle::show_scrollbar`] resolved to
+    /// `show_scrollbar` — see [`Self::layout_with_scrollbar_override`].
     fn layout_at(
         &self,
         ctx: &crate::primitive::LayoutCtx,
         rect: Rect,
         scroll_px: Option<f32>,
+        show_scrollbar: bool,
     ) -> TreeViewPrimitiveLayout {
         let border = if self.style.bordered { 2.0 } else { 0.0 };
         // `ctx.units()` separates TUI's whole-cell `line_height`
@@ -2377,8 +2414,7 @@ impl TreeView {
             // rightmost column away from the rows when they overflow,
             // unless the style turns the scrollbar off.
             let (area, vscrollbar) =
-                if self.style.show_scrollbar && self.rows.len() > viewport_rows && rect.width > 1.0
-                {
+                if show_scrollbar && self.rows.len() > viewport_rows && rect.width > 1.0 {
                     (
                         Rect::new(rect.x, rect.y, rect.width - 1.0, rect.height),
                         // A cell grid scrolls by whole rows.
@@ -2433,8 +2469,11 @@ impl TreeView {
         };
         // A pixel surface overlays the scrollbar on the rows (the shared
         // pixel painter draws it), so no width is reserved for it here.
-        let vscrollbar =
-            self.vscrollbar_with_scroll_px(rect, row_pitch, style.scrollbar_width, scroll_px);
+        let vscrollbar = show_scrollbar
+            .then(|| {
+                self.vscrollbar_with_scroll_px(rect, row_pitch, style.scrollbar_width, scroll_px)
+            })
+            .flatten();
         let vscrollbar_layout = vscrollbar
             .as_ref()
             .map(|sb| crate::primitive::Primitive::layout(sb, ctx, sb.track));
@@ -2461,6 +2500,7 @@ impl TreeView {
         rect: Rect,
         scroll_px: Option<f32>,
         window: crate::behaviour::row_window::ItemsWindow,
+        show_scrollbar: bool,
     ) -> TreeViewPrimitiveLayout {
         use crate::behaviour::row_window;
         let cells = ctx.units() == crate::primitive::Units::Cells;
@@ -2483,14 +2523,22 @@ impl TreeView {
         if total > band_rows - row_window::BAND_PAD_ROWS {
             rows.resize_with(band_rows, placeholder_row);
         }
+        // Built field-by-field rather than `..self.clone()` so the band's
+        // small materialised slice is the only row data this allocates —
+        // a struct-update clone of `self` first would deep-clone every
+        // loaded row just to immediately discard it below.
         let band_tree = TreeView {
+            id: self.id,
             rows,
+            selection_mode: self.selection_mode,
+            selected_path: self.selected_path.clone(),
             scroll_offset: 0,
             items_window: None,
             scroll_px: None,
-            ..self.clone()
+            style: self.style.clone(),
+            has_focus: self.has_focus,
         };
-        let mut layout = band_tree.layout_at(ctx, rect, rem);
+        let mut layout = band_tree.layout_at(ctx, rect, rem, show_scrollbar);
         let viewport_rows = layout.viewport_rows;
         layout.vscrollbar = layout.vscrollbar.as_ref().and_then(|sb| {
             row_window::extent_scrollbar(
@@ -2580,22 +2628,7 @@ impl crate::primitive::Primitive for TreeView {
     /// and a windowed one ([`TreeView::items_window`]) lays out only the
     /// band its viewport shows — see [`crate::behaviour::row_window`].
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
-        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
-            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
-            match self.live(state) {
-                std::borrow::Cow::Owned(live) => Some(live),
-                std::borrow::Cow::Borrowed(_) => None,
-            }
-        });
-        let live = live.as_ref().unwrap_or(self);
-        // The paint state's `scroll_px` shifts the rows and the thumb
-        // exactly as the painters shift them, and wins over the
-        // descriptor's own.
-        let scroll_px = ctx.paint_state().scroll_px().or(live.scroll_px);
-        match live.items_window {
-            None => live.layout_at(ctx, rect, scroll_px),
-            Some(window) => live.windowed_layout(ctx, rect, scroll_px, window),
-        }
+        self.layout_with_scrollbar_override(ctx, rect, None)
     }
 
     fn paint(
@@ -3214,7 +3247,11 @@ impl TreeView {
             TreeKey::ToggleExpand(Some(path)) => {
                 return Handled::Event(TreeEvent::RowToggleExpand { path })
             }
-            TreeKey::ToggleExpand(None) => return Handled::Consumed,
+            // Space on a selected leaf has nothing to toggle: leave it
+            // unclaimed, like `Activate(None)` above, so the key still
+            // reaches the host's own shortcut handling instead of being
+            // silently swallowed.
+            TreeKey::ToggleExpand(None) => return Handled::Ignored,
             TreeKey::Unhandled => {}
         }
         match &event.key {
@@ -4735,6 +4772,27 @@ mod interactive_tests {
             modifiers: Modifiers::default(),
             repeat: false,
         })
+    }
+
+    #[test]
+    fn space_on_a_selected_leaf_row_is_left_unclaimed() {
+        let mut t = tree(3);
+        t.selected_path = Some(vec![1]); // a leaf, nothing to expand/collapse
+        let mut state = TreeViewState::default();
+        let space = RoutedEvent::Key(crate::interactive::KeyEvent {
+            key: Key::Char(' '),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        let (handled, host) = run(&t, &mut state, space, 10.0);
+        assert_eq!(
+            handled,
+            Handled::Ignored,
+            "a leaf has nothing to expand/collapse, so Space must stay \
+             unclaimed instead of being swallowed, so the host's own \
+             shortcut handling still sees it"
+        );
+        assert!(host.emitted.is_empty());
     }
 
     #[test]

@@ -1,0 +1,129 @@
+# Vim-behaviour corpus: opt value options (#1206)
+# Generated from tests/nvim_conformance.rs's CATEGORIES by `export_vim_corpus`
+# against Neovim — do not edit by hand. Format: tests/corpus/README.md.
+
+[[case]]
+label = "opt:whichwrap h wraps to end of previous line"
+lines = ["ab", "cd"]
+keys = "h"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.whichwrap = 'h'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "opt:whichwrap h does not wrap without the token"
+lines = ["ab", "cd"]
+keys = "h"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.whichwrap = 's'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "opt:whichwrap l wraps to start of next line"
+lines = ["ab", "cd"]
+keys = "l"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.whichwrap = 'l'"
+
+[[case.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "opt:backspace without eol keeps lines separate"
+lines = ["ab", "cd"]
+keys = "i<BS><Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.backspace = 'indent,start'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "opt:backspace with eol still joins (matches default)"
+lines = ["ab", "cd"]
+keys = "i<BS><Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.backspace = 'indent,eol,start'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["abcd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "opt:backspace without start blocks BS after cursor moves off the typed line"
+lines = ["AAAA", "BBBB", "CCCC"]
+keys = "i<Up><BS><Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.backspace = 'indent,eol'"
+
+[[case.selections]]
+anchor = { line = 1, col = 2 }
+head = { line = 1, col = 2 }
+
+[case.expect]
+lines = ["AAAA", "BBBB", "CCCC"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "opt:whichwrap Visual-mode <BS> wraps like Normal-mode h"
+lines = ["ab", "cd"]
+keys = "v<BS>d"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.whichwrap = 'b,s'"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["abd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }

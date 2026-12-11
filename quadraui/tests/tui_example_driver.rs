@@ -57,6 +57,10 @@ mod tui_mcp_demo_ex;
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
 
+#[path = "../examples/common/toolbar_button_size_demo.rs"]
+mod toolbar_button_size_demo;
+use toolbar_button_size_demo::ToolbarButtonSizeDemo;
+
 #[path = "../examples/common/toolbar_overflow_demo.rs"]
 mod toolbar_overflow_demo;
 use toolbar_overflow_demo::ToolbarOverflowDemo;
@@ -2621,6 +2625,112 @@ fn toolbar_initial_screen_paints_action_buttons() {
     );
 }
 
+/// The "Align" `Group` paints a visible caption under its shared
+/// bracket, distinct from "Left"/"Right" (the children's own labels) —
+/// the `ToolbarButton::Group::caption` field this demo exercises.
+#[test]
+fn toolbar_group_caption_paints_under_the_bracket() {
+    let driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Align"),
+        "the group's own caption:\n{screen}"
+    );
+    assert!(driver.screen_contains("Left"), "left child:\n{screen}");
+    assert!(driver.screen_contains("Right"), "right child:\n{screen}");
+
+    let (_, caption_y) = driver
+        .find("Align")
+        .unwrap_or_else(|| panic!("caption must be locatable:\n{screen}"));
+    let (_, left_y) = driver
+        .find("Left")
+        .unwrap_or_else(|| panic!("Left child must be locatable:\n{screen}"));
+    assert_ne!(
+        caption_y, left_y,
+        "the caption paints on its own row, separate from the children:\n{screen}"
+    );
+}
+
+/// Clicking either child of the "Align" group flips which one is
+/// `is_active` — the same toggle-group click round-trip a standalone
+/// exclusive `Group` already gets, now with a caption painted alongside
+/// it.
+#[test]
+fn toolbar_group_caption_click_on_child_still_dispatches() {
+    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+
+    let before = driver.screen();
+    let (x, y) = driver
+        .find("Right")
+        .unwrap_or_else(|| panic!("Right child must be visible:\n{before}"));
+    driver.mouse_down(x, y);
+    driver.mouse_up(x, y);
+
+    let after = driver.screen();
+    assert!(
+        after.contains("Align right"),
+        "clicking Right should update the status line:\n{after}"
+    );
+    // The caption must still be there after the click re-render.
+    assert!(
+        after.contains("Align"),
+        "the caption survives a click re-render:\n{after}"
+    );
+}
+
+/// A click on the "Align" caption's own text must never fire the group —
+/// the caption is a label, not a button, even though it paints inside
+/// the group's shared bracket on a row the children themselves own in
+/// the demo's 3-row toolbar slot.
+#[test]
+fn toolbar_group_caption_click_dispatches_nothing() {
+    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+
+    let before = driver.screen();
+    let (x, y) = driver
+        .find("Align")
+        .unwrap_or_else(|| panic!("caption must be visible:\n{before}"));
+    driver.mouse_down(x, y);
+    driver.mouse_up(x, y);
+
+    let after = driver.screen();
+    assert_eq!(
+        before, after,
+        "clicking the caption text must not change anything on screen"
+    );
+    assert!(
+        !after.contains("Align left") && !after.contains("Align right"),
+        "clicking the caption must not dispatch either child:\n{after}"
+    );
+}
+
+/// Every [`ToolbarVAlign`] the demo's `v` key cycles through still leaves
+/// the group's caption on screen — [`toolbar_app::ToolbarApp`]'s 3-row
+/// slot has room for it on `Top`, `Center` and `Bottom` alike.
+#[test]
+fn toolbar_group_caption_survives_every_valign() {
+    let mut driver = TuiDriver::new(ToolbarApp::new(), 120, 10);
+    assert!(
+        driver.screen_contains("Align"),
+        "Top (the initial valign):\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('v');
+    assert!(
+        driver.screen_contains("Align"),
+        "Center:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('v');
+    assert!(
+        driver.screen_contains("Align"),
+        "Bottom:\n{}",
+        driver.screen()
+    );
+}
+
 #[test]
 fn toolbar_tab_moves_focus_to_first_enabled_button() {
     // Initially no button is focused. First Tab should land on the first
@@ -2956,6 +3066,140 @@ fn toolbar_v_cycles_valign_and_moves_the_button_row() {
         wrapped_y, top_y,
         "cycling back to Top should repaint at the original row"
     );
+}
+
+// ─── ToolbarButtonSizeDemo: `ButtonSize::Large` stacked Action ──────────────
+
+/// Both actions are visible on first paint, and `size:Large` (the demo's
+/// initial state) is already named on the status line.
+#[test]
+fn toolbar_button_size_initial_screen_paints_both_actions() {
+    let driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("New"), "New button:\n{screen}");
+    assert!(driver.screen_contains("Open"), "Open button:\n{screen}");
+    assert!(
+        driver.screen_contains("size:Large"),
+        "status line:\n{screen}"
+    );
+}
+
+/// `ButtonSize::Large` stacks the "New" button's icon and label onto two
+/// different rows — `find_bounds` locates each independently, so the
+/// label's row must sit strictly below the icon's.
+#[test]
+fn toolbar_button_size_large_stacks_icon_above_label() {
+    let driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let icon_y = driver
+        .find_bounds("+")
+        .unwrap_or_else(|| panic!("icon must be visible:\n{}", driver.screen()))
+        .y;
+    let label_y = driver
+        .find_bounds("New")
+        .unwrap_or_else(|| panic!("label must be visible:\n{}", driver.screen()))
+        .y;
+    assert!(
+        label_y > icon_y,
+        "label row ({label_y}) must paint below the icon row ({icon_y}):\n{}",
+        driver.screen()
+    );
+}
+
+/// `l` toggles the "New" button back to `ButtonSize::Normal` — its icon
+/// and label return to the same (single) row.
+#[test]
+fn toolbar_button_size_l_toggles_back_to_normal() {
+    let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    driver.type_char('l');
+    assert!(
+        driver.screen_contains("size:Normal"),
+        "status line after toggling:\n{}",
+        driver.screen()
+    );
+    let icon_y = driver
+        .find_bounds("+")
+        .unwrap_or_else(|| panic!("icon must be visible:\n{}", driver.screen()))
+        .y;
+    let label_y = driver
+        .find_bounds("New")
+        .unwrap_or_else(|| panic!("label must be visible:\n{}", driver.screen()))
+        .y;
+    assert_eq!(
+        label_y,
+        icon_y,
+        "Normal size paints icon and label on the same row:\n{}",
+        driver.screen()
+    );
+}
+
+/// Clicking the "Open" button (plain side-by-side `Action`, never
+/// affected by the "New" button's own size toggle) still fires. The
+/// "Open" button's own label is on screen (in the toolbar row)
+/// whether or not the click landed, so this reads the status-line row
+/// specifically — `dispatch`'s `last_message` — rather than
+/// `screen_contains`, which can't tell a fired click apart from an
+/// unfired one here.
+#[test]
+fn toolbar_button_size_click_open_fires() {
+    let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let status_line_before = driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !status_line_before.contains("Open"),
+        "status line must not already name the button before any click: {status_line_before:?}"
+    );
+    let (x, y) = driver
+        .find("Open")
+        .unwrap_or_else(|| panic!("Open button must be visible:\n{}", driver.screen()));
+    driver.click(x, y);
+    let status_line_after = driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status_line_after.contains("Open"),
+        "status line after click must name the fired button: {status_line_after:?}"
+    );
+}
+
+/// The `Large` "New" button is one clickable item spanning both of its
+/// rows: a click on the icon row and a click on the label row each
+/// dispatch `demo:new`, which names "New" on the status line.
+#[test]
+fn toolbar_button_size_click_large_new_fires_from_either_row() {
+    fn status_line(driver: &TuiDriver<ToolbarButtonSizeDemo>) -> String {
+        driver
+            .screen()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    for target in ["+", "New"] {
+        let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+        let before = status_line(&driver);
+        assert!(
+            !before.contains("New"),
+            "status line must not already name the button: {before:?}"
+        );
+        let (x, y) = driver
+            .find(target)
+            .unwrap_or_else(|| panic!("{target:?} must be visible:\n{}", driver.screen()));
+        driver.click(x, y);
+        let after = status_line(&driver);
+        assert!(
+            after.contains("New"),
+            "click on {target:?} at ({x}, {y}) must fire demo:new: {after:?}\n{}",
+            driver.screen()
+        );
+    }
 }
 
 // ─── ToolbarOverflowDemo: Clip / Wrap / Menu ────────────────────────────────
@@ -11704,10 +11948,12 @@ fn toolbar_items_pack_left_to_right_in_one_row() {
     // each item's left edge, so any packing drift rewrites this row.
     assert_eq!(
         row_containing(&screen, "Continue").trim_end(),
-        "[ ▶ Continue (1) ][ ⏸ Pause (2) ] │[ * Filter (3) ][ % Reset (4) ] │[ Debug ] running"
+        "[ ▶ Continue (1) ][ ⏸ Pause (2) ] │[ * Filter (3) ][ % Reset (4) ] │[ Debug ][  Left  │  Right  ] running"
     );
 
-    let labels = ["Continue", "Pause", "Filter", "Reset", "Debug"];
+    let labels = [
+        "Continue", "Pause", "Filter", "Reset", "Debug", "Left", "Right",
+    ];
     assert_packed_in_one_row(&bounds_of(&driver, &labels), &labels);
 }
 

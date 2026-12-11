@@ -2976,6 +2976,39 @@ fn decode<T: serde::de::DeserializeOwned>(what: &str, dict: &Bound<'_, PyDict>) 
     })
 }
 
+/// The pixel `(width, height)` of one terminal cell this binding reports
+/// for a `QUADRAUI_TUI_GRAPHICS=kitty`-forced headless session — there is
+/// no real terminal to measure one from, so this is a plausible stand-in
+/// (an 8x16 cell, the same value `quadraui`'s own TUI test suite pins),
+/// just enough for [`TuiBackend::kitty_graphics`] to resolve `Some` and a
+/// test to assert on the resulting placeholder cells.
+const FORCED_KITTY_GRAPHICS_CELL_PX: (u16, u16) = (8, 16);
+
+/// Applies the `QUADRAUI_TUI_GRAPHICS` override to `driver`'s headless
+/// backend at construction time, mirroring
+/// `quadraui::tui::run::run`'s own handling of the same variable for a
+/// live terminal (`off` forces [`TuiBackend::kitty_graphics`] to `None`,
+/// `kitty` forces it `Some`; any other value, or the variable being
+/// unset, leaves [`TuiDriver::new`]'s default — unsupported — alone).
+/// This is the hook `quadraui.testing.Harness`-based Python tests use to
+/// force the headless backend to report Kitty support without a real
+/// terminal: set the environment variable before constructing `QuiApp`,
+/// then read it back from [`QuiApp::backend_caps`]'s `"kitty_graphics"`
+/// key.
+fn apply_kitty_graphics_env_override(driver: &mut TuiDriver<PyAppLogic>) {
+    let forced = match std::env::var("QUADRAUI_TUI_GRAPHICS").as_deref() {
+        Ok("off") => Some(false),
+        Ok("kitty") => Some(true),
+        _ => None,
+    };
+    let Some(forced) = forced else {
+        return;
+    };
+    let backend = driver.parts_mut().0;
+    backend.set_kitty_graphics_supported(forced);
+    backend.set_kitty_graphics_cell_px(forced.then_some(FORCED_KITTY_GRAPHICS_CELL_PX));
+}
+
 #[pymethods]
 impl QuiApp {
     /// Creates a new headless app on a `width`x`height` cell grid.
@@ -3029,7 +3062,8 @@ impl QuiApp {
                     });
                 });
         }
-        let driver = TuiDriver::new(app_logic, width, height);
+        let mut driver = TuiDriver::new(app_logic, width, height);
+        apply_kitty_graphics_env_override(&mut driver);
         let current_waker = Arc::new(Mutex::new(driver.backend().waker()));
         Ok(QuiApp {
             driver,
@@ -4474,11 +4508,18 @@ impl QuiApp {
     /// `"drag"`, `"text_selection"`, `"native_menu"`, `"window_chrome"`,
     /// `"pointer_cursor"`, `"ime"`, `"file_dialogs"`, `"folder_dialogs"`,
     /// `"native_dialogs"`, `"notifications"`, `"app_font_registration"`,
-    /// `"window_control"`, `"tray"`, `"generic_font_families"`) plus three
+    /// `"window_control"`, `"tray"`, `"generic_font_families"`) plus four
     /// fields that vocabulary excludes because they aren't plain
     /// capability-presence booleans: `"kitty_keyboard"` and
-    /// `"sgr_pixel_mouse"` (bools, terminal input-protocol support) and
-    /// `"color_depth"` (one of `"ansi16"`, `"indexed256"`, `"true_color"`).
+    /// `"sgr_pixel_mouse"` (bools, terminal input-protocol support),
+    /// `"color_depth"` (one of `"ansi16"`, `"indexed256"`, `"true_color"`),
+    /// and `"kitty_graphics"` -- whether
+    /// [`quadraui::tui::backend::TuiBackend::kitty_graphics`] currently
+    /// resolves `Some` on this app's own headless backend. `False` by
+    /// default on the headless backend (there is no real terminal to
+    /// probe); set the `QUADRAUI_TUI_GRAPHICS` environment variable to
+    /// `"kitty"` (or `"off"`) before constructing [`QuiApp`] to force it
+    /// either way -- see [`apply_kitty_graphics_env_override`].
     fn backend_caps(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         self.guarded(|app| {
             let caps = app.driver.backend().backend_caps();
@@ -4489,6 +4530,10 @@ impl QuiApp {
             dict.set_item("kitty_keyboard", caps.kitty_keyboard)?;
             dict.set_item("sgr_pixel_mouse", caps.sgr_pixel_mouse)?;
             dict.set_item("color_depth", color_depth_name(caps.color_depth))?;
+            dict.set_item(
+                "kitty_graphics",
+                app.driver.backend().kitty_graphics().is_some(),
+            )?;
             Ok(dict.unbind())
         })
     }

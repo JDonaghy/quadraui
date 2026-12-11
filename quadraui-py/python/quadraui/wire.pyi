@@ -68,6 +68,11 @@ class Anchor(TypedDict):
     preferred: Side  # Side of `rect` the overlay prefers to open on.
     rect: Rect  # Bounds of the element the overlay is positioned against, in ABSOLUTE (target-surface) coordinates.
 
+class AnnotationRun(TypedDict):
+    """One independently-coloured run of an `EditorLine`'s inline annotation (virtual text, each chunk carrying its own `hl_group` upstream). `fg` falls back to `theme.annotation_fg` when `None`, matching the single-string `EditorLine::annotation` shape this supersedes."""
+    fg: NotRequired[Optional[Color]]
+    text: str
+
 class AppMenu(TypedDict):
     """An application menu bar: the top-level menus, which one is open, and its dropdown and submenu cascade. Serialises with the same shape as a `MenuBar` (`id`, `items`, `open_item`, `focused_item`)."""
     dropdown_selected: NotRequired[int]  # Highlighted item in the open dropdown.
@@ -201,6 +206,9 @@ class ButtonRowItem(TypedDict):
     label: str
     spec: NotRequired[Optional[ButtonSpec]]  # Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a tooltip) this item's own legacy fields above can't express.
 
+# Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks an icon above a label on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
+ButtonSize = Literal['Normal', 'Large']
+
 class ButtonSpec(TypedDict):
     """Shared, kind-agnostic button description — the fields `Button` itself carries beyond `id`/`focused` (which only make sense on a standalone control), lifted out so `crate::ToolbarButton::Action`, `crate::ButtonRowItem`, `crate::DialogButton` and `crate::ToastButton` can each carry one through an optional `spec` field without pulling in `Button`'s own id/focus-tracking concerns."""
     disabled: NotRequired[bool]
@@ -208,6 +216,7 @@ class ButtonSpec(TypedDict):
     icon_gap: NotRequired[float]
     icon_position: NotRequired[ButtonIconPosition]
     label: str
+    size: NotRequired[ButtonSize]  # Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today.
     tooltip: NotRequired[Optional[str]]
     variant: NotRequired[ButtonVariant]
 
@@ -675,6 +684,7 @@ EditorHit = Union[Literal['VScrollbar', 'HScrollbar', 'Empty'], _EditorHitDict]
 class EditorLine(TypedDict):
     """One visible line in an `Editor` viewport, ready for the rasteriser."""
     annotation: NotRequired[Optional[str]]  # Inline annotation (virtual text — git blame, plugin output, etc.) shown after line content in `annotation_fg`.
+    annotation_runs: NotRequired[List[AnnotationRun]]  # Independently-coloured inline annotation runs — virtual text whose chunks each carry their own colour (e.g.
     colorcolumns: NotRequired[List[int]]  # Column positions where the colorcolumn background should be painted.
     diagnostics: NotRequired[List[DiagnosticMark]]  # LSP diagnostic spans on this line (may be empty).
     diff_status: NotRequired[Optional[DiffLine]]  # Two-way diff status.
@@ -3331,6 +3341,7 @@ class _ToolbarButtonField(TypedDict):
     width: ToolbarItemWidth
 
 class _ToolbarButtonGroup(TypedDict):
+    caption: NotRequired[Optional[str]]  # Optional **visible** caption painted under (or, when there's no room under, over) the group's shared bracket frame — e.g.
     exclusive: NotRequired[bool]  # When true, exactly one child is `is_active` and a click on any child reports `ToolbarEvent::GroupSelected` instead of `ToolbarEvent::ButtonClicked` — see `Toolbar::click`.
     id: WidgetId
     items: List[ToolbarButton]

@@ -455,6 +455,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ActivityItem`](#wire-activityitem)
 - [`AlignValue`](#wire-alignvalue)
 - [`Anchor`](#wire-anchor)
+- [`AnnotationRun`](#wire-annotationrun)
 - [`AppMenu`](#wire-appmenu)
 - [`AppMenuEvent`](#wire-appmenuevent)
 - [`AppMenuView`](#wire-appmenuview)
@@ -477,6 +478,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ButtonIconPosition`](#wire-buttoniconposition)
 - [`ButtonMask`](#wire-buttonmask)
 - [`ButtonRowItem`](#wire-buttonrowitem)
+- [`ButtonSize`](#wire-buttonsize)
 - [`ButtonSpec`](#wire-buttonspec)
 - [`ButtonVariant`](#wire-buttonvariant)
 - [`CalendarDate`](#wire-calendardate)
@@ -1155,6 +1157,16 @@ Common shape for every overlay primitive that positions a box relative to an anc
 | `preferred` | `Side` | yes | Side of `rect` the overlay prefers to open on. |
 | `rect` | `Rect` | yes | Bounds of the element the overlay is positioned against, in ABSOLUTE (target-surface) coordinates. |
 
+<a id="wire-annotationrun"></a>
+#### `AnnotationRun`
+
+One independently-coloured run of an `EditorLine`'s inline annotation (virtual text, each chunk carrying its own `hl_group` upstream). `fg` falls back to `theme.annotation_fg` when `None`, matching the single-string `EditorLine::annotation` shape this supersedes.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `fg` | `Color \| null` | no |  |
+| `text` | `string` | yes |  |
+
 <a id="wire-appmenu"></a>
 #### `AppMenu`
 
@@ -1392,6 +1404,13 @@ One button in a `FieldKind::ButtonRow`.
 | `label` | `string` | yes |  |
 | `spec` | `ButtonSpec \| null` | no | Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a tooltip) this item's own legacy fields above can't express. |
 
+<a id="wire-buttonsize"></a>
+#### `ButtonSize`
+
+Overall button size/shape. `Self::Normal` (the default) is the existing single-row `[ icon label ]` layout every rasteriser already paints; `Self::Large` stacks an icon above a label on two rows instead — a toolbar "big button" variant (e.g. a ribbon-style action) rather than a pill-shaped one.
+
+Alias for `"Normal" | "Large"`.
+
 <a id="wire-buttonspec"></a>
 #### `ButtonSpec`
 
@@ -1404,6 +1423,7 @@ Shared, kind-agnostic button description — the fields `Button` itself carries 
 | `icon_gap` | `number` | no |  |
 | `icon_position` | `ButtonIconPosition` | no |  |
 | `label` | `string` | yes |  |
+| `size` | `ButtonSize` | no | Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today. |
 | `tooltip` | `string \| null` | no |  |
 | `variant` | `ButtonVariant` | no |  |
 
@@ -2213,6 +2233,7 @@ One visible line in an `Editor` viewport, ready for the rasteriser.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `annotation` | `string \| null` | no | Inline annotation (virtual text — git blame, plugin output, etc.) shown after line content in `annotation_fg`. |
+| `annotation_runs` | `AnnotationRun[]` | no | Independently-coloured inline annotation runs — virtual text whose chunks each carry their own colour (e.g. |
 | `colorcolumns` | `number[]` | no | Column positions where the colorcolumn background should be painted. |
 | `diagnostics` | `DiagnosticMark[]` | no | LSP diagnostic spans on this line (may be empty). |
 | `diff_status` | `DiffLine \| null` | no | Two-way diff status. |
@@ -6792,6 +6813,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `caption` | `string \| null` | no | Optional **visible** caption painted under (or, when there's no room under, over) the group's shared bracket frame — e.g. |
 | `exclusive` | `boolean` | no | When true, exactly one child is `is_active` and a click on any child reports `ToolbarEvent::GroupSelected` instead of `ToolbarEvent::ButtonClicked` — see `Toolbar::click`. |
 | `id` | `WidgetId` | yes |  |
 | `items` | `ToolbarButton[]` | yes |  |

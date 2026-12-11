@@ -23,9 +23,11 @@
 //! The per-window status line is not painted here: a host reserves a row
 //! below the editor for it.
 
+#[cfg(test)]
+use super::AnnotationRun;
 use super::{
     CursorShape, DiagnosticSeverity, DiffLine, Editor, EditorLayout, EditorLine, EditorSelection,
-    GitLineStatus,
+    GitLineStatus, ANNOTATION_GAP_COLS,
 };
 use crate::cell_surface::{self, CellStyle, CellSurface};
 use crate::primitives::scrollbar::{cell_paint as scrollbar_cells, Scrollbar, ScrollbarLayout};
@@ -549,8 +551,10 @@ fn byte_to_char_idx(text: &str, byte_offset: usize) -> usize {
 
 /// Paint one [`EditorLine`]'s text, scrolled by `scroll_left`, expanding
 /// tabs to `tabstop` and applying each span's foreground, background,
-/// bold and italic. Inline annotations (virtual text) paint in
-/// `theme.annotation_fg` after the line content.
+/// bold and italic. The inline annotation (virtual text) paints after
+/// the line content, one cell clear of it, as the runs
+/// [`EditorLine::resolved_annotation_runs`] returns — each in its own
+/// colour, falling back to `theme.annotation_fg`.
 #[allow(clippy::too_many_arguments)]
 fn render_text_line(
     cells: &mut dyn CellSurface,
@@ -620,17 +624,22 @@ fn render_text_line(
         }
     }
 
-    // Inline annotation / virtual text (e.g. git blame).
-    if let Some(ann) = &line.annotation {
+    // Inline annotation / virtual text (e.g. git blame), one run per
+    // chunk, each in its own colour (`theme.annotation_fg` when a run
+    // carries none), after a one-cell gap from the line's own content.
+    let runs = line.resolved_annotation_runs();
+    if !runs.is_empty() {
         let visible_cols = total_vis_cols.saturating_sub(scroll_left);
-        let ann_start = x_start + visible_cols.min(max_width as usize) as u16;
-        let style = solid(theme.annotation_fg, window_bg);
-        for (i, ch) in ann.chars().enumerate() {
-            let col = ann_start + i as u16;
-            if col >= x_start + max_width {
-                break;
+        let mut col = x_start + visible_cols.min(max_width as usize) as u16 + ANNOTATION_GAP_COLS;
+        'runs: for run in runs.iter() {
+            let style = solid(run.fg.unwrap_or(theme.annotation_fg), window_bg);
+            for ch in run.text.chars() {
+                if col >= x_start + max_width {
+                    break 'runs;
+                }
+                cells.put_char(col, y, ch, style);
+                col += 1;
             }
-            cells.put_char(col, y, ch, style);
         }
     }
 }
@@ -766,6 +775,7 @@ mod tests {
             is_wrap_continuation: false,
             segment_col_offset: 0,
             annotation: None,
+            annotation_runs: Vec::new(),
             ghost_suffix: None,
             is_ghost_continuation: false,
             indent_guides: vec![col],
@@ -953,6 +963,7 @@ mod tests {
             is_wrap_continuation: segment_col_offset > 0,
             segment_col_offset,
             annotation: None,
+            annotation_runs: Vec::new(),
             ghost_suffix: is_ghost_continuation.then(|| "ai suggestion".to_string()),
             is_ghost_continuation,
             indent_guides: vec![],
@@ -1126,5 +1137,98 @@ mod tests {
             "?",
             "scrollbar track at area's right edge (column 9) must be painted"
         );
+    }
+
+    // ── Inline annotation runs ──────────────────────────────────────────
+
+    /// Minimal one-line [`EditorLine`] with no decoration, carrying
+    /// `annotation_runs` for the gap/colour tests below.
+    fn annotation_test_line(raw_text: &str, annotation_runs: Vec<AnnotationRun>) -> EditorLine {
+        EditorLine {
+            raw_text: raw_text.into(),
+            gutter_text: String::new(),
+            spans: vec![],
+            line_idx: 0,
+            is_current_line: false,
+            is_fold_header: false,
+            folded_line_count: 0,
+            git_diff: None,
+            diff_status: None,
+            diagnostics: vec![],
+            spell_errors: vec![],
+            is_breakpoint: false,
+            is_conditional_bp: false,
+            is_dap_current: false,
+            is_wrap_continuation: false,
+            segment_col_offset: 0,
+            annotation: None,
+            annotation_runs,
+            ghost_suffix: None,
+            is_ghost_continuation: false,
+            indent_guides: vec![],
+            colorcolumns: vec![],
+        }
+    }
+
+    /// Each `AnnotationRun` paints in its own colour (`fg: None` falls
+    /// back to `theme.annotation_fg`), one cell clear of the line's own
+    /// content — the same one-cell gap the GTK/pixel backend reserves
+    /// in `char_width` units.
+    #[test]
+    fn annotation_runs_paint_each_in_its_own_colour_with_one_cell_gap() {
+        let run_color = Color::rgb(10, 200, 10);
+        let line = annotation_test_line(
+            "ab",
+            vec![
+                AnnotationRun {
+                    text: "X".into(),
+                    fg: None,
+                },
+                AnnotationRun {
+                    text: "Y".into(),
+                    fg: Some(run_color),
+                },
+            ],
+        );
+        let editor = test_editor(vec![line], vec![]);
+        let theme = Theme::default();
+        let mut buf = Buffer::empty(RtRect::new(0, 0, 20, 5));
+        let _ = paint_editor(&mut buf, RtRect::new(0, 0, 20, 5), &editor, &theme);
+
+        // "ab" occupies columns 0-1; column 2 is the reserved gap.
+        assert_eq!(
+            buf[(2, 0)].symbol(),
+            " ",
+            "the one-cell gap after the line's content must stay blank"
+        );
+        assert_eq!(buf[(3, 0)].symbol(), "X");
+        assert_eq!(
+            buf[(3, 0)].fg,
+            qc(theme.annotation_fg),
+            "a run with fg: None paints in theme.annotation_fg"
+        );
+        assert_eq!(buf[(4, 0)].symbol(), "Y");
+        assert_eq!(
+            buf[(4, 0)].fg,
+            qc(run_color),
+            "a run with fg: Some(c) paints in its own colour, not theme.annotation_fg"
+        );
+    }
+
+    /// `EditorLine::annotation` (the plain-string field) still paints,
+    /// unchanged, through the same gap/colour-fallback path when
+    /// `annotation_runs` is empty.
+    #[test]
+    fn plain_annotation_string_still_paints_via_resolved_runs() {
+        let mut line = annotation_test_line("ab", vec![]);
+        line.annotation = Some("hi".into());
+        let editor = test_editor(vec![line], vec![]);
+        let theme = Theme::default();
+        let mut buf = Buffer::empty(RtRect::new(0, 0, 20, 5));
+        let _ = paint_editor(&mut buf, RtRect::new(0, 0, 20, 5), &editor, &theme);
+
+        assert_eq!(buf[(3, 0)].symbol(), "h");
+        assert_eq!(buf[(3, 0)].fg, qc(theme.annotation_fg));
+        assert_eq!(buf[(4, 0)].symbol(), "i");
     }
 }

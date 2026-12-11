@@ -2642,6 +2642,7 @@ mod tests {
             id: WidgetId::new("view"),
             exclusive: true,
             label: Some("View mode".to_string()),
+            caption: None,
             items: vec![
                 ToolbarButton::Action {
                     spec: None,
@@ -2690,6 +2691,7 @@ mod tests {
             id: WidgetId::new("nav"),
             exclusive: false,
             label: None,
+            caption: None,
             items: vec![
                 ToolbarButton::Action {
                     spec: None,

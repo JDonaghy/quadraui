@@ -1,0 +1,609 @@
+# VS Code-behaviour corpus: cursor motions and selection extension.
+# Hand-extracted from vimcode's `tests/smoke-spec/catalogue.yaml`
+# (vscode-mode journeys) and `tests/vscode_mode.rs`, falling back to
+# EditEngine's own doc comments where neither covers a case; see
+# tests/corpus/README.md for the fixture shape and provenance.
+
+[[case]]
+label = "motion:right wraps to the next line at the end of a line"
+lines = ["ab", "cd"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Right><Right><Right>"
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "motion:right is a no-op at the end of the buffer"
+lines = ["a"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Right>"
+
+[case.expect]
+lines = ["a"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "motion:left wraps to the end of the previous line"
+lines = ["ab", "cd"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<Left>"
+
+[case.expect]
+lines = ["ab", "cd"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:left is a no-op at the start of the buffer"
+lines = ["ab"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Left>"
+
+[case.expect]
+lines = ["ab"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:up and down clamp the column to the destination line's length"
+lines = ["abcdef", "hi"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<Down><Up>"
+
+[case.expect]
+lines = ["abcdef", "hi"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:up is a no-op on the first line"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Up>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:down is a no-op on the last line"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<Down>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+
+[[case]]
+label = "motion:home toggles between first-non-blank and column zero"
+lines = ["  abc"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<Home><Home><Home>"
+
+[case.expect]
+lines = ["  abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:home on an all-blank line toggles end and column zero"
+lines = ["   "]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Home><Home>"
+
+[case.expect]
+lines = ["   "]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:end goes to one past the last character"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<End>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+end goes to the very end of the buffer"
+lines = ["abc", "defgh"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-End>"
+
+[case.expect]
+lines = ["abc", "defgh"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 5 }, head = { line = 1, col = 5 } }]
+
+[[case]]
+label = "motion:ctrl+home goes to the very start of the buffer"
+lines = ["abc", "defgh"]
+selections = [{ anchor = { line = 1, col = 5 }, head = { line = 1, col = 5 } }]
+keys = "<C-Home>"
+
+[case.expect]
+lines = ["abc", "defgh"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:page down moves by viewport rows, clamped to the buffer"
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+setup = "editor.viewportRows=10"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<PageDown>"
+
+[case.expect]
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+mode = "insert"
+selections = [{ anchor = { line = 10, col = 0 }, head = { line = 10, col = 0 } }]
+
+[[case]]
+label = "motion:page up clamps to the first line rather than underflowing"
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+setup = "editor.viewportRows=10"
+selections = [{ anchor = { line = 5, col = 0 }, head = { line = 5, col = 0 } }]
+keys = "<PageUp>"
+
+[case.expect]
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:page down clamps to the last line rather than overshooting"
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+setup = "editor.viewportRows=10"
+selections = [{ anchor = { line = 12, col = 0 }, head = { line = 12, col = 0 } }]
+keys = "<PageDown>"
+
+[case.expect]
+lines = [
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "10", "11", "12", "13", "14",
+]
+mode = "insert"
+selections = [{ anchor = { line = 14, col = 0 }, head = { line = 14, col = 0 } }]
+
+# Word motion. VS Code's default bindings are `Ctrl+Right` ->
+# `cursorWordEndRight` (`WordNavigationType.WordEnd`) and `Ctrl+Left` ->
+# `cursorWordLeft` (`WordNavigationType.WordStartFast`), with the same
+# commands on `Alt+Right`/`Alt+Left` on macOS (microsoft/vscode
+# src/vs/editor/contrib/wordOperations/browser/wordOperations.ts). Every
+# expectation below is worked through
+# src/vs/editor/common/cursor/cursorWordOperations.ts's
+# `WordOperations.moveWordRight`/`moveWordLeft` under the default
+# `editor.wordSeparators` (which includes `.`):
+#
+# - `moveWordRight(WordEnd)` lands on the end of the next word on the
+#   current line, skipping a lone separator directly followed by a regular
+#   character (the `.` in `bar.baz`); with no word left on the line it
+#   stops at the line's end, and it only crosses to the next line when the
+#   cursor already sits at the end of the current one.
+# - `moveWordLeft(WordStartFast)` lands on the start of the previous word
+#   on the current line, with the same lone-separator skip; from column 0
+#   it steps to the end of the previous line first and then looks for a
+#   word there, so a blank line is a stop of its own.
+#
+# `EditEngine`'s `word_forward`/`word_backward` instead implement a
+# "start of the next word" convention that treats every separator run
+# (including a lone `.`, and a whole blank line) as a stop or a skip of its
+# own, so the cases it disagrees with are listed in KNOWN_DEVIATIONS.
+
+[[case]]
+label = "motion:ctrl+right twice from a word's start lands on the second word's end"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-right-word-jump
+# for the journey ("Buffer 'foo bar baz', cursor at column 0; press
+# Ctrl+Right twice"); its `expected` prose ("lands at the start of 'baz'
+# (column 8)") contradicts the command its own `reference_detail` names
+# (`cursorWordRight`, which is `WordEnd` in VS Code's source: 0 -> 3 -> 7),
+# so `expect` follows VS Code's source — see the header above and
+# KNOWN_DEVIATIONS.
+lines = ["foo bar baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Right><C-Right>"
+
+[case.expect]
+lines = ["foo bar baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "motion:ctrl+left twice from the end lands two words back"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-left-word-jump
+# "Buffer 'foo bar baz', cursor at end of line; press Ctrl+Left twice" ->
+# "Cursor lands at the start of 'bar' (column 4)" — agrees with
+# `moveWordLeft(WordStartFast)`: 11 -> 8 -> 4.
+lines = ["foo bar baz"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<C-Left><C-Left>"
+
+[case.expect]
+lines = ["foo bar baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "motion:ctrl+right from a word's start lands on that word's end"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# the next word from column 0 is `foo` itself, so the cursor stops at its
+# end (3), not on the following word's start.
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+right from a word's start before a separator stops at the word's end"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# `bar` ends at the `.`, column 7.
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "motion:ctrl+right skips a lone separator followed by a word"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# the next "word" from column 7 is the one-char separator `.`, followed by
+# a regular character, so it is skipped and the cursor lands on `baz`'s
+# end (11) rather than stopping after the `.`.
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+
+[[case]]
+label = "motion:ctrl+right from the last word reaches the end of the buffer"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd).
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+
+[[case]]
+label = "motion:ctrl+left from the end of the buffer lands on the last word"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+
+[[case]]
+label = "motion:ctrl+left skips a lone separator before a word"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast):
+# the previous "word" from column 8 is the one-char separator `.`, followed
+# by a regular character, so with a single cursor it is skipped and the
+# cursor lands on `bar`'s start (4) rather than on the `.` (7).
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "motion:ctrl+left from a separator lands on the previous word's start"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "motion:ctrl+left from a word lands on the first word's start"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+left is a no-op at the start of the buffer"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast).
+lines = ["foo bar.baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo bar.baz"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+right stops at the end of the current line before a blank line"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordRight (WordEnd):
+# from column 0 of `foo` the next word is `foo` itself, so the cursor stops
+# at (0, 3); it never jumps over the blank line in one press.
+lines = ["foo", "", "bar"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Right>"
+
+[case.expect]
+lines = ["foo", "", "bar"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+left from a line's start stops on a blank line above it"
+# source: microsoft/vscode cursorWordOperations.ts#moveWordLeft (WordStartFast):
+# from column 0 it steps to the end of the previous (blank) line, finds no
+# word there, and stops at that line's column 0 — (1, 0), not (0, 0).
+lines = ["foo", "", "bar"]
+selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
+keys = "<C-Left>"
+
+[case.expect]
+lines = ["foo", "", "bar"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "motion:every selection moves independently"
+lines = ["abcdef"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]
+keys = "<Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+]
+
+[[case]]
+# `Tab` has no grammar of its own yet — every plain character is now typed
+# in place (see multicursor.toml's "typing" cases), so this corpus needs a
+# key that's still genuinely unhandled to pin that "do nothing" case.
+label = "motion:an unhandled key leaves selections untouched"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+effects = []
+
+[[case]]
+label = "motion:shift+right extends the selection, keeping the anchor"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<S-Right><S-Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:shift+left extends backwards, reversing the selection"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+keys = "<S-Left>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "motion:a plain right after extending collapses to the selection's end"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<S-Right><S-Right><Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:a plain left after extending collapses to the selection's start"
+lines = ["abcdef"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+keys = "<S-Left><S-Left><Left>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "motion:shift+ctrl+right extends to the current word's own end"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-shift-right-extends-by-word
+# "Buffer 'foo bar baz', cursor at column 0; press Ctrl+Shift+Right" ->
+# "Selection spans columns 0-3 ('foo')" — agrees with VS Code's
+# `cursorWordEndRightSelect` (`WordEnd`, same as the plain `Ctrl+Right`
+# move above). `EditEngine` currently reuses its "start of the next word"
+# `word_forward` for the extend case too, landing on column 4 instead of 3
+# — see KNOWN_DEVIATIONS.
+lines = ["foo bar baz"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<CS-Right>"
+
+[case.expect]
+lines = ["foo bar baz"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "motion:shift+down extends the selection by one line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-shift-down-extends-selection-one-line
+# "Buffer 'aaa\nbbb\nccc', cursor at 0,0; press Shift+Down" -> "Selection
+# spans from 0,0 to 1,0 (the whole first line plus the newline)".
+lines = ["aaa", "bbb", "ccc"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<S-Down>"
+
+[case.expect]
+lines = ["aaa", "bbb", "ccc"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "motion:shift+home extends to the line's start"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-shift-home-extends-to-line-start
+# "Line 'hello world', cursor at end of line; press Shift+Home" ->
+# "Selection spans from column 0 to the cursor's original position".
+lines = ["hello world"]
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 11 } }]
+keys = "<S-Home>"
+
+[case.expect]
+lines = ["hello world"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 11 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "motion:shift+end extends to the line's end"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-shift-end-extends-to-line-end
+# "Line 'hello world', cursor at column 0; press Shift+End" -> "Selection
+# spans the whole line, from column 0 to column 11".
+lines = ["hello world"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<S-End>"
+
+[case.expect]
+lines = ["hello world"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 11 } }]
+
+[[case]]
+label = "motion:shift extends every selection independently"
+lines = ["abcdef"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]
+keys = "<S-Right>"
+
+[case.expect]
+lines = ["abcdef"]
+mode = "select"
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 2 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 5 } },
+]
+
+[[case]]
+label = "motion:ctrl+l selects the current line and grows on repeat"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-l-selects-line-then-extends
+lines = ["foo", "bar", "baz"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-l><C-l>"
+
+[case.expect]
+lines = ["foo", "bar", "baz"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+l on the last line selects to its end rather than past the buffer"
+lines = ["foo", "bar"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<C-l><C-l>"
+
+[case.expect]
+lines = ["foo", "bar"]
+mode = "select"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+l covers every line a multi-line selection touches"
+lines = ["foo", "bar", "baz", "qux"]
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 2, col = 1 } }]
+keys = "<C-l>"
+
+[case.expect]
+lines = ["foo", "bar", "baz", "qux"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 3, col = 0 } }]
+
+[[case]]
+label = "motion:ctrl+a selects the whole buffer and drops extra selections"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-a-select-all
+lines = ["foo", "bar", "baz"]
+selections = [
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+  { anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } },
+]
+keys = "<C-a>"
+
+[case.expect]
+lines = ["foo", "bar", "baz"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 3 } }]
+
+[[case]]
+label = "motion:ctrl+g asks the host to go to a line without touching the buffer"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-g-goto-line
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-g>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+effects = [{ kind = "host_command", name = "goToLine", args = [] }]

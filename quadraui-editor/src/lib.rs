@@ -12,6 +12,30 @@
 //! this crate has no opinion on what produced an edit or how the result is
 //! painted.
 //!
+//! On top of `Document`, [`Editor`] owns a whole editing session by id:
+//! every open document, every [`View`] onto one (several views may show
+//! the same document and stay consistent — [`Editor::handle_key`] re-maps
+//! every other view by the edits one just made), the [`Keymap`] each view
+//! swaps at runtime (vim <-> VS Code, over the same selections), and the
+//! registers/global marks they share. [`EditorHost`] is the one trait a
+//! host implements back: clipboard, save, cross-file jump, unrecognised
+//! commands, and status messages — everything else (undo/redo, mode
+//! tracking, the in-process clipboard fallback) [`Editor`] already
+//! handles by default.
+//!
+//! [`ex::execute_line`] is a separate, minimal ex (`:`) command layer on
+//! top of [`Document`] — range syntax plus a small built-in verb set
+//! (`:s`, `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`),
+//! surfacing anything else (`:w`, `:wq`, `:e foo`, …) unexecuted for
+//! [`EditorHost::unknown_command`].
+//!
+//! [`decorations`] layers diagnostics, gutter signs, spell errors, ghost
+//! text, semantic tokens, blame and search matches onto a `Document`,
+//! each host-owned and independently replaceable, anchored the same way
+//! marks are; [`decorations::render`] turns them into the fields
+//! `quadraui`'s `Editor`/`EditorLine` widget primitive already has for
+//! exactly this purpose.
+//!
 //! # Example
 //!
 //! ```
@@ -26,6 +50,20 @@
 //! assert_eq!(doc.text(), "hello");
 //! ```
 
+pub mod decorations;
 pub mod document;
+pub mod ex;
+pub mod host;
+pub mod keymap;
+pub mod registers;
+pub mod view;
 
+pub use decorations::{
+    DecorationId, Decorations, Diagnostic, GutterSign, RangeLayer, SemanticToken,
+};
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
+pub use ex::{execute_line, ExState};
+pub use host::EditorHost;
+pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
+pub use registers::{GlobalMarks, Registers};
+pub use view::{DocumentId, Editor, View, ViewId};

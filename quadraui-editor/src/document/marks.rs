@@ -89,7 +89,13 @@ fn shift_range_for_edit(range: Range, edit: &Edit) -> Range {
     Range::new(start, end)
 }
 
-fn shift_pos_for_edit(pos: Pos, edit: &Edit) -> Pos {
+/// `pos`'s position after `edit` — the same positional math
+/// [`MarkSet::notify_edit`] shifts a mark's range by, reused by
+/// `crate::view` to re-map every other open view's selections onto the
+/// same point in the edited text (anchor and head shifted independently,
+/// never through [`Range::new`], so a reversed selection doesn't have its
+/// ends swapped).
+pub(crate) fn shift_pos_for_edit(pos: Pos, edit: &Edit) -> Pos {
     match edit {
         Edit::Insert { pos: at, text } => shift_pos_for_insert(pos, *at, text),
         Edit::Delete { range } => shift_pos_for_delete(pos, *range),

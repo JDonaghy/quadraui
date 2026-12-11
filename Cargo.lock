@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3580,7 +3580,9 @@ dependencies = [
  "portable-pty",
  "proc-macro2",
  "proptest",
+ "quadraui-editor",
  "quadraui-mcp",
+ "quadraui-text",
  "quote",
  "ratatui",
  "regex",
@@ -3600,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "jsonschema",
  "quadraui",
@@ -3611,13 +3613,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "quadraui-edit"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "quadraui-text",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "quadraui-editor"
 version = "0.1.0"
 dependencies = [
  "quadraui",
+ "quadraui-edit",
  "quadraui-syntax",
  "quadraui-text",
+ "quadraui-vim",
  "ropey",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
@@ -3651,7 +3667,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "jsonschema",
  "mlua",
@@ -3704,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-py"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "objc2",
  "pyo3",
@@ -3766,6 +3782,8 @@ dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",
  "regex",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
  "unicode-width",
 ]
 

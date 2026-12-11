@@ -1,0 +1,135 @@
+# VS Code-behaviour corpus: Ctrl+/ and the Ctrl+K chord's line-comment
+# toggle. Hand-extracted from vimcode's `tests/smoke-spec/catalogue.yaml`
+# (vscode-mode journeys), falling back to EditEngine's own doc comments
+# where the catalogue's prose doesn't pin the exact outcome; see
+# tests/corpus/README.md for the fixture shape and provenance.
+
+[[case]]
+label = "comment:ctrl+/ comments out the cursor's line and shifts the cursor past the marker"
+lines = ["let x = 1;"]
+setup = "editor.languageId=rust"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["// let x = 1;"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "comment:ctrl+/ uncomments an already-commented line"
+lines = ["// let x = 1;"]
+setup = "editor.languageId=rust"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["let x = 1;"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "comment:ctrl+/ toggles every line a selection spans"
+lines = ["a", "b", "c"]
+setup = "editor.languageId=rust"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["// a", "// b", "c"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 1, col = 4 } }]
+
+[[case]]
+label = "comment:ctrl+/ with no language id falls back to hash comments"
+lines = ["x = 1"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["# x = 1"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "comment:ctrl+/ twice is a round trip, same as pressing it a second time"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-slash-toggle-line-comment
+# "Python buffer, line 'x = 1', cursor on it; press Ctrl+/, then press
+# Ctrl+/ again" -> "First press turns the line into '# x = 1'...; second
+# press removes it, restoring 'x = 1'".
+lines = ["x = 1"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-/><C-/>"
+
+[case.expect]
+lines = ["x = 1"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "comment:ctrl+/ with two cursors on one line toggles it once"
+lines = ["x"]
+setup = "editor.languageId=rust"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["// x"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]
+
+[[case]]
+label = "comment:ctrl+/ honours a host comment override"
+lines = ["x = 1"]
+setup = "editor.languageId=rust\neditor.commentOverrides.rust.line=##"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-/>"
+
+[case.expect]
+lines = ["## x = 1"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "comment:ctrl+k then ctrl+c comments out the line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-k-ctrl-c-adds-comment
+lines = ["let x = 1;"]
+setup = "editor.languageId=rust"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-k><C-c>"
+
+[case.expect]
+lines = ["// let x = 1;"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+
+[[case]]
+label = "comment:ctrl+k then ctrl+u uncomments the line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-k-ctrl-u-removes-comment
+lines = ["// let x = 1;"]
+setup = "editor.languageId=rust"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-k><C-u>"
+
+[case.expect]
+lines = ["let x = 1;"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "comment:ctrl+k with an unrecognised second key is a no-op and clears the pending chord"
+lines = ["abc"]
+setup = "editor.languageId=rust"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-k><C-z><C-/>"
+
+[case.expect]
+lines = ["// abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]

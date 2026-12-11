@@ -93,6 +93,50 @@ fn default_icon_gap() -> f32 {
     4.0
 }
 
+/// Overall button size/shape. [`Self::Normal`] (the default) is the
+/// existing single-row `[ icon label ]` layout every rasteriser already
+/// paints; [`Self::Large`] stacks an icon above a label on two rows
+/// instead — a toolbar "big button" variant (e.g. a ribbon-style
+/// action) rather than a pill-shaped one.
+///
+/// **TUI story: [`crate::primitives::toolbar::ToolbarButton::Action`]
+/// only, today.** [`super::toolbar::cell_paint`]'s `Action` painter
+/// reads only [`ButtonSpec::size`] (and
+/// [`ButtonSpec::variant`](ButtonVariant) for colour) off the `spec` —
+/// the icon/label it actually paints are the `Action`'s own legacy
+/// `icon`/`label` fields, not `ButtonSpec::icon`/`ButtonSpec::label`,
+/// same as every other `Action` field this painter already reads
+/// straight off the enum variant. A [`Self::Large`] action stacks its
+/// icon on the item's text row and its label on the row below when the
+/// toolbar's own area has one, falling back to a single row — icon and
+/// label fitted into that same stack-sized slot, the label truncated
+/// with `…` if it still doesn't fit, `key_hint` dropped either way —
+/// when the area is only one row tall. Stacking onto two rows applies
+/// only to a top-level `Action` on a horizontal toolbar: a `Large`
+/// child of a [`crate::primitives::toolbar::ToolbarButton::Group`] keeps
+/// its stack-sized slot but always paints that same single-row fitted
+/// fallback, and a vertical (rail) toolbar paints a `Large` action
+/// exactly like a [`Self::Normal`] one. A standalone [`Button`] — and
+/// every other `spec`-carrying kind
+/// ([`crate::DialogButton`]/[`crate::ToastButton`]/
+/// [`crate::ButtonRowItem`]) — keeps painting through its existing
+/// single-row layout regardless of this field; same "a new field is
+/// safe to ignore" contract every other additive `ButtonSpec` field
+/// already follows.
+///
+/// `#[non_exhaustive]`: same rationale as [`ButtonVariant`]'s own doc —
+/// a future size variant is additive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum ButtonSize {
+    /// The existing single-row layout.
+    #[default]
+    Normal,
+    /// Two-row "icon above label" stack — see this enum's own doc.
+    Large,
+}
+
 /// Fully-resolved, backend-neutral [`Button`] geometry: every backend's
 /// rasteriser reads the same three numbers from here rather than each
 /// hardcoding its own literal (or quietly drifting from the others).
@@ -284,6 +328,7 @@ impl Button {
             icon_gap: self.icon_gap,
             tooltip: None,
             disabled: self.disabled,
+            size: ButtonSize::Normal,
         }
     }
 
@@ -360,6 +405,11 @@ pub struct ButtonSpec {
     pub tooltip: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// Single-row (the default) or two-row icon-above-label stacked
+    /// layout — see [`ButtonSize`]'s own doc for which rasteriser reads
+    /// this today.
+    #[serde(default)]
+    pub size: ButtonSize,
 }
 
 impl ButtonSpec {
@@ -375,6 +425,7 @@ impl ButtonSpec {
             icon_gap: default_icon_gap(),
             tooltip: None,
             disabled: false,
+            size: ButtonSize::Normal,
         }
     }
 
@@ -441,6 +492,13 @@ impl ButtonSpec {
     /// layout) uses this instead of a fixed per-label estimate, so a
     /// `Danger`/`Warning` spec's icon and longer label never clip the
     /// closing bracket.
+    ///
+    /// Ignores [`Self::size`] — every caller listed above still paints
+    /// this spec's single-row layout regardless of that field; a
+    /// [`crate::primitives::toolbar::ToolbarButton::Action`] with
+    /// [`ButtonSize::Large`] is measured by
+    /// `crate::primitives::toolbar::cell_item_width` instead, which
+    /// does read it.
     pub fn min_cell_width(&self) -> f32 {
         use crate::primitives::layout_metrics::pixel::NOMINAL_CELL_PX_WIDTH;
 
@@ -2548,6 +2606,20 @@ mod tests {
         // 4 chrome + 1 icon + 1 floored gap + 2 label chars.
         assert_eq!(narrow_gap.min_cell_width(), 8.0);
         assert!(wide_gap.min_cell_width() > narrow_gap.min_cell_width());
+    }
+
+    /// `ButtonSpec::new` defaults `size` to `ButtonSize::Normal`, and a
+    /// JSON payload serialized before `size` existed has no such key —
+    /// `#[serde(default)]` must deserialize it as `Normal` rather than
+    /// erroring, so a consumer's persisted descriptor from an earlier
+    /// `quadraui` version keeps loading.
+    #[test]
+    fn size_defaults_to_normal_and_omitted_from_serde_defaults_to_normal() {
+        assert_eq!(ButtonSpec::new("Go").size, ButtonSize::Normal);
+
+        let json = r#"{"label":"Go"}"#;
+        let spec: ButtonSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(spec.size, ButtonSize::Normal);
     }
 
     #[test]

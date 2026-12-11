@@ -17,6 +17,12 @@
 //! cursor and selection state instead of each engine owning an
 //! incompatible one.
 //!
+//! [`motion`] and [`textobj`] hold Vim's cursor motions (`w`, `%`, `}`,
+//! `f`, …) and text-object ranges (`iw`, `ap`, `i(`, `a"`, `it`, …) as
+//! pure functions over a buffer, a position and a [`HostContext`], so a
+//! host with its own keymap can call one directly; [`VimEngine`]'s Normal
+//! mode drives its cursor motions through the same functions.
+//!
 //! [`vim_regex`] and [`digraphs`] are self-contained utility modules ported
 //! from vimcode: Vim-pattern → Rust-`regex` translation and the Neovim
 //! default digraph table, neither of which needs [`VimEngine`] to be unit
@@ -47,6 +53,11 @@
 
 pub mod digraphs;
 mod engine;
+mod insert;
+pub mod motion;
+pub mod textobj;
 pub mod vim_regex;
 
-pub use engine::{FoldQuery, HostContext, Mode, VimEngine, VisualKind};
+pub use engine::{
+    default_autoindent, default_display_width, FoldQuery, HostContext, Mode, VimEngine, VisualKind,
+};

@@ -91,6 +91,7 @@ impl HScrollEditor {
             is_wrap_continuation: false,
             segment_col_offset: 0,
             annotation: None,
+            annotation_runs: Vec::new(),
             ghost_suffix: None,
             is_ghost_continuation: false,
             indent_guides: vec![],

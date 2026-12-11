@@ -22,5 +22,14 @@ quadraui-text = { path = "../quadraui-text" }
 quadraui-syntax = { path = "../quadraui-syntax", optional = true, default-features = false, features = [
     "rust",
 ] }
+quadraui-edit = { path = "../quadraui-edit" }
+quadraui-vim = { path = "../quadraui-vim" }
 quadraui = { path = "../quadraui", default-features = false }
 ropey = { version = "1", default-features = false, features = ["simd"] }
+
+[dev-dependencies]
+# `ex::corpus` deserialises `quadraui-vim`'s vendored
+# `tests/corpus/ex.toml` to drive this crate's own ex layer against it;
+# nothing else in this crate needs either.
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"

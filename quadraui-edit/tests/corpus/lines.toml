@@ -1,0 +1,413 @@
+# VS Code-behaviour corpus: the line-shaping commands (Alt+Up/Down,
+# Shift+Alt+Up/Down, Ctrl+Shift+K, Ctrl+Enter/Ctrl+Shift+Enter,
+# Ctrl+]/Ctrl+[). Hand-extracted from vimcode's
+# `tests/smoke-spec/catalogue.yaml` (vscode-mode journeys), falling back
+# to EditEngine's own doc comments where the catalogue's prose doesn't pin
+# the exact outcome; see tests/corpus/README.md for the fixture shape and
+# provenance.
+
+[[case]]
+label = "lines:alt+up swaps the cursor's line with the one above it"
+lines = ["x", "a", "b", "c"]
+selections = [{ anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } }]
+keys = "<A-Up>"
+
+[case.expect]
+lines = ["x", "b", "a", "c"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+
+[[case]]
+label = "lines:alt+up is a no-op on the first line"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<A-Up>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "lines:alt+up with two cursors on one line moves the shared line once"
+lines = ["x", "bb", "y"]
+selections = [
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+]
+keys = "<A-Up>"
+
+[case.expect]
+lines = ["bb", "x", "y"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+]
+
+[[case]]
+label = "lines:alt+up with cursors on adjacent lines moves them as one block"
+lines = ["l0", "l1", "l2", "l3"]
+selections = [
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+  { anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } },
+]
+keys = "<A-Up>"
+
+[case.expect]
+lines = ["l1", "l2", "l0", "l3"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+]
+
+[[case]]
+label = "lines:alt+up on the last line at eol lands the cursor on the moved text"
+lines = ["x", "a"]
+selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
+keys = "<A-Up>"
+
+[case.expect]
+lines = ["a", "x"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "lines:alt+down swaps the cursor's line with the one below it"
+lines = ["a", "b", "c", "d"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<A-Down>"
+
+[case.expect]
+lines = ["a", "c", "b", "d"]
+mode = "insert"
+selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
+
+[[case]]
+label = "lines:alt+down is a no-op on the last line"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<A-Down>"
+
+[case.expect]
+lines = ["a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:alt+down onto the buffer's last line leaves no stray blank line"
+lines = ["a", "b", "c"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<A-Down>"
+
+[case.expect]
+lines = ["a", "c", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } }]
+
+[[case]]
+label = "lines:shift+alt+up duplicates the line above itself and stays put"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<SA-Up>"
+
+[case.expect]
+lines = ["a", "b", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:shift+alt+down duplicates the line below itself and follows it"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<SA-Down>"
+
+[case.expect]
+lines = ["a", "a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:shift+alt+up with two cursors on one line duplicates it once"
+lines = ["ab", "c"]
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+]
+keys = "<SA-Up>"
+
+[case.expect]
+lines = ["ab", "ab", "c"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
+]
+
+[[case]]
+label = "lines:ctrl+shift+k deletes the cursor's line"
+lines = ["a", "b", "c"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<CS-k>"
+
+[case.expect]
+lines = ["a", "c"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+shift+k with two cursors on adjacent lines deletes both once"
+lines = ["a", "b", "c", "d"]
+selections = [
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+  { anchor = { line = 2, col = 0 }, head = { line = 2, col = 0 } },
+]
+keys = "<CS-k>"
+
+[case.expect]
+lines = ["a", "d"]
+mode = "insert"
+selections = [
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+]
+
+[[case]]
+label = "lines:ctrl+enter inserts a blank line below and moves the cursor onto it"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-Enter>"
+
+[case.expect]
+lines = ["a", "", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+shift+enter inserts a blank line above and moves the cursor onto it"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<CS-Enter>"
+
+[case.expect]
+lines = ["", "a", "b"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+] indents every touched line with spaces by default"
+# VS Code's `ShiftCommand` keeps a selection's start column unchanged when
+# it begins at or before the line's first non-blank column (here, column
+# 0 on a line with no leading indentation) rather than shifting it right
+# with the newly inserted indent — this avoids a whole-line selection
+# "walking" further right on every repeated Tab/Ctrl+]. The end of the
+# selection, which starts past the first non-blank column on its own
+# line, shifts normally. `EditEngine::handle_key`'s `Ctrl+]` currently
+# shifts every selection endpoint on an affected line uniformly — see
+# KNOWN_DEVIATIONS.
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
+keys = "<C-]>"
+
+[case.expect]
+lines = ["    a", "    b"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 5 } }]
+
+[[case]]
+label = "lines:ctrl+] with two cursors on one line indents it once"
+lines = ["x"]
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+]
+keys = "<C-]>"
+
+[case.expect]
+lines = ["    x"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+]
+
+[[case]]
+label = "lines:ctrl+] inserts a tab when editor.insertSpaces is false"
+lines = ["a"]
+setup = "editor.insertSpaces=false"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-]>"
+
+[case.expect]
+lines = ["\ta"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+
+[[case]]
+label = "lines:ctrl+[ removes a leading tab or up to indentSize spaces"
+lines = ["\tx", "    y"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 5 } }]
+keys = "<C-[>"
+
+[case.expect]
+lines = ["x", "y"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
+
+[[case]]
+label = "lines:ctrl+[ with two cursors on one line outdents it once"
+lines = ["        x"]
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } },
+]
+keys = "<C-[>"
+
+[case.expect]
+lines = ["    x"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+]
+
+[[case]]
+label = "lines:alt+up moves 'bbb' up past 'aaa'"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-alt-up-moves-line-up
+# "Buffer 'aaa\nbbb', cursor on 'bbb'; press Alt+Up" -> "Buffer becomes
+# 'bbb\naaa'; cursor stays on the moved line, now line 0".
+lines = ["aaa", "bbb"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<A-Up>"
+
+[case.expect]
+lines = ["bbb", "aaa"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "lines:alt+down moves 'aaa' down past 'bbb'"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-alt-down-moves-line-down
+# "Buffer 'aaa\nbbb', cursor on 'aaa'; press Alt+Down" -> "Buffer becomes
+# 'bbb\naaa'; cursor stays on the moved line, now line 1".
+lines = ["aaa", "bbb"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<A-Down>"
+
+[case.expect]
+lines = ["bbb", "aaa"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:alt+shift+up duplicates 'bbb' above itself, cursor on the new copy"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-alt-shift-up-duplicates-line-up
+# "Buffer 'aaa\nbbb', cursor on 'bbb'; press Alt+Shift+Up" -> "Buffer
+# becomes 'aaa\nbbb\nbbb'; cursor stays at the same line *index* (line 1),
+# which the new, upper copy now occupies".
+lines = ["aaa", "bbb"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<SA-Up>"
+
+[case.expect]
+lines = ["aaa", "bbb", "bbb"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:alt+shift+down duplicates 'aaa' below itself, cursor follows the copy"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-alt-shift-down-duplicates-line-down
+# "Buffer 'aaa\nbbb', cursor on 'aaa'; press Alt+Shift+Down" -> "Buffer
+# becomes 'aaa\naaa\nbbb'; cursor moves to the new copy (line 1)".
+lines = ["aaa", "bbb"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<SA-Down>"
+
+[case.expect]
+lines = ["aaa", "aaa", "bbb"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+shift+k deletes 'bbb' and lands on what is now its line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-shift-k-deletes-line
+# "Buffer 'aaa\nbbb\nccc', cursor on 'bbb'; press Ctrl+Shift+K" -> "Buffer
+# becomes 'aaa\nccc'; cursor lands on what is now line 1 ('ccc')".
+lines = ["aaa", "bbb", "ccc"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+keys = "<CS-k>"
+
+[case.expect]
+lines = ["aaa", "ccc"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+enter inserts a blank line below, cursor moves onto it"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-enter-inserts-line-below
+# "Buffer 'foo', cursor in the middle of the word; press Ctrl+Enter" -> "A
+# new empty line is inserted below the current line; cursor moves to it;
+# 'foo' is left intact on its own line".
+lines = ["foo"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<C-Enter>"
+
+[case.expect]
+lines = ["foo", ""]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+shift+enter inserts a blank line above, cursor moves onto it"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-shift-enter-inserts-line-above
+# "Buffer 'foo', cursor in the middle of the word; press Ctrl+Shift+Enter"
+# -> "A new empty line is inserted above the current line; cursor moves
+# to it; 'foo' is left intact, now one line further down".
+lines = ["foo"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<CS-Enter>"
+
+[case.expect]
+lines = ["", "foo"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+] indents an unindented line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-bracket-right-indents
+# "Buffer line 'foo' with no leading indent, cursor on it; press Ctrl+]"
+# -> "Line gains one indent level: '    foo'".
+lines = ["foo"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-]>"
+
+[case.expect]
+lines = ["    foo"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "lines:ctrl+[ outdents a one-level-indented line"
+# source: vimcode tests/smoke-spec/catalogue.yaml#vscode-ctrl-bracket-left-outdents
+# "Buffer line '    foo' (one indent level), cursor on it; press Ctrl+["
+# -> "Line loses one indent level, becoming 'foo'".
+lines = ["    foo"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<C-[>"
+
+[case.expect]
+lines = ["foo"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+
+[[case]]
+label = "lines:ctrl+[ is a no-op on a line with no leading whitespace"
+lines = ["x"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<C-[>"
+
+[case.expect]
+lines = ["x"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]

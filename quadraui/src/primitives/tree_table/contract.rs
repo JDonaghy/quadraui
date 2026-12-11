@@ -494,7 +494,11 @@ impl TreeTable {
                     .unwrap_or(false);
                 self.toggle(state, path, !expanded, cx)
             }
-            TreeKey::ToggleExpand(None) => Handled::Consumed,
+            // Space on a selected leaf has nothing to toggle: leave it
+            // unclaimed, like `Activate(None)` above, so the key still
+            // reaches the host's own shortcut handling instead of being
+            // silently swallowed.
+            TreeKey::ToggleExpand(None) => Handled::Ignored,
             TreeKey::Unhandled => self.forward(state, &RoutedEvent::Key(event.clone()), layout, cx),
         }
     }
@@ -1090,6 +1094,22 @@ mod tests {
         let (_, host) = run(&tt, &mut state, key(Key::Char(' ')), 10.0);
         assert!(emitted_tree_events(&host).is_empty());
         assert!(state.requested.is_empty());
+    }
+
+    #[test]
+    fn space_on_a_selected_leaf_row_is_left_unclaimed() {
+        let mut tt = tree_table(4);
+        tt.table.selected_idx = Some(2); // a leaf, no chevron to toggle
+        let mut state = TreeTableState::default();
+        let (handled, host) = run(&tt, &mut state, key(Key::Char(' ')), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Ignored,
+            "a leaf has nothing to expand/collapse, so Space must stay \
+             unclaimed instead of being swallowed, so the host's own \
+             shortcut handling still sees it"
+        );
+        assert!(emitted_tree_events(&host).is_empty());
     }
 
     #[test]

@@ -61,6 +61,90 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-10
+### Added
+- `Icon::codicon` gains Office-ribbon-adjacent names from upstream codicon
+  0.0.46: `"bold"`, `"italic"`, `"filter"`, `"link"`, `"link-external"`,
+  `"clippy"`, `"paintcan"`, `"arrow-up"`, `"arrow-down"`, `"percentage"`,
+  `"table"`, `"graph"`, `"graph-line"`, `"pie-chart"` (#3255).
+- `quadraui-editor` gains the editor's view/session layer: `Editor` owns
+  every open `Document` and `View` by id, so several views can show the
+  same document and stay consistent under edits made through either one
+  (#3267). `View` swaps its `Keymap` at runtime between `VsCodeKeymap`
+  and `VimKeymap` over the same selections, preserving cursor/selection
+  across the switch. `EditorHost` is the one trait a host implements back
+  (clipboard, save, cross-file jump, unknown commands, messages);
+  `Editor::handle_key`'s default effect handling covers undo/redo,
+  mode tracking and an in-process clipboard fallback so a host doesn't
+  have to. `Registers`/`GlobalMarks`, owned by `Editor`, hold state that
+  outlives any one document; `quadraui-text` gains the `RegisterStore`
+  trait a register-aware engine reads/writes through.
+- `quadraui-edit`'s `EditEngine` gains VS Code-style typing and
+  multi-cursor (#3268): a plain character, `Enter`, `Backspace` and
+  `Delete` now edit the buffer directly, same shape whether one or several
+  selections are active (`Ctrl+D` "Add Selection To Next Find Match",
+  `Ctrl+Shift+L` "Select All Occurrences", `Ctrl+Alt+Up`/`Down` add a
+  cursor above/below, `Escape` drops every selection but the primary).
+  `EditEngine::paste` now distributes one clipboard piece per cursor when
+  the piece count matches the cursor count, VS Code's own multi-cursor
+  paste convention. `quadraui-editor`'s `VimKeymap` collapses inherited
+  extra selections back to the primary once it sees Normal mode, since
+  vim mode has no multi-cursor grammar of its own.
+- `EditorLine::annotation_runs` carries per-run colours for inline
+  annotation / virtual text (#3306): each `AnnotationRun { text, fg }`
+  falls back to `theme.annotation_fg` when `fg` is `None`, so a
+  consumer whose virtual-text chunks carry their own `hl_group` (e.g.
+  an error-lens style extension) can paint them in distinct colours
+  instead of one shared ambient one. `EditorLine::annotation` (the
+  single-string field) still paints unchanged when `annotation_runs`
+  is empty. The TUI and GTK/pixel backends also now pad the first
+  annotation run by one cell/char from the line's own content,
+  matching Neovim's `virt_text_pos = "eol"` convention (TUI previously
+  had no gap; GTK's gap narrows from two cells to one).
+- `ButtonSpec::size` carries a new `ButtonSize` (#3314): `ButtonSize::Large`
+  stacks an icon above a label on two rows instead of the existing
+  side-by-side layout — a toolbar "big button" variant. TUI only today:
+  `Toolbar`'s cell-grid rasteriser paints a `ToolbarButton::Action` whose
+  `spec.size` is `Large` with its icon on one row and its (truncated) label
+  on the next when the toolbar area has a second row to stack into, falling
+  back to a single row — icon and label fitted into that same stack-sized
+  slot, truncated with `…` if they still don't fit — otherwise.
+  `ButtonSize::Normal` (the default) is unaffected.
+  Stacking applies only to a top-level `Action` on a horizontal toolbar; a
+  `Large` child of a `ToolbarButton::Group` paints the same fitted
+  single-row fallback, and a vertical toolbar ignores the size.
+- `ToolbarButton::Group` carries a new optional `caption` field (#3315): a
+  **visible** caption painted under (or, when there's no spare row, over)
+  the group's shared `[ … ]` bracket frame — e.g. "Font", "Alignment" —
+  distinct from the existing `label` field, which only an assistive
+  technology reads. TUI only today: the cell-grid rasteriser paints it one
+  row away from the group's own content row, inset one cell from each
+  bracket, when the toolbar's painted area has a spare row to spend;
+  `Toolbar::measure`'s cell-grid arm now reports a 2-row natural height for
+  a bar with any top-level captioned `Group`, so a caller that sizes the
+  toolbar from its own measurement reserves that row automatically.
+  `caption: None` (the default) leaves every existing `Group` unchanged.
+- `IconGrid` now addresses its tiles through `Interactive::sub_regions`
+  (#3321): `IconGridSubPart::Item(idx)` round-trips through
+  `sub_target`/`from_sub_target`, built from `IconGridLayout::hit_regions`,
+  giving the runtime per-tile hover/press the same way `ListView`,
+  `DataTable` and `TreeTable` already address their rows.
+
+### Fixed
+- `TreeView` and `TreeTable`/`TreeTableController` no longer swallow a bare
+  Space pressed on a selected leaf row (#3338): with nothing to expand or
+  collapse, the key now resolves to `Handled::Ignored` instead of
+  `Handled::Consumed`, so it still reaches the host's own shortcut handling
+  (a registered accelerator, or the app's generic key handler) instead of
+  being dropped before any event is reported.
+- `Sidebar`/`MultiSectionView`'s expanded tree sections on a cell-grid (TUI)
+  backend no longer clone every loaded row just to suppress the tree's own
+  scrollbar when the section's gutter already draws one (#3341):
+  `TreeView::layout_with_scrollbar_override` bakes the suppression into the
+  layout itself, so a sidebar with thousands of rows in one section no
+  longer pays an allocation proportional to its row count on every layout
+  pass that reaches it.
+
 ## [0.17.0] - 2026-12-09
 ### Added
 - New `quadraui-vim` crate: a UI-free Vim modal-editing engine
