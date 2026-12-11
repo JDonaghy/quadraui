@@ -773,6 +773,19 @@ impl<K: PickerKind> PathPicker<K> {
             .collect()
     }
 
+    /// Every path a [`PathPickerAction::Confirmed`] carrying `confirmed`
+    /// stands for: [`Self::marked_paths`] when at least one row is marked,
+    /// otherwise just `confirmed` — so a picker without marks (or without
+    /// [`Self::with_multi_select`]) always resolves to exactly one path.
+    pub fn confirmed_paths(&self, confirmed: PathBuf) -> Vec<PathBuf> {
+        let marked = self.marked_paths();
+        if marked.is_empty() {
+            vec![confirmed]
+        } else {
+            marked
+        }
+    }
+
     /// What Enter means right now ([`PickerKind::confirm`]). With nothing
     /// to confirm it is [`Handled::Consumed`] for every kind: the picker is
     /// modal, so Enter never falls through to the view behind it.

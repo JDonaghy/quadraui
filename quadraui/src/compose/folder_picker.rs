@@ -102,6 +102,16 @@ impl PickerKind for FolderKind {
 }
 
 impl PathPicker<FolderKind> {
+    /// A folder picker rooted at `opts.initial_dir` (else the process's
+    /// current directory). The other [`crate::backend::FileDialogOptions`]
+    /// fields don't apply to a directory chooser and are ignored.
+    pub fn from_dialog_options(opts: crate::backend::FileDialogOptions) -> Self {
+        Self::rooted_at(
+            super::file_picker::dialog_root(opts.initial_dir),
+            Vec::new(),
+        )
+    }
+
     /// A folder picker rooted at `root`, walked with the default options.
     /// Hidden directories stay hidden unless surfaced with
     /// [`Self::with_show_hidden`].
