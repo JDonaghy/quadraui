@@ -2889,7 +2889,7 @@ class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
 
 class _HitDetailRow(TypedDict):
-    """Landed on row `index` of a `quadraui::ListView`/`quadraui::DataTable`/ `quadraui::TreeTable` leaf, refining that leaf's own `Self::WidgetBody` with the row address a drag needs (e.g. reordering a `List` by its own backing index). Built only by `widget_row_at`, called from the two `crate::drag::GestureDrag` arm (`MouseDown`) and continue (`MouseMoved`) sites in `crate::engine::InteractionEngine::handle` — never by `hit_test_painted` itself, which keeps resolving every other click/hover through the existing `WidgetBody` gate unchanged, so a row's own click/selection semantics are unaffected by this refinement."""
+    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
     index: int
     kind: Literal['row']
 
