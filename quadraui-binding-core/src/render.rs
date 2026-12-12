@@ -223,7 +223,10 @@ fn paint_widget_leaf(backend: &mut dyn Backend, area: Rect, widget: &dyn DynWidg
 /// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and recurses into each with the
 /// matching row-major child; it paints no chrome of its own, so it records
 /// no hit. Per-child flex weights on `Row`/`Column` are a follow-up; every
-/// `Row`/`Column` child gets the same share for now.
+/// `Row`/`Column` child gets the same share for now. A `TitleBarContent`
+/// wrapper paints through [`paint_title_bar_content`], which carves
+/// [`Backend::titlebar_control_inset`] out of `area`'s leading edge
+/// before painting its one wrapped subtree into what's left.
 pub fn paint_layout(
     backend: &mut dyn Backend,
     area: Rect,
@@ -354,7 +357,31 @@ pub fn paint_layout(
         LayoutNode::Styled(styled) => {
             paint_styled(backend, area, styled, hits);
         }
+        LayoutNode::TitleBarContent(inner) => {
+            paint_title_bar_content(backend, area, inner, hits);
+        }
     }
+}
+
+/// Paints a [`LayoutNode::TitleBarContent`] wrapper: carves
+/// [`Backend::titlebar_control_inset`] out of `area`'s leading edge via
+/// [`crate::layout::carve_titlebar_leading_edge`] before painting the
+/// wrapped subtree into what's left, so a title-bar leaf's content (e.g.
+/// a `command_center`) never renders under the backend's own
+/// window-control chrome. `area` is the caller's own `"title_bar"` leaf
+/// rect — whatever its container already resolved it to — not
+/// necessarily the whole window width, so this carve composes with any
+/// row/column placement around that leaf exactly like every other node
+/// kind's own area.
+fn paint_title_bar_content(
+    backend: &mut dyn Backend,
+    area: Rect,
+    node: &LayoutNode,
+    hits: &mut Vec<PaintedHit>,
+) {
+    let inset = backend.titlebar_control_inset();
+    let carved = crate::layout::carve_titlebar_leading_edge(area, inset);
+    paint_layout(backend, carved, node, hits);
 }
 
 /// Paints a [`LayoutNode::Styled`] wrapper: pushes the derived `Theme`/
@@ -1264,6 +1291,7 @@ pub fn collect_leaf_tooltips(node: &LayoutNode, out: &mut HashMap<WidgetId, Stri
         }
         LayoutNode::Scroll(scroll_node) => collect_leaf_tooltips(&scroll_node.content, out),
         LayoutNode::Styled(styled) => collect_leaf_tooltips(&styled.node, out),
+        LayoutNode::TitleBarContent(inner) => collect_leaf_tooltips(inner, out),
     }
 }
 

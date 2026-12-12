@@ -29,8 +29,12 @@ use crate::DecodeError;
 /// content subtrees, a `Scroll` holding one content subtree painted at
 /// its own natural size and offset inside a clipped viewport, a `Grid`
 /// holding one child subtree per cell of a two-dimensional column/row
-/// track grid, or a `Styled` wrapper applying a [`StyleOverride`] to one
-/// wrapped subtree.
+/// track grid, a `Styled` wrapper applying a [`StyleOverride`] to one
+/// wrapped subtree, or a `TitleBarContent` wrapper marking one wrapped
+/// subtree (in practice a single `Leaf`, e.g. a `command_center`) as
+/// title-bar content rather than an ordinary in-window node — see
+/// [`crate::render::paint_layout`]'s and `crate::host::resolve_layout_node`'s
+/// own `TitleBarContent` arm.
 pub enum LayoutNode {
     Row(LayoutContainer),
     Column(LayoutContainer),
@@ -42,6 +46,7 @@ pub enum LayoutNode {
     SplitTree(LayoutSplitTree),
     Scroll(LayoutScroll),
     Styled(LayoutStyled),
+    TitleBarContent(Box<LayoutNode>),
 }
 
 impl LayoutNode {
@@ -962,6 +967,33 @@ pub struct LayoutSplitTree {
     pub leaves: Vec<LayoutNode>,
 }
 
+/// Shrinks `area`'s leading (left) edge by `inset`'s own leading-edge
+/// extent — `inset.x + inset.width`, the same union-rect shape
+/// [`quadraui::Backend::titlebar_control_inset`] returns — clamped so a
+/// carve wider than `area` collapses it to zero width rather than going
+/// negative. `area`'s `y`/`height` pass through unchanged: the inset
+/// reports how much horizontal room the backend's own window controls
+/// take at the *leading* edge of the title-bar band, not a vertical
+/// claim on it, so a title-bar leaf keeps the band's full height and
+/// only loses width at its start.
+///
+/// Shared by [`crate::render::paint_layout`]'s and
+/// [`crate::host::resolve_layout_node`]'s own `LayoutNode::TitleBarContent`
+/// arm, so the exact rect a leaf is resolved against before paint is the
+/// exact rect it is painted into — the same "one layout feeds resolve and
+/// paint" contract every other node kind in this module already keeps.
+/// A pure function of its two `Rect` arguments (no `Backend` needed) so
+/// the carve math itself can be unit-tested directly against a
+/// hand-built non-default inset, the same shape a live macOS window's
+/// `titlebar_control_inset` reports (its traffic-light cluster's own
+/// bounds) — [`quadraui::Backend`] is sealed to `quadraui`'s own
+/// backends, so this crate cannot stand up its own mock implementation
+/// to drive that case end-to-end.
+pub(crate) fn carve_titlebar_leading_edge(area: Rect, inset: Rect) -> Rect {
+    let carve = (inset.x + inset.width).max(0.0).min(area.width);
+    Rect::new(area.x + carve, area.y, area.width - carve, area.height)
+}
+
 /// One id-addressable primitive inside a layout tree, decoded from a
 /// `{"id": ..., "<kind>": <descriptor>}` dict. `id` is unique across the
 /// whole tree ([`validate_unique_leaf_ids`] checks this, called by
@@ -1091,6 +1123,9 @@ pub fn validate_unique_leaf_ids(what: &str, node: &LayoutNode) -> Result<(), Dec
             // a paint-time overlay around whatever node it wraps, so this
             // walk passes straight through to it.
             LayoutNode::Styled(styled) => walk(what, &styled.node, seen),
+            // A `TitleBarContent` wrapper carries no id of its own either
+            // -- the id lives on the leaf it wraps.
+            LayoutNode::TitleBarContent(inner) => walk(what, inner, seen),
         }
     }
     let mut seen = HashSet::new();
@@ -1102,6 +1137,38 @@ mod tests {
     use quadraui::Button;
 
     use super::*;
+
+    /// A non-default inset (standing in for a live macOS window's
+    /// traffic-light cluster, which `quadraui::Backend`'s sealed trait
+    /// keeps this crate from mocking directly) carves exactly its own
+    /// leading-edge extent — `inset.x + inset.width` — off `area`'s own
+    /// leading edge, leaving `y`/`height` untouched.
+    #[test]
+    fn carve_titlebar_leading_edge_carves_the_inset_leading_extent() {
+        let area = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let inset = Rect::new(4.0, 6.0, 70.0, 16.0);
+        let carved = carve_titlebar_leading_edge(area, inset);
+        assert_eq!(carved, Rect::new(74.0, 0.0, 126.0, 32.0));
+    }
+
+    /// `Rect::default()` -- every non-macOS backend's own answer -- carves
+    /// nothing: the leaf gets the whole area, unchanged.
+    #[test]
+    fn carve_titlebar_leading_edge_is_a_no_op_for_the_default_inset() {
+        let area = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let carved = carve_titlebar_leading_edge(area, Rect::default());
+        assert_eq!(carved, area);
+    }
+
+    /// An inset wider than `area` itself collapses the carved rect to
+    /// zero width rather than going negative.
+    #[test]
+    fn carve_titlebar_leading_edge_clamps_an_oversized_inset() {
+        let area = Rect::new(0.0, 0.0, 50.0, 32.0);
+        let inset = Rect::new(0.0, 0.0, 999.0, 16.0);
+        let carved = carve_titlebar_leading_edge(area, inset);
+        assert_eq!(carved, Rect::new(50.0, 0.0, 0.0, 32.0));
+    }
 
     #[test]
     fn layout_child_new_defaults_to_equal_share_with_no_min_max() {

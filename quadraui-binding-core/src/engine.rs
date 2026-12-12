@@ -5686,6 +5686,111 @@ mod tests {
         );
     }
 
+    /// Mirrors [`MinimalLogic`], but wraps its one `"button"` leaf in a
+    /// [`LayoutNode::TitleBarContent`] and resolves/paints it through
+    /// [`crate::host::resolve_layout_node`] + [`paint_layout`] over the
+    /// full viewport, the shape a render callback's `{"id": "go",
+    /// "button": {...}, "title_bar": true}` leaf decodes to.
+    struct TitleBarLeafLogic {
+        button: Button,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl AppLogic for TitleBarLeafLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut node = LayoutNode::TitleBarContent(Box::new(LayoutNode::Leaf(LayoutLeaf {
+                id: "go".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "button",
+                    widget: Rc::new(self.button.clone()),
+                },
+            })));
+            resolve_layout_node(&self.engine, backend, area, &mut node);
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.engine.tab_stops()
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// On TUI — every backend's own `titlebar_control_inset` default,
+    /// since only macOS overrides it — a `TitleBarContent`-wrapped leaf
+    /// is painted and routed exactly like a bare one: its painted hit
+    /// fills the whole area its container gave it (the carve subtracted
+    /// nothing), and a click on it still round-trips through
+    /// [`InteractionEngine::handle`] to `ButtonActivated`, the same as
+    /// [`click_on_a_button_focuses_it_then_dispatches_button_activated`].
+    /// The carve math itself, against a non-default inset, is
+    /// unit-tested directly in `crate::layout`'s own
+    /// `carve_titlebar_leading_edge_carves_the_inset_leading_extent` —
+    /// [`quadraui::Backend`] is sealed to `quadraui`'s own backends, so
+    /// this crate cannot stand up a mock reporting a non-default inset to
+    /// drive that case through the full engine.
+    #[test]
+    fn a_title_bar_wrapped_leaf_paints_full_area_and_still_dispatches_its_click() {
+        let logic = TitleBarLeafLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 20, 5);
+        driver.render();
+
+        let (button_bounds, viewport) = {
+            let hits = driver.app().engine.hit_map();
+            let area = hits
+                .iter()
+                .find_map(|hit| match hit {
+                    crate::hit::PaintedHit::Widget { id, area, widget }
+                        if *id == WidgetId::new("go") && widget.as_any().is::<Button>() =>
+                    {
+                        Some(*area)
+                    }
+                    _ => None,
+                })
+                .expect("button should have painted a hit");
+            (area, viewport_rect(driver.backend()))
+        };
+        assert_eq!(
+            button_bounds, viewport,
+            "the default (empty) titlebar_control_inset carves nothing"
+        );
+
+        let click_point = Point::new(
+            button_bounds.x + button_bounds.width / 2.0,
+            button_bounds.y + button_bounds.height / 2.0,
+        );
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: click_point,
+            modifiers: Modifiers::default(),
+        });
+
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::ButtonActivated { widget } if *widget == WidgetId::new("go")
+            )),
+            "expected a ButtonActivated event for the clicked title-bar leaf: {:?}",
+            dispatched
+        );
+    }
+
     /// Mirrors [`MinimalLogic`], painting one `"command_center"` widget
     /// leaf instead of a `Button`.
     struct CommandCenterLogic {

@@ -197,6 +197,22 @@ pub(super) const UNIVERSAL_NODE_SIBLING_KEYS: [&str; 6] =
 /// rather than through the warn/strict [`DecodeDiagnostics`] policy.
 pub(super) const DRAG_ROLE_KEYS: [&str; 2] = ["draggable", "drop_target"];
 
+/// The one leaf-only wire key [`title_bar_from_leaf_value`] reads:
+/// `"title_bar"` — designates this leaf as title-bar content (see
+/// [`crate::layout::LayoutNode::TitleBarContent`]) rather than an ordinary
+/// in-window node. Valid only on an id-addressable leaf node dict, folded
+/// into [`super::leaf`]'s own known-key list alongside `"id"` and
+/// [`DRAG_ROLE_KEYS`].
+pub(super) const TITLE_BAR_KEYS: [&str; 1] = ["title_bar"];
+
+/// Reads the leaf-only `"title_bar"` wire key off a leaf dict `value`,
+/// returning `false` when the key is absent — the overwhelmingly common
+/// case, no leaf opts into title-bar placement. Present and non-bool is a
+/// [`DecodeError::type_mismatch`].
+pub(super) fn title_bar_from_leaf_value(context: &str, value: &Value) -> Result<bool, DecodeError> {
+    Ok(opt_bool(value, "title_bar", context)?.unwrap_or(false))
+}
+
 /// One leaf's decoded drag-role flags — see [`DRAG_ROLE_KEYS`]. Recorded
 /// into [`DecodeDiagnostics::drag_roles`]'s id-keyed side table rather than
 /// onto `LayoutLeaf` itself; no paint or dispatch path reads it yet.

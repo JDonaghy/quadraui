@@ -11,7 +11,8 @@ use crate::DecodeError;
 
 use super::value::{
     a11y_info_from_leaf_value, check_unknown_keys, drag_role_from_leaf_value, must_be_dict,
-    obj_get, DecodeDiagnostics, A11Y_KEYS, DRAG_ROLE_KEYS, UNIVERSAL_NODE_SIBLING_KEYS,
+    obj_get, DecodeDiagnostics, A11Y_KEYS, DRAG_ROLE_KEYS, TITLE_BAR_KEYS,
+    UNIVERSAL_NODE_SIBLING_KEYS,
 };
 
 /// Decodes one `{"id": ..., "<kind>": <descriptor>}` leaf dict. `"id"`
@@ -24,7 +25,10 @@ use super::value::{
 /// when either is set, and this leaf's optional `"a11y"` [`A11Y_KEYS`]
 /// accessibility override, recording a [`quadraui::A11yInfo`] against
 /// `id` in `diagnostics`'s side table when its sub-dict sets at least one
-/// of `"label"`/`"description"`/`"live"`.
+/// of `"label"`/`"description"`/`"live"`. [`TITLE_BAR_KEYS`]'s one
+/// `"title_bar"` key is read by [`super::layout::layout_node_from_value_inner`]
+/// itself, once this function returns the decoded [`LayoutLeaf`] — just
+/// folded into `known_keys` here so it doesn't trip [`check_unknown_keys`].
 pub(super) fn layout_leaf_from_value(
     what: &str,
     value: &Value,
@@ -41,15 +45,17 @@ pub(super) fn layout_leaf_from_value(
     // "id" plus whichever of `widget_leaf_kinds()` holds
     // this leaf's one descriptor, plus the sibling keys every layout-tree
     // node dict may carry regardless of its own kind, plus the two
-    // leaf-only drag-role keys and the one leaf-only accessibility-override
-    // key (`super::layout` rejects any of these unconditionally on a
-    // container, so they stay out of `UNIVERSAL_NODE_SIBLING_KEYS` itself).
+    // leaf-only drag-role keys, the one leaf-only accessibility-override
+    // key, and the one leaf-only title-bar-placement key (`super::layout`
+    // rejects any of these unconditionally on a container, so they stay
+    // out of `UNIVERSAL_NODE_SIBLING_KEYS` itself).
     let widget_kinds = widget_leaf_kinds();
     let known_keys: Vec<&str> = std::iter::once("id")
         .chain(widget_kinds.iter().copied())
         .chain(UNIVERSAL_NODE_SIBLING_KEYS)
         .chain(DRAG_ROLE_KEYS)
         .chain(A11Y_KEYS)
+        .chain(TITLE_BAR_KEYS)
         .collect();
     check_unknown_keys(diagnostics, &context, "leaf", value, &known_keys)?;
 

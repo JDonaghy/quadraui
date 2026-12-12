@@ -875,6 +875,48 @@ fn rejects_a_bad_orientation() {
     );
 }
 
+/// A leaf dict's `"title_bar": true` wraps the decoded leaf in a
+/// [`LayoutNode::TitleBarContent`] rather than leaving it a bare `Leaf`.
+#[test]
+fn a_leaf_s_title_bar_key_wraps_it_in_title_bar_content() {
+    let value = json!({
+        "id": "cc",
+        "command_center": {"id": "cc", "back_enabled": false, "forward_enabled": false},
+        "title_bar": true,
+    });
+    let node = decode(&value).expect("valid title-bar leaf");
+    let LayoutNode::TitleBarContent(inner) = node else {
+        panic!("expected a TitleBarContent wrapper");
+    };
+    assert!(matches!(*inner, LayoutNode::Leaf(leaf) if leaf.id == "cc"));
+}
+
+/// A leaf dict with no `"title_bar"` key decodes to a bare `Leaf`, same as
+/// before the key existed.
+#[test]
+fn a_leaf_with_no_title_bar_key_decodes_to_a_bare_leaf() {
+    let value = json!({"id": "cc", "button": {"id": "cc", "label": "CC"}});
+    let node = decode(&value).expect("valid leaf");
+    assert!(matches!(node, LayoutNode::Leaf(_)));
+}
+
+/// `"title_bar": false` is the same as omitting the key entirely.
+#[test]
+fn a_leaf_s_title_bar_key_set_to_false_decodes_to_a_bare_leaf() {
+    let value = json!({"id": "cc", "button": {"id": "cc", "label": "CC"}, "title_bar": false});
+    let node = decode(&value).expect("valid leaf");
+    assert!(matches!(node, LayoutNode::Leaf(_)));
+}
+
+/// `"title_bar"` set to a non-bool is a type-mismatch decode error, not a
+/// silently-dropped or defaulted flag.
+#[test]
+fn a_non_bool_title_bar_value_is_a_decode_error() {
+    let value = json!({"id": "cc", "button": {"id": "cc", "label": "CC"}, "title_bar": "yes"});
+    let error = err(decode(&value));
+    assert!(error.to_string().contains("title_bar"), "{error}");
+}
+
 /// A tabs node's `"selected"` index must be in range for its tab list.
 #[test]
 fn rejects_an_out_of_range_selected_index() {
