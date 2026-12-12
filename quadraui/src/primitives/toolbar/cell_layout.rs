@@ -299,17 +299,26 @@ fn trim_caption_row(bounds: &mut crate::event::Rect, text_row: u16, caption_row:
 /// own (every call site but [`super::cell_paint::draw_toolbar_with_options`])
 /// passes [`ToolbarVAlign::default`], matching the `Top` alignment this
 /// layout already assumed before captions existed.
+///
+/// Reads [`Toolbar::item_gap`] straight off `bar` (via `effective`, which
+/// carries it through [`tui_toolbar_effective`] unchanged) rather than
+/// taking it as its own argument — every call site reaches this through
+/// a horizontal, `Clip`-overflow bar, so the descriptor's own value is
+/// always the right one; see [`Toolbar::layout_options`]'s doc for the
+/// same self-describing convention.
 pub(super) fn tui_toolbar_effective_layout(
     bar: &Toolbar,
     area: Rect,
     valign: ToolbarVAlign,
 ) -> (Toolbar, ToolbarLayout) {
     let effective = tui_toolbar_effective(bar, area.width as f32);
-    let mut layout = effective.layout(
+    let options = ToolbarLayoutOptions::new().with_item_gap(effective.item_gap);
+    let mut layout = effective.layout_with_options(
         area.x as f32,
         area.y as f32,
         area.width as f32,
         area.height.max(1) as f32,
+        options,
         |btn| ToolbarItemMeasure::new(tui_item_width(btn)),
     );
     exclude_group_caption_rows(&mut layout, &effective, area, valign);

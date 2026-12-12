@@ -385,3 +385,45 @@ fn a_bottom_valign_descriptor_paints_text_on_the_last_row() {
         .unwrap_or_else(|| panic!("the first button paints: {}", driver.screen()));
     assert_eq!(row.floor(), 2.0, "{}", driver.screen());
 }
+
+/// `Toolbar::with_item_gap` opens fixed blank space between adjacent
+/// buttons on the cell grid — the second button's painted column shifts
+/// right by exactly the gap, with the first button's own position
+/// unchanged.
+#[test]
+fn an_item_gap_descriptor_shifts_the_second_button_by_the_gap() {
+    let mut driver = driver();
+    driver.app_mut().bar = Toolbar::new(WidgetId::new("tb:main")).with_buttons(vec![
+        action("tb:first", "First", true),
+        action("tb:second", "Second", true),
+    ]);
+    driver.render();
+    let (first_x, _) = driver
+        .find("First")
+        .unwrap_or_else(|| panic!("the first button paints: {}", driver.screen()));
+    let (gapless_x, _) = driver
+        .find("Second")
+        .unwrap_or_else(|| panic!("the second button paints: {}", driver.screen()));
+
+    driver.app_mut().bar = driver.app().bar.clone().with_item_gap(3.0);
+    driver.render();
+    let (first_x_with_gap, _) = driver
+        .find("First")
+        .unwrap_or_else(|| panic!("the first button still paints: {}", driver.screen()));
+    let (gapped_x, _) = driver
+        .find("Second")
+        .unwrap_or_else(|| panic!("the second button still paints: {}", driver.screen()));
+
+    assert_eq!(
+        first_x_with_gap,
+        first_x,
+        "the leading item's own position never moves: {}",
+        driver.screen()
+    );
+    assert_eq!(
+        gapped_x - gapless_x,
+        3.0,
+        "the gap opens exactly 3 cells before the second button: {}",
+        driver.screen()
+    );
+}
