@@ -45,7 +45,8 @@ impl PickerApp {
     }
 
     /// Same as [`Self::new`], with [`FilePicker::with_multi_select`]
-    /// turned on.
+    /// turned on. Only the TUI tests drive multi-select.
+    #[cfg(feature = "tui")]
     fn new_multi(mode: FilePickerMode, root: &Path, area: Rect) -> Self {
         Self {
             picker: FilePicker::new(mode, root, Vec::new()).with_multi_select(true),
