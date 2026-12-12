@@ -97,7 +97,18 @@ def test_an_inline_button_leaf_without_variant_keeps_the_default_primary_look():
 
     row, col = _locate(app, "Delete")
     label_fg, _ = app.cell_colors(col, row)
-    assert label_fg == _rgb(app.theme()["foreground"])
+
+    # `variant` defaults to `Primary`, whose label paints
+    # `Theme.button_primary_fg()` -- near-black or near-white, picked from
+    # `Theme.accent_bg`'s own luminance -- rather than the plain
+    # `Theme.foreground` every other variant uses. `button_primary_fg` is
+    # derived, not a `Theme` field, so it has no entry in `app.theme()`;
+    # this recomputes it from `accent_bg` the same way
+    # `quadraui::Theme::button_primary_fg` does.
+    accent = app.theme()["accent_bg"]
+    luminance = 0.299 * accent["r"] + 0.587 * accent["g"] + 0.114 * accent["b"]
+    expected_fg = (20, 20, 20) if luminance > 140.0 else (245, 245, 245)
+    assert label_fg == expected_fg
     assert label_fg != _rgb(app.theme()["error_fg"])
 
 
