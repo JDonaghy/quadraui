@@ -128,6 +128,13 @@ impl View {
     pub fn mode_label(&self) -> &str {
         &self.mode_label
     }
+
+    /// Whether the active keymap's next key would continue an
+    /// in-progress multi-key command or count prefix rather than start a
+    /// fresh one — see [`Keymap::has_pending_normal_input`].
+    pub fn has_pending_normal_input(&self) -> bool {
+        self.keymap.has_pending_normal_input()
+    }
 }
 
 #[cfg(test)]

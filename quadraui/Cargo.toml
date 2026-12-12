@@ -617,8 +617,8 @@ regex = "1"
 # widget primitive: `quadraui-editor` owns the documents, views, undo and
 # the vim/VS Code keymaps, `quadraui-text` the positions and selections a
 # view holds. Unconditional, like `regex`: the app layer is backend-neutral
-# core. Neither crate depends back on this one (`quadraui-text`'s own
-# `quadraui` interop feature stays off), so there is no package cycle.
+# core. Neither crate depends back on this one, so there is no package
+# cycle.
 quadraui-editor = { version = "0.1.0", path = "../quadraui-editor" }
 quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 

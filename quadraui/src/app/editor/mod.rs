@@ -28,6 +28,7 @@ use quadraui_editor::{EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Effect, Pos, Selection, Selections};
 
 use super::node::{widget, Node};
+use crate::behaviour::scroll::ensure_visible;
 use crate::event::{Key, Rect, UiEvent};
 use crate::interactive::PointerKind;
 use crate::primitives::editor::{
@@ -298,6 +299,12 @@ impl EditorWidget {
     /// `Ctrl-Z` and `Ctrl-Y`/`Ctrl-Shift-Z` in VS Code. Neither keymap's
     /// grammar has these yet, so the widget runs them against the
     /// document's own undo history.
+    ///
+    /// Vim's branch only fires when the engine isn't already mid
+    /// multi-key command or count prefix (`fu`'s `u` is the find target
+    /// for `f`, not a request to undo; `3u` is "undo 3 times" once the
+    /// grammar grows a count, not one undo with `3` discarded) — see
+    /// [`quadraui_editor::View::has_pending_normal_input`].
     fn history_step(&self, key: &Key, mods: Modifiers) -> Option<bool> {
         let Key::Char(c) = key else {
             return None;
@@ -305,8 +312,11 @@ impl EditorWidget {
         let c = c.to_ascii_lowercase();
         let plain = !(mods.ctrl || mods.alt || mods.cmd);
         let ctrl = (mods.ctrl || mods.cmd) && !mods.alt;
+        let vim_pending = self
+            .session_view()
+            .is_some_and(|v| v.has_pending_normal_input());
         match self.keymap_name() {
-            "vim" if matches!(self.mode_label(), "" | "Normal") => match c {
+            "vim" if !vim_pending && matches!(self.mode_label(), "" | "Normal") => match c {
                 'u' if plain => Some(true),
                 'r' if ctrl && !mods.shift => Some(false),
                 _ => None,
@@ -412,17 +422,8 @@ impl EditorWidget {
         };
         let head = view.selections().primary().head;
         let (rows, cols) = view.viewport_size();
-        let (mut top, mut left) = (view.scroll_top(), view.scroll_left());
-        if head.line < top {
-            top = head.line;
-        } else if head.line >= top + rows {
-            top = head.line + 1 - rows;
-        }
-        if head.col < left {
-            left = head.col;
-        } else if head.col >= left + cols {
-            left = head.col + 1 - cols;
-        }
+        let top = ensure_visible(view.scroll_top(), rows, head.line);
+        let left = ensure_visible(view.scroll_left(), cols, head.col);
         view.set_scroll(top, left);
     }
 
@@ -651,6 +652,39 @@ mod tests {
         assert_eq!(ed.mode_label(), "Normal");
         ed.update(key('u'));
         assert_eq!(ed.text(), "hello");
+    }
+
+    #[test]
+    fn vim_find_target_is_not_stolen_as_undo() {
+        // `x` deletes the leading `z`, leaving one undoable change and the
+        // cursor on `p` (not `u`) — undoing here would be observable.
+        let mut ed = EditorWidget::vim("e", "zpub");
+        ed.update(key('x'));
+        assert_eq!(ed.text(), "pub");
+        // `f` starts a pending find; its target `u` must reach the vim
+        // engine as the character to jump to, not be intercepted as the
+        // widget's own undo binding.
+        ed.update(key('f'));
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "pub", "fu must not undo the x");
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.head, Pos::new(0, 1), "f should have moved to the u");
+    }
+
+    #[test]
+    fn vim_count_prefix_is_not_stolen_as_undo() {
+        // A bare count prefix (`3`) must still reach the engine as part
+        // of the next command instead of being discarded by an
+        // intercepted `u`.
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(key('x'));
+        assert_eq!(ed.text(), "ello");
+        ed.update(key('3'));
+        ed.update(key('u'));
+        // The vim grammar has no `u` motion of its own, so `3u` is simply
+        // an unrecognized Normal-mode command — the point is that the
+        // widget's undo binding did not fire and swallow the `x`.
+        assert_eq!(ed.text(), "ello", "3u must not undo the x");
     }
 
     #[test]
