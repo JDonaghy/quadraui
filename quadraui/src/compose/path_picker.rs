@@ -339,6 +339,11 @@ impl PathPickerState {
         self.marked.iter().any(|m| m == rel)
     }
 
+    /// Whether row `rel` is a directory (`..` and `.` always are).
+    pub fn is_dir_entry(&self, rel: &Path) -> bool {
+        rel.as_os_str() == ".." || rel.as_os_str() == "." || self.root.join(rel).is_dir()
+    }
+
     /// The root's parent, unless the root is a filesystem root.
     pub fn parent(&self) -> Option<PathBuf> {
         self.root.parent().map(Path::to_path_buf)
@@ -402,6 +407,7 @@ pub(crate) fn handle_picker_event(
     cx: &mut EventCx,
     vim_keys: bool,
     multi_select: bool,
+    marks_directories: bool,
     confirm: impl Fn() -> Handled<PathPickerAction>,
 ) -> Handled<PathPickerAction> {
     let handled = resolve_picker_event(
@@ -413,6 +419,7 @@ pub(crate) fn handle_picker_event(
         cx,
         vim_keys,
         multi_select,
+        marks_directories,
         confirm,
     );
     if matches!(handled, Handled::Event(PathPickerAction::Navigated { .. })) {
@@ -424,12 +431,17 @@ pub(crate) fn handle_picker_event(
 /// Toggle `paths`' highlighted row in or out of [`PathPickerState::marked`],
 /// reporting the full new set. `..` is never markable — it is a navigation
 /// shortcut, not a selectable entry — and an empty row list has nothing to
-/// toggle.
-fn toggle_highlighted_mark(paths: &PathPickerState) -> Handled<PathPickerAction> {
+/// toggle. A directory row is markable only when `marks_directories` is
+/// true ([`PickerKind::marks_directories`]); a file dialog in Open mode
+/// must never resolve a mark to a directory.
+fn toggle_highlighted_mark(
+    paths: &PathPickerState,
+    marks_directories: bool,
+) -> Handled<PathPickerAction> {
     let Some(entry) = paths.highlighted() else {
         return Handled::Consumed;
     };
-    if entry.as_os_str() == ".." {
+    if entry.as_os_str() == ".." || (!marks_directories && paths.is_dir_entry(entry)) {
         return Handled::Consumed;
     }
     let mut marked = paths.marked.clone();
@@ -452,6 +464,7 @@ fn resolve_picker_event(
     cx: &mut EventCx,
     vim_keys: bool,
     multi_select: bool,
+    marks_directories: bool,
     confirm: impl Fn() -> Handled<PathPickerAction>,
 ) -> Handled<PathPickerAction> {
     if let RoutedEvent::Key(key) = event {
@@ -463,7 +476,7 @@ fn resolve_picker_event(
             };
         }
         if multi_select && !modified && key.key == Key::Named(NamedKey::Tab) {
-            return toggle_highlighted_mark(paths);
+            return toggle_highlighted_mark(paths, marks_directories);
         }
     }
     route_palette_host(
@@ -624,6 +637,17 @@ pub trait PickerKind: std::fmt::Debug + Clone + PartialEq + Eq + 'static {
 
     /// What Enter means for `picker` right now.
     fn confirm(picker: &PathPicker<Self>) -> Handled<PathPickerAction>;
+
+    /// Whether a directory row can be toggled into
+    /// [`PathPickerState::marked`] (see [`PathPicker::with_multi_select`]).
+    /// `false` by default, since a file dialog's marks must resolve to
+    /// files it can open —
+    /// [`crate::tui::services::TuiPlatformServices::show_file_open_dialog_multi`]
+    /// would otherwise try to open a directory as a file. A picker whose
+    /// marks *are* directories (a folder picker) overrides this to `true`.
+    fn marks_directories(&self) -> bool {
+        false
+    }
 }
 
 /// A filesystem picker, painted as a [`Palette`].
@@ -682,14 +706,19 @@ impl<K: PickerKind> PathPicker<K> {
     /// Turn on multi-select: an unmodified `Tab` marks/unmarks the
     /// highlighted row (reported as [`PathPickerAction::MarksChanged`])
     /// instead of doing nothing, and [`Self::palette`] paints a
-    /// `[x]`/`[ ]` checkbox before every row's name. `Enter` keeps
-    /// confirming the single highlighted row exactly as it always has —
-    /// a host that wants "confirm every mark" reads [`Self::marked_paths`]
-    /// once [`PathPickerAction::Confirmed`] lands (this is how
-    /// `TuiPlatformServices::show_file_open_dialog_multi` resolves its own
-    /// nested loop). Off by default, so every existing single-select
-    /// picker keeps `Tab` free for whatever the host already does with
-    /// it. Returns `self` for builder-style chaining.
+    /// `[x]`/`[ ]` checkbox before every markable row's name. Whether a
+    /// *directory* row is markable is [`K`]'s own call
+    /// ([`PickerKind::marks_directories`]) — a file dialog's marks must
+    /// resolve to files it can open, so `Tab` on a directory row there is a
+    /// no-op, while a folder picker's marks are exactly its directory
+    /// rows. `Enter` keeps confirming the single highlighted row exactly
+    /// as it always has — a host that wants "confirm every mark" reads
+    /// [`Self::marked_paths`] once [`PathPickerAction::Confirmed`] lands
+    /// (this is how `TuiPlatformServices::show_file_open_dialog_multi`
+    /// resolves its own nested loop, dropping the highlighted row entirely
+    /// once a mark exists). Off by default, so every existing
+    /// single-select picker keeps `Tab` free for whatever the host already
+    /// does with it. Returns `self` for builder-style chaining.
     pub fn with_multi_select(mut self, enabled: bool) -> Self {
         self.multi_select = enabled;
         self
@@ -742,7 +771,7 @@ impl<K: PickerKind> PathPicker<K> {
 
     /// Whether row `rel` is a directory (`..` and `.` always are).
     pub fn is_dir_entry(&self, rel: &Path) -> bool {
-        rel.as_os_str() == ".." || rel.as_os_str() == "." || self.paths.root.join(rel).is_dir()
+        self.paths.is_dir_entry(rel)
     }
 
     /// The absolute path a row resolves to: `..` is the root's parent,
@@ -881,7 +910,10 @@ impl<K: PickerKind> PathPicker<K> {
                     file_icon.clone()
                 };
                 let name = entry.to_string_lossy();
-                let text = if self.multi_select {
+                let markable = self.multi_select
+                    && entry.as_os_str() != ".."
+                    && (self.kind.marks_directories() || !self.is_dir_entry(entry));
+                let text = if markable {
                     let mark = if self.paths.is_marked(entry) {
                         "[x] "
                     } else {
@@ -1020,6 +1052,7 @@ impl<K: PickerKind> Interactive for PathPicker<K> {
             cx,
             self.kind.vim_keys(),
             self.multi_select,
+            self.kind.marks_directories(),
             || self.confirm(),
         )
     }

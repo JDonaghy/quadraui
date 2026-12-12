@@ -3071,9 +3071,11 @@ pub trait PlatformServices {
     /// grow real multi-select support to keep compiling. TUI overrides
     /// this with a genuine multi-select nested draw-and-read loop over
     /// [`crate::compose::FilePicker`] (`Tab` marks/unmarks the
-    /// highlighted row — see [`crate::compose::PathPicker::confirmed_paths`]); GTK, macOS and
-    /// Win keep this default until they grow a native multi-select
-    /// chooser of their own.
+    /// highlighted row — see [`crate::compose::PathPicker::confirmed_paths`];
+    /// with at least one row marked, Enter resolves to exactly the marks,
+    /// dropping an unmarked highlighted row); GTK, macOS and Win keep this
+    /// default until they grow a native multi-select chooser of their
+    /// own.
     fn show_file_open_dialog_multi(&self, opts: FileDialogOptions) -> Option<Vec<PathBuf>> {
         self.show_file_open_dialog(opts).map(|path| vec![path])
     }
