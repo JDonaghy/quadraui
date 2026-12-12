@@ -717,7 +717,16 @@ jobs:
     name: Wire types (generated .pyi / .d.ts) type-check
     runs-on: ubuntu-latest
     needs: [bump-shape, wire-types-staleness]
-    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    # `!cancelled()` alone is not `success()` on `wire-types-staleness` --
+    # it is also true when a needed job FAILED (see `repo-lint`'s
+    # `!cancelled()` comment above), which is exactly the case this job
+    # must not run in: the whole point of depending on
+    # `wire-types-staleness` is to never spend this job's slow
+    # mypy/pyright/tsc installs type-checking files that job has already
+    # found stale. `success()` alone is not an option: `bump-shape` is
+    # skipped on a plain push, which would make a plain `success()` also
+    # skip this job every time.
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' && needs.wire-types-staleness.result == 'success' }}
     # #1292: two small `mypy --strict`/`tsc --strict` fixture runs; a
     # healthy run is well under 15 minutes including dependency installs.
     timeout-minutes: 20
