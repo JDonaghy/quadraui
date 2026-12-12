@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use super::node::{Metrics, Placed};
+use super::node::{LeafCx, Metrics, Placed};
 use super::view::{is_ctrl_c, Command, View};
 use crate::backend::Backend;
 use crate::event::{Rect, UiEvent};
@@ -193,12 +193,24 @@ impl<V: View> AppLogic for Run<V> {
         if frame.form_fields.len() != forms_before || reaction == Reaction::Redraw {
             frame.stale = true;
         }
+        let (char_width, line_height) = frame
+            .metrics
+            .map_or((1.0, 1.0), |m| (m.char_width, m.line_height));
         let message = frame
             .placed
             .iter()
             .find_map(|leaf| {
                 let id = *leaf.widget.id()?;
-                leaf.handlers.iter().find_map(|handler| handler(id, &event))
+                let cx = LeafCx {
+                    id,
+                    focused: focused == Some(id),
+                    rect: leaf.rect,
+                    char_width,
+                    line_height,
+                };
+                leaf.handlers
+                    .iter()
+                    .find_map(|handler| handler(&cx, &event))
             })
             .or_else(|| self.view.on_event(&event));
         let Some(message) = message else {

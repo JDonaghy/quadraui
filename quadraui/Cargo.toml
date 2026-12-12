@@ -613,6 +613,15 @@ image = { version = "0.25", default-features = false, features = [
 # what this crate already requires everywhere.
 regex = "1"
 
+# The editor document model `app::editor` renders through the `Editor`
+# widget primitive: `quadraui-editor` owns the documents, views, undo and
+# the vim/VS Code keymaps, `quadraui-text` the positions and selections a
+# view holds. Unconditional, like `regex`: the app layer is backend-neutral
+# core. Neither crate depends back on this one (`quadraui-text`'s own
+# `quadraui` interop feature stays off), so there is no package cycle.
+quadraui-editor = { version = "0.1.0", path = "../quadraui-editor" }
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+
 [build-dependencies]
 # `build.rs`'s `pangoft2` probe (`gtk` feature only): the hand-declared
 # `pango_fc_font_map_config_changed` symbol
@@ -1003,21 +1012,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # `[dev-dependencies]` tables and unifies with whatever this crate's own
 # build already activated, since it's the same path-dependency package.
 quadraui-mcp = { path = "../quadraui-mcp" }
-# `tests/widget_contract_editor_decorations.rs` screen-tests that file's
-# own local `render` adapter (`Decorations` -> `EditorLine` fields)
-# against the real `Editor`/`EditorLine` widget this crate owns, through
-# `tui::testing::TuiDriver` — this crate's own `tui` feature, activated
-# by that test run (`cargo test -p quadraui --features tui`), not
-# anything this entry needs to ask for. `quadraui-editor` carries no
-# dependency back on this crate (a regular one would be a package-graph
-# cycle); a dev-dependency has no such restriction since it builds only
-# this crate's own tests, never the library `quadraui-editor` links
-# against.
-quadraui-editor = { path = "../quadraui-editor" }
-# Same test: builds `quadraui_text::{Pos, Range}` decoration ranges
-# directly, rather than going through `quadraui-editor`'s own re-export
-# (it has none for `Range`/`Pos` — they're `quadraui_text`'s).
-quadraui-text = { path = "../quadraui-text" }
 # criterion benches (issue #1118): 100k-row DataTable/Tree + 4k-line
 # Editor `frame_build`/`layout`/`paint` stages, one bench binary per
 # workload under `benches/`. `default-features = false` +
@@ -1627,6 +1621,11 @@ required-features = ["gtk"]
 [[example]]
 name = "tui_pipeline"
 path = "examples/tui_pipeline.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "tui_editor_widget"
+path = "examples/tui_editor_widget.rs"
 required-features = ["tui"]
 
 [[example]]

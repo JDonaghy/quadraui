@@ -10,18 +10,7 @@ description = "Backend-agnostic TextBuffer / Edit / Pos / Range / Selections / K
 # to depend on it, and the publish/versioning policy across that whole group
 # is decided once, together, rather than ad-hoc per crate. `publish = false`
 # keeps it out of `scripts/release.py`/`release.yml`'s crate publish step
-# until that policy exists, and means the optional `quadraui` dependency
-# below carries no `version` requirement.
+# until that policy exists.
 publish = false
 
-[features]
-# Off by default: a consumer that only wants the buffer/selection model
-# (e.g. a headless engine with its own key type) must not be forced to pull
-# in quadraui just to get `Key`/`NamedKey`/`Modifiers`. Enabling this feature
-# adds `From`/`TryFrom` conversions between this crate's own `Key` and
-# `quadraui::Key`, so a quadraui-hosted editor can convert at its input
-# boundary instead of carrying two unrelated key types.
-quadraui = ["dep:quadraui"]
-
 [dependencies]
-quadraui = { path = "../quadraui", default-features = false, optional = true }

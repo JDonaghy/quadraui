@@ -1,0 +1,137 @@
+//! A text editor app on the app layer: one [`EditorWidget`] above a
+//! status line.
+//!
+//! The editor starts with vim keys; F2 switches between vim and VS Code
+//! keys over the same text and cursor. Click the editor (or Tab to it) to
+//! give it keyboard focus. Undo is `u` in vim's Normal mode and Ctrl-Z in
+//! VS Code. Ctrl-Q quits. Rust keywords are highlighted through the
+//! widget's highlighter hook.
+
+use quadraui::app::{EditorInput, EditorWidget};
+use quadraui::prelude::*;
+use quadraui::{EditorStyle, EditorStyledSpan, NamedKey};
+
+/// The id the editor is addressed by.
+pub const EDITOR_ID: &str = "editor";
+
+/// The text the editor opens with.
+pub const SAMPLE: &str =
+    "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}\n";
+
+const KEYWORDS: &[&str] = &["fn", "let", "mut", "pub", "struct", "impl", "use", "return"];
+
+pub struct EditorDemo {
+    pub editor: EditorWidget,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Editor(EditorInput),
+}
+
+impl Default for EditorDemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorDemo {
+    pub fn new() -> Self {
+        Self {
+            editor: EditorWidget::vim(EDITOR_ID, SAMPLE).with_highlighter(highlight_keywords),
+        }
+    }
+
+    /// The status line: keymap, mode, cursor position and key hints.
+    pub fn status(&self) -> String {
+        let mode = match self.editor.mode_label() {
+            "" => "Normal",
+            mode => mode,
+        };
+        let pos = self
+            .editor
+            .selections()
+            .map(|s| s.primary().head)
+            .unwrap_or_default();
+        let mode = if self.editor.keymap_name() == "vim" {
+            format!(" -- {mode} --")
+        } else {
+            String::new()
+        };
+        format!(
+            " [{}]{mode}  Ln {}, Col {}   F2 keymap  Ctrl-Q quit",
+            self.editor.keymap_name(),
+            pos.line + 1,
+            pos.col + 1,
+        )
+    }
+
+    fn toggle_keymap(&mut self) {
+        if self.editor.keymap_name() == "vim" {
+            self.editor
+                .set_keymap(Box::new(quadraui::app::quadraui_editor::VsCodeKeymap::new(
+                    Default::default(),
+                )));
+        } else {
+            self.editor
+                .set_keymap(Box::new(quadraui::app::quadraui_editor::VimKeymap::new(
+                    Default::default(),
+                )));
+        }
+    }
+}
+
+impl View for EditorDemo {
+    type Msg = Msg;
+
+    fn view(&self) -> Node<Msg> {
+        column([
+            self.editor.node(Msg::Editor),
+            text(self.status()).id("status"),
+        ])
+    }
+
+    fn update(&mut self, msg: Msg) -> Command {
+        let Msg::Editor(input) = msg;
+        match input.as_key() {
+            Some((Key::Char('q' | 'Q'), mods)) if mods.ctrl => return Command::Exit,
+            Some((Key::Named(NamedKey::F(2)), _)) => {
+                self.toggle_keymap();
+                return Command::None;
+            }
+            _ => {}
+        }
+        self.editor.update(input);
+        Command::None
+    }
+}
+
+/// Colours every Rust keyword in `line`.
+fn highlight_keywords(_line: usize, text: &str) -> Vec<EditorStyledSpan> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        let word = c.is_alphanumeric() || c == '_';
+        match (word, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                if KEYWORDS.contains(&&text[s..i]) {
+                    spans.push(EditorStyledSpan {
+                        start_byte: s,
+                        end_byte: i,
+                        style: EditorStyle {
+                            fg: Color::rgb(198, 120, 221),
+                            bg: None,
+                            bold: true,
+                            italic: false,
+                            font_scale: 1.0,
+                        },
+                    });
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    spans
+}
