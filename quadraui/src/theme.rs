@@ -716,6 +716,29 @@ impl Theme {
         self.success_fg()
     }
 
+    /// Label colour for a [`crate::ButtonVariant::Primary`] button —
+    /// near-black or near-white, whichever reads clearly against
+    /// [`Self::accent_bg`]'s own [`Color::luminance`].
+    ///
+    /// **Not** [`Self::foreground`]: that's a fixed colour tuned for
+    /// [`Self::background`], the window-level backdrop every other button
+    /// variant rests on (`Secondary`/`Icon`'s `surface_bg`, `Danger`'s
+    /// `button_danger_bg`'s and `Warning`'s `button_warning_bg`'s own
+    /// already-themed intent colour reads fine against `foreground` on
+    /// both built-in palettes). `Primary` is the one variant whose fill is
+    /// a free-standing accent colour a palette can set to anything —
+    /// including something bright enough (a gold, a lime) that
+    /// `foreground`'s light text disappears into it. Deriving straight
+    /// from `accent_bg` instead of adding a field means a palette that
+    /// already themes its accent gets a legible `Primary` label for free.
+    pub fn button_primary_fg(&self) -> Color {
+        if self.accent_bg.luminance() > 140.0 {
+            Color::rgb(20, 20, 20)
+        } else {
+            Color::rgb(245, 245, 245)
+        }
+    }
+
     /// Background tint for a hovered [`crate::ListView`] row, blended
     /// from `base` (the row's own resting background — `selected_bg`,
     /// `header_bg`, or the list's base fill) toward [`Self::foreground`]
