@@ -3266,6 +3266,36 @@ pub trait PlatformServices {
         Err(BackendError::Unsupported)
     }
 
+    /// Hand the real terminal to a child process (`argv[0]` with
+    /// `argv[1..]` as its arguments) and block until it exits — the
+    /// `$EDITOR`/`$PAGER`/subshell shape a file manager or REPL needs:
+    /// suspend whatever this session negotiated with the terminal, let
+    /// the child own stdin/stdout/stderr directly, then put the session's
+    /// own negotiation back and force a full repaint, since the child was
+    /// free to scribble over the whole screen.
+    ///
+    /// `argv` empty is a caller error, reported as
+    /// [`BackendError::PlatformFailure`] rather than silently no-opping.
+    /// A nonzero exit status from the child is not itself a failure —
+    /// `vim`'s `:cq`, a `$PAGER` closed with `q`, and plenty of ordinary
+    /// shell commands exit nonzero on paths this call has no opinion
+    /// about — only a failure to leave/restore the terminal or to spawn
+    /// the child at all reports [`BackendError::PlatformFailure`].
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. **TUI** is the one
+    /// override in this crate (`tui::services::TuiPlatformServices`):
+    /// leaving raw mode and the alternate screen is only meaningful where
+    /// those were negotiated in the first place. GTK, macOS and Win-GUI
+    /// keep the default — a GUI app has no controlling terminal session
+    /// of its own to hand over, the same "physically absent" gap
+    /// [`Self::beep`]'s doc below draws for a notification channel no
+    /// desktop surface has either.
+    fn run_in_terminal(&self, argv: &[String]) -> ServiceResult<()> {
+        let _ = argv;
+        Err(BackendError::Unsupported)
+    }
+
     /// Ring the terminal bell / play the system alert sound — Electron's
     /// `shell.beep`.
     ///
