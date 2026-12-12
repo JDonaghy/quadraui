@@ -618,7 +618,8 @@ pub fn resolve_layout_tabs_active(engine: &InteractionEngine, tabs: &mut LayoutT
 /// is actually painted into. `SidebarPanel`/`SplitTree` hold no state of
 /// their own here, so their content recurses with `area` passed straight
 /// through. A `SplitTree`'s own divider ratios are a different matter —
-/// see [`apply_split_divider_drag`]'s own doc.
+/// see [`apply_split_divider_drag`]'s own doc. A `TitleBarContent`
+/// recurses into [`crate::layout::carve_titlebar_leading_edge`]'s rect.
 ///
 /// Call once per frame, immediately before [`crate::render::paint_layout`]
 /// — `node` is mutated in place, so the exact same tree handed to
@@ -788,6 +789,11 @@ pub fn resolve_layout_node(
         LayoutNode::Styled(styled) => {
             resolve_layout_node(engine, backend, area, &mut styled.node);
         }
+        LayoutNode::TitleBarContent(inner) => {
+            let inset = backend.titlebar_control_inset();
+            let carved = crate::layout::carve_titlebar_leading_edge(area, inset);
+            resolve_layout_node(engine, backend, carved, inner);
+        }
     }
 }
 
@@ -864,6 +870,7 @@ fn collect_state_owner_ids(
             collect_state_owner_ids(&scroll_node.content, owners, widgets);
         }
         LayoutNode::Styled(styled) => collect_state_owner_ids(&styled.node, owners, widgets),
+        LayoutNode::TitleBarContent(inner) => collect_state_owner_ids(inner, owners, widgets),
     }
 }
 

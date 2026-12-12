@@ -223,7 +223,8 @@ fn paint_widget_leaf(backend: &mut dyn Backend, area: Rect, widget: &dyn DynWidg
 /// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and recurses into each with the
 /// matching row-major child; it paints no chrome of its own, so it records
 /// no hit. Per-child flex weights on `Row`/`Column` are a follow-up; every
-/// `Row`/`Column` child gets the same share for now.
+/// `Row`/`Column` child gets the same share for now. A `TitleBarContent`
+/// paints its subtree clear of [`Backend::titlebar_control_inset`].
 pub fn paint_layout(
     backend: &mut dyn Backend,
     area: Rect,
@@ -353,6 +354,11 @@ pub fn paint_layout(
         }
         LayoutNode::Styled(styled) => {
             paint_styled(backend, area, styled, hits);
+        }
+        LayoutNode::TitleBarContent(inner) => {
+            let inset = backend.titlebar_control_inset();
+            let carved = crate::layout::carve_titlebar_leading_edge(area, inset);
+            paint_layout(backend, carved, inner, hits);
         }
     }
 }
@@ -1114,6 +1120,16 @@ fn natural_size(
         pop_styled_override(backend, push);
         return size;
     }
+    // A `TitleBarContent` wrapper measures what it wraps, widened by the
+    // inset's full leading extent: the paint arm carves at most that much
+    // off the leaf's leading edge, so a content-sized leaf still keeps its
+    // own natural width after the carve.
+    if let LayoutNode::TitleBarContent(inner) = node {
+        let mut size = natural_size(backend, inner, line_height, avail);
+        let extent = crate::layout::titlebar_leading_extent(backend.titlebar_control_inset());
+        size.width = size.width.map(|width| width + extent);
+        return size;
+    }
     let (container, horizontal) = match node {
         LayoutNode::Leaf(_) => (None, false),
         LayoutNode::Row(container) => (Some(container), true),
@@ -1264,6 +1280,7 @@ pub fn collect_leaf_tooltips(node: &LayoutNode, out: &mut HashMap<WidgetId, Stri
         }
         LayoutNode::Scroll(scroll_node) => collect_leaf_tooltips(&scroll_node.content, out),
         LayoutNode::Styled(styled) => collect_leaf_tooltips(&styled.node, out),
+        LayoutNode::TitleBarContent(inner) => collect_leaf_tooltips(inner, out),
     }
 }
 
@@ -2161,6 +2178,31 @@ mod tests {
             let rects = layout_container_rects(&mut tui(), area, &c, true);
             assert_eq!(rects[0].width, 8.0);
             assert_eq!(rects[1].width, width - 8.0);
+        }
+    }
+
+    /// A `title_bar` leaf measures what it wraps: a content-sized
+    /// `TitleBarContent(Leaf)` in a row gets the same natural width as the
+    /// bare leaf (TUI's `titlebar_control_inset` is empty, so the carve
+    /// adds nothing), under both a stretched and a centred cross axis.
+    #[test]
+    fn content_sized_title_bar_leaf_uses_its_wrapped_leaf_s_natural_extent() {
+        for align in [Align::Stretch, Align::Center] {
+            let area = Rect::new(0.0, 0.0, 40.0, 10.0);
+            let mut title = leaf_child("abcd", SectionSize::Content, None, None);
+            title.node = LayoutNode::TitleBarContent(Box::new(title.node));
+            let c = row(
+                vec![
+                    title,
+                    leaf_child("rest", SectionSize::EqualShare, None, None),
+                ],
+                Justify::Start,
+                align,
+            );
+            let rects = layout_container_rects(&mut tui(), area, &c, true);
+            assert_eq!(rects[0].width, 8.0, "align {align:?}");
+            assert_eq!(rects[1].width, 32.0, "align {align:?}");
+            assert!(rects[0].height > 0.0, "align {align:?}");
         }
     }
 

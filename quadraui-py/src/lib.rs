@@ -1948,6 +1948,9 @@ fn apply_pending_script_widgets_node(
         LayoutNode::Styled(styled_node) => {
             apply_pending_script_widgets_node(&mut styled_node.node, pending, pending_error);
         }
+        LayoutNode::TitleBarContent(inner) => {
+            apply_pending_script_widgets_node(inner, pending, pending_error);
+        }
     }
 }
 

@@ -28,7 +28,7 @@ use super::style::{style_classes_from_value, style_override_from_value, StyleCon
 use super::value::{
     check_node_sibling_keys, check_unknown_keys, drag_role_from_leaf_value, must_be_dict, obj_get,
     opt_bool, opt_f32, opt_usize, required_dict, required_f32, required_list, required_str,
-    DecodeDiagnostics, DRAG_ROLE_KEYS,
+    title_bar_from_leaf_value, DecodeDiagnostics, DRAG_ROLE_KEYS,
 };
 
 /// `"horizontal"`/`"vertical"` → [`SplitDirection`], shared by a top-level
@@ -279,11 +279,11 @@ fn layout_node_from_value_inner(
             &expected,
         ));
     }
-    Ok(LayoutNode::Leaf(layout_leaf_from_value(
-        what,
-        value,
-        diagnostics,
-    )?))
+    let leaf = LayoutNode::Leaf(layout_leaf_from_value(what, value, diagnostics)?);
+    if title_bar_from_leaf_value(what, value)? {
+        return Ok(LayoutNode::TitleBarContent(Box::new(leaf)));
+    }
+    Ok(leaf)
 }
 
 /// Rejects a `"padding"`/`"margin"`/`"gap"` spacing key found alongside a
@@ -1550,6 +1550,11 @@ pub mod schema {
         pub drop_target: Option<bool>,
         #[serde(default)]
         pub a11y: Option<LeafA11y>,
+        /// Designates this leaf as title-bar content (see
+        /// `crate::layout::LayoutNode::TitleBarContent`) rather than an
+        /// ordinary in-window node.
+        #[serde(default)]
+        pub title_bar: Option<bool>,
         #[serde(flatten)]
         pub common: NodeCommon,
     }
