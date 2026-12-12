@@ -3052,7 +3052,11 @@ export interface _PathPickerActionConfirmed {
   path: string; // The resolved, absolute path.
 }
 
-export type _PathPickerActionDict = { Confirmed: _PathPickerActionConfirmed; } | { QueryChanged: _PathPickerActionQueryChanged; } | { SelectionChanged: _PathPickerActionSelectionChanged; } | { Navigated: _PathPickerActionNavigated; };
+export type _PathPickerActionDict = { Confirmed: _PathPickerActionConfirmed; } | { QueryChanged: _PathPickerActionQueryChanged; } | { SelectionChanged: _PathPickerActionSelectionChanged; } | { Navigated: _PathPickerActionNavigated; } | { MarksChanged: _PathPickerActionMarksChanged; };
+
+export interface _PathPickerActionMarksChanged {
+  marked: string[]; // The new marked set, by path identity relative to `root` (not list index, so a fuzzy-filter reorder never strands a mark on the wrong row).
+}
 
 export interface _PathPickerActionNavigated {
   root: string; // The new browsing root.

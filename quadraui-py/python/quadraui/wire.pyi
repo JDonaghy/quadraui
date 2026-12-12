@@ -3076,6 +3076,10 @@ class _PathPickerActionDict(TypedDict):
     QueryChanged: NotRequired[_PathPickerActionQueryChanged]  # The query text changed: the host sets `PathPickerState::query` and refilters.
     SelectionChanged: NotRequired[_PathPickerActionSelectionChanged]  # The highlight moved to row `idx` of `PathPickerState::filtered`.
     Navigated: NotRequired[_PathPickerActionNavigated]  # The picker asked to browse `root` instead — the parent directory, or a directory row the user confirmed.
+    MarksChanged: NotRequired[_PathPickerActionMarksChanged]  # The multi-select marked set changed — the host replaces `PathPickerState::marked` wholesale with `marked`, the same way `Self::QueryChanged` replaces the query.
+
+class _PathPickerActionMarksChanged(TypedDict):
+    marked: List[str]  # The new marked set, by path identity relative to `root` (not list index, so a fuzzy-filter reorder never strands a mark on the wrong row).
 
 class _PathPickerActionNavigated(TypedDict):
     root: str  # The new browsing root.
