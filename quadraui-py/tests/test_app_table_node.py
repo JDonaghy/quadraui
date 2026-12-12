@@ -166,18 +166,20 @@ def test_right_click_fires_on_context_menu():
 
 def test_column_resized_fires_on_column_resized():
     seen = []
-    ui = _ui(on_column_resized=lambda col, width: seen.append((col, width)))
-    ui.dispatch({"DataTable": ("t", {"ColumnResized": {"col": 0, "width": 14.0}})})
-    assert seen == [(0, 14.0)]
+    ui = _ui(on_column_resized=lambda col, overrides: seen.append((col, overrides)))
+    ui.dispatch({"DataTable": ("t", {"ColumnResized": {"col": 0, "overrides": [14.0, 10.0]}})})
+    assert seen == [(0, [14.0, 10.0])]
 
 
 def test_dragging_a_divider_reaches_on_column_resized():
     seen = []
-    ui = _ui(on_column_resized=lambda col, width: seen.append((col, width)))
+    ui = _ui(on_column_resized=lambda col, overrides: seen.append((col, overrides)))
     # Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
     ui.dispatch({"MouseDown": {"button": "Left", "position": {"x": 10.0, "y": 0.0}, "modifiers": {}}})
     ui.dispatch({"MouseMoved": {"position": {"x": 14.0, "y": 0.0}, "buttons": {"left": True, "right": False, "middle": False}}})
-    assert seen == [(0, 14.0)]
+    # Reciprocal resize: column 0 (14) and column 1, the only other
+    # column, trade space -- `10 + 14 - 14 == 10`.
+    assert seen == [(0, [14.0, 10.0])]
 
 
 def test_window_requests_rows_through_on_rows_requested():

@@ -281,9 +281,11 @@ def test_right_click_fires_on_context_menu():
 def test_column_resized_fires_on_column_resized():
     seen = []
     nodes = [_node("a", "alpha")]
-    ui = _ui(nodes, on_column_resized=lambda col, width: seen.append((col, width)))
-    ui.dispatch({"TreeTableController": ("tt", {"ColumnResized": {"col": 0, "width": 14.0}})})
-    assert seen == [(0, 14.0)]
+    ui = _ui(nodes, on_column_resized=lambda col, overrides: seen.append((col, overrides)))
+    ui.dispatch(
+        {"TreeTableController": ("tt", {"ColumnResized": {"col": 0, "overrides": [14.0]}})}
+    )
+    assert seen == [(0, [14.0])]
 
 
 def test_ctrl_click_after_arrow_keys_grows_the_selection_and_fires_on_selection():

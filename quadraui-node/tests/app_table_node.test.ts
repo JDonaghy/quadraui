@@ -162,12 +162,14 @@ test("a right-click fires onContextMenu", () => {
 });
 
 test("dragging a divider fires onColumnResized", () => {
-  const seen: Array<[number, number]> = [];
-  const h = ui({ onColumnResized: (col: number, width: number) => seen.push([col, width]) });
+  const seen: Array<[number, (number | null)[]]> = [];
+  const h = ui({ onColumnResized: (col: number, overrides: (number | null)[]) => seen.push([col, overrides]) });
   // Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
   h.dispatch({ MouseDown: { button: "Left", position: { x: 10, y: 0 }, modifiers: {} } });
   h.dispatch({ MouseMoved: { position: { x: 14, y: 0 }, buttons: { left: true, right: false, middle: false } } });
-  assert.deepEqual(seen, [[0, 14]]);
+  // Reciprocal resize: column 0 (14) and column 1, the only other
+  // column, trade space -- `10 + 14 - 14 == 10`.
+  assert.deepEqual(seen, [[0, [14, 10]]]);
 });
 
 test("a windowed table asks for rows through onRowsRequested", () => {

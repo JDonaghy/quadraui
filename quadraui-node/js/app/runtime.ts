@@ -412,7 +412,7 @@ const CONTAINER_EVENT_MAP: Record<
     RowActivated: ["on_activate", (p) => [p.idx]],
     RowSelected: ["on_select", (p) => [p.idx]],
     HeaderClicked: ["on_header_click", (p) => [p.col]],
-    ColumnResized: ["on_column_resized", (p) => [p.col, p.width]],
+    ColumnResized: ["on_column_resized", (p) => [p.col, p.overrides]],
     SelectionSet: ["on_selection", (p) => [p.indices]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
     RowClicked: ["on_click", (p) => [p.idx, p.button]],
@@ -433,7 +433,7 @@ const CONTAINER_EVENT_MAP: Record<
     SortChanged: ["on_header_click", (p) => [p.col]],
     SelectionSet: ["on_selection", (p) => [p.ids]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.id, p.position]],
-    ColumnResized: ["on_column_resized", (p) => [p.col, p.width]],
+    ColumnResized: ["on_column_resized", (p) => [p.col, p.overrides]],
   },
   IconGrid: {
     SelectionChanged: ["on_select", (p) => [p.idx]],

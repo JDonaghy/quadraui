@@ -562,7 +562,7 @@ export interface TableOptions extends LayoutOptions {
   striped?: boolean;
   /** Reserve a 1-cell/pixel frame margin around the table. */
   bordered?: boolean;
-  /** Per-column width overrides, usually `onColumnResized`'s widths. */
+  /** Per-column width overrides, usually `onColumnResized`'s `overrides`. */
   columnOverrides?: (number | null)[];
   /** A pinned summary row laid out against the body's columns. */
   footer?: DataRowDescriptor;
@@ -575,7 +575,7 @@ export interface TableOptions extends LayoutOptions {
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
   onSort?: (col: number, ascending: boolean) => void;
-  onColumnResized?: (col: number, width: number) => void;
+  onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
   onSelection?: (indices: number[]) => void;
   onContextMenu?: (idx: number, position: Point) => void;
@@ -610,10 +610,12 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * `onSort(col, ascending)` also fires on a header click, with the direction
  * that click asks for: descending when `col` is already sorted ascending,
  * ascending otherwise -- re-sort the rows and pass the new `sort` back.
- * `onColumnResized(col, width)` fires on a divider drag (`ColumnResized`);
- * pass the widths back as `columnOverrides`. With `window` set, the table
- * asks for more rows through `onRowsRequested(start, count)`
- * (`RowsRequested`).
+ * `onColumnResized(col, overrides)` fires on a divider drag
+ * (`ColumnResized`); `overrides` is the complete `columnOverrides`-shaped
+ * result (the dragged column and the one it traded space with), so pass
+ * it straight back as `columnOverrides` rather than just `overrides[col]`.
+ * With `window` set, the table asks for more rows through
+ * `onRowsRequested(start, count)` (`RowsRequested`).
  *
  * With `selectionMode: "Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
  * Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
@@ -733,7 +735,7 @@ export interface TreeTableOptions extends LayoutOptions {
   onHeaderClick?: (col: number) => void;
   onSelection?: (ids: string[]) => void;
   onContextMenu?: (id: string, position: Point) => void;
-  onColumnResized?: (col: number, width: number) => void;
+  onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
 }
 
@@ -764,9 +766,11 @@ export interface TreeTableOptions extends LayoutOptions {
  * Ctrl+Space/Insert grow a multi-selection and fire `onSelection(ids)`
  * (`SelectionSet`); pass the set back as `selectedIds` to paint it.
  * `onContextMenu(id, position)` fires on a right-click
- * (`ContextMenuRequested`); `onColumnResized(col, width)` fires on a
- * divider drag (`ColumnResized`) -- pass the reported widths back as that
- * column's `ColumnDescriptor.width`.
+ * (`ContextMenuRequested`); `onColumnResized(col, overrides)` fires on a
+ * divider drag (`ColumnResized`) -- `overrides` is the complete
+ * resized-column-shaped list (the dragged column and the one it traded
+ * space with, by position), so set every non-null entry's column's
+ * `ColumnDescriptor.width` from it rather than just `overrides[col]`.
  *
  * `window` (an `ItemsWindow`, `{ start, total }`) says `nodes` is the
  * loaded slice `start..` of `total` real top-level nodes; the widget asks

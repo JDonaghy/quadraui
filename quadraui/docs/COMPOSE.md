@@ -1035,7 +1035,7 @@ controller's. Events: `RowSelected { id }`, `RowActivated { id }`,
 `ToggleExpand { id, expand }`, `ChildrenRequested { id }` (answer by
 sending the node's `children` in the next frame), `SortChanged { col,
 ascending }`, `SelectionSet { ids }`, `ContextMenuRequested { id,
-position }`, `ColumnResized { col, width }`.
+position }`, `ColumnResized { col, overrides }`.
 
 ```rust,ignore
 let files = TreeTableModel {
@@ -1062,7 +1062,7 @@ if let UiEvent::TreeTableModel(_, TreeTableModelEvent::ChildrenRequested { id })
 → `TreeTableControllerEvent` (`RowSelected { id }`, `RowActivated { id }`,
 `ToggleExpand { id, expand }`, `ChildrenRequested { id }`,
 `SortChanged { col, ascending }`, `SelectionSet { ids }`,
-`ContextMenuRequested { id, position }`, `ColumnResized { col, width }`,
+`ContextMenuRequested { id, position }`, `ColumnResized { col, overrides }`,
 `Consumed`, `Ignored`).
 
 **Smallest wiring:**

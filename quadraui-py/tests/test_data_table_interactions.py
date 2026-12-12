@@ -91,7 +91,9 @@ def test_dragging_a_header_divider_emits_column_resized():
         for event in received
         if "DataTable" in event and "ColumnResized" in event["DataTable"][1]
     ]
-    assert resized == [{"col": 0, "width": 13.0}], received
+    # Reciprocal resize: column 0 (13) and column 1, the last column,
+    # trade space -- `8 + 8 - 13 == 3`, floored at the 4.0-unit minimum.
+    assert resized == [{"col": 0, "overrides": [13.0, 4.0]}], received
 
 
 def test_single_click_on_a_row_emits_row_selected_not_row_activated():

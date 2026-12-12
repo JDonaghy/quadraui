@@ -450,9 +450,17 @@ pub enum DataTableEvent {
     /// User scrolled the table.
     Scroll { delta: i32, modifiers: Modifiers },
     /// User dragged a column divider to resize. `col` is the column to
-    /// the left of the divider. `width` is the new width in surface
-    /// units. App should update `column_overrides[col]`.
-    ColumnResized { col: usize, width: f32 },
+    /// the left of the dragged divider; `overrides` is the complete
+    /// `column_overrides`-shaped result of
+    /// [`DataTableLayout::drag_divider`] for this drag — `col` and the
+    /// table's rightmost column have traded space (reciprocal resize),
+    /// and every other column is pinned to its currently-resolved width
+    /// so it doesn't reshuffle. App should replace `column_overrides`
+    /// with `overrides` wholesale, not just `overrides[col]`.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd
     /// click toggled a row, Shift click/extend selected a range, or a
     /// keyboard extension grew the set. `indices` is the complete,
@@ -3181,6 +3189,11 @@ pub struct ColumnResizeDrag {
     pub col: usize,
     /// The table-local layout at the press.
     pub base: DataTableLayout,
+    /// The table's `column_overrides` in effect at the press — the
+    /// baseline [`DataTableLayout::drag_divider`] layers every move's
+    /// result on top of, so a column an earlier drag already pinned
+    /// stays pinned rather than snapping back to its declared strategy.
+    pub overrides: Vec<Option<f32>>,
 }
 
 /// [`crate::interactive::Interactive::State`] for [`DataTable`]: gesture
@@ -3642,6 +3655,7 @@ impl crate::interactive::Interactive for DataTable {
                         state.resize = Some(ColumnResizeDrag {
                             col,
                             base: layout.layout.clone(),
+                            overrides: self.column_overrides.clone(),
                         });
                         cx.capture_pointer();
                         Handled::Consumed
@@ -3682,11 +3696,15 @@ impl crate::interactive::Interactive for DataTable {
                 ..
             } if state.resize.is_some() || state.thumb.is_some() => {
                 if let Some(drag) = &state.resize {
-                    let col_x = drag.base.columns[drag.col].x;
-                    let width = (drag.base.content_x(local.x) - col_x).max(MIN_RESIZE_WIDTH);
+                    let overrides = drag.base.drag_divider(
+                        &drag.overrides,
+                        drag.col,
+                        local.x,
+                        MIN_RESIZE_WIDTH,
+                    );
                     return Handled::Event(DataTableEvent::ColumnResized {
                         col: drag.col,
-                        width,
+                        overrides,
                     });
                 }
                 match state.thumb.as_ref().and_then(|t| t.offset_at(local.y)) {

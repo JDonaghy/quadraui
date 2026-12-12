@@ -632,8 +632,8 @@ impl TreeTable {
             DataTableEvent::Scroll { delta, modifiers } => {
                 Handled::Event(TreeTableEvent::Scroll { delta, modifiers })
             }
-            DataTableEvent::ColumnResized { col, width } => {
-                Handled::Event(TreeTableEvent::ColumnResized { col, width })
+            DataTableEvent::ColumnResized { col, overrides } => {
+                Handled::Event(TreeTableEvent::ColumnResized { col, overrides })
             }
             DataTableEvent::ScrollChanged { scroll_offset } => {
                 state.nav.set_scroll_offset(scroll_offset);
