@@ -2218,7 +2218,16 @@ mod tests {
                             id: label.clone(),
                             descriptor: LeafDescriptor::Widget {
                                 kind: "button",
-                                widget: Rc::new(Button::new(WidgetId::new(label.clone()), label)),
+                                // `Secondary`: its label reads
+                                // `Theme::foreground`, the token an `"fg"`
+                                // override sets. A `Primary` label derives
+                                // its colour from `accent_bg`.
+                                widget: Rc::new({
+                                    let mut button =
+                                        Button::new(WidgetId::new(label.clone()), label);
+                                    button.variant = quadraui::ButtonVariant::Secondary;
+                                    button
+                                }),
                             },
                         });
                         if i == 0 {
