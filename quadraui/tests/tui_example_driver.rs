@@ -122,6 +122,8 @@ mod float_app;
 // `LEFT_ID`/`RIGHT_ID`/`STATUS_ID` are consumed below, but the demo's own
 // `focus_label`/`Default` impl aren't — `examples/common/mod.rs`'s blanket
 // `#![allow(dead_code)]` doesn't reach this file's `#[path]` include.
+#[path = "../examples/common/editor_widget.rs"]
+mod editor_widget_ex;
 #[path = "../examples/common/focus_demo.rs"]
 #[allow(dead_code)]
 mod focus_demo;
@@ -13827,4 +13829,118 @@ fn ribbon_demo_q_exits() {
     let mut driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
     driver.type_char('q');
     assert!(driver.exited(), "'q' should exit the ribbon demo");
+}
+
+// ─── EditorDemo: the app-layer EditorWidget over a vim/VS Code session ─────
+
+fn editor_driver() -> TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>> {
+    TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::new()),
+        60,
+        12,
+    )
+}
+
+/// Clicks the editor's first line, just right of its text, giving it
+/// keyboard focus.
+fn focus_editor(driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>) {
+    let (x, y) = driver.find("fn main").expect("editor text painted");
+    driver.click(x, y);
+}
+
+#[test]
+fn editor_widget_paints_the_document_with_line_numbers_and_status() {
+    let driver = editor_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("fn main() {"), "{screen}");
+    assert!(driver.screen_contains("let greeting"), "{screen}");
+    assert!(driver.screen_contains("1 fn main"), "gutter:\n{screen}");
+    assert!(driver.screen_contains("[vim]"), "status:\n{screen}");
+    // The keyword highlighter styled `fn` bold, unlike plain `main`.
+    let fn_cell = driver.find_bounds("fn main").expect("first line");
+    let fn_style = driver
+        .style_at(fn_cell.x as u16, fn_cell.y as u16)
+        .expect("styled cell");
+    let main_style = driver
+        .style_at(fn_cell.x as u16 + 3, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_ne!(fn_style.fg, main_style.fg, "keyword span coloured");
+}
+
+#[test]
+fn editor_widget_types_in_vim_insert_mode_and_undoes() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('i');
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "{}",
+        driver.screen()
+    );
+    for c in "abc".chars() {
+        driver.type_char(c);
+    }
+    assert!(driver.app().editor.text().contains("abc"));
+    assert!(driver.screen_contains("abc"), "{}", driver.screen());
+    driver.press_named(NamedKey::Escape);
+    assert!(!driver.exited(), "Escape leaves Insert mode, not the app");
+    assert!(
+        driver.screen_contains("-- Normal --"),
+        "{}",
+        driver.screen()
+    );
+    driver.type_char('u');
+    assert_eq!(driver.app().editor.text(), editor_widget_ex::SAMPLE);
+    assert!(!driver.screen_contains("abc"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_selects_with_a_drag_and_shift_arrows() {
+    let mut driver = editor_driver();
+    let line = driver.find_bounds("let greeting").expect("second line");
+    let (x, y) = (line.x, line.y);
+    // Dragging across `let` selects it and paints the selection background.
+    driver.drag(x, y, x + 3.0, y);
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!((sel.anchor.line, sel.head.line), (1, 1));
+    assert_eq!(sel.head.col - sel.anchor.col, 3, "{sel:?}");
+    let selected = driver.style_at(x as u16 + 1, y as u16).expect("cell");
+    let plain = driver.style_at(x as u16 + 8, y as u16).expect("cell");
+    assert_ne!(selected.bg, plain.bg, "{}", driver.screen());
+
+    // Shift+Right extends a selection in VS Code keys.
+    driver.press_named(NamedKey::F(2));
+    driver.click(x, y);
+    for _ in 0..2 {
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Right),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+    }
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.head.col - sel.anchor.col, 2, "{sel:?}");
+    let selected = driver.style_at(x as u16 + 1, y as u16).expect("cell");
+    assert_ne!(selected.bg, plain.bg, "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_switches_keymap_and_keeps_editing() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::F(2));
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+    // VS Code keys type straight away, with no Insert mode.
+    driver.type_char('X');
+    assert!(driver.app().editor.text().contains('X'));
+    assert!(driver.screen_contains("X"), "{}", driver.screen());
+    driver.ctrl_char('z');
+    assert_eq!(driver.app().editor.text(), editor_widget_ex::SAMPLE);
+    driver.press_named(NamedKey::F(2));
+    assert!(driver.screen_contains("[vim]"), "{}", driver.screen());
+    driver.ctrl_char('q');
+    assert!(driver.exited(), "Ctrl-Q quits");
 }
