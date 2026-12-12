@@ -828,6 +828,12 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
         "show_file_open_dialog",
         ServiceHonesty::CapBacked("file_dialogs"),
     ),
+    // `show_file_open_dialog_multi` has the same `None`-is-ambiguous shape
+    // as `show_file_open_dialog`, whose result its default wraps.
+    (
+        "show_file_open_dialog_multi",
+        ServiceHonesty::CapBacked("file_dialogs"),
+    ),
     (
         "show_file_save_dialog",
         ServiceHonesty::CapBacked("file_dialogs"),

@@ -84,6 +84,12 @@ impl PickerKind for FolderKind {
         None
     }
 
+    /// A folder picker's rows *are* folders — its marks must be directory
+    /// paths, the opposite of a file dialog's.
+    fn marks_directories(&self) -> bool {
+        true
+    }
+
     /// `..` browses up; any other row confirms that folder (or surfaced
     /// file).
     fn confirm(picker: &FolderPicker) -> Handled<PathPickerAction> {
@@ -102,6 +108,16 @@ impl PickerKind for FolderKind {
 }
 
 impl PathPicker<FolderKind> {
+    /// A folder picker rooted at `opts.initial_dir` (else the process's
+    /// current directory). The other [`crate::backend::FileDialogOptions`]
+    /// fields don't apply to a directory chooser and are ignored.
+    pub fn from_dialog_options(opts: crate::backend::FileDialogOptions) -> Self {
+        Self::rooted_at(
+            super::file_picker::dialog_root(opts.initial_dir),
+            Vec::new(),
+        )
+    }
+
     /// A folder picker rooted at `root`, walked with the default options.
     /// Hidden directories stay hidden unless surfaced with
     /// [`Self::with_show_hidden`].
@@ -662,5 +678,28 @@ mod tests {
         let mut picker = FolderPicker::rooted_at(dir.path(), vec![]);
         picker.paths.filtered.clear();
         assert_eq!(confirm_applied(&mut picker), Handled::Consumed);
+    }
+
+    /// Unlike a file dialog, a folder picker's own rows *are* the
+    /// directories it marks — [`FolderKind::marks_directories`] opts back
+    /// in, so `Tab` on a real directory row still marks it.
+    #[test]
+    fn multi_select_can_mark_a_directory_row() {
+        let dir = picker_root();
+        let mut picker = FolderPicker::rooted_at(dir.path(), vec![]).with_multi_select(true);
+        let idx = picker
+            .paths
+            .filtered
+            .iter()
+            .position(|p| p == &PathBuf::from("child00"))
+            .expect("child00 listed");
+        picker.paths.selected = idx;
+        let tab = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        assert_eq!(picker.paths.marked, vec![PathBuf::from("child00")]);
     }
 }

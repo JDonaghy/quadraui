@@ -1824,9 +1824,9 @@ impl TuiPlatformServices {
 
     /// Run `picker` through [`Self::run_nested_dialog_loop`]: paint it
     /// over the whole dialog viewport, resolve each event through its own
-    /// input handling, apply every browsing change, and return the
-    /// confirmed path (`None` when dismissed).
-    fn run_path_picker<K: PickerKind>(&self, picker: PathPicker<K>) -> Option<PathBuf> {
+    /// input handling, apply every browsing change, and return every
+    /// confirmed path ([`PathPicker::confirmed_paths`]; `None` when dismissed).
+    fn run_path_picker<K: PickerKind>(&self, picker: PathPicker<K>) -> Option<Vec<PathBuf>> {
         let picker = RefCell::new(picker);
         self.run_nested_dialog_loop(
             |backend, viewport| {
@@ -1837,7 +1837,7 @@ impl TuiPlatformServices {
                 let handled = picker.borrow().handle_event(event, visible_rows);
                 match handled {
                     Handled::Event(PathPickerAction::Confirmed { path }) => {
-                        NestedDialogStep::Resolved(path)
+                        NestedDialogStep::Resolved(picker.borrow().confirmed_paths(path))
                     }
                     Handled::Event(PathPickerAction::Cancelled) => NestedDialogStep::Cancelled,
                     Handled::Event(change) => {
@@ -1917,10 +1917,18 @@ impl PlatformServices for TuiPlatformServices {
     /// [`Self::show_file_save_dialog`] types those characters, so the
     /// destination filename can contain them.
     fn show_file_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        self.run_path_picker(FilePicker::new(FilePickerMode::Open, root, opts.filters))
+        self.run_path_picker(FilePicker::from_dialog_options(FilePickerMode::Open, opts))?
+            .pop()
+    }
+
+    /// Nested draw-and-read loop over a [`FilePicker`] in
+    /// [`FilePickerMode::Open`] with [`FilePicker::with_multi_select`]
+    /// turned on — see [`Self::show_file_open_dialog`]'s doc for the
+    /// shared shape. `Tab` marks/unmarks the highlighted row; `Enter`
+    /// resolves through [`PathPicker::confirmed_paths`].
+    fn show_file_open_dialog_multi(&self, opts: FileDialogOptions) -> Option<Vec<PathBuf>> {
+        let picker = FilePicker::from_dialog_options(FilePickerMode::Open, opts);
+        self.run_path_picker(picker.with_multi_select(true))
     }
 
     /// Nested draw-and-read loop over a [`FilePicker`] in
@@ -1934,14 +1942,8 @@ impl PlatformServices for TuiPlatformServices {
     /// unchanged (`journal.md`, `my-notes.txt`, `Makefile-k8s`). Arrow
     /// keys still move the selection.
     fn show_file_save_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let mut picker = FilePicker::new(FilePickerMode::Save, root, opts.filters);
-        if let Some(name) = opts.initial_filename {
-            picker = picker.with_initial_filename(name);
-        }
-        self.run_path_picker(picker)
+        let picker = FilePicker::from_dialog_options(FilePickerMode::Save, opts);
+        self.run_path_picker(picker)?.pop()
     }
 
     /// Nested draw-and-read loop over a [`FolderPicker`] — see
@@ -1958,10 +1960,8 @@ impl PlatformServices for TuiPlatformServices {
     /// and `k` as navigation before typing, so a folder named e.g.
     /// `my-app` can't be typed into the filter — arrow keys still reach it.
     fn show_folder_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
-        let root = opts
-            .initial_dir
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        self.run_path_picker(FolderPicker::rooted_at(root, Vec::new()))
+        self.run_path_picker(FolderPicker::from_dialog_options(opts))?
+            .pop()
     }
 
     /// Nested draw-and-read loop over a [`crate::compose::MessageDialog`] —
@@ -2626,6 +2626,73 @@ mod dialog_tests {
             ..Default::default()
         };
         assert_eq!(services.show_file_open_dialog(opts), None);
+    }
+
+    /// `Tab` marks two rows without closing the picker; `Enter` then
+    /// resolves every marked row, not just the one Enter lands on.
+    #[test]
+    fn show_file_open_dialog_multi_confirms_every_marked_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("alpha.rs"), b"").expect("write alpha");
+        std::fs::write(tmp.path().join("beta.rs"), b"").expect("write beta");
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![
+            // Mark "alpha.rs" (filtered rows: "..", "alpha.rs", "beta.rs").
+            key_named(NamedKey::Down),
+            key_named(NamedKey::Tab),
+            // Mark "beta.rs" too, then confirm.
+            key_named(NamedKey::Down),
+            key_named(NamedKey::Tab),
+            key_named(NamedKey::Enter),
+        ]);
+        let opts = FileDialogOptions {
+            initial_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut result = services
+            .show_file_open_dialog_multi(opts)
+            .expect("confirmed");
+        result.sort();
+        assert_eq!(
+            result,
+            vec![tmp.path().join("alpha.rs"), tmp.path().join("beta.rs")]
+        );
+    }
+
+    /// With nothing marked, `show_file_open_dialog_multi` resolves to the
+    /// single highlighted row, wrapped in a one-element `Vec` — the same
+    /// fallback [`PlatformServices::show_file_open_dialog_multi`]'s
+    /// default documents for a backend that never overrides it.
+    #[test]
+    fn show_file_open_dialog_multi_falls_back_to_the_single_highlighted_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("target.txt"), b"").expect("write file");
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![
+            key_char('t'),
+            key_char('a'),
+            key_char('r'),
+            key_char('g'),
+            key_named(NamedKey::Enter),
+        ]);
+        let opts = FileDialogOptions {
+            initial_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let result = services.show_file_open_dialog_multi(opts);
+        assert_eq!(result, Some(vec![tmp.path().join("target.txt")]));
+    }
+
+    #[test]
+    fn show_file_open_dialog_multi_cancelled_returns_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![key_named(NamedKey::Escape)]);
+        let opts = FileDialogOptions {
+            initial_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert_eq!(services.show_file_open_dialog_multi(opts), None);
     }
 
     #[test]

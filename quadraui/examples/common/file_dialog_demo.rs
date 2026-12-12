@@ -1,4 +1,5 @@
 //! File-dialog demo — exercises [`PlatformServices::show_file_open_dialog`],
+//! [`PlatformServices::show_file_open_dialog_multi`],
 //! [`PlatformServices::show_file_save_dialog`], and
 //! [`PlatformServices::show_folder_open_dialog`].
 //!
@@ -6,17 +7,24 @@
 //!   (via the nested-mainloop adapter in `gtk::services`) and blocks until
 //!   the user picks a file/location/folder or cancels. The native dialog is
 //!   parented to the demo window, and the status bar reflects the picked
-//!   path (or "cancelled" on Escape/close).
+//!   path (or "cancelled" on Escape/close). `m` falls back to
+//!   [`PlatformServices::show_file_open_dialog_multi`]'s default — a
+//!   single-element `Vec` wrapping whatever the native single-select
+//!   dialog returned — since GTK has not grown a real multi-select
+//!   chooser yet.
 //! - **TUI** (`tui_file_dialog`): `show_file_open_dialog`,
 //!   `show_file_save_dialog`, and `show_folder_open_dialog` each drive a
 //!   real in-canvas controller (`compose::FilePicker` /
 //!   `compose::FolderPicker`) through a nested draw-and-read loop
 //!   (see `tui::services`'s module doc) and return a genuine chosen path.
-//!   The `tui_folder_picker` / `gtk_folder_picker` examples show the same
-//!   controller driven directly by an app rather than through
-//!   `PlatformServices`. The open/save/folder real-path round trips, and
-//!   cancellation returning `None`, are covered by the `TuiDriver` tests in
-//!   `tests/tui_example_driver.rs`.
+//!   `show_file_open_dialog_multi` drives the same `FilePicker` with
+//!   [`compose::FilePicker::with_multi_select`] turned on: `Tab` marks a
+//!   row without closing the picker, and `Enter` resolves to every marked
+//!   row. The `tui_folder_picker` / `gtk_folder_picker` examples show the
+//!   same controller driven directly by an app rather than through
+//!   `PlatformServices`. The open/save/folder/multi real-path round trips,
+//!   and cancellation returning `None`, are covered by the `TuiDriver`
+//!   tests in `tests/tui_example_driver.rs`.
 //!
 //! ```sh
 //! cargo run --example gtk_file_dialog --features gtk
@@ -25,14 +33,18 @@
 //!
 //! Controls:
 //! - `o` — open-file dialog (filtered to `*.rs`)
+//! - `m` — open-file dialog, multi-select (`Tab` to mark, `Enter` confirms
+//!   every mark)
 //! - `s` — save-as dialog (initial name `untitled.txt`)
 //! - `f` — open-folder dialog
 //! - `Esc` / `q` — quit
 //!
-//! The status bar shows the full confirmed path on the left and just its
-//! final component on the right — see [`FileDialogDemo::status_bar`] for
-//! why that split matters. [`FileDialogDemo::with_initial_dir`] roots
-//! every dialog somewhere other than the backend's default.
+//! The status bar shows the full confirmed path (or, for a multi-select,
+//! every picked file name) on the left and just the last one's final
+//! component on the right — see
+//! [`FileDialogDemo::status_bar`] for why that split matters.
+//! [`FileDialogDemo::with_initial_dir`] roots every dialog somewhere other
+//! than the backend's default.
 
 use quadraui::DrawsPrimitives;
 use quadraui::{
@@ -61,7 +73,7 @@ pub struct FileDialogDemo {
 impl FileDialogDemo {
     pub fn new() -> Self {
         Self {
-            status: "o = open · s = save-as · f = folder · Esc quits".to_string(),
+            status: "o = open · m = multi-open · s = save-as · f = folder · Esc quits".to_string(),
             picked: None,
             initial_dir: None,
         }
@@ -96,6 +108,36 @@ impl FileDialogDemo {
             }
             None => {
                 self.status = format!("{cancel_label} cancelled (or unsupported on this backend)");
+                self.picked = None;
+            }
+        }
+    }
+
+    /// [`Self::record`]'s multi-select counterpart —
+    /// `show_file_open_dialog_multi` resolves to every marked path, so the
+    /// left segment lists them all by file name; the right segment still
+    /// shows just the last one's final component (see
+    /// [`Self::status_bar`]). File names rather than full paths, because
+    /// several full paths under a deep directory (macOS temp dirs live
+    /// under `/var/folders/…`) overflow any realistic terminal width and
+    /// push the earlier picks off-screen.
+    fn record_multi(&mut self, paths: Option<Vec<PathBuf>>) {
+        match paths {
+            Some(paths) => {
+                let joined = paths
+                    .iter()
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.status = format!("Opened {} file(s): {joined}", paths.len());
+                self.picked = paths.into_iter().last();
+            }
+            None => {
+                self.status = "Open (multi) cancelled (or unsupported on this backend)".to_string();
                 self.picked = None;
             }
         }
@@ -187,6 +229,19 @@ impl AppLogic for FileDialogDemo {
                 };
                 let picked = backend.services().show_file_open_dialog(opts);
                 self.record("Opened", "Open", picked);
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('m'),
+                ..
+            } => {
+                let opts = FileDialogOptions {
+                    title: Some("Open Files".to_string()),
+                    filters: vec![("Rust files".to_string(), vec!["rs".to_string()])],
+                    ..self.base_opts()
+                };
+                let picked = backend.services().show_file_open_dialog_multi(opts);
+                self.record_multi(picked);
                 Reaction::Redraw
             }
             UiEvent::KeyPressed {

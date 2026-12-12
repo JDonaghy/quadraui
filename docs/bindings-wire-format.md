@@ -15,9 +15,10 @@ types (`quadraui-binding-core/src/wire/schema.rs`) -- the same schema that
 produces `quadraui-py/python/quadraui/wire.pyi` and
 `quadraui-node/js/wire.d.ts`. A hand-edit to the generated section is
 overwritten the next time the script runs, and `scripts/gen_wire_types.py
---check` (wired into CI's `wire-types-check` job) fails if the committed
-page doesn't match a fresh generation. Everything above *Generated
-reference* is hand-written prose and is left untouched by the generator.
+--check` (wired into CI's `wire-types-staleness` job) fails if the
+committed page doesn't match a fresh generation. Everything above
+*Generated reference* is hand-written prose and is left untouched by the
+generator.
 
 ## Node kinds
 
@@ -920,6 +921,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_PaletteEventSelectionChanged`](#wire-_paletteeventselectionchanged)
 - [`_PathPickerActionConfirmed`](#wire-_pathpickeractionconfirmed)
 - [`_PathPickerActionDict`](#wire-_pathpickeractiondict)
+- [`_PathPickerActionMarksChanged`](#wire-_pathpickeractionmarkschanged)
 - [`_PathPickerActionNavigated`](#wire-_pathpickeractionnavigated)
 - [`_PathPickerActionQueryChanged`](#wire-_pathpickeractionquerychanged)
 - [`_PathPickerActionSelectionChanged`](#wire-_pathpickeractionselectionchanged)
@@ -6282,6 +6284,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `QueryChanged` | `_PathPickerActionQueryChanged` | The query text changed: the host sets `PathPickerState::query` and refilters. |
 | `SelectionChanged` | `_PathPickerActionSelectionChanged` | The highlight moved to row `idx` of `PathPickerState::filtered`. |
 | `Navigated` | `_PathPickerActionNavigated` | The picker asked to browse `root` instead — the parent directory, or a directory row the user confirmed. |
+| `MarksChanged` | `_PathPickerActionMarksChanged` | The multi-select marked set changed — the host replaces `PathPickerState::marked` wholesale with `marked`, the same way `Self::QueryChanged` replaces the query. |
+
+<a id="wire-_pathpickeractionmarkschanged"></a>
+#### `_PathPickerActionMarksChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `marked` | `string[]` | yes | The new marked set, by path identity relative to `root` (not list index, so a fuzzy-filter reorder never strands a mark on the wrong row). |
 
 <a id="wire-_pathpickeractionnavigated"></a>
 #### `_PathPickerActionNavigated`
