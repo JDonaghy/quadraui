@@ -8467,6 +8467,8 @@ mod tests {
             bordered,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let logic = DataTableLogic {
             data_table,

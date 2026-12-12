@@ -4556,6 +4556,37 @@ fn data_table_b_key_toggles_the_border_and_insets_the_header() {
     );
 }
 
+/// `DataTable::cell_padding_x`: `'p'` cycles it through `0 → 2 → 4 → 0`
+/// surface-native units — terminal cells on TUI — and the header title
+/// (left-aligned column 0) must shift right by exactly that many cells
+/// each step, never bleeding into the padding strip it reserves.
+#[test]
+fn data_table_p_key_pads_header_and_body_cells() {
+    let mut driver = TuiDriver::new(DataTableApp::new(), 100, 20);
+    let (x0, y0) = driver.find("Name").expect("header title before 'p'");
+    assert_eq!((x0, y0), (0.5, 0.5), "flush left before any padding");
+
+    driver.type_char('p');
+    let (x1, _) = driver.find("Name").expect("header title after one 'p'");
+    assert_eq!(
+        x1,
+        x0 + 2.0,
+        "a 2-cell padding shifts the title right by 2 cells"
+    );
+
+    driver.type_char('p');
+    let (x2, _) = driver.find("Name").expect("header title after two 'p's");
+    assert_eq!(
+        x2,
+        x0 + 4.0,
+        "a 4-cell padding shifts the title right by 4 cells"
+    );
+
+    driver.type_char('p');
+    let (x3, _) = driver.find("Name").expect("header title after three 'p's");
+    assert_eq!(x3, x0, "'p' cycles back to no padding");
+}
+
 /// `PageDown`/`PageUp` are the keyboard equivalent of
 /// clicking above/below the scrollbar thumb (a full-page jump) — before
 /// this fix the finest keyboard granularity was `j`/`k` (one row) with no

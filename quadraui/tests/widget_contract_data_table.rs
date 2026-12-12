@@ -61,6 +61,8 @@ fn table() -> DataTable {
         bordered: false,
         striped: false,
         glyphs: None,
+        row_height: None,
+        cell_padding_x: None,
     }
 }
 

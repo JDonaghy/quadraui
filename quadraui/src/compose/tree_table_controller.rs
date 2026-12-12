@@ -579,6 +579,8 @@ impl TreeTableController {
                 bordered: self.bordered,
                 striped: self.striped,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             },
             tree,
         }
