@@ -300,19 +300,20 @@ fn trim_caption_row(bounds: &mut crate::event::Rect, text_row: u16, caption_row:
 /// passes [`ToolbarVAlign::default`], matching the `Top` alignment this
 /// layout already assumed before captions existed.
 ///
-/// Reads [`Toolbar::item_gap`] straight off `bar` (via `effective`, which
-/// carries it through [`tui_toolbar_effective`] unchanged) rather than
-/// taking it as its own argument — every call site reaches this through
-/// a horizontal, `Clip`-overflow bar, so the descriptor's own value is
-/// always the right one; see [`Toolbar::layout_options`]'s doc for the
-/// same self-describing convention.
+/// Takes `options` from the caller rather than re-deriving it from
+/// `bar.item_gap` — a caller with its own [`ToolbarLayoutOptions`] (e.g.
+/// [`tui_toolbar_layout_with_options`]) must have every option it set
+/// (`item_gap`, `pin_trailing_overflow_to_origin`, …) actually reach the
+/// cell grid; a caller with no options of its own (e.g. [`tui_toolbar_layout`])
+/// passes [`Toolbar::layout_options`] so the descriptor's own value still
+/// applies.
 pub(super) fn tui_toolbar_effective_layout(
     bar: &Toolbar,
     area: Rect,
+    options: ToolbarLayoutOptions,
     valign: ToolbarVAlign,
 ) -> (Toolbar, ToolbarLayout) {
     let effective = tui_toolbar_effective(bar, area.width as f32);
-    let options = ToolbarLayoutOptions::new().with_item_gap(effective.item_gap);
     let mut layout = effective.layout_with_options(
         area.x as f32,
         area.y as f32,
@@ -333,7 +334,7 @@ pub(super) fn tui_toolbar_effective_layout(
 /// click router) agrees with whatever [`draw_toolbar_with_options`] last
 /// painted at the same `area`.
 pub fn tui_toolbar_layout(bar: &Toolbar, area: Rect) -> ToolbarLayout {
-    tui_toolbar_effective_layout(bar, area, ToolbarVAlign::default()).1
+    tui_toolbar_effective_layout(bar, area, bar.layout_options(), ToolbarVAlign::default()).1
 }
 
 /// [`tui_toolbar_layout_with_options`], plus the effective (possibly
@@ -348,7 +349,7 @@ pub(super) fn tui_toolbar_effective_layout_with_options(
     valign: ToolbarVAlign,
 ) -> (Toolbar, ToolbarLayout) {
     match options.orientation {
-        ToolbarOrientation::Horizontal => tui_toolbar_effective_layout(bar, area, valign),
+        ToolbarOrientation::Horizontal => tui_toolbar_effective_layout(bar, area, options, valign),
         ToolbarOrientation::Vertical => (
             bar.clone(),
             bar.layout_with_options(

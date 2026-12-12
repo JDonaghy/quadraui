@@ -4548,20 +4548,25 @@ mod tests {
         let wrapped = bar.layout_with_overflow(
             0.0,
             0.0,
-            22.0,
+            28.0,
             1.0,
             wrap_options,
             &ToolbarOverflowPriorities::new(),
             fixed_width_measure,
         );
-        // 22 cells fits "a" (10) + gap (5) + "b" (10) = 25? No — 25 > 22,
-        // so only "a" fits on the first line and "b"/"c" wrap to new
-        // lines of their own, each starting back at the origin.
+        // 28 cells fits "a" (10) + gap (5) + "b" (10) = 25, so both share
+        // line 1 with the gap opened between them; "c" needs another
+        // 5 (gap) + 10 = 15 more, which doesn't fit in the remaining 3,
+        // so it wraps to a line of its own.
         assert_eq!(wrapped.visible_items[0].bounds.x, 0.0);
-        assert_eq!(wrapped.visible_items[1].bounds.x, 0.0);
-        assert_ne!(
+        assert_eq!(wrapped.visible_items[1].bounds.x, 15.0);
+        assert_eq!(
             wrapped.visible_items[0].bounds.y,
             wrapped.visible_items[1].bounds.y
+        );
+        assert_ne!(
+            wrapped.visible_items[1].bounds.y,
+            wrapped.visible_items[2].bounds.y
         );
 
         let menu_options = bar.layout_options().with_overflow(ToolbarOverflow::Menu);
