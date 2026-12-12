@@ -404,12 +404,9 @@ fn teardown_terminal(
     let _ = terminal.show_cursor();
 }
 
-/// [`crate::tui::services::TerminalSuspend`] implementation for the live
-/// runner: shares `setup_terminal`'s own `Terminal<LiveBackend>` instance
-/// (not a second, independently constructed one — see that field's doc)
-/// plus the mode-negotiation outcomes [`setup_terminal`] already computed,
-/// so [`crate::tui::services::TuiPlatformServices::run_in_terminal`] can
-/// leave/restore exactly what this session actually negotiated.
+/// Live [`crate::tui::services::TerminalSuspend`]: shares `setup_terminal`'s
+/// own `Terminal` plus the modes it negotiated, so suspend/resume touch
+/// exactly what this session enabled.
 struct LiveTerminalSuspend {
     terminal: Rc<RefCell<Terminal<LiveBackend>>>,
     kbd_enhanced: bool,
@@ -1109,13 +1106,8 @@ fn push_keyboard_enhancement(stdout: &mut io::Stdout) -> bool {
     push_keyboard_enhancement_flags(stdout).is_ok()
 }
 
-/// The actual `PushKeyboardEnhancementFlags` write, factored out of
-/// [`push_keyboard_enhancement`] so [`LiveTerminalSuspend::resume`] can
-/// re-push the same flag set against the live `LiveBackend` on resume
-/// without re-running [`push_keyboard_enhancement`]'s own capability
-/// probe — the probe already ran once, in [`setup_terminal`], and its
-/// answer (`kbd_enhanced`) is what decides whether `resume` calls this at
-/// all.
+/// The `PushKeyboardEnhancementFlags` write without the capability probe,
+/// shared by [`push_keyboard_enhancement`] and [`LiveTerminalSuspend::resume`].
 fn push_keyboard_enhancement_flags(w: &mut impl io::Write) -> io::Result<()> {
     use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
     execute!(

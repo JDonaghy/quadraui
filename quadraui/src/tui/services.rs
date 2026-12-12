@@ -373,13 +373,10 @@ impl<B: ratatui::backend::Backend> DialogSurface for ratatui::Terminal<B> {
 
 // ── Terminal suspend/resume ─────────────────────────────────────────────────
 
-/// Leaves/restores whatever modes the live runner negotiated with the
-/// real terminal, so [`TuiPlatformServices::run_in_terminal`] can hand it
-/// to a child process and get it back afterwards. Implemented once, in
-/// `tui::run`, by a type holding the same live `Terminal` instance
-/// [`DialogSurface`] shares — see this module's doc, "Dialogs" section,
-/// for why a second, independently constructed `Terminal` would desync
-/// from the physical screen; the same reasoning applies here.
+/// Leaves/restores the modes the live runner negotiated, so
+/// [`TuiPlatformServices::run_in_terminal`] can hand the terminal to a child
+/// process. Implemented in `tui::run` over the same live `Terminal`
+/// [`DialogSurface`] shares (see this module's "Dialogs" doc).
 pub(crate) trait TerminalSuspend {
     /// Leave raw mode, the alternate screen, mouse capture, bracketed
     /// paste, and any keyboard/mouse protocol enhancement this session
@@ -1751,14 +1748,9 @@ pub struct TuiPlatformServices {
     /// empty queue — means "test mode, never touch the real terminal".
     /// Set via [`Self::queue_dialog_events`].
     scripted_dialog_events: RefCell<Option<VecDeque<UiEvent>>>,
-    /// Shared handle onto the live runner's terminal-mode negotiation,
-    /// for [`Self::run_in_terminal`] — see [`TerminalSuspend`]'s doc.
-    /// `None` until [`Self::set_terminal_suspend`] is called (and in
-    /// unit tests / [`crate::tui::testing::TuiDriver`], which never
-    /// call it): `run_in_terminal` reports
-    /// [`crate::backend::BackendError::Unsupported`] rather than
-    /// touching a real terminal that was never negotiated, the same
-    /// "no live session wired" degrade [`Self::dialog_surface`] has.
+    /// The live runner's terminal-mode negotiation for
+    /// [`Self::run_in_terminal`]. `None` (unit tests, `TuiDriver`) makes
+    /// `run_in_terminal` report `Unsupported`, like [`Self::dialog_surface`].
     terminal_suspend: RefCell<Option<Box<dyn TerminalSuspend>>>,
 }
 
@@ -2190,16 +2182,14 @@ impl PlatformServices for TuiPlatformServices {
         // exited nonzero, must not leave the terminal stuck outside its
         // negotiated modes.
         let resume_result = suspend.resume();
-        let status = spawn_result.map_err(|err| BackendError::PlatformFailure {
+        // A nonzero exit is the child's own business (`vim :cq`, a
+        // `$PAGER` closed with `q`) — only a spawn failure is reported.
+        spawn_result.map_err(|err| BackendError::PlatformFailure {
             context: format!("run_in_terminal: spawning {program:?} failed: {err}"),
         })?;
         resume_result.map_err(|err| BackendError::PlatformFailure {
             context: format!("run_in_terminal: resuming the terminal failed: {err}"),
-        })?;
-        // A nonzero exit is the child's own business (`vim :cq`, a
-        // `$PAGER` closed with `q`) — not reported as a failure here.
-        let _ = status;
-        Ok(())
+        })
     }
 
     /// BEL (`\x07`), written to both stdout and (Unix) `/dev/tty` for the
