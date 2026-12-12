@@ -3266,6 +3266,23 @@ pub trait PlatformServices {
         Err(BackendError::Unsupported)
     }
 
+    /// List every item currently in the platform trash/recycle bin —
+    /// enumeration, where [`Self::move_to_trash`]/[`Self::restore_from_trash`]
+    /// are the write side of the same facility (a Trash/Recycle Bin sidebar
+    /// place with a "Put Back" action needs this to know what to show).
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI, GTK, and
+    /// Win-GUI override it with the same real implementation
+    /// ([`crate::desktop::list_trash`]): the `trash` crate's `os_limited`
+    /// module backs this the same way it backs
+    /// [`Self::restore_from_trash`], so this has the identical Windows/
+    /// freedesktop.org-Unix support and the identical macOS gap — see that
+    /// method's doc for why.
+    fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
+        Err(BackendError::Unsupported)
+    }
+
     /// Ring the terminal bell / play the system alert sound — Electron's
     /// `shell.beep`.
     ///
@@ -4098,6 +4115,38 @@ mod system_theme_tests {
         assert!(!theme.high_contrast);
         assert!(!theme.reduce_motion);
     }
+}
+
+/// One entry [`PlatformServices::list_trash`] reports — a path, the
+/// location it was trashed from, and when.
+///
+/// `Serialize` only (no `Deserialize`, no `schemars::JsonSchema`): unlike
+/// [`SystemTheme`], this never travels inside a [`crate::UiEvent`] — it
+/// exists so the Python/Node bindings can hand a query result straight to
+/// their own serializer (`pythonize`/`serde_json`) without a bespoke wire
+/// struct of their own, the same reason [`JumpListItem`] derives it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrashItem {
+    /// This item's platform-specific identifier inside the trash — on
+    /// Windows and freedesktop.org-Unix (the only two targets
+    /// [`PlatformServices::list_trash`] ever has a real value for; see
+    /// that method's doc for the matching [`PlatformServices::restore_from_trash`]
+    /// gap on macOS), the `trash` crate's `TrashItem::id`: a path to the
+    /// `.trashinfo` file on Linux, an opaque display name on Windows.
+    /// Lossily converted to UTF-8 — same posture as every other path this
+    /// crate's platform-services layer already hands a caller as `String`
+    /// rather than carrying an `OsString` across the binding boundary.
+    pub id: String,
+    /// The absolute path this item lived at before it was trashed —
+    /// `trash::TrashItem::original_path()`. Passing this straight back to
+    /// [`PlatformServices::restore_from_trash`] restores this exact item
+    /// (the most recently trashed one at that path, if more than one
+    /// matches).
+    pub original_path: PathBuf,
+    /// Seconds since the Unix epoch when this item was trashed —
+    /// `trash::TrashItem::time_deleted`, the same field a "Put Back" list
+    /// sorts by to show the most recently deleted item first.
+    pub time_deleted: i64,
 }
 
 /// Decoded RGBA8 pixel buffer for a clipboard image round-trip

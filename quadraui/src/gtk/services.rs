@@ -139,7 +139,7 @@ use gtk4::prelude::{GtkWindowExt, WidgetExt};
 
 use crate::backend::{
     BackendError, Clipboard, Display, FileDialogOptions, MessageDialogButton, MessageDialogChoice,
-    MessageDialogOptions, Notification, RgbaImage, ServiceResult, SystemTheme,
+    MessageDialogOptions, Notification, RgbaImage, ServiceResult, SystemTheme, TrashItem,
 };
 use crate::desktop::{ModalPumpDepth, ModalPumpGuard};
 use crate::event::{Point, Rect, UiEvent};
@@ -634,6 +634,13 @@ impl PlatformServices for GtkPlatformServices {
     /// module rather than hand-rolled D-Bus trash-spec calls.
     fn restore_from_trash(&self, path: &Path) -> ServiceResult<()> {
         crate::desktop::restore_from_trash(path)
+    }
+
+    /// [`crate::desktop::list_trash`] — full support on Linux (or any
+    /// other freedesktop.org trash-spec host GTK runs on), the same
+    /// targets [`Self::restore_from_trash`] already has.
+    fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
+        crate::desktop::list_trash()
     }
 
     /// `gdk::Display::beep` — the parented window's own

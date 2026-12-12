@@ -130,7 +130,7 @@ use std::path::{Path, PathBuf};
 use crate::backend::MessageDialogButton;
 use crate::backend::{
     BackendError, Clipboard, Display, FileDialogOptions, MessageDialogChoice, MessageDialogOptions,
-    Notification, PlatformServices, RgbaImage, ServiceResult, SystemTheme,
+    Notification, PlatformServices, RgbaImage, ServiceResult, SystemTheme, TrashItem,
 };
 use crate::event::{Point, Rect, UiEvent};
 #[cfg(target_os = "windows")]
@@ -695,6 +695,20 @@ impl PlatformServices for WinPlatformServices {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = path;
+            Err(BackendError::Unsupported)
+        }
+    }
+
+    /// [`crate::desktop::list_trash`] — see that function's doc: full
+    /// support on Windows, backed by the `trash` crate's `os_limited`
+    /// module rather than hand-rolling a Recycle Bin enumeration API here.
+    fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::desktop::list_trash()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
             Err(BackendError::Unsupported)
         }
     }
