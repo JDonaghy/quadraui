@@ -584,6 +584,9 @@ class FileManager:
         rather than writing just `overrides[col]`."""
         if len(overrides) == len(self.column_widths):
             self.column_widths = overrides
+        # A length mismatch means the event is stale for a table whose
+        # columns have since changed shape; drop it rather than risk
+        # applying widths to the wrong columns.
 
     def _on_menu_activate(self, item_id: str) -> None:
         """The one `MenuBar(..., on_activate=...)` callback, naming the
