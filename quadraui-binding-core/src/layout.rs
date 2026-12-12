@@ -31,10 +31,7 @@ use crate::DecodeError;
 /// holding one child subtree per cell of a two-dimensional column/row
 /// track grid, a `Styled` wrapper applying a [`StyleOverride`] to one
 /// wrapped subtree, or a `TitleBarContent` wrapper marking one wrapped
-/// subtree (in practice a single `Leaf`, e.g. a `command_center`) as
-/// title-bar content rather than an ordinary in-window node — see
-/// [`crate::render::paint_layout`]'s and `crate::host::resolve_layout_node`'s
-/// own `TitleBarContent` arm.
+/// subtree (e.g. a `command_center` leaf) as title-bar content.
 pub enum LayoutNode {
     Row(LayoutContainer),
     Column(LayoutContainer),
@@ -967,31 +964,11 @@ pub struct LayoutSplitTree {
     pub leaves: Vec<LayoutNode>,
 }
 
-/// Shrinks `area`'s leading (left) edge so it starts at `inset`'s own
-/// trailing edge — `inset.x + inset.width`, in the same window coordinates
-/// as `area`, the union-rect shape
-/// [`quadraui::Backend::titlebar_control_inset`] returns. Only the part of
-/// the inset that overlaps `area` is carved: a leaf that already starts
-/// past the window controls loses nothing, and an empty inset carves
-/// nothing. The carve is clamped so an inset wider than `area` collapses
-/// it to zero width rather than going negative. `area`'s `y`/`height` pass through unchanged: the inset
-/// reports how much horizontal room the backend's own window controls
-/// take at the *leading* edge of the title-bar band, not a vertical
-/// claim on it, so a title-bar leaf keeps the band's full height and
-/// only loses width at its start.
-///
-/// Shared by [`crate::render::paint_layout`]'s and
-/// [`crate::host::resolve_layout_node`]'s own `LayoutNode::TitleBarContent`
-/// arm, so the exact rect a leaf is resolved against before paint is the
-/// exact rect it is painted into — the same "one layout feeds resolve and
-/// paint" contract every other node kind in this module already keeps.
-/// A pure function of its two `Rect` arguments (no `Backend` needed) so
-/// the carve math itself can be unit-tested directly against a
-/// hand-built non-default inset, the same shape a live macOS window's
-/// `titlebar_control_inset` reports (its traffic-light cluster's own
-/// bounds) — [`quadraui::Backend`] is sealed to `quadraui`'s own
-/// backends, so this crate cannot stand up its own mock implementation
-/// to drive that case end-to-end.
+/// Shrinks `area`'s leading edge past the part of `inset` (the
+/// [`quadraui::Backend::titlebar_control_inset`] union rect, in window
+/// coordinates) that overlaps it, clamped to zero width; `y`/`height` pass
+/// through. Shared by the resolve and paint `TitleBarContent` arms so both
+/// see the same rect.
 pub(crate) fn carve_titlebar_leading_edge(area: Rect, inset: Rect) -> Rect {
     if inset.width <= 0.0 {
         return area;
@@ -1129,8 +1106,6 @@ pub fn validate_unique_leaf_ids(what: &str, node: &LayoutNode) -> Result<(), Dec
             // a paint-time overlay around whatever node it wraps, so this
             // walk passes straight through to it.
             LayoutNode::Styled(styled) => walk(what, &styled.node, seen),
-            // A `TitleBarContent` wrapper carries no id of its own either
-            // -- the id lives on the leaf it wraps.
             LayoutNode::TitleBarContent(inner) => walk(what, inner, seen),
         }
     }

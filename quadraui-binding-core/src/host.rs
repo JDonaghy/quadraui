@@ -619,10 +619,7 @@ pub fn resolve_layout_tabs_active(engine: &InteractionEngine, tabs: &mut LayoutT
 /// their own here, so their content recurses with `area` passed straight
 /// through. A `SplitTree`'s own divider ratios are a different matter —
 /// see [`apply_split_divider_drag`]'s own doc. A `TitleBarContent`
-/// wrapper carves `Backend::titlebar_control_inset` out of `area`'s
-/// leading edge (see [`crate::layout::carve_titlebar_leading_edge`])
-/// before recursing into its one wrapped subtree, exactly mirroring
-/// [`crate::render::paint_layout`]'s own arm.
+/// recurses into [`crate::layout::carve_titlebar_leading_edge`]'s rect.
 ///
 /// Call once per frame, immediately before [`crate::render::paint_layout`]
 /// — `node` is mutated in place, so the exact same tree handed to
@@ -792,12 +789,6 @@ pub fn resolve_layout_node(
         LayoutNode::Styled(styled) => {
             resolve_layout_node(engine, backend, area, &mut styled.node);
         }
-        // Mirrors `crate::render::paint_layout`'s own `TitleBarContent`
-        // arm exactly: the wrapped subtree is resolved against `area`
-        // carved by `Backend::titlebar_control_inset` at the leading
-        // edge, so a nested `Scroll`/`Split` inside it (unlikely in
-        // practice, but not disallowed) gets the same viewport it is
-        // actually painted into.
         LayoutNode::TitleBarContent(inner) => {
             let inset = backend.titlebar_control_inset();
             let carved = crate::layout::carve_titlebar_leading_edge(area, inset);

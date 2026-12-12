@@ -25,10 +25,8 @@ use super::value::{
 /// when either is set, and this leaf's optional `"a11y"` [`A11Y_KEYS`]
 /// accessibility override, recording a [`quadraui::A11yInfo`] against
 /// `id` in `diagnostics`'s side table when its sub-dict sets at least one
-/// of `"label"`/`"description"`/`"live"`. [`TITLE_BAR_KEYS`]'s one
-/// `"title_bar"` key is read by [`super::layout::layout_node_from_value_inner`]
-/// itself, once this function returns the decoded [`LayoutLeaf`] — just
-/// folded into `known_keys` here so it doesn't trip [`check_unknown_keys`].
+/// of `"label"`/`"description"`/`"live"`. [`TITLE_BAR_KEYS`] is only
+/// accepted here; `super::layout` reads it.
 pub(super) fn layout_leaf_from_value(
     what: &str,
     value: &Value,
