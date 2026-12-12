@@ -1,0 +1,47 @@
+#!/bin/sh
+# Versioned pre-commit hook: catches a stale generated wire-type stub
+# (`wire.pyi`/`wire.d.ts`/`_quadraui.pyi`) before the commit exists, instead
+# of leaving it to CI's `wire-types-staleness` job a push and a CI cycle
+# later. Opt in with:
+#
+#   git config core.hooksPath .githooks
+#
+# core.hooksPath REPLACES .git/hooks wholesale, so a pre-commit hook some
+# other tool (husky, the `pre-commit` framework, ...) installed straight
+# into .git/hooks would otherwise be silently disabled. This hook chains to
+# it, via `gfy_chain`, once its own check has passed (or decided it has
+# nothing to check). See `.githooks/_lib.sh`.
+#
+# WIRE_TYPES_SKIP_REGEN_CHECK skips the check outright -- the same variable
+# `scripts/check_wire_types.sh` and the CI job honor, for the same reason:
+# the generated files are already known current, or about to be
+# regenerated anyway, and there is no need to pay for the Rust build again.
+
+set -u
+. "$(dirname "$0")/_lib.sh"
+
+if [ -n "${WIRE_TYPES_SKIP_REGEN_CHECK:-}" ]; then
+    gfy_chain pre-commit "$@"
+fi
+
+# Only pay for the check when a staged file is part of the surface
+# `scripts/gen_wire_types.py` reads: the wire schema derives from
+# `quadraui-binding-core` and the widget-kind registry in `quadraui/src`;
+# the native-extension method stub is parsed from `quadraui-py/src/lib.rs`.
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+case "$staged" in
+    *quadraui-binding-core/*|*quadraui/src/*|*quadraui-py/src/lib.rs*|*scripts/gen_wire_types.py*)
+        ;;
+    *)
+        gfy_chain pre-commit "$@"
+        ;;
+esac
+
+echo "[pre-commit] wire-surface files staged -- checking wire.pyi/wire.d.ts/_quadraui.pyi are current..." >&2
+if ! python3 scripts/gen_wire_types.py --check; then
+    echo "[pre-commit] wire types are stale -- run: python3 scripts/gen_wire_types.py, then re-stage and commit." >&2
+    echo "[pre-commit] to skip (e.g. no Rust toolchain handy): WIRE_TYPES_SKIP_REGEN_CHECK=1 git commit ..." >&2
+    exit 1
+fi
+
+gfy_chain pre-commit "$@"
