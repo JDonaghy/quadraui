@@ -922,6 +922,34 @@ mod tests {
         assert!(picker.paths.marked.is_empty());
     }
 
+    /// A *file dialog's* directory rows are not markable: its marks must
+    /// resolve to paths it can open, and a directory can't be opened as a
+    /// file (`TuiPlatformServices::show_file_open_dialog_multi` would
+    /// otherwise hand a directory path to a host expecting a file).
+    #[test]
+    fn multi_select_cannot_mark_a_directory_row() {
+        let tmp = scratch_dir_with(&[], &["sub"]);
+        let mut picker =
+            FilePicker::new(FilePickerMode::Open, tmp.path(), vec![]).with_multi_select(true);
+        let idx = picker
+            .paths
+            .filtered
+            .iter()
+            .position(|p| p == &PathBuf::from("sub"))
+            .expect("sub listed");
+        picker.paths.selected = idx;
+        let tab = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        assert_eq!(drive(&mut picker, &tab, 10), Handled::Consumed);
+        assert!(
+            picker.paths.marked.is_empty(),
+            "Tab on a directory row must not mark it in a file dialog"
+        );
+    }
+
     /// A mark is tracked by path identity, not list index, so it survives
     /// a fuzzy filter that reorders or narrows `filtered` out from under
     /// it.
