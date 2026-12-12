@@ -864,6 +864,9 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     ("open_path", ServiceHonesty::AlwaysReal),
     ("move_to_trash", ServiceHonesty::AlwaysReal),
     ("restore_from_trash", ServiceHonesty::AlwaysReal),
+    // `list_trash` returns `ServiceResult<Vec<TrashItem>>` directly — same
+    // always-real-`Result` shape as `restore_from_trash` just above.
+    ("list_trash", ServiceHonesty::AlwaysReal),
     ("beep", ServiceHonesty::AlwaysReal),
     // `system_theme` returns `ServiceResult<SystemTheme>`
     // directly — same reasoning as `open_url_result` just above: the
