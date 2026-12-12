@@ -2080,6 +2080,7 @@ class TextInput(TypedDict):
     cursor_line: NotRequired[int]  # Cursor line index.
     has_focus: NotRequired[bool]  # Whether the input has keyboard focus.
     id: WidgetId
+    line_spans: NotRequired[Optional[List[List[StyledSpan]]]]  # Optional per-line styled spans overlaying `Self::lines` for syntax highlighting (keyword colour, string colour, …): entry `i` styles `lines[i]`.
     lines: List[str]  # One entry per logical line.
     placeholder: NotRequired[Optional[str]]  # Optional placeholder shown when `lines` is empty or contains a single empty string.
     scroll_col: NotRequired[int]  # Horizontal scroll, in char columns.

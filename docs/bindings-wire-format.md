@@ -4400,6 +4400,7 @@ Multi-line text input. Text is stored as one entry per line — empty lines are 
 | `cursor_line` | `number` | no | Cursor line index. |
 | `has_focus` | `boolean` | no | Whether the input has keyboard focus. |
 | `id` | `WidgetId` | yes |  |
+| `line_spans` | `StyledSpan[][] \| null` | no | Optional per-line styled spans overlaying `Self::lines` for syntax highlighting (keyword colour, string colour, …): entry `i` styles `lines[i]`. |
 | `lines` | `string[]` | yes | One entry per logical line. |
 | `placeholder` | `string \| null` | no | Optional placeholder shown when `lines` is empty or contains a single empty string. |
 | `scroll_col` | `number` | no | Horizontal scroll, in char columns. |

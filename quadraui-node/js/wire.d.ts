@@ -2034,6 +2034,7 @@ export interface TextInput {
   cursor_line?: number; // Cursor line index.
   has_focus?: boolean; // Whether the input has keyboard focus.
   id: WidgetId;
+  line_spans?: StyledSpan[][] | null; // Optional per-line styled spans overlaying `Self::lines` for syntax highlighting (keyword colour, string colour, …): entry `i` styles `lines[i]`.
   lines: string[]; // One entry per logical line.
   placeholder?: string | null; // Optional placeholder shown when `lines` is empty or contains a single empty string.
   scroll_col?: number; // Horizontal scroll, in char columns.
