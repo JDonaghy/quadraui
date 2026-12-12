@@ -2806,6 +2806,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `text_field` | `TextField` | no |  |
 | `text_input` | `TextInput` | no |  |
 | `textarea` | `TextArea` | no |  |
+| `title_bar` | `boolean \| null` | no | Designates this leaf as title-bar content (see `crate::layout::LayoutNode::TitleBarContent`) rather than an ordinary in-window node. |
 | `toolbar` | `Toolbar` | no |  |
 | `tree` | `TreeView` | no |  |
 | `tree_table` | `TreeTable` | no |  |

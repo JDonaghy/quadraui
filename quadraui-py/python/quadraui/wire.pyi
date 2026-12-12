@@ -1056,6 +1056,7 @@ LayoutLeafNode = TypedDict(
         "text_field": NotRequired[TextField],
         "text_input": NotRequired[TextInput],
         "textarea": NotRequired[TextArea],
+        "title_bar": NotRequired[Optional[bool]],  # Designates this leaf as title-bar content (see `crate::layout::LayoutNode::TitleBarContent`) rather than an ordinary in-window node.
         "toolbar": NotRequired[Toolbar],
         "tree": NotRequired[TreeView],
         "tree_table": NotRequired[TreeTable],
