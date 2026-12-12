@@ -1035,6 +1035,7 @@ export interface LayoutLeafNode {
   text_field?: TextField;
   text_input?: TextInput;
   textarea?: TextArea;
+  title_bar?: boolean | null; // Designates this leaf as title-bar content (see `crate::layout::LayoutNode::TitleBarContent`) rather than an ordinary in-window node.
   toolbar?: Toolbar;
   tree?: TreeView;
   tree_table?: TreeTable;
