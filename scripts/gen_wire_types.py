@@ -1162,6 +1162,8 @@ RETURN_OVERRIDES: Dict[Tuple[str, str], str] = {
     ("QuiApp", "style"): "Dict[str, Any]",
     ("QuiApp", "system_theme"): "SystemTheme",
     ("QuiApp", "check_for_update"): "Optional[Mapping[str, Any]]",
+    ("QuiApp", "list_trash"): "List[Mapping[str, Any]]",
+    ("QuiAppActions", "list_trash"): "List[Mapping[str, Any]]",
 }
 
 
