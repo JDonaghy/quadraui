@@ -909,24 +909,6 @@ impl DataTable {
         self.selected_idx == Some(idx) || self.selected_indices.contains(&idx)
     }
 
-    /// [`Self::row_height`] resolved against the backend's own row height:
-    /// the override when set and positive, else `backend` unchanged. Every
-    /// layout/paint/measure entry point calls this once on the raw
-    /// `ctx.line_height` it would otherwise use directly, so an override
-    /// reaches geometry, scrolling and hit-testing identically everywhere.
-    ///
-    /// `backend <= 1.0` is passed through unchanged regardless of
-    /// `self.row_height` — TUI's cell-grid convention ([`Self::row_height`]
-    /// has no effect there, same reasoning as
-    /// [`crate::primitive::LayoutCtx::resolve_row_height`]'s identical
-    /// guard), so a call site never has to branch on backend first.
-    fn effective_row_height(&self, backend: f32) -> f32 {
-        if backend <= 1.0 {
-            return backend;
-        }
-        self.row_height.filter(|h| *h > 0.0).unwrap_or(backend)
-    }
-
     /// [`Self::cell_padding_x`], clamped to `0.0` — the inset every
     /// column's content shrinks by on both sides, on every backend.
     pub(crate) fn padding_x(&self) -> f32 {
@@ -2854,6 +2836,24 @@ impl DataTable {
     all(feature = "macos", target_os = "macos")
 ))]
 impl DataTable {
+    /// [`Self::row_height`] resolved against the backend's own row height:
+    /// the override when set and positive, else `backend` unchanged. Every
+    /// layout/paint/measure entry point calls this once on the raw
+    /// `ctx.line_height` it would otherwise use directly, so an override
+    /// reaches geometry, scrolling and hit-testing identically everywhere.
+    ///
+    /// `backend <= 1.0` is passed through unchanged regardless of
+    /// `self.row_height` — TUI's cell-grid convention ([`Self::row_height`]
+    /// has no effect there, same reasoning as
+    /// [`crate::primitive::LayoutCtx::resolve_row_height`]'s identical
+    /// guard), so a call site never has to branch on backend first.
+    fn effective_row_height(&self, backend: f32) -> f32 {
+        if backend <= 1.0 {
+            return backend;
+        }
+        self.row_height.filter(|h| *h > 0.0).unwrap_or(backend)
+    }
+
     /// The unwindowed layout at an explicit sub-row `scroll_px`.
     fn layout_at(
         &self,
