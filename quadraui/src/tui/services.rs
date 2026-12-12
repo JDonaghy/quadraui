@@ -2095,9 +2095,7 @@ impl PlatformServices for TuiPlatformServices {
         crate::desktop::restore_from_trash(path)
     }
 
-    /// [`crate::desktop::list_trash`] — full support on the same Windows/
-    /// freedesktop.org-Unix targets [`Self::restore_from_trash`] already
-    /// has.
+    /// [`crate::desktop::list_trash`] — same targets as [`Self::restore_from_trash`].
     fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
         crate::desktop::list_trash()
     }
