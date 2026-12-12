@@ -111,6 +111,8 @@ mod demo;
 mod dialog_table_demo;
 #[path = "../examples/common/diff_view_demo.rs"]
 mod diff_view_demo;
+#[path = "../examples/common/editor_widget.rs"]
+mod editor_widget_ex;
 #[path = "../examples/common/file_dialog_demo.rs"]
 mod file_dialog_demo;
 #[path = "../examples/common/file_picker_app.rs"]
@@ -122,8 +124,6 @@ mod float_app;
 // `LEFT_ID`/`RIGHT_ID`/`STATUS_ID` are consumed below, but the demo's own
 // `focus_label`/`Default` impl aren't — `examples/common/mod.rs`'s blanket
 // `#![allow(dead_code)]` doesn't reach this file's `#[path]` include.
-#[path = "../examples/common/editor_widget.rs"]
-mod editor_widget_ex;
 #[path = "../examples/common/focus_demo.rs"]
 #[allow(dead_code)]
 mod focus_demo;

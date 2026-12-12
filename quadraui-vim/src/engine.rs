@@ -406,6 +406,20 @@ impl VimEngine {
         self.pending != Pending::None
     }
 
+    /// Whether the next key in Normal mode would continue an in-progress
+    /// command rather than start a fresh one: a pending `f`/`g` chord
+    /// ([`Self::has_normal_pending`]) or a count prefix already typed
+    /// (`3` before `u`). A host driving this engine through a key or two
+    /// of its own, outside [`Self::handle_key_mod`] — `quadraui-editor`'s
+    /// `VimKeymap` deciding whether to treat `u`/`Ctrl-R` as its own
+    /// undo/redo — checks this first: intercepting a key the engine was
+    /// still waiting on (the `u` in `fu`, or the `u` after a bare `3`)
+    /// would both discard the pending state and eat the key the engine
+    /// needed next.
+    pub fn has_pending_normal_input(&self) -> bool {
+        self.has_normal_pending() || self.pending_count.is_some()
+    }
+
     pub(crate) fn handle_normal_key<B: TextBuffer>(
         &mut self,
         buf: &mut B,

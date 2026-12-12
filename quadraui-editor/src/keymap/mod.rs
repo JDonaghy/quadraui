@@ -79,6 +79,18 @@ pub trait Keymap {
     fn detach(&mut self) -> Vec<Effect> {
         Vec::new()
     }
+
+    /// Whether the next key would continue an in-progress multi-key
+    /// command or count prefix rather than start a fresh one — a host
+    /// that intercepts specific keys itself before offering them to
+    /// [`Self::handle_key`] (an app layer binding `u`/`Ctrl-R` to undo/redo
+    /// ahead of the keymap) checks this first, since intercepting a key
+    /// the keymap was still waiting on would both discard its pending
+    /// state and eat the key it needed next. `false` by default:
+    /// `VsCodeKeymap`'s grammar has no multi-key waiting state of its own.
+    fn has_pending_normal_input(&self) -> bool {
+        false
+    }
 }
 
 /// Adapts `quadraui-edit`'s [`EditEngine`] to [`Keymap`]. Every call is a
@@ -191,6 +203,10 @@ impl Keymap for VimKeymap {
 
     fn detach(&mut self) -> Vec<Effect> {
         self.engine.abandon_insert_session()
+    }
+
+    fn has_pending_normal_input(&self) -> bool {
+        self.engine.has_pending_normal_input()
     }
 }
 
