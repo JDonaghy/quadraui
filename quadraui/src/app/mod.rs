@@ -51,6 +51,7 @@
 //! so a `View` also runs under any backend's `run`, a test driver
 //! (`TuiDriver::new(Run::new(app), w, h)`) or an embedding host.
 
+mod editor;
 mod node;
 mod run;
 mod view;
@@ -62,3 +63,8 @@ pub use node::{
 pub use run::run_tui;
 pub use run::{run_native, run_native_with, NativeOptions, Run};
 pub use view::{Command, View};
+
+pub use editor::{EditorInput, EditorWidget, Highlighter};
+/// The editor document model [`EditorWidget`] shows: documents, views,
+/// undo and the vim/VS Code keymaps.
+pub use quadraui_editor;
