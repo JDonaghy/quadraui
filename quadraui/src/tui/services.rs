@@ -324,7 +324,7 @@ use std::rc::Rc;
 use crate::backend::DrawsPrimitives;
 use crate::backend::{
     Backend, BackendError, Clipboard, Display, FileDialogOptions, MessageDialogChoice,
-    MessageDialogOptions, Notification, PlatformServices, ServiceResult, SystemTheme,
+    MessageDialogOptions, Notification, PlatformServices, ServiceResult, SystemTheme, TrashItem,
 };
 use crate::compose::{
     FilePicker, FilePickerMode, FolderPicker, Handled, MessageDialog, MessageDialogState,
@@ -2190,6 +2190,11 @@ impl PlatformServices for TuiPlatformServices {
         resume_result.map_err(|err| BackendError::PlatformFailure {
             context: format!("run_in_terminal: resuming the terminal failed: {err}"),
         })
+    }
+
+    /// [`crate::desktop::list_trash`] — same targets as [`Self::restore_from_trash`].
+    fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
+        crate::desktop::list_trash()
     }
 
     /// BEL (`\x07`), written to both stdout and (Unix) `/dev/tty` for the

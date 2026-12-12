@@ -869,6 +869,9 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     // over" signal (`Unsupported` on every GUI backend and on a TUI session
     // with no live terminal wired).
     ("run_in_terminal", ServiceHonesty::AlwaysReal),
+    // `list_trash` returns `ServiceResult<Vec<TrashItem>>` directly — same
+    // always-real-`Result` shape as `restore_from_trash` just above.
+    ("list_trash", ServiceHonesty::AlwaysReal),
     ("beep", ServiceHonesty::AlwaysReal),
     // `system_theme` returns `ServiceResult<SystemTheme>`
     // directly — same reasoning as `open_url_result` just above: the

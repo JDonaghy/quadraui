@@ -2489,6 +2489,7 @@ impl QuiAppWaker {
 /// `send_notification`,
 /// `open_path`,
 /// `reveal_in_file_manager`, `move_to_trash`, `restore_from_trash`,
+/// `list_trash`,
 /// `set_title`, `set_document_edited`, `set_represented_filename`,
 /// `set_tray_icon`, `set_tray_tooltip`, `set_tray_menu`, `set_cursor`,
 /// `set_focus`,
@@ -2535,7 +2536,10 @@ impl QuiAppWaker {
 /// `clipboard_write_file_list` are the one exception to "queued, applied
 /// after the handler returns": see
 /// [`QuiAppActions::clipboard_write_text`]'s own doc for why those apply
-/// immediately instead.
+/// immediately instead. [`Self::list_trash`] is a second: it is a query
+/// with a value to hand back right away, not a command, so it reads off
+/// the same backend-neutral [`TuiBackend`] those three clipboard methods
+/// already share rather than queuing anything.
 #[pyclass(module = "quadraui", unsendable)]
 struct QuiAppActions {
     queue: Rc<RefCell<VecDeque<DeferredAction>>>,
@@ -2657,6 +2661,25 @@ impl QuiAppActions {
             .borrow_mut()
             .push_back(DeferredAction::RunInTerminal(argv));
         Ok(())
+    }
+
+    /// Lists every item currently in the platform trash/recycle bin —
+    /// same shape as `QuiApp::list_trash`. Unlike every other method on
+    /// this page, this is a query with a value to hand back immediately,
+    /// not a command to queue — so it is the trash-side exception
+    /// [`Self::clipboard_write_text`]'s own doc already names for
+    /// `clipboard_read_file_list`/`clipboard_write_file_list`: it reads
+    /// off a fresh, backend-neutral [`TuiBackend`] right away via
+    /// [`with_clipboard_backend`] (the same `trash`-crate-backed
+    /// implementation every real backend shares, so which backend answers
+    /// it is immaterial) rather than touching `queue`.
+    fn list_trash(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let items =
+            with_clipboard_backend(&self.clipboard, |backend| backend.services().list_trash())
+                .map_err(|err| InternalError::new_err(format!("list_trash: {err:?}")))?;
+        pythonize::pythonize(py, &items)
+            .map(|v| v.unbind())
+            .map_err(|err| InternalError::new_err(format!("list_trash: {err}")))
     }
 
     /// Queues a [`DeferredAction::Title`] — same argument as
@@ -5576,6 +5599,33 @@ impl QuiApp {
                 .services()
                 .run_in_terminal(&argv)
                 .map_err(|err| InternalError::new_err(format!("run_in_terminal: {err:?}")))
+        })
+    }
+
+    /// Lists every item currently in the platform trash/recycle bin --
+    /// [`quadraui::PlatformServices::list_trash`] -- as a list of
+    /// `{"id": str, "original_path": str, "time_deleted": int}` dicts, the
+    /// enumeration side of [`Self::move_to_trash`]/[`Self::restore_from_trash`]'s
+    /// write side. Same full support on the headless `TuiBackend` built
+    /// for Windows or Linux those two already have, and the identical
+    /// `InternalError` on macOS where no listing API exists. Raises
+    /// `InternalError` on a real filesystem failure too.
+    ///
+    /// Same handler restriction as `reveal_in_file_manager` -- call
+    /// [`QuiAppActions::list_trash`] (via [`QuiApp::actions`]) from a
+    /// handler instead.
+    fn list_trash(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let mut this = guard_against_reentrant_call(&slf, py, "list_trash")?;
+        this.guarded(|app| {
+            let items = app
+                .driver
+                .backend()
+                .services()
+                .list_trash()
+                .map_err(|err| InternalError::new_err(format!("list_trash: {err:?}")))?;
+            pythonize::pythonize(py, &items)
+                .map(|v| v.unbind())
+                .map_err(|err| InternalError::new_err(format!("list_trash: {err}")))
         })
     }
 
