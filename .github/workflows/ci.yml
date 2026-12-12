@@ -654,39 +654,40 @@ jobs:
       - name: Backend line-count ratchet
         run: python3 scripts/backend_loc_ratchet.py
 
-  wire-types-check:
-    # Staleness + acceptance gate for the generated wire types, native-
-    # extension stub, and Markdown reference page (`scripts/
-    # gen_wire_types.py`): fails if regenerating would change any committed
-    # output (`quadraui-py/python/quadraui/wire.pyi`,
-    # `quadraui-node/js/wire.d.ts`, `quadraui-py/python/quadraui/
-    # _quadraui.pyi`, and the generated section of
-    # `docs/bindings-wire-format.md`), if the "good" fixture
-    # scripts (`scripts/fixtures/wire_types_sample.{py,ts}`, or every real
-    # example under `quadraui-py/examples/` for the `_quadraui.pyi` side)
-    # fail to type-check under `mypy --strict`/`pyright`/`tsc --strict`, or if the
-    # "bad" misspelled-key fixtures
-    # (`scripts/fixtures/wire_types_sample_bad.{py,ts}`) type-check clean
-    # when they should not. `gen_wire_types.py` reads its wire-data schema
-    # from `quadraui-binding-core`'s `export_wire_schema` binary (built with
-    # `--features schema`), which derives one JSON Schema document from the
-    # Rust wire types with `schemars` -- so a field added to a registered
-    # descriptor reaches the generated `.pyi`/`.d.ts` with no hand edit,
-    # and the regeneration step below catches a committed file that was
-    # not regenerated. The `wire::schema` tests validate decoder-accepted
-    # samples of every registered kind against that schema.
-    # `_quadraui.pyi`'s own source of truth is instead
+  wire-types-staleness:
+    # Fast staleness gate for the generated wire types, native-extension
+    # stub, and Markdown reference page (`scripts/gen_wire_types.py`): fails
+    # if regenerating would change any committed output
+    # (`quadraui-py/python/quadraui/wire.pyi`, `quadraui-node/js/wire.d.ts`,
+    # `quadraui-py/python/quadraui/_quadraui.pyi`, and the generated section
+    # of `docs/bindings-wire-format.md`). `gen_wire_types.py` reads its
+    # wire-data schema from `quadraui-binding-core`'s `export_wire_schema`
+    # binary (built with `--features schema`), which derives one JSON
+    # Schema document from the Rust wire types with `schemars` -- so a field
+    # added to a registered descriptor reaches the generated `.pyi`/`.d.ts`
+    # with no hand edit, and the regeneration step below catches a committed
+    # file that was not regenerated. The `wire::schema` tests validate
+    # decoder-accepted samples of every registered kind against that
+    # schema. `_quadraui.pyi`'s own source of truth is instead
     # `quadraui-py/src/lib.rs`'s `#[pymethods]`/`#[pyfunction]` items,
     # parsed by `gen_wire_types.py` directly, so a method signature change
     # there is caught by the same `--check`.
-    name: Wire types (generated .pyi / .d.ts) staleness + type-check
+    #
+    # A forgotten regen is, in practice, the common failure here, and this
+    # job needs only a Rust toolchain plus stdlib Python -- no
+    # mypy/pyright/typescript install -- so it reports that failure in the
+    # time it takes to build one Rust binary rather than after
+    # `wire-types-check` has also finished installing its much slower
+    # type-check tooling. `wire-types-check` depends on this job via
+    # `needs:`, so it never spends that install on a PR this job alone
+    # already fails.
+    name: Wire types (generated .pyi / .d.ts) staleness
     runs-on: ubuntu-latest
     needs: bump-shape
     if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
-    # #1292: a Rust build of the schema exporter, a Python regeneration
-    # pass, and two small `mypy --strict`/`tsc --strict` fixture runs; a
-    # healthy run is well under 15 minutes including dependency installs.
-    timeout-minutes: 20
+    # One Rust build of the schema exporter plus one Python regeneration
+    # pass; a healthy run is a few minutes, almost all of it the Rust build.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -694,12 +695,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Wire schema tests (schemars export vs. the decoder)
+        run: cargo test -p quadraui-binding-core --features schema --lib wire::schema
+      - name: Check wire types are not stale
+        run: python3 scripts/gen_wire_types.py --check
+
+  wire-types-check:
+    # Type-check gate for the generated wire types and native-extension
+    # stub: fails if the "good" fixture scripts
+    # (`scripts/fixtures/wire_types_sample.{py,ts}`, or every real example
+    # under `quadraui-py/examples/` for the `_quadraui.pyi` side) fail to
+    # type-check under `mypy --strict`/`pyright`/`tsc --strict`, or if the
+    # "bad" misspelled-key fixtures
+    # (`scripts/fixtures/wire_types_sample_bad.{py,ts}`) type-check clean
+    # when they should not. Runs only after `wire-types-staleness` confirms
+    # the committed outputs are current, so it never spends its
+    # mypy/pyright/tsc installs type-checking a file that staleness alone
+    # already dooms; `WIRE_TYPES_SKIP_REGEN_CHECK` tells
+    # `check_wire_types.sh` to skip its own (now redundant) regen check, so
+    # this job needs no Rust toolchain at all.
+    name: Wire types (generated .pyi / .d.ts) type-check
+    runs-on: ubuntu-latest
+    needs: [bump-shape, wire-types-staleness]
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    # #1292: two small `mypy --strict`/`tsc --strict` fixture runs; a
+    # healthy run is well under 15 minutes including dependency installs.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Wire schema tests (schemars export vs. the decoder)
-        run: cargo test -p quadraui-binding-core --features schema --lib wire::schema
-      - name: Regenerate + type-check wire types
+      - name: Type-check wire types
+        env:
+          WIRE_TYPES_SKIP_REGEN_CHECK: "1"
         run: scripts/check_wire_types.sh
 
   lockfile-check:

@@ -15,9 +15,10 @@ types (`quadraui-binding-core/src/wire/schema.rs`) -- the same schema that
 produces `quadraui-py/python/quadraui/wire.pyi` and
 `quadraui-node/js/wire.d.ts`. A hand-edit to the generated section is
 overwritten the next time the script runs, and `scripts/gen_wire_types.py
---check` (wired into CI's `wire-types-check` job) fails if the committed
-page doesn't match a fresh generation. Everything above *Generated
-reference* is hand-written prose and is left untouched by the generator.
+--check` (wired into CI's `wire-types-staleness` job) fails if the
+committed page doesn't match a fresh generation. Everything above
+*Generated reference* is hand-written prose and is left untouched by the
+generator.
 
 ## Node kinds
 
