@@ -951,6 +951,8 @@ pub(crate) mod cell_paint {
             theme.muted_fg
         } else if let Some(intent) = intent_fg {
             intent
+        } else if matches!(button.variant, ButtonVariant::Primary) {
+            theme.button_primary_fg()
         } else {
             theme.foreground
         };
@@ -1126,6 +1128,28 @@ pub(crate) mod cell_paint {
         #[test]
         fn primary_paint_and_hit_round_trip_at_nonzero_origin() {
             primary_round_trip_at(7, 13);
+        }
+
+        /// A `Primary` button's label paints `theme.button_primary_fg()`,
+        /// not `theme.foreground` — against a bright accent fill (gold),
+        /// the fixed `foreground` would be low-contrast where the derived
+        /// colour reads clearly.
+        #[test]
+        fn primary_variant_label_uses_button_primary_fg_not_plain_foreground() {
+            let area = RRect::new(0, 0, 8, 1);
+            let mut theme = Theme::default();
+            theme.accent_bg = crate::types::Color::rgb(230, 190, 20); // gold
+            let button = mk_button("OK");
+
+            let (buf, _) = paint_button(area, &button, &theme);
+
+            let label_fg = cell_fg(&buf, 2, 0);
+            assert_eq!(label_fg, ratatui_color(theme.button_primary_fg()));
+            assert_ne!(
+                label_fg,
+                ratatui_color(theme.foreground),
+                "a bright accent fill must not paint its label in the plain foreground colour"
+            );
         }
 
         #[test]
@@ -1637,6 +1661,8 @@ pub(crate) mod native_surface_paint {
         if !button.label.is_empty() || button.icon.is_some() {
             let fg = if button.disabled {
                 theme.muted_fg
+            } else if matches!(button.variant, ButtonVariant::Primary) {
+                theme.button_primary_fg()
             } else {
                 theme.foreground
             };
@@ -1960,6 +1986,34 @@ pub(crate) mod native_surface_paint {
 
             let (_, _, fill) = surface.fills.first().expect("button must paint a fill");
             assert_eq!(*fill, theme.button_warning_bg());
+        }
+
+        /// A `Primary` button's label paints `theme.button_primary_fg()`,
+        /// not the plain `theme.foreground` every other variant uses —
+        /// against a bright accent fill (gold), `foreground`'s light text
+        /// would read as low-contrast where the derived colour stays
+        /// legible.
+        #[test]
+        fn primary_variant_label_uses_button_primary_fg_not_plain_foreground() {
+            let mut button = Button::new(WidgetId::new("b"), "Run");
+            button.variant = ButtonVariant::Primary;
+            let mut theme = Theme::default();
+            theme.accent_bg = Color::rgb(230, 190, 20); // gold
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            let (_, _, label_fg) = surface
+                .text_runs
+                .iter()
+                .find(|(_, text, _)| text == "Run")
+                .expect("button must paint its label text");
+            assert_eq!(*label_fg, theme.button_primary_fg());
+            assert_ne!(
+                *label_fg, theme.foreground,
+                "a bright accent fill must not paint its label in the plain foreground colour"
+            );
         }
 
         #[test]
