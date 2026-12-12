@@ -234,8 +234,12 @@ pub enum TreeTableControllerEvent {
         id: NodeId,
         position: crate::event::Point,
     },
-    /// User dragged a column divider to resize.
-    ColumnResized { col: usize, width: f32 },
+    /// User dragged a column divider to resize — see
+    /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed ([`TreeTableController::selection_mode`]
     /// `Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move,
     /// Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. `ids` are
@@ -747,8 +751,8 @@ impl TreeTableController {
             TreeTableEvent::ChildrenRequested { .. } | TreeTableEvent::Scroll { .. } => {
                 TreeTableControllerEvent::Consumed
             }
-            TreeTableEvent::ColumnResized { col, width } => {
-                TreeTableControllerEvent::ColumnResized { col, width }
+            TreeTableEvent::ColumnResized { col, overrides } => {
+                TreeTableControllerEvent::ColumnResized { col, overrides }
             }
             TreeTableEvent::ContextMenuRequested { idx, position, .. } => match id_at(idx) {
                 Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, position },
@@ -1409,8 +1413,8 @@ impl Interactive for TreeTableModel {
             TreeTableControllerEvent::ContextMenuRequested { id, position } => {
                 Some(TreeTableModelEvent::ContextMenuRequested { id, position })
             }
-            TreeTableControllerEvent::ColumnResized { col, width } => {
-                Some(TreeTableModelEvent::ColumnResized { col, width })
+            TreeTableControllerEvent::ColumnResized { col, overrides } => {
+                Some(TreeTableModelEvent::ColumnResized { col, overrides })
             }
             TreeTableControllerEvent::SelectionSet { ids } => {
                 Some(TreeTableModelEvent::SelectionSet { ids })
@@ -2207,11 +2211,14 @@ mod tests {
             );
             assert_eq!(ev, TreeTableControllerEvent::Consumed);
             let ev = c.handle(&mouse_moved(14.0, 0.0), &mut backend, rect, two_columns);
+            // Reciprocal resize: column 0 and column 1, the last column,
+            // trade space — the same `DataTableLayout::drag_divider` a
+            // direct call against this same layout would produce.
             assert_eq!(
                 ev,
                 TreeTableControllerEvent::ColumnResized {
                     col: 0,
-                    width: 14.0
+                    overrides: vec![Some(14.0), Some(5.0)],
                 }
             );
         }
@@ -2687,7 +2694,7 @@ mod tests {
                 run(&m, &mut state, drag),
                 Handled::Event(TreeTableModelEvent::ColumnResized {
                     col: 0,
-                    width: 14.0
+                    overrides: vec![Some(14.0), Some(16.0)],
                 })
             );
         }

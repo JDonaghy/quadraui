@@ -4646,7 +4646,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ChildrenRequested` | `_TreeTableControllerWireEventChildrenRequested` | A lazy branch (`has_children` with no `children`) was expanded for the first time. |
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
 | `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
-| `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize. |
+| `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape. |
 | `SelectionSet` | `_TreeTableControllerWireEventSelectionSet` | The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. |
 
 <a id="wire-treetableevent"></a>
@@ -4664,7 +4664,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowDoubleClicked` | `_TreeTableEventRowDoubleClicked` | User double-clicked a row. |
 | `Scroll` | `_TreeTableEventScroll` | User scrolled the table. |
 | `ScrollChanged` | `_TreeTableEventScrollChanged` | The widget scrolled — a wheel, a scrollbar gesture, or a move that brought the selection into view. |
-| `ColumnResized` | `_TreeTableEventColumnResized` | User dragged a column divider to resize. |
+| `ColumnResized` | `_TreeTableEventColumnResized` | User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape. |
 | `SelectionSet` | `_TreeTableEventSelectionSet` | The full multi-selection changed. |
 | `ToggleExpanded` | `_TreeTableEventToggleExpanded` | The chevron was clicked, or Left/Right/Space resolved to an expand/collapse. |
 | `ChildrenRequested` | `_TreeTableEventChildrenRequested` | Expanding a `TreeTableNode::children_pending` branch: the app should load its children and supply them, clearing the flag. |
@@ -5171,7 +5171,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
-| `width` | `number` | yes |  |
+| `overrides` | `(number \| null)[]` | yes |  |
 
 <a id="wire-_datatableeventcontextmenurequested"></a>
 #### `_DataTableEventContextMenuRequested`
@@ -7042,7 +7042,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
-| `width` | `number` | yes |  |
+| `overrides` | `(number \| null)[]` | yes |  |
 
 <a id="wire-_treetablecontrollerwireeventcontextmenurequested"></a>
 #### `_TreeTableControllerWireEventContextMenuRequested`
@@ -7103,7 +7103,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
-| `width` | `number` | yes |  |
+| `overrides` | `(number \| null)[]` | yes |  |
 
 <a id="wire-_treetableeventcontextmenurequested"></a>
 #### `_TreeTableEventContextMenuRequested`

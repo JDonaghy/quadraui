@@ -498,8 +498,12 @@ pub enum TreeTableEvent {
     /// brought the selection into view. The app stores `scroll_offset`
     /// as `table.scroll_offset`.
     ScrollChanged { scroll_offset: usize },
-    /// User dragged a column divider to resize.
-    ColumnResized { col: usize, width: f32 },
+    /// User dragged a column divider to resize — see
+    /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed. `indices`/`paths` are the
     /// complete, sorted, de-duplicated selection, parallel to each other.
     SelectionSet {
@@ -593,8 +597,12 @@ pub enum TreeTableModelEvent {
         id: String,
         position: crate::event::Point,
     },
-    /// User dragged a column divider to resize.
-    ColumnResized { col: usize, width: f32 },
+    /// User dragged a column divider to resize — see
+    /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed (`selection_mode: Multi`): a
     /// Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A
     /// or Ctrl+Space/Insert grew or shrank the set. `ids` are the

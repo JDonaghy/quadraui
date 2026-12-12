@@ -982,7 +982,7 @@ def Table(
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
     on_sort: Optional[Callable[[int, bool], None]] = None,
-    on_column_resized: Optional[Callable[[int, float], None]] = None,
+    on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
     on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
@@ -1008,8 +1008,11 @@ def Table(
     `col` is already sorted ascending, ascending otherwise -- re-sort the rows
     and pass the new `sort` back. `striped` tints every other row,
     `bordered` reserves a frame margin, `column_overrides` holds per-column
-    widths (usually the ones `on_column_resized(col, width)` reported on a
-    divider drag), and `footer` is a pinned summary row.
+    widths (usually the complete list `on_column_resized(col, overrides)`
+    reported on a divider drag -- `col` is the dragged column and
+    `overrides` is the whole `column_overrides`-shaped result, including
+    the column it traded space with, so pass it straight back rather than
+    writing just `overrides[col]`), and `footer` is a pinned summary row.
 
     `window` (an `ItemsWindow`, `{"start": ..., "total": ...}`) says `rows`
     is the loaded slice `start..` of `total` real rows; the table asks for
@@ -1108,7 +1111,7 @@ def TreeTable(
     on_header_click: Optional[Callable[[int], None]] = None,
     on_selection: Optional[Callable[[list[str]], None]] = None,
     on_context_menu: Optional[Callable[[str, Dict[str, float]], None]] = None,
-    on_column_resized: Optional[Callable[[int, float], None]] = None,
+    on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional[bool] = None,
@@ -1158,8 +1161,11 @@ def TreeTable(
     `on_selection(ids)` (`SelectionSet`); pass the set back as
     `selected_ids` to paint it. `on_context_menu(id, position)` fires on
     a right-click (`ContextMenuRequested`); `on_column_resized(col,
-    width)` fires on a divider drag (`ColumnResized`) -- pass the
-    reported widths back as that column's `ColumnDescriptor.width`.
+    overrides)` fires on a divider drag (`ColumnResized`) --
+    `overrides` is the complete resized-column-shaped list (the dragged
+    column and the one it traded space with, by position), so set every
+    non-`None` entry's column's `ColumnDescriptor.width` from it rather
+    than just `overrides[col]`.
 
     `window` (an `ItemsWindow`, `{"start": ..., "total": ...}`) says
     `nodes` is the loaded slice `start..` of `total` real top-level

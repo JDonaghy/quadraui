@@ -2229,7 +2229,7 @@ class TreeTableControllerWireEvent(TypedDict):
     ChildrenRequested: NotRequired[_TreeTableControllerWireEventChildrenRequested]  # A lazy branch (`has_children` with no `children`) was expanded for the first time.
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
     ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
-    ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize.
+    ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableControllerWireEventSelectionSet]  # The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set.
 
 class TreeTableEvent(TypedDict):
@@ -2240,7 +2240,7 @@ class TreeTableEvent(TypedDict):
     RowDoubleClicked: NotRequired[_TreeTableEventRowDoubleClicked]  # User double-clicked a row.
     Scroll: NotRequired[_TreeTableEventScroll]  # User scrolled the table.
     ScrollChanged: NotRequired[_TreeTableEventScrollChanged]  # The widget scrolled — a wheel, a scrollbar gesture, or a move that brought the selection into view.
-    ColumnResized: NotRequired[_TreeTableEventColumnResized]  # User dragged a column divider to resize.
+    ColumnResized: NotRequired[_TreeTableEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableEventSelectionSet]  # The full multi-selection changed.
     ToggleExpanded: NotRequired[_TreeTableEventToggleExpanded]  # The chevron was clicked, or Left/Right/Space resolved to an expand/collapse.
     ChildrenRequested: NotRequired[_TreeTableEventChildrenRequested]  # Expanding a `TreeTableNode::children_pending` branch: the app should load its children and supply them, clearing the flag.
@@ -2502,7 +2502,7 @@ class _DataTableEventColumnFocused(TypedDict):
 
 class _DataTableEventColumnResized(TypedDict):
     col: int
-    width: float
+    overrides: List[Optional[float]]
 
 class _DataTableEventContextMenuRequested(TypedDict):
     idx: int
@@ -3456,7 +3456,7 @@ class _TreeTableControllerWireEventChildrenRequested(TypedDict):
 
 class _TreeTableControllerWireEventColumnResized(TypedDict):
     col: int
-    width: float
+    overrides: List[Optional[float]]
 
 class _TreeTableControllerWireEventContextMenuRequested(TypedDict):
     id: str
@@ -3485,7 +3485,7 @@ class _TreeTableEventChildrenRequested(TypedDict):
 
 class _TreeTableEventColumnResized(TypedDict):
     col: int
-    width: float
+    overrides: List[Optional[float]]
 
 class _TreeTableEventContextMenuRequested(TypedDict):
     idx: int

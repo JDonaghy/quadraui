@@ -577,9 +577,13 @@ class FileManager:
         self.sort = (col, ascending)
         self.detail_cursor.clear()
 
-    def _on_column_resized(self, col: int, width: float) -> None:
-        if 0 <= col < len(self.column_widths):
-            self.column_widths[col] = width
+    def _on_column_resized(self, col: int, overrides: list) -> None:
+        """`overrides` is the complete, reciprocal-resized
+        `column_overrides` -- the dragged column `col` and the one it
+        traded space with -- so it replaces `column_widths` wholesale
+        rather than writing just `overrides[col]`."""
+        if len(overrides) == len(self.column_widths):
+            self.column_widths = overrides
 
     def _on_menu_activate(self, item_id: str) -> None:
         """The one `MenuBar(..., on_activate=...)` callback, naming the
