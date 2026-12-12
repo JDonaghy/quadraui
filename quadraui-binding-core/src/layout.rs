@@ -967,11 +967,14 @@ pub struct LayoutSplitTree {
     pub leaves: Vec<LayoutNode>,
 }
 
-/// Shrinks `area`'s leading (left) edge by `inset`'s own leading-edge
-/// extent — `inset.x + inset.width`, the same union-rect shape
-/// [`quadraui::Backend::titlebar_control_inset`] returns — clamped so a
-/// carve wider than `area` collapses it to zero width rather than going
-/// negative. `area`'s `y`/`height` pass through unchanged: the inset
+/// Shrinks `area`'s leading (left) edge so it starts at `inset`'s own
+/// trailing edge — `inset.x + inset.width`, in the same window coordinates
+/// as `area`, the union-rect shape
+/// [`quadraui::Backend::titlebar_control_inset`] returns. Only the part of
+/// the inset that overlaps `area` is carved: a leaf that already starts
+/// past the window controls loses nothing, and an empty inset carves
+/// nothing. The carve is clamped so an inset wider than `area` collapses
+/// it to zero width rather than going negative. `area`'s `y`/`height` pass through unchanged: the inset
 /// reports how much horizontal room the backend's own window controls
 /// take at the *leading* edge of the title-bar band, not a vertical
 /// claim on it, so a title-bar leaf keeps the band's full height and
@@ -990,7 +993,10 @@ pub struct LayoutSplitTree {
 /// backends, so this crate cannot stand up its own mock implementation
 /// to drive that case end-to-end.
 pub(crate) fn carve_titlebar_leading_edge(area: Rect, inset: Rect) -> Rect {
-    let carve = (inset.x + inset.width).max(0.0).min(area.width);
+    if inset.width <= 0.0 {
+        return area;
+    }
+    let carve = (inset.x + inset.width - area.x).max(0.0).min(area.width);
     Rect::new(area.x + carve, area.y, area.width - carve, area.height)
 }
 
@@ -1158,6 +1164,20 @@ mod tests {
         let area = Rect::new(0.0, 0.0, 200.0, 32.0);
         let carved = carve_titlebar_leading_edge(area, Rect::default());
         assert_eq!(carved, area);
+    }
+
+    /// A leaf offset from the window's leading edge loses only the part of
+    /// the inset that overlaps it, and nothing once it starts past it.
+    #[test]
+    fn carve_titlebar_leading_edge_is_relative_to_the_area_origin() {
+        let inset = Rect::new(4.0, 6.0, 70.0, 16.0);
+        let overlapping = Rect::new(50.0, 0.0, 100.0, 32.0);
+        assert_eq!(
+            carve_titlebar_leading_edge(overlapping, inset),
+            Rect::new(74.0, 0.0, 76.0, 32.0)
+        );
+        let past = Rect::new(120.0, 0.0, 80.0, 32.0);
+        assert_eq!(carve_titlebar_leading_edge(past, inset), past);
     }
 
     /// An inset wider than `area` itself collapses the carved rect to
