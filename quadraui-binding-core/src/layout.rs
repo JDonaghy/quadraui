@@ -973,8 +973,21 @@ pub(crate) fn carve_titlebar_leading_edge(area: Rect, inset: Rect) -> Rect {
     if inset.width <= 0.0 {
         return area;
     }
-    let carve = (inset.x + inset.width - area.x).max(0.0).min(area.width);
+    let carve = (titlebar_leading_extent(inset) - area.x)
+        .max(0.0)
+        .min(area.width);
     Rect::new(area.x + carve, area.y, area.width - carve, area.height)
+}
+
+/// The most [`carve_titlebar_leading_edge`] can take off any area: the
+/// inset's trailing x (`inset.x + inset.width`), or zero for an empty
+/// inset. A `TitleBarContent`'s natural width adds this so the carve never
+/// eats into the wrapped leaf's own natural extent.
+pub(crate) fn titlebar_leading_extent(inset: Rect) -> f32 {
+    if inset.width <= 0.0 {
+        return 0.0;
+    }
+    (inset.x + inset.width).max(0.0)
 }
 
 /// One id-addressable primitive inside a layout tree, decoded from a

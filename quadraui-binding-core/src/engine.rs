@@ -5791,6 +5791,80 @@ mod tests {
         );
     }
 
+    /// Resolves and paints one wire-decoded layout tree over the full
+    /// viewport, the path a binding's render callback takes.
+    struct DecodedLayoutLogic {
+        value: serde_json::Value,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl AppLogic for DecodedLayoutLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut node =
+                crate::wire::decode_layout_node("layout", &self.value).expect("valid layout tree");
+            resolve_layout_node(&self.engine, backend, area, &mut node);
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// A `"size": "Content"` `title_bar` leaf inside a row paints at its
+    /// wrapped widget's own natural width — the same width the identical
+    /// leaf gets without the `title_bar` key — rather than collapsing to
+    /// zero, under a stretched and a centred cross axis alike.
+    #[test]
+    fn a_content_sized_title_bar_leaf_in_a_row_paints_at_its_natural_width() {
+        fn painted_width(title_bar: bool, align: &str) -> f32 {
+            let value = serde_json::json!({
+                "row": [
+                    {
+                        "id": "cc",
+                        "command_center": {"id": "cc", "back_enabled": false, "forward_enabled": false},
+                        "title_bar": title_bar,
+                        "size": "Content",
+                    },
+                    {"id": "rest", "button": {"id": "rest", "label": "Rest"}},
+                ],
+                "align": align.to_lowercase(),
+            });
+            let logic = DecodedLayoutLogic {
+                value,
+                engine: InteractionEngine::new(),
+                sink: RefCell::new(RecordingSink::default()),
+            };
+            let mut driver = TuiDriver::new(logic, 60, 3);
+            driver.render();
+            let hits = driver.app().engine.hit_map();
+            hits.iter()
+                .find_map(|hit| match hit {
+                    PaintedHit::Widget { id, area, .. } if *id == WidgetId::new("cc") => {
+                        Some(area.width)
+                    }
+                    _ => None,
+                })
+                .expect("the command center should have painted a hit")
+        }
+
+        for align in ["Stretch", "Center"] {
+            let bare = painted_width(false, align);
+            let wrapped = painted_width(true, align);
+            assert!(wrapped > 0.0, "title_bar leaf collapsed under {align}");
+            assert!(wrapped < 60.0, "title_bar leaf was not content-sized");
+            assert_eq!(wrapped, bare, "title_bar changed the leaf's width");
+        }
+    }
+
     /// Mirrors [`MinimalLogic`], painting one `"command_center"` widget
     /// leaf instead of a `Button`.
     struct CommandCenterLogic {
