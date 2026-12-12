@@ -149,7 +149,11 @@ pub struct LayoutStyled {
 /// (`Secondary`/`Danger`/`Warning`/disabled) or `accent_bg` (`Primary`),
 /// never `background`, so `{"style": {"bg": "#…"}}` on a `"button"` leaf is
 /// a silent no-op. Use `surface_bg`/`accent_bg` instead — see the table
-/// above for which variant reads which. The same split applies to every
+/// above for which variant reads which. Likewise `fg` colours a
+/// `Secondary`/`Danger`/`Warning`/`Icon` button's label but not a
+/// `Primary` one's: that label paints in
+/// [`quadraui::Theme::button_primary_fg`], derived from `accent_bg` so it
+/// stays legible on the accent fill. The same split applies to every
 /// other bordered/filled surface (`List`, `Dialog`, `Toast`, `Palette`,
 /// `Switch`, `Progress`, `Toolbar`, `FindReplace`, `Float`): `bg` only ever
 /// reaches `background`.

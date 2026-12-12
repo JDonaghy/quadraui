@@ -7506,12 +7506,12 @@ def render():
             let callback = py
                 .eval(
                     c"lambda: {\"row\": [\
-                        {\"id\": \"a\", \"button\": {\"id\": \"a\", \"label\": \"Alpha\"}}, \
+                        {\"id\": \"a\", \"button\": {\"id\": \"a\", \"label\": \"Alpha\", \"variant\": \"Secondary\"}}, \
                         {\
-                            \"id\": \"b\", \"button\": {\"id\": \"b\", \"label\": \"Bravo\"}, \
+                            \"id\": \"b\", \"button\": {\"id\": \"b\", \"label\": \"Bravo\", \"variant\": \"Secondary\"}, \
                             \"style\": {\"fg\": \"#00ff00\"}\
                         }, \
-                        {\"id\": \"c\", \"button\": {\"id\": \"c\", \"label\": \"Charlie\"}}\
+                        {\"id\": \"c\", \"button\": {\"id\": \"c\", \"label\": \"Charlie\", \"variant\": \"Secondary\"}}\
                     ], \"style\": {\"fg\": \"#ff0000\"}}",
                     None,
                     None,
