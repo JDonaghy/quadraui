@@ -168,8 +168,12 @@ test("dragging a divider fires onColumnResized", () => {
   h.dispatch({ MouseDown: { button: "Left", position: { x: 10, y: 0 }, modifiers: {} } });
   h.dispatch({ MouseMoved: { position: { x: 14, y: 0 }, buttons: { left: true, right: false, middle: false } } });
   // Reciprocal resize: column 0 (14) and column 1, the only other
-  // column, trade space -- `10 + 14 - 14 == 10`.
-  assert.deepEqual(seen, [[0, [14, 10]]]);
+  // column, trade space. Column 1's laid-out width before the drag is
+  // not its declared 14 -- the layout stretches the last column to fill
+  // the 40-wide viewport (10 + 14 == 24 of 40), so the pre-drag pair is
+  // `10 + 30 == 40`, and dragging column 0 to 14 leaves `40 - 14 == 26`
+  // for column 1.
+  assert.deepEqual(seen, [[0, [14, 26]]]);
 });
 
 test("a windowed table asks for rows through onRowsRequested", () => {
