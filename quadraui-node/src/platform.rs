@@ -98,6 +98,39 @@ impl QuiApp {
         })
     }
 
+    /// Opens a multi-select file-open picker --
+    /// [`quadraui::PlatformServices::show_file_open_dialog_multi`]. Same
+    /// nested-loop/`queueDialogEvents` story as
+    /// [`Self::show_file_open_dialog`], but the picker lets `Tab` mark more
+    /// than one row before `Enter` confirms, returning every marked path
+    /// (or, with nothing marked, the single highlighted one, wrapped in a
+    /// one-element array). Returns `null` on cancel. Same handler
+    /// restriction as [`Self::show_file_open_dialog`].
+    #[napi(js_name = "showFileOpenDialogMulti")]
+    pub fn show_file_open_dialog_multi(
+        &mut self,
+        env: Env,
+        title: Option<String>,
+        initial_dir: Option<String>,
+        filters: Option<Vec<(String, Vec<String>)>>,
+    ) -> Result<Option<Vec<String>>> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            let opts = FileDialogOptions {
+                title,
+                initial_dir: initial_dir.map(PathBuf::from),
+                initial_filename: None,
+                filters: filters.unwrap_or_default(),
+            };
+            Ok(app
+                .driver
+                .backend()
+                .services()
+                .show_file_open_dialog_multi(opts)
+                .map(|paths| paths.iter().map(|p| p.display().to_string()).collect()))
+        })
+    }
+
     /// Opens a file-save picker --
     /// [`quadraui::PlatformServices::show_file_save_dialog`]. Same
     /// nested-loop/`queueDialogEvents` story as
