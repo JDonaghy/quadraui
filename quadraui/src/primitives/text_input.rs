@@ -26,24 +26,24 @@
 //! ## Why the editing state is a wrapper, not new `TextInput` fields
 //!
 //! [`TextEditor`] is a *wrapper* around `TextInput`, not a set of extra
-//! fields on it, and that split is load-bearing rather than stylistic.
+//! fields on it — not because growing `TextInput`'s field list would
+//! break a downstream consumer (`TextInput` is `#[non_exhaustive]` and
+//! built via `with_*`/`Default`, so a new field is a non-breaking
+//! addition under `docs/PRIMITIVE_RULES.md` rule 8; see
+//! `tests/downstream_struct_literals.rs`), but because the selection
+//! anchor and undo history aren't *content* at all.
 //!
-//! `TextInput` is this crate's public paint-time snapshot type: all eight
-//! of its fields are `pub`, and external consumers construct it with an
-//! **exhaustive struct literal**. Rust gives no way to grow such a
-//! struct without breaking those call sites:
-//!
-//! * a **private** field makes every external `TextInput { .. }` literal
-//!   fail with `E0451`, and `..Default::default()` does *not* rescue it;
-//! * a **public** field makes the same literal fail with `E0063`
-//!   (`missing field`), unless every call site already used `..base`.
-//!
-//! Either way it is a breaking change under this repo's *Downstream
-//! consumers* policy (`CLAUDE.md`) and `docs/PRIMITIVE_RULES.md` rule 8,
-//! whose first preference is "a shape that isn't breaking at all". So
-//! **both** pieces of live editing state — the selection anchor and the
-//! undo history — live on `TextEditor`, and `TextInput`'s field list is
-//! unchanged.
+//! `TextInput` is this crate's public paint-time snapshot type: every
+//! field on it — `lines`, `cursor_line`/`cursor_col`, the optional
+//! [`Self::line_spans`] styling overlay, … — is `Serialize`/
+//! `Deserialize` content the app owns and can rebuild from scratch every
+//! frame. The selection anchor and undo history are the opposite: they
+//! are ephemeral interaction-session state a run of keystrokes
+//! accumulates between frames, the same category as
+//! [`TextInputState`]/[`crate::interactive::Interactive::State`] rather
+//! than something an app would ever construct directly — so **both**
+//! pieces of live editing state live on `TextEditor`, and `TextInput`'s
+//! field list stays plain content.
 //!
 //! `TextEditor` `Deref`s to the wrapped `TextInput`, so `.lines`,
 //! `.cursor_line`, `.layout(..)` and `backend.draw_text_input(rect, &ed)`
@@ -67,7 +67,7 @@ use crate::behaviour::scroll::ensure_visible;
 use crate::behaviour::text_edit;
 use crate::event::{Point, Rect};
 use crate::style::Style;
-use crate::types::WidgetId;
+use crate::types::{StyledSpan, WidgetId};
 use crate::Handled;
 
 /// Multi-line text input. Text is stored as one entry per line — empty
@@ -78,13 +78,14 @@ use crate::Handled;
 /// viewport state with no runtime-only editing state attached — see this
 /// module's *Why the editing state is a wrapper* section for why the
 /// selection anchor and undo history live on [`TextEditor`] instead of
-/// being fields here (short version: adding **any** field, `pub` or
-/// private, breaks external exhaustive `TextInput { .. }` literals).
+/// being fields here.
 ///
 /// Every field below has a matching `with_*` builder on [`TextInput::new`],
 /// and the type implements `Default`, so a consumer constructs with
 /// `TextInput::new(id)` / `TextInput::default()` and chains `with_*`
-/// instead of an exhaustive struct literal.
+/// instead of an exhaustive struct literal — the shape `#[non_exhaustive]`
+/// requires, and the one that keeps a new field (like [`Self::line_spans`])
+/// a non-breaking addition.
 ///
 /// # Examples
 ///
@@ -142,6 +143,33 @@ pub struct TextInput {
     /// focus.
     #[serde(default)]
     pub has_focus: bool,
+    /// Optional per-line styled spans overlaying [`Self::lines`] for
+    /// syntax highlighting (keyword colour, string colour, …): entry `i`
+    /// styles `lines[i]`. A missing entry (shorter `Vec`, or `None`
+    /// entirely) paints that line in the plain theme foreground — the
+    /// same visual result as `None`, so adding this field changes
+    /// nothing for a consumer that never sets it.
+    ///
+    /// This is a *paint-time* overlay, not the editing model: cursor
+    /// math, [`EditOp`] and hit-testing all still operate on
+    /// [`Self::lines`]'s plain text, never on this field. A consumer
+    /// re-tokenizing after every edit is responsible for keeping each
+    /// entry's concatenated span text equal to the matching `lines[i]`
+    /// — this primitive does not enforce or recompute that itself, the
+    /// same contract [`crate::primitives::text_display::TextDisplayLine::spans`]
+    /// already uses for read-only styled text; this field is that
+    /// shape's editable twin.
+    ///
+    /// Only `fg`/`bg` paint: no rasteriser preserves
+    /// `StyledSpan::bold`/`italic`/`underline` here, the same limitation
+    /// `TextDisplay`'s own span painters already have. Reach for
+    /// [`crate::primitives::editor::Editor`] instead when highlighting
+    /// needs byte-range diagnostics, selection, or git-status decoration
+    /// alongside the spans — this field stays the lighter-weight "just
+    /// colour the text" shape a single-field syntax-highlighted input
+    /// reaches for.
+    #[serde(default)]
+    pub line_spans: Option<Vec<Vec<StyledSpan>>>,
 }
 
 impl TextInput {
@@ -155,6 +183,7 @@ impl TextInput {
             scroll_offset: 0,
             scroll_col: 0,
             has_focus: false,
+            line_spans: None,
         }
     }
 
@@ -206,6 +235,13 @@ impl TextInput {
         self.has_focus = has_focus;
         self
     }
+
+    /// Set [`Self::line_spans`].
+    #[must_use]
+    pub fn with_line_spans(mut self, line_spans: Vec<Vec<StyledSpan>>) -> Self {
+        self.line_spans = Some(line_spans);
+        self
+    }
 }
 
 /// Same shape as [`TextInput::new`] with an empty `WidgetId` — the
@@ -228,9 +264,9 @@ pub use crate::behaviour::text_edit::EditOp;
 /// deliberately are **not** `TextInput` fields: the selection anchor, and
 /// a bounded [`text_edit::EditHistory`] of buffer snapshots. See this
 /// module's *Why the editing state is a wrapper* section for why — the
-/// short version is that adding **any** field to `TextInput`, `pub` or
-/// private, breaks external exhaustive `TextInput { .. }` struct literals
-/// (`E0063` / `E0451`).
+/// short version is that both are ephemeral interaction-session state,
+/// not paint-time content, regardless of whether a new `TextInput` field
+/// would be a breaking change.
 ///
 /// Access the wrapped `TextInput` through the public [`Self::input`]
 /// field or through `Deref`/`DerefMut`, so `.lines`, `.cursor_line`,
@@ -652,6 +688,7 @@ mod native_surface_paint {
     use crate::primitives::button::native_surface_paint::focus_ring_geometry;
     use crate::style::Style;
     use crate::theme::Theme;
+    use crate::types::StyledSpan;
 
     /// Insert-cursor width in surface-native units. Matches
     /// `gtk::text_input`'s cursor bar.
@@ -665,6 +702,59 @@ mod native_surface_paint {
             line.to_string()
         } else {
             line.chars().skip(off).collect()
+        }
+    }
+
+    /// `spans`'s runs with the first `skip` characters removed, split
+    /// across span boundaries as needed — [`slice_from`]'s per-span twin,
+    /// applying [`TextInput::line_spans`]'s runs under horizontal scroll
+    /// the same way `slice_from` slices plain text.
+    fn skip_span_chars(spans: &[StyledSpan], skip: usize) -> Vec<StyledSpan> {
+        let mut remaining = skip;
+        let mut out = Vec::with_capacity(spans.len());
+        for span in spans {
+            let len = span.text.chars().count();
+            if remaining >= len {
+                remaining -= len;
+                continue;
+            }
+            let text: String = span.text.chars().skip(remaining).collect();
+            out.push(StyledSpan {
+                text,
+                ..span.clone()
+            });
+            remaining = 0;
+        }
+        out
+    }
+
+    /// Paint one visible line's [`TextInput::line_spans`] run, each in its
+    /// own `fg` (falling back to `base_fg`) and, when set, its own `bg` —
+    /// the pixel twin of `TextDisplay`'s own span painter. Only `fg`/`bg`
+    /// paint: [`PaintSurface::surface_draw_text_run`] carries no bold
+    /// parameter, so `StyledSpan::bold`/`italic`/`underline` cannot be
+    /// preserved through this trait, the same limitation
+    /// `text_display::native_surface_paint::paint` already documents.
+    fn paint_spans_row(
+        surface: &mut dyn PaintSurface,
+        bounds: Rect,
+        spans: &[StyledSpan],
+        skip: usize,
+        base_fg: crate::types::Color,
+    ) {
+        let visible = skip_span_chars(spans, skip);
+        let mut cursor_x = bounds.x;
+        for span in &visible {
+            if span.text.is_empty() {
+                continue;
+            }
+            let (sw, _) = surface.surface_measure_text(&span.text);
+            let run_rect = Rect::new(cursor_x, bounds.y, sw.max(1.0), bounds.height);
+            if let Some(bg) = span.bg {
+                surface.surface_fill_rect(Rect::new(cursor_x, bounds.y, sw, bounds.height), bg);
+            }
+            surface.surface_draw_text_run(run_rect, &span.text, span.fg.unwrap_or(base_fg));
+            cursor_x += sw;
         }
     }
 
@@ -726,6 +816,10 @@ mod native_surface_paint {
             }
         } else {
             for vis in &layout.visible_lines {
+                if let Some(spans) = ti.line_spans.as_ref().and_then(|ls| ls.get(vis.line_idx)) {
+                    paint_spans_row(surface, vis.bounds, spans, h_scroll, theme.foreground);
+                    continue;
+                }
                 let full = ti.lines.get(vis.line_idx).map(String::as_str).unwrap_or("");
                 let visible = slice_from(full, h_scroll);
                 if visible.is_empty() {
@@ -925,6 +1019,48 @@ mod native_surface_paint {
             );
         }
 
+        /// A line with [`TextInput::line_spans`] set paints each span in
+        /// its own colour instead of one plain run in `theme.foreground`
+        /// — the per-token syntax-highlighting path this field exists
+        /// for. A span with no `fg` still falls back to
+        /// `theme.foreground`, same as a plain line.
+        #[test]
+        fn styled_spans_paint_in_their_own_colours() {
+            use crate::types::{Color, StyledSpan};
+
+            let keyword_fg = Color::rgb(200, 100, 50);
+            let mut ti = sample(vec!["let x"], 0, 0);
+            ti.line_spans = Some(vec![vec![
+                StyledSpan::with_fg("let", keyword_fg),
+                StyledSpan::plain(" x"),
+            ]]);
+            let rect = Rect::new(0.0, 0.0, 200.0, 20.0);
+            let layout = ti.layout(rect, TextInputMeasure::new(16.0, 8.0));
+            let mut surface = RecordingSurface::default();
+            let theme = Theme::default();
+
+            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, c)| t == "let" && *c == keyword_fg),
+                "expected a \"let\" run in the span's own colour, text runs were {:?}",
+                surface.text_runs,
+            );
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, c)| t == " x" && *c == theme.foreground),
+                "expected a \" x\" run falling back to theme.foreground, text runs were {:?}",
+                surface.text_runs,
+            );
+            // Never the whole-line plain-text path when spans are set.
+            assert!(!surface.text_runs.iter().any(|(_, t, _)| t == "let x"));
+        }
+
         #[test]
         fn zero_size_rect_is_a_no_op() {
             let ti = sample(vec!["hello"], 0, 0);
@@ -1030,6 +1166,7 @@ pub(crate) mod cell_paint {
     use crate::cell_surface::{CellStyle, CellSurface};
     use crate::event::Rect;
     use crate::theme::Theme;
+    use crate::types::StyledSpan;
 
     /// Paint `ti` at the already-resolved `layout` onto `surface`.
     pub(crate) fn paint(
@@ -1092,6 +1229,10 @@ pub(crate) mod cell_paint {
         } else {
             let h_scroll = layout.resolved_scroll_col;
             for vis in &layout.visible_lines {
+                if let Some(spans) = ti.line_spans.as_ref().and_then(|ls| ls.get(vis.line_idx)) {
+                    put_spans_row(surface, vis.bounds, spans, h_scroll, plain);
+                    continue;
+                }
                 let line = ti.lines.get(vis.line_idx).map(String::as_str).unwrap_or("");
                 put_row(surface, vis.bounds, line, h_scroll, plain);
             }
@@ -1134,6 +1275,63 @@ pub(crate) mod cell_paint {
             bounds.width as u16,
             style,
         );
+    }
+
+    /// `spans`'s runs with the first `skip` characters removed, split
+    /// across span boundaries as needed — [`put_row`]'s per-span twin,
+    /// applying [`TextInput::line_spans`]'s runs under horizontal scroll
+    /// the same way `put_row` slices plain text.
+    fn skip_span_chars(spans: &[StyledSpan], skip: usize) -> Vec<StyledSpan> {
+        let mut remaining = skip;
+        let mut out = Vec::with_capacity(spans.len());
+        for span in spans {
+            let len = span.text.chars().count();
+            if remaining >= len {
+                remaining -= len;
+                continue;
+            }
+            let text: String = span.text.chars().skip(remaining).collect();
+            out.push(StyledSpan {
+                text,
+                ..span.clone()
+            });
+            remaining = 0;
+        }
+        out
+    }
+
+    /// [`put_row`]'s styled twin: paints `spans` (already sliced to the
+    /// visible window by [`skip_span_chars`]) one run at a time, each in
+    /// its own `fg`/`bg` when set, falling back to `base`'s colours
+    /// otherwise — only `fg`/`bg` paint, the same `StyledSpan::bold`/
+    /// `italic`/`underline` limitation `TextDisplay`'s own cell painter
+    /// already has.
+    fn put_spans_row(
+        surface: &mut dyn CellSurface,
+        bounds: Rect,
+        spans: &[StyledSpan],
+        skip: usize,
+        base: CellStyle,
+    ) {
+        let visible = skip_span_chars(spans, skip);
+        let x0 = bounds.x as u16;
+        let y0 = bounds.y as u16;
+        let width = bounds.width as u16;
+        let mut col = 0u16;
+        for span in &visible {
+            let style = CellStyle {
+                fg: span.fg.or(base.fg),
+                bg: span.bg.or(base.bg),
+                ..base
+            };
+            for ch in span.text.chars() {
+                if col >= width {
+                    return;
+                }
+                surface.put_char(x0 + col, y0, ch, style);
+                col += 1;
+            }
+        }
     }
 }
 
@@ -1928,6 +2126,42 @@ mod cell_paint_tests {
     #[test]
     fn paint_and_click_round_trip_at_nonzero_origin() {
         paint_and_click_round_trip_at(7, 13);
+    }
+
+    /// A line with [`TextInput::line_spans`] set paints each span's cells
+    /// in its own `fg`, not the plain `theme.foreground` the unstyled
+    /// path uses — the cell-grid twin of
+    /// `native_surface_paint::tests::styled_spans_paint_in_their_own_colours`.
+    #[test]
+    fn styled_spans_paint_their_own_fg_on_the_cell_grid() {
+        use crate::types::StyledSpan;
+
+        let keyword_fg = Color::rgb(200, 100, 50);
+        let rect = Rect::new(0, 0, 10, 4);
+        let mut buf = Buffer::empty(rect);
+        let mut ti = mk_input(vec!["let x"]);
+        // Unfocused: the focused block caret swaps fg/bg at
+        // `cursor_bounds`, which would otherwise land on the first
+        // styled cell and mask the colour this test asserts on.
+        ti.has_focus = false;
+        ti.line_spans = Some(vec![vec![
+            StyledSpan::with_fg("let", keyword_fg),
+            StyledSpan::plain(" x"),
+        ]]);
+        let theme = Theme::default();
+        draw_text_input(&mut buf, rect, &ti, &theme);
+
+        // Content starts after the 1-cell border + 1-char horizontal
+        // padding (same offset `paint_and_click_round_trip_at` uses).
+        let content_x = 2u16;
+        let content_y = 1u16;
+        assert_eq!(cell_char(&buf, content_x, content_y), 'l');
+        assert_eq!(buf[(content_x, content_y)].fg, qc(keyword_fg));
+        // The space after "let" belongs to the plain second span, back
+        // to the ordinary foreground.
+        let space_x = content_x + 3;
+        assert_eq!(cell_char(&buf, space_x, content_y), ' ');
+        assert_eq!(buf[(space_x, content_y)].fg, qc(theme.foreground));
     }
 
     /// TUI's focus treatment for a `TextInput`: the border tints to
@@ -2784,8 +3018,35 @@ mod tests {
                 scroll_offset: 0,
                 scroll_col: 0,
                 has_focus: true,
+                line_spans: None,
             }
         );
+    }
+
+    /// [`TextInput::line_spans`] defaults to `None` — a consumer that never
+    /// calls [`TextInput::with_line_spans`] sees no behaviour change — and
+    /// `with_line_spans` sets exactly the value passed, with no
+    /// reinterpretation against [`TextInput::lines`].
+    #[test]
+    fn line_spans_defaults_to_none_and_with_line_spans_sets_it() {
+        use crate::types::{Color, StyledSpan};
+
+        let plain = TextInput::new(WidgetId::new("ti")).with_lines(vec!["let x".to_string()]);
+        assert_eq!(plain.line_spans, None);
+
+        let highlighted = plain.clone().with_line_spans(vec![vec![
+            StyledSpan::with_fg("let", Color::rgb(200, 100, 50)),
+            StyledSpan::plain(" x"),
+        ]]);
+        assert_eq!(
+            highlighted.line_spans,
+            Some(vec![vec![
+                StyledSpan::with_fg("let", Color::rgb(200, 100, 50)),
+                StyledSpan::plain(" x"),
+            ]])
+        );
+        // The overlay doesn't touch the plain-text editing model.
+        assert_eq!(highlighted.lines, plain.lines);
     }
 
     // ── `TextInputMetrics` ──────────────────────────────────────────────
