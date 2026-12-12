@@ -79,6 +79,26 @@ function keyEscape() {
   };
 }
 
+function keyDown() {
+  return {
+    KeyPressed: {
+      key: { Named: "Down" },
+      modifiers: { shift: false, ctrl: false, alt: false, cmd: false },
+      repeat: false,
+    },
+  };
+}
+
+function keyTab() {
+  return {
+    KeyPressed: {
+      key: { Named: "Tab" },
+      modifiers: { shift: false, ctrl: false, alt: false, cmd: false },
+      repeat: false,
+    },
+  };
+}
+
 function tmpDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quadraui-node-platform-"));
   createdTmpDirs.push(dir);
@@ -144,6 +164,61 @@ test("showFileOpenDialog confirms a selected path", () => {
   const result = app.showFileOpenDialog(undefined, dir);
 
   assert.equal(result, path.join(dir, "report.txt"));
+});
+
+// `Tab` marks a row without closing the picker; `Enter` then resolves
+// every marked row, not just the one Enter lands on -- the multi-select
+// twin of `showFileOpenDialog` above.
+test("showFileOpenDialogMulti confirms every marked path", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "alpha.rs"), "");
+  fs.writeFileSync(path.join(dir, "beta.rs"), "");
+  const app = new QuiApp(60, 20);
+
+  app.queueDialogEvents([
+    // Filtered rows: "..", "alpha.rs", "beta.rs".
+    keyDown(),
+    keyTab(),
+    keyDown(),
+    keyTab(),
+    keyEnter(),
+  ]);
+
+  const result = app.showFileOpenDialogMulti(undefined, dir);
+
+  assert.deepEqual(
+    [...(result ?? [])].sort(),
+    [path.join(dir, "alpha.rs"), path.join(dir, "beta.rs")].sort(),
+  );
+});
+
+// With nothing marked, `showFileOpenDialogMulti` resolves to the single
+// highlighted row, wrapped in a one-element array.
+test("showFileOpenDialogMulti with nothing marked falls back to the single highlighted row", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "target.txt"), "");
+  const app = new QuiApp(60, 20);
+
+  app.queueDialogEvents([
+    keyChar("t"),
+    keyChar("a"),
+    keyChar("r"),
+    keyChar("g"),
+    keyEnter(),
+  ]);
+
+  const result = app.showFileOpenDialogMulti(undefined, dir);
+
+  assert.deepEqual(result, [path.join(dir, "target.txt")]);
+});
+
+test("showFileOpenDialogMulti cancelled returns null", () => {
+  const dir = tmpDir();
+  const app = new QuiApp(60, 20);
+
+  app.queueDialogEvents([keyEscape()]);
+
+  assert.equal(app.showFileOpenDialogMulti(undefined, dir), null);
 });
 
 test("showFileSaveDialog seeds the initial filename", () => {
