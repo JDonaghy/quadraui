@@ -1913,6 +1913,7 @@ Declarative description of a `DataTable` widget.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `bordered` | `boolean` | no | Reserve a 1-cell/pixel margin on every edge of the table's viewport for a decorative frame, mirroring `crate::primitives::list::ListView::bordered` and `crate::types::TreeStyle::bordered`. |
+| `cell_padding_x` | `number \| null` | no | Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell). |
 | `column_overrides` | `(number \| null)[]` | no | Per-column width overrides from user drag. |
 | `columns` | `Column[]` | yes |  |
 | `footer` | `DataRow \| null` | no | Optional pinned summary/totals row, laid out against the same resolved columns as the body. |
@@ -1922,6 +1923,7 @@ Declarative description of a `DataTable` widget.
 | `id` | `WidgetId` | yes |  |
 | `items_window` | `ItemsWindow \| null` | no | Where the loaded rows sit in the real collection: when set, the payload holds rows `start..` of `total`, and `scroll_offset`, the selection and every row index in this widget's events are absolute indices into those `total` rows. |
 | `min_total_width` | `number \| null` | no | Minimum total width for all columns. |
+| `row_height` | `number \| null` | no | Row (and header) pitch override, in surface-native units — pixels on GTK/macOS/Win, matching the same `row_height` `DataTable::layout` already takes as a parameter. |
 | `rows` | `DataRow[]` | yes |  |
 | `scroll_offset` | `number` | no |  |
 | `scroll_px` | `number \| null` | no | Scroll position finer than a whole row, in the surface's native units — pixels on GTK, macOS and Windows, rows on TUI (where 1.0 is one row); when set it wins over `scroll_offset`. |

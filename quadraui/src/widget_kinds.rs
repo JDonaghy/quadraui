@@ -742,6 +742,8 @@ mod tests {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             };
             let payload = serde_json::to_value(table).expect("data_table serializes");
             let widget = decode_widget("data_table", payload).expect("data_table decodes");
@@ -1317,6 +1319,8 @@ mod tests {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             };
             TreeTable::new(table, vec![TreeTableNode::new(vec![0], 0)])
         }

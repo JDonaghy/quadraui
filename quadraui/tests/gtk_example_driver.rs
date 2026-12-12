@@ -504,6 +504,35 @@ fn data_table_wide_middle_column_leaves_neighbours_intact_in_painted_texts() {
     );
 }
 
+/// `'r'` cycles `DataTable::row_height` to a denser override and `'p'`
+/// cycles `DataTable::cell_padding_x` on — both real pixel effects on
+/// GTK, unlike TUI's cell-grid no-op for the former.
+#[test]
+fn data_table_r_and_p_keys_shrink_row_pitch_and_pad_header_text() {
+    let mut driver = GtkDriver::new(DataTableApp::new(), DT_W, DT_H);
+    let before = driver.app().table_layout(driver.backend());
+    let before_name = driver
+        .find_bounds("Name")
+        .expect("header title before any toggle");
+
+    driver.type_char('r');
+    let after_r = driver.app().table_layout(driver.backend());
+    assert!(
+        after_r.row_height < before.row_height,
+        "'r' first cycles to a denser row_height override: {} -> {}",
+        before.row_height,
+        after_r.row_height
+    );
+
+    driver.type_char('p');
+    let after_p_name = driver.find_bounds("Name").expect("header title after 'p'");
+    assert!(
+        after_p_name.x > before_name.x,
+        "'p' pads the header title away from the column's left edge: \
+         {before_name:?} -> {after_p_name:?}"
+    );
+}
+
 /// Body rows must draw separators at the same x coordinate as the header.
 #[test]
 fn data_table_body_rows_draw_separators_at_same_x_as_header() {

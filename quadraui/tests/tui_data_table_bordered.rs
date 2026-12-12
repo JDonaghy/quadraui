@@ -56,6 +56,8 @@ fn make_table() -> DataTable {
         bordered: true,
         striped: false,
         glyphs: None,
+        row_height: None,
+        cell_padding_x: None,
     }
 }
 

@@ -8,6 +8,9 @@
 //! - `f` — toggle the pinned footer/summary row
 //! - `b` — toggle `DataTable::bordered` (reserves a 1-cell margin for
 //!   the engine's focus ring)
+//! - `r` — cycle `DataTable::row_height` (default → denser → taller →
+//!   default); no visible effect on TUI, a cell-grid backend
+//! - `p` — cycle `DataTable::cell_padding_x` (0 → 2 → 4 → 0)
 //! - `H` / `←`, `L` / `→` — scroll horizontally by 5 units
 //! - `PageDown` / `PageUp` — page down/up a full screen (keyboard
 //!   equivalent of clicking the scrollbar track, #828)
@@ -72,6 +75,15 @@ pub struct DataTableApp {
     /// every edge so the host's focus ring lands on the frame rather
     /// than the header, first column, or last row.
     bordered: bool,
+    /// Cycles `DataTable::row_height` — `None`, then a denser and a more
+    /// generous override computed off the live `backend.line_height()`
+    /// at the moment the key was pressed. No-op on TUI (see that field's
+    /// own doc).
+    row_height: Option<f32>,
+    /// Cycles `DataTable::cell_padding_x` — `None`, then `2.0`, then
+    /// `4.0` surface-native units (pixels on GTK/macOS/Win, terminal
+    /// cells on TUI).
+    padding_x: Option<f32>,
 }
 
 impl DataTableApp {
@@ -91,6 +103,8 @@ impl DataTableApp {
             hovered_idx: None,
             show_footer: true,
             bordered: false,
+            row_height: None,
+            padding_x: None,
         }
     }
 
@@ -251,6 +265,8 @@ impl DataTableApp {
             bordered: self.bordered,
             striped: false,
             glyphs: None,
+            row_height: self.row_height,
+            cell_padding_x: self.padding_x,
         }
     }
 
@@ -421,6 +437,21 @@ impl AppLogic for DataTableApp {
                     }
                     Key::Char('b') => {
                         self.bordered = !self.bordered;
+                    }
+                    Key::Char('r') => {
+                        let lh = backend.line_height();
+                        self.row_height = match self.row_height {
+                            None => Some(lh * 0.7),
+                            Some(h) if h < lh => Some(lh * 1.6),
+                            _ => None,
+                        };
+                    }
+                    Key::Char('p') => {
+                        self.padding_x = match self.padding_x {
+                            None => Some(2.0),
+                            Some(2.0) => Some(4.0),
+                            _ => None,
+                        };
                     }
                     Key::Named(NamedKey::Home) => {
                         self.selected = Some(0);

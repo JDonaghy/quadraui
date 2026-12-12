@@ -3175,6 +3175,8 @@ mod tests {
             bordered: true,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -3566,6 +3568,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -4697,6 +4701,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let table_glyphs =
             crate::primitives::data_table::DataTableGlyphs::new().with_sort_ascending_glyph("^");

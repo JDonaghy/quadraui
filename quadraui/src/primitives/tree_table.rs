@@ -201,6 +201,8 @@ impl NavRow for TreeTableNode {
 ///     bordered: false,
 ///     striped: false,
 ///     glyphs: None,
+///     row_height: None,
+///     cell_padding_x: None,
 /// };
 /// let tree = vec![
 ///     TreeTableNode::new(vec![0], 0).with_expanded(true),
@@ -909,6 +911,8 @@ pub(crate) mod native_surface_paint {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             }
         }
 
@@ -1222,6 +1226,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -1417,6 +1423,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let tree: Vec<TreeTableNode> = (0..3).map(|i| node(&[i as u16], 0, None)).collect();
         TreeTable::new(dt, tree)
@@ -1570,6 +1578,8 @@ mod primitive_parity_tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let tree = vec![
             node(&[0], 0, Some(true)),
