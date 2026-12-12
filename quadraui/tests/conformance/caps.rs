@@ -864,6 +864,11 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     ("open_path", ServiceHonesty::AlwaysReal),
     ("move_to_trash", ServiceHonesty::AlwaysReal),
     ("restore_from_trash", ServiceHonesty::AlwaysReal),
+    // `run_in_terminal` returns `ServiceResult<()>` directly — the
+    // `Result` type itself already carries the "no terminal session to hand
+    // over" signal (`Unsupported` on every GUI backend and on a TUI session
+    // with no live terminal wired).
+    ("run_in_terminal", ServiceHonesty::AlwaysReal),
     // `list_trash` returns `ServiceResult<Vec<TrashItem>>` directly — same
     // always-real-`Result` shape as `restore_from_trash` just above.
     ("list_trash", ServiceHonesty::AlwaysReal),

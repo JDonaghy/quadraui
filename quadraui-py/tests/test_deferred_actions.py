@@ -1,7 +1,7 @@
 """Black-box coverage for `QuiApp.actions()`'s `QuiAppActions` handle: the
 way a registered event handler queues `show_overlay`/`dismiss_overlay`/
 `send_notification`/`open_path`/`reveal_in_file_manager`/`move_to_trash`/
-`restore_from_trash`/`define_style` (the methods `QuiApp` itself restricts to top-level script
+`restore_from_trash`/`run_in_terminal`/`define_style` (the methods `QuiApp` itself restricts to top-level script
 code, since a handler already holds this app's one mutable borrow for the
 whole dispatch that invoked it) and has it applied right after that
 dispatch finishes, instead of raising `ReentrantCallError` the way calling
@@ -271,6 +271,26 @@ def test_restore_from_trash_queued_from_a_handler_actually_restores_the_file(
 
     assert victim.exists()
     assert victim.read_text() == "bye"
+
+
+def test_run_in_terminal_queued_from_a_handler_raises_when_headless():
+    # Same headless-degrade contract as the direct `QuiApp.run_in_terminal`
+    # call (`test_platform_services.py`): no `run_tui` session means no
+    # real terminal was ever negotiated, so the queued action still fails
+    # once applied -- it just fails via `app.run(1)` instead of raising
+    # immediately, the same deferred-apply timing every other
+    # `QuiAppActions` method here has.
+    app = QuiApp(40, 20)
+    actions = app.actions()
+
+    def on_event(_event):
+        actions.run_in_terminal(["true"])
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+
+    with pytest.raises(InternalError):
+        app.run(1)
 
 
 def test_multiple_actions_queued_from_one_dispatch_all_apply():

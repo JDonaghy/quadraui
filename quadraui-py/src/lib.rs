@@ -2652,6 +2652,20 @@ impl QuiAppActions {
         Ok(())
     }
 
+    /// Queues a [`DeferredAction::RunInTerminal`] — same argument as
+    /// `QuiApp::run_in_terminal`. This is the one most call sites want:
+    /// `QuiApp::run_in_terminal` only works outside a running handler
+    /// (re-entrant-borrow reason [`QuiAppActions`]'s own doc describes),
+    /// so suspending the terminal from inside a handler — the
+    /// `$EDITOR`/`$PAGER` keypress case — goes through here.
+    #[pyo3(signature = (argv))]
+    fn run_in_terminal(&self, argv: Vec<String>) -> PyResult<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::RunInTerminal(argv));
+        Ok(())
+    }
+
     /// Lists every item currently in the platform trash/recycle bin —
     /// same shape as `QuiApp::list_trash`. Unlike every other method on
     /// this page, this is a query with a value to hand back immediately,
@@ -5558,6 +5572,36 @@ impl QuiApp {
                 .services()
                 .restore_from_trash(Path::new(path))
                 .map_err(|err| InternalError::new_err(format!("restore_from_trash: {err:?}")))
+        })
+    }
+
+    /// Suspends the live terminal session and hands it to `argv[0]`
+    /// (with `argv[1..]` as its arguments), blocking until the child
+    /// exits, then restores the session --
+    /// [`quadraui::PlatformServices::run_in_terminal`]. The
+    /// `$EDITOR`/`$PAGER`/subshell shape: raw mode and the alternate
+    /// screen are left so the child inherits a normal terminal directly,
+    /// then re-negotiated and a full repaint forced once it exits. A
+    /// nonzero exit from the child is not itself a failure; raises
+    /// `InternalError` only when the terminal can't be suspended/resumed
+    /// or the child can't be spawned at all.
+    ///
+    /// **Headless before `run_tui`**: with no live session yet
+    /// negotiated, this raises `InternalError` wrapping
+    /// `BackendError::Unsupported` -- same "no terminal to suspend" gap
+    /// as calling it before any terminal was ever opened. Call
+    /// [`QuiAppActions::run_in_terminal`] (via [`QuiApp::actions`]) from
+    /// a running handler instead, same handler restriction as
+    /// `reveal_in_file_manager`.
+    #[pyo3(signature = (argv))]
+    fn run_in_terminal(slf: Py<Self>, py: Python<'_>, argv: Vec<String>) -> PyResult<()> {
+        let mut this = guard_against_reentrant_call(&slf, py, "run_in_terminal")?;
+        this.guarded(|app| {
+            app.driver
+                .backend()
+                .services()
+                .run_in_terminal(&argv)
+                .map_err(|err| InternalError::new_err(format!("run_in_terminal: {err:?}")))
         })
     }
 

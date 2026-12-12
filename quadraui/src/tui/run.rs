@@ -332,6 +332,14 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
     let terminal = Rc::new(RefCell::new(terminal));
     let dialog_surface: Rc<RefCell<dyn crate::tui::services::DialogSurface>> = terminal.clone();
     backend.tui_services().set_dialog_surface(dialog_surface);
+    backend
+        .tui_services()
+        .set_terminal_suspend(Box::new(LiveTerminalSuspend {
+            terminal: terminal.clone(),
+            kbd_enhanced,
+            sgr_pixel_mouse,
+            mouse: config.mouse,
+        }));
 
     Ok(TerminalSetup {
         terminal,
@@ -394,6 +402,79 @@ fn teardown_terminal(
         );
     }
     let _ = terminal.show_cursor();
+}
+
+/// Live [`crate::tui::services::TerminalSuspend`]: shares `setup_terminal`'s
+/// own `Terminal` plus the modes it negotiated, so suspend/resume touch
+/// exactly what this session enabled.
+struct LiveTerminalSuspend {
+    terminal: Rc<RefCell<Terminal<LiveBackend>>>,
+    kbd_enhanced: bool,
+    sgr_pixel_mouse: bool,
+    mouse: bool,
+}
+
+impl super::services::TerminalSuspend for LiveTerminalSuspend {
+    fn suspend(&mut self) -> io::Result<()> {
+        use ratatui::crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
+
+        let mut terminal = self.terminal.borrow_mut();
+        if self.kbd_enhanced {
+            pop_keyboard_enhancement(terminal.backend_mut())?;
+        }
+        if self.sgr_pixel_mouse {
+            disable_sgr_pixel_mouse(terminal.backend_mut())?;
+        }
+        disable_raw_mode()?;
+        if self.mouse {
+            execute!(
+                terminal.backend_mut(),
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            )?;
+        } else {
+            execute!(
+                terminal.backend_mut(),
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            )?;
+        }
+        terminal.show_cursor()?;
+        terminal.backend_mut().flush()
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        use ratatui::crossterm::event::{EnableBracketedPaste, EnableMouseCapture};
+
+        enable_raw_mode()?;
+        let mut terminal = self.terminal.borrow_mut();
+        if self.mouse {
+            execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste
+            )?;
+        } else {
+            execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableBracketedPaste
+            )?;
+        }
+        if self.kbd_enhanced {
+            push_keyboard_enhancement_flags(terminal.backend_mut())?;
+        }
+        if self.sgr_pixel_mouse {
+            enable_sgr_pixel_mouse(terminal.backend_mut())?;
+        }
+        terminal.hide_cursor()?;
+        // The child was free to overwrite the whole screen; ratatui's own
+        // diff cache has no way to know that, so force a full repaint on
+        // the next frame rather than diffing against stale content.
+        terminal.clear()
+    }
 }
 
 // `StepOutcome` — what happened during one non-blocking `step`/`pump` call
@@ -1019,12 +1100,18 @@ pub(crate) fn control_dispatch<A: AppLogic>(
 /// multiplexer/relay that swallows the query/response round trip must not
 /// collapse to "unsupported").
 fn push_keyboard_enhancement(stdout: &mut io::Stdout) -> bool {
-    use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
     if !super::caps::probe_kitty_keyboard() {
         return false;
     }
+    push_keyboard_enhancement_flags(stdout).is_ok()
+}
+
+/// The `PushKeyboardEnhancementFlags` write without the capability probe,
+/// shared by [`push_keyboard_enhancement`] and [`LiveTerminalSuspend::resume`].
+fn push_keyboard_enhancement_flags(w: &mut impl io::Write) -> io::Result<()> {
+    use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
     execute!(
-        stdout,
+        w,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
@@ -1032,7 +1119,6 @@ fn push_keyboard_enhancement(stdout: &mut io::Stdout) -> bool {
                 | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
         )
     )
-    .is_ok()
 }
 
 fn pop_keyboard_enhancement(backend: &mut LiveBackend) -> io::Result<()> {

@@ -371,6 +371,25 @@ impl<B: ratatui::backend::Backend> DialogSurface for ratatui::Terminal<B> {
     }
 }
 
+// ── Terminal suspend/resume ─────────────────────────────────────────────────
+
+/// Leaves/restores the modes the live runner negotiated, so
+/// [`TuiPlatformServices::run_in_terminal`] can hand the terminal to a child
+/// process. Implemented in `tui::run` over the same live `Terminal`
+/// [`DialogSurface`] shares (see this module's "Dialogs" doc).
+pub(crate) trait TerminalSuspend {
+    /// Leave raw mode, the alternate screen, mouse capture, bracketed
+    /// paste, and any keyboard/mouse protocol enhancement this session
+    /// pushed — so stdio looks like a normal, un-negotiated terminal to
+    /// whatever reads/writes it next.
+    fn suspend(&mut self) -> std::io::Result<()>;
+    /// The reverse of [`Self::suspend`]: re-negotiate every mode this
+    /// session had active before suspending, and force a full repaint on
+    /// the next frame — the child was free to scribble over the whole
+    /// screen.
+    fn resume(&mut self) -> std::io::Result<()>;
+}
+
 /// Outcome of one step through [`TuiPlatformServices::run_nested_dialog_loop`].
 enum NestedDialogStep<T> {
     /// The dialog resolved to a real value — stop looping and return it.
@@ -1477,6 +1496,33 @@ mod open_url_tests {
         let scratch = std::path::Path::new("/tmp/quadraui-1087-open-path-scratch");
         assert!(services.open_path(scratch).is_err());
     }
+
+    /// `TuiPlatformServices::new()` — the shape every unit test and
+    /// [`crate::tui::testing::TuiDriver`] session constructs — never calls
+    /// [`TuiPlatformServices::set_terminal_suspend`], so `run_in_terminal`
+    /// must report `Unsupported` without ever touching a real terminal or
+    /// spawning anything.
+    #[test]
+    fn run_in_terminal_reports_unsupported_with_no_live_session_wired() {
+        let services = TuiPlatformServices::new();
+        assert_eq!(
+            services.run_in_terminal(&["true".to_string()]),
+            Err(BackendError::Unsupported)
+        );
+    }
+
+    /// An empty `argv` is a caller error, reported as
+    /// [`BackendError::PlatformFailure`] — distinct from the "no live
+    /// session" `Unsupported` case above, and checked first so it never
+    /// depends on whether a session happens to be wired.
+    #[test]
+    fn run_in_terminal_rejects_empty_argv() {
+        let services = TuiPlatformServices::new();
+        assert!(matches!(
+            services.run_in_terminal(&[]),
+            Err(BackendError::PlatformFailure { .. })
+        ));
+    }
 }
 
 // ── Notification OSC tests ───────────────────────────────────────────────────────
@@ -1702,6 +1748,10 @@ pub struct TuiPlatformServices {
     /// empty queue — means "test mode, never touch the real terminal".
     /// Set via [`Self::queue_dialog_events`].
     scripted_dialog_events: RefCell<Option<VecDeque<UiEvent>>>,
+    /// The live runner's terminal-mode negotiation for
+    /// [`Self::run_in_terminal`]. `None` (unit tests, `TuiDriver`) makes
+    /// `run_in_terminal` report `Unsupported`, like [`Self::dialog_surface`].
+    terminal_suspend: RefCell<Option<Box<dyn TerminalSuspend>>>,
 }
 
 impl TuiPlatformServices {
@@ -1710,6 +1760,7 @@ impl TuiPlatformServices {
             clipboard: TuiClipboard::new(),
             dialog_surface: RefCell::new(None),
             scripted_dialog_events: RefCell::new(None),
+            terminal_suspend: RefCell::new(None),
         }
     }
 
@@ -1721,6 +1772,14 @@ impl TuiPlatformServices {
     /// itself draws through, not an independently constructed one.
     pub(crate) fn set_dialog_surface(&self, surface: Rc<RefCell<dyn DialogSurface>>) {
         *self.dialog_surface.borrow_mut() = Some(surface);
+    }
+
+    /// Wire the live terminal-mode negotiation [`Self::run_in_terminal`]
+    /// suspends/resumes. Called once by [`super::run::setup_terminal`]
+    /// right after the live `Terminal` is constructed, mirroring
+    /// [`Self::set_dialog_surface`].
+    pub(crate) fn set_terminal_suspend(&self, suspend: Box<dyn TerminalSuspend>) {
+        *self.terminal_suspend.borrow_mut() = Some(suspend);
     }
 
     /// Seed the nested dialog loop's event source. Must be called
@@ -2093,6 +2152,44 @@ impl PlatformServices for TuiPlatformServices {
     /// no macOS implementation to delegate to.
     fn restore_from_trash(&self, path: &Path) -> ServiceResult<()> {
         crate::desktop::restore_from_trash(path)
+    }
+
+    /// Suspend this session's terminal negotiation
+    /// ([`TerminalSuspend::suspend`]), spawn `argv[0]` with `argv[1..]`
+    /// as its arguments inheriting stdin/stdout/stderr directly, wait for
+    /// it to exit, then resume ([`TerminalSuspend::resume`]) regardless
+    /// of how the child exited. `Err(BackendError::Unsupported)` with no
+    /// terminal touched when no live session is wired (see
+    /// [`TuiPlatformServices::terminal_suspend`]'s doc — unit tests and
+    /// [`crate::tui::testing::TuiDriver`] never wire one).
+    fn run_in_terminal(&self, argv: &[String]) -> ServiceResult<()> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(BackendError::PlatformFailure {
+                context: "run_in_terminal: argv is empty".to_string(),
+            });
+        };
+        let mut guard = self.terminal_suspend.borrow_mut();
+        let Some(suspend) = guard.as_mut() else {
+            return Err(BackendError::Unsupported);
+        };
+        suspend
+            .suspend()
+            .map_err(|err| BackendError::PlatformFailure {
+                context: format!("run_in_terminal: suspending the terminal failed: {err}"),
+            })?;
+        let spawn_result = std::process::Command::new(program).args(args).status();
+        // Resume unconditionally — a child that failed to spawn, or that
+        // exited nonzero, must not leave the terminal stuck outside its
+        // negotiated modes.
+        let resume_result = suspend.resume();
+        // A nonzero exit is the child's own business (`vim :cq`, a
+        // `$PAGER` closed with `q`) — only a spawn failure is reported.
+        spawn_result.map_err(|err| BackendError::PlatformFailure {
+            context: format!("run_in_terminal: spawning {program:?} failed: {err}"),
+        })?;
+        resume_result.map_err(|err| BackendError::PlatformFailure {
+            context: format!("run_in_terminal: resuming the terminal failed: {err}"),
+        })
     }
 
     /// [`crate::desktop::list_trash`] — same targets as [`Self::restore_from_trash`].

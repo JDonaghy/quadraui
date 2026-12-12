@@ -6,11 +6,11 @@
 //! `WindowControlDemo`'s `window()`, which returns
 //! `Option<&mut dyn WindowControl>` and so has a "no window yet" case to
 //! fold in, `services()` returns `&dyn PlatformServices` directly with no
-//! such case). TUI answers exactly one of these for real (`app_path`) and
-//! reports `Unsupported` for the rest — there is no sleep inhibitor, OS
-//! global-shortcut registry, drag source, login-item registry,
-//! protocol-handler registry, recent-documents list, dock menu, jump list,
-//! or updater a terminal controls. `system_theme` is a third,
+//! such case). TUI answers two of these for real (`app_path`,
+//! `run_in_terminal`) and reports `Unsupported` for the rest — there is no
+//! sleep inhibitor, OS global-shortcut registry, drag source, login-item
+//! registry, protocol-handler registry, recent-documents list, dock menu,
+//! jump list, or updater a terminal controls. `system_theme` is a third,
 //! host-dependent case: it reports
 //! the real `SystemTheme` (including `reduce_motion`) when the terminal's
 //! environment exposes one, and `Unsupported` otherwise — both outcomes
@@ -27,7 +27,9 @@
 //! `g` register_global_shortcut, `d` begin_drag_out, `l` set_login_item,
 //! `e` login_item_enabled, `o` set_as_default_protocol_client, `r`
 //! add_recent_document, `c` clear_recent_documents, `k` set_dock_menu, `j`
-//! set_jump_list, `u` update_service().download_and_stage. Esc quits.
+//! set_jump_list, `u` update_service().download_and_stage, `x`
+//! run_in_terminal (suspends the real terminal for a short shell command
+//! and returns — on TUI; `Unsupported` elsewhere). Esc quits.
 
 use quadraui::DrawsPrimitives;
 use std::fmt::Debug;
@@ -65,6 +67,7 @@ impl PlatformSeamsDemo {
                 "k=dock-menu".to_string(),
                 "j=jump-list".to_string(),
                 "u=update".to_string(),
+                "x=run-in-terminal".to_string(),
                 "p=path".to_string(),
             ],
         }
@@ -261,6 +264,27 @@ impl AppLogic for PlatformSeamsDemo {
                     .update_service()
                     .download_and_stage(&info);
                 self.status = vec![Self::describe("download_and_stage", result)];
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('x'),
+                ..
+            } => {
+                let argv = if cfg!(windows) {
+                    vec![
+                        "cmd".to_string(),
+                        "/C".to_string(),
+                        "echo quadraui run_in_terminal demo".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "echo quadraui run_in_terminal demo".to_string(),
+                    ]
+                };
+                let result = backend.services().run_in_terminal(&argv);
+                self.status = vec![Self::describe("run_in_terminal", result)];
                 Reaction::Redraw
             }
             UiEvent::WindowResized { .. } => Reaction::Redraw,
