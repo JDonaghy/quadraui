@@ -4,13 +4,30 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# crates.io/docs.rs metadata. `readme` points *above* this
+# crate's own dir on purpose — the authoritative README lives at the repo
+# root (it documents the whole workspace, not just this crate), and cargo
+# copies whatever `readme` resolves to into the package root under its
+# original filename at pack time, so a path outside the crate dir works
+# fine here even though `include`/`exclude` globs cannot reach outside it.
+readme = "../README.md"
 description = "Backend-agnostic TextBuffer / Edit / Pos / Range / Selections / Key / Effect seam shared by quadraui's editor layers (vim engine, VS Code keymap, editor core)"
-# Not published to crates.io yet: this is the first of several editor-layer
-# crates (quadraui-vim, a VS Code keymap, an editor core) that are expected
-# to depend on it, and the publish/versioning policy across that whole group
-# is decided once, together, rather than ad-hoc per crate. `publish = false`
-# keeps it out of `scripts/release.py`/`release.yml`'s crate publish step
-# until that policy exists.
-publish = false
+documentation = "https://docs.rs/quadraui-text"
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["text-editing", "buffer", "selection", "cursor", "editor"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time,
+# so there is no local dry-run check for a typo here beyond this comment.
+categories = ["text-editors", "data-structures"]
+# Group-wide floor decided for all 5 newly-publishable editor-layer crates
+# (quadraui-text, quadraui-edit, quadraui-vim, quadraui-editor,
+# quadraui-syntax), driven by `tree-sitter` 0.26's own declared
+# `rust-version` (1.77, confirmed via `cargo metadata`) — the highest real
+# floor found anywhere in the group's dependency graph. quadraui-text
+# itself has zero dependencies and would need no floor beyond this, but
+# shares the group number for a single, simple, auditable policy. Proven
+# by a per-crate msrv CI leg, not just declared here.
+rust-version = "1.77.0"
 
 [dependencies]
