@@ -207,6 +207,18 @@ pub struct Toolbar {
     /// row. See [`ToolbarVAlign`]; only visible on a multi-row bar.
     #[serde(default)]
     pub valign: ToolbarVAlign,
+    /// Fixed blank space inserted between each pair of adjacent top-level
+    /// [`Self::buttons`] along the main axis — the un-grouped-items
+    /// counterpart of [`crate::Dialog`]'s own footer `button_gap`. `0.0`
+    /// (the default) packs items edge-to-edge, today's behaviour.
+    ///
+    /// Applies once per gap between two adjacent items, never before the
+    /// first item or after the last, and never across a
+    /// [`ToolbarButton::Spacer`]'s own split (the leading and trailing
+    /// groups each get their own internal gaps; the `Spacer`'s flexible
+    /// push-gap is unaffected). Read by [`Self::layout_options`].
+    #[serde(default)]
+    pub item_gap: f32,
 }
 
 /// Vertical alignment of button/label text within a toolbar slot taller
@@ -405,8 +417,10 @@ pub enum ToolbarItemRole {
 /// `#[non_exhaustive]`: a future layout knob (e.g. a cross-axis alignment)
 /// is additive. Construct via [`Self::new`] / [`Self::default`] and the
 /// `with_*` builders.
+// Not `Eq`: `item_gap` is an `f32`, which has no total order — same
+// rationale `ToolbarButton`'s own doc gives for `ButtonSpec::icon_gap`.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolbarLayoutOptions {
     /// Main-axis direction. See [`ToolbarOrientation`].
     pub orientation: ToolbarOrientation,
@@ -432,6 +446,11 @@ pub struct ToolbarLayoutOptions {
     /// already ignore any option added after their own signature froze.
     /// See [`ToolbarOverflow`].
     pub overflow: ToolbarOverflow,
+    /// Fixed blank space between each pair of adjacent top-level items.
+    /// See [`Toolbar::item_gap`], whose value this carries for the
+    /// per-call `layout_with_options`/`layout_with_overflow` entry
+    /// points.
+    pub item_gap: f32,
 }
 
 impl ToolbarLayoutOptions {
@@ -460,6 +479,13 @@ impl ToolbarLayoutOptions {
     #[must_use]
     pub fn with_overflow(mut self, overflow: ToolbarOverflow) -> Self {
         self.overflow = overflow;
+        self
+    }
+
+    /// Set [`Self::item_gap`].
+    #[must_use]
+    pub fn with_item_gap(mut self, item_gap: f32) -> Self {
+        self.item_gap = item_gap;
         self
     }
 }
@@ -1725,6 +1751,7 @@ impl Toolbar {
             pin_trailing_overflow_to_origin: false,
             overflow_priorities: ToolbarOverflowPriorities::new(),
             valign: ToolbarVAlign::default(),
+            item_gap: 0.0,
         }
     }
 
@@ -1796,22 +1823,31 @@ impl Toolbar {
         self
     }
 
-    /// Set [`Self::orientation`], [`Self::overflow`] and
-    /// [`Self::pin_trailing_overflow_to_origin`] from one
-    /// [`ToolbarLayoutOptions`] — the inverse of [`Self::layout_options`],
-    /// for a host that already holds the options struct the per-call
+    /// Set [`Self::item_gap`].
+    #[must_use]
+    pub fn with_item_gap(mut self, item_gap: f32) -> Self {
+        self.item_gap = item_gap;
+        self
+    }
+
+    /// Set [`Self::orientation`], [`Self::overflow`],
+    /// [`Self::pin_trailing_overflow_to_origin`] and [`Self::item_gap`]
+    /// from one [`ToolbarLayoutOptions`] — the inverse of
+    /// [`Self::layout_options`], for a host that already holds the
+    /// options struct the per-call
     /// `layout_with_options`/`layout_with_overflow` entry points take.
     #[must_use]
     pub fn with_layout_options(mut self, options: ToolbarLayoutOptions) -> Self {
         self.orientation = options.orientation;
         self.overflow = options.overflow;
         self.pin_trailing_overflow_to_origin = options.pin_trailing_overflow_to_origin;
+        self.item_gap = options.item_gap;
         self
     }
 
     /// This bar's own [`ToolbarLayoutOptions`], assembled from
-    /// [`Self::orientation`], [`Self::overflow`] and
-    /// [`Self::pin_trailing_overflow_to_origin`].
+    /// [`Self::orientation`], [`Self::overflow`],
+    /// [`Self::pin_trailing_overflow_to_origin`] and [`Self::item_gap`].
     ///
     /// [`Self::layout_with_overflow`] — and
     /// [`crate::primitive::Primitive::layout`], which calls it — take
@@ -1823,6 +1859,7 @@ impl Toolbar {
             .with_orientation(self.orientation)
             .with_overflow(self.overflow)
             .with_pin_trailing_overflow_to_origin(self.pin_trailing_overflow_to_origin)
+            .with_item_gap(self.item_gap)
     }
 
     /// The semantic event a click on the `Action` button `id` stands for
@@ -2069,9 +2106,11 @@ impl Toolbar {
                     .iter()
                     .map(|btn| measure(btn).width.max(0.0))
                     .collect();
-                let mut extra = (main_len - sizes.iter().sum::<f32>()).max(0.0);
+                let gap_total = item_gap_total(options.item_gap, sizes.len());
+                let mut extra = (main_len - sizes.iter().sum::<f32>() - gap_total).max(0.0);
                 distribute_flex_width(&mut sizes, &self.buttons, &mut extra);
-                let cursors = item_cursor_positions(main_origin, cross_len, &sizes);
+                let cursors =
+                    item_cursor_positions(main_origin, cross_len, &sizes, options.item_gap);
 
                 for (i, btn) in self.buttons.iter().enumerate() {
                     let size = sizes[i];
@@ -2105,10 +2144,14 @@ impl Toolbar {
                 // would otherwise have left blank, trailing group first —
                 // the common Finder shape puts the search field after
                 // the spacer, flush against the trailing edge.
+                let leading_gap_total = item_gap_total(options.item_gap, leading_sizes.len());
+                let trailing_gap_total = item_gap_total(options.item_gap, trailing_sizes.len());
                 let mut extra = (main_len
                     - leading_sizes.iter().sum::<f32>()
-                    - trailing_sizes.iter().sum::<f32>())
-                .max(0.0);
+                    - trailing_sizes.iter().sum::<f32>()
+                    - leading_gap_total
+                    - trailing_gap_total)
+                    .max(0.0);
                 distribute_flex_width(
                     &mut trailing_sizes,
                     &self.buttons[spacer_idx + 1..],
@@ -2116,8 +2159,9 @@ impl Toolbar {
                 );
                 distribute_flex_width(&mut leading_sizes, &self.buttons[..spacer_idx], &mut extra);
 
-                let leading_end = main_origin + leading_sizes.iter().sum::<f32>();
-                let trailing_total: f32 = trailing_sizes.iter().sum();
+                let leading_end =
+                    main_origin + leading_sizes.iter().sum::<f32>() + leading_gap_total;
+                let trailing_total: f32 = trailing_sizes.iter().sum::<f32>() + trailing_gap_total;
                 let mut trailing_origin = main_edge - trailing_total;
                 if options.pin_trailing_overflow_to_origin {
                     // The trailing group alone is bigger than the bar:
@@ -2127,9 +2171,14 @@ impl Toolbar {
                     trailing_origin = trailing_origin.max(main_origin);
                 }
 
-                let leading_cursors = item_cursor_positions(main_origin, cross_len, &leading_sizes);
-                let trailing_cursors =
-                    item_cursor_positions(trailing_origin, cross_len, &trailing_sizes);
+                let leading_cursors =
+                    item_cursor_positions(main_origin, cross_len, &leading_sizes, options.item_gap);
+                let trailing_cursors = item_cursor_positions(
+                    trailing_origin,
+                    cross_len,
+                    &trailing_sizes,
+                    options.item_gap,
+                );
 
                 // Trailing wins on collision: the leading group's
                 // trailing-edge clip is the gap's end, not the bar's own
@@ -2264,10 +2313,12 @@ impl Toolbar {
             ToolbarOrientation::Vertical => (origin_y, bar_height, origin_x, bar_width),
         };
 
-        let lines = wrap_line_assignment(&self.buttons, main_len.max(0.0), &measure);
+        let lines =
+            wrap_line_assignment(&self.buttons, main_len.max(0.0), options.item_gap, &measure);
         let line_options = ToolbarLayoutOptions::new()
             .with_orientation(options.orientation)
-            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin);
+            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin)
+            .with_item_gap(options.item_gap);
 
         let mut visible_items = Vec::with_capacity(self.buttons.len());
         for (line_idx, indices) in lines.iter().enumerate() {
@@ -2336,7 +2387,8 @@ impl Toolbar {
             .iter()
             .map(|b| measure(b).width.max(0.0))
             .collect();
-        let total: f32 = widths.iter().sum();
+        let total: f32 =
+            widths.iter().sum::<f32>() + item_gap_total(options.item_gap, widths.len());
 
         if total <= main_len {
             let mut layout = self
@@ -2406,7 +2458,8 @@ impl Toolbar {
         let sub = Toolbar::new(self.id).with_buttons(sub_buttons);
         let sub_options = ToolbarLayoutOptions::new()
             .with_orientation(options.orientation)
-            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin);
+            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin)
+            .with_item_gap(options.item_gap);
         let sub_layout = sub.layout_with_options(
             origin_x,
             origin_y,
@@ -2447,7 +2500,12 @@ impl Toolbar {
 /// uses — so it never itself forces a break). Returns each line as the
 /// original `buttons` indices it holds, in order; an empty `buttons` list
 /// returns a single empty line.
-fn wrap_line_assignment<F>(buttons: &[ToolbarButton], main_len: f32, measure: &F) -> Vec<Vec<usize>>
+fn wrap_line_assignment<F>(
+    buttons: &[ToolbarButton],
+    main_len: f32,
+    gap: f32,
+    measure: &F,
+) -> Vec<Vec<usize>>
 where
     F: Fn(&ToolbarButton) -> ToolbarItemMeasure,
 {
@@ -2455,12 +2513,17 @@ where
     let mut cursor = 0.0_f32;
     for (i, btn) in buttons.iter().enumerate() {
         let w = measure(btn).width.max(0.0);
-        if !lines.last().unwrap().is_empty() && cursor + w > main_len {
-            lines.push(Vec::new());
-            cursor = 0.0;
+        let starting_new_line = lines.last().unwrap().is_empty();
+        // The gap only opens before an item that isn't the first on its
+        // line — a line never pays for a gap at its own leading edge.
+        let needed = if starting_new_line { w } else { gap + w };
+        if !starting_new_line && cursor + needed > main_len {
+            lines.push(vec![i]);
+            cursor = w;
+            continue;
         }
+        cursor += needed;
         lines.last_mut().unwrap().push(i);
-        cursor += w;
     }
     lines
 }
@@ -2580,15 +2643,24 @@ where
 /// Compute each item's left edge given its width, left-to-right, never
 /// shrinking — items past the available width still get a cursor position
 /// (the full cumulative sum), so overflow is clipped by the caller
-/// afterwards rather than by squeezing items to fit.
-fn item_cursor_positions(origin_x: f32, _bar_height: f32, widths: &[f32]) -> Vec<f32> {
+/// afterwards rather than by squeezing items to fit. `gap` (see
+/// [`Toolbar::item_gap`]) opens blank space after every item but the last;
+/// the trailing add after the final item is computed but never read by any
+/// caller, so it costs nothing to leave unconditional.
+fn item_cursor_positions(origin_x: f32, _bar_height: f32, widths: &[f32], gap: f32) -> Vec<f32> {
     let mut cursor = origin_x;
     let mut cursors = Vec::with_capacity(widths.len());
     for &w in widths {
         cursors.push(cursor);
-        cursor += w;
+        cursor += w + gap;
     }
     cursors
+}
+
+/// Total blank space [`Toolbar::item_gap`] opens across `n` adjacent
+/// items: one gap fewer than the item count, floored at zero items.
+fn item_gap_total(gap: f32, n: usize) -> f32 {
+    gap * n.saturating_sub(1) as f32
 }
 
 /// Grow each [`ToolbarButton::Field`] in `buttons` whose
@@ -4390,6 +4462,126 @@ mod tests {
         // absorbing any more of the leftover room.
         assert_eq!(layout.visible_items[3].kind, ToolbarItemKind::Spacer);
         assert_eq!(layout.visible_items[3].bounds.width, 0.0);
+    }
+
+    /// `item_gap` opens fixed blank space between each pair of adjacent
+    /// items, with none before the first or after the last — the no-`Spacer`
+    /// path.
+    #[test]
+    fn item_gap_opens_fixed_space_between_adjacent_items() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            mk_action("a", "A", true),
+            mk_action("b", "B", true),
+            mk_action("c", "C", true),
+        ]);
+        let options = ToolbarLayoutOptions::new().with_item_gap(3.0);
+        let layout = bar.layout_with_options(0.0, 0.0, 100.0, 1.0, options, fixed_width_measure);
+
+        assert_eq!(layout.visible_items[0].bounds.x, 0.0);
+        assert_eq!(layout.visible_items[0].bounds.width, 10.0);
+        // 10 (item a) + 3 (gap) = 13.
+        assert_eq!(layout.visible_items[1].bounds.x, 13.0);
+        assert_eq!(layout.visible_items[1].bounds.width, 10.0);
+        // 13 + 10 (item b) + 3 (gap) = 26.
+        assert_eq!(layout.visible_items[2].bounds.x, 26.0);
+        assert_eq!(layout.visible_items[2].bounds.width, 10.0);
+    }
+
+    /// `item_gap` defaults to `0.0`, so an untouched descriptor packs
+    /// items edge-to-edge exactly as before this field existed.
+    #[test]
+    fn item_gap_defaults_to_zero_and_packs_edge_to_edge() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![mk_action("a", "A", true), mk_action("b", "B", true)]);
+        let gapless = bar.layout(0.0, 0.0, 100.0, 1.0, fixed_width_measure);
+        let via_options = bar.layout_with_options(
+            0.0,
+            0.0,
+            100.0,
+            1.0,
+            ToolbarLayoutOptions::new(),
+            fixed_width_measure,
+        );
+        assert_eq!(gapless, via_options);
+        assert_eq!(gapless.visible_items[1].bounds.x, 10.0);
+    }
+
+    /// `item_gap` applies independently inside the leading and trailing
+    /// groups a [`ToolbarButton::Spacer`] splits a bar into — the gap
+    /// never opens across the `Spacer`'s own flexible push-gap.
+    #[test]
+    fn item_gap_applies_within_each_side_of_a_spacer_split() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            mk_action("a", "A", true),
+            mk_action("b", "B", true),
+            ToolbarButton::Spacer,
+            mk_action("c", "C", true),
+            mk_action("d", "D", true),
+        ]);
+        let options = ToolbarLayoutOptions::new().with_item_gap(2.0);
+        let layout = bar.layout_with_options(0.0, 0.0, 100.0, 1.0, options, fixed_width_measure);
+
+        // Leading group: a (0..10), gap (2), b (12..22).
+        assert_eq!(layout.visible_items[0].bounds.x, 0.0);
+        assert_eq!(layout.visible_items[1].bounds.x, 12.0);
+        // Trailing group packs flush against the bar's right edge (100):
+        // d at 90..100, gap (2), c at 78..88.
+        assert_eq!(layout.visible_items[4].bounds.x, 90.0);
+        assert_eq!(layout.visible_items[3].bounds.x, 78.0);
+    }
+
+    /// `item_gap` survives [`Toolbar::layout_options`]/[`Toolbar::with_layout_options`]
+    /// wired through the widget contract's descriptor-only path, and is
+    /// honoured by both [`ToolbarOverflow::Wrap`] (per line) and
+    /// [`ToolbarOverflow::Menu`] (on the surviving items).
+    #[test]
+    fn item_gap_propagates_through_wrap_and_menu_overflow() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![
+                mk_action("a", "A", true),
+                mk_action("b", "B", true),
+                mk_action("c", "C", true),
+            ])
+            .with_item_gap(5.0);
+
+        let wrap_options = bar.layout_options().with_overflow(ToolbarOverflow::Wrap);
+        let wrapped = bar.layout_with_overflow(
+            0.0,
+            0.0,
+            28.0,
+            1.0,
+            wrap_options,
+            &ToolbarOverflowPriorities::new(),
+            fixed_width_measure,
+        );
+        // 28 cells fits "a" (10) + gap (5) + "b" (10) = 25, so both share
+        // line 1 with the gap opened between them; "c" needs another
+        // 5 (gap) + 10 = 15 more, which doesn't fit in the remaining 3,
+        // so it wraps to a line of its own.
+        assert_eq!(wrapped.visible_items[0].bounds.x, 0.0);
+        assert_eq!(wrapped.visible_items[1].bounds.x, 15.0);
+        assert_eq!(
+            wrapped.visible_items[0].bounds.y,
+            wrapped.visible_items[1].bounds.y
+        );
+        assert_ne!(
+            wrapped.visible_items[1].bounds.y,
+            wrapped.visible_items[2].bounds.y
+        );
+
+        let menu_options = bar.layout_options().with_overflow(ToolbarOverflow::Menu);
+        let menu_fit = bar.layout_with_overflow(
+            0.0,
+            0.0,
+            40.0,
+            1.0,
+            menu_options,
+            &ToolbarOverflowPriorities::new(),
+            fixed_width_measure,
+        );
+        // 3 * 10 + 2 * 5 = 40: fits exactly, so nothing drops.
+        assert!(menu_fit.overflow_dropped.is_empty());
+        assert_eq!(menu_fit.visible_items[2].bounds.x, 30.0);
     }
 
     /// Default [`ToolbarLayoutOptions`]
