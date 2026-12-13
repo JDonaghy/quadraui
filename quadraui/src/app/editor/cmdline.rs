@@ -89,11 +89,10 @@ impl Prompt {
 /// The style every search match is painted with: a fixed highlight,
 /// independent of any theme — same as the hand-picked colours a
 /// [`super::Highlighter`] closure already supplies on its own spans.
-/// `quadraui-editor`'s themed decoration-layer story
-/// (`Decorations::search_matches`, wired into paint generically
-/// alongside diagnostics/gutter signs/blame/…, is `quadraui`#3271's
-/// job) is later work; this is a deliberately simpler, self-contained
-/// span for this widget's own incremental-highlight feature.
+/// A themed decoration layer wired generically into paint (alongside
+/// diagnostics/gutter signs/blame/…) is later work; this is a
+/// deliberately simpler, self-contained span for this widget's own
+/// incremental-highlight feature.
 fn search_match_style() -> EditorStyle {
     EditorStyle {
         fg: Color::rgb(0, 0, 0),

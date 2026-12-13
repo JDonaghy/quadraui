@@ -14095,14 +14095,21 @@ fn editor_widget_runs_a_substitution_through_the_colon_command_line() {
     for c in "%s/hello/goodbye/".chars() {
         driver.type_char(c);
     }
-    assert!(driver.screen_contains(":%s/hello/goodbye/"), "{}", driver.screen());
+    assert!(
+        driver.screen_contains(":%s/hello/goodbye/"),
+        "{}",
+        driver.screen()
+    );
     driver.press_named(NamedKey::Enter);
     assert!(
         driver.app().editor.text().contains("goodbye"),
         "{}",
         driver.app().editor.text()
     );
-    assert!(!driver.screen_contains(":s/"), "the prompt should have closed");
+    assert!(
+        !driver.screen_contains(":s/"),
+        "the prompt should have closed"
+    );
     assert!(driver.screen_contains("goodbye"), "{}", driver.screen());
 }
 

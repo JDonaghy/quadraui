@@ -36,8 +36,8 @@
 mod cmdline;
 mod keys;
 
-use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
 use quadraui_editor::{execute_line, EditorHost, VimKeymap, VsCodeKeymap};
+use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
 use quadraui_text::{Effect, Pos, Selection, Selections};
 
 use super::node::{widget, Node};
@@ -51,8 +51,8 @@ use crate::primitives::editor::{
 use crate::types::Modifiers;
 use crate::types::WidgetId;
 
-pub use cmdline::PromptKind;
 use cmdline::Prompt;
+pub use cmdline::PromptKind;
 
 /// The fewest document lines a descriptor carries.
 const MIN_ROWS: usize = 200;
@@ -528,11 +528,7 @@ impl EditorWidget {
                 return self.submit_prompt(prompt);
             }
             Key::Named(NamedKey::Backspace) => {
-                let cancel = self
-                    .prompt
-                    .as_mut()
-                    .map(Prompt::backspace)
-                    .unwrap_or(false);
+                let cancel = self.prompt.as_mut().map(Prompt::backspace).unwrap_or(false);
                 if cancel {
                     self.prompt = None;
                 }

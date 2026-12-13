@@ -46,8 +46,7 @@ impl EditorDemo {
     /// or, while the built-in `:`/`/`/`?` prompt is open, the prompt's
     /// own line (its glyph plus whatever's been typed so far).
     pub fn status(&self) -> String {
-        if let (Some(kind), Some(input)) = (self.editor.prompt_kind(), self.editor.prompt_input())
-        {
+        if let (Some(kind), Some(input)) = (self.editor.prompt_kind(), self.editor.prompt_input()) {
             return format!(" {}{input}", kind.glyph());
         }
         let mode = match self.editor.mode_label() {

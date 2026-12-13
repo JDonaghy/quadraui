@@ -57,7 +57,13 @@ pub fn find_match(doc: &Document, from: Pos, pattern: &str, forward: bool) -> Op
     let on_current = compiled
         .match_spans(&from_text)
         .into_iter()
-        .find(|&(s, _)| if forward { s > from_byte } else { s < from_byte });
+        .find(|&(s, _)| {
+            if forward {
+                s > from_byte
+            } else {
+                s < from_byte
+            }
+        });
     if let Some((start, _)) = on_current {
         return Some(Pos::new(from.line, byte_to_char_col(&from_text, start)));
     }
