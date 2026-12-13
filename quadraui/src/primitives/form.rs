@@ -394,6 +394,16 @@ pub struct FormSpacing {
     /// directly.
     #[serde(default)]
     pub row_align: RowAlign,
+    /// Vertical space inserted *between* adjacent field rows (not
+    /// before the first row or after the last). `0.0` (the default)
+    /// reproduces today's only behavior: each row's top edge sits
+    /// flush against the previous row's bottom edge, with
+    /// [`Form::layout`] advancing `y` by exactly the previous row's
+    /// height. This is distinct from `padding`, which insets the
+    /// whole content area once, and from `item_gap`, which spaces the
+    /// items *within* a single row.
+    #[serde(default)]
+    pub row_gap: f32,
 }
 
 /// How an item-bearing [`FieldKind`]'s items (`ToggleGroup` /
@@ -1247,6 +1257,12 @@ impl Form {
         let content_y = pad;
         let content_width = (viewport_width - pad * 2.0).max(0.0);
         let content_height = (viewport_height - pad * 2.0).max(0.0);
+        // `FormSpacing::row_gap` inserts vertical space *between*
+        // adjacent rows (not before the first or after the last) —
+        // both here, where it counts toward "does the next row fit",
+        // and in `row_y_positions` below, where it shifts every row
+        // after the first.
+        let row_gap = self.spacing.row_gap.max(0.0);
 
         // # Item alignment
         //
@@ -1309,7 +1325,7 @@ impl Form {
             if clipped_height <= 0.0 {
                 break;
             }
-            y += m.height;
+            y += m.height + row_gap;
             let field = &self.fields[i];
             // An item-bearing field (`ToggleGroup` / `ButtonRow` /
             // `SegmentedControl` / `Toolbar`) whose own label
@@ -1364,7 +1380,7 @@ impl Form {
         // invariant as the selection pass above — a row's position
         // never shrinks to make room for its own clipped height).
         let full_heights: Vec<f32> = rows.iter().map(|r| r.full_height).collect();
-        let ys = row_y_positions(content_width, &full_heights);
+        let ys = row_y_positions(row_gap, &full_heights);
 
         for (row, y) in rows.into_iter().zip(ys) {
             let bounds = Rect::new(content_x, content_y + y, content_width, row.clipped_height);
@@ -1462,12 +1478,16 @@ impl Form {
 
 /// Compute each visible field row's top edge given its full
 /// (unclipped) height, top-to-bottom, never shrinking — the vertical
-/// counterpart of `Toolbar`'s item packing. `viewport_width` is every
-/// row's fixed cross-axis size.
-fn row_y_positions(_viewport_width: f32, heights: &[f32]) -> Vec<f32> {
+/// counterpart of `Toolbar`'s item packing. `gap` (from
+/// [`FormSpacing::row_gap`]) is inserted between adjacent rows, never
+/// before the first or after the last.
+fn row_y_positions(gap: f32, heights: &[f32]) -> Vec<f32> {
     let mut y = 0.0_f32;
     let mut ys = Vec::with_capacity(heights.len());
-    for &h in heights {
+    for (i, &h) in heights.iter().enumerate() {
+        if i > 0 {
+            y += gap;
+        }
         ys.push(y);
         y += h;
     }
@@ -6138,6 +6158,43 @@ mod tests {
 
         let unset = control_width_test_field(None);
         assert_eq!(form.resolved_min_control_width(&unset), Some(40.0));
+    }
+
+    // ── FormSpacing: padding / item_gap / row_align / row_gap ──────────
+
+    #[test]
+    fn spacing_row_gap_of_zero_leaves_rows_flush() {
+        let f = make_form(
+            vec![
+                make_form_field("a", "A", FieldKind::Button),
+                make_form_field("b", "B", FieldKind::Button),
+            ],
+            0,
+        );
+        let layout = f.layout(40.0, 20.0, |_| FormFieldMeasure::new(3.0));
+        assert_eq!(layout.visible_fields[0].bounds.y, 0.0);
+        // No `row_gap` set: the second row's top edge is exactly the
+        // first row's height below it, reproducing today's flush
+        // stacking.
+        assert_eq!(layout.visible_fields[1].bounds.y, 3.0);
+    }
+
+    #[test]
+    fn spacing_row_gap_inserts_space_between_adjacent_rows() {
+        let mut f = make_form(
+            vec![
+                make_form_field("a", "A", FieldKind::Button),
+                make_form_field("b", "B", FieldKind::Button),
+            ],
+            0,
+        );
+        f.spacing.row_gap = 2.0;
+        let layout = f.layout(40.0, 20.0, |_| FormFieldMeasure::new(3.0));
+        assert_eq!(layout.visible_fields.len(), 2);
+        assert_eq!(layout.visible_fields[0].bounds.y, 0.0);
+        // Second row's top edge is the first row's height *plus* the
+        // gap below it, not just the height.
+        assert_eq!(layout.visible_fields[1].bounds.y, 3.0 + 2.0);
     }
 
     // ── FormSpacing: padding / item_gap / row_align ────────────────────

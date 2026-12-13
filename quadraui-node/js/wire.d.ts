@@ -833,6 +833,7 @@ export interface FormSpacing {
   item_gap?: number | null; // Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons).
   padding?: number; // Uniform inset, applied on all four edges of the form's content area before any field is laid out.
   row_align?: RowAlign; // Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`).
+  row_gap?: number; // Vertical space inserted *between* adjacent field rows (not before the first row or after the last).
 }
 
 /** A hit region within the find/replace panel, expressed in character-cell units relative to the panel's top-left **content** corner (inside borders). */
