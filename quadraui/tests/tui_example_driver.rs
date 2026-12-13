@@ -14014,6 +14014,11 @@ fn editor_widget_selects_with_a_drag_and_shift_arrows() {
 
     // Shift+Right extends a selection in VS Code keys.
     driver.press_named(NamedKey::F(2));
+    // A click away from `(x, y)` first, so the next click there doesn't
+    // land inside `DoubleClickDetector`'s window of the drag's own
+    // `MouseDown` at that exact position and fold into a double-click
+    // (which now selects the word instead of just placing the cursor).
+    driver.click(x + 20.0, y);
     driver.click(x, y);
     for _ in 0..2 {
         driver.dispatch(UiEvent::KeyPressed {
@@ -14028,6 +14033,34 @@ fn editor_widget_selects_with_a_drag_and_shift_arrows() {
     let sel = *driver.app().editor.selections().expect("view").primary();
     assert_eq!(sel.head.col - sel.anchor.col, 2, "{sel:?}");
     let selected = driver.style_at(x as u16 + 1, y as u16).expect("cell");
+    assert_ne!(selected.bg, plain.bg, "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_double_click_selects_the_word() {
+    let mut driver = editor_driver();
+    let word = driver.find_bounds("greeting").expect("second line word");
+    let unselected = driver.find_bounds("fn main").expect("first line");
+    let plain = driver
+        .style_at(unselected.x as u16, unselected.y as u16)
+        .expect("cell");
+
+    // A double-click inside the word selects just that word, not the
+    // `let ` before it or the ` = "hello";` after it.
+    driver.double_click(word.x + 2.0, word.y);
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!((sel.anchor.line, sel.head.line), (1, 1), "{sel:?}");
+    assert_eq!(
+        sel.anchor.col, 8,
+        "{sel:?}: should anchor at \"greeting\"'s start"
+    );
+    assert_eq!(
+        sel.head.col, 16,
+        "{sel:?}: should extend to \"greeting\"'s end"
+    );
+    let selected = driver
+        .style_at(word.x as u16 + 1, word.y as u16)
+        .expect("cell");
     assert_ne!(selected.bg, plain.bg, "{}", driver.screen());
 }
 
