@@ -1,0 +1,220 @@
+// Black-box coverage for `examples/db_client_app.ts`'s ready-tier port --
+// every feature driven through the real `event -> handle -> render` path on
+// `@quadraui/node/testing`'s harness, never a hardcoded coordinate: a click
+// target is always found from what actually painted (`h.find`/`h.clickText`/
+// a header separator's own position), per this repo's own test convention.
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+
+const { harness } = require("@quadraui/node/testing");
+const { DbClientApp } = require("../examples/db_client_app.ts");
+
+function app(): InstanceType<typeof DbClientApp> {
+  return new DbClientApp(100, 30);
+}
+
+// --- schema tree ------------------------------------------------------------
+
+test("the schema tree lists the active connection's tables", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("users", "orders", "products");
+});
+
+test("Right expands the cursored table, revealing its columns", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.expandedTables.clear();
+  db.treeCursor = [0];
+  h.refresh();
+  // "email" alone would also match the already-open results table's own
+  // header; "email  text" is the tree's own column-row rendering
+  // (`name  type`, see `schemaRows`), unique to the expanded tree.
+  h.assertNotText("email  text");
+  h.press("Right");
+  // The sidebar's own width truncates the widest column row's text, so
+  // "created_at  timestamp" only ever shows up to "timest" -- assert what
+  // actually paints, not the untruncated source string.
+  h.assertText("id  int", "email  text", "created_at  timest");
+});
+
+test("Enter on the cursored table opens it: loads its rows and its SELECT", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [1]; // "orders"
+  h.refresh();
+  h.press("Enter");
+  assert.equal(db.selectedTable, "orders");
+  h.assertText("SELECT * FROM orders");
+  h.assertText("4200"); // a real orders row
+});
+
+test("a right-click on a table row opens a context menu; clicking its item opens that table", () => {
+  const db = app();
+  const h = harness(db.app);
+  const tree = h.find({ id: "db:tree" });
+  tree.sendScoped({ ContextMenuRequested: { path: [2], position: { x: 2, y: 2 } } }); // "products"
+  h.assertText("Open products", "Copy table name");
+  h.clickText("Open products");
+  assert.equal(db.selectedTable, "products");
+  h.assertText("999"); // a real products row
+});
+
+// --- connection combo box ----------------------------------------------------
+
+test("committing a different connection in the combo box switches the schema tree", () => {
+  const db = app();
+  const h = harness(db.app);
+  // `ComboBox`/`Form` fields route through the "Form" wire wrapper; the
+  // testing harness's `EVENT_SCOPES` (tree/data_table/list/...) has no
+  // entry for either, so `Widget.sendScoped` doesn't reach them -- the
+  // raw `Form` dispatch is the real, sanctioned shape here (see
+  // `tests/app_layer.test.ts` and `examples/settings_app.ts`'s own
+  // `runHeadless`, which both do exactly this).
+  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "staging_mysql" } }] });
+  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "staging_mysql" } }] });
+  assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
+  h.assertText("sessions");
+  h.assertNotText("orders");
+});
+
+// --- toolbar (real `Button` nodes -- `Toolbar()` itself routes no clicks) ----
+
+test("the Run button is a real, clickable Button -- not a decorative Toolbar()", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0];
+  h.refresh();
+  h.press("Enter"); // open "users" first so there's something to re-run
+  h.find({ id: "db:run" }).click();
+  h.assertText("ran query against users");
+});
+
+test("the Settings button opens the settings pane", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:settings" }).click();
+  assert.ok(db.settingsOpen);
+  h.assertText("Row limit", "Auto-complete", "Connection string template");
+});
+
+// --- SQL editor: host-owned buffer (Editor leaves every key unconsumed) -----
+
+test("typing while the editor is focused edits its own buffer", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.sqlLines = ["SELECT 1"];
+  db.cursorLine = 0;
+  db.cursorCol = 8;
+  h.refresh();
+  h.focus("db:editor");
+  h.type(";");
+  assert.equal(db.sqlLines[0], "SELECT 1;");
+  h.assertText("SELECT 1;");
+});
+
+test("Backspace while the editor is focused deletes the character before the cursor", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.sqlLines = ["SELECT 1;"];
+  db.cursorLine = 0;
+  db.cursorCol = 9;
+  h.refresh();
+  h.focus("db:editor");
+  h.press("Backspace");
+  assert.equal(db.sqlLines[0], "SELECT 1");
+});
+
+// --- results table: resize + context menu -----------------------------------
+
+test("dragging a column divider resizes the results table", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0];
+  h.refresh();
+  h.press("Enter"); // open "users" -> id / email / created_at columns
+  // Found from what actually painted -- the first column-separator glyph on
+  // the header row, not a hardcoded x.
+  const headerY = h.screenLines().findIndex((line) => line.includes("id") && line.includes("email"));
+  assert.notEqual(headerY, -1, `no header row painted:\n${h.screen()}`);
+  // The header row's first "│" is the outer sidebar/body split's own
+  // divider, not a results-table column divider -- the table's own first
+  // internal divider (id/email) is the second occurrence.
+  const headerLine = h.screenLines()[headerY];
+  const firstDivider = headerLine.indexOf("│");
+  const dividerX = headerLine.indexOf("│", firstDivider + 1);
+  assert.notEqual(dividerX, -1, "no results-table column-separator glyph on the header row");
+  h.dispatch({ MouseDown: { button: "Left", position: { x: dividerX, y: headerY }, modifiers: {} } });
+  h.dispatch({
+    MouseMoved: { position: { x: dividerX + 6, y: headerY }, buttons: { left: true, right: false, middle: false } },
+  });
+  h.dispatch({ MouseUp: { button: "Left", position: { x: dividerX + 6, y: headerY } } });
+  assert.ok(
+    db.columnOverrides.some((w) => w !== null),
+    `expected a real column override after the drag, got ${JSON.stringify(db.columnOverrides)}`,
+  );
+});
+
+test("a right-click on a results row opens a context menu; clicking it reports the copy", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0];
+  h.refresh();
+  h.press("Enter"); // open "users"
+  const results = h.find({ id: "db:results" });
+  results.sendScoped({ ContextMenuRequested: { idx: 0, position: { x: 2, y: 2 } } });
+  h.assertText("Copy row");
+  h.clickText("Copy row");
+  assert.equal(db.message, "copied row 0");
+});
+
+// --- status bar ---------------------------------------------------------------
+
+test("the status bar shows the active connection, table and row count", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0];
+  h.refresh();
+  h.press("Enter"); // open "users" -- 3 mock rows
+  const status = h.find({ id: "db:status" });
+  assert.ok(status.text.includes("local_postgres"));
+  assert.ok(status.text.includes("users"));
+  assert.ok(status.text.includes("3 rows"));
+});
+
+// --- settings: real draft/commit round trip -----------------------------------
+
+test("Save commits every changed settings field; Cancel discards them", () => {
+  const db = app();
+  const h = harness(db.app);
+
+  h.find({ id: "db:settings" }).click();
+  const draftBefore = { ...db.settingsDraft };
+  const FORM = "db:settings:form"; // the outer `Form` dispatch tuple's own id -- never the field's.
+
+  h.dispatch({ Form: [FORM, { DropdownChanged: { id: "db:settings:row-limit", selected_idx: 3 } }] });
+  h.dispatch({
+    Form: [FORM, { ToggleChanged: { id: "db:settings:auto-complete", value: !draftBefore.autoComplete } }],
+  });
+  h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:settings:conn-string", value: "mysql://edited" } }] });
+
+  assert.equal(db.settingsDraft.rowLimit, 5000);
+  assert.equal(db.settingsDraft.autoComplete, !draftBefore.autoComplete);
+  assert.equal(db.settingsDraft.connStringTemplate, "mysql://edited");
+  // The committed settings must not move until Save -- only the draft has.
+  assert.equal(db.settings.rowLimit, draftBefore.rowLimit);
+
+  h.find({ id: "db:settings:save" }).click();
+  assert.equal(db.settingsOpen, false);
+  assert.equal(db.settings.rowLimit, 5000);
+  assert.equal(db.settings.connStringTemplate, "mysql://edited");
+
+  // Reopen, change again, then Cancel: the committed settings must not move.
+  h.find({ id: "db:settings" }).click();
+  h.dispatch({ Form: [FORM, { DropdownChanged: { id: "db:settings:row-limit", selected_idx: 0 } }] });
+  assert.equal(db.settingsDraft.rowLimit, 100);
+  h.find({ id: "db:settings:cancel" }).click();
+  assert.equal(db.settingsOpen, false);
+  assert.equal(db.settings.rowLimit, 5000, "Cancel must not have committed the draft's last change");
+});
