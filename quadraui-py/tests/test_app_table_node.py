@@ -166,18 +166,24 @@ def test_right_click_fires_on_context_menu():
 
 def test_column_resized_fires_on_column_resized():
     seen = []
-    ui = _ui(on_column_resized=lambda col, width: seen.append((col, width)))
-    ui.dispatch({"DataTable": ("t", {"ColumnResized": {"col": 0, "width": 14.0}})})
-    assert seen == [(0, 14.0)]
+    ui = _ui(on_column_resized=lambda col, overrides: seen.append((col, overrides)))
+    ui.dispatch({"DataTable": ("t", {"ColumnResized": {"col": 0, "overrides": [14.0, 10.0]}})})
+    assert seen == [(0, [14.0, 10.0])]
 
 
 def test_dragging_a_divider_reaches_on_column_resized():
     seen = []
-    ui = _ui(on_column_resized=lambda col, width: seen.append((col, width)))
+    ui = _ui(on_column_resized=lambda col, overrides: seen.append((col, overrides)))
     # Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
     ui.dispatch({"MouseDown": {"button": "Left", "position": {"x": 10.0, "y": 0.0}, "modifiers": {}}})
     ui.dispatch({"MouseMoved": {"position": {"x": 14.0, "y": 0.0}, "buttons": {"left": True, "right": False, "middle": False}}})
-    assert seen == [(0, 14.0)]
+    # Reciprocal resize: column 0 (14) and column 1, the only other
+    # column, trade space. Column 1's laid-out width before the drag is
+    # not its declared 14 -- the layout stretches the last column to fill
+    # the 40-wide viewport (10 + 14 == 24 of 40), so the pre-drag pair is
+    # `10 + 30 == 40`, and dragging column 0 to 14 leaves `40 - 14 == 26`
+    # for column 1.
+    assert seen == [(0, [14.0, 26.0])]
 
 
 def test_window_requests_rows_through_on_rows_requested():

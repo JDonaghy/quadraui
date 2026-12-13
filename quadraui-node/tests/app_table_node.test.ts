@@ -162,12 +162,18 @@ test("a right-click fires onContextMenu", () => {
 });
 
 test("dragging a divider fires onColumnResized", () => {
-  const seen: Array<[number, number]> = [];
-  const h = ui({ onColumnResized: (col: number, width: number) => seen.push([col, width]) });
+  const seen: Array<[number, (number | null)[]]> = [];
+  const h = ui({ onColumnResized: (col: number, overrides: (number | null)[]) => seen.push([col, overrides]) });
   // Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
   h.dispatch({ MouseDown: { button: "Left", position: { x: 10, y: 0 }, modifiers: {} } });
   h.dispatch({ MouseMoved: { position: { x: 14, y: 0 }, buttons: { left: true, right: false, middle: false } } });
-  assert.deepEqual(seen, [[0, 14]]);
+  // Reciprocal resize: column 0 (14) and column 1, the only other
+  // column, trade space. Column 1's laid-out width before the drag is
+  // not its declared 14 -- the layout stretches the last column to fill
+  // the 40-wide viewport (10 + 14 == 24 of 40), so the pre-drag pair is
+  // `10 + 30 == 40`, and dragging column 0 to 14 leaves `40 - 14 == 26`
+  // for column 1.
+  assert.deepEqual(seen, [[0, [14, 26]]]);
 });
 
 test("a windowed table asks for rows through onRowsRequested", () => {

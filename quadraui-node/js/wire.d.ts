@@ -2433,7 +2433,7 @@ export interface _DataTableEventColumnFocused {
 
 export interface _DataTableEventColumnResized {
   col: number;
-  width: number;
+  overrides: (number | null)[];
 }
 
 export interface _DataTableEventContextMenuRequested {
@@ -3495,7 +3495,7 @@ export interface _TreeTableControllerWireEventChildrenRequested {
 
 export interface _TreeTableControllerWireEventColumnResized {
   col: number;
-  width: number;
+  overrides: (number | null)[];
 }
 
 export interface _TreeTableControllerWireEventContextMenuRequested {
@@ -3532,7 +3532,7 @@ export interface _TreeTableEventChildrenRequested {
 
 export interface _TreeTableEventColumnResized {
   col: number;
-  width: number;
+  overrides: (number | null)[];
 }
 
 export interface _TreeTableEventContextMenuRequested {

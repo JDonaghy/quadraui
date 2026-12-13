@@ -334,8 +334,15 @@ def test_column_resize_is_kept_as_a_column_override(ui):
     ui.press("Down")   # -> alpha
     ui.press("Enter")  # open alpha
     grid = ui.find(role="data_table")
-    ui.dispatch({"DataTable": (grid.id, {"ColumnResized": {"col": 0, "width": 30.0}})})
-    assert ui.find(role="data_table")["column_overrides"] == [30.0, None, None]
+    ui.dispatch(
+        {
+            "DataTable": (
+                grid.id,
+                {"ColumnResized": {"col": 0, "overrides": [30.0, None, 20.0]}},
+            )
+        }
+    )
+    assert ui.find(role="data_table")["column_overrides"] == [30.0, None, 20.0]
 
 
 # --- tabs: click to switch, close to remove ----------------------------------

@@ -4,14 +4,29 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# crates.io/docs.rs metadata. Unlike quadraui-text/quadraui-edit/
+# quadraui-editor/quadraui-syntax's `readme = "../README.md"`, this crate
+# owns its own crate-local README (`quadraui-vim/README.md`), so this
+# points at it directly with no `../`.
+readme = "README.md"
 description = "Vim modal-editing engine for quadraui's editor layers: VimEngine/Mode/HostContext on top of quadraui-text's buffer/selection/effect seam, plus ported Vim-pattern regex translation and digraph lookup"
-# Same policy as quadraui-text/quadraui-editor/quadraui-syntax: the
-# editor-layer crates are versioned and published together once that
-# policy exists, so this one stays out of the release pipeline until then.
-publish = false
+documentation = "https://docs.rs/quadraui-vim"
+keywords = ["vim", "modal-editing", "regex", "digraphs", "editor"]
+categories = ["text-editors"]
+# Group-wide floor shared by the editor-layer crates (quadraui-text/
+# quadraui-editor/quadraui-syntax/quadraui-vim/quadraui-edit). Every one
+# shares quadraui's own root Cargo.lock (lockfile format version 4) via
+# this cargo workspace — a toolchain older than this cannot even parse
+# that file, so matches quadraui/Cargo.toml's own floor (gtk4/pangocairo)
+# rather than the lower number this crate's own code alone would need.
+rust-version = "1.92.0"
+# Same rationale as quadraui-edit: `tests/corpus/*.toml` plus the
+# conformance runner are internal-only, not needed by a consumer depending
+# on the published crate.
+exclude = ["tests/"]
 
 [dependencies]
-quadraui-text = { path = "../quadraui-text" }
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # `vim_regex`'s look-around and backreference support needs real
 # backtracking, which `regex`'s linear-time automaton deliberately doesn't
 # provide; `fancy-regex` layers backtracking on top of it only for the

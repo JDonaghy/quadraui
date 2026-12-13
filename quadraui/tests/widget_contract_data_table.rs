@@ -78,11 +78,8 @@ fn apply(table: &mut DataTable, event: &UiEvent) -> bool {
     match ev {
         DataTableEvent::RowSelected { idx } => table.selected_idx = Some(*idx),
         DataTableEvent::ScrollChanged { scroll_offset } => table.scroll_offset = *scroll_offset,
-        DataTableEvent::ColumnResized { col, width } => {
-            if table.column_overrides.len() != table.columns.len() {
-                table.column_overrides = vec![None; table.columns.len()];
-            }
-            table.column_overrides[*col] = Some(*width);
+        DataTableEvent::ColumnResized { overrides, .. } => {
+            table.column_overrides = overrides.clone();
         }
         _ => {}
     }
@@ -197,16 +194,49 @@ fn dragging_a_header_divider_resizes_the_column() {
     let resized: Vec<_> = applied(&driver)
         .iter()
         .filter_map(|e| match e {
-            DataTableEvent::ColumnResized { col, width } => Some((*col, *width)),
+            DataTableEvent::ColumnResized { col, overrides } => Some((*col, overrides.clone())),
             _ => None,
         })
         .collect();
-    let (col, width) = *resized.last().expect("a divider drag resizes");
+    let (col, overrides) = resized.last().expect("a divider drag resizes").clone();
     assert_eq!(col, 0);
+    let width = overrides[0].expect("the dragged column is pinned");
     assert!(
         width > 13.0,
         "the column grew past its 13-cell flex share: {width}"
     );
+}
+
+/// The real pointer-drag path (`Interactive::handle`'s `HeaderDivider`
+/// arm) must produce exactly the `column_overrides` a direct
+/// `DataTableLayout::drag_divider` call would — it's the same helper,
+/// called with the drag's start layout and start overrides, not a
+/// parallel reimplementation.
+#[test]
+fn a_live_drag_matches_a_direct_drag_divider_call() {
+    use quadraui::DrawsPrimitives;
+
+    let mut driver = driver();
+    let start_layout = driver
+        .backend()
+        .layout_primitive(TABLE, &driver.app().widget);
+    let divider_x = driver.find_bounds("Kind").unwrap().x - 1.0;
+    driver.mouse_down(divider_x, TABLE.y);
+    driver.mouse_move(divider_x + 4.0, TABLE.y);
+
+    let got = applied(&driver)
+        .iter()
+        .find_map(|e| match e {
+            DataTableEvent::ColumnResized { col, overrides } => Some((*col, overrides.clone())),
+            _ => None,
+        })
+        .expect("the move emits a ColumnResized");
+
+    let local_pointer_x = divider_x + 4.0 - TABLE.x;
+    let expected_overrides = start_layout
+        .layout
+        .drag_divider(&[], 0, local_pointer_x, 4.0);
+    assert_eq!(got, (0, expected_overrides));
 }
 
 #[test]
