@@ -141,6 +141,7 @@ from . import aio as asyncio
 sys.modules[f"{__name__}.asyncio"] = asyncio
 
 from ._quadraui import (
+    CodeEditorHandle,
     DecodeFailedError,
     InternalError,
     InvalidAppIdError,
@@ -213,6 +214,7 @@ __all__ = [
     "QuiApp",
     "QuiAppWaker",
     "QuiShellApp",
+    "CodeEditorHandle",
     "QuadrauiError",
     "InvalidDescriptorError",
     "MissingFieldError",

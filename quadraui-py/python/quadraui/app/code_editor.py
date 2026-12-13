@@ -1,0 +1,163 @@
+"""`CodeEditor`/`Document` -- the L4 app-layer wrapper around
+`quadraui::app::EditorWidget` (the real vim/VS Code keymap engine, undo,
+and the built-in `:`/`/`/`?` command line), so a typed-in buffer with a
+real editing engine is "any app, few lines" the way `TextField` already
+is. `Document` owns the native session (`quadraui.CodeEditorHandle`);
+`CodeEditor(doc, ...)` renders its current state through the exact same
+`"editor"` wire dict shape `quadraui.wire`'s `Editor` `TypedDict`
+describes (see `CodeEditorHandle`'s own Rust doc) and re-points `doc`'s
+callbacks at this frame's keyword arguments every render, MVU-style.
+
+**This sits *beside* a display-only `Editor()` builder, not in place of
+one** -- this package's own `quadraui.app.nodes` has no such builder yet
+(only the Node binding's `Editor()` does, as of this module landing), but
+the design decision is the same either way: a future low-level, read-mostly
+`Editor()` here would stay the right tool for an app that owns its own
+buffer and re-renders the viewport by hand (a diff pane, a log tail).
+`CodeEditor` is the higher-level, host-owning widget for an app that just
+wants a real editing session with a few lines: it owns the
+`quadraui::app::EditorWidget` session server-side (vim/VS Code modes,
+undo, the command line) and exposes semantic events instead of raw keys.
+
+**Keyboard input still needs one line of app wiring.** The native
+`quadraui::Editor` primitive this renders through leaves every key
+unconsumed by design -- there is no per-node "while focused" key channel
+in this framework, only the app-level `on_event` escape hatch
+`quadraui.app.App` already documents for a widget-less keyboard-driven
+app. `Document.handle_key(event)` packages that recipe: an app forwards
+its own `on_event` to it (gated on focus, via `app._focused_id`) and gets
+every semantic event (`on_change`, `on_selection_change`,
+`on_mode_changed`, `on_command`, `on_host_command`) back through whichever
+`CodeEditor(doc, ...)` call rendered the current frame.
+
+**Pointer/scroll input is out of scope.** See `CodeEditorHandle`'s own
+doc for why (no public `EditorInput` constructor for them outside the
+Rust `EditorWidget::node`'s own dispatch) -- a mouse-driven `CodeEditor`
+needs a follow-up issue.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, Literal, Optional
+
+from .nodes import Node
+
+Keymap = Literal["vim", "vscode"]
+
+
+class Document:
+    """A `CodeEditor`'s editing session: owns the native
+    `quadraui::app::EditorWidget` (`CodeEditorHandle`), a real vim/VS Code
+    engine with undo and the built-in `:`/`/`/`?` command line. Construct
+    one outside the render loop (it is the host-owned state a
+    `CodeEditor(doc, ...)` call renders, not something rebuilt every
+    frame) and pass it to every `CodeEditor` call that shows it.
+    """
+
+    def __init__(self, text: str, keymap: Keymap = "vim") -> None:
+        from quadraui import CodeEditorHandle  # local import: avoids a cycle with quadraui/__init__.py
+
+        self._handle = CodeEditorHandle(text, keymap)
+        self._on_change: Optional[Callable[[str], None]] = None
+        self._on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._on_mode_changed: Optional[Callable[[str], None]] = None
+        self._on_command: Optional[Callable[[str, list], None]] = None
+        self._on_host_command: Optional[Callable[[str, list], None]] = None
+
+    def get_text(self) -> str:
+        """The document's whole text."""
+        return self._handle.text()
+
+    def set_text(self, text: str) -> None:
+        """Replaces the whole document's text in one undo step."""
+        self._handle.set_text(text)
+
+    def get_selection(self) -> Dict[str, Any]:
+        """The primary selection (a collapsed one is just a cursor):
+        `{"anchor": {"line", "col"}, "head": {"line", "col"}}`."""
+        return self._handle.selection()
+
+    def get_cursor_offset(self) -> int:
+        """The primary cursor's character offset from the start of the document."""
+        return self._handle.cursor_offset()
+
+    def get_mode_label(self) -> str:
+        """The keymap's current mode label (`"Normal"`, `"Insert"`,
+        `"Command"` while the built-in `:` line is open, …)."""
+        return self._handle.mode_label()
+
+    def get_keymap_name(self) -> str:
+        """The active keymap's name: `"vim"` or `"vscode"`."""
+        return self._handle.keymap_name()
+
+    def handle_key(self, event: Any) -> bool:
+        """Feeds one raw app event into the session, firing whichever of
+        `on_change`/`on_selection_change`/`on_mode_changed`/`on_command`/
+        `on_host_command` the most recent `CodeEditor(doc, ...)` render
+        registered for exactly what changed. Returns whether the event
+        was a `KeyPressed`/`CharTyped` this session consumed -- forward
+        it from the app's own `on_event`, e.g.::
+
+            app = App(80, 24,
+                view=lambda: CodeEditor(doc, id="ed", keymap="vim", on_command=on_command),
+                on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
+            )
+        """
+        result = self._handle.handle_event(event)
+        if not result.get("consumed", False):
+            return False
+        if result.get("text_changed") and self._on_change is not None:
+            self._on_change(result.get("text", ""))
+        if result.get("selection_changed") and self._on_selection_change is not None and result.get("selection"):
+            self._on_selection_change(result["selection"])
+        if result.get("mode_changed") and self._on_mode_changed is not None:
+            self._on_mode_changed(result.get("mode", ""))
+        if self._on_command is not None:
+            for command in result.get("commands", []):
+                self._on_command(command["name"], command["args"])
+        if self._on_host_command is not None:
+            for command in result.get("host_commands", []):
+                self._on_host_command(command["name"], command["args"])
+        return True
+
+
+def CodeEditor(
+    doc: Document,
+    *,
+    id: Optional[str] = None,
+    keymap: Optional[Keymap] = None,
+    language: Optional[str] = None,
+    on_change: Optional[Callable[[str], None]] = None,
+    on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_mode_changed: Optional[Callable[[str], None]] = None,
+    on_command: Optional[Callable[[str, list], None]] = None,
+    on_host_command: Optional[Callable[[str, list], None]] = None,
+) -> Node:
+    """Renders `doc`'s current state as an `Editor` leaf -- "any app, few
+    lines" for a real, vim/VS-Code-engine-backed buffer. `id` should be
+    given explicitly: `doc.handle_key`'s own recipe (`app._focused_id ==
+    id`) needs a stable id to compare against. `keymap`, if given and
+    different from `doc.get_keymap_name()`, swaps `doc`'s active keymap
+    (`EditorWidget::set_keymap`) -- declarative, like every other
+    MVU-rendered value here, rather than a construction-only choice.
+    `language` is a syntax-highlighting hint (e.g. `"rust"`) accepted for
+    forward compatibility but not yet wired to a real highlighter.
+
+    See this module's own doc for the beside-`Editor()` design decision,
+    the one line of `on_event` wiring keyboard input still needs, and the
+    pointer/scroll scope cut.
+    """
+    if keymap is not None and doc.get_keymap_name() != keymap:
+        doc._handle.set_keymap(keymap)
+    doc._on_change = on_change
+    doc._on_selection_change = on_selection_change
+    doc._on_mode_changed = on_mode_changed
+    doc._on_command = on_command
+    doc._on_host_command = on_host_command
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        descriptor = doc._handle.descriptor_json()
+        descriptor["id"] = node_id
+        return {"id": node_id, "editor": descriptor}
+
+    return Node("code_editor", id, {}, {}, build)

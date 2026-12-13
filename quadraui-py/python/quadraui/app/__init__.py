@@ -85,6 +85,7 @@ user performs, and asserts on the rendered frame -- without a test ever
 spelling out a wire event or a coordinate. See that module's own doc.
 """
 
+from .code_editor import CodeEditor, Document
 from .component import Component
 from .nodes import (
     Breadcrumbs,
@@ -176,4 +177,6 @@ __all__ = [
     "TextArea",
     "TextField",
     "Image",
+    "CodeEditor",
+    "Document",
 ]

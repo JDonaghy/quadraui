@@ -1,0 +1,247 @@
+//! `quadraui.app`'s `CodeEditor`/`Document`: a persistent
+//! `quadraui::app::EditorWidget` session (the real vim/VS Code keymap
+//! engine, undo, and the built-in `:`/`/`/`?` command line — see that
+//! type's own module doc) exposed as a standalone PyO3 class.
+//!
+//! Unlike every other class in this crate, [`CodeEditorHandle`] has no
+//! dependency on `QuiApp`'s own `TuiDriver`/`PyAppLogic` machinery: a
+//! `Document`'s real state is this widget, not anything on the headless
+//! render pipeline. `python/quadraui/app/code_editor.py`'s `CodeEditor()`
+//! builder renders [`CodeEditorHandle::descriptor_json`]'s result as the
+//! same `"editor"` wire leaf `python/quadraui/app/nodes.py`'s `Editor()`
+//! already builds by hand (same `quadraui::primitives::editor::Editor`
+//! fields, serialized straight off that real struct instead of
+//! hand-assembled) — painting is unchanged from that builder's own native
+//! leaf; only where the descriptor's data comes from differs. Keyboard
+//! input reaches [`CodeEditorHandle::handle_event`] the same way
+//! `Editor()`'s own doc prescribes for a "typed-in buffer": as the plain
+//! top-level `KeyPressed`/`CharTyped` event an app's own event handler
+//! already receives for a focused, unclaimed key — `code_editor.py`'s
+//! `Document.handle_key` is that recipe, packaged.
+//!
+//! **Pointer/scroll input is deliberately out of scope here** — see
+//! `quadraui-node/src/code_editor.rs`'s matching doc comment; the
+//! reasoning (`EditorInput`'s `Place`/`SelectWord`/`Scroll` variants have
+//! no public constructor outside `quadraui::app::editor`'s own private
+//! dispatch) is identical for this binding.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use serde_json::json;
+
+use quadraui::app::quadraui_editor::{VimKeymap, VsCodeKeymap};
+use quadraui::app::{EditorInput, EditorWidget};
+use quadraui::event::{Key, Rect, UiEvent};
+use quadraui::types::Modifiers;
+use quadraui_text::Effect;
+
+/// The fixed internal `quadraui::types::WidgetId` every [`CodeEditorHandle`]
+/// is addressed by. Never seen by Python: `code_editor.py`'s `CodeEditor()`
+/// overwrites `descriptor_json()`'s own `id` field with the real wire node
+/// id on every render, the same way `Editor()` does for its hand-built
+/// payload.
+const HANDLE_ID: &str = "code-editor";
+
+fn keymap_error(got: &str) -> PyErr {
+    PyValueError::new_err(format!("keymap must be \"vim\" or \"vscode\", got {got:?}"))
+}
+
+/// `key`/`mods` for the `Key` input [`CodeEditorHandle::handle_event`]
+/// feeds `EditorWidget::update` — `None` for any `event` that isn't a
+/// `KeyPressed`/`CharTyped` event (a pointer/scroll/focus/etc. event
+/// `handle_event` has nothing to do with; see this module's own doc).
+fn key_input_for(event: &Bound<'_, PyAny>) -> Option<(Key, Modifiers)> {
+    let ui: UiEvent = pythonize::depythonize(event).ok()?;
+    match ui {
+        UiEvent::KeyPressed { key, modifiers, .. } => Some((key, modifiers)),
+        UiEvent::CharTyped(c) => Some((Key::Char(c), Modifiers::default())),
+        _ => None,
+    }
+}
+
+fn selection_json(widget: &EditorWidget) -> serde_json::Value {
+    let Some(selections) = widget.selections() else {
+        return serde_json::Value::Null;
+    };
+    let primary = selections.primary();
+    json!({
+        "anchor": { "line": primary.anchor.line, "col": primary.anchor.col },
+        "head": { "line": primary.head.line, "col": primary.head.col },
+    })
+}
+
+fn host_command_json(name: String, args: Vec<String>) -> serde_json::Value {
+    json!({ "name": name, "args": args })
+}
+
+/// `unsendable`: `EditorWidget` holds a `Box<dyn Keymap>` (and an optional
+/// `Box<dyn Fn(..) -> ..>` highlighter), neither `Send`/`Sync` — the same
+/// reason `QuiApp` itself (which wraps a `TuiDriver`) is `unsendable`. A
+/// `Document` is pinned to the Python thread that created it.
+#[pyclass(module = "quadraui", unsendable)]
+pub struct CodeEditorHandle {
+    widget: EditorWidget,
+}
+
+#[pymethods]
+impl CodeEditorHandle {
+    /// A fresh session on `text`, driven by `keymap` (`"vim"` or
+    /// `"vscode"`, defaulting to `"vim"`).
+    #[new]
+    #[pyo3(signature = (text, keymap=None))]
+    fn new(text: String, keymap: Option<String>) -> PyResult<Self> {
+        let widget = match keymap.as_deref().unwrap_or("vim") {
+            "vim" => EditorWidget::vim(HANDLE_ID, &text),
+            "vscode" => EditorWidget::vscode(HANDLE_ID, &text),
+            other => return Err(keymap_error(other)),
+        };
+        Ok(Self { widget })
+    }
+
+    /// The document's whole text.
+    fn text(&self) -> String {
+        self.widget.text()
+    }
+
+    /// Replaces the whole document's text in one undo step — see
+    /// `EditorWidget::set_text`.
+    fn set_text(&mut self, text: &str) {
+        self.widget.set_text(text);
+    }
+
+    /// `{"anchor": {"line", "col"}, "head": {"line", "col"}}` for the
+    /// primary selection (a collapsed one is just a cursor, `anchor ==
+    /// head`).
+    fn selection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        pythonize::pythonize(py, &selection_json(&self.widget))
+            .map(|v| v.unbind())
+            .map_err(|err| PyValueError::new_err(format!("selection: {err}")))
+    }
+
+    /// The primary cursor's character offset from the start of the
+    /// document — see `EditorWidget::cursor_offset`.
+    fn cursor_offset(&self) -> usize {
+        self.widget.cursor_offset()
+    }
+
+    /// The keymap's current mode label (`"Normal"`, `"Insert"`, `"Command"`
+    /// while the built-in `:` line is open, …) — see
+    /// `EditorWidget::mode_label`.
+    fn mode_label(&self) -> String {
+        self.widget.mode_label().to_string()
+    }
+
+    /// The active keymap's name: `"vim"` or `"vscode"`.
+    fn keymap_name(&self) -> String {
+        self.widget.keymap_name().to_string()
+    }
+
+    /// Swaps the active keymap, keeping selections — `"vim"` or
+    /// `"vscode"`. A no-op (`EditorWidget::set_keymap` is called
+    /// regardless) when `keymap` already names the active one.
+    fn set_keymap(&mut self, keymap: &str) -> PyResult<()> {
+        match keymap {
+            "vim" => self
+                .widget
+                .set_keymap(Box::new(VimKeymap::new(Default::default()))),
+            "vscode" => self
+                .widget
+                .set_keymap(Box::new(VsCodeKeymap::new(Default::default()))),
+            other => return Err(keymap_error(other)),
+        }
+        Ok(())
+    }
+
+    /// Informs the session of the real rendered viewport size, in cells —
+    /// see `EditorWidget::set_viewport_size`. Optional: scroll-to-cursor
+    /// behaves reasonably without it (a 200-line floor keeps
+    /// `descriptor_json` painting a full first frame), this just sharpens
+    /// it once the host knows its own layout.
+    fn set_viewport_size(&mut self, rows: usize, cols: usize) {
+        self.widget.set_viewport_size(rows, cols);
+    }
+
+    /// The `quadraui::primitives::editor::Editor` descriptor for the
+    /// session's current state, serialized straight off that struct — the
+    /// same fields `Editor()` (`python/quadraui/app/nodes.py`)
+    /// hand-assembles into its own `editor` wire payload. The caller
+    /// (`code_editor.py`) overwrites `id` with the real wire node id
+    /// before handing it to the renderer.
+    fn descriptor_json(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let descriptor = self.widget.descriptor(Rect::default());
+        let value = serde_json::to_value(descriptor)
+            .map_err(|err| PyValueError::new_err(format!("descriptor_json: {err}")))?;
+        pythonize::pythonize(py, &value)
+            .map(|v| v.unbind())
+            .map_err(|err| PyValueError::new_err(format!("descriptor_json: {err}")))
+    }
+
+    /// Feeds one app-level event (as an app's own event handler, or the
+    /// test harness, already shapes it — a dict mirroring `UiEvent`'s own
+    /// tagged representation) into the session — a no-op reporting
+    /// `consumed: False` for anything other than a `KeyPressed`/
+    /// `CharTyped`. Diffs the session's text/selection/mode before and
+    /// after so the caller can fire exactly the semantic events that
+    /// actually changed:
+    ///
+    /// ```text
+    /// {
+    ///   "consumed": bool,
+    ///   "text_changed": bool, "text": str,
+    ///   "selection_changed": bool, "selection": Selection,
+    ///   "mode_changed": bool, "mode": str,
+    ///   "commands": [{"name", "args"}],      # a submitted ":" line's own
+    ///                                        # unhandled Effect::HostCommand —
+    ///                                        # the "command" event (e.g. ":w")
+    ///   "host_commands": [{"name", "args"}], # HostCommand routed straight
+    ///                                        # to EditorHost::unknown_command,
+    ///                                        # bypassing the command line —
+    ///                                        # the "host_command" event
+    ///   "message": str | None,
+    /// }
+    /// ```
+    fn handle_event(&mut self, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some((key, mods)) = key_input_for(event) else {
+            return pythonize::pythonize(py, &json!({ "consumed": false }))
+                .map(|v| v.unbind())
+                .map_err(|err| PyValueError::new_err(format!("handle_event: {err}")));
+        };
+        let text_before = self.widget.text();
+        let mode_before = self.widget.mode_label().to_string();
+        let selection_before = selection_json(&self.widget);
+
+        let effects = self.widget.update(EditorInput::key(key, mods));
+        let host_commands = self.widget.take_host_commands();
+
+        let mut commands = Vec::new();
+        for effect in effects {
+            if let Effect::HostCommand(name, args) = effect {
+                commands.push(host_command_json(name, args));
+            }
+        }
+        let host_commands: Vec<serde_json::Value> = host_commands
+            .into_iter()
+            .map(|(name, args)| host_command_json(name, args))
+            .collect();
+
+        let text_after = self.widget.text();
+        let mode_after = self.widget.mode_label().to_string();
+        let selection_after = selection_json(&self.widget);
+
+        let result = json!({
+            "consumed": true,
+            "text_changed": text_after != text_before,
+            "text": text_after,
+            "selection_changed": selection_after != selection_before,
+            "selection": selection_after,
+            "mode_changed": mode_after != mode_before,
+            "mode": mode_after,
+            "commands": commands,
+            "host_commands": host_commands,
+            "message": self.widget.message(),
+        });
+        pythonize::pythonize(py, &result)
+            .map(|v| v.unbind())
+            .map_err(|err| PyValueError::new_err(format!("handle_event: {err}")))
+    }
+}

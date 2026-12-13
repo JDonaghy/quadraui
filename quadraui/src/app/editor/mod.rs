@@ -38,7 +38,7 @@ mod keys;
 
 use quadraui_editor::{execute_line, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
-use quadraui_text::{Effect, Pos, Selection, Selections};
+use quadraui_text::{Edit, Effect, Pos, Range, Selection, Selections};
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
@@ -112,6 +112,16 @@ pub struct EditorWidget {
     /// built-in prompt (on by default) — see
     /// [`EditorWidget::with_command_line`].
     auto_prompt: bool,
+    /// `Effect::HostCommand`s the active keymap routed straight to
+    /// [`EditorHost::unknown_command`] (bypassing the `:` command line
+    /// entirely — e.g. an unrecognised VS Code command) since the last
+    /// [`EditorWidget::take_host_commands`] call. Distinct from a
+    /// submitted `:` command line's own unhandled [`Effect::HostCommand`],
+    /// which [`EditorWidget::update`] returns directly (see
+    /// [`EditorWidget::run_command_line`]) — a binding exposing both as
+    /// separate semantic events (a `:w`-style "command" vs. this
+    /// "host_command") tells them apart by which of the two it came from.
+    host_commands: Vec<(String, Vec<String>)>,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -167,15 +177,22 @@ impl EditorInput {
     }
 }
 
-/// Collects the session's status messages.
+/// Collects the session's status messages and whatever `Effect::HostCommand`
+/// the keymap sent straight to the host rather than through the `:`
+/// command line.
 #[derive(Default)]
 struct Host {
     message: Option<String>,
+    host_commands: Vec<(String, Vec<String>)>,
 }
 
 impl EditorHost for Host {
     fn message(&mut self, text: String) {
         self.message = Some(text);
+    }
+
+    fn unknown_command(&mut self, name: String, args: Vec<String>) {
+        self.host_commands.push((name, args));
     }
 }
 
@@ -211,6 +228,7 @@ impl EditorWidget {
             ex_state: ExState::new(),
             search: None,
             auto_prompt: true,
+            host_commands: Vec::new(),
         }
     }
 
@@ -344,7 +362,7 @@ impl EditorWidget {
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
         let mut host = Host::default();
         self.session.set_keymap(&mut host, self.view, keymap);
-        self.take_message(host);
+        self.take_host(host);
     }
 
     /// The node showing this editor. `message` wraps each input it
@@ -393,7 +411,7 @@ impl EditorWidget {
                 let effects =
                     self.session
                         .handle_key(&mut host, self.view, key.into(), mods.into());
-                self.take_message(host);
+                self.take_host(host);
                 effects
             }
             InputKind::Place { line, col, extend } => {
@@ -726,9 +744,62 @@ impl EditorWidget {
         }
     }
 
-    fn take_message(&mut self, host: Host) {
+    fn take_host(&mut self, host: Host) {
         if host.message.is_some() {
             self.message = host.message;
+        }
+        self.host_commands.extend(host.host_commands);
+    }
+
+    /// Drains the `Effect::HostCommand`s the active keymap sent straight to
+    /// the host since the last call — see [`Host`]'s own doc for how this
+    /// differs from a submitted `:` command line's own unhandled
+    /// `Effect::HostCommand`, which [`EditorWidget::update`] returns
+    /// directly instead.
+    pub fn take_host_commands(&mut self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.host_commands)
+    }
+
+    /// Replaces the whole document's text in one undo step, placing the
+    /// cursor at the start — a host-driven "load new content" operation
+    /// (e.g. a `Document.setText` call from a binding) rather than a
+    /// buffer edit the keymap itself produced.
+    pub fn set_text(&mut self, text: &str) {
+        let Some(doc_id) = self.session_view().map(|v| v.document()) else {
+            return;
+        };
+        let last = self.line_count().saturating_sub(1);
+        let end = Pos::new(last, self.line_len(last));
+        if let Some(doc) = self.session.document_mut(doc_id) {
+            doc.begin_undo_group();
+            let _ = doc.apply(Edit::delete(Range::new(Pos::new(0, 0), end)));
+            let _ = doc.apply(Edit::insert(Pos::new(0, 0), text));
+            doc.end_undo_group();
+        }
+        self.jump_to(Pos::new(0, 0));
+    }
+
+    /// The primary cursor's character offset from the start of the
+    /// document, counting each line's own trailing newline as one
+    /// character — the same convention a `Document.getCursorOffset`
+    /// binding call reports.
+    pub fn cursor_offset(&self) -> usize {
+        let Some(head) = self.selections().map(|s| s.primary().head) else {
+            return 0;
+        };
+        (0..head.line).map(|l| self.line_len(l) + 1).sum::<usize>() + head.col
+    }
+
+    /// Sets the view's known viewport size directly — for a host that
+    /// drives [`EditorInput`]s with no viewport of their own (e.g. a
+    /// binding wrapping this widget outside [`EditorWidget::node`]'s own
+    /// tree, whose `on_leaf` closure is what normally reports it) and
+    /// still wants [`EditorWidget::update`]'s own scroll-to-cursor
+    /// behaviour to track the real rendered size.
+    pub fn set_viewport_size(&mut self, rows: usize, cols: usize) {
+        let cols = cols.saturating_sub(self.gutter_cells());
+        if let Some(view) = self.session.view_mut(self.view) {
+            view.set_viewport_size(rows.max(1), cols.max(1));
         }
     }
 
@@ -1429,6 +1500,36 @@ mod tests {
         ed.update(key(':'));
         assert_eq!(ed.prompt_kind(), None);
         assert!(ed.text().contains(':'), "the ':' should have been typed");
+    }
+
+    #[test]
+    fn set_text_replaces_the_buffer_in_one_undo_step() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.set_text("goodbye\nworld");
+        assert_eq!(ed.text(), "goodbye\nworld");
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.head, Pos::new(0, 0), "cursor resets to the start");
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "hello", "set_text undoes as one step");
+    }
+
+    #[test]
+    fn cursor_offset_counts_newlines_as_one_character() {
+        let mut ed = EditorWidget::vscode("e", "ab\ncd");
+        ed.place_cursor(1, 1, false);
+        assert_eq!(
+            ed.cursor_offset(),
+            4,
+            "a,b,\\n,c -> offset 4 is the second c"
+        );
+    }
+
+    #[test]
+    fn take_host_commands_drains_unknown_commands_from_handle_key_but_not_message() {
+        let mut ed = EditorWidget::vim("e", "foo");
+        // A plain keymap-driven key with no unknown command produces none.
+        ed.update(key('x'));
+        assert_eq!(ed.take_host_commands(), Vec::new());
     }
 
     #[test]

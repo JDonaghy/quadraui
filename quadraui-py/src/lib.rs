@@ -116,6 +116,8 @@
 // whenever this feature gate is active, including the non-native-`target_os`
 // typecheck arms, since `CapturedWaker` itself is defined and referenced at
 // that same gate.
+mod code_editor;
+
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -6274,6 +6276,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QuiAppActions>()?;
     m.add_class::<QuiShellApp>()?;
     m.add_class::<RenderCtx>()?;
+    m.add_class::<code_editor::CodeEditorHandle>()?;
     m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;

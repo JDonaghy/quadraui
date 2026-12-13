@@ -1,0 +1,224 @@
+// `CodeEditor`/`Document` -- the L4 app-layer wrapper around
+// `quadraui::app::EditorWidget` (the real vim/VS Code keymap engine, undo,
+// and the built-in `:`/`/`/`?` command line), so a typed-in buffer with a
+// real editing engine is "any app, few lines" the way `Button`/`TextField`
+// already are. `Document` owns the native session
+// (`../index.ts`'s `CodeEditorHandle`); `CodeEditor(doc, options)` renders
+// its current state through the exact same `"editor"` wire leaf `./nodes.ts`'s
+// `Editor()` builds by hand (see `CodeEditorHandle`'s own doc) and re-points
+// `doc`'s callbacks at this frame's `options` every render, MVU-style.
+//
+// **This sits *beside* `Editor()`, not in place of it.** `Editor()` stays
+// the low-level, display-only primitive (an app owns the buffer and
+// re-renders the viewport by hand, as its own doc already prescribes for a
+// read-mostly viewer -- a diff pane, a log tail). `CodeEditor` is the
+// higher-level, host-owning widget for an app that just wants a real
+// editing session with a few lines: it owns the `quadraui::app::EditorWidget`
+// session server-side (vim/VS Code modes, undo, the command line) and
+// exposes semantic events instead of raw keys.
+//
+// **Keyboard input still needs one line of app wiring.** `quadraui::Editor`
+// (the native primitive both `Editor()` and `CodeEditor` render through)
+// leaves every key unconsumed by design (see `Editor()`'s own doc) -- there
+// is no per-node "while focused" key channel in this framework, only the
+// app-level `onEvent` escape hatch every other "typed-in buffer" recipe
+// here already uses. `Document.handleKey(event)` packages that recipe: an
+// app forwards its own `onEvent` to it (gated on focus, the same
+// `app._focusedId` check `Editor()`'s own test demonstrates) and gets every
+// semantic event (`onChange`, `onSelectionChange`, `onModeChanged`,
+// `onCommand`, `onHostCommand`) back through whichever `CodeEditor(doc,
+// options)` call rendered the current frame.
+//
+// **Pointer/scroll input is out of scope.** See `CodeEditorHandle`'s own
+// doc for why (no public `EditorInput` constructor for them outside the
+// Rust `EditorWidget::node`'s own dispatch) -- a mouse-driven `CodeEditor`
+// needs a follow-up issue.
+
+import type { Node } from "./nodes";
+import { CodeEditorHandle } from "../index";
+
+/** A buffer position: zero-based line and character column. */
+export interface DocPos {
+  line: number;
+  col: number;
+}
+
+/** The primary selection; a collapsed one (`anchor` equals `head`) is a bare cursor. */
+export interface DocSelection {
+  anchor: DocPos;
+  head: DocPos;
+}
+
+/** One ex command/unrecognised keymap command the session reported -- see {@link CodeEditorOptions.onCommand}/{@link CodeEditorOptions.onHostCommand}. */
+export interface DocCommand {
+  name: string;
+  args: string[];
+}
+
+type HandleEventResult = {
+  consumed: boolean;
+  textChanged?: boolean;
+  text?: string;
+  selectionChanged?: boolean;
+  selection?: DocSelection | null;
+  modeChanged?: boolean;
+  mode?: string;
+  commands?: DocCommand[];
+  hostCommands?: DocCommand[];
+  message?: string | null;
+};
+
+/**
+ * A `CodeEditor`'s editing session: owns the native
+ * `quadraui::app::EditorWidget` (`CodeEditorHandle`), a real vim/VS Code
+ * engine with undo and the built-in `:`/`/`/`?` command line. Construct one
+ * outside the render loop (it is the host-owned state a `CodeEditor(doc,
+ * options)` call renders, not something rebuilt every frame) and pass it
+ * to every `CodeEditor` call that shows it.
+ */
+export class Document {
+  /** @internal */
+  readonly _handle: InstanceType<typeof CodeEditorHandle>;
+  /** @internal -- re-pointed at the current frame's options by `CodeEditor`. */
+  _onChange?: (text: string) => void;
+  /** @internal */
+  _onSelectionChange?: (selection: DocSelection) => void;
+  /** @internal */
+  _onModeChanged?: (mode: string) => void;
+  /** @internal */
+  _onCommand?: (name: string, args: string[]) => void;
+  /** @internal */
+  _onHostCommand?: (name: string, args: string[]) => void;
+
+  /** A fresh session on `text`, driven by `keymap` (defaults to `"vim"`). */
+  constructor(text: string, keymap: "vim" | "vscode" = "vim") {
+    this._handle = new CodeEditorHandle(text, keymap);
+  }
+
+  /** The document's whole text. */
+  getText(): string {
+    return this._handle.text();
+  }
+
+  /** Replaces the whole document's text in one undo step. */
+  setText(text: string): void {
+    this._handle.setText(text);
+  }
+
+  /** The primary selection (a collapsed one is just a cursor). */
+  getSelection(): DocSelection {
+    return this._handle.selection() as DocSelection;
+  }
+
+  /** The primary cursor's character offset from the start of the document. */
+  getCursorOffset(): number {
+    return this._handle.cursorOffset();
+  }
+
+  /** The keymap's current mode label (`"Normal"`, `"Insert"`, `"Command"` while the built-in `:` line is open, …). */
+  getModeLabel(): string {
+    return this._handle.modeLabel();
+  }
+
+  /** The active keymap's name: `"vim"` or `"vscode"`. */
+  getKeymapName(): string {
+    return this._handle.keymapName();
+  }
+
+  /**
+   * Feeds one raw app event into the session, firing whichever of
+   * `onChange`/`onSelectionChange`/`onModeChanged`/`onCommand`/
+   * `onHostCommand` the most recent `CodeEditor(doc, options)` render
+   * registered for exactly what changed. Returns whether the event was a
+   * `KeyPressed`/`CharTyped` this session consumed -- forward it from the
+   * app's own `onEvent`, e.g.:
+   *
+   * ```ts
+   * const app = new App(80, 24, {
+   *   view: () => CodeEditor(doc, { id: "ed", keymap: "vim", onCommand }),
+   *   onEvent: (e) => app._focusedId === "ed" && doc.handleKey(e),
+   * });
+   * ```
+   */
+  handleKey(event: unknown): boolean {
+    const result = this._handle.handleEvent(event) as HandleEventResult;
+    if (!result.consumed) {
+      return false;
+    }
+    if (result.textChanged && this._onChange !== undefined) {
+      this._onChange(result.text ?? "");
+    }
+    if (result.selectionChanged && this._onSelectionChange !== undefined && result.selection) {
+      this._onSelectionChange(result.selection);
+    }
+    if (result.modeChanged && this._onModeChanged !== undefined) {
+      this._onModeChanged(result.mode ?? "");
+    }
+    if (this._onCommand !== undefined) {
+      for (const { name, args } of result.commands ?? []) {
+        this._onCommand(name, args);
+      }
+    }
+    if (this._onHostCommand !== undefined) {
+      for (const { name, args } of result.hostCommands ?? []) {
+        this._onHostCommand(name, args);
+      }
+    }
+    return true;
+  }
+}
+
+export interface CodeEditorOptions {
+  /** This editor's own wire id -- give one explicitly, since `doc.handleKey`'s own recipe (`app._focusedId === id`) needs a stable id to compare against. */
+  id?: string;
+  /**
+   * Swaps `doc`'s active keymap to match, via `EditorWidget::set_keymap`,
+   * when it differs from `doc.getKeymapName()` -- declarative, like every
+   * other MVU-rendered value here, rather than a construction-only choice.
+   * Leave unset to drive the keymap from `doc`'s own construction instead.
+   */
+  keymap?: "vim" | "vscode";
+  /**
+   * A syntax-highlighting hint (e.g. `"rust"`, `"python"`) -- accepted for
+   * forward compatibility but not yet wired to a real highlighter; every
+   * frame currently paints with no syntax spans regardless of this value.
+   */
+  language?: string;
+  /** Fires with the session's new text whenever a key this editor consumed changed it (typing, undo/redo, `:s`, …). */
+  onChange?: (text: string) => void;
+  /** Fires with the session's new selection whenever a consumed key moved the cursor or changed the selection. */
+  onSelectionChange?: (selection: DocSelection) => void;
+  /** Fires with the keymap's new mode label whenever a consumed key changed it (Insert/Normal, Alt-M-style mode switches, the `:`/`/` prompt opening or closing). */
+  onModeChanged?: (mode: string) => void;
+  /** Fires once per ex command a submitted `:` command line left unhandled (e.g. `:w`, `:q`) -- the "command" event. */
+  onCommand?: (name: string, args: string[]) => void;
+  /** Fires once per command the active keymap routed straight to the host, bypassing the `:` command line entirely -- the "host_command" event. */
+  onHostCommand?: (name: string, args: string[]) => void;
+}
+
+/**
+ * Renders `doc`'s current state as an `Editor` leaf -- "any app, few lines"
+ * for a real, vim/VS-Code-engine-backed buffer. See this module's own doc
+ * for the beside-`Editor()` design decision, the one line of `onEvent`
+ * wiring keyboard input still needs, and the pointer/scroll scope cut.
+ */
+export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node {
+  const { id = null, keymap, onChange, onSelectionChange, onModeChanged, onCommand, onHostCommand } = options;
+
+  if (keymap !== undefined && doc.getKeymapName() !== keymap) {
+    doc._handle.setKeymap(keymap);
+  }
+  doc._onChange = onChange;
+  doc._onSelectionChange = onSelectionChange;
+  doc._onModeChanged = onModeChanged;
+  doc._onCommand = onCommand;
+  doc._onHostCommand = onHostCommand;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+    descriptor.id = nodeId;
+    return { id: nodeId, editor: descriptor };
+  }
+
+  return { kind: "code_editor", id, callbacks: {}, children: {}, build };
+}
