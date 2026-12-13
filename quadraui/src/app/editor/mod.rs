@@ -20,16 +20,29 @@
 //! further), and the wheel scrolls. Each input carries the size the
 //! editor was placed at, so the scroll position follows the cursor at the
 //! real viewport size.
+//!
+//! Layered on top of that, in vim's Normal mode, `:`/`/`/`?` open a
+//! built-in [`cmdline::Prompt`] (see [`EditorWidget::prompt_kind`]/
+//! [`EditorWidget::prompt_input`], and [`EditorWidget::with_command_line`]
+//! to turn the trigger off and drive it from an app's own key instead):
+//! `:` runs its line through [`quadraui_editor::execute_line`] once Enter
+//! submits it; `/`/`?` search, highlighting every match while the prompt
+//! is open and jumping to the nearest one on submit, with `n`/`N`
+//! repeating it afterwards. [`EditorWidget::mode_label`] reports
+//! `"Command"`/`"Search"` while either is open, so a status line built
+//! from it (see `examples/common/editor_widget.rs`) reflects the prompt
+//! with no special-casing of its own.
 
+mod cmdline;
 mod keys;
 
-use quadraui_editor::{Editor as Session, Keymap, UndoKind, View as SessionView, ViewId};
-use quadraui_editor::{EditorHost, VimKeymap, VsCodeKeymap};
+use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
+use quadraui_editor::{execute_line, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_text::{Effect, Pos, Selection, Selections};
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
-use crate::event::{Key, Rect, UiEvent};
+use crate::event::{Key, NamedKey, Rect, UiEvent};
 use crate::interactive::PointerKind;
 use crate::primitives::editor::{
     CursorPos, CursorShape, Editor, EditorCursor, EditorEvent, EditorHit, EditorLine,
@@ -37,6 +50,9 @@ use crate::primitives::editor::{
 };
 use crate::types::Modifiers;
 use crate::types::WidgetId;
+
+pub use cmdline::PromptKind;
+use cmdline::Prompt;
 
 /// The fewest document lines a descriptor carries.
 const MIN_ROWS: usize = 200;
@@ -79,6 +95,23 @@ pub struct EditorWidget {
     highlighter: Option<Highlighter>,
     line_numbers: bool,
     message: Option<String>,
+    /// The `:`/`/`/`?` prompt's transient typed-so-far state while one is
+    /// open; `None` the rest of the time.
+    prompt: Option<Prompt>,
+    /// [`quadraui_editor::execute_line`]'s own cross-call state (`:s`'s
+    /// last pattern, `'<`/`'>`, …) — the ex-core layer's own doc comment
+    /// leaves collecting a command line and wiring its result back into
+    /// the session view's selections to the host; this is that wiring.
+    ex_state: ExState,
+    /// The pattern and direction the open or last-submitted `/`/`?`
+    /// search used: what `n`/`N` repeat, and what keeps matches
+    /// highlighted once the prompt has closed (vim's own `'hlsearch'`)
+    /// until a new search or `:noh`.
+    search: Option<(String, bool)>,
+    /// Whether a bare `:`/`/`/`?` keypress in vim's Normal mode opens the
+    /// built-in prompt (on by default) — see
+    /// [`EditorWidget::with_command_line`].
+    auto_prompt: bool,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -174,6 +207,10 @@ impl EditorWidget {
             highlighter: None,
             line_numbers: true,
             message: None,
+            prompt: None,
+            ex_state: ExState::new(),
+            search: None,
+            auto_prompt: true,
         }
     }
 
@@ -189,6 +226,18 @@ impl EditorWidget {
     /// Shows or hides the line-number gutter (shown by default).
     pub fn with_line_numbers(mut self, line_numbers: bool) -> Self {
         self.line_numbers = line_numbers;
+        self
+    }
+
+    /// Turns the built-in `:`/`/`/`?` Normal-mode trigger on (the
+    /// default) or off. An app that wants its own trigger key — or none
+    /// at all, e.g. a VS Code-keymap host with no vim-style `:`-command
+    /// convention of its own — turns this off and drives
+    /// [`EditorWidget::open_command_line`]/[`EditorWidget::open_search`]
+    /// from whatever key it chooses; the prompt itself, its rendering
+    /// hooks and its incremental highlight work the same either way.
+    pub fn with_command_line(mut self, enabled: bool) -> Self {
+        self.auto_prompt = enabled;
         self
     }
 
@@ -230,9 +279,54 @@ impl EditorWidget {
     }
 
     /// The keymap's name for its current mode (`"Normal"`, `"Insert"`, …);
-    /// empty until it reports one.
+    /// empty until it reports one. While the built-in `:` command line or
+    /// `/`/`?` search prompt is open, this reports `"Command"`/`"Search"`
+    /// instead of whatever the keymap itself is in — a status line built
+    /// from this one method (the pattern
+    /// `quadraui::examples::common::editor_widget`'s own demo uses)
+    /// reflects the prompt with no special-casing of its own.
     pub fn mode_label(&self) -> &str {
-        self.session_view().map_or("", |v| v.mode_label())
+        match self.prompt.as_ref().map(|p| p.kind) {
+            Some(PromptKind::Command) => "Command",
+            Some(PromptKind::SearchForward | PromptKind::SearchBackward) => "Search",
+            None => self.session_view().map_or("", |v| v.mode_label()),
+        }
+    }
+
+    /// Which prompt (`:` command line or `/`/`?` search) is open, if any.
+    pub fn prompt_kind(&self) -> Option<PromptKind> {
+        self.prompt.as_ref().map(|p| p.kind)
+    }
+
+    /// The text typed into the open prompt so far, without its leading
+    /// `:`/`/`/`?` glyph (see [`PromptKind::glyph`]) — `None` when no
+    /// prompt is open.
+    pub fn prompt_input(&self) -> Option<String> {
+        self.prompt.as_ref().map(Prompt::text)
+    }
+
+    /// Opens the built-in `:` command line, as if the user had just
+    /// pressed `:` in vim's Normal mode — for an app driving its own
+    /// trigger key (see [`EditorWidget::with_command_line`]) or a
+    /// VS Code-keymap host that wants the same command line anyway.
+    pub fn open_command_line(&mut self) {
+        self.prompt = Some(Prompt::new(PromptKind::Command));
+    }
+
+    /// Opens the built-in search prompt, `forward` for `/` or backward
+    /// for `?` — see [`EditorWidget::open_command_line`].
+    pub fn open_search(&mut self, forward: bool) {
+        self.prompt = Some(Prompt::new(if forward {
+            PromptKind::SearchForward
+        } else {
+            PromptKind::SearchBackward
+        }));
+    }
+
+    /// Closes whichever prompt is open without acting on it, the same as
+    /// the user pressing Escape while typing one.
+    pub fn cancel_prompt(&mut self) {
+        self.prompt = None;
     }
 
     /// The active keymap's name: `"vim"` or `"vscode"`.
@@ -278,6 +372,18 @@ impl EditorWidget {
         }
         let unhandled = match input.kind {
             InputKind::Key { key, mods } => {
+                if self.prompt.is_some() {
+                    return self.update_prompt(key, mods);
+                }
+                if let Some(kind) = self.prompt_trigger(&key, mods) {
+                    self.prompt = Some(Prompt::new(kind));
+                    return Vec::new();
+                }
+                if let Some(forward) = self.repeat_search_key(&key, mods) {
+                    self.jump_to_match(forward);
+                    self.scroll_to_cursor();
+                    return Vec::new();
+                }
                 if let Some(undo) = self.history_step(&key, mods) {
                     self.step_history(undo);
                     self.scroll_to_cursor();
@@ -341,6 +447,247 @@ impl EditorWidget {
             },
             _ => None,
         }
+    }
+
+    /// `:`/`/`/`?` in vim's Normal mode open the built-in prompt — real
+    /// vim's own trigger keys, and the only ones this widget binds
+    /// itself (VS Code mode has no `:`-command convention of its own —
+    /// an app wanting a find/command surface there drives
+    /// [`EditorWidget::open_command_line`]/[`EditorWidget::open_search`]
+    /// from whatever key it chooses instead). `None` when
+    /// [`EditorWidget::with_command_line`] has turned the trigger off, a
+    /// chord/count is still pending, or `key` isn't one of the three.
+    fn prompt_trigger(&self, key: &Key, mods: Modifiers) -> Option<PromptKind> {
+        if !self.auto_prompt
+            || self.keymap_name() != "vim"
+            || mods.ctrl
+            || mods.alt
+            || mods.cmd
+            || !matches!(self.mode_label(), "" | "Normal")
+        {
+            return None;
+        }
+        if self
+            .session_view()
+            .is_some_and(|v| v.has_pending_normal_input())
+        {
+            return None;
+        }
+        match key {
+            Key::Char(':') => Some(PromptKind::Command),
+            Key::Char('/') => Some(PromptKind::SearchForward),
+            Key::Char('?') => Some(PromptKind::SearchBackward),
+            _ => None,
+        }
+    }
+
+    /// `n`/`N` in vim's Normal mode repeat the last `/`/`?` search —
+    /// `n` in the same direction it searched, `N` in the opposite one
+    /// (vim's own convention: after a `?` search, `n` goes backward).
+    /// `None` when there's no previous search to repeat, or the same
+    /// guards as [`EditorWidget::prompt_trigger`] apply.
+    fn repeat_search_key(&self, key: &Key, mods: Modifiers) -> Option<bool> {
+        if self.keymap_name() != "vim"
+            || mods.ctrl
+            || mods.alt
+            || mods.cmd
+            || !matches!(self.mode_label(), "" | "Normal")
+        {
+            return None;
+        }
+        if self
+            .session_view()
+            .is_some_and(|v| v.has_pending_normal_input())
+        {
+            return None;
+        }
+        let (_, forward) = self.search.as_ref()?;
+        match key {
+            Key::Char('n') => Some(*forward),
+            Key::Char('N') => Some(!*forward),
+            _ => None,
+        }
+    }
+
+    /// Applies one key to the open prompt: types into it, or Enter/
+    /// Escape/Backspace act on it (Backspace on an already-empty line
+    /// cancels it, vim's own convention). Always returns `Vec::new()` —
+    /// a submitted `:` command line's own unhandled effects (`:w`/`:q`/a
+    /// plugin command) come back from [`EditorWidget::run_command_line`]
+    /// via [`EditorWidget::submit_prompt`] directly, not through here.
+    fn update_prompt(&mut self, key: Key, mods: Modifiers) -> Vec<Effect> {
+        if mods.ctrl || mods.alt || mods.cmd {
+            return Vec::new();
+        }
+        match key {
+            Key::Named(NamedKey::Escape) => self.prompt = None,
+            Key::Named(NamedKey::Enter) => {
+                let Some(prompt) = self.prompt.take() else {
+                    return Vec::new();
+                };
+                return self.submit_prompt(prompt);
+            }
+            Key::Named(NamedKey::Backspace) => {
+                let cancel = self
+                    .prompt
+                    .as_mut()
+                    .map(Prompt::backspace)
+                    .unwrap_or(false);
+                if cancel {
+                    self.prompt = None;
+                }
+            }
+            Key::Char(c) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.push(c);
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Submits the prompt that was just closed: runs a `:` command line
+    /// through [`EditorWidget::run_command_line`], or starts (or
+    /// restarts, for an empty line re-using the last pattern — vim's own
+    /// convention) a `/`/`?` search.
+    fn submit_prompt(&mut self, prompt: Prompt) -> Vec<Effect> {
+        let text = prompt.text();
+        match prompt.kind {
+            PromptKind::Command => self.run_command_line(&text),
+            PromptKind::SearchForward => {
+                self.start_search(text, true);
+                Vec::new()
+            }
+            PromptKind::SearchBackward => {
+                self.start_search(text, false);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Whether `line` (the `:` command line just submitted, its leading
+    /// `:` not yet stripped) is a spelling of `:noh[lsearch]` — checked
+    /// ahead of [`execute_line`] itself, since the ex-core layer has no
+    /// concept of search highlighting to clear (its clearing is this
+    /// widget's own `:noh`-independent [`EditorWidget::search`] state).
+    fn is_nohlsearch_command(line: &str) -> bool {
+        let line = line.strip_prefix(':').unwrap_or(line).trim_start();
+        let end = line
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(line.len());
+        let name = &line[..end];
+        name.len() >= 3 && "nohlsearch".starts_with(name)
+    }
+
+    /// Runs one `:` command line against the session's document through
+    /// [`execute_line`], applying whatever it produces that names this
+    /// widget's own view directly (a bare-range jump moves the cursor, an
+    /// error or status line becomes [`EditorWidget::message`]) and
+    /// returning everything else unhandled — a `:w`/`:q`/plugin command
+    /// surfaces as [`Effect::HostCommand`] for the app to interpret, same
+    /// as a keymap-originated effect from [`EditorWidget::update`].
+    fn run_command_line(&mut self, line: &str) -> Vec<Effect> {
+        if Self::is_nohlsearch_command(line) {
+            self.search = None;
+        }
+        let Some(view) = self.session_view() else {
+            return Vec::new();
+        };
+        let doc_id = view.document();
+        let primary = *view.selections().primary();
+        self.ex_state.current_line = primary.head.line;
+        if !primary.is_cursor() {
+            let (a, b) = (primary.anchor.line, primary.head.line);
+            self.ex_state.visual_range = Some((a.min(b), a.max(b)));
+        }
+        let Some(doc) = self.session.document_mut(doc_id) else {
+            return Vec::new();
+        };
+        let effects = execute_line(line, doc, &mut self.ex_state);
+        self.apply_ex_effects(effects)
+    }
+
+    /// Applies the effects [`execute_line`] (or a search jump) produced
+    /// that name this widget's own view — see
+    /// [`EditorWidget::run_command_line`] — and returns everything else
+    /// for the app to handle.
+    fn apply_ex_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        let mut unhandled = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Jump { file: None, pos } => self.jump_to(pos),
+                Effect::Message(text) => self.message = Some(text),
+                other => unhandled.push(other),
+            }
+        }
+        self.scroll_to_cursor();
+        unhandled
+    }
+
+    /// Moves the primary cursor to `pos`, collapsing every other
+    /// selection — the "stay in this document" half of [`Effect::Jump`],
+    /// also used by a bare `:<n>` range and a `/`/`?` search match.
+    fn jump_to(&mut self, pos: Pos) {
+        if let Some(view) = self.session.view_mut(self.view) {
+            view.set_selections(Selections::cursor(pos));
+        }
+    }
+
+    /// Starts a `/`/`?` search for `pattern`, direction `forward`: an
+    /// empty `pattern` (`/<CR>` with nothing typed) re-uses the last
+    /// search's own pattern, vim's own convention — just a direction
+    /// change if there's one to reuse, a no-op otherwise. Records the
+    /// result for [`EditorWidget::repeat_search_key`] and the matches
+    /// [`EditorWidget::descriptor`] highlights, then jumps to the
+    /// nearest match.
+    fn start_search(&mut self, pattern: String, forward: bool) {
+        let pattern = if pattern.is_empty() {
+            match self.search.as_ref() {
+                Some((last, _)) => last.clone(),
+                None => return,
+            }
+        } else {
+            pattern
+        };
+        self.search = Some((pattern, forward));
+        self.jump_to_match(forward);
+        self.scroll_to_cursor();
+    }
+
+    /// Jumps to the next match of the current search in direction
+    /// `forward`, wrapping around the document — a no-op with an
+    /// `E486`-style [`EditorWidget::message`] if there's no match (or no
+    /// search at all).
+    fn jump_to_match(&mut self, forward: bool) {
+        let Some((pattern, _)) = self.search.clone() else {
+            return;
+        };
+        let Some(from) = self.selections().map(|s| s.primary().head) else {
+            return;
+        };
+        let Some(view) = self.session_view() else {
+            return;
+        };
+        let Some(doc) = self.session.document(view.document()) else {
+            return;
+        };
+        match quadraui_editor::find_match(doc, from, &pattern, forward) {
+            Some(pos) => self.jump_to(pos),
+            None => self.message = Some(format!("E486: Pattern not found: {pattern}")),
+        }
+    }
+
+    /// The pattern live for incremental highlight: the open search
+    /// prompt's own in-progress text, or (once it's closed) the last
+    /// submitted search — vim's own `'hlsearch'`, kept highlighted until
+    /// a new search or `:noh`. `None` while a `:` command line (not a
+    /// search) is open, or there's never been a search.
+    fn highlight_pattern(&self) -> Option<String> {
+        if let Some(prompt) = &self.prompt {
+            return prompt.is_search().then(|| prompt.text());
+        }
+        self.search.as_ref().map(|(pattern, _)| pattern.clone())
     }
 
     /// Undoes (`undo`) or redoes one step of the document's history and
@@ -492,6 +839,10 @@ impl EditorWidget {
         let (rows, _) = view.viewport_size();
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
+        // The open search prompt's own in-progress text, or the last
+        // submitted search once it's closed — what every visible line's
+        // `spans` highlights alongside `self.highlighter`'s own, below.
+        let search_pattern = self.highlight_pattern();
         // The view's viewport size is the last placed size an input
         // reported, and none has before the first one; the primitive
         // clips whatever falls past its rect, so a floor of rows keeps a
@@ -507,10 +858,18 @@ impl EditorWidget {
                     } else {
                         String::new()
                     },
-                    spans: self
-                        .highlighter
-                        .as_ref()
-                        .map_or_else(Vec::new, |h| h(idx, text)),
+                    spans: {
+                        let mut spans = self
+                            .highlighter
+                            .as_ref()
+                            .map_or_else(Vec::new, |h| h(idx, text));
+                        if let Some(pattern) = &search_pattern {
+                            spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
+                                doc, idx, pattern,
+                            )));
+                        }
+                        spans
+                    },
                     line_idx: idx,
                     is_current_line: idx == primary.head.line,
                     is_fold_header: false,
@@ -542,7 +901,20 @@ impl EditorWidget {
         editor.cursorline = true;
 
         let visual = visual_kind(view);
-        let block = view.keymap_name() == "vim" && !view.mode_label().starts_with("Insert");
+        // vim's own cursor shape per mode: a bar in Insert, an underline
+        // mid-Replace (`R`'s own convention — it's about to overwrite
+        // the character under it, not push text in before it), a block
+        // everywhere else (Normal, Visual, …); VS Code keys show no
+        // mode distinction at all, always a bar.
+        let cursor_shape = if view.keymap_name() == "vim" {
+            match view.mode_label() {
+                "Insert" => CursorShape::Bar,
+                "Replace" => CursorShape::Underline,
+                _ => CursorShape::Block,
+            }
+        } else {
+            CursorShape::Bar
+        };
         let on_screen = |pos: Pos| {
             (pos.line >= top && pos.line < top + editor.lines.len()).then(|| CursorPos {
                 view_line: pos.line - top,
@@ -551,11 +923,7 @@ impl EditorWidget {
         };
         editor.cursor = on_screen(primary.head).map(|pos| EditorCursor {
             pos,
-            shape: if block {
-                CursorShape::Block
-            } else {
-                CursorShape::Bar
-            },
+            shape: cursor_shape,
         });
         editor.selection = selection_of(&primary, visual, |l| self.line_len(l));
         let primary_index = view.selections().primary_index();
@@ -743,7 +1111,6 @@ fn selection_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::NamedKey;
 
     fn key(c: char) -> EditorInput {
         EditorInput::key(Key::Char(c), Modifiers::default())
@@ -927,5 +1294,153 @@ mod tests {
                 extend: false,
             }
         );
+    }
+
+    fn type_str(ed: &mut EditorWidget, s: &str) {
+        for c in s.chars() {
+            ed.update(key(c));
+        }
+    }
+
+    fn press(ed: &mut EditorWidget, named: NamedKey) -> Vec<Effect> {
+        ed.update(EditorInput::key(Key::Named(named), Modifiers::default()))
+    }
+
+    #[test]
+    fn colon_opens_the_command_line_and_s_runs_a_substitution() {
+        let mut ed = EditorWidget::vim("e", "foo bar");
+        ed.update(key(':'));
+        assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+        assert_eq!(ed.mode_label(), "Command");
+        type_str(&mut ed, "s/foo/baz/");
+        assert_eq!(ed.prompt_input(), Some("s/foo/baz/".to_string()));
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "baz bar");
+        assert_eq!(ed.prompt_kind(), None, "the prompt closes on submit");
+        assert!(matches!(ed.mode_label(), "" | "Normal"));
+    }
+
+    #[test]
+    fn colon_command_line_undoes_as_one_step_with_the_rest_of_the_session() {
+        let mut ed = EditorWidget::vim("e", "foo");
+        ed.update(key(':'));
+        type_str(&mut ed, "s/foo/bar/");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "bar");
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "foo");
+    }
+
+    #[test]
+    fn escape_cancels_the_command_line_without_running_it() {
+        let mut ed = EditorWidget::vim("e", "foo");
+        ed.update(key(':'));
+        type_str(&mut ed, "s/foo/bar/");
+        press(&mut ed, NamedKey::Escape);
+        assert_eq!(ed.prompt_kind(), None);
+        assert_eq!(ed.text(), "foo", "nothing should have run");
+    }
+
+    #[test]
+    fn backspace_on_an_empty_prompt_cancels_it() {
+        let mut ed = EditorWidget::vim("e", "foo");
+        ed.update(key(':'));
+        assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+        press(&mut ed, NamedKey::Backspace);
+        assert_eq!(ed.prompt_kind(), None, "an empty line's backspace cancels");
+    }
+
+    #[test]
+    fn slash_search_jumps_to_the_next_match_and_highlights_every_match() {
+        let mut ed = EditorWidget::vim("e", "one two one");
+        ed.update(key('/'));
+        assert_eq!(ed.mode_label(), "Search");
+        type_str(&mut ed, "one");
+        // Incremental highlight: both occurrences of "one" are styled
+        // while the prompt is still open, before Enter is pressed.
+        let d = ed.descriptor(Rect::default());
+        assert_eq!(d.lines[0].spans.len(), 2, "{:?}", d.lines[0].spans);
+        press(&mut ed, NamedKey::Enter);
+        assert!(matches!(ed.mode_label(), "" | "Normal"));
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.head, Pos::new(0, 8), "jumps past the first match");
+    }
+
+    #[test]
+    fn n_and_shift_n_repeat_the_last_search_in_either_direction() {
+        let mut ed = EditorWidget::vim("e", "a b a b a");
+        ed.update(key('/'));
+        type_str(&mut ed, "a");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 4));
+        ed.update(key('n'));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 8));
+        ed.update(key('n'));
+        assert_eq!(
+            ed.selections().unwrap().primary().head,
+            Pos::new(0, 0),
+            "n wraps back to the start"
+        );
+        ed.update(key('N'));
+        assert_eq!(
+            ed.selections().unwrap().primary().head,
+            Pos::new(0, 8),
+            "N repeats in the opposite direction"
+        );
+    }
+
+    #[test]
+    fn search_stays_highlighted_after_the_prompt_closes_until_noh() {
+        let mut ed = EditorWidget::vim("e", "aa");
+        ed.update(key('/'));
+        type_str(&mut ed, "a");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.descriptor(Rect::default()).lines[0].spans.len(), 2);
+        ed.update(key(':'));
+        type_str(&mut ed, "noh");
+        press(&mut ed, NamedKey::Enter);
+        assert!(ed.descriptor(Rect::default()).lines[0].spans.is_empty());
+    }
+
+    #[test]
+    fn question_mark_searches_backward() {
+        let mut ed = EditorWidget::vim("e", "a b a");
+        ed.place_cursor(0, 4, false);
+        ed.update(key('?'));
+        type_str(&mut ed, "a");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn vim_replace_mode_shows_an_underline_cursor() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(
+            Key::Char('R'),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        ));
+        assert_eq!(ed.mode_label(), "Replace");
+        let d = ed.descriptor(Rect::default());
+        assert_eq!(d.cursor.unwrap().shape, CursorShape::Underline);
+    }
+
+    #[test]
+    fn vscode_keymap_does_not_trigger_the_colon_prompt() {
+        let mut ed = EditorWidget::vscode("e", "foo");
+        ed.update(key(':'));
+        assert_eq!(ed.prompt_kind(), None);
+        assert!(ed.text().contains(':'), "the ':' should have been typed");
+    }
+
+    #[test]
+    fn with_command_line_false_disables_the_auto_trigger_but_not_the_api() {
+        let mut ed = EditorWidget::vim("e", "foo").with_command_line(false);
+        ed.update(key(':'));
+        assert_eq!(ed.prompt_kind(), None, "the built-in trigger is off");
+        ed.open_command_line();
+        assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
     }
 }
