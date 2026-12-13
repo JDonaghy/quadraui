@@ -178,7 +178,7 @@ jobs:
             exit 1
           fi
       - name: cargo package resolves with no patch (resolution proof)
-        run: cargo package -p quadraui --no-verify --locked
+        run: cargo package -p quadraui-text -p quadraui-edit -p quadraui-vim -p quadraui-syntax -p quadraui-editor -p quadraui --no-verify --locked
 
   package:
     # #797: `patch-guard` above already runs `cargo package --no-verify` as a
@@ -203,19 +203,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # quadraui, quadraui-binding-core and quadraui-lua publish to
-      # crates.io together, in that order, on every release (release.yml).
-      # Packaging all three in one `cargo package` call verifies each
-      # tarball against its siblings' tarballs from this same commit,
-      # exactly what the release publishes, instead of against whatever
-      # older versions crates.io already holds. Packaged one at a time, a
-      # PR that adds a `quadraui` API and uses it from
+      # quadraui-text, quadraui-edit, quadraui-vim, quadraui-syntax,
+      # quadraui-editor, quadraui, quadraui-binding-core and quadraui-lua
+      # publish to crates.io together, in that order, on every release
+      # (release.yml). Packaging all eight in one `cargo package` call
+      # verifies each tarball against its siblings' tarballs from this same
+      # commit, exactly what the release publishes, instead of against
+      # whatever older versions crates.io already holds. Packaged one at a
+      # time, a PR that adds a `quadraui` API and uses it from
       # `quadraui-binding-core` fails here although the release itself
       # would succeed. A non-publishable manifest (a path dependency
       # missing a `version`, bad `keywords`/`categories`, ...) still fails
       # here, on the PR, rather than at release time.
-      - name: cargo package (quadraui + quadraui-binding-core + quadraui-lua, build verification)
-        run: cargo package -p quadraui -p quadraui-binding-core -p quadraui-lua --locked
+      - name: cargo package (quadraui-text + quadraui-edit + quadraui-vim + quadraui-syntax + quadraui-editor + quadraui + quadraui-binding-core + quadraui-lua, build verification)
+        run: cargo package -p quadraui-text -p quadraui-edit -p quadraui-vim -p quadraui-syntax -p quadraui-editor -p quadraui -p quadraui-binding-core -p quadraui-lua --locked
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
@@ -244,10 +245,116 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: cargo package --list (tarball contents + size, quadraui-text)
+        run: cargo package --list -p quadraui-text --locked
+      - name: cargo publish --dry-run (quadraui-text)
+        run: cargo publish --dry-run -p quadraui-text --locked
+      - name: cargo package --list (tarball contents + size, quadraui-edit)
+        run: cargo package --list -p quadraui-edit --locked
+      # #3392: quadraui-edit/-vim/-syntax/-editor (and quadraui itself,
+      # below) path-depend on one or more of this same group of 5 crates
+      # being introduced together, none of which have EVER been published
+      # yet. `cargo publish --dry-run` always resolves path deps against
+      # the real crates.io index regardless of what else this same CI run
+      # just (not-really-)published -- so every one of these steps would
+      # hard-fail with "no matching package named `<sibling>` found" until
+      # this group's actual first release, with no flag to skip just that
+      # resolution step. Tolerates ONLY that exact message for ONE of this
+      # step's own group siblings (`quadraui-text` here) -- the message
+      # cargo emits SPECIFICALLY for "this package name has never existed
+      # in the index at all", never for "this name exists but the pinned
+      # version isn't out yet" (that failure is phrased differently and
+      # still fails this step for real). Once quadraui-text is actually
+      # published, this exact message can never occur again, so the
+      # tolerance self-expires with no follow-up cleanup needed. Mirrors
+      # `release.yml`'s own `cargo publish` re-run tolerance shape
+      # (`scripts/test_release_yml_publish_tolerance.py`) for a different,
+      # but similarly narrow and self-expiring, known cargo failure text.
+      - name: cargo publish --dry-run (quadraui-edit)
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-edit --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+              echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
+      - name: cargo package --list (tarball contents + size, quadraui-vim)
+        run: cargo package --list -p quadraui-vim --locked
+      - name: cargo publish --dry-run (quadraui-vim)
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-vim --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+              echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
+      - name: cargo package --list (tarball contents + size, quadraui-syntax)
+        run: cargo package --list -p quadraui-syntax --locked
+      - name: cargo publish --dry-run (quadraui-syntax)
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-syntax --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+              echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
+      - name: cargo package --list (tarball contents + size, quadraui-editor)
+        run: cargo package --list -p quadraui-editor --locked
+      # quadraui-editor path-depends on quadraui-text + quadraui-edit +
+      # quadraui-vim (+ quadraui-syntax if `syntax` resolves active) --
+      # cargo's own internal resolution order picks whichever of these is
+      # missing first, so this step tolerates any one of the 4, same
+      # single-sibling-at-a-time rationale as above.
+      - name: cargo publish --dry-run (quadraui-editor)
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-editor --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-edit|quadraui-vim|quadraui-syntax)` found'; then
+              echo "::notice::a sibling editor-layer crate has never been published to crates.io yet (#3392) -- expected until this group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
       - name: cargo package --list (tarball contents + size)
         run: cargo package --list -p quadraui --locked
+      # quadraui path-depends on quadraui-editor + quadraui-text directly --
+      # same tolerance, same rationale as the editor-layer steps above.
       - name: cargo publish --dry-run
-        run: cargo publish --dry-run -p quadraui --locked
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-editor)` found'; then
+              echo "::notice::a sibling editor-layer crate has never been published to crates.io yet (#3392) -- expected until this group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
 
   semver-checks:
     # #1368: `cargo-semver-checks` diffs `quadraui`'s public API against the
@@ -1653,6 +1760,93 @@ jobs:
             cargo "+$MSRV" check -p quadraui --locked
           else
             cargo "+$MSRV" check -p quadraui --locked --features "${{ matrix.feature }}"
+          fi
+
+  msrv-editor-crates:
+    # Issue #3392: the editor-layer crates published alongside quadraui
+    # (quadraui-text, quadraui-edit, quadraui-vim, quadraui-syntax,
+    # quadraui-editor) each declare their OWN `rust-version` floor,
+    # separately from `quadraui/Cargo.toml`'s, even though today both
+    # resolve to the SAME number (1.92.0). Each of these crates' own
+    # dependencies alone (tree-sitter 0.26 chief among them) would only
+    # need 1.77 — but every one is a member of quadraui's own cargo
+    # workspace and therefore shares ITS root Cargo.lock (lockfile format
+    # version 4), which a toolchain older than 1.92.0 cannot even parse.
+    # So the real floor for anyone building from this workspace is
+    # whatever `quadraui`'s own floor is, not the lower number each
+    # crate's code would tolerate standing alone (see each crate's own
+    # Cargo.toml comment). They are still NOT folded into the `msrv` job's
+    # matrix above, because this job reads each crate's OWN declared
+    # value independently rather than hardcoding `quadraui`'s — a future
+    # divergence (e.g. a crate published standalone outside this
+    # workspace, with its own lockfile, genuinely dropping its floor)
+    # is caught automatically instead of silently assumed away.
+    #
+    # Reads each crate's own `rust-version` out of its own Cargo.toml with
+    # the same `sed -nE` one-liner the `msrv` job above uses, parameterized
+    # by path instead of hardcoded to `quadraui/Cargo.toml` a second time —
+    # the same rationale that job's own comment gives for reading the floor
+    # out of Cargo.toml rather than hardcoding it.
+    #
+    # `quadraui-editor` gets a second, `+syntax` leg: that optional feature
+    # pulls in the `quadraui-syntax` (-> tree-sitter) path, which the
+    # `msrv` job above never reaches (quadraui itself has no `syntax`
+    # feature) — the same reason that job matrixes over quadraui's own
+    # backend features instead of checking only a zero-feature build.
+    name: msrv (editor-layer crates, ${{ matrix.label }})
+    runs-on: ubuntu-latest
+    needs: bump-shape
+    # Skipped on a bump-shaped PR — see `bump-shape`'s own comment.
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    # A single `cargo check -p <crate>` per matrix leg, normally a few
+    # minutes with a warm cache.
+    timeout-minutes: 20
+    strategy:
+      # One crate failing its floor must not hide another's result.
+      fail-fast: false
+      matrix:
+        include:
+          - crate: quadraui-text
+            label: quadraui-text
+          - crate: quadraui-edit
+            label: quadraui-edit
+          - crate: quadraui-vim
+            label: quadraui-vim
+          - crate: quadraui-syntax
+            label: quadraui-syntax
+          - crate: quadraui-editor
+            label: quadraui-editor
+          - crate: quadraui-editor
+            features: syntax
+            label: quadraui-editor +syntax
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the declared rust-version floor from ${{ matrix.crate }}/Cargo.toml
+        id: msrv
+        run: |
+          v=$(sed -nE '/^rust-version/{s/^rust-version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p;q}' ${{ matrix.crate }}/Cargo.toml)
+          if [ -z "$v" ]; then
+            echo "::error::${{ matrix.crate }}/Cargo.toml's 'rust-version' line is missing, or not in the exact 'rust-version = \"X.Y\"' / 'rust-version = \"X.Y.Z\"' shape this job's parser expects — this job's one source of truth for the floor it tests. Fix the field's shape rather than loosening this check."
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Install the declared MSRV toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ matrix.crate }}-${{ matrix.features }}-${{ steps.msrv.outputs.version }}
+      - name: cargo check -p ${{ matrix.crate }} (MSRV floor, no clippy, no -D warnings)
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo "+$MSRV" check -p ${{ matrix.crate }} --locked --features "${{ matrix.features }}"
+          else
+            cargo "+$MSRV" check -p ${{ matrix.crate }} --locked
           fi
 
   musl-static:
