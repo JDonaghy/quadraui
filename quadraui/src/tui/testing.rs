@@ -158,6 +158,19 @@ impl<A: AppLogic> TuiDriver<A> {
             Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
         let terminal = Rc::new(RefCell::new(terminal));
         let mut backend = TuiBackend::new();
+        // `TuiBackend::new` seeds `color_depth` from the *real* process
+        // environment (`COLORTERM`/`TERM` — see `super::caps::detect_color_depth`),
+        // which is correct for `super::run::run` but wrong for a headless
+        // driver: a test must render identically no matter what terminal
+        // happens to host the `cargo test` process. Pin it to the same
+        // conservative default `detect_color_depth` itself falls back to
+        // when it has no positive signal, so a driver test's rendered
+        // output never depends on the developer's or CI runner's actual
+        // terminal capabilities. A test that specifically exercises a
+        // deeper colour depth or the image-graphics channel overrides this
+        // via `Self::parts_mut`'s `TuiBackend::set_color_depth` before
+        // asserting, the same way `tests/widget_contract_image.rs` does.
+        backend.set_color_depth(crate::backend::ColorDepth::Ansi16);
         // Wire the same `Terminal` this driver renders through as the
         // nested dialog loop's paint target — see
         // `tui::services`'s module doc, "Dialogs" section. Lets a test
