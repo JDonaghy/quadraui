@@ -2024,7 +2024,8 @@ mod tests {
         let options = super::super::ToolbarLayoutOptions::new()
             .with_orientation(super::super::ToolbarOrientation::Vertical)
             .with_overflow(super::super::ToolbarOverflow::Menu)
-            .with_pin_trailing_overflow_to_origin(true);
+            .with_pin_trailing_overflow_to_origin(true)
+            .with_item_gap(3.0);
         assert_eq!(bar().with_layout_options(options).layout_options(), options);
     }
 

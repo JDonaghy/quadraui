@@ -947,6 +947,12 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     ("clear_recent_documents", ServiceHonesty::AlwaysReal),
     ("set_dock_menu", ServiceHonesty::AlwaysReal),
     ("set_jump_list", ServiceHonesty::AlwaysReal),
+    // `icon_for_path`/`thumbnail_for_path` return `ServiceResult<ImageSource>`
+    // directly — same always-real-`Result` shape as `list_trash` above:
+    // `Err(BackendError::Unsupported)` is the honest default on every
+    // backend until a real per-platform icon/thumbnail lookup lands.
+    ("icon_for_path", ServiceHonesty::AlwaysReal),
+    ("thumbnail_for_path", ServiceHonesty::AlwaysReal),
     ("platform_name", ServiceHonesty::AlwaysReal),
 ];
 
