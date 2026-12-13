@@ -3030,6 +3030,10 @@ pub enum ServiceKind {
     JumpList,
     /// Guards [`PlatformServices::secret_store`].
     Keyring,
+    /// Guards [`PlatformServices::icon_for_path`].
+    IconForPath,
+    /// Guards [`PlatformServices::thumbnail_for_path`].
+    ThumbnailForPath,
 }
 
 /// Platform services the backend exposes to apps: clipboard, file
@@ -3846,6 +3850,64 @@ pub trait PlatformServices {
     /// contract to implement against.
     fn set_jump_list(&self, items: &[JumpListItem]) -> ServiceResult<()> {
         let _ = items;
+        Err(BackendError::Unsupported)
+    }
+
+    /// The OS's own icon for `path` by file type — the generic
+    /// document/folder/app glyph Finder, Explorer, or a GTK file manager
+    /// shows next to a file, not a preview of its content. `size` is the
+    /// requested square edge length in device-independent pixels; a
+    /// backend may hand back the nearest size its icon cache actually
+    /// has rather than this exact value — same "request a size, get
+    /// what the platform actually has" latitude
+    /// [`crate::primitives::image::Image`]'s own paint-time decode
+    /// already gives every [`ImageSource`]. The result is encoded image
+    /// bytes ([`ImageSource::Bytes`]), the same shape
+    /// [`TrayService::set_icon`] consumes, so a caller can hand this
+    /// straight to an `Image` primitive or a tray/dock icon with no
+    /// extra decode step of its own.
+    ///
+    /// Distinct from [`Self::thumbnail_for_path`]: this is a by-*type*
+    /// icon (every `.txt` file gets the same glyph), that method is a
+    /// by-*content* preview (two different photos get two different
+    /// thumbnails).
+    ///
+    /// Default: [`BackendError::Unsupported`] — no in-tree backend owns a
+    /// real per-platform icon lookup yet. A genuine implementation needs
+    /// a native facility this seam deliberately doesn't guess at: GTK's
+    /// `gio::File::query_info("standard::icon")` plus `gtk4::IconTheme`
+    /// lookup, macOS's `NSWorkspace::iconForFile(_:)`, and Windows'
+    /// `SHGetFileInfoW(SHGFI_ICON)` each return a different native
+    /// handle with a different lifetime/threading contract, so wiring
+    /// one is a separate, backend-specific follow-on — this method only
+    /// has to give it a contract to implement against. TUI has no icon
+    /// cache of its own, but the desktop session underneath the terminal
+    /// does (the same reasoning [`Self::reveal_in_file_manager`]'s doc
+    /// gives for shelling out to it); a TUI override that queries the
+    /// host desktop's icon theme is a legitimate future follow-on too,
+    /// not a backend this method rules out by its own shape.
+    fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        let _ = (path, size);
+        Err(BackendError::Unsupported)
+    }
+
+    /// A preview of `path`'s actual content, scaled to fit a `size`
+    /// square — the thumbnail a file manager shows for a specific photo
+    /// or video, not the generic by-type glyph [`Self::icon_for_path`]
+    /// returns. `size` and the returned [`ImageSource::Bytes`] shape
+    /// mirror that method's exactly.
+    ///
+    /// Default: [`BackendError::Unsupported`] — same placeholder
+    /// reasoning as [`Self::icon_for_path`]'s own doc. A real
+    /// implementation differs by platform and by content type (macOS's
+    /// QuickLook thumbnail generation, the freedesktop.org thumbnail
+    /// spec on Linux, `IThumbnailProvider` on Windows), so it is a
+    /// separate, backend-specific follow-on rather than something this
+    /// seam can honestly fake with a generic image decode — a `.docx` or
+    /// `.mov` thumbnail needs the platform's own content-aware generator,
+    /// not just a raster decoder.
+    fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        let _ = (path, size);
         Err(BackendError::Unsupported)
     }
 
@@ -5260,6 +5322,24 @@ mod service_default_tests {
         let items = [JumpListItem::new().with_title("Recent project")];
         assert_eq!(
             services.set_jump_list(&items),
+            Err(BackendError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn icon_for_path_defaults_to_unsupported() {
+        let services = NullPlatformServices::default();
+        assert_eq!(
+            services.icon_for_path(Path::new("/tmp/report.pdf"), 32),
+            Err(BackendError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn thumbnail_for_path_defaults_to_unsupported() {
+        let services = NullPlatformServices::default();
+        assert_eq!(
+            services.thumbnail_for_path(Path::new("/tmp/photo.jpg"), 128),
             Err(BackendError::Unsupported)
         );
     }
