@@ -4,11 +4,28 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# crates.io/docs.rs metadata. `readme` points *above* this crate's own dir on
+# purpose — there is no crate-local README here, same as quadraui-text/
+# quadraui-edit/quadraui-syntax.
+readme = "../README.md"
+documentation = "https://docs.rs/quadraui-editor"
 description = "UI-free editor document model for quadraui: rope buffer, linear/tree undo storage, range marks and optional syntax attachment"
-# Same policy as quadraui-text/quadraui-syntax: the editor-layer crates are
-# versioned and published together once that policy exists, so this one
-# stays out of the release pipeline until then.
-publish = false
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["editor", "document-model", "undo", "rope", "marks"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time,
+# so there is no local dry-run check for a typo here beyond this comment.
+categories = ["text-editors", "data-structures"]
+# Group-wide floor shared by the editor-layer crates (quadraui-text/
+# quadraui-editor/quadraui-syntax/quadraui-vim/quadraui-edit). The
+# OPTIONAL `quadraui-syntax` dependency (-> tree-sitter) alone would only
+# need 1.77, but every one of these crates is a member of quadraui's own
+# cargo workspace and shares ITS root Cargo.lock (lockfile format version
+# 4) — a toolchain that old cannot even parse that file. Matches
+# quadraui/Cargo.toml's own floor (gtk4/pangocairo) for that reason. Must
+# stay >= whatever quadraui-syntax's own declared floor is, which it does.
+rust-version = "1.92.0"
 
 [features]
 # Off by default: a consumer that only wants the document model (buffer,
@@ -18,12 +35,12 @@ publish = false
 syntax = ["dep:quadraui-syntax"]
 
 [dependencies]
-quadraui-text = { path = "../quadraui-text" }
-quadraui-syntax = { path = "../quadraui-syntax", optional = true, default-features = false, features = [
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true, default-features = false, features = [
     "rust",
 ] }
-quadraui-edit = { path = "../quadraui-edit" }
-quadraui-vim = { path = "../quadraui-vim" }
+quadraui-edit = { version = "0.1.0", path = "../quadraui-edit" }
+quadraui-vim = { version = "0.1.0", path = "../quadraui-vim" }
 ropey = { version = "1", default-features = false, features = ["simd"] }
 
 [dev-dependencies]
