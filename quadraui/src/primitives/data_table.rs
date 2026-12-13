@@ -9,7 +9,8 @@
 //! Render column headers (with sort indicators when `sort_column` is
 //! set), then `rows[scroll_offset..]` until the viewport fills. Each
 //! cell is a `StyledText` positioned within its column bounds.
-//! Click on header → `DataTableEvent::HeaderClicked { col }`.
+//! Click on header → `DataTableEvent::HeaderClicked { col }`; right-click
+//! on header → `DataTableEvent::HeaderContextMenuRequested { col, position }`.
 //! A single click on a row → `DataTableEvent::RowSelected { idx }` (select);
 //! a double-click → the distinct `DataTableEvent::RowDoubleClicked { idx }`
 //! (open), so an app can tell "select" from "open" apart — see
@@ -478,6 +479,15 @@ pub enum DataTableEvent {
     /// out in.
     ContextMenuRequested {
         idx: usize,
+        position: crate::event::Point,
+    },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// `col` is the header cell under the pointer, `position` is where, in
+    /// the same coordinates the table was laid out in. Distinct from
+    /// [`Self::ContextMenuRequested`] (a row's context menu) and
+    /// [`Self::HeaderClicked`] (a left click, which asks for a sort).
+    HeaderContextMenuRequested {
+        col: usize,
         position: crate::event::Point,
     },
     /// Row `idx` was pressed with a button other than the primary and
@@ -3687,6 +3697,12 @@ impl crate::interactive::Interactive for DataTable {
             } => match hit(local) {
                 DataTableHit::Row { idx } => {
                     self.handle_row_press(state, idx, *button, *mods, abs(local))
+                }
+                DataTableHit::Header { col } if *button == MouseButton::Right => {
+                    Handled::Event(DataTableEvent::HeaderContextMenuRequested {
+                        col,
+                        position: abs(local),
+                    })
                 }
                 _ => Handled::Ignored,
             },

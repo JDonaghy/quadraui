@@ -27,7 +27,10 @@
 //! top of [`Document`] — range syntax plus a small built-in verb set
 //! (`:s`, `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`),
 //! surfacing anything else (`:w`, `:wq`, `:e foo`, …) unexecuted for
-//! [`EditorHost::unknown_command`].
+//! [`EditorHost::unknown_command`]. [`find_match`]/[`line_matches`] are
+//! the companion piece for a `/`/`?`-style interactive search prompt
+//! (column-level, with wrapping next-match search), rather than a `:`
+//! line.
 //!
 //! [`decorations`] layers diagnostics, gutter signs, spell errors, ghost
 //! text, semantic tokens, blame and search matches onto a `Document`,
@@ -67,7 +70,7 @@ pub use decorations::{
     GutterSign, RangeLayer, SemanticToken,
 };
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
-pub use ex::{execute_line, ExState};
+pub use ex::{execute_line, find_match, line_matches, ExState};
 pub use host::EditorHost;
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
 pub use registers::{GlobalMarks, Registers};

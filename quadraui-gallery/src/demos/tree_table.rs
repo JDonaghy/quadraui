@@ -224,6 +224,9 @@ impl TreeTableDemo {
             TreeTableControllerEvent::ContextMenuRequested { id, .. } => {
                 self.last = format!("{id} context menu requested");
             }
+            TreeTableControllerEvent::HeaderContextMenuRequested { col, .. } => {
+                self.last = format!("column {col} header context menu requested");
+            }
             TreeTableControllerEvent::ColumnResized { col, overrides } => {
                 let width = overrides.get(col).copied().flatten().unwrap_or(0.0);
                 self.last = format!("column {col} resized to {width:.0}");

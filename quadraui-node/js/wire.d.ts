@@ -522,7 +522,7 @@ export interface DataTable {
 }
 
 /** Events a `DataTable` emits back to the app. */
-export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; };
+export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { HeaderContextMenuRequested: _DataTableEventHeaderContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; };
 
 /** Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title. */
 export interface DataTableGlyphs {
@@ -833,6 +833,7 @@ export interface FormSpacing {
   item_gap?: number | null; // Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons).
   padding?: number; // Uniform inset, applied on all four edges of the form's content area before any field is laid out.
   row_align?: RowAlign; // Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`).
+  row_gap?: number; // Vertical space inserted *between* adjacent field rows (not before the first row or after the last).
 }
 
 /** A hit region within the find/replace panel, expressed in character-cell units relative to the panel's top-left **content** corner (inside borders). */
@@ -2167,10 +2168,10 @@ export interface TreeTableControllerNode {
 }
 
 /** Events a `TreeTableModel` (the wire kind `"tree_table_controller"`) reports to the app. Rows are named by the app's own stable node id rather than by position, since a sort or an expand moves a node's flattened row. Serialized under the `"TreeTableController"` event key. */
-export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; } | { SelectionSet: _TreeTableControllerWireEventSelectionSet; };
+export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { HeaderContextMenuRequested: _TreeTableControllerWireEventHeaderContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; } | { SelectionSet: _TreeTableControllerWireEventSelectionSet; };
 
 /** Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index. */
-export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; } | { KeyPressed: _TreeTableEventKeyPressed; };
+export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { HeaderContextMenuRequested: _TreeTableEventHeaderContextMenuRequested; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; } | { KeyPressed: _TreeTableEventKeyPressed; };
 
 /** Per-row tree metadata for one `TreeTable` row, parallel to `DataTable::rows` on `TreeTable::table`. */
 export interface TreeTableNode {
@@ -2443,6 +2444,11 @@ export interface _DataTableEventContextMenuRequested {
 
 export interface _DataTableEventHeaderClicked {
   col: number;
+}
+
+export interface _DataTableEventHeaderContextMenuRequested {
+  col: number;
+  position: Point;
 }
 
 export interface _DataTableEventKeyPressed {
@@ -3503,6 +3509,11 @@ export interface _TreeTableControllerWireEventContextMenuRequested {
   position: Point;
 }
 
+export interface _TreeTableControllerWireEventHeaderContextMenuRequested {
+  col: number;
+  position: Point;
+}
+
 export interface _TreeTableControllerWireEventRowActivated {
   id: string;
 }
@@ -3538,6 +3549,11 @@ export interface _TreeTableEventColumnResized {
 export interface _TreeTableEventContextMenuRequested {
   idx: number;
   path: number[];
+  position: Point;
+}
+
+export interface _TreeTableEventHeaderContextMenuRequested {
+  col: number;
   position: Point;
 }
 

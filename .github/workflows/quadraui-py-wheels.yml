@@ -256,6 +256,17 @@ jobs:
     timeout-minutes: 40
     env:
       PLAT: manylinux_2_39_${{ matrix.arch }}
+      # Pins every step's cargo/rustup resolution to the `dtolnay/
+      # rust-toolchain@stable` toolchain installed below, the same fix
+      # "Build the GTK extension variant" applies to itself via `cargo
+      # +stable` (see its own comment) — but that step's pin doesn't cover
+      # `maturin build` in "Build the wheel around both extensions", whose
+      # internal `cargo metadata` call is not shielded from rustup's
+      # directory-based `rust-toolchain.toml` override. Without this, that
+      # step nondeterministically triggers a fresh install of the pinned
+      # channel, which conflicts with the already-installed `stable`
+      # toolchain's `clippy` component on the aarch64 runner (#3413).
+      RUSTUP_TOOLCHAIN: stable
       # The GTK variant's `DT_NEEDED` system libraries. `auditwheel repair`
       # would otherwise copy them (and everything they load) into the
       # wheel; they must come from the host so they match its GTK, display

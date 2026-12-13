@@ -25,16 +25,24 @@
 //! selections — [`ExState::current_line`] and [`ExState::visual_range`]
 //! are the host's own job to set from whatever cursor/selection it's
 //! driving before calling [`execute_line`].
+//!
+//! [`search`] is the companion piece for a `/`/`?`-style host prompt
+//! rather than a `:` command line: column-level (not just line-level,
+//! unlike [`range::LineRef::SearchForward`]) matching and wrapping
+//! next-match search, so a host doesn't need its own dependency on
+//! `quadraui-vim`'s pattern translator just to drive one.
 
 mod builtins;
 mod command;
 #[cfg(test)]
 mod corpus;
 mod range;
+pub mod search;
 mod substitute;
 
 pub use command::execute_line;
 pub use range::{Address, LineRange, LineRef};
+pub use search::{find_match, line_matches};
 
 use quadraui_vim::HostContext;
 

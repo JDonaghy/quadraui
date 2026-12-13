@@ -598,6 +598,9 @@ impl TreeTable {
                 col,
                 ascending: self.table.sort != Some((col, SortDirection::Ascending)),
             }),
+            DataTableEvent::HeaderContextMenuRequested { col, position } => {
+                Handled::Event(TreeTableEvent::HeaderContextMenuRequested { col, position })
+            }
             DataTableEvent::RowSelected { idx } => {
                 if !self.is_placeholder(idx) {
                     state.nav.set_selected_path(Some(self.path_of(idx)));
@@ -966,6 +969,15 @@ mod tests {
         }
     }
 
+    fn right_press(x: f32, y: f32) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Down(crate::event::MouseButton::Right),
+            sub: None,
+            local: Point::new(x, y),
+            mods: Modifiers::default(),
+        }
+    }
+
     fn emitted_tree_events(host: &MockHost) -> Vec<TreeTableEvent> {
         host.emitted
             .iter()
@@ -1175,6 +1187,20 @@ mod tests {
             Handled::Event(TreeTableEvent::SortChanged {
                 col: 0,
                 ascending: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_right_press_on_the_header_asks_for_its_context_menu() {
+        let tt = tree_table(4);
+        let mut state = TreeTableState::default();
+        let (handled, _) = run(&tt, &mut state, right_press(1.0, 0.0), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::HeaderContextMenuRequested {
+                col: 0,
+                position: Point::new(1.0, 0.0),
             })
         );
     }
