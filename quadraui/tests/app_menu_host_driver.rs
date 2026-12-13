@@ -9,9 +9,10 @@
 //! handling, and the painted strip underlines a label's `&` mnemonic on
 //! every pixel backend that paints it in-window.
 
+use quadraui::prelude::{Color, StatusBar, StatusBarSegment};
 use quadraui::{
-    AppLogic, AppMenu, AppMenuState, Backend, ContextMenuItem, Handled, MenuDef, Reaction, Rect,
-    StyledText, UiEvent, WidgetId,
+    AppLogic, AppMenu, AppMenuState, Backend, ContextMenuItem, DrawsPrimitives, Handled, MenuDef,
+    Reaction, Rect, StyledText, UiEvent, WidgetId,
 };
 
 fn action(id: &str, label: &str) -> ContextMenuItem {
@@ -90,9 +91,85 @@ impl AppLogic for HostApp {
     }
 }
 
+/// A host that paints the bar early via [`AppMenu::build_menu_bar`] +
+/// `MenuBar::present`, paints *other* content that spatially overlaps
+/// wherever the dropdown opens (a stand-in for a sidebar or tab strip
+/// taller than the bar row), then calls [`AppMenu::render_dropdown`]
+/// last — the exact shape `AppMenu::render_dropdown`'s own doc
+/// describes, and the real pattern a host with overlapping content
+/// needs `render`'s single combined call cannot support.
+struct OverlappingHostApp {
+    menu: AppMenu,
+    menu_state: AppMenuState,
+}
+
+impl OverlappingHostApp {
+    fn new(file_label: &str) -> Self {
+        Self {
+            menu: AppMenu::new(WidgetId::new("menu-bar"), menus(file_label)),
+            menu_state: AppMenuState::default(),
+        }
+    }
+
+    fn bar(backend: &dyn Backend) -> Rect {
+        let height = backend.chrome_line_height().max(1.0);
+        Rect::new(0.0, 0.0, backend.viewport().width, height)
+    }
+}
+
+impl AppLogic for OverlappingHostApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        let bar = Self::bar(backend);
+        let _ = self.menu.build_menu_bar().present(backend, bar);
+
+        // Overlapping content: a full-width band starting right under the
+        // bar, several rows tall — big enough to cover where an open
+        // dropdown's cascade would paint. A `StatusBar` only ever paints
+        // its own single line of height regardless of the rect it's
+        // given, so covering a multi-row band means painting one per
+        // row — the same idiom every modal backdrop in this codebase
+        // already uses.
+        let viewport = backend.viewport();
+        let mut y = bar.height;
+        let end = bar.height * 6.0;
+        let mut row = 0usize;
+        while y < end {
+            let overlap = StatusBar {
+                id: WidgetId::new(format!("overlapping-content-{row}")),
+                left_segments: vec![StatusBarSegment {
+                    text: "OVERLAPPING CONTENT".into(),
+                    fg: Color::rgb(255, 255, 255),
+                    bg: Color::rgb(10, 10, 10),
+                    bold: false,
+                    action_id: None,
+                }],
+                right_segments: vec![],
+            };
+            backend.draw_dyn(Rect::new(0.0, y, viewport.width, bar.height), &overlap, &());
+            y += bar.height;
+            row += 1;
+        }
+
+        self.menu.render_dropdown(backend, bar);
+    }
+
+    fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        let bar = Self::bar(backend);
+        match self
+            .menu
+            .handle_ui_event(&mut self.menu_state, &event, backend, bar)
+        {
+            Handled::Ignored => Reaction::Continue,
+            _ => Reaction::Redraw,
+        }
+    }
+}
+
 #[cfg(feature = "tui")]
 mod tui {
-    use super::HostApp;
+    use super::{HostApp, OverlappingHostApp};
     use quadraui::tui::testing::TuiDriver;
     use quadraui::{Key, Modifiers, NamedKey, UiEvent};
 
@@ -166,6 +243,41 @@ mod tui {
 
         assert!(driver.app().menu.is_open());
         assert!(driver.app().to_host.is_empty());
+    }
+
+    /// `render_dropdown` paints the open cascade after other content, so
+    /// it lands on top instead of being overwritten — the regression
+    /// `AppMenu::render`'s single combined call cannot avoid for a host
+    /// whose own content overlaps where the dropdown opens.
+    #[test]
+    fn render_dropdown_paints_the_cascade_on_top_of_later_content() {
+        let mut driver = TuiDriver::new(OverlappingHostApp::new("&File"), 60, 10);
+        let (file_x, bar_y) = driver.find("File").expect("File label painted");
+
+        driver.click(file_x, bar_y);
+
+        assert!(driver.app().menu.is_open());
+        let screen = driver.screen();
+        assert!(
+            screen.contains("New File") && screen.contains("Save"),
+            "the dropdown's own items must paint intact, not be \
+             overwritten by the later-painted overlapping content:\n{screen}"
+        );
+    }
+
+    /// With nothing open, `render_dropdown` paints nothing — the
+    /// overlapping content underneath is left alone.
+    #[test]
+    fn render_dropdown_is_a_no_op_when_nothing_is_open() {
+        let driver = TuiDriver::new(OverlappingHostApp::new("&File"), 60, 10);
+
+        assert!(!driver.app().menu.is_open());
+        assert!(
+            driver.screen_contains("OVERLAPPING CONTENT"),
+            "{}",
+            driver.screen()
+        );
+        assert!(!driver.screen().contains("New File"));
     }
 }
 
