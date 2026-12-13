@@ -178,6 +178,287 @@ jobs:
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
 
+      # Issue #3392: the 5 editor-layer crates (quadraui-text,
+      # quadraui-edit, quadraui-vim, quadraui-syntax, quadraui-editor)
+      # publish ahead of quadraui itself, in dependency order, the same
+      # idempotent "already uploaded" shape as the quadraui /
+      # quadraui-binding-core / quadraui-lua steps below. They version
+      # independently of quadraui's own version (see
+      # docs/decisions/BINDING_VERSION_POLICY.md for why that lockstep
+      # applies only to the two binding crates), so each reads its own
+      # version via `cargo metadata` rather than `needs.check.outputs.version`.
+      - name: Read the quadraui-text version
+        id: text_version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "quadraui-text") | .version')
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::cargo metadata returned an empty or malformed quadraui-text version: '${version}'" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # quadraui-text has no path dependency on any other crate in this
+      # group, so it publishes first and needs no "wait for crates.io" step
+      # ahead of it.
+      - name: cargo publish (quadraui-text)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.text_version.outputs.version }}
+        run: |
+          set +e
+          output=$(cargo publish -p quadraui-text --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-text@${VERSION} already exists on crates\.io index"; then
+              echo "::notice::quadraui-text ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing."
+            else
+              exit "${status}"
+            fi
+          fi
+
+      # quadraui-edit, quadraui-vim and quadraui-syntax each depend on
+      # quadraui-text by path *and* version, so their own verify builds
+      # need the version just published above to actually be live on the
+      # index first. Same polling shape as quadraui's own wait step below,
+      # against quadraui-text's index path.
+      - name: Wait for crates.io to serve the just-published quadraui-text version
+        env:
+          VERSION: ${{ steps.text_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui-text" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index now serves quadraui-text ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui-text ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out waiting for crates.io's sparse index to serve quadraui-text ${VERSION}; quadraui-edit/quadraui-vim/quadraui-syntax's own verify builds resolve their quadraui-text dependency off the registry and need this version live there first." >&2
+          exit 1
+
+      - name: Read the quadraui-edit version
+        id: edit_version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "quadraui-edit") | .version')
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::cargo metadata returned an empty or malformed quadraui-edit version: '${version}'" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # quadraui-edit, quadraui-vim and quadraui-syntax each depend only on
+      # quadraui-text (not on each other), so each needs only the one wait
+      # step above — order among these three does not matter.
+      - name: cargo publish (quadraui-edit)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.edit_version.outputs.version }}
+        run: |
+          set +e
+          output=$(cargo publish -p quadraui-edit --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-edit@${VERSION} already exists on crates\.io index"; then
+              echo "::notice::quadraui-edit ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing."
+            else
+              exit "${status}"
+            fi
+          fi
+
+      - name: Read the quadraui-vim version
+        id: vim_version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "quadraui-vim") | .version')
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::cargo metadata returned an empty or malformed quadraui-vim version: '${version}'" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: cargo publish (quadraui-vim)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.vim_version.outputs.version }}
+        run: |
+          set +e
+          output=$(cargo publish -p quadraui-vim --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-vim@${VERSION} already exists on crates\.io index"; then
+              echo "::notice::quadraui-vim ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing."
+            else
+              exit "${status}"
+            fi
+          fi
+
+      - name: Read the quadraui-syntax version
+        id: syntax_version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "quadraui-syntax") | .version')
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::cargo metadata returned an empty or malformed quadraui-syntax version: '${version}'" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: cargo publish (quadraui-syntax)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.syntax_version.outputs.version }}
+        run: |
+          set +e
+          output=$(cargo publish -p quadraui-syntax --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-syntax@${VERSION} already exists on crates\.io index"; then
+              echo "::notice::quadraui-syntax ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing."
+            else
+              exit "${status}"
+            fi
+          fi
+
+      # quadraui-editor depends on quadraui-text, quadraui-edit,
+      # quadraui-vim AND quadraui-syntax by path *and* version, so its own
+      # verify build needs all three of the just-published versions above
+      # (plus quadraui-text, already confirmed) to actually be live on the
+      # index first: three separate wait steps, since quadraui-editor
+      # depends on all three.
+      - name: Wait for crates.io to serve the just-published quadraui-edit version
+        env:
+          VERSION: ${{ steps.edit_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui-edit" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index now serves quadraui-edit ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui-edit ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out waiting for crates.io's sparse index to serve quadraui-edit ${VERSION}; quadraui-editor's own verify build resolves its quadraui-edit dependency off the registry and needs this version live there first." >&2
+          exit 1
+
+      - name: Wait for crates.io to serve the just-published quadraui-vim version
+        env:
+          VERSION: ${{ steps.vim_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui-vim" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index now serves quadraui-vim ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui-vim ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out waiting for crates.io's sparse index to serve quadraui-vim ${VERSION}; quadraui-editor's own verify build resolves its quadraui-vim dependency off the registry and needs this version live there first." >&2
+          exit 1
+
+      - name: Wait for crates.io to serve the just-published quadraui-syntax version
+        env:
+          VERSION: ${{ steps.syntax_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui-syntax" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index now serves quadraui-syntax ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui-syntax ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out waiting for crates.io's sparse index to serve quadraui-syntax ${VERSION}; quadraui-editor's own verify build resolves its quadraui-syntax dependency off the registry and needs this version live there first." >&2
+          exit 1
+
+      - name: Read the quadraui-editor version
+        id: editor_version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "quadraui-editor") | .version')
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::cargo metadata returned an empty or malformed quadraui-editor version: '${version}'" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: cargo publish (quadraui-editor)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.editor_version.outputs.version }}
+        run: |
+          set +e
+          output=$(cargo publish -p quadraui-editor --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qiE "crate version \`${VERSION}\` is already uploaded|crate quadraui-editor@${VERSION} already exists on crates\.io index"; then
+              echo "::notice::quadraui-editor ${VERSION} is already published on crates.io; treating this as a partial-failure re-run and continuing."
+            else
+              exit "${status}"
+            fi
+          fi
+
+      # quadraui itself now depends on quadraui-editor by path *and*
+      # version for the first time (and still on quadraui-text directly —
+      # see quadraui/Cargo.toml), so unlike before this issue, quadraui's
+      # own publish step below now needs wait steps ahead of it too: one
+      # for quadraui-editor (just published above), and a reconfirming one
+      # for quadraui-text (published earlier in this job; re-checked here
+      # since enough time has passed that it is cheap insurance rather than
+      # a redundant assumption).
+      - name: Wait for crates.io to serve the just-published quadraui-editor version
+        env:
+          VERSION: ${{ steps.editor_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui-editor" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index now serves quadraui-editor ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui-editor ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out waiting for crates.io's sparse index to serve quadraui-editor ${VERSION}; quadraui's own verify build resolves its quadraui-editor dependency off the registry and needs this version live there first." >&2
+          exit 1
+
+      - name: Reconfirm crates.io still serves the just-published quadraui-text version
+        env:
+          VERSION: ${{ steps.text_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            served=$(curl -sf "https://index.crates.io/qu/ad/quadraui-text" | tail -n1 | jq -r '.vers' 2>/dev/null || true)
+            if [ "${served}" = "${VERSION}" ]; then
+              echo "crates.io's index still serves quadraui-text ${VERSION}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: crates.io index reports quadraui-text ${served:-<none>}; retrying in 10s" >&2
+            sleep 10
+          done
+          echo "::error::timed out reconfirming crates.io's sparse index still serves quadraui-text ${VERSION}; quadraui's own verify build resolves its quadraui-text dependency off the registry and needs this version live there." >&2
+          exit 1
+
       # `cargo publish` verifies by building the packaged crate with default
       # features — `quadraui` has none, so no system libraries (gtk4 etc.)
       # are needed on this runner.
