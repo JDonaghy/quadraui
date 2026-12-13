@@ -18,11 +18,14 @@ keywords = ["syntax-highlighting", "tree-sitter", "parsing", "highlighting", "ed
 # so there is no local dry-run check for a typo here beyond this comment.
 categories = ["parsing", "text-editors"]
 # `tree-sitter` 0.26.13 (what this workspace's Cargo.lock resolves
-# `tree-sitter = "0.26"` to) declares `rust-version = "1.77"` itself —
-# the real floor of any dependency this crate pulls in. None of the
-# `tree-sitter-*` grammar crates or `streaming-iterator`/`proptest`
-# declare a higher one.
-rust-version = "1.77.0"
+# `tree-sitter = "0.26"` to) declares `rust-version = "1.77"` itself, and
+# none of the `tree-sitter-*` grammar crates or `streaming-iterator`/
+# `proptest` declare a higher one — but this crate is a member of
+# quadraui's own cargo workspace and shares ITS root Cargo.lock (lockfile
+# format version 4), which a 1.77 toolchain cannot even parse. Matches
+# the rest of the editor-layer group and quadraui/Cargo.toml's own floor
+# (gtk4/pangocairo) for that reason, not tree-sitter's lower number.
+rust-version = "1.92.0"
 # Internal-only fixtures/driver — nothing a consumer depending on this
 # crate needs at build or run time.
 exclude = ["tests/"]

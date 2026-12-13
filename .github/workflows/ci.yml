@@ -1679,31 +1679,34 @@ jobs:
   msrv-editor-crates:
     # Issue #3392: the editor-layer crates published alongside quadraui
     # (quadraui-text, quadraui-edit, quadraui-vim, quadraui-syntax,
-    # quadraui-editor) each declare their OWN `rust-version` floor
-    # independently of `quadraui/Cargo.toml`'s (see quadraui-text's own
-    # Cargo.toml comment on the group's shared 1.77.0 floor, driven by
-    # tree-sitter 0.26) — a different, LOWER floor than `quadraui` itself
-    # (1.92.0, driven by gtk4/pangocairo). They are deliberately NOT folded
-    # into the `msrv` job's matrix above: doing so would either drag
-    # `quadraui`'s own check down to the lower floor (masking a real break
-    # there) or drag these crates up to the higher one (testing a floor
-    # they don't actually need).
+    # quadraui-editor) each declare their OWN `rust-version` floor,
+    # separately from `quadraui/Cargo.toml`'s, even though today both
+    # resolve to the SAME number (1.92.0). Each of these crates' own
+    # dependencies alone (tree-sitter 0.26 chief among them) would only
+    # need 1.77 — but every one is a member of quadraui's own cargo
+    # workspace and therefore shares ITS root Cargo.lock (lockfile format
+    # version 4), which a toolchain older than 1.92.0 cannot even parse.
+    # So the real floor for anyone building from this workspace is
+    # whatever `quadraui`'s own floor is, not the lower number each
+    # crate's code would tolerate standing alone (see each crate's own
+    # Cargo.toml comment). They are still NOT folded into the `msrv` job's
+    # matrix above, because this job reads each crate's OWN declared
+    # value independently rather than hardcoding `quadraui`'s — a future
+    # divergence (e.g. a crate published standalone outside this
+    # workspace, with its own lockfile, genuinely dropping its floor)
+    # is caught automatically instead of silently assumed away.
     #
     # Reads each crate's own `rust-version` out of its own Cargo.toml with
     # the same `sed -nE` one-liner the `msrv` job above uses, parameterized
     # by path instead of hardcoded to `quadraui/Cargo.toml` a second time —
     # the same rationale that job's own comment gives for reading the floor
-    # out of Cargo.toml rather than hardcoding it: a future per-crate
-    # divergence is caught automatically instead of silently drifting. All
-    # 5 crates share the same decided 1.77.0 floor today, so every leg
-    # below reads the same value back out.
+    # out of Cargo.toml rather than hardcoding it.
     #
     # `quadraui-editor` gets a second, `+syntax` leg: that optional feature
-    # pulls in the `quadraui-syntax` (-> tree-sitter) path the group's
-    # 1.77.0 floor is actually driven by, so it needs proving against the
-    # floor too — the same reason the `msrv` job above matrixes over
-    # quadraui's own backend features instead of checking only a
-    # zero-feature build.
+    # pulls in the `quadraui-syntax` (-> tree-sitter) path, which the
+    # `msrv` job above never reaches (quadraui itself has no `syntax`
+    # feature) — the same reason that job matrixes over quadraui's own
+    # backend features instead of checking only a zero-feature build.
     name: msrv (editor-layer crates, ${{ matrix.label }})
     runs-on: ubuntu-latest
     needs: bump-shape

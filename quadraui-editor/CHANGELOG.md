@@ -22,10 +22,9 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 ### Added
 
 - Published to crates.io: `readme`, `documentation`, `keywords`,
-  `categories` and a declared `rust-version` floor (driven by the
-  optional `syntax` feature's `quadraui-syntax` dependency even though
-  that feature is off by default -- crates.io resolves every declared
-  dependency at publish time regardless of feature-gating) (#3392).
+  `categories` and a declared `rust-version` floor (matching quadraui's
+  own, since this crate is a member of quadraui's cargo workspace and
+  shares its root `Cargo.lock`) (#3392).
 
 ### Fixed
 
