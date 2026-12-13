@@ -177,6 +177,7 @@ fn packaged_files() -> HashSet<String> {
 /// catches a mismatch between the two instead of trivially agreeing with
 /// whatever `exclude` currently says.
 const INTERNAL_DOCS: &[&str] = &[
+    "docs/AGENT_CAPABILITY_NOTES.md",
     "docs/ARCHITECTURE.md",
     "docs/BACKEND.md",
     "docs/IME_INPUT_PROPOSAL.md",

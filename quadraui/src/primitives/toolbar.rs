@@ -113,6 +113,17 @@ fn default_true() -> bool {
 /// the `with_*` builder per field below (or `Default`), never an
 /// exhaustive struct literal.
 ///
+/// # Before placing a widget next to a `Toolbar` instead of in it
+///
+/// [`Self::overflow`] only reflows items inside [`Self::buttons`]; a
+/// widget hand-positioned beside the bar gets no reflow and will overlap
+/// at reduced width (real incident: #3375). Check these
+/// [`ToolbarButton`] variants first: `Action { is_active, .. }` for a
+/// toggle, [`ToolbarButton::Field`] for a search/filter box (embeds a
+/// `TextField` specifically, not an arbitrary widget), `MenuButton` for
+/// a dropdown picker, `Group` for a labelled cluster. If none fit, that's
+/// a real gap — flag it, don't hand-roll around it.
+///
 /// # Examples
 ///
 /// ```
@@ -1964,8 +1975,12 @@ impl Toolbar {
     /// each taking the width returned by `measure`. Items that would
     /// extend past `bar_width` are clipped: they appear in
     /// `visible_items` with truncated bounds (or `width == 0` if they
-    /// would start beyond the edge). Apps that need overflow handling
-    /// (chevron menu) compose that outside the primitive.
+    /// would start beyond the edge). **Ignores [`Self::overflow`]
+    /// entirely** — always clips, regardless of that field's value. For
+    /// real overflow handling, call [`Self::layout_with_overflow`]
+    /// directly, or reach this type through the widget contract
+    /// ([`crate::primitive::Primitive::layout`]), which already resolves
+    /// `Self::overflow` for you — that's the path to prefer.
     ///
     /// `bar_height` is shared by every item. Numeric arguments share
     /// the same unit; the primitive itself is unit-agnostic.
@@ -2001,7 +2016,9 @@ impl Toolbar {
     /// [`Self::layout`], plus [`ToolbarLayoutOptions`]: `options.orientation`
     /// picks the main axis buttons flow along (see [`ToolbarOrientation`]),
     /// and a [`ToolbarButton::Spacer`] in [`Self::buttons`] pushes every
-    /// item after it to the bar's trailing edge.
+    /// item after it to the bar's trailing edge. Also ignores
+    /// [`Self::overflow`] like [`Self::layout`] does — see that method's
+    /// doc for the alternative.
     ///
     /// With no `Spacer` present this is bit-for-bit identical to the
     /// pre-`Spacer` algorithm on either axis: items pack from
