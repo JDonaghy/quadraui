@@ -87,6 +87,28 @@ impl<A: ShellApp> ShellAdapter<A> {
         true
     }
 
+    /// Apply a pending [`ShellApp::take_requested_bottom_panel_tab`]
+    /// switch, if any — [`Self::apply_requested_panel`]'s own counterpart
+    /// for the bottom panel's tab strip. Activates the tab on the
+    /// underlying [`DockedBottomPanel`], shows the panel (a hidden panel
+    /// activating a tab with nothing visible to show it would be a
+    /// contradiction), and notifies the app the same way a tab-strip
+    /// click does. Returns `true` iff a switch was applied (the caller
+    /// should redraw).
+    fn apply_requested_bottom_panel_tab(&mut self) -> bool {
+        let Some(tab_id) = self.app.take_requested_bottom_panel_tab() else {
+            return false;
+        };
+        let Some(ref ctrl_cell) = self.bottom_panel else {
+            return false;
+        };
+        let ev = BottomPanelEvent::TabActivated(tab_id.as_str().to_string());
+        ctrl_cell.borrow_mut().panel.apply(&ev);
+        self.shell.show_bottom_panel();
+        self.app.on_bottom_panel_event(&ev);
+        true
+    }
+
     /// Build a [`ShellContext`] for the current dispatch and notify
     /// [`ShellApp::on_shell_event_ctx`] with it, then return
     /// `Reaction::Redraw` — the shape every `ShellEvent` arm in
@@ -574,6 +596,10 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
             reaction = Reaction::Redraw;
         }
 
+        if self.apply_requested_bottom_panel_tab() {
+            reaction = Reaction::Redraw;
+        }
+
         // Reaching here with `divider_active` true means the pointer is
         // hovering the divider but not dragging it (a drag returned early
         // above, via the `SidebarResized` match arm), so `self.app.handle`
@@ -604,6 +630,9 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         let viewport = backend.viewport();
         let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
         if self.apply_requested_panel(backend, area) && reaction == Reaction::Continue {
+            reaction = Reaction::Redraw;
+        }
+        if self.apply_requested_bottom_panel_tab() && reaction == Reaction::Continue {
             reaction = Reaction::Redraw;
         }
         reaction
