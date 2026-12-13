@@ -4,13 +4,36 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# crates.io/docs.rs metadata. `readme` points *above* this
+# crate's own dir on purpose — the authoritative README lives at the repo
+# root (it documents the whole workspace, not just this crate), and cargo
+# copies whatever `readme` resolves to into the package root under its
+# original filename at pack time, so a path outside the crate dir works
+# fine here even though `include`/`exclude` globs cannot reach outside it.
+readme = "../README.md"
 description = "Backend-agnostic TextBuffer / Edit / Pos / Range / Selections / Key / Effect seam shared by quadraui's editor layers (vim engine, VS Code keymap, editor core)"
-# Not published to crates.io yet: this is the first of several editor-layer
-# crates (quadraui-vim, a VS Code keymap, an editor core) that are expected
-# to depend on it, and the publish/versioning policy across that whole group
-# is decided once, together, rather than ad-hoc per crate. `publish = false`
-# keeps it out of `scripts/release.py`/`release.yml`'s crate publish step
-# until that policy exists.
-publish = false
+documentation = "https://docs.rs/quadraui-text"
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["text-editing", "buffer", "selection", "cursor", "editor"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time,
+# so there is no local dry-run check for a typo here beyond this comment.
+categories = ["text-editors", "data-structures"]
+# Group-wide floor decided for all 5 newly-publishable editor-layer crates
+# (quadraui-text, quadraui-edit, quadraui-vim, quadraui-editor,
+# quadraui-syntax). `tree-sitter` 0.26 itself only needs 1.77, but every
+# one of these crates is a member of quadraui's own cargo workspace and
+# therefore shares ITS root Cargo.lock (lockfile format version 4) --
+# a toolchain that old cannot even parse that file (`cargo +1.77.0 check
+# --locked` fails with "lock file version 4 was found, but this version
+# of Cargo does not understand this lock file"), so 1.77 was never a real
+# floor for anyone building from this workspace. Matches quadraui/Cargo.toml's
+# own floor (driven by gtk4/pangocairo) exactly, for the same reason: a
+# workspace-shared lockfile makes quadraui's floor the real practical
+# minimum for every member crate, regardless of what each crate's own code
+# would tolerate in isolation. Proven by a per-crate msrv CI leg, not just
+# declared here.
+rust-version = "1.92.0"
 
 [dependencies]
