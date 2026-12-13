@@ -22,12 +22,18 @@ keywords = ["text-editing", "buffer", "selection", "cursor", "editor"]
 categories = ["text-editors", "data-structures"]
 # Group-wide floor decided for all 5 newly-publishable editor-layer crates
 # (quadraui-text, quadraui-edit, quadraui-vim, quadraui-editor,
-# quadraui-syntax), driven by `tree-sitter` 0.26's own declared
-# `rust-version` (1.77, confirmed via `cargo metadata`) — the highest real
-# floor found anywhere in the group's dependency graph. quadraui-text
-# itself has zero dependencies and would need no floor beyond this, but
-# shares the group number for a single, simple, auditable policy. Proven
-# by a per-crate msrv CI leg, not just declared here.
-rust-version = "1.77.0"
+# quadraui-syntax). `tree-sitter` 0.26 itself only needs 1.77, but every
+# one of these crates is a member of quadraui's own cargo workspace and
+# therefore shares ITS root Cargo.lock (lockfile format version 4) --
+# a toolchain that old cannot even parse that file (`cargo +1.77.0 check
+# --locked` fails with "lock file version 4 was found, but this version
+# of Cargo does not understand this lock file"), so 1.77 was never a real
+# floor for anyone building from this workspace. Matches quadraui/Cargo.toml's
+# own floor (driven by gtk4/pangocairo) exactly, for the same reason: a
+# workspace-shared lockfile makes quadraui's floor the real practical
+# minimum for every member crate, regardless of what each crate's own code
+# would tolerate in isolation. Proven by a per-crate msrv CI leg, not just
+# declared here.
+rust-version = "1.92.0"
 
 [dependencies]

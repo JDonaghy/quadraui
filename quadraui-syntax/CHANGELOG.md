@@ -22,8 +22,9 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 ### Added
 
 - Published to crates.io: `readme`, `documentation`, `keywords`,
-  `categories`, a declared `rust-version` floor (driven by `tree-sitter`
-  0.26's own declared floor) and tarball `exclude` hygiene, plus the
+  `categories`, a declared `rust-version` floor (matching quadraui's
+  own, since this crate is a member of quadraui's cargo workspace and
+  shares its root `Cargo.lock`) and tarball `exclude` hygiene, plus the
   `LICENSE-MIT`/`LICENSE-APACHE` symlinks the packaged tarball needs
   (#3392).
 

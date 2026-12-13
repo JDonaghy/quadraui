@@ -20,14 +20,16 @@ keywords = ["editing", "vscode", "undo", "cursor", "selection"]
 # rejects an unrecognised one at upload time, not at `cargo package` time,
 # so there is no local dry-run check for a typo here beyond this comment.
 categories = ["text-editors"]
-# The oldest compiler a *consumer* can build this crate with, not the
-# toolchain this repo's own CI/devs use (`rust-toolchain.toml`) — don't
-# bump this to track a `rust-toolchain.toml` bump, only when a dependency
-# update actually raises the real floor below. This is the floor shared
-# by the whole editor-layer crate group (quadraui-text/quadraui-editor/
-# quadraui-syntax/quadraui-vim/quadraui-edit), not computed independently
-# per crate.
-rust-version = "1.77.0"
+# This is the floor shared by the whole editor-layer crate group
+# (quadraui-text/quadraui-editor/quadraui-syntax/quadraui-vim/quadraui-edit),
+# not computed independently per crate. Every one of these crates is a
+# member of quadraui's own cargo workspace and therefore shares ITS root
+# Cargo.lock (lockfile format version 4) — a toolchain older than this
+# cannot even parse that file, so a lower per-crate floor (e.g. the 1.77
+# tree-sitter alone would need) was never real for anyone building from
+# this workspace. Matches quadraui/Cargo.toml's own floor (driven by
+# gtk4/pangocairo) exactly, for that reason.
+rust-version = "1.92.0"
 # Package hygiene, mirroring quadraui/Cargo.toml's own `tests/`/`benches/`
 # exclude: the `tests/corpus/*.toml` fixtures and the `tests/vscode_corpus.rs`
 # driver are internal-only fixture-corpus test machinery, not needed to

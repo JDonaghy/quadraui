@@ -17,15 +17,15 @@ keywords = ["editor", "document-model", "undo", "rope", "marks"]
 # rejects an unrecognised one at upload time, not at `cargo package` time,
 # so there is no local dry-run check for a typo here beyond this comment.
 categories = ["text-editors", "data-structures"]
-# Driven by the OPTIONAL `quadraui-syntax` dependency (-> tree-sitter),
-# not by this crate's always-on deps: `quadraui-syntax` declares its own
-# `rust-version` floor at 1.77.0 (tree-sitter 1.77), and that floor still
-# binds the published manifest here even though the `syntax` feature that
-# pulls it in is off by default — see the release pipeline's msrv notes on
-# why an optional/feature-gated dependency's floor still applies to the
-# crate as published. Must stay >= whatever quadraui-syntax's own declared
-# floor is.
-rust-version = "1.77.0"
+# Group-wide floor shared by the editor-layer crates (quadraui-text/
+# quadraui-editor/quadraui-syntax/quadraui-vim/quadraui-edit). The
+# OPTIONAL `quadraui-syntax` dependency (-> tree-sitter) alone would only
+# need 1.77, but every one of these crates is a member of quadraui's own
+# cargo workspace and shares ITS root Cargo.lock (lockfile format version
+# 4) — a toolchain that old cannot even parse that file. Matches
+# quadraui/Cargo.toml's own floor (gtk4/pangocairo) for that reason. Must
+# stay >= whatever quadraui-syntax's own declared floor is, which it does.
+rust-version = "1.92.0"
 
 [features]
 # Off by default: a consumer that only wants the document model (buffer,
