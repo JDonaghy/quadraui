@@ -1389,4 +1389,54 @@ mod tests {
                  {dispatched:?}"
         );
     }
+
+    /// An `"editor"` leaf's `extra_cursors`/`extra_selections` -- the
+    /// multi-cursor overlay `quadraui::app::EditorWidget` paints through
+    /// [`quadraui::Editor`] -- decode generically through
+    /// [`decode_widget_leaf`] exactly like every other field on the
+    /// descriptor: no per-kind code in this crate is needed for a binding
+    /// to pass them through its own node builder.
+    #[test]
+    fn editor_leaf_decodes_extra_cursors_and_selections_generically() {
+        let value = serde_json::json!({
+            "id": "ed:1",
+            "rect": { "x": 0.0, "y": 0.0, "width": 80.0, "height": 24.0 },
+            "lines": [],
+            "scroll_top": 0,
+            "total_lines": 0,
+            "is_active": true,
+            "show_active_bg": false,
+            "has_git_diff": false,
+            "has_breakpoints": false,
+            "tabstop": 4,
+            "cursorline": false,
+            "extra_cursors": [{ "view_line": 2, "col": 1 }],
+            "extra_selections": [
+                { "kind": "Char", "start_line": 1, "start_col": 2, "end_line": 1, "end_col": 8 }
+            ],
+        });
+        let diagnostics = crate::wire::DecodeDiagnostics::strict();
+        let widget = decode_widget_leaf(&diagnostics, "test", "editor", &value)
+            .expect("a well-formed editor leaf with extra_cursors/extra_selections decodes");
+        let editor = widget
+            .downcast_ref::<quadraui::Editor>()
+            .expect("the \"editor\" kind decodes into quadraui::Editor");
+        assert_eq!(
+            editor.extra_cursors,
+            vec![quadraui::EditorCursorPos {
+                view_line: 2,
+                col: 1
+            }]
+        );
+        assert_eq!(
+            editor.extra_selections,
+            vec![quadraui::EditorSelection {
+                kind: quadraui::EditorSelectionKind::Char,
+                start_line: 1,
+                start_col: 2,
+                end_line: 1,
+                end_col: 8
+            }]
+        );
+    }
 }
