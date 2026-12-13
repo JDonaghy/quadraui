@@ -479,6 +479,14 @@ LIB_RS_PATH = "quadraui/src/lib.rs"
 # snippet it rewrites) — the shape ci.yml's `bump-shape` job uses to decide
 # whether a `release-X.Y.Z` -> `develop` bump PR can skip the full
 # build/test/clippy matrix.
+#
+# `prepare` only touches the next six (the binding-lockstep set
+# BINDING_VERSION_POLICY.md requires) when the bump crosses a minor
+# version — a patch-only bump leaves each binding's own minor already
+# matching and skips them. This file set was never exercised against a
+# minor bump until quadraui#3392's release (0.18 -> 0.19), which is why
+# their absence here went unnoticed: every prior release through this
+# tooling happened to be patch-only.
 BUMP_FILE_SET = frozenset(
     {
         MANIFEST_PATH,
@@ -486,6 +494,14 @@ BUMP_FILE_SET = frozenset(
         CHANGELOG_PATH,
         "README.md",
         LIB_RS_PATH,
+        "quadraui-binding-core/Cargo.toml",
+        "quadraui-lua/Cargo.toml",
+        "quadraui-node/package.json",
+        "quadraui-node/package-lock.json",
+        "quadraui-node/CHANGELOG.md",
+        "quadraui-py/Cargo.toml",
+        "quadraui-py/pyproject.toml",
+        "quadraui-py/CHANGELOG.md",
         "quadraui/docs/INSTALL.md",
         "quadraui/docs/GUIDE.md",
         "templates/app/Cargo.toml.liquid",
