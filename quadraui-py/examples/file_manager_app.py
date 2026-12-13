@@ -577,7 +577,7 @@ class FileManager:
         self.sort = (col, ascending)
         self.detail_cursor.clear()
 
-    def _on_column_resized(self, col: int, overrides: list) -> None:
+    def _on_column_resized(self, col: int, overrides: list[float | None]) -> None:
         """`overrides` is the complete, reciprocal-resized
         `column_overrides` -- the dragged column `col` and the one it
         traded space with -- so it replaces `column_widths` wholesale
