@@ -530,3 +530,57 @@ test("closing the active tab lands on its left neighbour, and closing the last t
   assert.deepEqual(db.openTabs, []);
   assert.equal(db.selectedTable, null, "closing the last tab must clear the view");
 });
+
+// --- toast: wired only where the Rust port's own push_toast call sites apply ---
+
+test("switching connections shows a real \"Connected\" toast", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "staging_mysql" } }] });
+  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "staging_mysql" } }] });
+  h.assertText("Connected: staging_mysql");
+});
+
+test("saving settings shows a real \"Settings saved\" toast", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:settings" }).click();
+  h.find({ id: "db:settings:save" }).click();
+  h.assertText("Settings saved");
+});
+
+// --- connections grid: a real IconGrid alternate to the sidebar tree ---------
+
+test("the List/Grid toggle switches the sidebar between the tree and a connections grid", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("▾"); // the tree's own expand glyph -- confirms it's showing by default
+  h.find({ id: "db:sidebar:view:grid" }).click();
+  assert.equal(db.sidebarViewMode, "Grid");
+  // The sidebar's own 0.25 split ratio leaves each card too narrow for its
+  // full "name -- N tables" label, so `IconGrid::paint_cells`'s own TUI
+  // truncation (confirmed in icon_grid.rs's own doc) kicks in -- assert
+  // the real descriptor content instead of the truncated screen text.
+  const grid = h.find({ id: "db:conngrid", role: "icon_grid" });
+  const items = grid.get("items") as { label: { spans: { text: string }[] } }[];
+  assert.deepEqual(
+    items.map((i) => i.label.spans[0].text),
+    ["local_postgres — 3 tables", "staging_mysql — 2 tables"],
+  );
+  h.assertNotText("▾");
+  h.find({ id: "db:sidebar:view:tree" }).click();
+  assert.equal(db.sidebarViewMode, "Tree");
+  h.assertText("▾");
+});
+
+test("activating a card in the connections grid switches the active connection, same as the tree", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:sidebar:view:grid" }).click();
+  h.focus("db:conngrid");
+  h.press("Right"); // move the 2D cursor from local_postgres (idx 0) to staging_mysql (idx 1)
+  h.press("Enter"); // Enter fires ItemActivated, per icon_grid.rs's own handle_key
+  assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
+  h.find({ id: "db:sidebar:view:tree" }).click();
+  h.assertText("sessions"); // staging_mysql's own table, proves the switch was real
+});

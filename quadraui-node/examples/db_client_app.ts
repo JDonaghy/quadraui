@@ -8,12 +8,11 @@
 // quadraui-node primitives that have a real, working `js/app/nodes.ts`
 // constructor today -- no raw wire descriptors, no workarounds.
 //
-// Left out of this tier (later Phase 3 batches, or permanently blocked --
-// see the plan): the AI assistant panel (Chat -- no constructible wire
-// descriptor, filed as quadraui#3421), the export wizard's embedded
-// destination picker (no embeddable PathPicker descriptor, filed as
-// quadraui#3422), multi-statement tab, terminal tab, tab drag-reorder,
-// toasts, and the connections grid view.
+// Left out of this port (permanently blocked -- see the plan): the AI
+// assistant panel (Chat -- no constructible wire descriptor, filed as
+// quadraui#3421) and the export wizard's embedded destination picker (no
+// embeddable PathPicker descriptor, filed as quadraui#3422). The export
+// wizard itself isn't built at all this phase.
 //
 // Phase 3 step 2 batch (a) adds the top menu bar (`MenuBar`/`Menu`/
 // `MenuItem`/`MenuSeparator` -- real `nodes.ts` constructors) plus a
@@ -38,6 +37,19 @@
 // `examples/rating.ts` for the pattern this follows). Each is reachable
 // from the `&Query` menu and the palette, and swaps the body to a second
 // pane with a "Back" button, the same shape Settings/Palette already use.
+//
+// Phase 3 step 2 batch (d) -- the last batch of step 2 -- adds real toast
+// notifications and a connections grid. Toast is reachable only via
+// `app.actions.showOverlay("toast", descriptor, null)` with an untyped
+// descriptor (confirmed: no `Toast` interface in `js/wire.d.ts`); wired at
+// exactly the two call sites `db_client_app.rs`'s own `push_toast` uses for
+// features this port actually has -- "Connected: {name}" on a connection
+// switch and "Settings saved" -- and nowhere else (Save Query and closing
+// a tab get no toast on the Rust side either, confirmed by reading its
+// source, so neither invents one here). The connections grid is a real
+// `IconGrid()` (a ready, constructor-backed primitive, unlike every raw
+// leaf above), a card per connection with a "List"/"Grid" toggle above the
+// sidebar tree, same shape as the Rust port's `SidebarViewMode`.
 //
 // Four real, worth-naming divergences from the Rust port, all because of
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
@@ -97,6 +109,7 @@ const {
   DropdownField,
   Editor,
   Form,
+  IconGrid,
   Menu,
   MenuBar,
   MenuItem,
@@ -130,6 +143,7 @@ import type {
   DiffHunk,
   DiffRow,
   Icon,
+  IconGridItem,
   StatusBarSegment,
   StyledText,
   TreeRow,
@@ -486,6 +500,7 @@ type TreePath = number[];
 
 const TABLE_ICON: Icon = { glyph: "\u{1F4CB}", fallback: "T" };
 const COLUMN_ICON: Icon = { glyph: "\u{1F539}", fallback: "c" };
+const CONNECTION_ICON: Icon = { glyph: "\u{1F5C4}", fallback: "DB" };
 
 /** One row per table, one child row per column -- index-aligned with `tableNames`/`columnOf`. */
 function schemaRows(tableNames: string[], expanded: Set<number>): [TreeRow[], (string | null)[]] {
@@ -671,6 +686,7 @@ class DbClientApp {
   expandedTables = new Set<number>([0]);
   treeCursor: TreePath = [0];
   selectedTable: string | null = null;
+  sidebarViewMode: "Tree" | "Grid" = "Tree";
 
   sqlLines: string[] = ["SELECT * FROM users;"];
   cursorLine = 0;
@@ -746,6 +762,23 @@ class DbClientApp {
     this.treeCursor = [0];
     this._openTable(this._connection.tables[0] ?? null, false);
     this.message = `switched to ${name}`;
+    this._pushToast(`Connected: ${name}`, "Success");
+  }
+
+  // Toast content/severity matches db_client_app.rs's own `push_toast`
+  // call sites exactly -- only "Connected: {label}" (on a connection
+  // switch) and "Settings saved" apply to features this port actually
+  // has; Save Query and closing a tab do NOT get a toast on the Rust
+  // side either (both just set `last_event`), so neither does here.
+  //
+  // No auto-dismiss: `Toast`'s real auto-dismiss on the Rust side is
+  // tick-driven (`ActiveToast::ticks_left`), and this App layer has no
+  // tick/animation-frame hook at all (confirmed: no `onTick` anywhere in
+  // `js/app/runtime.ts`) -- a real, structural difference at this
+  // binding tier, not a workaround. The toast stays open until another
+  // one (same fixed id) replaces it.
+  private _pushToast(title: string, severity: "Info" | "Success" | "Warning" | "Error"): void {
+    this.app.actions.showOverlay("toast", { id: "db:toast", title, severity }, null);
   }
 
   private _toggleExpand(path: TreePath): void {
@@ -881,6 +914,7 @@ class DbClientApp {
     this.settings = { ...this.settingsDraft };
     this.settingsOpen = false;
     this.message = "settings saved";
+    this._pushToast("Settings saved", "Success");
     if (this.selectedTable !== null) this._openTable(this.selectedTable, false);
   }
 
@@ -1263,7 +1297,55 @@ class DbClientApp {
 
   // --- view -------------------------------------------------------------
 
+  // Card per connection -- name + table count only, since this port's own
+  // `ConnectionDef` (unlike the Rust port's richer `CONNECTIONS` struct)
+  // carries no host/ssl/type fields to fold in; a real IconGrid of real,
+  // if sparser, content rather than inventing fields this port's data
+  // model doesn't have.
+  private _connectionsGridItems(): IconGridItem[] {
+    return this.connections.map((c, i) => {
+      const noun = c.tables.length === 1 ? "table" : "tables";
+      return {
+        id: `db:conngrid:${i}`,
+        icon: CONNECTION_ICON,
+        image: null,
+        label: plain(`${c.name} — ${c.tables.length} ${noun}`),
+        detail: null,
+        decoration: "Normal",
+      };
+    });
+  }
+
+  private _viewToggleRow(): Renderable {
+    return Row(
+      [
+        Button("List", {
+          id: "db:sidebar:view:tree",
+          variant: this.sidebarViewMode === "Tree" ? "Primary" : "Secondary",
+          onClick: () => (this.sidebarViewMode = "Tree"),
+        }),
+        Button("Grid", {
+          id: "db:sidebar:view:grid",
+          variant: this.sidebarViewMode === "Grid" ? "Primary" : "Secondary",
+          onClick: () => (this.sidebarViewMode = "Grid"),
+        }),
+      ],
+      { size: "content" },
+    );
+  }
+
   private _sidebarLeaf(): Renderable {
+    const toggle = this._viewToggleRow();
+    if (this.sidebarViewMode === "Grid") {
+      const grid = IconGrid(this._connectionsGridItems(), {
+        id: "db:conngrid",
+        selected: this.connectionIdx,
+        hasFocus: true,
+        onSelect: (idx: number) => this._selectConnection(this.connections[idx].name),
+        onActivate: (idx: number) => this._selectConnection(this.connections[idx].name),
+      });
+      return Column([toggle, grid]);
+    }
     const [rows, owningTable] = this._rows();
     const connectionNames = this.connections.map((c) => c.name);
     const combo = ComboBox(connectionNames, this.comboText, {
@@ -1310,7 +1392,7 @@ class DbClientApp {
         );
       },
     });
-    return Column([combo, tree]);
+    return Column([toggle, combo, tree]);
   }
 
   private _rowIndex(rows: TreeRow[], path: TreePath): number {
