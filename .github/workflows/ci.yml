@@ -178,7 +178,7 @@ jobs:
             exit 1
           fi
       - name: cargo package resolves with no patch (resolution proof)
-        run: cargo package -p quadraui --no-verify --locked
+        run: cargo package -p quadraui-text -p quadraui-edit -p quadraui-vim -p quadraui-syntax -p quadraui-editor -p quadraui --no-verify --locked
 
   package:
     # #797: `patch-guard` above already runs `cargo package --no-verify` as a
@@ -203,19 +203,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # quadraui, quadraui-binding-core and quadraui-lua publish to
-      # crates.io together, in that order, on every release (release.yml).
-      # Packaging all three in one `cargo package` call verifies each
-      # tarball against its siblings' tarballs from this same commit,
-      # exactly what the release publishes, instead of against whatever
-      # older versions crates.io already holds. Packaged one at a time, a
-      # PR that adds a `quadraui` API and uses it from
+      # quadraui-text, quadraui-edit, quadraui-vim, quadraui-syntax,
+      # quadraui-editor, quadraui, quadraui-binding-core and quadraui-lua
+      # publish to crates.io together, in that order, on every release
+      # (release.yml). Packaging all eight in one `cargo package` call
+      # verifies each tarball against its siblings' tarballs from this same
+      # commit, exactly what the release publishes, instead of against
+      # whatever older versions crates.io already holds. Packaged one at a
+      # time, a PR that adds a `quadraui` API and uses it from
       # `quadraui-binding-core` fails here although the release itself
       # would succeed. A non-publishable manifest (a path dependency
       # missing a `version`, bad `keywords`/`categories`, ...) still fails
       # here, on the PR, rather than at release time.
-      - name: cargo package (quadraui + quadraui-binding-core + quadraui-lua, build verification)
-        run: cargo package -p quadraui -p quadraui-binding-core -p quadraui-lua --locked
+      - name: cargo package (quadraui-text + quadraui-edit + quadraui-vim + quadraui-syntax + quadraui-editor + quadraui + quadraui-binding-core + quadraui-lua, build verification)
+        run: cargo package -p quadraui-text -p quadraui-edit -p quadraui-vim -p quadraui-syntax -p quadraui-editor -p quadraui -p quadraui-binding-core -p quadraui-lua --locked
 
   publish-dry-run:
     # quadraui#1111: keeps the crate publishable on every PR, not just at
@@ -244,6 +245,26 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: cargo package --list (tarball contents + size, quadraui-text)
+        run: cargo package --list -p quadraui-text --locked
+      - name: cargo publish --dry-run (quadraui-text)
+        run: cargo publish --dry-run -p quadraui-text --locked
+      - name: cargo package --list (tarball contents + size, quadraui-edit)
+        run: cargo package --list -p quadraui-edit --locked
+      - name: cargo publish --dry-run (quadraui-edit)
+        run: cargo publish --dry-run -p quadraui-edit --locked
+      - name: cargo package --list (tarball contents + size, quadraui-vim)
+        run: cargo package --list -p quadraui-vim --locked
+      - name: cargo publish --dry-run (quadraui-vim)
+        run: cargo publish --dry-run -p quadraui-vim --locked
+      - name: cargo package --list (tarball contents + size, quadraui-syntax)
+        run: cargo package --list -p quadraui-syntax --locked
+      - name: cargo publish --dry-run (quadraui-syntax)
+        run: cargo publish --dry-run -p quadraui-syntax --locked
+      - name: cargo package --list (tarball contents + size, quadraui-editor)
+        run: cargo package --list -p quadraui-editor --locked
+      - name: cargo publish --dry-run (quadraui-editor)
+        run: cargo publish --dry-run -p quadraui-editor --locked
       - name: cargo package --list (tarball contents + size)
         run: cargo package --list -p quadraui --locked
       - name: cargo publish --dry-run
@@ -1653,6 +1674,90 @@ jobs:
             cargo "+$MSRV" check -p quadraui --locked
           else
             cargo "+$MSRV" check -p quadraui --locked --features "${{ matrix.feature }}"
+          fi
+
+  msrv-editor-crates:
+    # Issue #3392: the editor-layer crates published alongside quadraui
+    # (quadraui-text, quadraui-edit, quadraui-vim, quadraui-syntax,
+    # quadraui-editor) each declare their OWN `rust-version` floor
+    # independently of `quadraui/Cargo.toml`'s (see quadraui-text's own
+    # Cargo.toml comment on the group's shared 1.77.0 floor, driven by
+    # tree-sitter 0.26) — a different, LOWER floor than `quadraui` itself
+    # (1.92.0, driven by gtk4/pangocairo). They are deliberately NOT folded
+    # into the `msrv` job's matrix above: doing so would either drag
+    # `quadraui`'s own check down to the lower floor (masking a real break
+    # there) or drag these crates up to the higher one (testing a floor
+    # they don't actually need).
+    #
+    # Reads each crate's own `rust-version` out of its own Cargo.toml with
+    # the same `sed -nE` one-liner the `msrv` job above uses, parameterized
+    # by path instead of hardcoded to `quadraui/Cargo.toml` a second time —
+    # the same rationale that job's own comment gives for reading the floor
+    # out of Cargo.toml rather than hardcoding it: a future per-crate
+    # divergence is caught automatically instead of silently drifting. All
+    # 5 crates share the same decided 1.77.0 floor today, so every leg
+    # below reads the same value back out.
+    #
+    # `quadraui-editor` gets a second, `+syntax` leg: that optional feature
+    # pulls in the `quadraui-syntax` (-> tree-sitter) path the group's
+    # 1.77.0 floor is actually driven by, so it needs proving against the
+    # floor too — the same reason the `msrv` job above matrixes over
+    # quadraui's own backend features instead of checking only a
+    # zero-feature build.
+    name: msrv (editor-layer crates, ${{ matrix.label }})
+    runs-on: ubuntu-latest
+    needs: bump-shape
+    # Skipped on a bump-shaped PR — see `bump-shape`'s own comment.
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    # A single `cargo check -p <crate>` per matrix leg, normally a few
+    # minutes with a warm cache.
+    timeout-minutes: 20
+    strategy:
+      # One crate failing its floor must not hide another's result.
+      fail-fast: false
+      matrix:
+        include:
+          - crate: quadraui-text
+            label: quadraui-text
+          - crate: quadraui-edit
+            label: quadraui-edit
+          - crate: quadraui-vim
+            label: quadraui-vim
+          - crate: quadraui-syntax
+            label: quadraui-syntax
+          - crate: quadraui-editor
+            label: quadraui-editor
+          - crate: quadraui-editor
+            features: syntax
+            label: quadraui-editor +syntax
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the declared rust-version floor from ${{ matrix.crate }}/Cargo.toml
+        id: msrv
+        run: |
+          v=$(sed -nE '/^rust-version/{s/^rust-version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p;q}' ${{ matrix.crate }}/Cargo.toml)
+          if [ -z "$v" ]; then
+            echo "::error::${{ matrix.crate }}/Cargo.toml's 'rust-version' line is missing, or not in the exact 'rust-version = \"X.Y\"' / 'rust-version = \"X.Y.Z\"' shape this job's parser expects — this job's one source of truth for the floor it tests. Fix the field's shape rather than loosening this check."
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Install the declared MSRV toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ matrix.crate }}-${{ matrix.features }}-${{ steps.msrv.outputs.version }}
+      - name: cargo check -p ${{ matrix.crate }} (MSRV floor, no clippy, no -D warnings)
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo "+$MSRV" check -p ${{ matrix.crate }} --locked --features "${{ matrix.features }}"
+          else
+            cargo "+$MSRV" check -p ${{ matrix.crate }} --locked
           fi
 
   musl-static:
