@@ -61,6 +61,261 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-13
+### Added
+- `PlatformServices::show_file_open_dialog_multi` lets a caller open a
+  file dialog that returns more than one path (#3238), defaulting to
+  wrapping `show_file_open_dialog`'s single result so no backend is
+  forced to implement it. TUI backs it for real: `compose::PathPicker`
+  gained multi-select (`PathPicker::with_multi_select`, `Tab` to
+  mark/unmark a row by path identity, `PathPickerAction::MarksChanged`,
+  `PathPicker::marked_paths`), and `TuiPlatformServices` drives it through
+  the existing nested draw-and-read loop. Whether a directory row is
+  markable is the picker kind's own call
+  (`PickerKind::marks_directories`): a file dialog refuses to mark one,
+  since its marks must resolve to files it can open, while a folder
+  picker's marks are exactly its directories. GTK, macOS and Win keep the
+  default single-path fallback.
+- `PathPicker::confirmed_paths` resolves an Enter confirmation to the
+  marked rows (or the confirmed row alone when nothing is marked), and
+  `FilePicker::from_dialog_options` / `FolderPicker::from_dialog_options`
+  build a picker straight from a `FileDialogOptions`.
+- `DataTableEvent::KeyPressed` (and `TreeTableEvent::KeyPressed`, forwarded
+  from it) reports an unmodified key `Tree`/`DataTable` doesn't claim for
+  navigation (#3246); `TreeView`'s own `TreeEvent::KeyPressed` now also
+  fires for an unmodified printable char consumed by typeahead, so an app
+  with its own shortcut on the same key (a filter box's `/`, a rename
+  session's letters) still sees it even when the widget's typeahead also
+  acted on it.
+- `@quadraui/node/app` and `quadraui.app` both gain `CodeEditor`/`Document`:
+  a host-owning, "any app, few lines" wrapper around `EditorWidget`'s real
+  vim/VS Code engine, undo, and built-in `:`/`/`/`?` command line.
+  `Document` (`getText`/`setText`/`getSelection`/`getCursorOffset`,
+  `get_text`/`set_text`/`get_selection`/`get_cursor_offset` in Python) owns
+  the session; `CodeEditor(doc, {id, keymap, onChange, onSelectionChange,
+  onModeChanged, onCommand, onHostCommand})` renders it and reports
+  `change`/`selection`/`mode_changed`/`command`/`host_command` events. Sits
+  beside the existing display-only `Editor()` builder rather than replacing
+  it. `EditorWidget` itself gains the small additive surface this needed:
+  `set_text`, `cursor_offset`, `set_viewport_size`, and
+  `take_host_commands` (#3273).
+- Added `compose::Ribbon` (#3316): a `TabBar` stacked over a per-tab
+  `Toolbar`, picking which toolbar to show from the tab bar's active tab
+  and painting each child through its own existing `Primitive` painter.
+  Demoed by `tui_ribbon` / `examples/common/ribbon_demo.rs`.
+- `quadraui-binding-core`'s wire `HitDetail` gains a `Row { index }` variant
+  (#3320), reported as `DragGestureWireEvent::DragStarted`/`DragOver`'s own
+  `source_detail`/`target_detail` when a drag gesture arms or continues over
+  a `List`/`DataTable`/`TreeTable` leaf — the row index decoded from that
+  widget's own `*SubPart::row()`/`.item()`, the same addressing
+  `Interactive::sub_regions` already exposes for hover/press. Built only at
+  those two `GestureDrag` sites; every other click/hover still resolves
+  through the existing `HitDetail::WidgetBody`.
+- A `"sidebar_panel"` wire node's own chrome dict now accepts the optional
+  `"draggable"`/`"drop_target"` keys (#3322), the same drag-role pair a
+  leaf's `LeafCommon` already carries: either is recorded against the
+  panel's own id in `DecodeDiagnostics::drag_roles`'s id-keyed side table,
+  so a sidebar place can opt into a drag role the same way a leaf widget
+  can. Every other container kind still rejects both keys unconditionally.
+- Double-clicking inside an `EditorWidget` selects the word, whitespace
+  run or punctuation run under the pointer instead of just moving the
+  cursor there; Shift-double-click extends the current selection to the
+  far edge of that run (#3331).
+- `EditorWidget` now has a built-in, overridable `:` command line and
+  `/`/`?` search prompt: `:` runs its line through `quadraui-editor`'s
+  ex-core (`:s/a/b/`, `:g`, ranges, …), `/`/`?` search with incremental
+  highlight as you type and `n`/`N` to repeat, and `mode_label()` reports
+  `"Command"`/`"Search"` while either is open. An app can disable the
+  built-in `:`/`/`/`?` trigger (`with_command_line(false)`) and drive
+  `open_command_line`/`open_search` from its own key instead. The editor's
+  cursor shape now also distinguishes vim's Replace mode (underline) from
+  Normal/Visual (block) (#3332).
+- `QuiAppActions` (from `QuiApp.actions()`) gains `clipboard_write_text`,
+  `clipboard_read_file_list` and `clipboard_write_file_list` (#3346), so a
+  registered event/tick handler can reach the clipboard without the
+  `RuntimeError: Already borrowed` a direct `QuiApp.clipboard_write_text`/
+  `clipboard_read_file_list` call raises from inside one. These apply
+  immediately rather than through the deferred-action queue every other
+  `QuiAppActions` method uses, since clipboard access never touches the
+  live `(Backend, PyAppLogic)` pair a handler's dispatch holds borrowed.
+  `Clipboard::write_file_list` is a new backend-neutral trait method
+  (default `Err(Unsupported)`); no backend overrides it yet.
+- quadraui-py: `QuiApp.titlebar_control_inset()` returns
+  `Backend::titlebar_control_inset` as an `(x, y, width, height)` tuple
+  (always `(0.0, 0.0, 0.0, 0.0)` on the headless backend), and
+  `QuiApp.run_native()` takes a `client_side_titlebar=False` keyword that
+  opts into `macos::RunConfig::client_side_titlebar` on the `macos` feature
+  and is accepted and ignored on `gtk`/`win` (#3347).
+- quadraui-binding-core: a render callback's layout-tree leaf dict can set
+  `"title_bar": true` to designate that leaf as title-bar content —
+  `command_center`, say — rather than an ordinary in-window node. The
+  engine carves `Backend::titlebar_control_inset` out of the leading edge
+  of that leaf's own area before resolving and painting it, so its
+  content never renders under backend-drawn window controls (#3347).
+- `quadraui::app::EditorWidget` (#3360): a text editor for the app layer.
+  It holds a `quadraui_editor` session (document, view, undo history and a
+  vim or VS Code keymap) and draws its view through the `Editor` widget
+  primitive. That covers the text, syntax spans from a highlighter hook, a
+  line-number gutter, the primary cursor (block or bar for the mode) and
+  selection, and every extra cursor and selection. Key presses go to the
+  keymap while the editor has keyboard focus. A click places the cursor,
+  Shift-click or a drag extends the selection, and the wheel scrolls.
+  `EditorInput` is the message type the widget reports. `Node::on_key`
+  turns a focused leaf's key presses into messages. `quadraui` now depends
+  on `quadraui-editor` and `quadraui-text` and re-exports the first as
+  `quadraui::app::quadraui_editor`. The `From` conversions between
+  quadraui's and `quadraui-text`'s `Key`/`NamedKey`/`Modifiers` now live in
+  `quadraui`, and `quadraui-text`'s `quadraui` feature is gone. Example:
+  `tui_editor_widget`.
+- `DataTable::row_height` and `DataTable::cell_padding_x` let one table
+  paint denser or more generously than the app's ambient chrome font,
+  independent of `Style::row_height` (which only floors every widget's row
+  pitch app-wide and never shrinks it) (#3377). `row_height` overrides the
+  row/header pitch on GTK, macOS and Win (`header_height` scales with it,
+  `* 1.2`); it has no effect on TUI, whose rasteriser paints exactly one
+  cell per row regardless. `cell_padding_x` insets every header/body/footer
+  cell's text on both sides, on every backend (terminal cells on TUI,
+  rounded), and grows a `ColumnWidth::Content` column's auto-sized width by
+  the same amount so padding a table never regresses it into ellipsis.
+- `TextInput::line_spans` lets a consumer overlay per-line `StyledSpan` runs
+  for syntax highlighting (keyword colour, string colour, …) on top of the
+  plain-text `lines` the editing model still operates on (#3378). Optional
+  and defaulted to `None`, so existing consumers paint exactly as before;
+  set it with the new `TextInput::with_line_spans` builder. Both the pixel
+  (`native_surface_paint`) and cell-grid (TUI) painters honour it, painting
+  each span in its own `fg`/`bg` and falling back to the theme foreground
+  for any line it doesn't cover. `Editor`/`EditorLine` remains the primitive
+  for highlighting that also needs byte-range diagnostics, selection, or
+  git-status decoration alongside the spans.
+- `PlatformServices::list_trash` enumerates everything currently in the
+  platform trash/recycle bin — the read side of
+  `move_to_trash`/`restore_from_trash` — as a `Vec<TrashItem>` (`id`,
+  `original_path`, `time_deleted`), backed by the `trash` crate's
+  `os_limited::list()` on Windows and freedesktop.org-Unix (#3381). TUI
+  and GTK get full support there, Win-GUI on Windows; macOS keeps the
+  default `Unsupported`, the same gap `restore_from_trash` already has.
+  `QuiApp.list_trash()`/`QuiAppActions.list_trash()` expose it to Python
+  as a list of `{"id", "original_path", "time_deleted"}` dicts, so
+  `quadrafiles` can build a browsable Trash/Recycle Bin sidebar place
+  with Put Back.
+- `PlatformServices::run_in_terminal` (#3383): suspends raw mode and the
+  alternate screen, hands the real terminal to a child process
+  (`argv[0]`/`argv[1..]`), blocks until it exits, and restores/repaints —
+  the `$EDITOR`/`$PAGER`/subshell shape a file manager needs. TUI is the
+  one real implementation; every other backend keeps the `Unsupported`
+  default, since a GUI app has no controlling terminal session to hand
+  over. Exposed to Python as `QuiApp.run_in_terminal`/
+  `QuiAppActions.run_in_terminal`.
+- `Toolbar::item_gap` opens fixed blank space between each pair of adjacent
+  top-level buttons, so un-grouped `Action` items no longer have to pack
+  edge-to-edge (#3388). `0.0` by default (today's behaviour, unchanged);
+  honoured by `Toolbar::layout_with_options`/`layout_with_overflow` on
+  every unit (pixel and the TUI cell grid), including the `Wrap`/`Menu`
+  overflow modes, and reachable through the widget contract via
+  `Toolbar::with_item_gap`/`ToolbarLayoutOptions::with_item_gap`.
+- `FormSpacing::row_gap` adds vertical space between adjacent `Form` field
+  rows (not before the first or after the last), distinct from `padding`
+  (outer inset) and `item_gap` (space between items within one row).
+  Defaults to `0.0`, reproducing today's flush-against-each-other row
+  stacking exactly (#3391).
+- `DataTable`/`TreeTable` right-click on the header strip (rather than a
+  row) now reports `DataTableEvent::HeaderContextMenuRequested { col,
+  position }` (#3399), threaded through `TreeTableEvent`,
+  `TreeTableControllerEvent` and `TreeTableModelEvent` the same way
+  `ContextMenuRequested` already is — an app can open a column-picker
+  menu on a header right-click instead of only through a menu bar.
+- `PlatformServices::icon_for_path`/`PlatformServices::thumbnail_for_path`
+  give a host-level seam for a real per-platform file icon (by type) and
+  content thumbnail, returning the same `ImageSource::Bytes` shape
+  `TrayService::set_icon` already consumes (#3400). Both default to
+  `BackendError::Unsupported` on every in-tree backend — wiring GTK's
+  icon-theme lookup, macOS's `NSWorkspace`, and Windows' `SHGetFileInfo`
+  behind them is separate, backend-specific follow-on work.
+- `ShellApp::take_requested_bottom_panel_tab` — the bottom-panel tab
+  strip's own counterpart to `ShellApp::take_requested_panel`: an app can
+  now request a specific bottom-panel tab become active (and the panel
+  shown) without the user clicking the tab strip itself, e.g. a menu
+  command that opens a terminal tab directly.
+- `AppMenu::render_dropdown` paints only the open dropdown cascade, for a
+  host whose other content (a sidebar, a tab strip, …) paints after the
+  bar and can spatially overlap where the dropdown opens: paint the bar
+  early with `AppMenu::build_menu_bar` + `MenuBar::present`, paint that
+  other content, then call `render_dropdown` last so the cascade lands on
+  top of it instead of underneath it (#3418).
+
+### Changed
+- `quadraui-editor` no longer depends on `quadraui` (#3359), breaking the
+  package-graph cycle that blocked `quadraui` from ever depending on
+  `quadraui-editor`: its undo history now carries a self-contained linear
+  `UndoStack`, and `quadraui_editor::decorations` exposes its own
+  `DiagnosticSeverity`/`GitLineStatus`/`DecorationStyle` types instead of
+  `quadraui`'s widget-primitive ones. A host painting through `quadraui`'s
+  `Editor`/`EditorLine` converts between the two at its own boundary.
+- `DataTable`'s live pointer-drag column resize now calls its own
+  `DataTableLayout::drag_divider` — the same reciprocal two-column resize
+  `column_overrides` already supported through that helper — instead of
+  emitting only the dragged column's own width. `DataTableEvent::ColumnResized`
+  (and the equivalent `TreeTableEvent`/`TreeTableControllerEvent`/
+  `TreeTableModelEvent` variants) now carries the complete resulting
+  `overrides` vector instead of a single `width`; an app applies it to
+  `column_overrides` wholesale (#3390).
+
+### Fixed
+- `ToolbarButton::Group::caption` now paints on GTK/macOS/Windows, not just
+  TUI (#3355): a pixel surface reserves the extra text line
+  `Toolbar::measure` already grew for a cell grid, `Primitive::layout`
+  carves it out of the group's own children, and
+  `native_surface_paint::paint_group` paints the caption into that strip in
+  `theme.muted_fg` — the Excel ribbon "labelled group box" look, matching
+  the terminal rasteriser's existing caption row.
+- `ComboBox`'s cell-backend paint no longer lets its field text clobber the
+  frame's own left border corner (#3375): the text now paints inset by one
+  column on each side, matching the dropdown row labels' own convention,
+  instead of starting at the field's own left edge and overwriting
+  `stroke_square_frame`'s opening corner.
+- `NumberInput`'s cell-backend paint no longer renders its stepper as
+  fragmented box-drawing at odd control heights (#3375): it now paints one
+  frame for the whole control and places the value/stepper glyphs on that
+  frame's own interior rows, instead of nesting two independently-rounded
+  stepper frames inside it whose `half_height` split only tiled cleanly at
+  an even height.
+- `Workspace` now applies `TabBarEvent::TabReordered` from its own strip
+  (#3375): dragging a tab past another one in the same bar reorders the
+  workspace via `WorkspaceEvent::Reordered`, instead of the event being
+  silently dropped by `map_tab_event`'s catch-all.
+- `compose::Sidebar`'s active-section marker (the small leading glyph
+  `Sidebar::view` prepends to a section's title) now only paints when more
+  than one section is visible (#3375). With exactly one section — always
+  trivially "active" — the marker previously still painted, reading as a
+  disclosure chevron whose collapsed/expanded state didn't match the
+  (always-expanded) tree content underneath it.
+- `ComboBox`'s open dropdown now also commits a row on a left
+  *double*-click, not only a single press (#3375). Any backend's
+  `DoubleClickDetector` folds a `MouseDown` into a `DoubleClick` when it
+  lands close enough, in position and time, to the *previous* left press
+  regardless of which widget that press landed on — so clicking the field
+  open and then quickly picking a nearby option could fold into a
+  double-click the dropdown's row handler silently swallowed instead of
+  committing.
+- `ButtonVariant::Primary`'s label (and icon glyph) now paint in
+  `Theme::button_primary_fg()`, a near-black/near-white colour derived from
+  `Theme::accent_bg`'s own luminance, instead of the fixed `Theme::foreground`
+  every other variant uses — fixing low-contrast label text on a bright
+  accent fill, on both `native_surface_paint` and the TUI cell painter
+  (#3379).
+- `ToolbarButton::Group` child `Action`s with an explicit `ButtonSpec` now
+  paint through the shared `button::native_surface_paint::paint` path, the
+  same filled/bordered/rounded pill chrome a top-level spec-backed `Action`
+  already gets, instead of `native_surface_paint::paint_group` silently
+  dropping the child's `spec` and falling back to a flat hover/active
+  highlight plus plain text (#3395).
+- `Dialog`'s content-area sizing for an embedded `Form` now reserves
+  `FormSpacing::padding * 2.0`, matching `Form::layout`'s own four-edge
+  inset, instead of reserving it once — fixing the form's last field row
+  clipping off whenever `padding` was set to a nonzero value, on both the
+  pixel (`measure_generic_inner`) and TUI cell-grid (`cell_measure`) sizing
+  paths (#3396).
+
 ## [0.18.0] - 2026-12-10
 ### Added
 - `Icon::codicon` gains Office-ribbon-adjacent names from upstream codicon
