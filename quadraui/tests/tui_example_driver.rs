@@ -14081,3 +14081,74 @@ fn editor_widget_switches_keymap_and_keeps_editing() {
     driver.ctrl_char('q');
     assert!(driver.exited(), "Ctrl-Q quits");
 }
+
+#[test]
+fn editor_widget_runs_a_substitution_through_the_colon_command_line() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char(':');
+    // The status line below the editor shows the command line itself,
+    // live, as it's typed — the built-in prompt's "mode indicator".
+    assert!(driver.screen_contains(":"), "{}", driver.screen());
+    // `%` so the substitution runs whole-file, regardless of which line
+    // the click in `focus_editor` happened to land the cursor on.
+    for c in "%s/hello/goodbye/".chars() {
+        driver.type_char(c);
+    }
+    assert!(
+        driver.screen_contains(":%s/hello/goodbye/"),
+        "{}",
+        driver.screen()
+    );
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.app().editor.text().contains("goodbye"),
+        "{}",
+        driver.app().editor.text()
+    );
+    assert!(
+        !driver.screen_contains(":s/"),
+        "the prompt should have closed"
+    );
+    assert!(driver.screen_contains("goodbye"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('/');
+    assert!(driver.screen_contains("/"), "{}", driver.screen());
+    for c in "greeting".chars() {
+        driver.type_char(c);
+    }
+    // Incremental highlight: the match is styled differently from plain
+    // text while the search prompt is still open, before Enter.
+    let hit = driver.find_bounds("greeting").expect("match painted");
+    let plain = driver.find_bounds("fn main").expect("unrelated line");
+    let highlighted = driver
+        .style_at(hit.x as u16 + 1, hit.y as u16)
+        .expect("styled cell");
+    let unhighlighted = driver
+        .style_at(plain.x as u16, plain.y as u16)
+        .expect("styled cell");
+    assert_ne!(highlighted.bg, unhighlighted.bg, "{}", driver.screen());
+
+    driver.press_named(NamedKey::Enter);
+    assert!(!driver.screen_contains("/greeting"), "prompt should close");
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    // "greeting" appears twice in the sample (`let greeting = …` and the
+    // `{greeting}` interpolation) — the first forward match from (0, 0)
+    // is the one on line 1.
+    assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
+
+    // `n` repeats the search forward, landing on the second occurrence.
+    driver.type_char('n');
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.head, quadraui_text::Pos::new(2, 15), "{sel:?}");
+
+    // `n` again wraps back around to the first.
+    driver.type_char('n');
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
+}

@@ -64,7 +64,7 @@ pub use run::run_tui;
 pub use run::{run_native, run_native_with, NativeOptions, Run};
 pub use view::{Command, View};
 
-pub use editor::{EditorInput, EditorWidget, Highlighter};
+pub use editor::{EditorInput, EditorWidget, Highlighter, PromptKind};
 /// The editor document model [`EditorWidget`] shows: documents, views,
 /// undo and the vim/VS Code keymaps.
 pub use quadraui_editor;
