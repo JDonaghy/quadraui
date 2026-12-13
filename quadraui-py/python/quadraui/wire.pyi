@@ -846,6 +846,7 @@ class FormSpacing(TypedDict):
     item_gap: NotRequired[Optional[float]]  # Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons).
     padding: NotRequired[float]  # Uniform inset, applied on all four edges of the form's content area before any field is laid out.
     row_align: NotRequired[RowAlign]  # Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`).
+    row_gap: NotRequired[float]  # Vertical space inserted *between* adjacent field rows (not before the first row or after the last).
 
 class FrHitRegion(TypedDict):
     """A hit region within the find/replace panel, expressed in character-cell units relative to the panel's top-left **content** corner (inside borders)."""
@@ -2105,6 +2106,7 @@ class Toolbar(TypedDict):
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.
     hovered_index: NotRequired[Optional[int]]  # Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
     id: WidgetId
+    item_gap: NotRequired[float]  # Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`.
     orientation: NotRequired[ToolbarOrientation]  # Main-axis direction the buttons flow along.
     overflow: NotRequired[ToolbarOverflow]  # How items that don't fit the bar are handled.
     overflow_priorities: NotRequired[ToolbarOverflowPriorities]  # Per-item drop order for `ToolbarOverflow::Menu`, keyed by the owning `Action`/`Group`'s id.

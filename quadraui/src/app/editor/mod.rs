@@ -101,6 +101,15 @@ enum InputKind {
         col: usize,
         extend: bool,
     },
+    /// A double-click: select the word (or the run of whitespace or
+    /// punctuation) at `line`/`col`. `extend` (Shift held) keeps the
+    /// current anchor and grows the selection to the far edge of that
+    /// run instead of replacing it.
+    SelectWord {
+        line: usize,
+        col: usize,
+        extend: bool,
+    },
     Scroll {
         lines: isize,
     },
@@ -285,6 +294,10 @@ impl EditorWidget {
                 self.place_cursor(line, col, extend);
                 Vec::new()
             }
+            InputKind::SelectWord { line, col, extend } => {
+                self.select_word(line, col, extend);
+                Vec::new()
+            }
             InputKind::Scroll { lines } => {
                 self.scroll_by(lines);
                 return Vec::new();
@@ -404,6 +417,44 @@ impl EditorWidget {
             pos
         };
         view.set_selections(Selections::single(Selection::new(anchor, pos)));
+    }
+
+    /// A line's text, with no trailing newline.
+    fn line_text(&self, line: usize) -> String {
+        self.session_view()
+            .and_then(|v| self.session.document(v.document()))
+            .and_then(|d| {
+                d.line(line)
+                    .map(|l| l.trim_end_matches(['\n', '\r']).to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// A double-click's selection: the run of word, whitespace or
+    /// punctuation characters at `line`/`col`. `extend` (Shift held) keeps
+    /// the current anchor and grows to whichever edge of that run is
+    /// farther from it; otherwise the run itself becomes the selection.
+    fn select_word(&mut self, line: usize, col: usize, extend: bool) {
+        let line = line.min(self.line_count() - 1);
+        let text = self.line_text(line);
+        let (start, end) = word_bounds(&text, col);
+        let Some(view) = self.session.view_mut(self.view) else {
+            return;
+        };
+        let word_start = Pos::new(line, start);
+        let word_end = Pos::new(line, end);
+        let (anchor, head) = if extend {
+            let anchor = view.selections().primary().anchor;
+            let head = if word_end > anchor {
+                word_end
+            } else {
+                word_start
+            };
+            (anchor, head)
+        } else {
+            (word_start, word_end)
+        };
+        view.set_selections(Selections::single(Selection::new(anchor, head)));
     }
 
     fn scroll_by(&mut self, lines: isize) {
@@ -536,6 +587,27 @@ fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> 
             EditorEvent::Pointer {
                 hit,
                 col,
+                kind: PointerKind::DoubleClick(crate::MouseButton::Left),
+                mods,
+            } => {
+                let line = match hit {
+                    EditorHit::BufferPos { line, .. } => *line,
+                    EditorHit::Gutter { line_idx, .. } => *line_idx,
+                    _ => return None,
+                };
+                Some(InputKind::SelectWord {
+                    line,
+                    col: if matches!(hit, EditorHit::Gutter { .. }) {
+                        0
+                    } else {
+                        *col
+                    },
+                    extend: mods.shift,
+                })
+            }
+            EditorEvent::Pointer {
+                hit,
+                col,
                 kind,
                 mods,
             } => {
@@ -545,8 +617,7 @@ fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> 
                     _ => return None,
                 };
                 let extend = match kind {
-                    PointerKind::Down(crate::MouseButton::Left)
-                    | PointerKind::DoubleClick(crate::MouseButton::Left) => mods.shift,
+                    PointerKind::Down(crate::MouseButton::Left) => mods.shift,
                     PointerKind::Move => true,
                     _ => return None,
                 };
@@ -567,6 +638,47 @@ fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> 
         },
         _ => None,
     }
+}
+
+/// A character's class for double-click word selection: a run of the same
+/// class is what a double-click on one of its characters selects.
+#[derive(PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Other,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Other
+    }
+}
+
+/// The half-open `[start, end)` column range of the run of same-class
+/// characters (word, whitespace or punctuation) in `text` at `col`,
+/// clamped onto the line. An empty line selects nothing (`(0, 0)`); a
+/// `col` past the last character selects the run ending the line.
+fn word_bounds(text: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let col = col.min(chars.len() - 1);
+    let class = char_class(chars[col]);
+    let mut start = col;
+    while start > 0 && char_class(chars[start - 1]) == class {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < chars.len() && char_class(chars[end + 1]) == class {
+        end += 1;
+    }
+    (start, end + 1)
 }
 
 /// Vim's Visual kind, which selects inclusively; `None` for every other
@@ -743,5 +855,77 @@ mod tests {
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 2));
         assert_eq!(primary.head, Pos::new(0, 11));
+    }
+
+    #[test]
+    fn word_bounds_covers_word_whitespace_and_punctuation_runs() {
+        assert_eq!(word_bounds("foo, bar", 1), (0, 3));
+        assert_eq!(word_bounds("foo, bar", 3), (3, 4));
+        assert_eq!(word_bounds("foo, bar", 4), (4, 5));
+        assert_eq!(word_bounds("foo, bar", 6), (5, 8));
+        assert_eq!(word_bounds("", 0), (0, 0));
+    }
+
+    #[test]
+    fn double_click_selects_the_word() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        ed.update(EditorInput {
+            kind: InputKind::SelectWord {
+                line: 0,
+                col: 7,
+                extend: false,
+            },
+            viewport: None,
+        });
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.anchor, Pos::new(0, 6));
+        assert_eq!(primary.head, Pos::new(0, 11));
+    }
+
+    #[test]
+    fn shift_double_click_extends_to_the_word_far_edge() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        ed.update(EditorInput {
+            kind: InputKind::Place {
+                line: 0,
+                col: 2,
+                extend: false,
+            },
+            viewport: None,
+        });
+        ed.update(EditorInput {
+            kind: InputKind::SelectWord {
+                line: 0,
+                col: 7,
+                extend: true,
+            },
+            viewport: None,
+        });
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.anchor, Pos::new(0, 2));
+        assert_eq!(primary.head, Pos::new(0, 11));
+    }
+
+    #[test]
+    fn double_click_pointer_event_maps_to_select_word() {
+        let id = WidgetId::new("e");
+        let event = UiEvent::Editor(
+            id,
+            EditorEvent::Pointer {
+                hit: EditorHit::BufferPos { line: 0, col: 7 },
+                col: 7,
+                kind: PointerKind::DoubleClick(crate::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        );
+        let kind = input_for(id, true, &event).expect("mapped");
+        assert_eq!(
+            kind,
+            InputKind::SelectWord {
+                line: 0,
+                col: 7,
+                extend: false,
+            }
+        );
     }
 }

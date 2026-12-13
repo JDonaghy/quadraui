@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to `quadraui-editor` are documented in this file. The
+format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+This file starts now, not retroactively -- `quadraui-editor` has history
+predating it (see `git log -- quadraui-editor`); none of it is backfilled
+here. `[Unreleased]` is where changelog discipline begins for this crate.
+
+Unlike the `quadraui` Rust crate's own `CHANGELOG.md`, entries here are
+written directly under `[Unreleased]` -- there is no `changelog.d/`
+fragment step for this crate (that mechanism, and
+`tools/changelog_check.py`'s enforcement of it, only covers
+`quadraui/src/**`). This crate versions independently of `quadraui`'s own
+release cadence, by ordinary semver as its own API changes; see its
+`Cargo.toml` for the shared editor-layer publishing/MSRV policy decided
+once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
+`quadraui-syntax` and `quadraui-editor`.
+
+## [Unreleased]
+
+### Added
+
+- Published to crates.io: `readme`, `documentation`, `keywords`,
+  `categories` and a declared `rust-version` floor (matching quadraui's
+  own, since this crate is a member of quadraui's cargo workspace and
+  shares its root `Cargo.lock`) (#3392).
+
+### Fixed
+
+- All four path dependencies (`quadraui-text`, `quadraui-syntax`,
+  `quadraui-edit`, `quadraui-vim`) now carry an explicit `version`
+  requirement; a version-less path dependency fails `cargo package`'s
+  and `cargo publish`'s registry resolution (#3392).

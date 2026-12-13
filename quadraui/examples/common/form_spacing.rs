@@ -104,6 +104,7 @@ impl FormSpacingApp {
                 padding: 2.0,
                 item_gap: Some(3.0),
                 row_align: RowAlign::Start,
+                row_gap: 0.0,
             },
         }
     }
