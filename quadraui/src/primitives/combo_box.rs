@@ -884,7 +884,22 @@ pub(crate) mod cell_paint {
         surface.fill(field, field_style);
         stroke_square_frame(surface, field, solid_style(border, theme.background));
         if !combo_box.text.is_empty() {
-            draw_text_row(surface, field, &combo_box.text, field_style);
+            // One column in from each of the frame's own left/right
+            // border columns `stroke_square_frame` just drew — the same
+            // inset the dropdown's own row labels use (`x + 1`, width
+            // `w - 2`, just above) — so the text never overwrites the
+            // border it sits inside. On a one-row field (the common case
+            // for a toolbar combo box) that border is the degenerate
+            // `┌───┐` frame `stroke_square_frame`'s own doc describes;
+            // writing text from the field's own left edge, as before,
+            // clobbered that frame's opening corner and, whenever the
+            // text was shorter than the field, left a dash trail and the
+            // closing corner dangling to its right.
+            let inset_width = (field.width - 2.0).max(0.0);
+            if inset_width > 0.0 {
+                let text_area = Rect::new(field.x + 1.0, field.y, inset_width, field.height);
+                draw_text_row(surface, text_area, &combo_box.text, field_style);
+            }
         }
     }
 
@@ -1540,7 +1555,16 @@ mod tests {
                 &Theme::default(),
             );
 
-            assert_eq!(cell_char(&buf, 0, 0), 'a', "text paints over the frame");
+            assert_eq!(
+                cell_char(&buf, 0, 0),
+                '┌',
+                "the frame's left corner survives"
+            );
+            assert_eq!(
+                cell_char(&buf, 1, 0),
+                'a',
+                "text paints inset from the frame"
+            );
             assert_eq!(cell_char(&buf, 0, 1), ' ');
         }
     }

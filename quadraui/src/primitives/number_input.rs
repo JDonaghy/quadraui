@@ -653,6 +653,7 @@ const SUB_DECREMENT: u64 = 2;
 pub(crate) mod cell_paint {
     use super::{NumberInput, NumberInputLayout};
     use crate::cell_surface::{draw_text_row, solid_style, stroke_square_frame, CellSurface};
+    use crate::event::Rect;
     use crate::theme::Theme;
 
     /// Paint `number_input` at its resolved `layout` onto `surface`.
@@ -686,15 +687,79 @@ pub(crate) mod cell_paint {
         surface.fill(layout.text_area, text_style);
         stroke_square_frame(surface, layout.bounds, border_style);
 
+        // Everything from here on paints strictly inside the frame just
+        // drawn around `layout.bounds`. The previous approach also
+        // called `stroke_square_frame` on `layout.increment`/`.decrement`
+        // — a second, independently-rounded box nested inside the first.
+        // At an even control height the two frames' rows happen to land
+        // on top of each other harmlessly, but at an odd one (the exact
+        // 3-row slot `Form` allots a `NumberInput` field) the stepper
+        // rects' `half_height` split is fractional, so the nested boxes
+        // straddle row boundaries the outer frame doesn't share and the
+        // taller of the two overflows past the control's own bottom
+        // edge — hence working from the outer frame's own interior rows
+        // directly instead.
+        let x0 = layout.bounds.x.round() as u16;
+        let y0 = layout.bounds.y.round() as u16;
+        let w = layout.bounds.width.round() as u16;
+        let h = layout.bounds.height.round() as u16;
+        let right_border_x = x0 + w.saturating_sub(1);
+        let stepper_x = (layout.text_area.x + layout.text_area.width).round() as u16;
+
+        // Rows strictly between the top and bottom border rows
+        // `stroke_square_frame` just drew.
+        let interior_y0 = y0.saturating_add(1);
+        let interior_y1 = (y0 + h).saturating_sub(2);
+        let has_interior = h > 2 && interior_y0 <= interior_y1;
+
         let text = number_input.display_text();
         if !text.is_empty() {
-            draw_text_row(surface, layout.text_area, &text, text_style);
+            // One column in from the frame's own left border, so the
+            // value never overwrites it; on the first interior row when
+            // there is one, since a 1- or 2-row control has no interior
+            // row to put it on and falls back to the frame's own top row
+            // (matching the degenerate box `stroke_square_frame` draws
+            // there).
+            let text_y = if has_interior { interior_y0 } else { y0 };
+            let text_x0 = x0.saturating_add(1);
+            let text_x1 = stepper_x.min(right_border_x);
+            if text_x0 < text_x1 {
+                let text_rect = Rect::new(
+                    text_x0 as f32,
+                    text_y as f32,
+                    (text_x1 - text_x0) as f32,
+                    1.0,
+                );
+                draw_text_row(surface, text_rect, &text, text_style);
+            }
         }
 
-        stroke_square_frame(surface, layout.increment, border_style);
-        stroke_square_frame(surface, layout.decrement, border_style);
-        draw_text_row(surface, layout.increment, "+", glyph_style);
-        draw_text_row(surface, layout.decrement, "-", glyph_style);
+        if has_interior && stepper_x < right_border_x {
+            if interior_y0 == interior_y1 {
+                // A single interior row can't stack the two buttons the
+                // way the pixel painter does, so it shows them side by
+                // side instead.
+                let mut x = stepper_x;
+                if x < right_border_x {
+                    surface.put_char(x, interior_y0, '+', glyph_style);
+                    x += 1;
+                }
+                if x < right_border_x {
+                    surface.put_char(x, interior_y0, '-', glyph_style);
+                }
+            } else {
+                // Two or more interior rows: a divider column fits, with
+                // `+` on the first interior row and `-` on the last.
+                for y in interior_y0..=interior_y1 {
+                    surface.put_char(stepper_x, y, '│', border_style);
+                }
+                let glyph_x = stepper_x.saturating_add(1);
+                if glyph_x < right_border_x {
+                    surface.put_char(glyph_x, interior_y0, '+', glyph_style);
+                    surface.put_char(glyph_x, interior_y1, '-', glyph_style);
+                }
+            }
+        }
     }
 }
 
@@ -1199,16 +1264,18 @@ mod tests {
             let mut buf = Buffer::empty(rect);
             draw_number_input(&mut buf, &number_input, &layout, &Theme::default());
 
-            // The value renders inside the text area, painted on top of
-            // the border (matching `native_surface_paint`'s fill ->
-            // stroke -> text layering, where the text run is drawn last).
-            let text_x = layout.text_area.x as u16;
-            let text_y = layout.text_area.y as u16;
+            // The value renders inside the control's own frame, one
+            // column in from its left border and on the single interior
+            // row a 3-row control has — never on top of the border
+            // itself (the frame's four corners stay intact, checked
+            // below).
+            let text_x = origin_x + 1;
+            let text_y = origin_y + 1;
             assert_eq!(cell_char(&buf, text_x, text_y), '3');
 
-            // The border itself is still visible on an edge the text
-            // never reaches (the bottom-left corner, one row below the
-            // text).
+            // The border itself is still visible on every corner the
+            // text never reaches.
+            assert_eq!(cell_char(&buf, origin_x, origin_y), '┌');
             let border_y = origin_y + layout.bounds.height.round() as u16 - 1;
             assert_eq!(cell_char(&buf, origin_x, border_y), '└');
 
@@ -1246,14 +1313,13 @@ mod tests {
             let mut buf = Buffer::empty(RRect::new(0, 0, 10, 4));
             draw_number_input(&mut buf, &n, &layout, &Theme::default());
 
-            assert_eq!(
-                cell_char(&buf, layout.increment.x as u16, layout.increment.y as u16),
-                '+'
-            );
-            assert_eq!(
-                cell_char(&buf, layout.decrement.x as u16, layout.decrement.y as u16),
-                '-'
-            );
+            // One column past the text/stepper divider, on the first and
+            // last of the control's two interior rows (rows 1 and 2 of a
+            // 4-row control).
+            let stepper_x = (layout.text_area.x + layout.text_area.width).round() as u16;
+            assert_eq!(cell_char(&buf, stepper_x + 1, 1), '+');
+            assert_eq!(cell_char(&buf, stepper_x + 1, 2), '-');
+            assert_eq!(cell_char(&buf, stepper_x, 1), '│');
         }
 
         #[test]
@@ -1264,8 +1330,8 @@ mod tests {
             let mut buf = Buffer::empty(RRect::new(0, 0, 10, 3));
             draw_number_input(&mut buf, &n, &layout, &Theme::default());
 
-            let x = layout.text_area.x as u16;
-            let y = layout.text_area.y as u16;
+            let x = layout.text_area.x as u16 + 1;
+            let y = layout.bounds.y as u16 + 1;
             assert_eq!(cell_char(&buf, x, y), '4');
             assert_eq!(cell_char(&buf, x + 1, y), '2');
         }
