@@ -410,3 +410,123 @@ test("the Back button leaves the ER diagram for the main view", () => {
   assert.equal(db.erDiagramOpen, false);
   h.assertText("SELECT");
 });
+
+// --- terminal tab: mocked psql session (tab-bar coverage is below) --------
+
+test("the terminal tab echoes a mocked \\dt response", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTerminal"]();
+  h.refresh();
+  for (const ch of "\\dt") h.press(ch);
+  h.press("Enter");
+  h.assertText("List of relations", "users", "orders", "products", "(3 rows)");
+  assert.equal(db.terminalInput, "");
+});
+
+test("Backspace edits the terminal's own input line before Enter submits it", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTerminal"]();
+  h.refresh();
+  for (const ch of "help!") h.press(ch);
+  h.press("Backspace");
+  assert.equal(db.terminalInput, "help");
+  h.press("Enter");
+  h.assertText("You are using psql");
+});
+
+test("the Back button leaves the terminal for the main view", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTerminal"]();
+  h.refresh();
+  h.find({ id: "db:pane-back" }).click();
+  assert.equal(db.terminalOpen, false);
+  h.assertText("SELECT");
+});
+
+// --- multi-statement query tab: a real SplitTree of MultiSectionView panes --
+
+test("Query > Multi-Statement Results shows all three independent result sets", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openMultiQuery"]();
+  h.refresh();
+  h.assertText(
+    "Result Set 1",
+    "Ada Lovelace",
+    "Result Set 2",
+    "101",
+    "Result Set 3",
+    "SKU-100",
+    "SELECT id, name, email FROM users LIMIT 3;",
+  );
+});
+
+test("the Back button leaves the multi-statement tab for the main view", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openMultiQuery"]();
+  h.refresh();
+  h.find({ id: "db:pane-back" }).click();
+  assert.equal(db.multiQueryOpen, false);
+  h.assertText("SELECT");
+});
+
+// --- reorderable tabs for opened tables (real TabBar/TabBarEvent) ---------
+
+test("opening a second table adds a real tab; the first table's tab is still there", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTable"]("orders", true);
+  h.refresh();
+  h.assertText("users×", "orders×"); // × is the close glyph (x)
+  assert.deepEqual(db.openTabs, ["users", "orders"]);
+  assert.equal(db.activeTabIdx, 1);
+});
+
+test("clicking an inactive tab activates it and switches the body", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTable"]("orders", true);
+  h.refresh();
+  h.clickText("users×");
+  assert.equal(db.selectedTable, "users");
+  assert.equal(db.activeTabIdx, 0);
+});
+
+test("a real drag on the tab bar reorders the tabs", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTable"]("orders", true);
+  h.refresh();
+  const headerY = h.screenLines().findIndex((line) => line.includes("users×") && line.includes("orders×"));
+  assert.notEqual(headerY, -1, `no tab bar row painted:\n${h.screen()}`);
+  const line = h.screenLines()[headerY];
+  const usersX = line.indexOf("users×");
+  const ordersX = line.indexOf("orders×");
+  h.dispatch({ MouseDown: { button: "Left", position: { x: usersX, y: headerY }, modifiers: {} } });
+  h.dispatch({
+    MouseMoved: { position: { x: ordersX + 3, y: headerY }, buttons: { left: true, right: false, middle: false } },
+  });
+  h.dispatch({ MouseUp: { button: "Left", position: { x: ordersX + 3, y: headerY } } });
+  assert.deepEqual(db.openTabs, ["orders", "users"], `expected a real reorder, got ${JSON.stringify(db.openTabs)}`);
+});
+
+test("closing the active tab lands on its left neighbour, and closing the last tab clears the view", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTable"]("orders", true);
+  db["_openTable"]("products", true);
+  h.refresh();
+  assert.deepEqual(db.openTabs, ["users", "orders", "products"]);
+  assert.equal(db.activeTabIdx, 2);
+  db["_closeTab"](2);
+  assert.deepEqual(db.openTabs, ["users", "orders"]);
+  assert.equal(db.selectedTable, "orders", "closing the active last tab must land on its left neighbour");
+  db["_closeTab"](1);
+  db["_closeTab"](0);
+  assert.deepEqual(db.openTabs, []);
+  assert.equal(db.selectedTable, null, "closing the last tab must clear the view");
+});

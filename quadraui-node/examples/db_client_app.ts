@@ -296,6 +296,103 @@ function mockPerfRuns(tables: string[]): PerfRun[] {
   return tables.map((table, i) => ({ id: i + 1, table, ms: baseMs[table] ?? 10 + i * 4 }));
 }
 
+// --- terminal tab: canned psql-style responses, ported 1:1 from
+// `db_client_app.rs`'s own `fake_terminal_response` (same rules, same
+// canned text, checked in the same order -- itself a direct port of the
+// Electron reference's `mock/terminal.ts::fakeResponseFor`). --------------
+
+function fakeTerminalResponse(command: string): string[] {
+  const trimmed = command.trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed === "") return [];
+  if (lower === "help") {
+    return [
+      "You are using psql, the command-line interface to PostgreSQL.",
+      "Type:  \\copyright for distribution terms",
+      "       \\h for help with SQL commands",
+      "       \\q to quit",
+    ];
+  }
+  if (lower === "\\dt") {
+    return [
+      "          List of relations",
+      " Schema |   Name   | Type  |  Owner",
+      "--------+----------+-------+----------",
+      " public | users    | table | postgres",
+      " public | orders   | table | postgres",
+      " public | products | table | postgres",
+      "(3 rows)",
+    ];
+  }
+  if (lower === "\\q" || lower === "exit") {
+    return ["(this mock session stays open -- close the panel instead)"];
+  }
+  if (lower.startsWith("select")) {
+    return [
+      " id |     name      |      email        ",
+      "----+---------------+--------------------",
+      "  1 | Ada Lovelace  | ada@example.com",
+      "  2 | Grace Hopper  | grace@example.com",
+      "(2 rows)",
+    ];
+  }
+  if (lower.startsWith("insert") || lower.startsWith("update") || lower.startsWith("delete")) {
+    return [lower.startsWith("insert") ? "INSERT 0 1" : lower.startsWith("update") ? "UPDATE 1" : "DELETE 1"];
+  }
+  const firstWord = trimmed.split(/\s+/)[0] ?? "";
+  const startsAlphaOrBackslash = /^[a-zA-Z\\]/.test(trimmed);
+  if (!trimmed.endsWith(";") && startsAlphaOrBackslash) {
+    return [`psql: error: ${firstWord}: command not found`];
+  }
+  return [`ERROR:  syntax error at or near "${firstWord}"`];
+}
+
+const TERMINAL_MAX_LINES = 200;
+
+// --- multi-statement query tab: three independent result sets, matching
+// `db_client_app.rs`'s own `MULTI_QUERY_SQL`/`MULTI_QUERY_RESULT_SETS`
+// exactly (itself a direct port of the Electron reference's
+// `mock/multi-query.ts`). --------------------------------------------------
+
+interface MultiQueryResultSet {
+  label: string;
+  columns: string[];
+  rows: string[][];
+}
+
+const MULTI_QUERY_SQL =
+  "SELECT id, name, email FROM users LIMIT 3;\n" +
+  "SELECT id, user_id, total_cents FROM orders LIMIT 2;\n" +
+  "SELECT sku, name, price_cents FROM products;";
+
+const MULTI_QUERY_RESULT_SETS: MultiQueryResultSet[] = [
+  {
+    label: "Result Set 1 — users",
+    columns: ["id", "name", "email"],
+    rows: [
+      ["1", "Ada Lovelace", "ada@example.com"],
+      ["2", "Grace Hopper", "grace@example.com"],
+      ["3", "Alan Turing", "alan@example.com"],
+    ],
+  },
+  {
+    label: "Result Set 2 — orders",
+    columns: ["id", "user_id", "total_cents"],
+    rows: [
+      ["101", "1", "4299"],
+      ["102", "2", "1500"],
+    ],
+  },
+  {
+    label: "Result Set 3 — products",
+    columns: ["sku", "name", "price_cents"],
+    rows: [
+      ["SKU-100", "Keyboard", "7999"],
+      ["SKU-200", "Mouse", "2999"],
+    ],
+  },
+];
+
 // --- ER diagram: table boxes + FK edges, derived from the active
 // connection's own `columnsFor` -- no hardcoded per-connection layout.
 // A column named `<x>_id` (other than `id` itself) is treated as a FK to
@@ -600,6 +697,15 @@ class DbClientApp {
   erPanY = 10;
   erZoom = 1;
 
+  openTabs: string[] = [];
+  activeTabIdx = 0;
+
+  terminalOpen = false;
+  terminalLines: { text: string; isCommand: boolean }[] = [];
+  terminalInput = "";
+
+  multiQueryOpen = false;
+
   message = "";
   app: InstanceType<typeof App>;
 
@@ -661,6 +767,16 @@ class DbClientApp {
       this.queryRows = [];
       return;
     }
+    // A table opened via the tree/context-menu/palette reuses its existing
+    // tab if one's already open, same as every editor's "reveal if open,
+    // else open a new tab" convention.
+    const existing = this.openTabs.indexOf(table);
+    if (existing === -1) {
+      this.openTabs.push(table);
+      this.activeTabIdx = this.openTabs.length - 1;
+    } else {
+      this.activeTabIdx = existing;
+    }
     this.queryColumns = columnsFor(table).map(([name]) => ({ title: name, width: { Flex: 1.0 } }));
     this.queryRows = rowsFor(table).map((cells) => ({ cells: cells.map(plain) }));
     this.columnOverrides = this.queryColumns.map(() => null);
@@ -673,6 +789,58 @@ class DbClientApp {
       if (i !== -1) this.treeCursor = [i];
     }
     this.message = `opened ${table}`;
+  }
+
+  // --- tab bar: one closable, reorderable tab per opened table (real
+  // `TabBar`/`TabBarEvent`, hand-built via `rawLeaf` -- wire-typed, no
+  // `nodes.ts` constructor). -----------------------------------------------
+
+  private _activateTab(index: number): void {
+    const table = this.openTabs[index];
+    if (table !== undefined) this._openTable(table, false);
+  }
+
+  private _closeTab(index: number): void {
+    if (index < 0 || index >= this.openTabs.length) return;
+    const wasActive = this.openTabs[this.activeTabIdx];
+    this.openTabs.splice(index, 1);
+    if (this.openTabs.length === 0) {
+      this.activeTabIdx = 0;
+      this._openTable(null, false);
+      return;
+    }
+    const stillOpenIdx = this.openTabs.indexOf(wasActive);
+    if (stillOpenIdx !== -1) {
+      this.activeTabIdx = stillOpenIdx;
+    } else {
+      // The active tab was the one just closed -- land on its left
+      // neighbour, or the new last tab if it was the first.
+      this.activeTabIdx = Math.min(index, this.openTabs.length - 1);
+      this._openTable(this.openTabs[this.activeTabIdx], false);
+    }
+  }
+
+  private _reorderTab(fromIndex: number, toIndex: number): void {
+    if (fromIndex < 0 || fromIndex >= this.openTabs.length) return;
+    const activeTable = this.openTabs[this.activeTabIdx];
+    const [moved] = this.openTabs.splice(fromIndex, 1);
+    this.openTabs.splice(Math.max(0, Math.min(this.openTabs.length, toIndex)), 0, moved);
+    this.activeTabIdx = this.openTabs.indexOf(activeTable);
+  }
+
+  private _tabBarLeaf(): Renderable {
+    return rawLeaf(
+      "tab_bar",
+      "db:tabs",
+      {
+        tabs: this.openTabs.map((table, i) => ({
+          label: table,
+          is_active: i === this.activeTabIdx,
+          is_closable: true,
+        })),
+      },
+      true,
+    );
   }
 
   private _runQuery(): void {
@@ -736,6 +904,8 @@ class DbClientApp {
     actions.push({ label: "Compare schema...", run: () => this._openSchemaDiff() });
     actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Open ER diagram", run: () => this._openErDiagram() });
+    actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
+    actions.push({ label: "Open multi-statement results", run: () => this._openMultiQuery() });
     return actions;
   }
 
@@ -786,6 +956,8 @@ class DbClientApp {
     this.schemaDiffOpen = false;
     this.performanceOpen = false;
     this.erDiagramOpen = false;
+    this.terminalOpen = false;
+    this.multiQueryOpen = false;
   }
 
   private _openSchemaDiff(): void {
@@ -808,6 +980,105 @@ class DbClientApp {
     this.erPanX = 10;
     this.erPanY = 10;
     this.erZoom = 1;
+  }
+
+  // --- terminal tab: mocked psql session, a `terminal` `rawLeaf` (no
+  // real PTY -- the app fills `cells` directly for each canned response,
+  // same idea as `db_client_app.rs`'s own terminal tab). -------------------
+
+  private _openTerminal(): void {
+    this._closeAllPanes();
+    this.terminalOpen = true;
+  }
+
+  private _terminalSubmit(): void {
+    const command = this.terminalInput;
+    this.terminalInput = "";
+    this.terminalLines.push({ text: command, isCommand: true });
+    for (const line of fakeTerminalResponse(command)) {
+      this.terminalLines.push({ text: line, isCommand: false });
+    }
+    if (this.terminalLines.length > TERMINAL_MAX_LINES) {
+      this.terminalLines.splice(0, this.terminalLines.length - TERMINAL_MAX_LINES);
+    }
+  }
+
+  // `TerminalCell.text` is one grapheme cluster -- a single display
+  // column, not a whole line (confirmed in `js/wire.d.ts`'s own doc) --
+  // so every line is split into one cell per character.
+  private _terminalRow(line: string, isCommand: boolean): { text: string; fg: Color; bg: Color }[] {
+    const fg = isCommand ? FG : FG_MUTED;
+    const bg: Color = { r: 10, g: 10, b: 10, a: 255 };
+    return Array.from(line).map((ch) => ({ text: ch, fg, bg }));
+  }
+
+  private _terminalLeaf(): Renderable {
+    const rows = [
+      ...this.terminalLines.map((l) => this._terminalRow(l.isCommand ? `=# ${l.text}` : l.text, l.isCommand)),
+      this._terminalRow(`=# ${this.terminalInput}`, true),
+    ];
+    return rawLeaf("terminal", "db:terminal", { cells: rows });
+  }
+
+  // --- multi-statement query tab: a real `SplitTree` of independently
+  // resizable panes, each pane a `MultiSectionView` (one collapsible
+  // section) over the result set's rows -- `SplitTree`'s own leaves embed
+  // a full child wire node the same way `Split`'s `first`/`second` do
+  // (`js/app/nodes.ts`'s own `Split` constructor), so each leaf's child is
+  // a real `MultiSectionView` `rawLeaf`, not a placeholder. No `DataTable`
+  // `SectionBody` variant exists (confirmed on both the Rust and Node
+  // wire) -- `db_client_app.rs` works around this with a host-painted
+  // overlay only Rust's lower-level `draw_dyn`/`layout_primitive` escape
+  // hatch supports; this port's section body is `List` instead, a real,
+  // natively-supported body variant with genuine scrollable row content.
+
+  private _openMultiQuery(): void {
+    this._closeAllPanes();
+    this.multiQueryOpen = true;
+  }
+
+  private _multiQueryPane(set: MultiQueryResultSet, idx: number): Renderable {
+    const items = set.rows.map((row) => ({ text: plain(row.join("  |  ")) }));
+    return rawLeaf("multi_section_view", `db:multiquery:msv:${idx}`, {
+      axis: "Vertical",
+      scroll_mode: "WholePanel",
+      allow_collapse: true,
+      allow_resize: false,
+      sections: [
+        {
+          id: `set-${idx}`,
+          header: { title: plain(`${set.label} (${set.rows.length} rows)`), show_chevron: true },
+          body: { List: { id: `db:multiquery:list:${idx}`, items, selected_idx: 0 } },
+          size: "EqualShare",
+        },
+      ],
+    });
+  }
+
+  private _multiQueryLeaf(): Renderable {
+    const panes = MULTI_QUERY_RESULT_SETS.map((set, i) => this._multiQueryPane(set, i));
+    const splitTree: Node = {
+      kind: "split_tree",
+      id: "db:multiquery:tree",
+      callbacks: {},
+      children: Object.fromEntries(panes.map((p, i) => [`leaf${i}`, p])),
+      build: (nodeId: string, children: Record<string, unknown>) => {
+        function node(i: number): unknown {
+          if (i === panes.length - 1) return { leaf: children[`leaf${i}`] };
+          return { split: { orientation: "vertical", ratio: 1 / (panes.length - i), first: { leaf: children[`leaf${i}`] }, second: node(i + 1) } };
+        }
+        return { id: nodeId, split_tree: { id: nodeId, root: node(0) } };
+      },
+    };
+    const sqlLines = MULTI_QUERY_SQL.split("\n").map((line, i) => ({
+      left_segments: [{ text: ` ${line}`, fg: FG_MUTED, bg: { r: 25, g: 25, b: 25, a: 255 }, bold: false, action_id: null }],
+      right_segments: [],
+      id: `db:multiquery:sql:${i}`,
+    }));
+    return Column([
+      ...sqlLines.map((bar) => StatusBar(bar.left_segments, bar.right_segments, { id: bar.id, size: "content" })),
+      splitTree,
+    ]);
   }
 
   private _schemaDiffLeaf(): Renderable {
@@ -882,6 +1153,9 @@ class DbClientApp {
       case "menu:file:quit":
         this.app.stopLive();
         break;
+      case "menu:file:close-tab":
+        this._closeTab(this.activeTabIdx);
+        break;
       case "menu:query:run":
         this._runQuery();
         break;
@@ -896,6 +1170,12 @@ class DbClientApp {
         break;
       case "menu:query:er-diagram":
         this._openErDiagram();
+        break;
+      case "menu:query:terminal":
+        this._openTerminal();
+        break;
+      case "menu:query:multi-query":
+        this._openMultiQuery();
         break;
       default:
         // No tab/connection-dialog/doc system in this tier yet -- honest
@@ -942,6 +1222,8 @@ class DbClientApp {
           MenuItem("Compare Schema...", { id: "menu:query:schema-diff" }),
           MenuItem("Performance", { id: "menu:query:performance" }),
           MenuItem("ER Diagram", { id: "menu:query:er-diagram" }),
+          MenuItem("Terminal", { id: "menu:query:terminal" }),
+          MenuItem("Multi-Statement Results", { id: "menu:query:multi-query" }),
         ],
         { id: "menu:query" },
       ),
@@ -1172,13 +1454,29 @@ class DbClientApp {
         firstMin: 3.0,
         secondMin: 1.0,
       });
+    } else if (this.terminalOpen) {
+      body = Split(Column([this._backBand("terminal"), this._terminalLeaf()]), this._statusLeaf(), {
+        id: "db:terminal-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
+    } else if (this.multiQueryOpen) {
+      body = Split(Column([this._backBand("multi-statement results"), this._multiQueryLeaf()]), this._statusLeaf(), {
+        id: "db:multiquery-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
     } else {
       const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
         id: "db:body-split",
         orientation: "vertical",
         ratio: 0.4,
       });
-      const main = Split(this._sidebarLeaf(), Column([this._toolbarLeaf(), editorAndResults]), {
+      const main = Split(this._sidebarLeaf(), Column([this._toolbarLeaf(), this._tabBarLeaf(), editorAndResults]), {
         id: "db:main-split",
         ratio: 0.25,
       });
@@ -1239,6 +1537,33 @@ class DbClientApp {
       return;
     }
 
+    if ("TabBar" in obj) {
+      const [, tabEvent] = (obj as { TabBar: [string, Record<string, unknown>] }).TabBar;
+      if ("TabActivated" in tabEvent) this._activateTab((tabEvent.TabActivated as { index: number }).index);
+      else if ("TabClosed" in tabEvent) this._closeTab((tabEvent.TabClosed as { index: number }).index);
+      else if ("TabReordered" in tabEvent) {
+        const { from_index, to_index } = tabEvent.TabReordered as { from_index: number; to_index: number };
+        this._reorderTab(from_index, to_index);
+      }
+      return;
+    }
+
+    if (this.terminalOpen && "KeyPressed" in obj) {
+      const key = (obj as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
+      if (typeof key.Char === "string") {
+        this.terminalInput += key.Char;
+        return;
+      }
+      if (key.Named === "Backspace") {
+        this.terminalInput = this.terminalInput.slice(0, -1);
+        return;
+      }
+      if (key.Named === "Enter") {
+        this._terminalSubmit();
+        return;
+      }
+    }
+
     if ("ContextMenuItemActivated" in (event as Record<string, unknown>)) {
       const id = (event as { ContextMenuItemActivated: string }).ContextMenuItemActivated;
       if (id.startsWith("db:ctx:open:")) this._openTable(id.slice("db:ctx:open:".length), true);
@@ -1273,7 +1598,16 @@ class DbClientApp {
 
     const name = keyName(event);
     if (name === null) return;
-    if (this.settingsOpen || this.paletteOpen || this.schemaDiffOpen || this.performanceOpen || this.erDiagramOpen) return;
+    if (
+      this.settingsOpen ||
+      this.paletteOpen ||
+      this.schemaDiffOpen ||
+      this.performanceOpen ||
+      this.erDiagramOpen ||
+      this.terminalOpen ||
+      this.multiQueryOpen
+    )
+      return;
     this.message = "";
     if (name === "Down") this._moveCursor(1);
     else if (name === "Up") this._moveCursor(-1);
