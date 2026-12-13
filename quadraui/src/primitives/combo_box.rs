@@ -542,8 +542,7 @@ impl ComboBox {
     /// click and then picking a nearby row with the next is exactly the
     /// shape of input that can fold this way, so a row's own commit must
     /// answer both `Down` and `DoubleClick` or that fold silently
-    /// swallows the pick (see #3375's cross-feature CI: a `quadraui-node`
-    /// regression test drives the box through this exact pair of clicks).
+    /// swallows the pick.
     fn handle_dropdown_event(&self, event: &RoutedEvent) -> Handled<ComboBoxEvent> {
         match event {
             RoutedEvent::Pointer {
@@ -1840,10 +1839,7 @@ mod interactive_tests {
     /// of which widget that previous press landed on. Opening the box
     /// with one click and picking a nearby row with the next is exactly
     /// that shape, so a row's own commit must answer both `Down` and
-    /// `DoubleClick` or a fold like that silently swallows the pick
-    /// (#3375's cross-feature CI: a `quadraui-node` regression test hit
-    /// this for real once the field's own cell-paint fix moved its text
-    /// one column closer to the dropdown's first row).
+    /// `DoubleClick` or a fold like that silently swallows the pick.
     #[test]
     fn a_double_click_on_a_dropdown_row_also_commits_that_option() {
         let c = combo(true);
