@@ -6,6 +6,9 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const { harness } = require("@quadraui/node/testing");
 const { DbClientApp } = require("../examples/db_client_app.ts");
@@ -583,4 +586,126 @@ test("activating a card in the connections grid switches the active connection, 
   assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
   h.find({ id: "db:sidebar:view:tree" }).click();
   h.assertText("sessions"); // staging_mysql's own table, proves the switch was real
+});
+
+// --- export wizard: format select + checkboxes (ready tier) -> the real
+// OS-native folder dialog (PathPicker/FolderPicker has no embeddable wire
+// descriptor at all, permanently blocked as quadraui#3422 -- the native
+// dialog is the sanctioned replacement) -> progress (a `rawLeaf`) -> a
+// real completion toast --------------------------------------------------
+
+function tmpDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "quadraui-node-export-wizard-"));
+}
+
+test("the export wizard guards on having no open table, via a real toast", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.selectedTable = null; // the constructor opens "users" by default -- clear it
+  h.refresh();
+  h.clickText("Query");
+  h.clickText("Export Results...");
+  assert.equal(db.exportWizardOpen, false);
+  h.assertText("Run a query with results first");
+});
+
+test("Export Results... walks Format -> Destination -> Progress -> a real completion toast", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("Query");
+  h.clickText("Export Results...");
+  assert.ok(db.exportWizardOpen);
+  assert.equal(db.exportStep, "Format");
+  h.assertText('Export 3 rows from "users"'); // the real queryRows.length for "users"
+
+  const FORM = "db:export:form";
+  h.dispatch({ Form: [FORM, { DropdownChanged: { id: "db:export:format", selected_idx: 1 } }] }); // JSON
+  h.dispatch({ Form: [FORM, { ToggleChanged: { id: "db:export:headers", value: false } }] });
+  assert.equal(db.exportFormatIdx, 1);
+  assert.equal(db.exportIncludeHeaders, false);
+
+  h.find({ id: "db:export:next" }).click();
+  assert.equal(db.exportStep, "Destination");
+  h.assertText("users.json"); // the format change carried through to the destination preview
+
+  // `.find(...).click()` resolves a button by its own label text via
+  // `clickText`, nth=0 -- "Export" also appears in this pane's own title
+  // ("Export results") and summary line ("Export 3 rows..."), so the
+  // bracket-wrapped button glyphs disambiguate the real button.
+  h.clickText("[ Export ]");
+  assert.equal(db.exportStep, "Progress");
+  assert.equal(db.exportProgressPct, 100);
+  h.assertText("Exporting... 100%");
+
+  h.find({ id: "db:export:finish" }).click();
+  assert.equal(db.exportWizardOpen, false);
+  h.assertText("Exported 3 rows to users.json");
+});
+
+test("the Back button on the Destination step returns to Format without losing the format choice", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("Query");
+  h.clickText("Export Results...");
+  h.dispatch({
+    Form: ["db:export:form", { DropdownChanged: { id: "db:export:format", selected_idx: 2 } }], // SQL
+  });
+  h.find({ id: "db:export:next" }).click();
+  assert.equal(db.exportStep, "Destination");
+  h.find({ id: "db:export:back" }).click();
+  assert.equal(db.exportStep, "Format");
+  assert.equal(db.exportFormatIdx, 2, "the format choice must survive a Back");
+});
+
+test("Cancel on the Format step closes the wizard without exporting anything", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("Query");
+  h.clickText("Export Results...");
+  h.find({ id: "db:export:cancel" }).click();
+  assert.equal(db.exportWizardOpen, false);
+  assert.equal(db.message, "export cancelled");
+});
+
+// The deferred, handler-safe `actions().showFolderDialog` call can't be
+// driven through a normal UI-event dispatch (it opens a real nested
+// dialog loop) -- `h.qui.queueDialogEvents([...])` is this repo's own
+// real headless mechanism for it (`tests/platform.test.ts`'s
+// `actions().showFolderDialog resolves ... via its callback` tests), not
+// a stand-in: it's the same `TuiDriver::queue_dialog_events` scripting
+// hook the dialog's own nested loop reads from on every backend.
+
+test("Browse opens the real OS-native folder dialog; a selected path updates the destination", () => {
+  const db = app();
+  const h = harness(db.app);
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, "exports"));
+  db.exportDestination = dir; // the dialog opens rooted at `this.exportDestination`
+  h.clickText("Query");
+  h.clickText("Export Results...");
+  h.find({ id: "db:export:next" }).click();
+
+  h.qui.queueDialogEvents([
+    { KeyPressed: { key: { Char: "e" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } },
+    { KeyPressed: { key: { Char: "x" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } },
+    { KeyPressed: { key: { Char: "p" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } },
+    { KeyPressed: { key: { Named: "Enter" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } },
+  ]);
+  h.find({ id: "db:export:browse" }).click();
+
+  assert.equal(db.exportDestination, path.join(dir, "exports"));
+});
+
+test("Escape-cancelling the folder dialog leaves the destination unchanged", () => {
+  const db = app();
+  const h = harness(db.app);
+  const before = db.exportDestination;
+  h.clickText("Query");
+  h.clickText("Export Results...");
+  h.find({ id: "db:export:next" }).click();
+
+  h.qui.queueDialogEvents([{ KeyPressed: { key: { Named: "Escape" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } }]);
+  h.find({ id: "db:export:browse" }).click();
+
+  assert.equal(db.exportDestination, before);
 });

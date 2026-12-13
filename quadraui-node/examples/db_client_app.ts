@@ -11,8 +11,9 @@
 // Left out of this port (permanently blocked -- see the plan): the AI
 // assistant panel (Chat -- no constructible wire descriptor, filed as
 // quadraui#3421) and the export wizard's embedded destination picker (no
-// embeddable PathPicker descriptor, filed as quadraui#3422). The export
-// wizard itself isn't built at all this phase.
+// embeddable PathPicker descriptor, filed as quadraui#3422) -- the real
+// OS-native folder dialog is the wizard's sanctioned replacement for that
+// step, not a lesser stand-in (see Phase 3 step 3 below).
 //
 // Phase 3 step 2 batch (a) adds the top menu bar (`MenuBar`/`Menu`/
 // `MenuItem`/`MenuSeparator` -- real `nodes.ts` constructors) plus a
@@ -51,7 +52,19 @@
 // leaf above), a card per connection with a "List"/"Grid" toggle above the
 // sidebar tree, same shape as the Rust port's `SidebarViewMode`.
 //
-// Four real, worth-naming divergences from the Rust port, all because of
+// Phase 3 step 3 adds the export wizard: format select + two checkboxes
+// (`Form`/`DropdownField`/`ToggleField`, ready tier) -> destination, via
+// the real OS-native folder dialog (`app.actions.showFolderDialog`, the
+// deferred, handler-safe twin of `QuiApp::showFolderDialog` -- calling the
+// latter straight from a dispatch handler raises `ReentrantCallError`) --
+// -> progress (`rawLeaf("progress", ...)`) -> a real completion toast via
+// `_pushToast`. Reachable from the `&Query` menu and the palette
+// ("Export results...", matching `db_client_app.rs`'s own
+// `EXPORT_PALETTE_LABEL`), guarded the same way Rust's own
+// `try_open_export_wizard` is ("Run a query with results first", via a
+// real toast, ported verbatim).
+//
+// Five real, worth-naming divergences from the Rust port, all because of
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
 // workarounds -- the sanctioned shape for each):
 //
@@ -88,6 +101,13 @@
 //     gestures, a real, worth-naming Node-binding gap in event delivery
 //     to script widgets (distinct from quadraui#3403, which is about the
 //     missing pan/zoom transform *helper*, not event delivery).
+//  5. This App layer has no tick/animation-frame hook at all (same root
+//     cause already named above for Toast's non-auto-dismiss) -- the
+//     export wizard's Progress step jumps straight to 100% on "Export"
+//     instead of animating over several frames the way
+//     `db_client_app.rs`'s own tick-driven `export_progress_pct` does.
+//     The `Progress` leaf itself is real; only the animation is
+//     simplified.
 //
 // Run headless (default), `--tui`, or `--native`:
 //
@@ -722,6 +742,14 @@ class DbClientApp {
 
   multiQueryOpen = false;
 
+  exportWizardOpen = false;
+  exportStep: "Format" | "Destination" | "Progress" = "Format";
+  exportFormatIdx = 0;
+  exportIncludeHeaders = true;
+  exportOverwrite = false;
+  exportDestination = "~/Downloads";
+  exportProgressPct = 0;
+
   message = "";
   app: InstanceType<typeof App>;
 
@@ -940,6 +968,7 @@ class DbClientApp {
     actions.push({ label: "Open ER diagram", run: () => this._openErDiagram() });
     actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
     actions.push({ label: "Open multi-statement results", run: () => this._openMultiQuery() });
+    actions.push({ label: "Export results...", run: () => this._openExportWizard() });
     return actions;
   }
 
@@ -992,6 +1021,7 @@ class DbClientApp {
     this.erDiagramOpen = false;
     this.terminalOpen = false;
     this.multiQueryOpen = false;
+    this.exportWizardOpen = false;
   }
 
   private _openSchemaDiff(): void {
@@ -1115,6 +1145,185 @@ class DbClientApp {
     ]);
   }
 
+  // --- export wizard: format select + checkboxes (ready-tier `Form`/
+  // `DropdownField`/`ToggleField`, no raw wire assembly needed) ->
+  // destination (the real OS-native folder dialog, since embedded
+  // `PathPicker`/`FolderPicker` has no wire descriptor at all -- filed as
+  // quadraui#3422, permanently blocked -- the native dialog is the
+  // sanctioned replacement, not a lesser stand-in) -> progress (a
+  // `rawLeaf("progress", ...)`, same hand-built-leaf treatment as every
+  // other wire-typed-no-constructor primitive this port has built) ->
+  // toast on completion, reusing `_pushToast`. Matches
+  // `db_client_app.rs`'s own `ExportStep`/`try_open_export_wizard` shape;
+  // guard wording ("Run a query with results first") is ported verbatim. -
+
+  private _exportExtension(): string {
+    return this.exportFormatIdx === 0 ? "csv" : this.exportFormatIdx === 1 ? "json" : "sql";
+  }
+
+  private _exportFormatLabel(idx: number): string {
+    return idx === 0 ? "CSV" : idx === 1 ? "JSON" : "SQL";
+  }
+
+  private _exportFilename(): string {
+    return `${this.selectedTable ?? "results"}.${this._exportExtension()}`;
+  }
+
+  private _exportDestinationPreview(): string {
+    return `${this.exportDestination.replace(/\/+$/, "")}/${this._exportFilename()}`;
+  }
+
+  private _openExportWizard(): void {
+    if (this.selectedTable === null) {
+      this._pushToast("Run a query with results first", "Info");
+      return;
+    }
+    this._closeAllPanes();
+    this.exportWizardOpen = true;
+    this.exportStep = "Format";
+    this.exportFormatIdx = 0;
+    this.exportIncludeHeaders = true;
+    this.exportOverwrite = false;
+    this.exportProgressPct = 0;
+  }
+
+  private _cancelExportWizard(): void {
+    this.exportWizardOpen = false;
+    this.message = "export cancelled";
+  }
+
+  // `QuiApp::showFolderDialog` raises `ReentrantCallError` if called
+  // straight from a dispatch handler -- `app.actions.showFolderDialog`
+  // is the deferred, handler-safe twin, same reentrancy rule
+  // `_pushToast`'s own `showOverlay` call already follows.
+  private _browseExportDestination(): void {
+    this.app.actions.showFolderDialog("Choose export destination", this.exportDestination, (result: unknown) => {
+      if (typeof result === "string") this.exportDestination = result;
+    });
+  }
+
+  private _startExportRun(): void {
+    this.exportStep = "Progress";
+    // No tick/animation-frame hook exists on this App layer (same gap
+    // already documented for Toast's non-auto-dismiss above) -- the bar
+    // jumps straight to 100% instead of animating over several frames
+    // the way `db_client_app.rs`'s own tick-driven `export_progress_pct`
+    // does. The `Progress` leaf itself is real; only the animation is
+    // simplified.
+    this.exportProgressPct = 100;
+  }
+
+  private _finishExportWizard(): void {
+    const filename = this._exportFilename();
+    const rowCount = this.queryRows.length;
+    this.exportWizardOpen = false;
+    this.message = `exported ${rowCount} rows to ${filename}`;
+    this._pushToast(`Exported ${rowCount} rows to ${filename}`, "Success");
+  }
+
+  private _exportWizardLeaf(): Renderable {
+    const plural = this.queryRows.length === 1 ? "" : "s";
+    const table = this.selectedTable ?? "results";
+    let body: Renderable[];
+    let buttons: Renderable;
+    if (this.exportStep === "Format") {
+      const form = Form(
+        [
+          DropdownField(
+            "Format",
+            ["CSV", "JSON", "SQL"].map(plain),
+            this.exportFormatIdx,
+            {
+              id: "db:export:format",
+              onChange: (idx: number) => {
+                this.exportFormatIdx = idx;
+              },
+            },
+          ),
+          ToggleField("Include column headers", this.exportIncludeHeaders, {
+            id: "db:export:headers",
+            onChange: (value: boolean) => {
+              this.exportIncludeHeaders = value;
+            },
+          }),
+          ToggleField("Overwrite if exists", this.exportOverwrite, {
+            id: "db:export:overwrite",
+            onChange: (value: boolean) => {
+              this.exportOverwrite = value;
+            },
+          }),
+        ],
+        { id: "db:export:form", hasFocus: true },
+      );
+      body = [StatusBar([statusSegment(` Export ${this.queryRows.length} row${plural} from "${table}". `)], [], {
+        id: "db:export:format-summary",
+        size: "content",
+      }), form];
+      buttons = Row(
+        [
+          Button("Cancel", { id: "db:export:cancel", onClick: () => this._cancelExportWizard() }),
+          Button("Next", { id: "db:export:next", onClick: () => (this.exportStep = "Destination") }),
+        ],
+        { size: "content" },
+      );
+    } else if (this.exportStep === "Destination") {
+      body = [
+        StatusBar(
+          [statusSegment(` Export ${this.queryRows.length} row${plural} from "${table}". `)],
+          [],
+          { id: "db:export:dest-summary-1", size: "content" },
+        ),
+        StatusBar(
+          [statusSegment(` Destination: ${this._exportDestinationPreview()} `)],
+          [],
+          { id: "db:export:dest-summary-2", size: "content" },
+        ),
+        Row([Button("Browse...", { id: "db:export:browse", onClick: () => this._browseExportDestination() })], {
+          size: "content",
+        }),
+      ];
+      buttons = Row(
+        [
+          Button("Back", { id: "db:export:back", onClick: () => (this.exportStep = "Format") }),
+          Button("Export", { id: "db:export:start", onClick: () => this._startExportRun() }),
+        ],
+        { size: "content" },
+      );
+    } else {
+      body = [
+        StatusBar([statusSegment(` Format: ${this._exportFormatLabel(this.exportFormatIdx)} `)], [], {
+          id: "db:export:progress-summary-1",
+          size: "content",
+        }),
+        StatusBar([statusSegment(` Destination: ${this._exportDestinationPreview()} `)], [], {
+          id: "db:export:progress-summary-2",
+          size: "content",
+        }),
+        rawLeaf("progress", "db:export:progress", {
+          value: this.exportProgressPct / 100,
+          label: `Exporting... ${this.exportProgressPct}%`,
+        }),
+      ];
+      buttons = Row(
+        [
+          Button(this.exportProgressPct >= 100 ? "Done" : "Exporting...", {
+            id: "db:export:finish",
+            onClick: () => this._finishExportWizard(),
+          }),
+        ],
+        { size: "content" },
+      );
+    }
+    return Column([
+      StatusBar([statusSegment(" Export results ", { accent: true })], [], {
+        id: "db:export:title",
+        size: "content",
+      }),
+      ...body,
+      buttons,
+    ]);
+  }
+
   private _schemaDiffLeaf(): Renderable {
     const table = this.selectedTable ?? this._connection.tables[0];
     const { left, right, hunks } = buildSchemaDiff(table);
@@ -1211,6 +1420,9 @@ class DbClientApp {
       case "menu:query:multi-query":
         this._openMultiQuery();
         break;
+      case "menu:query:export":
+        this._openExportWizard();
+        break;
       default:
         // No tab/connection-dialog/doc system in this tier yet -- honest
         // placeholder rather than a fake action.
@@ -1258,6 +1470,8 @@ class DbClientApp {
           MenuItem("ER Diagram", { id: "menu:query:er-diagram" }),
           MenuItem("Terminal", { id: "menu:query:terminal" }),
           MenuItem("Multi-Statement Results", { id: "menu:query:multi-query" }),
+          MenuSeparator(),
+          MenuItem("Export Results...", { id: "menu:query:export" }),
         ],
         { id: "menu:query" },
       ),
@@ -1552,6 +1766,14 @@ class DbClientApp {
         firstMin: 3.0,
         secondMin: 1.0,
       });
+    } else if (this.exportWizardOpen) {
+      body = Split(this._exportWizardLeaf(), this._statusLeaf(), {
+        id: "db:export-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
     } else {
       const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
         id: "db:body-split",
@@ -1687,7 +1909,8 @@ class DbClientApp {
       this.performanceOpen ||
       this.erDiagramOpen ||
       this.terminalOpen ||
-      this.multiQueryOpen
+      this.multiQueryOpen ||
+      this.exportWizardOpen
     )
       return;
     this.message = "";
