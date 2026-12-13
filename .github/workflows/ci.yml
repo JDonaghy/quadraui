@@ -251,24 +251,110 @@ jobs:
         run: cargo publish --dry-run -p quadraui-text --locked
       - name: cargo package --list (tarball contents + size, quadraui-edit)
         run: cargo package --list -p quadraui-edit --locked
+      # #3392: quadraui-edit/-vim/-syntax/-editor (and quadraui itself,
+      # below) path-depend on one or more of this same group of 5 crates
+      # being introduced together, none of which have EVER been published
+      # yet. `cargo publish --dry-run` always resolves path deps against
+      # the real crates.io index regardless of what else this same CI run
+      # just (not-really-)published -- so every one of these steps would
+      # hard-fail with "no matching package named `<sibling>` found" until
+      # this group's actual first release, with no flag to skip just that
+      # resolution step. Tolerates ONLY that exact message for ONE of this
+      # step's own group siblings (`quadraui-text` here) -- the message
+      # cargo emits SPECIFICALLY for "this package name has never existed
+      # in the index at all", never for "this name exists but the pinned
+      # version isn't out yet" (that failure is phrased differently and
+      # still fails this step for real). Once quadraui-text is actually
+      # published, this exact message can never occur again, so the
+      # tolerance self-expires with no follow-up cleanup needed. Mirrors
+      # `release.yml`'s own `cargo publish` re-run tolerance shape
+      # (`scripts/test_release_yml_publish_tolerance.py`) for a different,
+      # but similarly narrow and self-expiring, known cargo failure text.
       - name: cargo publish --dry-run (quadraui-edit)
-        run: cargo publish --dry-run -p quadraui-edit --locked
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-edit --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+              echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
       - name: cargo package --list (tarball contents + size, quadraui-vim)
         run: cargo package --list -p quadraui-vim --locked
       - name: cargo publish --dry-run (quadraui-vim)
-        run: cargo publish --dry-run -p quadraui-vim --locked
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-vim --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+              echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
       - name: cargo package --list (tarball contents + size, quadraui-syntax)
         run: cargo package --list -p quadraui-syntax --locked
       - name: cargo publish --dry-run (quadraui-syntax)
-        run: cargo publish --dry-run -p quadraui-syntax --locked
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-syntax --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+              echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
       - name: cargo package --list (tarball contents + size, quadraui-editor)
         run: cargo package --list -p quadraui-editor --locked
+      # quadraui-editor path-depends on quadraui-text + quadraui-edit +
+      # quadraui-vim (+ quadraui-syntax if `syntax` resolves active) --
+      # cargo's own internal resolution order picks whichever of these is
+      # missing first, so this step tolerates any one of the 4, same
+      # single-sibling-at-a-time rationale as above.
       - name: cargo publish --dry-run (quadraui-editor)
-        run: cargo publish --dry-run -p quadraui-editor --locked
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui-editor --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-edit|quadraui-vim|quadraui-syntax)` found'; then
+              echo "::notice::a sibling editor-layer crate has never been published to crates.io yet (#3392) -- expected until this group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
       - name: cargo package --list (tarball contents + size)
         run: cargo package --list -p quadraui --locked
+      # quadraui path-depends on quadraui-editor + quadraui-text directly --
+      # same tolerance, same rationale as the editor-layer steps above.
       - name: cargo publish --dry-run
-        run: cargo publish --dry-run -p quadraui --locked
+        run: |
+          set +e
+          output=$(cargo publish --dry-run -p quadraui --locked 2>&1)
+          status=$?
+          echo "${output}"
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-editor)` found'; then
+              echo "::notice::a sibling editor-layer crate has never been published to crates.io yet (#3392) -- expected until this group's first real release, not a regression. Tolerating."
+            else
+              exit "${status}"
+            fi
+          fi
 
   semver-checks:
     # #1368: `cargo-semver-checks` diffs `quadraui`'s public API against the
