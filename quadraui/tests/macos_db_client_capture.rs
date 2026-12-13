@@ -5,7 +5,15 @@
 //! `cargo test --features macos,tui,tui-images --test macos_db_client_capture -- --ignored --nocapture`
 //! (`tui-images` pulls in the `image` crate this file's own PNG writer
 //! needs — `macos`/`tui` alone compile the driver but not `write_mac_png`).
-#![cfg(target_os = "macos")]
+// `target_os = "macos"` alone isn't enough to gate this file out of a
+// build that doesn't enable `macos`/`tui-images` (e.g. CI's
+// `cargo check -p quadraui --features gtk --all-targets` macOS-runner
+// leg, or a plain `--features tui` build on a Mac): both are true on
+// this target regardless of which crate features are on, and this file
+// needs `quadraui::macos::{testing, headless}` (the `macos` feature)
+// and the `image` crate (the `tui-images` feature, pulled in for
+// `write_mac_png`) to compile at all.
+#![cfg(all(target_os = "macos", feature = "macos", feature = "tui-images"))]
 
 #[allow(dead_code)]
 #[path = "../examples/common/mod.rs"]

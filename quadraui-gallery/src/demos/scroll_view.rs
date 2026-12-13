@@ -194,7 +194,21 @@ impl Default for ScrollViewDemo {
 
 impl Demo for ScrollViewDemo {
     fn name(&self) -> &'static str {
-        "Scroll View"
+        // Not "Scroll View": the gallery's headless capture harness
+        // resolves every `CaptureAction::ClickText`/`HoverText` by a
+        // first-match substring scan over every painted run on screen —
+        // GTK's own leg (`GtkDriver::find_bounds`) scans in *paint*
+        // order, not screen position, and the sidebar (this demo's own
+        // row among them) paints before the main content pane. `"Scroll
+        // View"` contains "View" as a substring, so once this demo sits
+        // in the sidebar's "Chrome" group next to `MenuBarDemo`, its own
+        // row's text silently wins `MenuBarDemo::capture_action`'s
+        // `ClickText("View")` over that demo's real top-level "View"
+        // menu — the gallery navigates to this demo instead of opening
+        // Menu Bar's dropdown, and the next hover step then fails to
+        // find "Export" at all. See `menu_bar.rs`'s own `last_action`
+        // hint strings for the same hazard from the other direction.
+        "Scroll Region"
     }
 
     fn group(&self) -> &'static str {

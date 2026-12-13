@@ -1161,6 +1161,7 @@ mod tests {
     /// `Workspace::apply`/`reorder` (already exercised by
     /// `reorder_moves_a_tab_and_preserves_the_active_document`) carries
     /// it the rest of the way.
+    #[cfg(feature = "tui")]
     #[test]
     fn dragging_a_tab_past_another_reorders_the_strip() {
         let mut strip = Strip::new(ws(&["a", "b", "c"]), Rect::new(0.0, 0.0, 60.0, 3.0));
@@ -1190,6 +1191,7 @@ mod tests {
     /// activation only, no reorder. The release is still `Consumed` (the
     /// drag candidate `Down` armed was never promoted to `active`, so
     /// `handle_drag_release` claims it without emitting anything).
+    #[cfg(feature = "tui")]
     #[test]
     fn a_press_release_without_crossing_the_drag_threshold_does_not_reorder() {
         let mut strip = Strip::new(ws(&["a", "b", "c"]), Rect::new(0.0, 0.0, 60.0, 3.0));

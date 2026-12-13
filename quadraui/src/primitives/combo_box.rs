@@ -533,10 +533,23 @@ impl ComboBox {
     /// [`Interactive::handle`]'s answer to an event that landed on the
     /// open dropdown: a left press on a row commits that row, and
     /// anything else over the list is swallowed.
+    ///
+    /// A left *double*-click on a row commits it the same way: the
+    /// backend's own [`crate::dispatch::DoubleClickDetector`] folds a
+    /// `MouseDown` into a `DoubleClick` whenever it lands within its
+    /// position/time window of the previous left press, regardless of
+    /// which widget either press landed on — opening the box with one
+    /// click and then picking a nearby row with the next is exactly the
+    /// shape of input that can fold this way, so a row's own commit must
+    /// answer both `Down` and `DoubleClick` or that fold silently
+    /// swallows the pick (see #3375's cross-feature CI: a `quadraui-node`
+    /// regression test drives the box through this exact pair of clicks).
     fn handle_dropdown_event(&self, event: &RoutedEvent) -> Handled<ComboBoxEvent> {
         match event {
             RoutedEvent::Pointer {
-                kind: PointerKind::Down(crate::MouseButton::Left),
+                kind:
+                    PointerKind::Down(crate::MouseButton::Left)
+                    | PointerKind::DoubleClick(crate::MouseButton::Left),
                 sub: Some(SubTarget(index)),
                 ..
             } => match self.pick(*index as usize) {
@@ -1817,6 +1830,43 @@ mod interactive_tests {
             dispatch(&c, &on_row(None)).0,
             Handled::Consumed,
             "a press between rows is still swallowed"
+        );
+    }
+
+    /// A left double-click on a row commits it exactly like a single
+    /// press — the backend's own `DoubleClickDetector` folds a
+    /// `MouseDown` into a `DoubleClick` whenever it lands close enough
+    /// (in position and time) to the *previous* left press, regardless
+    /// of which widget that previous press landed on. Opening the box
+    /// with one click and picking a nearby row with the next is exactly
+    /// that shape, so a row's own commit must answer both `Down` and
+    /// `DoubleClick` or a fold like that silently swallows the pick
+    /// (#3375's cross-feature CI: a `quadraui-node` regression test hit
+    /// this for real once the field's own cell-paint fix moved its text
+    /// one column closer to the dropdown's first row).
+    #[test]
+    fn a_double_click_on_a_dropdown_row_also_commits_that_option() {
+        let c = combo(true);
+        let on_row = |sub: Option<SubTarget>| RoutedEvent::PopupEvent {
+            popup: DROPDOWN,
+            event: Box::new(RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(crate::MouseButton::Left),
+                sub,
+                local: Point::new(1.0, 2.0),
+                mods: Modifiers::default(),
+            }),
+        };
+        assert_eq!(
+            dispatch(&c, &on_row(Some(SubTarget(2)))).0,
+            Handled::Event(ComboBoxEvent::Committed {
+                id: c.id,
+                value: "Banana".into()
+            })
+        );
+        assert_eq!(
+            dispatch(&c, &on_row(None)).0,
+            Handled::Consumed,
+            "a double-click between rows is still swallowed"
         );
     }
 

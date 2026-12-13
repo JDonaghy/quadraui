@@ -48,7 +48,7 @@
 22: 0-99 CellStyle { fg: Reset, bg: Reset, modifiers: NONE };
 23: 0-11 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE }; 12-63 CellStyle { fg: Rgb(40, 40, 60), bg: Rgb(40, 40, 60), modifiers: NONE }; 64-99 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE };
 === typed_open
-|a──────────────────────────────────────────────────────────────────────────────────────────────────┐|
+|┌a─────────────────────────────────────────────────────────────────────────────────────────────────┐|
 |│ Apple                                                                                            │|
 |│ Apricot                                                                                          │|
 |│ Banana                                                                                           │|
@@ -72,7 +72,7 @@
 |                                                                                                    |
 |                                                                                                    |
 | fruit= | typing "a"                                             type / up / down / Enter / Esc / q |
-0: 0-0 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(48, 52, 64), modifiers: NONE }; 1-99 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE };
+0: 0-0 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE }; 1-1 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(48, 52, 64), modifiers: NONE }; 2-99 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE };
 1: 0-0 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE }; 1-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(36, 40, 52), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE };
 2: 0-0 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE }; 1-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(36, 40, 52), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE };
 3: 0-0 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE }; 1-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(36, 40, 52), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE };
@@ -97,7 +97,7 @@
 22: 0-99 CellStyle { fg: Reset, bg: Reset, modifiers: NONE };
 23: 0-20 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE }; 21-63 CellStyle { fg: Rgb(40, 40, 60), bg: Rgb(40, 40, 60), modifiers: NONE }; 64-99 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE };
 === highlight
-|a──────────────────────────────────────────────────────────────────────────────────────────────────┐|
+|┌a─────────────────────────────────────────────────────────────────────────────────────────────────┐|
 |│ Apple                                                                                            │|
 |│ Apricot                                                                                          │|
 |│ Banana                                                                                           │|
@@ -121,7 +121,7 @@
 |                                                                                                    |
 |                                                                                                    |
 | fruit= | highlight 0                                            type / up / down / Enter / Esc / q |
-0: 0-0 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(48, 52, 64), modifiers: NONE }; 1-99 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE };
+0: 0-0 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE }; 1-1 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(48, 52, 64), modifiers: NONE }; 2-99 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE };
 1: 0-0 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE }; 1-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(50, 60, 90), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE };
 2: 0-0 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE }; 1-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(36, 40, 52), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE };
 3: 0-0 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE }; 1-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(36, 40, 52), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(120, 140, 175), bg: Rgb(36, 40, 52), modifiers: NONE };
@@ -195,7 +195,7 @@
 22: 0-99 CellStyle { fg: Reset, bg: Reset, modifiers: NONE };
 23: 0-32 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE }; 33-63 CellStyle { fg: Rgb(40, 40, 60), bg: Rgb(40, 40, 60), modifiers: NONE }; 64-99 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE };
 === retyped
-|Applec─────────────────────────────────────────────────────────────────────────────────────────────┐|
+|┌Applec────────────────────────────────────────────────────────────────────────────────────────────┐|
 |                                                                                                    |
 |                                                                                                    |
 |                                                                                                    |
@@ -219,7 +219,7 @@
 |                                                                                                    |
 |                                                                                                    |
 | fruit=Apple | typing "Applec"                                   type / up / down / Enter / Esc / q |
-0: 0-5 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(48, 52, 64), modifiers: NONE }; 6-99 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE };
+0: 0-0 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE }; 1-6 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(48, 52, 64), modifiers: NONE }; 7-99 CellStyle { fg: Rgb(120, 160, 200), bg: Rgb(20, 22, 30), modifiers: NONE };
 1: 0-99 CellStyle { fg: Reset, bg: Reset, modifiers: NONE };
 2: 0-99 CellStyle { fg: Reset, bg: Reset, modifiers: NONE };
 3: 0-99 CellStyle { fg: Reset, bg: Reset, modifiers: NONE };

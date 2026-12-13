@@ -144,16 +144,23 @@ fn a_surface_widget_field_paints_its_value_border_and_stepper_glyphs() {
     let bottom = (FIELD.y + FIELD.height) as usize - 1;
     assert_eq!(rows[bottom][FIELD.x as usize], '└', "{}", driver.screen());
 
-    // The stepper glyphs sit on the first row of their own cells, on the
-    // right of the control.
+    // The stepper glyphs no longer sit at `layout.increment`/`.decrement`'s
+    // own top-left corners — those rects were the old nested-box
+    // painter's, replaced by a single divider column one cell right of
+    // the text area, with `+`/`-` one more cell right of that (see
+    // `cell_paint`'s own doc for why: a second, independently-rounded
+    // frame drawn inside the first strands glyphs across row boundaries
+    // the outer frame doesn't share at an odd control height). On this
+    // four-row field the divider spans both interior rows, `+` on the
+    // first and `-` on the last.
     let layout = NumberInput::new(WidgetId::new("settings:volume"), 0.0, 100.0).layout(FIELD);
-    for (rect, glyph) in [(layout.increment, '+'), (layout.decrement, '-')] {
-        assert_eq!(
-            rows[rect.y as usize][rect.x as usize],
-            glyph,
-            "{}",
-            driver.screen()
-        );
+    let stepper_x = (layout.text_area.x + layout.text_area.width) as usize;
+    let glyph_x = stepper_x + 1;
+    let interior_top = FIELD.y as usize + 1;
+    let interior_bottom = (FIELD.y + FIELD.height) as usize - 2;
+    for (y, glyph) in [(interior_top, '+'), (interior_bottom, '-')] {
+        assert_eq!(rows[y][stepper_x], '│', "{}", driver.screen());
+        assert_eq!(rows[y][glyph_x], glyph, "{}", driver.screen());
     }
 }
 
