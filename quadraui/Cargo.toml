@@ -178,6 +178,7 @@ rust-version = "1.92.0"
 exclude = [
     "tests/",
     "benches/",
+    "docs/AGENT_CAPABILITY_NOTES.md",
     "docs/ARCHITECTURE.md",
     "docs/BACKEND.md",
     "docs/IME_INPUT_PROPOSAL.md",
