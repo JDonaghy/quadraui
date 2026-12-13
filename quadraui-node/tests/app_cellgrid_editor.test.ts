@@ -161,6 +161,28 @@ test("Editor paints the highlight spans it is given", () => {
   h.assertText('"name": "quadraui",', '"count": 3');
 });
 
+test("Editor extraCursors/extraSelections thread through to the wire payload", () => {
+  const extraCursors = [{ line: 2, col: 1 }];
+  const extraSelections = [{ kind: "Char", start_line: 1, start_col: 2, end_line: 1, end_col: 8 }];
+  const app = new App(40, 8, {
+    view: () => Column([Editor(JSON_BODY, { id: "body", extraCursors, extraSelections })]),
+  });
+  const h = harness(app);
+  const editor = h.find({ role: "editor" });
+  assert.deepEqual(editor.get("extra_cursors"), [{ view_line: 2, col: 1 }]);
+  assert.deepEqual(editor.get("extra_selections"), extraSelections);
+});
+
+test("Editor extraCursors scrolled above scrollTop are omitted, like the primary cursor", () => {
+  const extraCursors = [{ line: 0, col: 0 }];
+  const app = new App(40, 8, {
+    view: () => Column([Editor(JSON_BODY, { id: "body", scrollTop: 1, extraCursors })]),
+  });
+  const h = harness(app);
+  const editor = h.find({ role: "editor" });
+  assert.deepEqual(editor.get("extra_cursors"), []);
+});
+
 test("Editor scrollTop starts the viewport at that line", () => {
   const app = new App(40, 8, {
     view: () => Column([Editor(JSON_BODY, { id: "body", scrollTop: 2 })]),

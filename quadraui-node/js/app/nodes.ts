@@ -1262,6 +1262,15 @@ export interface EditorOptions extends LayoutOptions {
   cursor?: EditorPos | null;
   cursorShape?: CursorShape;
   selection?: EditorSelection | null;
+  /**
+   * Secondary cursor positions for multi-cursor editing (e.g. Alt-D),
+   * in the same buffer coordinates as {@link EditorOptions.cursor}. Each
+   * position scrolled above `scrollTop` is omitted, the same way the
+   * primary `cursor` is.
+   */
+  extraCursors?: EditorPos[];
+  /** Extra selections for Ctrl+D word-multi-cursor, in buffer coordinates. */
+  extraSelections?: EditorSelection[];
   /** Paint a line-number gutter; defaults to `true`. */
   lineNumbers?: boolean;
   /** Highlight the cursor's line. */
@@ -1305,6 +1314,8 @@ export function Editor(text: string, options: EditorOptions = {}): Node {
     cursor,
     cursorShape = "Bar",
     selection,
+    extraCursors,
+    extraSelections,
     lineNumbers = true,
     cursorline = false,
     tabstop = 4,
@@ -1348,6 +1359,12 @@ export function Editor(text: string, options: EditorOptions = {}): Node {
     if (cursor != null && cursor.line >= scrollTop) {
       payload.cursor = { pos: { view_line: cursor.line - scrollTop, col: cursor.col }, shape: cursorShape };
     }
+    if (extraCursors !== undefined) {
+      payload.extra_cursors = extraCursors
+        .filter((pos) => pos.line >= scrollTop)
+        .map((pos) => ({ view_line: pos.line - scrollTop, col: pos.col }));
+    }
+    if (extraSelections !== undefined) payload.extra_selections = extraSelections;
     return { id: nodeId, editor: payload };
   }
 
