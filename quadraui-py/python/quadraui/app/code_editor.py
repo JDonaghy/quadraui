@@ -38,7 +38,7 @@ needs a follow-up issue.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 from .nodes import Node
 
@@ -61,8 +61,8 @@ class Document:
         self._on_change: Optional[Callable[[str], None]] = None
         self._on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None
         self._on_mode_changed: Optional[Callable[[str], None]] = None
-        self._on_command: Optional[Callable[[str, list], None]] = None
-        self._on_host_command: Optional[Callable[[str, list], None]] = None
+        self._on_command: Optional[Callable[[str, List[str]], None]] = None
+        self._on_host_command: Optional[Callable[[str, List[str]], None]] = None
 
     def get_text(self) -> str:
         """The document's whole text."""
@@ -75,7 +75,8 @@ class Document:
     def get_selection(self) -> Dict[str, Any]:
         """The primary selection (a collapsed one is just a cursor):
         `{"anchor": {"line", "col"}, "head": {"line", "col"}}`."""
-        return self._handle.selection()
+        selection: Dict[str, Any] = self._handle.selection()
+        return selection
 
     def get_cursor_offset(self) -> int:
         """The primary cursor's character offset from the start of the document."""
@@ -130,8 +131,8 @@ def CodeEditor(
     on_change: Optional[Callable[[str], None]] = None,
     on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_mode_changed: Optional[Callable[[str], None]] = None,
-    on_command: Optional[Callable[[str, list], None]] = None,
-    on_host_command: Optional[Callable[[str, list], None]] = None,
+    on_command: Optional[Callable[[str, List[str]], None]] = None,
+    on_host_command: Optional[Callable[[str, List[str]], None]] = None,
 ) -> Node:
     """Renders `doc`'s current state as an `Editor` leaf -- "any app, few
     lines" for a real, vim/VS-Code-engine-backed buffer. `id` should be

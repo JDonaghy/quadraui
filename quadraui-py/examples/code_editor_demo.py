@@ -9,33 +9,42 @@ fired instead of saving (there's nothing to save here). Ctrl-Q quits.
 """
 
 import sys
+from typing import Any, List, Literal
 
-from quadraui.app import App, CodeEditor, Column, Document, Text
+from quadraui.app import App, CodeEditor, Column, Document, Node, Text
+
+Keymap = Literal["vim", "vscode"]
 
 doc = Document('fn main() {\n    println!("hi");\n}\n', "vim")
-state = {"keymap": "vim", "status": ""}
+keymap: Keymap = "vim"
+status = ""
 
 
-def on_mode_changed(mode):
-    state["status"] = f"-- {mode} --"
+def on_mode_changed(mode: str) -> None:
+    global status
+    status = f"-- {mode} --"
 
 
-def on_command(name, args):
-    state["status"] = f":{name} {' '.join(args)} ran"
+def on_command(name: str, args: List[str]) -> None:
+    global status
+    status = f":{name} {' '.join(args)} ran"
 
 
-def view():
+def view() -> Node:
     return Column(
-        CodeEditor(doc, id="ed", keymap=state["keymap"], on_mode_changed=on_mode_changed, on_command=on_command),
-        Text(f"{state['status']}   Alt-M: keymap={state['keymap']}   Ctrl-Q: quit", id="status"),
+        CodeEditor(doc, id="ed", keymap=keymap, on_mode_changed=on_mode_changed, on_command=on_command),
+        Text(f"{status}   Alt-M: keymap={keymap}   Ctrl-Q: quit", id="status"),
     )
 
 
-def on_event(event):
+def on_event(event: Any) -> bool:
+    global keymap
     press = event.get("KeyPressed") if isinstance(event, dict) else None
-    char = press["key"].get("Char", "").lower() if press else None
+    if press is None:
+        return app._focused_id == "ed" and doc.handle_key(event)
+    char = press["key"].get("Char", "").lower()
     if char == "m" and press["modifiers"].get("alt"):
-        state["keymap"] = "vscode" if state["keymap"] == "vim" else "vim"
+        keymap = "vscode" if keymap == "vim" else "vim"
         return True
     if char == "q" and press["modifiers"].get("ctrl"):
         app.quit()
