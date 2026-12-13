@@ -403,6 +403,18 @@ fn right_click_requests_the_rows_context_menu() {
     ));
 }
 
+/// Right-click on the header strip itself — distinct from a row's own
+/// context menu — asks for the header's context menu instead of a sort.
+#[test]
+fn right_click_on_the_header_requests_its_context_menu() {
+    let mut driver = driver();
+    driver.right_click(TABLE.x + 20.0, TABLE.y);
+    assert!(matches!(
+        applied(&driver).last(),
+        Some(DataTableEvent::HeaderContextMenuRequested { col: 1, .. })
+    ));
+}
+
 #[test]
 fn striped_descriptor_tints_every_other_row() {
     let mut driver = driver();

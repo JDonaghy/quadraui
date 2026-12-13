@@ -486,6 +486,13 @@ pub enum TreeTableEvent {
     /// table is already sorted ascending by `col`. The app re-orders each
     /// level's children and sets `table.sort`.
     SortChanged { col: usize, ascending: bool },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// see [`crate::DataTableEvent::HeaderContextMenuRequested`]. Distinct
+    /// from [`Self::ContextMenuRequested`] (a row's context menu).
+    HeaderContextMenuRequested {
+        col: usize,
+        position: crate::event::Point,
+    },
     /// Enter (or the assistive "activate" action) on the selected row.
     RowActivated { idx: usize, path: TreePath },
     /// User selected a row — arrow-key navigation or a plain single click.
@@ -595,6 +602,13 @@ pub enum TreeTableModelEvent {
     /// where, in the coordinates the table was laid out in.
     ContextMenuRequested {
         id: String,
+        position: crate::event::Point,
+    },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// `col` is the header cell under the pointer. Distinct from
+    /// [`Self::ContextMenuRequested`] (a row's context menu).
+    HeaderContextMenuRequested {
+        col: usize,
         position: crate::event::Point,
     },
     /// User dragged a column divider to resize — see

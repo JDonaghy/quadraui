@@ -234,6 +234,13 @@ pub enum TreeTableControllerEvent {
         id: NodeId,
         position: crate::event::Point,
     },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// see [`crate::TreeTableEvent::HeaderContextMenuRequested`]. Distinct
+    /// from [`Self::ContextMenuRequested`] (a row's context menu).
+    HeaderContextMenuRequested {
+        col: usize,
+        position: crate::event::Point,
+    },
     /// User dragged a column divider to resize — see
     /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
     ColumnResized {
@@ -758,6 +765,9 @@ impl TreeTableController {
                 Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, position },
                 None => TreeTableControllerEvent::Consumed,
             },
+            TreeTableEvent::HeaderContextMenuRequested { col, position } => {
+                TreeTableControllerEvent::HeaderContextMenuRequested { col, position }
+            }
             TreeTableEvent::RowClicked { .. } => TreeTableControllerEvent::Ignored,
             TreeTableEvent::KeyPressed { .. } => TreeTableControllerEvent::Ignored,
         }
@@ -1412,6 +1422,9 @@ impl Interactive for TreeTableModel {
             }
             TreeTableControllerEvent::ContextMenuRequested { id, position } => {
                 Some(TreeTableModelEvent::ContextMenuRequested { id, position })
+            }
+            TreeTableControllerEvent::HeaderContextMenuRequested { col, position } => {
+                Some(TreeTableModelEvent::HeaderContextMenuRequested { col, position })
             }
             TreeTableControllerEvent::ColumnResized { col, overrides } => {
                 Some(TreeTableModelEvent::ColumnResized { col, overrides })
@@ -2116,6 +2129,27 @@ mod tests {
         }
 
         #[test]
+        fn right_click_on_the_header_reports_the_column_and_position() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+            let right_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Right,
+                position: Point::new(2.0, 0.0),
+                modifiers: Modifiers::default(),
+            };
+            let ev = c.handle(&right_click, &mut backend, rect, columns());
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::HeaderContextMenuRequested {
+                    col: 0,
+                    position: Point::new(2.0, 0.0),
+                }
+            );
+        }
+
+        #[test]
         fn ctrl_click_in_multi_mode_grows_the_selection_set() {
             let mut c = controller(vec![
                 leaf("a", "alpha"),
@@ -2656,6 +2690,27 @@ mod tests {
                 run(&m, &mut state, right_click),
                 Handled::Event(TreeTableModelEvent::ContextMenuRequested {
                     id: "b".into(),
+                    position,
+                })
+            );
+        }
+
+        #[test]
+        fn right_click_on_the_header_reports_the_column_and_position() {
+            let m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
+            let mut state = TreeTableModelState::default();
+            // Row 0 is the header strip.
+            let position = Point::new(2.0, 0.0);
+            let right_click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Right),
+                sub: None,
+                local: position,
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, right_click),
+                Handled::Event(TreeTableModelEvent::HeaderContextMenuRequested {
+                    col: 0,
                     position,
                 })
             );
