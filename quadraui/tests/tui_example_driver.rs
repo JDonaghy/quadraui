@@ -105,6 +105,8 @@ mod context_menu_style_demo;
 mod controls;
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
+#[path = "../examples/common/db_client_app.rs"]
+mod db_client_app;
 #[path = "../examples/common/demo.rs"]
 mod demo;
 #[path = "../examples/common/dialog_table_demo.rs"]
@@ -263,6 +265,7 @@ use command_line_selection_demo::CommandLineSelectionDemo;
 use context_menu_style_demo::ContextMenuStyleDemo;
 use controls::ControlsApp;
 use data_table_app::DataTableApp;
+use db_client_app::DbClientApp;
 use demo::AppState;
 use dialog_table_demo::DialogTableDemo;
 use diff_view_demo::DiffViewApp;
@@ -14080,4 +14083,996 @@ fn editor_widget_switches_keymap_and_keeps_editing() {
     assert!(driver.screen_contains("[vim]"), "{}", driver.screen());
     driver.ctrl_char('q');
     assert!(driver.exited(), "Ctrl-Q quits");
+}
+
+// ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
+//
+// One end-to-end pass over the shape the showcase exists to prove: the
+// chrome (sidebar connection picker + tree, tab strip, SQL editor, results
+// table, toolbar, status bar) all paint cleanly on the initial screen —
+// including the sidebar header's `ComboBox` field and, with the dialog
+// open, the `NumberInput` stepper — the New Connection dialog's
+// `RadioGroup`/`NumberInput` fields paint and the radio group can be
+// changed by a real click (not just by mutating `new_conn_type_idx`
+// directly), every field "Connect" collects actually lands in the
+// connection it adds (not just the name), and the Ctrl+K `Palette` overlay
+// lists at least one real action. Coordinates are never hardcoded — every
+// click target comes from `TuiDriver::find`, per this file's own
+// convention.
+#[test]
+fn db_client_app_shell_dialog_and_palette_round_trip() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    // ── Initial screen: sidebar, tabs, editor, results, toolbar, status ──
+    let initial = driver.screen();
+    assert!(
+        initial.contains("Local Postgres"),
+        "sidebar should show the first connection:\n{initial}"
+    );
+    assert!(
+        initial.contains("users"),
+        "sidebar should show the active table (and the activated tab):\n{initial}"
+    );
+    assert!(
+        initial.contains("New Query"),
+        "tab strip should show the initial query tab:\n{initial}"
+    );
+    assert!(
+        initial.contains("SELECT"),
+        "SQL editor should show the seeded query for the active table:\n{initial}"
+    );
+    assert!(
+        initial.contains("Ada Lovelace"),
+        "results table should show mock row data for the active table:\n{initial}"
+    );
+    assert!(
+        initial.contains("Run") && initial.contains("Format") && initial.contains("Save"),
+        "toolbar should show its action buttons:\n{initial}"
+    );
+    assert!(
+        initial.contains("Auto-run"),
+        "Auto-run should paint as the toolbar's own toggled action button:\n{initial}"
+    );
+    assert!(
+        initial.contains("rows") && initial.contains("Ln"),
+        "status bar should report row count and cursor position:\n{initial}"
+    );
+    assert!(
+        initial.contains("┌Local Postgres"),
+        "the sidebar header's active-connection ComboBox field must keep \
+         its own left border — the field's text paints inset from it, not \
+         straight over the opening corner:\n{initial}"
+    );
+    assert!(
+        initial.contains("New Conn ]"),
+        "the toolbar's New Connection button must show its own closing \
+         bracket at a 120-column width, not clip mid-label:\n{initial}"
+    );
+
+    // ── Ctrl+N: New Connection dialog — RadioGroup + NumberInput fields ──
+    let reaction = driver.ctrl_char('n');
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "Ctrl+N opening the dialog must redraw"
+    );
+    let dialog = driver.screen();
+    assert!(
+        dialog.contains("New Connection"),
+        "dialog title should show:\n{dialog}"
+    );
+    assert!(
+        dialog.contains("SQLite") && dialog.contains("Postgres") && dialog.contains("MySQL"),
+        "the connection-type RadioGroup's options should all paint:\n{dialog}"
+    );
+    assert!(
+        dialog.contains("5432"),
+        "the port NumberInput's default value should paint:\n{dialog}"
+    );
+    assert!(
+        dialog.contains("5432 +-"),
+        "the port NumberInput's stepper must paint as a clean value + \
+         `+`/`-` control, not fragmented box-drawing:\n{dialog}"
+    );
+    assert!(
+        dialog.contains("Use SSL"),
+        "the SSL toggle field should paint:\n{dialog}"
+    );
+    assert!(
+        dialog.contains("(\u{2022}) Postgres"),
+        "Postgres should start selected (new_conn_type_idx defaults to 1):\n{dialog}"
+    );
+    assert!(
+        !dialog.contains("└────│") && !dialog.contains("─────│ Host"),
+        "the dialog's backdrop must blank the sidebar/editor chrome behind \
+         it across its own row band, not let it bleed in beside the \
+         dialog's own border:\n{dialog}"
+    );
+
+    // A real click on the MySQL radio option must change the selection —
+    // proving the click round-trips through `FormEvent::RadioChanged` to
+    // `DbClientApp::apply_new_connection_form_event`, not just that the
+    // option painted.
+    let (x, y) = driver
+        .find("MySQL")
+        .unwrap_or_else(|| panic!("MySQL radio option should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    let after_click = driver.screen();
+    assert!(
+        after_click.contains("(\u{2022}) MySQL"),
+        "clicking the MySQL option should select it:\n{after_click}"
+    );
+    assert!(
+        !after_click.contains("(\u{2022}) Postgres"),
+        "selecting MySQL should deselect Postgres:\n{after_click}"
+    );
+
+    // Toggle SSL on, name the connection, and press Connect — every field
+    // the dialog collected (name, type, host, port, SSL) must show up in
+    // the connection "Connect" adds, not just the name.
+    let (x, y) = driver
+        .find("Use SSL")
+        .unwrap_or_else(|| panic!("SSL toggle should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    let (x, y) = driver.find("My database").unwrap_or_else(|| {
+        panic!(
+            "Name field placeholder should be painted:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    for c in "Analytics 2".chars() {
+        driver.type_char(c);
+    }
+    let (x, y) = driver
+        .find("Connect  ")
+        .unwrap_or_else(|| panic!("Connect button should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    let connected = driver.screen();
+    assert!(
+        connected.contains("Analytics 2 (MySQL localhost:5432, SSL)"),
+        "the new connection's label must carry the type, host, port and \
+         SSL flag the dialog collected, not just its name:\n{connected}"
+    );
+    assert!(
+        !connected.contains("New Connection"),
+        "Connect must close the dialog:\n{connected}"
+    );
+
+    // ── Ctrl+K: command palette lists real actions ──────────────────────
+    let reaction = driver.ctrl_char('k');
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "Ctrl+K opening the palette must redraw"
+    );
+    let palette = driver.screen();
+    assert!(
+        palette.contains("Go to anywhere"),
+        "palette header should show:\n{palette}"
+    );
+    assert!(
+        palette.contains("Run query"),
+        "palette should list at least the 'Run query' action:\n{palette}"
+    );
+}
+
+/// Ctrl+K's "Compare schema..." must target whatever table the active
+/// query tab is showing, never a hardcoded name — the real bug the
+/// Electron reference found and fixed for this same command (it used to
+/// always diff "users" regardless of context). The app starts on
+/// "orders" here (not the "users" the app opens by default) precisely
+/// so a hardcoded "users" would make this test fail.
+#[test]
+fn db_client_app_palette_compare_schema_targets_the_active_table() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    let (x, y) = driver
+        .find("orders")
+        .unwrap_or_else(|| panic!("sidebar should list 'orders':\n{}", driver.screen()));
+    driver.double_click(x, y);
+    assert!(
+        driver.screen_contains("SELECT * FROM orders"),
+        "double-clicking the sidebar row should open 'orders' as the \
+         active query tab:\n{}",
+        driver.screen()
+    );
+
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Compare schema...").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Compare schema action:\n{}",
+            driver.screen()
+        )
+    });
+    // Clicking the row both selects it and (click-to-focus) gives the
+    // palette keyboard focus, so the following Enter confirms it.
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Diff: orders"),
+        "confirming Compare schema... should open a tab named for the \
+         active query tab's own table ('orders'), not a hardcoded one:\n{screen}"
+    );
+    assert!(
+        screen.contains("Local Postgres"),
+        "the diff should label the mock connection that owns 'orders':\n{screen}"
+    );
+}
+
+/// Ctrl+K's "Open ER diagram" opens a tab rendering every mock table
+/// (`users`, `orders`, `order_items`, `products`) as boxes with FK
+/// lines between them, plus the "Reset view" affordance — exercising
+/// the `Canvas`-based ER diagram's TUI degrade end to end.
+#[test]
+fn db_client_app_palette_opens_er_diagram_tab_with_table_boxes() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open ER diagram").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open ER diagram action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("ER Diagram"),
+        "the tab strip should show the opened ER diagram tab:\n{screen}"
+    );
+    assert!(
+        screen.contains("users") && screen.contains("orders") && screen.contains("products"),
+        "the diagram should render every mock table's title:\n{screen}"
+    );
+    assert!(
+        screen.contains("Reset view"),
+        "the reset-view affordance should paint:\n{screen}"
+    );
+
+    // No toolbar for this tab kind (it has no SQL to run/format/save) —
+    // the Electron reference hides its own toolbar host for exactly
+    // this tab kind.
+    assert!(
+        !screen.contains("Auto-run"),
+        "the query toolbar should not paint while the ER diagram tab is active:\n{screen}"
+    );
+}
+
+/// End-to-end pass over the AI assistant panel + toast notifications:
+/// opening the panel via its activity-bar icon, sending a message that
+/// triggers one of the canned, keyword-matched replies, confirming the
+/// reply's markdown actually rendered (bullets as `•`, not raw `**`/`-`
+/// source text), clicking a suggested-query chip with a query tab
+/// active and confirming its *exact* SQL lands in the editor, and
+/// confirming the confirmation toast appears.
+#[test]
+fn db_client_app_ai_panel_chip_insert_and_toast() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    // ── Open the AI panel via its activity-bar icon ──────────────────────
+    let (x, y) = driver.find("A │").unwrap_or_else(|| {
+        panic!(
+            "AI panel's activity-bar icon should be painted:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    let opened = driver.screen();
+    assert!(
+        opened.contains("AI ASSISTANT"),
+        "the sidebar header should switch to the AI panel's title:\n{opened}"
+    );
+    assert!(
+        opened.contains("demo assistant"),
+        "the AI panel's greeting turn should paint:\n{opened}"
+    );
+    assert!(
+        !opened.contains("**"),
+        "the greeting's markdown must render (bold), not paint raw '**' source text:\n{opened}"
+    );
+    assert!(
+        !opened.contains("CONNECTIONS"),
+        "switching to the AI panel should replace the connection explorer, not show both:\n{opened}"
+    );
+
+    // ── Send a message that triggers the "slow query" canned reply ──────
+    let (hint_x, hint_y) = driver.find("Enter to send").unwrap_or_else(|| {
+        panic!(
+            "the AI panel's composer hint should be painted:\n{}",
+            driver.screen()
+        )
+    });
+    // One row below the hint is the composer's own input row (click
+    // left of its right-aligned Send segment to land inside the input
+    // zone, not on Send itself) — same "click to focus, then type"
+    // convention the New Connection dialog's own fields already need.
+    driver.click(hint_x, hint_y + 2.0);
+    for c in "tell me about a slow query".chars() {
+        driver.type_char(c);
+    }
+    assert!(
+        driver.screen_contains("tell me"),
+        "typed text should render in the AI panel's input box before submit:\n{}",
+        driver.screen()
+    );
+    let reaction = driver.press_named(NamedKey::Enter);
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "submitting the AI message should redraw"
+    );
+    assert!(
+        driver.screen_contains("You") && driver.screen_contains("tell me"),
+        "the submitted message should echo as a 'You' turn:\n{}",
+        driver.screen()
+    );
+
+    // Advance the simulated "thinking" delay to deliver the canned reply.
+    for _ in 0..7 {
+        driver.tick();
+    }
+
+    let replied = driver.screen();
+    assert!(
+        replied.contains("WHERE"),
+        "the 'slow query' canned reply should paint:\n{replied}"
+    );
+    assert!(
+        replied.contains("\u{2022}"),
+        "the reply's markdown bullet list must render as a real bullet glyph, \
+         not raw '- ' source text:\n{replied}"
+    );
+    assert!(
+        !replied.contains("**"),
+        "the reply's bold markdown must render, not paint raw '**' source text:\n{replied}"
+    );
+    assert!(
+        replied.contains("CREATE INDEX"),
+        "the first suggested-query chip's label should paint as a real button:\n{replied}"
+    );
+    assert!(
+        replied.contains("EXPLAIN ANALYZE"),
+        "the second suggested-query chip's label should paint as a real button:\n{replied}"
+    );
+
+    // ── Click the first chip with a query tab active: full SQL lands ────
+    // in the editor, and a toast confirms it.
+    assert!(
+        driver.screen_contains("SELECT * FROM users"),
+        "a query tab (seeded for 'users') should be active before the chip click:\n{}",
+        driver.screen()
+    );
+    let (cx, cy) = driver
+        .find("CREATE INDEX")
+        .unwrap_or_else(|| panic!("the chip button should be clickable:\n{}", driver.screen()));
+    driver.click(cx, cy);
+
+    let after_chip = driver.screen();
+    assert!(
+        after_chip.contains("CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders (user_id);"),
+        "the chip's own full, exact SQL (not a fragment parsed out of its \
+         label or popover body) must land in the editor:\n{after_chip}"
+    );
+    assert!(
+        after_chip.contains("Inserted into query tab"),
+        "a toast should confirm the SQL was inserted into the active query tab:\n{after_chip}"
+    );
+}
+
+/// Sidebar list/grid toggle: the two icon buttons above the Explorer
+/// panel's connections switch between the tree and a card-grid of the
+/// same two mock connections — matching the Electron reference's own
+/// `sidebar.ts` list/grid toggle. Clicking a grid card selects that
+/// connection, same as the tree row it mirrors.
+///
+/// The card's full "name — type · N tables · SSL state" text
+/// (`DbClientApp::connections_grid_items`) only asserts on the name
+/// prefix here: `IconGrid::paint_cells`'s own "TUI story" caps every
+/// tile at one label row with no wrap, so at this sidebar's real column
+/// width the longer connections truncate well before the type/stat
+/// half — a real, backend-specific primitive limit (see
+/// `connections_tile_size`'s own doc), not something this test papers
+/// over with a wider driver than the shipped chrome actually gets. The
+/// full card content is confirmed visually instead, on a GUI backend
+/// where the two-line wrap applies, by `macos_db_client_capture.rs`.
+#[test]
+fn db_client_app_sidebar_connections_grid_toggle() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    let initial = driver.screen();
+    assert!(
+        initial.contains("orders") && initial.contains("products"),
+        "the tree view should show the active connection's tables:\n{initial}"
+    );
+
+    let (x, y) = driver.find("Grid").unwrap_or_else(|| {
+        panic!(
+            "the Grid view-toggle button should paint:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+
+    let grid = driver.screen();
+    assert!(
+        !grid.contains("orders"),
+        "switching to grid view should stop painting the tree's own table \
+         rows:\n{grid}"
+    );
+    assert!(
+        grid.contains("Local Postgres") && grid.contains("Analytics"),
+        "both mock connections should show as cards:\n{grid}"
+    );
+
+    // Clicking a card selects that connection — same as clicking it in
+    // the tree — confirmed by the status bar's active-connection segment
+    // (which carries the connection's full, untruncated name, unlike the
+    // grid card itself).
+    assert!(
+        grid.contains(" Local Postgres "),
+        "Local Postgres should start as the active connection in the \
+         status bar:\n{grid}"
+    );
+    let (cx, cy) = driver.find("Analytics").unwrap_or_else(|| {
+        panic!(
+            "the Analytics card should be clickable:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(cx, cy);
+    let after_select = driver.screen();
+    assert!(
+        after_select.contains(" Analytics (read-only) "),
+        "clicking the Analytics card should make it the active \
+         connection in the status bar:\n{after_select}"
+    );
+
+    // Toggle back to the list view.
+    let (lx, ly) = driver.find("List").unwrap_or_else(|| {
+        panic!(
+            "the List view-toggle button should paint:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(lx, ly);
+    let back_to_tree = driver.screen();
+    assert!(
+        back_to_tree.contains("orders") && back_to_tree.contains("events"),
+        "switching back to list view should paint the tree's rows again:\n{back_to_tree}"
+    );
+}
+
+/// Ctrl+K's "New Query (multi-statement)" opens a tab showing a 2-3
+/// statement mock query in a read-only header strip over 2-3
+/// independently-resizable result-set tables — matching the Electron
+/// reference's own `MultiQueryView`.
+#[test]
+fn db_client_app_multiquery_tab_shows_three_resizable_result_sets() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    driver.ctrl_char('k');
+    let (x, y) = driver
+        .find("New Query (multi-statement)")
+        .unwrap_or_else(|| {
+            panic!(
+                "palette should list the multi-statement query action:\n{}",
+                driver.screen()
+            )
+        });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Multi-statement Query"),
+        "the tab strip should show the opened tab:\n{screen}"
+    );
+    assert!(
+        screen.contains("SELECT id, name, email FROM users LIMIT 3")
+            && screen.contains("SELECT sku, name, price_cents FROM products"),
+        "the SQL header strip should show the tab's own statements:\n{screen}"
+    );
+    assert!(
+        screen.contains("Result Set 1 — users")
+            && screen.contains("Result Set 2 — orders")
+            && screen.contains("Result Set 3 — products"),
+        "every pane's own header should paint:\n{screen}"
+    );
+    assert!(
+        screen.contains("Ada Lovelace"),
+        "the first pane's own mock rows should paint through a real \
+         DataTable:\n{screen}"
+    );
+    assert!(
+        screen.contains("Keyboard"),
+        "the third pane's own mock rows should paint:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Auto-run"),
+        "the query toolbar should not paint for this tab kind:\n{screen}"
+    );
+
+    // Drag the outer `SplitTree` divider down — just above the second
+    // pane's own header, within `MULTIQUERY_DIVIDER_TOLERANCE` — and
+    // confirm the panes actually resized: the second pane's header
+    // should have moved further down the screen.
+    let (div_x, pane2_y_before) = driver
+        .find("Result Set 2")
+        .expect("second pane header should paint");
+    let divider_y = pane2_y_before - 1.0;
+    driver.drag(div_x, divider_y, div_x, divider_y + 4.0);
+
+    let (_, pane2_y_after) = driver
+        .find("Result Set 2")
+        .expect("second pane header should still paint after the drag");
+    assert!(
+        pane2_y_after > pane2_y_before,
+        "dragging the outer divider down should grow the first pane and \
+         push the second pane's header further down the screen: \
+         before={pane2_y_before}, after={pane2_y_after}"
+    );
+}
+
+/// Ctrl+K's "Open Performance tab" opens a bar chart of mock
+/// query-timing history; "Run benchmark" simulates a new run (a brief
+/// `Spinner` state, driven by the same tick mechanism as the AI panel's
+/// reply delay) and appends a new bar — matching the Electron
+/// reference's own `PerformanceView`.
+#[test]
+fn db_client_app_performance_tab_run_benchmark_appends_a_bar() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open Performance tab").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open Performance tab action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Performance"),
+        "the tab strip should show the opened tab:\n{screen}"
+    );
+    assert!(
+        screen.contains("Run benchmark"),
+        "the run button should paint:\n{screen}"
+    );
+    assert!(
+        screen.contains("8 runs") && screen.contains("avg 57ms") && screen.contains("last 55ms"),
+        "the summary line should report the seeded run history \
+         (8 runs, Electron reference's own mock/performance.ts values):\n{screen}"
+    );
+    assert!(
+        !screen.contains("Auto-run"),
+        "the query toolbar should not paint for this tab kind:\n{screen}"
+    );
+
+    let (bx, by) = driver
+        .find("Run benchmark")
+        .expect("the run button should be clickable");
+    let reaction = driver.click(bx, by);
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "clicking Run benchmark must redraw"
+    );
+    let running = driver.screen();
+    assert!(
+        running.contains("Running..."),
+        "the button should swap to its running label while the \
+         simulated run is pending:\n{running}"
+    );
+
+    // Advance the simulated run delay to completion.
+    for _ in 0..7 {
+        driver.tick();
+    }
+
+    let done = driver.screen();
+    assert!(
+        done.contains("Run benchmark"),
+        "the button should restore its idle label once the run completes:\n{done}"
+    );
+    assert!(
+        done.contains("9 runs") && done.contains("avg 55ms") && done.contains("last 40ms"),
+        "completing the run should append a new, deterministically-mocked \
+         bar and update the summary:\n{done}"
+    );
+}
+
+/// Dragging a results-table column divider widens/narrows the dragged
+/// column and reciprocally resizes the table's last column, per
+/// `DataTable::drag_divider`'s own documented contract — every column
+/// between the two (here, `id` and `email`) keeps its own resolved
+/// width exactly, only shifting position as columns to their left
+/// change width.
+///
+/// Column widths aren't exposed by `DbClientApp` (and `driver.app()`
+/// on a `driver_with_shell` driver only reaches the opaque
+/// `ShellAdapter`, not the app's own inherent methods), so this reads
+/// widths purely from the rendered screen: consecutive header labels
+/// (`id`, `name`, `email`, `created_at`) share the same `cell_padding_x`
+/// inset into their own column, so the gap between any two consecutive
+/// labels' `find()` x-positions is exactly that left column's resolved
+/// width, with the inset canceling out. No coordinate is ever
+/// hardcoded — every position comes from `find()`.
+#[test]
+fn dragging_a_results_table_divider_resizes_only_that_column() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    let (_, header_y) = driver.find("name").expect("name header should paint");
+    let id_x_before = driver.find("id").expect("id header should paint").0;
+    let name_x_before = driver.find("name").expect("name header should paint").0;
+    let email_x_before = driver.find("email").expect("email header should paint").0;
+    let created_x_before = driver
+        .find("created_at")
+        .expect("created_at header should paint")
+        .0;
+    let id_w_before = name_x_before - id_x_before;
+    let name_w_before = email_x_before - name_x_before;
+    let email_w_before = created_x_before - email_x_before;
+
+    // The divider between `name` and `email` sits exactly at `email`'s
+    // own left edge — one cell before where its padded label text
+    // starts — comfortably inside `data_table.rs`'s own 3.0-cell
+    // `DIVIDER_GRAB_PX` hit-test tolerance.
+    let divider_x = email_x_before - 1.0;
+
+    // Widen by 3 cells — clear of the 4.0-cell resize floor for a
+    // 120-column layout, where each of the 4 equal-share columns starts
+    // out well above it.
+    driver.drag(divider_x, header_y, divider_x + 3.0, header_y);
+
+    let id_x_after = driver.find("id").expect("id header should paint").0;
+    let name_x_after = driver.find("name").expect("name header should paint").0;
+    let email_x_after = driver.find("email").expect("email header should paint").0;
+    let created_x_after = driver
+        .find("created_at")
+        .expect("created_at header should still paint")
+        .0;
+    let id_w_after = name_x_after - id_x_after;
+    let name_w_after = email_x_after - name_x_after;
+    let email_w_after = created_x_after - email_x_after;
+
+    assert!(
+        name_w_after > name_w_before,
+        "dragging the divider right should widen `name`: before={name_w_before}, after={name_w_after}"
+    );
+    assert_eq!(
+        id_w_after, id_w_before,
+        "id must keep its own resolved width — it doesn't border the \
+         dragged divider: before={id_w_before}, after={id_w_after}"
+    );
+    // Measured as a gap between two `find()` labels, `email`'s width
+    // carries up to 1 cell of rounding noise from `name`'s now-different
+    // (real, float) resolved width cascading into where the cell grid
+    // rounds email's own start — not a sign email's *own* override
+    // moved, which `id`'s rounding-immune exact check above already
+    // rules out for the rest of the row.
+    assert!(
+        (email_w_after - email_w_before).abs() <= 1.0,
+        "email must keep its own resolved width (within rounding) even \
+         though `name` widening shifts its position right: \
+         before={email_w_before}, after={email_w_after}"
+    );
+    // `created_at` (the last column, which `find` above already proved
+    // still painted — not dropped off an overflowing viewport) must
+    // shift right by roughly the amount `name` grew, following `email`'s
+    // own unchanged width — this holds regardless of whether
+    // `created_at`'s own width shrank to reciprocally absorb the slack
+    // (`drag_divider`'s real contract), since a label-gap measurement
+    // only sees position, not `created_at`'s own trailing edge.
+    let name_growth = name_w_after - name_w_before;
+    let created_shift = created_x_after - created_x_before;
+    assert!(
+        (created_shift - name_growth).abs() <= 1.0,
+        "created_at's label should shift right by roughly `name`'s \
+         growth: before={created_x_before}, after={created_x_after}, \
+         name_growth={name_growth}, created_shift={created_shift}"
+    );
+}
+
+/// Dragging the "New Query" tab past "users" reorders the strip —
+/// `TabBar`'s own built-in press-drag-release gesture now round-trips
+/// through `Workspace::map_tab_event`'s `TabBarEvent::TabReordered` arm
+/// (previously dropped on the floor) to `WorkspaceEvent::Reordered`,
+/// which this app's existing, fully generic `self.workspace.apply(intent)`
+/// in its `UiEvent::Workspace` arm already knew how to carry out. No
+/// `DbClientApp` code changed for this to work.
+#[test]
+fn dragging_a_query_tab_reorders_the_strip() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    let initial = driver.screen();
+    let new_query_before = initial
+        .find("New Query")
+        .expect("tab strip shows New Query");
+    let users_before = initial
+        .find("users×")
+        .expect("tab strip shows the users tab");
+    assert!(
+        new_query_before < users_before,
+        "New Query must start before the users tab:\n{initial}"
+    );
+
+    let (x0, y0) = driver.find("New Query").unwrap();
+    let (x1, y1) = driver.find("users×").unwrap();
+    driver.mouse_down(x0, y0);
+    // Past the drag threshold and landing on the users tab's body.
+    driver.mouse_move(x1 + 3.0, y1);
+    driver.mouse_up(x1 + 3.0, y1);
+
+    let after = driver.screen();
+    let new_query_after = after
+        .find("New Query")
+        .expect("tab strip still shows New Query");
+    let users_after = after
+        .find("users×")
+        .expect("tab strip still shows the users tab");
+    assert!(
+        users_after < new_query_after,
+        "dragging New Query past users must reorder the strip so users \
+         now paints first:\n{after}"
+    );
+}
+
+/// Coordinates of the center of the *last* (bottommost) row containing
+/// `needle`, in the same `(x + 0.5, y + 0.5)` cell-center convention
+/// `TuiDriver::find`'s own doc describes — needed where `find`'s
+/// "first row" rule would land on an earlier, unrelated match (e.g. the
+/// export wizard's "Export results" title painting above its own
+/// "Export" button).
+fn find_last(screen: &str, needle: &str) -> Option<(f32, f32)> {
+    let (row, col) = screen
+        .lines()
+        .enumerate()
+        .filter_map(|(y, line)| line.rfind(needle).map(|x| (y, x)))
+        .last()?;
+    Some((col as f32 + 0.5, row as f32 + 0.5))
+}
+
+/// Drives the export wizard end-to-end through all three steps: Ctrl+K's
+/// "Export results..." opens it on the active query tab's results
+/// (seeded by `DbClientApp::new`'s own `open_table("users", true)`),
+/// Next advances to the destination step where a real `Browse...`
+/// button opens a real `FolderPicker` (dismissed with Escape, which
+/// closes only the picker, not the whole wizard), Export starts the
+/// simulated run, and ticking it to completion closes the wizard and
+/// shows the success toast — matching the Electron reference's own
+/// `ExportWizard`/`finishExportWizard` round trip.
+#[test]
+fn db_client_app_export_wizard_full_round_trip() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    // ── Step 1: Format ──────────────────────────────────────────────────
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Export results...").unwrap_or_else(|| {
+        panic!(
+            "palette should list Export results...:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let step1 = driver.screen();
+    assert!(
+        step1.contains("Export results"),
+        "the wizard's modal title should paint:\n{step1}"
+    );
+    assert!(
+        step1.contains("Export") && step1.contains("rows from \"users\""),
+        "step 1's hint should name the active table's row count:\n{step1}"
+    );
+    assert!(
+        step1.contains("CSV"),
+        "the real Select should show its first option, CSV:\n{step1}"
+    );
+    assert!(
+        step1.contains("Next") && step1.contains("Cancel"),
+        "step 1 should show Cancel/Next buttons:\n{step1}"
+    );
+
+    // ── Step 2: Destination ─────────────────────────────────────────────
+    let (nx, ny) = driver.find("Next").expect("Next button should paint");
+    driver.click(nx, ny);
+
+    let step2 = driver.screen();
+    assert!(
+        step2.contains("Destination:"),
+        "step 2's hint should preview the destination path:\n{step2}"
+    );
+    assert!(
+        step2.contains("Browse..."),
+        "step 2 should show the real Browse... button:\n{step2}"
+    );
+    assert!(
+        step2.contains("Include column headers") && step2.contains("Overwrite if exists"),
+        "step 2 should show the two real checkboxes (Form Toggle fields):\n{step2}"
+    );
+    assert!(
+        step2.contains("Back") && step2.contains("Export"),
+        "step 2 should show Back/Export buttons:\n{step2}"
+    );
+
+    // Browse... opens a real FolderPicker over the real filesystem.
+    let (bx, by) = driver
+        .find("Browse...")
+        .expect("Browse... button should be clickable");
+    driver.click(bx, by);
+    let browsing = driver.screen();
+    assert!(
+        browsing.contains("Open Folder"),
+        "clicking Browse... should open a real FolderPicker:\n{browsing}"
+    );
+
+    // Escape dismisses only the picker, not the whole wizard.
+    driver.press_named(NamedKey::Escape);
+    let after_escape = driver.screen();
+    assert!(
+        after_escape.contains("Destination:") && after_escape.contains("Browse..."),
+        "Escape should close only the folder picker, leaving step 2 open:\n{after_escape}"
+    );
+
+    // ── Step 3: Progress + completion ───────────────────────────────────
+    // `find("Export")` would land on the dialog's own "Export results"
+    // title (the first, topmost match) rather than the step-2 "Export"
+    // button below it, so this locates the *last* row containing
+    // "Export" instead — the button row, since it paints below the
+    // title.
+    let (ex, ey) = find_last(&driver.screen(), "Export").expect("Export button should paint");
+    let reaction = driver.click(ex, ey);
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "clicking Export must redraw into step 3"
+    );
+    let running = driver.screen();
+    assert!(
+        running.contains("Exporting..."),
+        "step 3 should show the real ProgressBar's in-progress label:\n{running}"
+    );
+    assert!(
+        running.contains("Rows:"),
+        "step 3's summary should list the row count:\n{running}"
+    );
+
+    for _ in 0..5 {
+        driver.tick();
+    }
+
+    let done = driver.screen();
+    assert!(
+        !done.contains("Export results"),
+        "the wizard should close once the simulated run completes:\n{done}"
+    );
+    assert!(
+        done.contains("Exported") && done.contains("to users.csv"),
+        "completing the run should show the success toast naming the \
+         exported file:\n{done}"
+    );
+}
+
+/// Trying to export while the active tab isn't a query tab (the same
+/// first condition the Electron reference's own `openExportWizard`
+/// guard checks: `tab.kind !== "query"`) shows the guard toast instead
+/// of opening an empty wizard — `results_rows`/`active_table` are
+/// shared app state, not per-tab (see this module's own doc on query
+/// tabs sharing one field set), so the ER diagram tab is the reachable
+/// way to make `active_query_tab_has_results` false.
+#[test]
+fn db_client_app_export_wizard_guards_non_query_tab() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    driver.ctrl_char('k');
+    let (x, y) = driver
+        .find("Open ER diagram")
+        .expect("palette should list Open ER diagram");
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen().contains("ER Diagram") || driver.screen().contains("er:diagram"),
+        "the ER diagram tab should now be active:\n{}",
+        driver.screen()
+    );
+
+    driver.ctrl_char('k');
+    let (x, y) = driver
+        .find("Export results...")
+        .expect("palette should list Export results...");
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        !screen.contains("Export results"),
+        "the wizard must not open while a non-query tab is active:\n{screen}"
+    );
+    assert!(
+        screen.contains("Run a query with results first"),
+        "an info toast should explain why:\n{screen}"
+    );
+}
+
+/// Drives the bottom panel's Terminal tab: switching to it shows the
+/// scripted `psql` welcome banner, a click inside it grabs real routing
+/// focus on the `Terminal` widget (per that primitive's own "a left
+/// press... takes focus" contract), and typing `\dt` + Enter echoes the
+/// command and appends the canned relation listing — a direct port of
+/// the Electron reference's own mock `Terminal`/`fakeResponseFor`.
+#[test]
+fn db_client_app_terminal_tab_echoes_command() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    let (tx, ty) = driver
+        .find("TERMINAL")
+        .expect("the bottom panel's TERMINAL tab should paint");
+    driver.click(tx, ty);
+
+    let opened = driver.screen();
+    assert!(
+        opened.contains("psql (14.9"),
+        "switching to the Terminal tab should show the scripted psql \
+         welcome banner:\n{opened}"
+    );
+    assert!(
+        opened.contains("psql=#"),
+        "the live input row should show the psql prompt:\n{opened}"
+    );
+
+    // Click inside the terminal content area to give the real `Terminal`
+    // widget routing focus, the same way a real click would.
+    let (px, py) = driver
+        .find("psql (14.9")
+        .expect("the welcome banner row should be clickable");
+    driver.click(px, py);
+
+    for c in "\\dt".chars() {
+        driver.type_char(c);
+    }
+    let typed = driver.screen();
+    assert!(
+        typed.contains("psql=# \\dt"),
+        "typed input should echo on the live input line:\n{typed}"
+    );
+
+    driver.press_named(NamedKey::Enter);
+    let after_enter = driver.screen();
+    assert!(
+        after_enter.contains("List of relations") && after_enter.contains("users"),
+        "Enter should submit \\dt and append the canned relation listing:\n{after_enter}"
+    );
 }
