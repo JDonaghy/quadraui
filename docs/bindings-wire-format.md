@@ -2474,6 +2474,7 @@ Form-wide padding/item-gap/row-alignment knobs. Set on `Form::spacing`; every fi
 | `item_gap` | `number \| null` | no | Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons). |
 | `padding` | `number` | no | Uniform inset, applied on all four edges of the form's content area before any field is laid out. |
 | `row_align` | `RowAlign` | no | Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`). |
+| `row_gap` | `number` | no | Vertical space inserted *between* adjacent field rows (not before the first row or after the last). |
 
 <a id="wire-frhitregion"></a>
 #### `FrHitRegion`
