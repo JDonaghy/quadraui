@@ -9,10 +9,17 @@
 //! handling, and the painted strip underlines a label's `&` mnemonic on
 //! every pixel backend that paints it in-window.
 
+// `Color`/`StatusBar`/`StatusBarSegment`/`DrawsPrimitives` are only
+// `OverlappingHostApp`'s own (the `tui` mod below's test fixture) --
+// gated the same way that struct is, so a non-`tui` build (`gtk`,
+// `macos`) doesn't carry an unused-import error under `-D warnings`.
+#[cfg(feature = "tui")]
 use quadraui::prelude::{Color, StatusBar, StatusBarSegment};
+#[cfg(feature = "tui")]
+use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppLogic, AppMenu, AppMenuState, Backend, ContextMenuItem, DrawsPrimitives, Handled, MenuDef,
-    Reaction, Rect, StyledText, UiEvent, WidgetId,
+    AppLogic, AppMenu, AppMenuState, Backend, ContextMenuItem, Handled, MenuDef, Reaction, Rect,
+    StyledText, UiEvent, WidgetId,
 };
 
 fn action(id: &str, label: &str) -> ContextMenuItem {
@@ -98,11 +105,17 @@ impl AppLogic for HostApp {
 /// last — the exact shape `AppMenu::render_dropdown`'s own doc
 /// describes, and the real pattern a host with overlapping content
 /// needs `render`'s single combined call cannot support.
+///
+/// Only the `tui` mod below builds on it — this file's own `any(tui, gtk,
+/// macos)` top-level gate alone would leave it unconstructed (`-D
+/// warnings` dead-code) under e.g. `gtk` or `win` without `tui`.
+#[cfg(feature = "tui")]
 struct OverlappingHostApp {
     menu: AppMenu,
     menu_state: AppMenuState,
 }
 
+#[cfg(feature = "tui")]
 impl OverlappingHostApp {
     fn new(file_label: &str) -> Self {
         Self {
@@ -117,6 +130,7 @@ impl OverlappingHostApp {
     }
 }
 
+#[cfg(feature = "tui")]
 impl AppLogic for OverlappingHostApp {
     type AreaId = ();
 
