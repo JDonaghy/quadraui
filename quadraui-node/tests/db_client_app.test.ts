@@ -315,3 +315,98 @@ test("Save commits every changed settings field; Cancel discards them", () => {
   assert.equal(db.settingsOpen, false);
   assert.equal(db.settings.rowLimit, 5000, "Cancel must not have committed the draft's last change");
 });
+
+// --- schema diff tab: real DiffView content, added/removed/changed rows -------
+
+test("Query > Compare Schema opens the schema diff tab with real added/removed/changed content", () => {
+  const db = app();
+  const h = harness(db.app);
+  // The constructor already opens "users" -- the diff compares its own
+  // real column list against the deterministic transform in
+  // `buildSchemaDiff`, so every row kind below is real, not placeholder text.
+  h.clickText("Query");
+  h.clickText("Compare Schema...");
+  assert.ok(db.schemaDiffOpen);
+  h.assertText("local_postgres (current)", "proposed");
+  h.assertText("varchar(255)"); // the changed "email" column's new type
+  h.assertText("updated_at"); // an added column
+  h.assertText("metadata"); // the other added column
+  // "created_at" is the dropped column: it must still show on the left
+  // (the original schema) even though it has no right-side counterpart.
+  h.assertText("created_at");
+});
+
+test("the Back button leaves the schema diff tab for the main view", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("Query");
+  h.clickText("Compare Schema...");
+  assert.ok(db.schemaDiffOpen);
+  h.find({ id: "db:pane-back" }).click();
+  assert.equal(db.schemaDiffOpen, false);
+  h.assertText("SELECT"); // back to the SQL editor
+});
+
+// --- performance tab: real Chart (Bar) content from mock query timings -------
+
+test("Query > Performance opens the performance tab with a real bar chart", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("Query");
+  h.clickText("Performance");
+  assert.ok(db.performanceOpen);
+  h.assertText("ms", "Run"); // the chart's own y_label/x_label
+  const screen = h.screen();
+  assert.ok(/[█▇▆▅▄▃▂▁]/.test(screen), `expected real bar-chart glyphs, got:\n${screen}`);
+});
+
+test("clicking a bar reports the run via a real DataPointClicked event", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("Query");
+  h.clickText("Performance");
+  h.dispatch({ Chart: ["db:perf-chart", { DataPointClicked: { id: "db:perf-chart", series_idx: 0, data_idx: 1 } }] });
+  assert.equal(db.message, "run 2 (series 0) clicked");
+});
+
+// --- ER diagram tab: real table boxes + FK edges, keyboard pan/zoom ----------
+
+test("the palette's \"Open ER diagram\" opens the ER diagram tab with real table boxes", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("k", { ctrl: true });
+  h.focus("db:palette");
+  h.type("ER diagram");
+  h.press("Enter");
+  assert.ok(db.erDiagramOpen);
+  h.assertText("users", "orders", "products"); // every table in the active connection
+  h.assertText("\u{1f511}"); // the PK marker on each table's first column
+  h.assertText("\u{21b3}"); // the FK marker on orders.user_id
+});
+
+test("arrow keys pan the ER diagram and +/- zoom it, once focused", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  const panBefore = [db.erPanX, db.erPanY];
+  h.focus("db:er-diagram");
+  h.press("Right");
+  assert.notDeepEqual([db.erPanX, db.erPanY], panBefore, "Right must have panned the view");
+  const zoomBefore = db.erZoom;
+  h.press("+");
+  assert.ok(db.erZoom > zoomBefore, "+ must have zoomed in");
+  h.press("-");
+  h.press("-");
+  assert.ok(db.erZoom < zoomBefore, "- must zoom back out below the post-+ level");
+});
+
+test("the Back button leaves the ER diagram for the main view", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  h.find({ id: "db:pane-back" }).click();
+  assert.equal(db.erDiagramOpen, false);
+  h.assertText("SELECT");
+});

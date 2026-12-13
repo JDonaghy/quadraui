@@ -12,9 +12,8 @@
 // see the plan): the AI assistant panel (Chat -- no constructible wire
 // descriptor, filed as quadraui#3421), the export wizard's embedded
 // destination picker (no embeddable PathPicker descriptor, filed as
-// quadraui#3422), schema diff, ER diagram, multi-statement tab,
-// performance tab, terminal tab, tab drag-reorder, toasts, and the
-// connections grid view.
+// quadraui#3422), multi-statement tab, terminal tab, tab drag-reorder,
+// toasts, and the connections grid view.
 //
 // Phase 3 step 2 batch (a) adds the top menu bar (`MenuBar`/`Menu`/
 // `MenuItem`/`MenuSeparator` -- real `nodes.ts` constructors) plus a
@@ -28,10 +27,19 @@
 // `&File`/`&Edit`/`&Query`/`&Help` menus and the palette's own action set
 // are trimmed to what this tier's app actually does -- no `&View` menu
 // (its Rust targets -- sidebar/output-panel/AI toggle, terminal -- don't
-// exist in this port yet) and no schema-diff/ER-diagram/export-wizard
-// palette entries, for the same reason.
+// exist in this port yet) and no export-wizard palette entry, for the
+// same reason.
 //
-// Three real, worth-naming divergences from the Rust port, all because of
+// Phase 3 step 2 batch (b) adds a schema diff tab (`rawLeaf("diff_view",
+// ...)` -- same hand-built-leaf treatment as Palette/CommandCenter, since
+// `DiffView` is wire-typed with no `nodes.ts` constructor), a performance
+// tab (`rawLeaf("chart", ...)`, `ChartKind: "Bar"` -- same treatment), and
+// an ER diagram tab (`ErDiagram`, a real `defineWidget` component -- see
+// `examples/rating.ts` for the pattern this follows). Each is reachable
+// from the `&Query` menu and the palette, and swaps the body to a second
+// pane with a "Back" button, the same shape Settings/Palette already use.
+//
+// Four real, worth-naming divergences from the Rust port, all because of
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
 // workarounds -- the sanctioned shape for each):
 //
@@ -57,6 +65,17 @@
 //     plain top-level `UiEvent` keys (confirmed in `js/wire.d.ts`), the
 //     same as `ContextMenuItemActivated` already handled below -- neither
 //     needed (or could use) a `nodes.ts`-style `on*` callback table entry.
+//     Chart/DiffView events follow the same scoped-tuple shape instead
+//     (`{ Chart: [id, event] }` / `{ DiffView: [id, event] }`, per
+//     `js/wire.d.ts`'s own `_UiEventDict`).
+//  4. A `defineWidget` script widget's own `WidgetEvent` only carries
+//     `Canvas` region clicks and `Key` presses (confirmed in
+//     `../js/app/widget.ts`) -- no raw pointer drag/scroll. The ER
+//     diagram's pan/zoom is keyboard-driven (arrows pan, +/- zoom)
+//     instead of the Rust port's/Electron reference's mouse drag/scroll
+//     gestures, a real, worth-naming Node-binding gap in event delivery
+//     to script widgets (distinct from quadraui#3403, which is about the
+//     missing pan/zoom transform *helper*, not event delivery).
 //
 // Run headless (default), `--tui`, or `--native`:
 //
@@ -69,6 +88,7 @@
 // toolbar's Run button) re-runs the current table's query. `q`/Escape
 // quits a live session.
 
+const appModule = require("@quadraui/node/app");
 const {
   App,
   Button,
@@ -89,19 +109,37 @@ const {
   ToggleField,
   Tree,
   keyName,
-} = require("@quadraui/node/app");
+} = appModule;
 
+import type { ComponentLike } from "../js/app/nodes";
+import type {
+  WidgetConstraints,
+  WidgetEvent,
+  WidgetLayoutCtx,
+  WidgetOptions,
+  WidgetPaint,
+  WidgetRect,
+  WidgetSize,
+  WidgetSpec,
+} from "../js/app/widget";
 import type { Node, Renderable } from "../js/app/index";
 import type {
   Color,
   Column as ColumnDescriptor,
   DataRow,
+  DiffHunk,
+  DiffRow,
   Icon,
   StatusBarSegment,
   StyledText,
   TreeRow,
   TreeStyle,
 } from "../js/wire";
+
+/** `../js/app/index.ts`'s own `defineWidget` re-export, typed by hand -- same reason `examples/rating.ts` does this (`require`'s result is otherwise `any`, and TS rejects a type argument on an untyped call). */
+const defineWidget: <P extends object, S = Record<string, unknown>>(
+  spec: WidgetSpec<P, S>,
+) => (options: WidgetOptions<P>) => ComponentLike = appModule.defineWidget;
 
 // --- a hand-built leaf for a wire-typed primitive with no `nodes.ts`
 // constructor (`Palette`, `CommandCenter`) -- see the header doc above.
@@ -206,6 +244,123 @@ function rowsFor(table: string): string[][] {
   }
 }
 
+// --- schema diff: a deterministic transform of `columnsFor(table)` itself
+// (one type change, one dropped column, two added columns), matching
+// `db_client_app.rs`'s own `schema_ddl_modified` shape -- since the right
+// side is generated FROM the left by this same function, the diff rows
+// below are computed directly from that transform instead of a generic
+// line-diff algorithm, and are still a real, correct diff of real content. ---
+
+function fmtCol([name, ty]: [string, string]): string {
+  return `${name.padEnd(16)}${ty}`;
+}
+
+function buildSchemaDiff(table: string): { left: string; right: string; hunks: DiffHunk[] } {
+  const cols = columnsFor(table);
+  if (cols.length === 0) return { left: "", right: "", hunks: [] };
+
+  // Change the second column's type (the first is always `id`, this mock
+  // schema's own stand-in for a PK) rather than Rust's "first non-PK"
+  // search, since this port's `columnsFor` carries no PK marker to search.
+  const changedIdx = cols.length > 1 ? 1 : 0;
+  const [changedName, changedTy] = cols[changedIdx];
+  const newTy = changedTy === "text" ? "varchar(255)" : changedTy === "timestamp" ? "timestamptz" : `${changedTy} not null`;
+
+  const rows: DiffRow[] = cols.map(([name, ty], i): DiffRow => {
+    if (i === changedIdx) return { kind: "Changed", left: fmtCol([name, ty]), right: fmtCol([changedName, newTy]) };
+    if (i === cols.length - 1) return { kind: "Removed", left: fmtCol([name, ty]), right: null };
+    return { kind: "Same", left: fmtCol([name, ty]), right: fmtCol([name, ty]) };
+  });
+  rows.push({ kind: "Added", left: null, right: fmtCol(["updated_at", "timestamptz"]) });
+  rows.push({ kind: "Added", left: null, right: fmtCol(["metadata", "jsonb"]) });
+
+  const left = cols.map(fmtCol).join("\n");
+  const right = rows
+    .filter((r) => r.right !== null && r.right !== undefined)
+    .map((r) => r.right as string)
+    .join("\n");
+  return { left, right, hunks: [{ left_start: 1, right_start: 1, rows }] };
+}
+
+// --- performance tab: mock query-timing runs, `ChartKind::Bar` -- same
+// shape as `db_client_app.rs`'s own `PerfRun`/`build_perf_chart`. ---------
+
+interface PerfRun {
+  id: number;
+  table: string;
+  ms: number;
+}
+
+function mockPerfRuns(tables: string[]): PerfRun[] {
+  const baseMs: Record<string, number> = { users: 12, orders: 21, products: 8, sessions: 15 };
+  return tables.map((table, i) => ({ id: i + 1, table, ms: baseMs[table] ?? 10 + i * 4 }));
+}
+
+// --- ER diagram: table boxes + FK edges, derived from the active
+// connection's own `columnsFor` -- no hardcoded per-connection layout.
+// A column named `<x>_id` (other than `id` itself) is treated as a FK to
+// `<x>s`, the same naive-pluralization convention this mock schema's own
+// table names already follow (`user_id` -> `users`). -----------------------
+
+interface ErColumn {
+  name: string;
+  type: string;
+  pk: boolean;
+  fk: boolean;
+}
+
+interface ErTable {
+  name: string;
+  columns: ErColumn[];
+  x: number;
+  y: number;
+}
+
+interface ErEdge {
+  from: string;
+  to: string;
+}
+
+const ER_TABLE_W = 46;
+const ER_ROW_H = 3;
+const ER_HEADER_H = 3;
+const ER_GAP = 10;
+
+/**
+ * One row of boxes, left to right -- this mock schema never has enough
+ * tables (at most 4) to make a multi-row grid worth the extra vertical
+ * space it would need in an already height-scarce TUI viewport (a
+ * multi-row grid was tried first and clipped its second row off-screen).
+ */
+function erTablesFor(tableNames: string[]): ErTable[] {
+  return tableNames.map((name, i) => {
+    const columns = columnsFor(name).map(([colName, type], j): ErColumn => ({
+      name: colName,
+      type,
+      pk: j === 0,
+      fk: colName.endsWith("_id") && colName !== "id",
+    }));
+    return { name, columns, x: i * (ER_TABLE_W + ER_GAP), y: 0 };
+  });
+}
+
+function erTableHeight(table: ErTable): number {
+  return ER_HEADER_H + table.columns.length * ER_ROW_H;
+}
+
+function erEdgesFor(tables: ErTable[]): ErEdge[] {
+  const names = new Set(tables.map((t) => t.name));
+  const edges: ErEdge[] = [];
+  for (const table of tables) {
+    for (const col of table.columns) {
+      if (!col.fk) continue;
+      const target = `${col.name.slice(0, -"_id".length)}s`;
+      if (names.has(target) && target !== table.name) edges.push({ from: table.name, to: target });
+    }
+  }
+  return edges;
+}
+
 // --- Settings, field-for-field the same as `db_client_app.rs`'s own `AppSettings` ---
 
 const ROW_LIMIT_OPTIONS = [100, 500, 1000, 5000];
@@ -291,6 +446,123 @@ function statusSegment(text: string, opts: { accent?: boolean; muted?: boolean }
   return { text, fg, bg: TOOLBAR_BG, bold: opts.accent ?? false };
 }
 
+// --- ER diagram canvas: a `defineWidget` script widget (real precedent:
+// `examples/rating.ts`), not a plain `canvas` leaf -- a script widget's
+// own `WidgetEvent` only carries `Canvas` region clicks and `Key` presses
+// (confirmed in `../js/app/widget.ts`), no raw pointer drag/scroll, so
+// drag-to-pan/scroll-to-zoom (the Rust port's and Electron reference's
+// own mouse gestures) aren't reachable from a script widget in this
+// binding today -- a real, worth-naming Node-binding gap, distinct from
+// the already-filed quadraui#3403 (Canvas has no pan/zoom transform
+// *helper* on either binding; this is about event *delivery*, not the
+// transform math). Keyboard-driven pan/zoom (arrows pan, +/- zoom) is the
+// sanctioned substitute this widget uses instead -- a real, accessible
+// interaction, not a stand-in for the missing one. The app owns the
+// pan/zoom transform itself and recomputes it every frame, same model as
+// the Rust port's own `er_to_local`. ---------------------------------------
+
+interface ErDiagramProps {
+  tables: ErTable[];
+  edges: ErEdge[];
+  panX: number;
+  panY: number;
+  zoom: number;
+  onPan?: (dx: number, dy: number) => void;
+  onZoom?: (factor: number) => void;
+}
+
+const ER_MIN_ZOOM = 0.4;
+const ER_MAX_ZOOM = 3.0;
+const ER_PAN_STEP = 2;
+
+function erBaseScale(props: ErDiagramProps, rect: { width: number; height: number }): number {
+  const maxX = Math.max(1, ...props.tables.map((t) => t.x + ER_TABLE_W));
+  const maxY = Math.max(1, ...props.tables.map((t) => t.y + erTableHeight(t)));
+  if (rect.width <= 0 || rect.height <= 0) return 1;
+  return Math.max(0.05, Math.min(rect.width / maxX, rect.height / maxY));
+}
+
+function erToLocal(props: ErDiagramProps, scale: number, x: number, y: number): { x: number; y: number } {
+  return { x: x * scale + props.panX, y: y * scale + props.panY };
+}
+
+const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
+  measure(_ctx: WidgetLayoutCtx, _props: ErDiagramProps, constraints: WidgetConstraints): WidgetSize {
+    return { width: constraints.maxWidth ?? 80, height: constraints.maxHeight ?? 24 };
+  },
+
+  paint(ctx: WidgetLayoutCtx, props: ErDiagramProps, rect: WidgetRect): WidgetPaint {
+    const scale = erBaseScale(props, rect) * props.zoom;
+    const ops: WidgetPaint["ops"] = [];
+    const byName = new Map(props.tables.map((t) => [t.name, t]));
+
+    for (const edge of props.edges) {
+      const from = byName.get(edge.from);
+      const to = byName.get(edge.to);
+      if (!from || !to) continue;
+      const a = erToLocal(props, scale, from.x + ER_TABLE_W / 2, from.y + erTableHeight(from) / 2);
+      const b = erToLocal(props, scale, to.x + ER_TABLE_W / 2, to.y + erTableHeight(to) / 2);
+      ops.push({ Line: { from: a, to: b, color: { r: 90, g: 90, b: 90, a: 255 }, stroke_width: 1 } } as WidgetPaint["ops"][number]);
+    }
+
+    for (const table of props.tables) {
+      const topLeft = erToLocal(props, scale, table.x, table.y);
+      const w = ER_TABLE_W * scale;
+      const h = erTableHeight(table) * scale;
+      const cardRect = { x: topLeft.x, y: topLeft.y, width: w, height: h };
+      ops.push({ Rect: { rect: cardRect, color: { r: 31, g: 31, b: 31, a: 255 } } } as WidgetPaint["ops"][number]);
+      ops.push({
+        StrokeRect: { rect: cardRect, color: { r: 60, g: 60, b: 60, a: 255 }, stroke_width: 1 },
+      } as WidgetPaint["ops"][number]);
+      const headerH = Math.min(ER_HEADER_H * scale, h);
+      ops.push({
+        Rect: {
+          rect: { x: cardRect.x, y: cardRect.y, width: w, height: headerH },
+          color: { r: 0, g: 120, b: 212, a: 255 },
+        },
+      } as WidgetPaint["ops"][number]);
+      ops.push({
+        TextRun: {
+          rect: { x: cardRect.x + ctx.charWidth * 0.5, y: cardRect.y, width: w, height: headerH },
+          text: table.name,
+          color: { r: 255, g: 255, b: 255, a: 255 },
+        },
+      } as WidgetPaint["ops"][number]);
+      table.columns.forEach((col, i) => {
+        const rowY = cardRect.y + headerH + i * ER_ROW_H * scale;
+        const marker = col.pk ? "\u{1f511} " : col.fk ? "\u{21b3} " : "";
+        ops.push({
+          TextRun: {
+            rect: { x: cardRect.x + ctx.charWidth * 0.5, y: rowY, width: w, height: ER_ROW_H * scale },
+            text: `${marker}${col.name}`,
+            color: col.pk
+              ? { r: 77, g: 170, b: 252, a: 255 }
+              : col.fk
+                ? { r: 229, g: 170, b: 60, a: 255 }
+                : { r: 204, g: 204, b: 204, a: 255 },
+          },
+        } as WidgetPaint["ops"][number]);
+      });
+    }
+    return { ops };
+  },
+
+  onEvent(event: WidgetEvent, props: ErDiagramProps): boolean {
+    if ("Key" in event) {
+      const name = keyName({ KeyPressed: { key: event.Key } });
+      if (name === "Up") return (props.onPan?.(0, ER_PAN_STEP), true);
+      if (name === "Down") return (props.onPan?.(0, -ER_PAN_STEP), true);
+      if (name === "Left") return (props.onPan?.(ER_PAN_STEP, 0), true);
+      if (name === "Right") return (props.onPan?.(-ER_PAN_STEP, 0), true);
+      if (name === "+" || name === "=") return (props.onZoom?.(1.15), true);
+      if (name === "-") return (props.onZoom?.(1 / 1.15), true);
+    }
+    return false;
+  },
+};
+
+const ErDiagram = defineWidget<ErDiagramProps>(erDiagramSpec);
+
 // --- the app ----------------------------------------------------------------
 
 class DbClientApp {
@@ -318,6 +590,15 @@ class DbClientApp {
   paletteOpen = false;
   paletteQuery = "";
   paletteSelectedIdx = 0;
+
+  schemaDiffOpen = false;
+  diffScrollOffset = 0;
+  diffFocusedPane: "Left" | "Right" = "Left";
+  performanceOpen = false;
+  erDiagramOpen = false;
+  erPanX = 10;
+  erPanY = 10;
+  erZoom = 1;
 
   message = "";
   app: InstanceType<typeof App>;
@@ -423,6 +704,7 @@ class DbClientApp {
   // --- settings pane ----------------------------------------------------
 
   private _openSettings(): void {
+    this._closeAllPanes();
     this.settingsDraft = { ...this.settings };
     this.settingsOpen = true;
   }
@@ -451,6 +733,9 @@ class DbClientApp {
       actions.push({ label: table, run: () => this._openTable(table, true) });
     }
     actions.push({ label: "Save query", run: () => (this.message = "query saved") });
+    actions.push({ label: "Compare schema...", run: () => this._openSchemaDiff() });
+    actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
+    actions.push({ label: "Open ER diagram", run: () => this._openErDiagram() });
     return actions;
   }
 
@@ -460,7 +745,7 @@ class DbClientApp {
   }
 
   private _openPalette(): void {
-    this.settingsOpen = false;
+    this._closeAllPanes();
     this.paletteOpen = true;
     this.paletteQuery = "";
     this.paletteSelectedIdx = 0;
@@ -489,6 +774,106 @@ class DbClientApp {
     }
   }
 
+  // --- schema diff / performance / ER diagram: each a second pane the
+  // Query menu / palette swap the body to, same shape as Settings/Palette
+  // above -- `rawLeaf` for DiffView/Chart (wire-typed, no `nodes.ts`
+  // constructor, no existing example), `ErDiagram` (a real `defineWidget`
+  // component) for the ER diagram. ----------------------------------------
+
+  private _closeAllPanes(): void {
+    this.settingsOpen = false;
+    this.paletteOpen = false;
+    this.schemaDiffOpen = false;
+    this.performanceOpen = false;
+    this.erDiagramOpen = false;
+  }
+
+  private _openSchemaDiff(): void {
+    if (this.selectedTable === null) {
+      this.message = "open a table before comparing its schema";
+      return;
+    }
+    this._closeAllPanes();
+    this.schemaDiffOpen = true;
+  }
+
+  private _openPerformance(): void {
+    this._closeAllPanes();
+    this.performanceOpen = true;
+  }
+
+  private _openErDiagram(): void {
+    this._closeAllPanes();
+    this.erDiagramOpen = true;
+    this.erPanX = 10;
+    this.erPanY = 10;
+    this.erZoom = 1;
+  }
+
+  private _schemaDiffLeaf(): Renderable {
+    const table = this.selectedTable ?? this._connection.tables[0];
+    const { left, right, hunks } = buildSchemaDiff(table);
+    return rawLeaf("diff_view", "db:schema-diff", {
+      left,
+      right,
+      left_label: `${this._connection.name} (current)`,
+      right_label: "proposed",
+      hunks,
+      mode: "SideBySide",
+      editability: "ReadOnly",
+      scroll_offset: this.diffScrollOffset,
+      focused_pane: this.diffFocusedPane,
+      has_focus: true,
+    });
+  }
+
+  private _performanceLeaf(): Renderable {
+    const runs = mockPerfRuns(this._connection.tables);
+    const data = runs.map((r) => r.ms);
+    return rawLeaf(
+      "chart",
+      "db:perf-chart",
+      {
+        kind: "Bar",
+        series: [{ label: "Query timing", data, color: ACCENT, fill: false }],
+        x_label: "Run",
+        y_label: "ms",
+        x_range: [runs[0]?.id ?? 1, runs[runs.length - 1]?.id ?? 1],
+        x_ticks: Math.max(1, runs.length - 1),
+        y_ticks: 4,
+        show_grid: true,
+        show_legend: false,
+      },
+    );
+  }
+
+  private _erDiagramLeaf(): Renderable {
+    const tables = erTablesFor(this._connection.tables);
+    const edges = erEdgesFor(tables);
+    return ErDiagram({
+      id: "db:er-diagram",
+      focusable: true,
+      tables,
+      edges,
+      panX: this.erPanX,
+      panY: this.erPanY,
+      zoom: this.erZoom,
+      onPan: (dx: number, dy: number) => {
+        this.erPanX += dx;
+        this.erPanY += dy;
+      },
+      onZoom: (factor: number) => {
+        this.erZoom = Math.max(ER_MIN_ZOOM, Math.min(ER_MAX_ZOOM, this.erZoom * factor));
+      },
+    });
+  }
+
+  private _backBand(label: string): Renderable {
+    return Row([Button(`← Back (${label})`, { id: "db:pane-back", onClick: () => this._closeAllPanes() })], {
+      size: "content",
+    });
+  }
+
   private _onMenuActivate(itemId: string): void {
     switch (itemId) {
       case "menu:file:save":
@@ -502,6 +887,15 @@ class DbClientApp {
         break;
       case "menu:query:palette":
         this._openPalette();
+        break;
+      case "menu:query:schema-diff":
+        this._openSchemaDiff();
+        break;
+      case "menu:query:performance":
+        this._openPerformance();
+        break;
+      case "menu:query:er-diagram":
+        this._openErDiagram();
         break;
       default:
         // No tab/connection-dialog/doc system in this tier yet -- honest
@@ -544,6 +938,10 @@ class DbClientApp {
           MenuItem("Run Query", { id: "menu:query:run", keyEquivalent: "Ctrl+Enter" }),
           MenuSeparator(),
           MenuItem("Command Palette...", { id: "menu:query:palette", keyEquivalent: "Ctrl+K" }),
+          MenuSeparator(),
+          MenuItem("Compare Schema...", { id: "menu:query:schema-diff" }),
+          MenuItem("Performance", { id: "menu:query:performance" }),
+          MenuItem("ER Diagram", { id: "menu:query:er-diagram" }),
         ],
         { id: "menu:query" },
       ),
@@ -750,6 +1148,30 @@ class DbClientApp {
         firstMin: 3.0,
         secondMin: 1.0,
       });
+    } else if (this.schemaDiffOpen) {
+      body = Split(Column([this._backBand("schema diff"), this._schemaDiffLeaf()]), this._statusLeaf(), {
+        id: "db:schema-diff-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
+    } else if (this.performanceOpen) {
+      body = Split(Column([this._backBand("performance"), this._performanceLeaf()]), this._statusLeaf(), {
+        id: "db:performance-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
+    } else if (this.erDiagramOpen) {
+      body = Split(Column([this._backBand("ER diagram"), this._erDiagramLeaf()]), this._statusLeaf(), {
+        id: "db:er-diagram-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
     } else {
       const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
         id: "db:body-split",
@@ -801,6 +1223,22 @@ class DbClientApp {
       return;
     }
 
+    if ("DiffView" in obj) {
+      const [, diffEvent] = (obj as { DiffView: [string, Record<string, unknown>] }).DiffView;
+      if ("Scrolled" in diffEvent) this.diffScrollOffset = (diffEvent.Scrolled as { scroll_offset: number }).scroll_offset;
+      else if ("PaneFocused" in diffEvent) this.diffFocusedPane = (diffEvent.PaneFocused as { pane: "Left" | "Right" }).pane;
+      return;
+    }
+
+    if ("Chart" in obj) {
+      const [, chartEvent] = (obj as { Chart: [string, Record<string, unknown>] }).Chart;
+      if ("DataPointClicked" in chartEvent) {
+        const { series_idx, data_idx } = chartEvent.DataPointClicked as { series_idx: number; data_idx: number };
+        this.message = `run ${data_idx + 1} (series ${series_idx}) clicked`;
+      }
+      return;
+    }
+
     if ("ContextMenuItemActivated" in (event as Record<string, unknown>)) {
       const id = (event as { ContextMenuItemActivated: string }).ContextMenuItemActivated;
       if (id.startsWith("db:ctx:open:")) this._openTable(id.slice("db:ctx:open:".length), true);
@@ -835,7 +1273,7 @@ class DbClientApp {
 
     const name = keyName(event);
     if (name === null) return;
-    if (this.settingsOpen || this.paletteOpen) return;
+    if (this.settingsOpen || this.paletteOpen || this.schemaDiffOpen || this.performanceOpen || this.erDiagramOpen) return;
     this.message = "";
     if (name === "Down") this._moveCursor(1);
     else if (name === "Up") this._moveCursor(-1);
