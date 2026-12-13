@@ -1168,6 +1168,24 @@ mod tests {
         );
     }
 
+    /// `TuiDriver::new` must not inherit `color_depth` from the real
+    /// process environment (`COLORTERM`/`TERM`) — a driver test has to
+    /// render identically no matter which terminal or CI host runs it. A
+    /// test that specifically needs a deeper depth overrides it via
+    /// `TuiDriver::parts_mut`'s `TuiBackend::set_color_depth`, same as
+    /// `tests/widget_contract_image.rs` does.
+    #[test]
+    fn new_pins_color_depth_instead_of_reading_the_real_environment() {
+        let mut driver = TuiDriver::new(FullRepaintRequester, 10, 3);
+        let (backend, _) = driver.parts_mut();
+        assert_eq!(
+            backend.color_depth(),
+            crate::backend::ColorDepth::Ansi16,
+            "a fresh driver's color depth must be a fixed default, not whatever \
+             this process's COLORTERM/TERM happen to say"
+        );
+    }
+
     use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
     use crate::types::{Color, WidgetId};
 
