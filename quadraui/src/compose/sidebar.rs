@@ -363,15 +363,23 @@ impl Sidebar {
     /// under the sidebar's own id, with `marker` before the active
     /// section's title, plus each view section's index in
     /// [`Self::sections`].
+    ///
+    /// The marker exists to tell one section apart from another when
+    /// several share the sidebar, so it is only painted when more than
+    /// one section is visible — a single-section sidebar's one section
+    /// is trivially "active" and a leading marker on it conveys nothing,
+    /// reading instead as a disclosure chevron whose collapse state
+    /// doesn't match the (always-expanded) content under it.
     pub fn view(&self, marker: &str) -> (MultiSectionView, Vec<usize>) {
         let mut map = Vec::new();
         let mut sections = Vec::new();
+        let visible_count = self.sections.iter().filter(|s| s.visible).count();
         for (idx, s) in self.sections.iter().enumerate() {
             if !s.visible {
                 continue;
             }
             let active = self.active_section == Some(idx);
-            let title = if active {
+            let title = if active && visible_count > 1 {
                 format!("{marker} {}", s.title)
             } else {
                 s.title.clone()

@@ -19,9 +19,9 @@ area 0 0 40 40
 | tools   │x                             |
 | date   2026-11-27                      |
 | combo   ▾                              |
-| num    0──+─┐                          |
-|        │  └─┘                          |
-|        └──-─┐                          |
+| num    ┌────┐                          |
+|        │0 +-│                          |
+|        └────┘                          |
 | radio  ( ) first                       |
 |        ( ) second                      |
 |                                        |
@@ -118,20 +118,16 @@ area 0 0 40 40
 18 9..10 fg=Rgb(120, 122, 135) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 18 10..40 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 19 0..8 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-19 8..9 fg=Rgb(220, 220, 220) bg=Rgb(48, 52, 64) mod=NONE ul=Reset
-19 9..11 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-19 11..12 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-19 12..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+19 8..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 19 14..40 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 20 0..8 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 20 8..9 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 20 9..11 fg=Rgb(220, 220, 220) bg=Rgb(48, 52, 64) mod=NONE ul=Reset
-20 11..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+20 11..13 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+20 13..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 20 14..40 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 21 0..8 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-21 8..11 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-21 11..12 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-21 12..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+21 8..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 21 14..40 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 22 0..8 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 22 8..11 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
@@ -177,8 +173,8 @@ area 0 0 33 22
 |   tools   │x                    |
 |   date   2026-11-27             |
 |   combo   ▾                     |
-|   num    0──+─┐                 |
-|             -─┐                 |
+|   num    ┌0───┐                 |
+|                                 |
 0 0..33 fg=Reset bg=Reset mod=NONE ul=Reset
 1 0..2 fg=Reset bg=Reset mod=NONE ul=Reset
 1 2..32 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
@@ -297,16 +293,12 @@ area 0 0 33 22
 19 32..33 fg=Reset bg=Reset mod=NONE ul=Reset
 20 0..2 fg=Reset bg=Reset mod=NONE ul=Reset
 20 2..10 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-20 10..11 fg=Rgb(220, 220, 220) bg=Rgb(48, 52, 64) mod=NONE ul=Reset
-20 11..13 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-20 13..14 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-20 14..16 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+20 10..11 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+20 11..12 fg=Rgb(220, 220, 220) bg=Rgb(48, 52, 64) mod=NONE ul=Reset
+20 12..16 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 20 16..32 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 20 32..33 fg=Reset bg=Reset mod=NONE ul=Reset
-21 0..13 fg=Reset bg=Reset mod=NONE ul=Reset
-21 13..14 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-21 14..16 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-21 16..33 fg=Reset bg=Reset mod=NONE ul=Reset
+21 0..33 fg=Reset bg=Reset mod=NONE ul=Reset
 == dropdown_open
 area 0 0 36 14
 | slider                             |
@@ -322,7 +314,7 @@ area 0 0 36 14
 | tools   │x                         |
 | date   2026-11-27                  |
 | combo   ▾                          |
-| num    0──+─┐                      |
+| num    ┌0───┐                      |
 0 0..36 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 1 0..1 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 1 1..2 fg=Rgb(120, 122, 135) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
@@ -376,10 +368,9 @@ area 0 0 36 14
 12 9..10 fg=Rgb(120, 122, 135) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 12 10..36 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 13 0..8 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-13 8..9 fg=Rgb(220, 220, 220) bg=Rgb(48, 52, 64) mod=NONE ul=Reset
-13 9..11 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-13 11..12 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-13 12..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+13 8..9 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+13 9..10 fg=Rgb(220, 220, 220) bg=Rgb(48, 52, 64) mod=NONE ul=Reset
+13 10..14 fg=Rgb(120, 160, 200) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 13 14..36 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 == labels_on_top
 area 0 0 28 30

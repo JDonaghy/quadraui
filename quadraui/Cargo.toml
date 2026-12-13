@@ -1569,6 +1569,21 @@ path = "examples/gtk_appshell_demo.rs"
 required-features = ["gtk"]
 
 [[example]]
+name = "tui_db_client"
+path = "examples/tui_db_client.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "gtk_db_client"
+path = "examples/gtk_db_client.rs"
+required-features = ["gtk"]
+
+[[example]]
+name = "macos_db_client"
+path = "examples/macos_db_client.rs"
+required-features = ["macos"]
+
+[[example]]
 name = "tui_help_layer"
 path = "examples/tui_help_layer.rs"
 required-features = ["tui"]

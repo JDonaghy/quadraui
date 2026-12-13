@@ -276,7 +276,14 @@ fn clicking_a_branch_title_selects_it_rather_than_expanding_it() {
 #[test]
 fn clicking_a_number_input_stepper_in_a_sidebar_steps_it() {
     let mut d = driver();
-    let (_, y) = at(&d, "Count");
+    let (_, label_y) = at(&d, "Count");
+    // The stepper glyphs paint one row below the "Count" label: that
+    // label sits on the field's own top border row, and `cell_paint` now
+    // puts `+`/`-` on the frame's interior row(s), not the border row
+    // itself (the fix this test covers — see `number_input.rs`'s
+    // `cell_paint` doc for why the old nested-box painter put them on
+    // the border row instead).
+    let y = label_y + 1.0;
     let row = d.styled_row(y as u16);
     let plus = row
         .iter()

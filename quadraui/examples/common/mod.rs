@@ -120,6 +120,7 @@ pub mod controls;
     all(feature = "macos", target_os = "macos")
 ))]
 pub mod data_table_app;
+pub mod db_client_app;
 pub mod demo;
 pub mod dialog_table_demo;
 pub mod diff_view_demo;
