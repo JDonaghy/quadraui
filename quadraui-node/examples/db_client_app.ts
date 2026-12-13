@@ -875,8 +875,12 @@ class DbClientApp {
       this.activeTabIdx = stillOpenIdx;
     } else {
       // The active tab was the one just closed -- land on its left
-      // neighbour, or the new last tab if it was the first.
-      this.activeTabIdx = Math.min(index, this.openTabs.length - 1);
+      // neighbour, or the new first tab if it was the first. `index - 1`,
+      // not `index`: after the splice above, the tab that used to be at
+      // `index + 1` has shifted into `index`, so clamping `index` itself
+      // (as this used to) lands one tab too far right, on the former
+      // *right* neighbour instead of the left one.
+      this.activeTabIdx = Math.max(0, index - 1);
       this._openTable(this.openTabs[this.activeTabIdx], false);
     }
   }
@@ -1797,8 +1801,21 @@ class DbClientApp {
 
   // --- events -------------------------------------------------------------
 
-  onEvent(event: unknown): void {
-    if (typeof event !== "object" || event === null) return;
+  // Returns `true` whenever this method has itself consumed `event` --
+  // required by `App`'s own contract (`js/app/runtime.ts`'s `_handle`):
+  // the framework's default quit-key check only fires when `onEvent`
+  // returns anything other than `true`. The editor and the terminal are
+  // host-owned text buffers (see this file's header doc) that see every
+  // unconsumed `KeyPressed` directly, so a bare, unclaimed `void` return
+  // here -- even right after inserting a character -- used to let a
+  // typed "q" both land in the buffer *and* quit the live session, the
+  // same bug this app's own `fake_terminal_response`/editor-buffer model
+  // on the Rust side is designed to avoid (`db_client_app.rs`: "a
+  // character that happens to collide with a global shortcut ... types
+  // into the mock session instead of firing it, the same way a real
+  // terminal would never let typing 'q' quit the host application").
+  onEvent(event: unknown): boolean {
+    if (typeof event !== "object" || event === null) return false;
     const obj = event as Record<string, unknown>;
 
     // Ctrl+K opens the palette globally -- "Palette, not CommandCenter" is
@@ -1808,28 +1825,28 @@ class DbClientApp {
       const kp = (obj as { KeyPressed: { key: { Char?: string }; modifiers?: { ctrl?: boolean } } }).KeyPressed;
       if (kp.key.Char === "k" && kp.modifiers?.ctrl === true) {
         this._openPalette();
-        return;
+        return true;
       }
     }
 
     if ("Palette" in obj) {
       const [, paletteEvent] = (obj as { Palette: [string, unknown] }).Palette;
       this._handlePaletteEvent(paletteEvent);
-      return;
+      return true;
     }
 
     if ("CommandCenterActivated" in obj) {
       const target = (obj as { CommandCenterActivated: { target: string } }).CommandCenterActivated.target;
       if (target === "Search") this._openPalette();
       else this.message = `${target} (no tab history in this tier yet)`;
-      return;
+      return true;
     }
 
     if ("DiffView" in obj) {
       const [, diffEvent] = (obj as { DiffView: [string, Record<string, unknown>] }).DiffView;
       if ("Scrolled" in diffEvent) this.diffScrollOffset = (diffEvent.Scrolled as { scroll_offset: number }).scroll_offset;
       else if ("PaneFocused" in diffEvent) this.diffFocusedPane = (diffEvent.PaneFocused as { pane: "Left" | "Right" }).pane;
-      return;
+      return true;
     }
 
     if ("Chart" in obj) {
@@ -1838,7 +1855,7 @@ class DbClientApp {
         const { series_idx, data_idx } = chartEvent.DataPointClicked as { series_idx: number; data_idx: number };
         this.message = `run ${data_idx + 1} (series ${series_idx}) clicked`;
       }
-      return;
+      return true;
     }
 
     if ("TabBar" in obj) {
@@ -1849,23 +1866,27 @@ class DbClientApp {
         const { from_index, to_index } = tabEvent.TabReordered as { from_index: number; to_index: number };
         this._reorderTab(from_index, to_index);
       }
-      return;
+      return true;
     }
 
     if (this.terminalOpen && "KeyPressed" in obj) {
       const key = (obj as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
       if (typeof key.Char === "string") {
         this.terminalInput += key.Char;
-        return;
+        return true;
       }
       if (key.Named === "Backspace") {
         this.terminalInput = this.terminalInput.slice(0, -1);
-        return;
+        return true;
       }
       if (key.Named === "Enter") {
         this._terminalSubmit();
-        return;
+        return true;
       }
+      // Terminal is open but this key isn't one of the above (an arrow
+      // key, Tab, ...) -- still swallow it so it can't leak through to
+      // tree navigation or the default quit-key check.
+      return true;
     }
 
     if ("ContextMenuItemActivated" in (event as Record<string, unknown>)) {
@@ -1873,35 +1894,38 @@ class DbClientApp {
       if (id.startsWith("db:ctx:open:")) this._openTable(id.slice("db:ctx:open:".length), true);
       else if (id.startsWith("db:ctx:copy:")) this.message = `copied "${id.slice("db:ctx:copy:".length)}"`;
       else if (id.startsWith("db:ctx:copy-row:")) this.message = `copied row ${id.slice("db:ctx:copy-row:".length)}`;
-      return;
+      return true;
     }
 
     if (this.app._focusedId === "db:editor" && "KeyPressed" in (event as Record<string, unknown>)) {
       const key = (event as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
       if (typeof key.Char === "string") {
         this._editorInsert(key.Char);
-        return;
+        return true;
       }
       if (key.Named === "Backspace") {
         this._editorBackspace();
-        return;
+        return true;
       }
       if (key.Named === "Left") {
         this._editorMove(-1);
-        return;
+        return true;
       }
       if (key.Named === "Right") {
         this._editorMove(1);
-        return;
+        return true;
       }
       if (key.Named === "Enter") {
         this._runQuery();
-        return;
+        return true;
       }
+      // Editor is focused but this key isn't one of the above -- same
+      // swallow-it-all reasoning as the terminal block above.
+      return true;
     }
 
     const name = keyName(event);
-    if (name === null) return;
+    if (name === null) return false;
     if (
       this.settingsOpen ||
       this.paletteOpen ||
@@ -1912,13 +1936,14 @@ class DbClientApp {
       this.multiQueryOpen ||
       this.exportWizardOpen
     )
-      return;
+      return true;
     this.message = "";
-    if (name === "Down") this._moveCursor(1);
-    else if (name === "Up") this._moveCursor(-1);
-    else if (name === "Right") this._expandCursor();
-    else if (name === "Left") this._collapseCursor();
-    else if (name === "Enter") this._openTableAtPath(this.treeCursor);
+    if (name === "Down") { this._moveCursor(1); return true; }
+    else if (name === "Up") { this._moveCursor(-1); return true; }
+    else if (name === "Right") { this._expandCursor(); return true; }
+    else if (name === "Left") { this._collapseCursor(); return true; }
+    else if (name === "Enter") { this._openTableAtPath(this.treeCursor); return true; }
+    return false;
   }
 
   private _moveCursor(delta: number): void {
@@ -1943,18 +1968,6 @@ class DbClientApp {
   }
 }
 
-function installQuitKey(db: DbClientApp): void {
-  const inner = db.onEvent.bind(db);
-  db.app.setOnEvent((event: unknown) => {
-    const name = keyName(event);
-    if (name === "q" || name === "Escape") {
-      db.app.stopLive();
-      return;
-    }
-    inner(event);
-  });
-}
-
 function runHeadless(db: DbClientApp): void {
   db.app.pushEvent({ KeyPressed: { key: { Named: "Down" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } });
   db.app.step();
@@ -1970,17 +1983,14 @@ exports.columnsFor = columnsFor;
 exports.rowsFor = rowsFor;
 exports.defaultSettings = defaultSettings;
 exports.schemaRows = schemaRows;
-exports.installQuitKey = installQuitKey;
 
 if (require.main === module) {
   const flags = new Set(process.argv.slice(2));
   const db = new DbClientApp();
 
   if (flags.has("--tui")) {
-    installQuitKey(db);
     db.app.runTui();
   } else if (flags.has("--native")) {
-    installQuitKey(db);
     db.app.runNative("quadraui db client");
   } else {
     runHeadless(db);

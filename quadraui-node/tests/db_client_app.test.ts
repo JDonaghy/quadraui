@@ -129,6 +129,43 @@ test("Backspace while the editor is focused deletes the character before the cur
   assert.equal(db.sqlLines[0], "SELECT 1");
 });
 
+// A bare "q"/"Escape" is the App framework's own default quit key,
+// checked only when onEvent's return value isn't literally `true`
+// (js/app/runtime.ts's `_handle`). The editor and terminal are
+// host-owned text buffers that see every unconsumed KeyPressed
+// directly -- onEvent must report `true` once it has inserted the
+// character, or the framework's own default quit check still fires
+// right behind it, silently ending the live session the instant a
+// typed query or command contains the letter "q".
+test("typing a letter that collides with the quit key doesn't quit while the editor is focused", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.focus("db:editor");
+  h.type("q");
+  assert.ok(db.sqlLines[0].endsWith("q"), `expected the "q" to land in the buffer, got ${db.sqlLines[0]}`);
+  assert.equal(db.app.step(), true, "the live session must not quit from a buffer-consumed keystroke");
+});
+
+test("typing a letter that collides with the quit key doesn't quit while the terminal is focused", () => {
+  const db = app();
+  db._openTerminal();
+  const h = harness(db.app);
+  h.refresh();
+  h.type("q");
+  assert.equal(db.terminalInput, "q");
+  assert.equal(db.app.step(), true, "the live session must not quit from a buffer-consumed keystroke");
+});
+
+test("a bare q or Escape with nothing focused still quits, same as a real terminal", () => {
+  const db1 = app();
+  harness(db1.app).press("q");
+  assert.equal(db1.app.step(), false);
+
+  const db2 = app();
+  harness(db2.app).press("Escape");
+  assert.equal(db2.app.step(), false);
+});
+
 // --- results table: resize + context menu -----------------------------------
 
 test("dragging a column divider resizes the results table", () => {
@@ -532,6 +569,30 @@ test("closing the active tab lands on its left neighbour, and closing the last t
   db["_closeTab"](0);
   assert.deepEqual(db.openTabs, []);
   assert.equal(db.selectedTable, null, "closing the last tab must clear the view");
+});
+
+test("closing an active middle tab also lands on its left neighbour, not its right", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTable"]("orders", true);
+  db["_openTable"]("products", true);
+  h.refresh();
+  db["_activateTab"](1); // "orders"
+  assert.equal(db.selectedTable, "orders");
+  db["_closeTab"](1);
+  assert.deepEqual(db.openTabs, ["users", "products"]);
+  assert.equal(db.selectedTable, "users", "closing an active middle tab must land on its left neighbour, not its right");
+});
+
+test("closing the active first tab lands on the new first tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTable"]("orders", true);
+  h.refresh();
+  db["_activateTab"](0); // "users"
+  db["_closeTab"](0);
+  assert.deepEqual(db.openTabs, ["orders"]);
+  assert.equal(db.selectedTable, "orders", "closing the active first tab must land on the new first tab");
 });
 
 // --- toast: wired only where the Rust port's own push_toast call sites apply ---
