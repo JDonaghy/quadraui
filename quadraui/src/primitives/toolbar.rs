@@ -3143,6 +3143,38 @@ pub(crate) mod native_surface_paint {
             };
             let is_hovered = child.clickable && hovered_id == child.action_id.as_ref();
             let is_pressed = child.clickable && pressed_id == child.action_id.as_ref();
+
+            // Same `spec: Some(..)` override the top-level `Action` arm
+            // in `paint` honours, just scoped to this one child's slot
+            // instead of the whole bar: a grouped button with a
+            // `ButtonSpec` gets the real filled/bordered pill chrome,
+            // not the flat highlight below. `is_focused` has no
+            // group-child equivalent of `bar.focused_index` to read, so
+            // it stays `false` here, same as the group painting no
+            // focus ring for any child today.
+            if let ToolbarButton::Action {
+                id,
+                enabled,
+                is_active,
+                spec: Some(spec),
+                ..
+            } = child_btn
+            {
+                let mut resolved = spec.clone();
+                resolved.disabled = resolved.disabled || !*enabled;
+                let resolved_button = resolved.to_button(*id, false);
+                button::native_surface_paint::paint(
+                    &resolved_button,
+                    surface,
+                    theme,
+                    r,
+                    &Style::default(),
+                    is_hovered,
+                    is_pressed || *is_active,
+                );
+                continue;
+            }
+
             let highlight = if child.is_active || is_pressed {
                 Some(theme.selected_bg)
             } else if is_hovered {
@@ -3860,6 +3892,98 @@ pub(crate) mod native_surface_paint {
             assert!(
                 labels.iter().any(|t| t.contains("List")),
                 "the inactive child's own label must still paint: {labels:?}"
+            );
+        }
+
+        /// A `Group` child carrying an explicit `spec` paints through
+        /// the shared `button::native_surface_paint::paint` path, same
+        /// as a top-level spec-backed `Action` — `theme.button_danger_bg()`
+        /// fills the child's own slot, not just this module's flat
+        /// highlight.
+        #[test]
+        fn group_child_with_spec_paints_through_the_shared_button_path() {
+            let mut danger_spec = crate::primitives::button::ButtonSpec::new("Delete");
+            danger_spec.variant = crate::primitives::button::ButtonVariant::Danger;
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![ToolbarButton::Group {
+                    id: WidgetId::new("actions"),
+                    exclusive: false,
+                    label: None,
+                    caption: None,
+                    items: vec![
+                        ToolbarButton::Action {
+                            spec: None,
+                            id: WidgetId::new("plain"),
+                            label: "Plain".to_string(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: String::new(),
+                        },
+                        mk_spec_action("actions:delete", "Delete", danger_spec),
+                    ],
+                }],
+                bg: None,
+                focused_index: None,
+                ..Default::default()
+            };
+            let measure = |btn: &ToolbarButton| {
+                ToolbarItemMeasure::new(match btn {
+                    ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
+                    ToolbarButton::Group { items, .. } => {
+                        let inner_measure = |b: &ToolbarButton| match b {
+                            ToolbarButton::Action { label, .. } => {
+                                label.chars().count() as f32 * 7.0 + 8.0
+                            }
+                            _ => 0.0,
+                        };
+                        items.iter().map(inner_measure).sum::<f32>()
+                            + crate::primitives::toolbar::GROUP_CHROME_PX
+                                * (items.len() as f32 + 1.0)
+                    }
+                    _ => 0.0,
+                })
+            };
+            let layout = bar.layout(0.0, 0.0, 200.0, 1.0, measure);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == theme.button_danger_bg()),
+                "a Group child with an explicit Danger spec must fill the \
+                 shared Button's danger colour, not just paint plain text; \
+                 fills were {:?}",
+                surface.fills,
+            );
+            let labels: Vec<&str> = surface
+                .text_runs
+                .iter()
+                .map(|(_, t, _)| t.as_str())
+                .collect();
+            assert!(
+                labels.iter().any(|t| t.contains("Delete")),
+                "the spec-backed child's label must still paint through the \
+                 shared Button path: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t.contains("Plain")),
+                "the sibling spec:None child must keep painting through \
+                 this module's own plain text path: {labels:?}"
             );
         }
 
