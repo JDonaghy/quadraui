@@ -4,11 +4,28 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# crates.io/docs.rs metadata. `readme` points *above* this
+# crate's own dir on purpose — the authoritative README lives at the repo
+# root (it documents the whole workspace, not just this crate).
+readme = "../README.md"
+documentation = "https://docs.rs/quadraui-syntax"
 description = "Tree-sitter syntax highlighting for quadraui's editor layers: incremental reparse driven by quadraui-text Edits, per-line highlight spans named by theme scope"
-# Same policy as quadraui-text: the editor-layer crates are versioned and
-# published together once that policy exists, so this one stays out of the
-# release pipeline until then.
-publish = false
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["syntax-highlighting", "tree-sitter", "parsing", "highlighting", "editor"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time,
+# so there is no local dry-run check for a typo here beyond this comment.
+categories = ["parsing", "text-editors"]
+# `tree-sitter` 0.26.13 (what this workspace's Cargo.lock resolves
+# `tree-sitter = "0.26"` to) declares `rust-version = "1.77"` itself —
+# the real floor of any dependency this crate pulls in. None of the
+# `tree-sitter-*` grammar crates or `streaming-iterator`/`proptest`
+# declare a higher one.
+rust-version = "1.77.0"
+# Internal-only fixtures/driver — nothing a consumer depending on this
+# crate needs at build or run time.
+exclude = ["tests/"]
 
 [features]
 # Every grammar is on by default; a consumer that only needs a few turns
@@ -59,7 +76,7 @@ latex = ["dep:codebook-tree-sitter-latex"]
 sql = ["dep:tree-sitter-sequel"]
 
 [dependencies]
-quadraui-text = { path = "../quadraui-text" }
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 tree-sitter = "0.26"
 streaming-iterator = "0.1.9"
 tree-sitter-rust = { version = "0.24", optional = true }

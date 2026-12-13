@@ -4,14 +4,38 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# crates.io/docs.rs metadata. `readme` points *above* this crate's own dir
+# on purpose — the authoritative README lives at the repo root (it
+# documents the whole workspace, not just this crate), and cargo copies
+# whatever `readme` resolves to into the package root under its original
+# filename at pack time — same pattern `quadraui`'s own `readme` field
+# uses.
+readme = "../README.md"
 description = "VS Code-style editing engine for quadraui's editor layers: EditEngine/HostContext on top of quadraui-text's buffer/selection/key/effect seam"
-# Same policy as quadraui-text/quadraui-editor/quadraui-syntax/quadraui-vim:
-# the editor-layer crates are versioned and published together once that
-# policy exists, so this one stays out of the release pipeline until then.
-publish = false
+documentation = "https://docs.rs/quadraui-edit"
+# crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
+# `-`/`_`/digits only.
+keywords = ["editing", "vscode", "undo", "cursor", "selection"]
+# Must be slugs from https://crates.io/category_slugs — `cargo publish`
+# rejects an unrecognised one at upload time, not at `cargo package` time,
+# so there is no local dry-run check for a typo here beyond this comment.
+categories = ["text-editors"]
+# The oldest compiler a *consumer* can build this crate with, not the
+# toolchain this repo's own CI/devs use (`rust-toolchain.toml`) — don't
+# bump this to track a `rust-toolchain.toml` bump, only when a dependency
+# update actually raises the real floor below. This is the floor shared
+# by the whole editor-layer crate group (quadraui-text/quadraui-editor/
+# quadraui-syntax/quadraui-vim/quadraui-edit), not computed independently
+# per crate.
+rust-version = "1.77.0"
+# Package hygiene, mirroring quadraui/Cargo.toml's own `tests/`/`benches/`
+# exclude: the `tests/corpus/*.toml` fixtures and the `tests/vscode_corpus.rs`
+# driver are internal-only fixture-corpus test machinery, not needed to
+# build or use the published crate.
+exclude = ["tests/"]
 
 [dependencies]
-quadraui-text = { path = "../quadraui-text" }
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 
 [dev-dependencies]
 # The VS Code fixture-corpus runner (`tests/vscode_corpus.rs`) deserialises
