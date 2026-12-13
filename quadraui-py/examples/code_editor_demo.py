@@ -3,8 +3,12 @@
 fired instead of saving (there's nothing to save here). Ctrl-Q quits.
 
     maturin develop
-    python quadraui-py/examples/code_editor_demo.py
+    python quadraui-py/examples/code_editor_demo.py --tui      # a real terminal
+    python quadraui-py/examples/code_editor_demo.py --native   # a native window
+    python quadraui-py/examples/code_editor_demo.py            # headless smoke run
 """
+
+import sys
 
 from quadraui.app import App, CodeEditor, Column, Document, Text
 
@@ -40,4 +44,12 @@ def on_event(event):
 
 
 app = App(60, 16, view=view, on_event=on_event)
-app.run_tui()
+
+flags = set(sys.argv[1:])
+if "--tui" in flags:
+    app.run_tui()
+elif "--native" in flags:
+    app.run_native(title="quadraui code editor")
+else:
+    app.step()
+    print(app.screen())
