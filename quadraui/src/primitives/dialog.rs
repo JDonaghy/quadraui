@@ -780,7 +780,11 @@ impl Dialog {
         // other `DialogInput` variant occupies.
         let input_h = match &self.input {
             Some(DialogInput::Form(form)) => {
-                line_height * form.total_field_rows().max(1.0) + form.spacing.padding
+                // `Form::layout` insets its content box by `padding` on
+                // every edge (top *and* bottom both consume it), so the
+                // dialog must reserve `padding * 2.0`, not `padding`, or
+                // the form's last row clips.
+                line_height * form.total_field_rows().max(1.0) + form.spacing.padding * 2.0
             }
             Some(DialogInput::ContentSlot(slot)) => {
                 slot.height.unwrap_or(viewport.height / 3.0).max(0.0)
@@ -1671,7 +1675,13 @@ pub(crate) fn cell_measure(dialog: &Dialog, viewport: Rect) -> DialogMeasure {
     // whatever height the host asked for, not the single row every other
     // `DialogInput` variant occupies.
     let input_h = match &dialog.input {
-        Some(DialogInput::Form(form)) => form.total_field_rows().max(1.0) + form.spacing.padding,
+        // `Form::layout` insets its content box by `padding` on every
+        // edge (top *and* bottom both consume it), so the dialog must
+        // reserve `padding * 2.0`, not `padding`, or the form's last
+        // row clips.
+        Some(DialogInput::Form(form)) => {
+            form.total_field_rows().max(1.0) + form.spacing.padding * 2.0
+        }
         Some(DialogInput::ContentSlot(slot)) => {
             slot.height.unwrap_or(viewport.height / 3.0).max(0.0)
         }
@@ -3585,6 +3595,70 @@ mod tests {
         let d = base_dialog(Some(DialogInput::Form(two_field_form())));
         let measure = d.measure_generic(1.0, 1.0, viewport(), 0.0);
         assert_eq!(measure.input_height, 4.0);
+    }
+
+    /// `Form::layout` insets its content box by `FormSpacing::padding`
+    /// on every edge, so it needs `padding * 2.0` of vertical room
+    /// beyond the fields themselves. `measure_generic`'s `input_height`
+    /// must reserve exactly that: fed back into `Form::layout` as the
+    /// viewport height, every field row — including the last — comes
+    /// back unclipped.
+    #[test]
+    fn measure_generic_form_padding_fits_every_row_unclipped() {
+        let mut form = two_field_form();
+        form.spacing.padding = 8.0;
+        let d = base_dialog(Some(DialogInput::Form(form.clone())));
+        let line_height = 10.0;
+        let measure = d.measure_generic(1.0, line_height, viewport(), 0.0);
+
+        // 4 total field rows * 10.0 + padding * 2.0 == 56.0.
+        assert_eq!(measure.input_height, 56.0);
+
+        let layout = form.layout(300.0, measure.input_height, |i| {
+            let rows = form.field_rows(&form.fields[i]);
+            crate::primitives::form::FormFieldMeasure::new(rows * line_height)
+        });
+        assert_eq!(
+            layout.visible_fields.len(),
+            form.fields.len(),
+            "every field fits, none scrolled or clipped off"
+        );
+        let last = layout.visible_fields.last().unwrap();
+        let expected_last_h = form.field_rows(&form.fields[1]) * line_height;
+        assert_eq!(
+            last.bounds.height, expected_last_h,
+            "the form's last row is not clipped"
+        );
+    }
+
+    /// Same shortfall, on the TUI cell-grid formula `cell_measure` uses
+    /// instead of `measure_generic_inner`.
+    #[test]
+    fn cell_measure_form_padding_fits_every_row_unclipped() {
+        let mut form = two_field_form();
+        form.spacing.padding = 2.0;
+        let d = base_dialog(Some(DialogInput::Form(form.clone())));
+        let viewport = Rect::new(0.0, 0.0, 100.0, 30.0);
+        let m = cell_measure(&d, viewport);
+
+        // 4 total field rows + padding * 2.0 == 8.0.
+        assert_eq!(m.input_height, 8.0);
+
+        let layout = form.layout(m.width, m.input_height, |i| {
+            let rows = form.field_rows(&form.fields[i]);
+            crate::primitives::form::FormFieldMeasure::new(rows)
+        });
+        assert_eq!(
+            layout.visible_fields.len(),
+            form.fields.len(),
+            "every field fits, none scrolled or clipped off"
+        );
+        let last = layout.visible_fields.last().unwrap();
+        let expected_last_h = form.field_rows(&form.fields[1]);
+        assert_eq!(
+            last.bounds.height, expected_last_h,
+            "the form's last row is not clipped"
+        );
     }
 
     /// `layout` reserves `input_bounds` tall enough for every field when
