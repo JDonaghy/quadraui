@@ -525,6 +525,7 @@ class DataTableEvent(TypedDict):
     ScrollChanged: NotRequired[_DataTableEventScrollChanged]  # The widget scrolled — a wheel, a scrollbar gesture, or a cursor move brought its row into view.
     ColumnFocused: NotRequired[_DataTableEventColumnFocused]  # Left/Right moved the keyboard's column cursor to `col`.
     ContextMenuRequested: NotRequired[_DataTableEventContextMenuRequested]  # The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in.
+    HeaderContextMenuRequested: NotRequired[_DataTableEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in.
     RowClicked: NotRequired[_DataTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button.
     KeyPressed: NotRequired[_DataTableEventKeyPressed]  # A key was pressed while the table had focus.
 
@@ -2229,12 +2230,14 @@ class TreeTableControllerWireEvent(TypedDict):
     ChildrenRequested: NotRequired[_TreeTableControllerWireEventChildrenRequested]  # A lazy branch (`has_children` with no `children`) was expanded for the first time.
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
     ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
+    HeaderContextMenuRequested: NotRequired[_TreeTableControllerWireEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer.
     ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableControllerWireEventSelectionSet]  # The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set.
 
 class TreeTableEvent(TypedDict):
     """Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index."""
     SortChanged: NotRequired[_TreeTableEventSortChanged]  # A header click asked for a sort by `col`: ascending, unless the table is already sorted ascending by `col`.
+    HeaderContextMenuRequested: NotRequired[_TreeTableEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — see `crate::DataTableEvent::HeaderContextMenuRequested`.
     RowActivated: NotRequired[_TreeTableEventRowActivated]  # Enter (or the assistive "activate" action) on the selected row.
     RowSelected: NotRequired[_TreeTableEventRowSelected]  # User selected a row — arrow-key navigation or a plain single click.
     RowDoubleClicked: NotRequired[_TreeTableEventRowDoubleClicked]  # User double-clicked a row.
@@ -2510,6 +2513,10 @@ class _DataTableEventContextMenuRequested(TypedDict):
 
 class _DataTableEventHeaderClicked(TypedDict):
     col: int
+
+class _DataTableEventHeaderContextMenuRequested(TypedDict):
+    col: int
+    position: Point
 
 class _DataTableEventKeyPressed(TypedDict):
     key: str
@@ -3462,6 +3469,10 @@ class _TreeTableControllerWireEventContextMenuRequested(TypedDict):
     id: str
     position: Point
 
+class _TreeTableControllerWireEventHeaderContextMenuRequested(TypedDict):
+    col: int
+    position: Point
+
 class _TreeTableControllerWireEventRowActivated(TypedDict):
     id: str
 
@@ -3490,6 +3501,10 @@ class _TreeTableEventColumnResized(TypedDict):
 class _TreeTableEventContextMenuRequested(TypedDict):
     idx: int
     path: List[int]
+    position: Point
+
+class _TreeTableEventHeaderContextMenuRequested(TypedDict):
+    col: int
     position: Point
 
 class _TreeTableEventKeyPressed(TypedDict):

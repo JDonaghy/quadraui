@@ -795,6 +795,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_DataTableEventColumnResized`](#wire-_datatableeventcolumnresized)
 - [`_DataTableEventContextMenuRequested`](#wire-_datatableeventcontextmenurequested)
 - [`_DataTableEventHeaderClicked`](#wire-_datatableeventheaderclicked)
+- [`_DataTableEventHeaderContextMenuRequested`](#wire-_datatableeventheadercontextmenurequested)
 - [`_DataTableEventKeyPressed`](#wire-_datatableeventkeypressed)
 - [`_DataTableEventRowActivated`](#wire-_datatableeventrowactivated)
 - [`_DataTableEventRowClicked`](#wire-_datatableeventrowclicked)
@@ -1014,6 +1015,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableControllerWireEventChildrenRequested`](#wire-_treetablecontrollerwireeventchildrenrequested)
 - [`_TreeTableControllerWireEventColumnResized`](#wire-_treetablecontrollerwireeventcolumnresized)
 - [`_TreeTableControllerWireEventContextMenuRequested`](#wire-_treetablecontrollerwireeventcontextmenurequested)
+- [`_TreeTableControllerWireEventHeaderContextMenuRequested`](#wire-_treetablecontrollerwireeventheadercontextmenurequested)
 - [`_TreeTableControllerWireEventRowActivated`](#wire-_treetablecontrollerwireeventrowactivated)
 - [`_TreeTableControllerWireEventRowSelected`](#wire-_treetablecontrollerwireeventrowselected)
 - [`_TreeTableControllerWireEventSelectionSet`](#wire-_treetablecontrollerwireeventselectionset)
@@ -1022,6 +1024,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableEventChildrenRequested`](#wire-_treetableeventchildrenrequested)
 - [`_TreeTableEventColumnResized`](#wire-_treetableeventcolumnresized)
 - [`_TreeTableEventContextMenuRequested`](#wire-_treetableeventcontextmenurequested)
+- [`_TreeTableEventHeaderContextMenuRequested`](#wire-_treetableeventheadercontextmenurequested)
 - [`_TreeTableEventKeyPressed`](#wire-_treetableeventkeypressed)
 - [`_TreeTableEventRowActivated`](#wire-_treetableeventrowactivated)
 - [`_TreeTableEventRowClicked`](#wire-_treetableeventrowclicked)
@@ -1953,6 +1956,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ScrollChanged` | `_DataTableEventScrollChanged` | The widget scrolled — a wheel, a scrollbar gesture, or a cursor move brought its row into view. |
 | `ColumnFocused` | `_DataTableEventColumnFocused` | Left/Right moved the keyboard's column cursor to `col`. |
 | `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in. |
+| `HeaderContextMenuRequested` | `_DataTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
 | `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
 
@@ -4646,6 +4650,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ChildrenRequested` | `_TreeTableControllerWireEventChildrenRequested` | A lazy branch (`has_children` with no `children`) was expanded for the first time. |
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
 | `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
+| `HeaderContextMenuRequested` | `_TreeTableControllerWireEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer. |
 | `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape. |
 | `SelectionSet` | `_TreeTableControllerWireEventSelectionSet` | The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. |
 
@@ -4659,6 +4664,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Tag | Payload type | Description |
 | --- | --- | --- |
 | `SortChanged` | `_TreeTableEventSortChanged` | A header click asked for a sort by `col`: ascending, unless the table is already sorted ascending by `col`. |
+| `HeaderContextMenuRequested` | `_TreeTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — see `crate::DataTableEvent::HeaderContextMenuRequested`. |
 | `RowActivated` | `_TreeTableEventRowActivated` | Enter (or the assistive "activate" action) on the selected row. |
 | `RowSelected` | `_TreeTableEventRowSelected` | User selected a row — arrow-key navigation or a plain single click. |
 | `RowDoubleClicked` | `_TreeTableEventRowDoubleClicked` | User double-clicked a row. |
@@ -5187,6 +5193,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
+
+<a id="wire-_datatableeventheadercontextmenurequested"></a>
+#### `_DataTableEventHeaderContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `position` | `Point` | yes |  |
 
 <a id="wire-_datatableeventkeypressed"></a>
 #### `_DataTableEventKeyPressed`
@@ -7052,6 +7066,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `id` | `string` | yes |  |
 | `position` | `Point` | yes |  |
 
+<a id="wire-_treetablecontrollerwireeventheadercontextmenurequested"></a>
+#### `_TreeTableControllerWireEventHeaderContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
 <a id="wire-_treetablecontrollerwireeventrowactivated"></a>
 #### `_TreeTableControllerWireEventRowActivated`
 
@@ -7112,6 +7134,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `idx` | `number` | yes |  |
 | `path` | `number[]` | yes |  |
+| `position` | `Point` | yes |  |
+
+<a id="wire-_treetableeventheadercontextmenurequested"></a>
+#### `_TreeTableEventHeaderContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
 | `position` | `Point` | yes |  |
 
 <a id="wire-_treetableeventkeypressed"></a>
