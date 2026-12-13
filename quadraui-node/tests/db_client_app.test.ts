@@ -183,6 +183,103 @@ test("the status bar shows the active connection, table and row count", () => {
   assert.ok(status.text.includes("3 rows"));
 });
 
+// --- top menu bar (real MenuBar/Menu/MenuItem nodes) --------------------------
+
+test("the menu bar shows File/Edit/Query/Help, and Edit is disabled", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("File", "Edit", "Query", "Help");
+  h.focus("db:menu-bar");
+  h.press("F10");
+  h.press("Right"); // bar focus starts on File -> step to Edit
+  h.press("Enter");
+  h.assertNotText("Undo"); // a disabled menu's dropdown never opens
+});
+
+test("File > Save Query activates the same action as the toolbar's Save button", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.focus("db:menu-bar");
+  h.press("F10");
+  h.press("Enter"); // opens "File" (the bar's first item)
+  h.clickText("Save Query");
+  assert.equal(db.message, "query saved");
+});
+
+test("Query > Run Query re-runs the active table's query", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0];
+  h.refresh();
+  h.press("Enter"); // open "users" so there's something to re-run
+  h.clickText("Query"); // a bar-item click opens its dropdown directly
+  h.clickText("Run Query");
+  h.assertText("ran query against users");
+});
+
+// --- command center: breadcrumb-style search label, Search opens the palette --
+
+test("the command center shows the active connection/table as its search label", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [1]; // "orders"
+  h.refresh();
+  h.press("Enter");
+  h.assertText("local_postgres / orders");
+});
+
+test("clicking the command center's search label opens the palette", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("local_postgres / users");
+  assert.ok(db.paletteOpen);
+  h.assertText("Go to anywhere");
+});
+
+// --- palette (Ctrl+K): fuzzy-ish filter, confirm runs the action, Escape cancels
+
+test("Ctrl+K opens the palette; typing filters it to matching actions", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("k", { ctrl: true });
+  assert.ok(db.paletteOpen);
+  h.assertText("Run query", "orders", "products", "Save query");
+  h.focus("db:palette");
+  h.type("ord");
+  assert.equal(db.paletteQuery, "ord");
+  h.assertText("orders");
+  h.assertNotText("products", "Save query");
+});
+
+test("confirming a filtered palette item runs it and closes the palette", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("k", { ctrl: true });
+  h.focus("db:palette");
+  h.type("orders");
+  // A single click only highlights a row (`PaletteEvent::SelectionChanged`)
+  // -- confirming takes Enter or a double-click, per `palette.rs`'s own
+  // `handle()`. Enter is the realistic "type then confirm" palette UX.
+  h.press("Enter");
+  assert.equal(db.selectedTable, "orders");
+  assert.equal(db.paletteOpen, false);
+  h.assertNotText("Go to anywhere");
+});
+
+test("Escape closes the palette without running anything", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0];
+  h.refresh();
+  h.press("Enter"); // open "users"
+  h.press("k", { ctrl: true });
+  h.focus("db:palette");
+  h.type("orders");
+  h.press("Escape");
+  assert.equal(db.paletteOpen, false);
+  assert.equal(db.selectedTable, "users", "Escape must not have confirmed a filtered item");
+});
+
 // --- settings: real draft/commit round trip -----------------------------------
 
 test("Save commits every changed settings field; Cancel discards them", () => {

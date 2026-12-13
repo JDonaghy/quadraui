@@ -12,11 +12,26 @@
 // see the plan): the AI assistant panel (Chat -- no constructible wire
 // descriptor, filed as quadraui#3421), the export wizard's embedded
 // destination picker (no embeddable PathPicker descriptor, filed as
-// quadraui#3422), Palette/CommandCenter, AppMenu/shell assembly, schema
-// diff, ER diagram, multi-statement tab, performance tab, terminal tab,
-// tab drag-reorder, toasts, and the connections grid view.
+// quadraui#3422), schema diff, ER diagram, multi-statement tab,
+// performance tab, terminal tab, tab drag-reorder, toasts, and the
+// connections grid view.
 //
-// Two real, worth-naming divergences from the Rust port, both because of
+// Phase 3 step 2 batch (a) adds the top menu bar (`MenuBar`/`Menu`/
+// `MenuItem`/`MenuSeparator` -- real `nodes.ts` constructors) plus a
+// hand-built `Palette` (Ctrl+K) and `CommandCenter` leaf: neither is one
+// of `showOverlay`'s nine kinds, neither has a `nodes.ts` constructor, and
+// there was no existing example anywhere in this repo to build from --
+// `rawLeaf` below builds their wire shape directly from `js/wire.d.ts`'s
+// own field names, the same way every `nodes.ts` constructor's own
+// `build()` does, just inlined here instead of landing in the shared
+// library file (out of scope for an app-level need; see the plan). The
+// `&File`/`&Edit`/`&Query`/`&Help` menus and the palette's own action set
+// are trimmed to what this tier's app actually does -- no `&View` menu
+// (its Rust targets -- sidebar/output-panel/AI toggle, terminal -- don't
+// exist in this port yet) and no schema-diff/ER-diagram/export-wizard
+// palette entries, for the same reason.
+//
+// Three real, worth-naming divergences from the Rust port, all because of
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
 // workarounds -- the sanctioned shape for each):
 //
@@ -30,13 +45,18 @@
 //     sanctioned way to route a `Form`'s per-field callbacks through
 //     `actions.showOverlay("layout_dialog", ...)` (that overlay's content
 //     must already be a built wire tree, and nothing walks a `Form` node's
-//     `extraCallbacks` into `App._registry` for you). Settings is instead
-//     a second full pane the Settings toolbar button swaps the body to --
-//     the same shape `examples/settings_app.ts` already uses for an
-//     inline settings form, not a floating modal. The Settings *fields*
-//     are the real ready-tier capability under test here; the container
-//     is deliberately the plain, fully-supported shape instead of an
+//     `extraCallbacks` into `App._registry` for you). Settings and the
+//     Palette are each a second full pane the gear button / Ctrl+K swap
+//     the body to -- the same shape `examples/settings_app.ts` already
+//     uses for an inline settings form, not a floating modal. The
+//     Settings/Palette *fields* are the real ready-tier (or, for Palette,
+//     hand-built-leaf) capability under test here; the container is
+//     deliberately the plain, fully-supported shape instead of an
 //     unsupported one.
+//  3. `CommandCenterActivated`/the raw `Palette` event both arrive as
+//     plain top-level `UiEvent` keys (confirmed in `js/wire.d.ts`), the
+//     same as `ContextMenuItemActivated` already handled below -- neither
+//     needed (or could use) a `nodes.ts`-style `on*` callback table entry.
 //
 // Run headless (default), `--tui`, or `--native`:
 //
@@ -57,6 +77,10 @@ const {
   DropdownField,
   Editor,
   Form,
+  Menu,
+  MenuBar,
+  MenuItem,
+  MenuSeparator,
   Row,
   Split,
   StatusBar,
@@ -67,7 +91,7 @@ const {
   keyName,
 } = require("@quadraui/node/app");
 
-import type { Renderable } from "../js/app/index";
+import type { Node, Renderable } from "../js/app/index";
 import type {
   Color,
   Column as ColumnDescriptor,
@@ -78,6 +102,26 @@ import type {
   TreeRow,
   TreeStyle,
 } from "../js/wire";
+
+// --- a hand-built leaf for a wire-typed primitive with no `nodes.ts`
+// constructor (`Palette`, `CommandCenter`) -- see the header doc above.
+// `payload` must already be in wire shape (snake_case field names); `id`
+// is merged in last so an explicit `id` field in `payload` can't collide
+// with the tree-resolved one. `contentSized: true` marks it `"Content"`-
+// sized (its own natural height) as a `Column`/`Row` child, the same
+// default `MenuBar`'s own `nodes.ts` constructor carries, instead of
+// claiming an equal share of the stack. -----------------------------------
+
+function rawLeaf(kind: string, id: string, payload: Record<string, unknown>, contentSized = false): Node {
+  const node: Node = {
+    kind,
+    id,
+    callbacks: {},
+    children: {},
+    build: (nodeId: string) => ({ id: nodeId, [kind]: { ...payload, id: nodeId } }),
+  };
+  return contentSized ? { ...node, layout: { size: "Content" } } : node;
+}
 
 // --- design tokens, matching the Electron reference + the Rust port's own
 // `ACCENT_COLOR`/`TOOLBAR_BG`/`DIVIDER_COLOR` (`db_client_app.rs`) ---------
@@ -271,6 +315,10 @@ class DbClientApp {
   settings: AppSettings = defaultSettings();
   settingsDraft: AppSettings = defaultSettings();
 
+  paletteOpen = false;
+  paletteQuery = "";
+  paletteSelectedIdx = 0;
+
   message = "";
   app: InstanceType<typeof App>;
 
@@ -389,6 +437,148 @@ class DbClientApp {
   private _cancelSettings(): void {
     this.settingsOpen = false;
     this.message = "settings discarded";
+  }
+
+  // --- palette (Ctrl+K): trimmed to what this tier's app actually does --
+  // "Run query" (only once a table is open), every table name, "Save
+  // query" -- the same subset of `db_client_app.rs`'s own
+  // `palette_actions()` that maps onto features this port has today. -----
+
+  private _paletteActions(): { label: string; run: () => void }[] {
+    const actions: { label: string; run: () => void }[] = [];
+    if (this.selectedTable !== null) actions.push({ label: "Run query", run: () => this._runQuery() });
+    for (const table of this._connection.tables) {
+      actions.push({ label: table, run: () => this._openTable(table, true) });
+    }
+    actions.push({ label: "Save query", run: () => (this.message = "query saved") });
+    return actions;
+  }
+
+  private _filteredPaletteActions(): { label: string; run: () => void }[] {
+    const q = this.paletteQuery.toLowerCase();
+    return this._paletteActions().filter((a) => a.label.toLowerCase().includes(q));
+  }
+
+  private _openPalette(): void {
+    this.settingsOpen = false;
+    this.paletteOpen = true;
+    this.paletteQuery = "";
+    this.paletteSelectedIdx = 0;
+  }
+
+  private _handlePaletteEvent(paletteEvent: unknown): void {
+    if (paletteEvent === "Closed") {
+      this.paletteOpen = false;
+      return;
+    }
+    const pe = paletteEvent as Record<string, { value?: string; idx?: number }>;
+    if ("QueryChanged" in pe) {
+      this.paletteQuery = pe.QueryChanged.value ?? "";
+      this.paletteSelectedIdx = 0;
+      return;
+    }
+    if ("SelectionChanged" in pe) {
+      this.paletteSelectedIdx = pe.SelectionChanged.idx ?? 0;
+      return;
+    }
+    if ("ItemConfirmed" in pe) {
+      const idx = pe.ItemConfirmed.idx ?? -1;
+      const action = this._filteredPaletteActions()[idx];
+      this.paletteOpen = false;
+      if (action) action.run();
+    }
+  }
+
+  private _onMenuActivate(itemId: string): void {
+    switch (itemId) {
+      case "menu:file:save":
+        this.message = "query saved";
+        break;
+      case "menu:file:quit":
+        this.app.stopLive();
+        break;
+      case "menu:query:run":
+        this._runQuery();
+        break;
+      case "menu:query:palette":
+        this._openPalette();
+        break;
+      default:
+        // No tab/connection-dialog/doc system in this tier yet -- honest
+        // placeholder rather than a fake action.
+        this.message = `${itemId} (not wired yet in this tier)`;
+    }
+  }
+
+  // --- top menu bar + command center --------------------------------------
+
+  private _menuBarLeaf(): Renderable {
+    const menus = [
+      Menu(
+        "&File",
+        [
+          MenuItem("New Query", { id: "menu:file:new-query", keyEquivalent: "Ctrl+T" }),
+          MenuItem("Save Query", { id: "menu:file:save", keyEquivalent: "Ctrl+S" }),
+          MenuSeparator(),
+          MenuItem("Close Tab", { id: "menu:file:close-tab", keyEquivalent: "Ctrl+W" }),
+          MenuSeparator(),
+          MenuItem("Quit", { id: "menu:file:quit" }),
+        ],
+        { id: "menu:file" },
+      ),
+      Menu(
+        "&Edit",
+        [
+          MenuItem("Undo", { id: "menu:edit:undo" }),
+          MenuItem("Redo", { id: "menu:edit:redo" }),
+          MenuSeparator(),
+          MenuItem("Cut", { id: "menu:edit:cut" }),
+          MenuItem("Copy", { id: "menu:edit:copy" }),
+          MenuItem("Paste", { id: "menu:edit:paste" }),
+        ],
+        { id: "menu:edit", enabled: false },
+      ),
+      Menu(
+        "&Query",
+        [
+          MenuItem("Run Query", { id: "menu:query:run", keyEquivalent: "Ctrl+Enter" }),
+          MenuSeparator(),
+          MenuItem("Command Palette...", { id: "menu:query:palette", keyEquivalent: "Ctrl+K" }),
+        ],
+        { id: "menu:query" },
+      ),
+      Menu(
+        "&Help",
+        [MenuItem("Documentation", { id: "menu:help:docs" }), MenuItem("About", { id: "menu:help:about" })],
+        { id: "menu:help" },
+      ),
+    ];
+    return MenuBar(menus, { id: "db:menu-bar", onActivate: (itemId: string) => this._onMenuActivate(itemId) });
+  }
+
+  private _commandCenterLeaf(): Renderable {
+    return rawLeaf(
+      "command_center",
+      "db:command-center",
+      {
+        back_enabled: true,
+        forward_enabled: true,
+        search_label: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
+      },
+      true,
+    );
+  }
+
+  private _paletteLeaf(): Renderable {
+    const items = this._filteredPaletteActions().map((a) => ({ text: plain(a.label) }));
+    const selected = Math.max(0, Math.min(items.length - 1, this.paletteSelectedIdx));
+    return rawLeaf("palette", "db:palette", {
+      title: "Go to anywhere",
+      has_focus: true,
+      query: this.paletteQuery,
+      selected_idx: items.length === 0 ? 0 : selected,
+      items,
+    });
   }
 
   // --- view -------------------------------------------------------------
@@ -543,35 +733,73 @@ class DbClientApp {
   }
 
   private _view(): Renderable {
-    if (this.settingsOpen) {
-      return Split(this._settingsLeaf(), this._statusLeaf(), {
+    let body: Renderable;
+    if (this.paletteOpen) {
+      body = Split(this._paletteLeaf(), this._statusLeaf(), {
+        id: "db:palette-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
+    } else if (this.settingsOpen) {
+      body = Split(this._settingsLeaf(), this._statusLeaf(), {
         id: "db:settings-outer",
         orientation: "vertical",
         ratio: 0.9,
         firstMin: 3.0,
         secondMin: 1.0,
       });
+    } else {
+      const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
+        id: "db:body-split",
+        orientation: "vertical",
+        ratio: 0.4,
+      });
+      const main = Split(this._sidebarLeaf(), Column([this._toolbarLeaf(), editorAndResults]), {
+        id: "db:main-split",
+        ratio: 0.25,
+      });
+      body = Split(main, this._statusLeaf(), {
+        id: "db:outer",
+        orientation: "vertical",
+        ratio: 0.93,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
     }
-    const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
-      id: "db:body-split",
-      orientation: "vertical",
-      ratio: 0.4,
-    });
-    const body = Column([this._toolbarLeaf(), editorAndResults]);
-    const main = Split(this._sidebarLeaf(), body, { id: "db:main-split", ratio: 0.25 });
-    return Split(main, this._statusLeaf(), {
-      id: "db:outer",
-      orientation: "vertical",
-      ratio: 0.93,
-      firstMin: 3.0,
-      secondMin: 1.0,
-    });
+    return Column([this._menuBarLeaf(), this._commandCenterLeaf(), body]);
   }
 
   // --- events -------------------------------------------------------------
 
   onEvent(event: unknown): void {
     if (typeof event !== "object" || event === null) return;
+    const obj = event as Record<string, unknown>;
+
+    // Ctrl+K opens the palette globally -- "Palette, not CommandCenter" is
+    // the Rust port's own module doc for why this isn't routed through
+    // `CommandCenterTarget::Search` alone.
+    if ("KeyPressed" in obj) {
+      const kp = (obj as { KeyPressed: { key: { Char?: string }; modifiers?: { ctrl?: boolean } } }).KeyPressed;
+      if (kp.key.Char === "k" && kp.modifiers?.ctrl === true) {
+        this._openPalette();
+        return;
+      }
+    }
+
+    if ("Palette" in obj) {
+      const [, paletteEvent] = (obj as { Palette: [string, unknown] }).Palette;
+      this._handlePaletteEvent(paletteEvent);
+      return;
+    }
+
+    if ("CommandCenterActivated" in obj) {
+      const target = (obj as { CommandCenterActivated: { target: string } }).CommandCenterActivated.target;
+      if (target === "Search") this._openPalette();
+      else this.message = `${target} (no tab history in this tier yet)`;
+      return;
+    }
 
     if ("ContextMenuItemActivated" in (event as Record<string, unknown>)) {
       const id = (event as { ContextMenuItemActivated: string }).ContextMenuItemActivated;
@@ -607,7 +835,7 @@ class DbClientApp {
 
     const name = keyName(event);
     if (name === null) return;
-    if (this.settingsOpen) return;
+    if (this.settingsOpen || this.paletteOpen) return;
     this.message = "";
     if (name === "Down") this._moveCursor(1);
     else if (name === "Up") this._moveCursor(-1);
