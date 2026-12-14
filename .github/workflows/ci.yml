@@ -2535,18 +2535,23 @@ jobs:
             exit 1
           fi
 
-      # Same mechanism the `downstream` job above uses for coord-tui's
-      # pinned git+rev dependency: a `paths` override matches by package
-      # name regardless of what source (a crates.io version, in this case)
-      # the manifest declares, redirecting it onto this PR's checkout
-      # instead.
+      # A `.cargo/config.toml` `paths` override still requires Cargo to
+      # resolve the manifest's version requirement against the registry
+      # before substituting the local source — it does not bypass
+      # resolution. That silently breaks this job the moment the crate's
+      # own next version isn't on crates.io yet (any develop-based PR once
+      # `release.py prepare` has bumped the pin, and every develop -> main
+      # promotion PR, since publishing only happens on merge to `main`).
+      # `[patch.crates-io]` has no such requirement: it substitutes the
+      # source unconditionally, so it works whether or not the pinned
+      # version is published yet. It belongs in the manifest itself, not
+      # `.cargo/config.toml`.
       - name: Point the generated app's quadraui dependency at this PR's checkout
         run: |
           set -euo pipefail
           D="$RUNNER_TEMP/generated/quadraui-template-smoke"
           Q="$(cd "$GITHUB_WORKSPACE/quadraui" && pwd -P)"
-          mkdir -p "$D/.cargo"
-          printf 'paths = ["%s"]\n' "$Q" > "$D/.cargo/config.toml"
+          printf '\n[patch.crates-io]\nquadraui = { path = %s }\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$Q")" >> "$D/Cargo.toml"
 
       # Asserted, not assumed — same reasoning as the `downstream` job's own
       # identical check: a silently-inert override would make this job prove
@@ -2560,7 +2565,7 @@ jobs:
                  | jq -r '.packages[] | select(.name=="quadraui") | .manifest_path')"
           echo "quadraui resolved to: $got"
           if [ "$got" != "$want" ]; then
-            echo "::error::The generated template resolved quadraui to '$got', expected this PR's checkout at '$want'. The .cargo/config.toml paths override did not take effect, so this job would build the template against its pinned crates.io version and prove nothing about this PR."
+            echo "::error::The generated template resolved quadraui to '$got', expected this PR's checkout at '$want'. The [patch.crates-io] override did not take effect, so this job would build the template against its pinned crates.io version and prove nothing about this PR."
             exit 1
           fi
 
