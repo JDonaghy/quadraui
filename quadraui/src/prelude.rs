@@ -53,7 +53,7 @@ pub use crate::types::{Color, Icon, Modifiers, StyledSpan, StyledText, WidgetId}
 pub use crate::interaction::InteractionState;
 
 // ── Scoped theme/style overrides + named style-set registry ─────────────
-pub use crate::style_override::{FontWeight, StyleOverride, StyleSets};
+pub use crate::style_override::{with_scoped_style, FontWeight, StyleOverride, StyleSets};
 
 // ── ShellApp — the other runner (see docs/GUIDE.md "which runner?") ─────
 pub use crate::shell::{ShellApp, ShellConfig, ShellContext};

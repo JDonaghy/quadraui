@@ -79,6 +79,16 @@
 //!   2-row-by-3-column dashboard via `quadraui::layout::resolve_grid_tracks`,
 //!   with 2-D arrow-key focus movement and click-to-activate. Used by
 //!   `tui_grid` / `gtk_grid`.
+//! - [`StyleClassesDemo`] (in [`style_classes_demo`]) — pilots the
+//!   Rust-native "define once, apply everywhere, hover-reactive" styling
+//!   shape: an app-owned `quadraui::StyleSets` registry defines a
+//!   `"primary"` class with its own `hover` branch, applied to two
+//!   `Button`s via `quadraui::with_scoped_style` wrapping
+//!   `Backend::draw_dyn`, resolved against the same `is_hovered`/
+//!   `is_pressed` signals the runtime's `FrameTree` routing already
+//!   tracks. A third, unclassed button shows the same `Primary` variant's
+//!   plain theme look for contrast. TUI-only (`tui_style_classes`) — see
+//!   the module's own doc for why.
 
 // Each example uses a subset of the shared items, so dead-code +
 // unused-import warnings are expected and not actionable here.
@@ -215,6 +225,7 @@ pub mod sidebar_search;
 pub mod split_app;
 pub mod split_tree_app;
 pub mod status_bar_priority_demo;
+pub mod style_classes_demo;
 pub mod submenu_app;
 pub mod tab_bar_reorder_demo;
 pub mod tab_chrome_demo;

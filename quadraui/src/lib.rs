@@ -868,7 +868,9 @@ pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
 };
 pub use style::{CellOverflow, Style};
-pub use style_override::{FontWeight, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES};
+pub use style_override::{
+    with_scoped_style, FontWeight, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES,
+};
 pub use text_util::{
     fuzzy_score, next_char_boundary, prev_char_boundary, safe_prefix, safe_slice,
     snap_to_char_boundary, word_wrap, wrap_spans, WrapPolicy,

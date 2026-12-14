@@ -683,6 +683,20 @@ pub struct RecordingBackend {
     /// field directly, the same two ways a real backend's own
     /// `current_style` field is written.
     pub current_style: crate::Style,
+    /// Backs [`Backend::theme`]/[`Backend::set_theme`] — [`crate::Theme::default`]
+    /// until a test calls `set_theme` (via `&mut dyn Backend`) or sets this
+    /// field directly. See [`Self::current_style`].
+    pub current_theme: crate::Theme,
+    /// Count of [`Backend::set_theme`] calls actually made against this
+    /// backend — unlike [`Self::calls`] (`draw_*` methods only), this
+    /// and [`Self::set_style_calls`] exist so a test can assert a caller
+    /// *skipped* a redundant theme/style push (e.g.
+    /// `quadraui::with_scoped_style`'s own "already equal, don't call
+    /// `set_theme`" optimization) rather than only observing its net
+    /// effect.
+    pub set_theme_calls: u32,
+    /// [`Self::set_theme_calls`]'s [`Backend::set_style`] counterpart.
+    pub set_style_calls: u32,
     /// Backs [`Backend::focus_tree`] — unlike `drag_state_handle`, this
     /// one *is* real state a headless mock can honestly fabricate, so it's
     /// included rather than `unimplemented!()`.
@@ -743,6 +757,9 @@ impl Default for RecordingBackend {
             char_width: 1.0,
             chrome_line_height: None,
             current_style: crate::Style::default(),
+            current_theme: crate::Theme::default(),
+            set_theme_calls: 0,
+            set_style_calls: 0,
             focus_tree: crate::focus::FocusTree::new(),
             modal_stack: std::rc::Rc::new(std::cell::RefCell::new(crate::ModalStack::new())),
             invalidation_log: crate::backend::InvalidationLog::new(),
@@ -1073,11 +1090,19 @@ impl crate::Backend for RecordingBackend {
     fn char_width(&self) -> f32 {
         self.char_width
     }
+    fn theme(&self) -> crate::Theme {
+        self.current_theme
+    }
+    fn set_theme(&mut self, theme: crate::Theme) {
+        self.current_theme = theme;
+        self.set_theme_calls += 1;
+    }
     fn style(&self) -> crate::Style {
         self.current_style
     }
     fn set_style(&mut self, style: crate::Style) {
         self.current_style = style;
+        self.set_style_calls += 1;
     }
     fn measure_text(&self, text: &str, _role: crate::FontRole) -> (f32, f32) {
         // No real font to measure against, just the same char-cell arithmetic every
