@@ -16,18 +16,27 @@
 //!
 //! Priority (highest first): pressed → hovered → focused → is_active → enabled.
 //!
-//! | State              | Foreground             | Background          |
-//! |--------------------|------------------------|---------------------|
-//! | Action, enabled    | `theme.foreground`     | `bar_bg`            |
-//! | Action, disabled   | `theme.muted_fg`       | `bar_bg`            |
-//! | Action, is_active  | `theme.foreground`     | `theme.selected_bg` |
-//! | Action, focused    | `theme.foreground`     | `theme.accent_bg`   |
-//! | Action, hovered    | `theme.hover_fg`       | `theme.hover_bg`    |
-//! | Action, pressed    | `theme.foreground`     | `theme.selected_bg` |
-//! | Separator          | `theme.muted_fg`       | `bar_bg`            |
-//! | Label              | `Label.fg` or `muted_fg`| `bar_bg`           |
+//! | State                      | Foreground              | Background           |
+//! |-----------------------------|-------------------------|----------------------|
+//! | Action, enabled             | `theme.foreground`      | `bar_bg`             |
+//! | Action, disabled            | `theme.muted_fg`        | `bar_bg`             |
+//! | Action, is_active           | `theme.foreground`      | `theme.selected_bg`  |
+//! | Action, focused             | `theme.foreground`      | `theme.accent_bg`    |
+//! | Action, hovered             | `theme.hover_fg`        | `theme.hover_bg`     |
+//! | Action, pressed             | `theme.foreground`      | `theme.selected_bg`  |
+//! | Separator                   | `theme.muted_fg`        | `bar_bg`             |
+//! | Label                       | `Label.fg` or `muted_fg`| `bar_bg`             |
+//! | Group interior, resting/disabled | enabled/muted as above | `group_bg`       |
+//! | Group interior, hovered/active   | same as Action above   | unchanged (own fill) |
 //!
-//! `bar_bg` is `Toolbar.bg.unwrap_or(theme.header_bg)`.
+//! `bar_bg` is `Toolbar.bg.unwrap_or(theme.header_bg)`. `group_bg` is
+//! `bar_bg.darken(0.15)` ([`draw_group_horizontal`]) — the brackets,
+//! inter-child dividers, and a resting or disabled child's own
+//! background all paint this slightly darker tint instead of `bar_bg`,
+//! distinguishing a group's interior from the rest of the bar (the TUI
+//! counterpart of `native_surface_paint::paint_group`'s GUI fill).
+//! Hovered/pressed/active states inside a group keep their own existing
+//! background (`hover_bg`/`active_bg`), unaffected by the tint.
 //!
 //! Focus is [`Toolbar::focused_index`], which the host advances with
 //! Tab / Shift-Tab and activates with Enter / Space (or, on the widget
@@ -663,14 +672,21 @@ fn draw_group_horizontal(
         return;
     }
 
+    // The GUI group fill (`native_surface_paint::paint_group`) washes
+    // the group's own background 15% toward black
+    // (`Color::rgba(0, 0, 0, 38)` alpha-blended over `bar_bg`); `darken`
+    // is the exact solid-colour equivalent of that blend, so a terminal
+    // cell (no alpha) reads the same relative tint.
+    let group_bg = bar_bg.darken(0.15);
+
     let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows));
     let content_rows = caption_rows_excluding(&rows, text_row, caption_row);
 
     // The group's own leading/trailing bracket cells.
     for y in content_rows.clone() {
-        surface.put_char(item_x, y, '[', solid_style(muted, bar_bg));
+        surface.put_char(item_x, y, '[', solid_style(muted, group_bg));
         if item_w >= 2 {
-            surface.put_char(item_x + item_w - 1, y, ']', solid_style(muted, bar_bg));
+            surface.put_char(item_x + item_w - 1, y, ']', solid_style(muted, group_bg));
         }
     }
 
@@ -685,7 +701,7 @@ fn draw_group_horizontal(
         // the first).
         if child.item_idx > 0 && cx > item_x {
             for y in content_rows.clone() {
-                surface.put_char(cx - 1, y, '│', solid_style(muted, bar_bg));
+                surface.put_char(cx - 1, y, '│', solid_style(muted, group_bg));
             }
         }
 
@@ -720,13 +736,13 @@ fn draw_group_horizontal(
         let is_hovered = enabled && child.action_id.as_ref() == hovered_id;
         let is_pressed = enabled && child.action_id.as_ref() == pressed_id;
         let (cell_fg, cell_bg) = if !enabled {
-            (muted, bar_bg)
+            (muted, group_bg)
         } else if is_pressed || child.is_active {
             (fg, active_bg)
         } else if is_hovered {
             (hover_fg, hover_bg)
         } else {
-            (fg, bar_bg)
+            (fg, group_bg)
         };
 
         for y in content_rows.clone() {
@@ -1619,6 +1635,127 @@ mod tests {
             cell_bg(&buf2, icons2.bounds.x.round() as u16, 0),
             qc(theme.selected_bg),
             "\"Icons\" must lose the active fill once it's no longer the active child"
+        );
+    }
+
+    /// A group's bracket cells, its inter-child dividers, and a resting
+    /// (not hovered/pressed/active/disabled) child's own background all
+    /// paint `bar_bg.darken(0.15)`, distinguishing the group's interior
+    /// from the rest of the bar -- the TUI equivalent of
+    /// `native_surface_paint::paint_group`'s GUI fill. A flat (ungrouped)
+    /// button right next to it keeps painting the plain `bar_bg`
+    /// unchanged, so the contrast is real, not a global background
+    /// change in disguise.
+    #[test]
+    fn group_interior_paints_a_darker_background_than_the_flat_bar() {
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let bar_bg = theme.header_bg;
+        let group_bg = bar_bg.darken(0.15);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![
+                mk_group(
+                    "view",
+                    true,
+                    vec![
+                        mk_action("icons", "Icons", true),
+                        mk_action("list", "List", true),
+                    ],
+                ),
+                mk_action("flat", "Flat", true),
+            ],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let group = &layout.visible_items[0];
+        let group_x = group.bounds.x.round() as u16;
+        let group_right = group_x + group.bounds.width.round() as u16 - 1;
+        assert_eq!(
+            cell_bg(&buf, group_x, 0),
+            qc(group_bg),
+            "the group's own leading bracket must paint the darkened tint"
+        );
+        assert_eq!(
+            cell_bg(&buf, group_right, 0),
+            qc(group_bg),
+            "the group's own trailing bracket must paint the darkened tint"
+        );
+
+        let icons = &group.group_children[0];
+        assert_eq!(
+            cell_bg(&buf, icons.bounds.x.round() as u16, 0),
+            qc(group_bg),
+            "a resting grouped child must paint the darkened tint, not the plain bar_bg"
+        );
+
+        let flat = &layout.visible_items[1];
+        assert_eq!(
+            cell_bg(&buf, flat.bounds.x.round() as u16, 0),
+            qc(bar_bg),
+            "a flat (ungrouped) button must keep painting the plain bar_bg"
+        );
+        assert_ne!(
+            cell_bg(&buf, icons.bounds.x.round() as u16, 0),
+            cell_bg(&buf, flat.bounds.x.round() as u16, 0),
+            "the group's interior must read as visibly distinct from the flat bar"
+        );
+    }
+
+    /// Hover and active states on a grouped child keep their own
+    /// distinct backgrounds (`theme.hover_bg`/`theme.selected_bg`) --
+    /// the group's resting-state tint must not overwrite them.
+    #[test]
+    fn group_hover_and_active_states_keep_their_own_background_not_the_group_tint() {
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_group(
+                "view",
+                true,
+                vec![
+                    {
+                        let mut a = mk_action("icons", "Icons", true);
+                        if let ToolbarButton::Action { is_active, .. } = &mut a {
+                            *is_active = true;
+                        }
+                        a
+                    },
+                    mk_action("list", "List", true),
+                ],
+            )],
+            bg: None,
+            hovered_index: None,
+            focused_index: None,
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+        let icons = &layout.visible_items[0].group_children[0];
+        assert_eq!(
+            cell_bg(&buf, icons.bounds.x.round() as u16, 0),
+            qc(theme.selected_bg),
+            "the active grouped child must keep painting theme.selected_bg, \
+             not the group's resting-state tint"
         );
     }
 
