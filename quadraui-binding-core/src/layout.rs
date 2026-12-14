@@ -255,6 +255,7 @@ macro_rules! style_override_tokens {
                 colorcolumn_bg => colorcolumn_bg,
                 diff_added_bg => diff_added_bg,
                 diff_removed_bg => diff_removed_bg,
+                diff_changed_bg => diff_changed_bg,
                 diff_padding_bg => diff_padding_bg,
                 line_number_fg => line_number_fg,
                 line_number_active_fg => line_number_active_fg,
