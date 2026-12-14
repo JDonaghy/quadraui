@@ -1,0 +1,843 @@
+//! [`StyleOverride`] and [`StyleSets`] — a scoped, mergeable subset of
+//! [`crate::Theme`]'s colour tokens and [`crate::Style`]'s metric tokens
+//! that a consumer applies over whichever theme/style are already in
+//! effect for one subtree, plus a named-class registry (`primary`/
+//! `secondary`/`danger`/`subtle` built in) that resolves to the same
+//! override shape.
+//!
+//! Every field left unset (the default, [`StyleOverride::is_empty`])
+//! falls through to whatever the base theme/style already carried, so an
+//! override only ever narrows what it names — it never resets a field it
+//! doesn't mention. [`StyleOverride::apply_theme`]/[`StyleOverride::apply_style`]
+//! fold an override onto a live [`crate::Theme`]/[`crate::Style`] value;
+//! [`StyleOverride::merged_over`] folds one override onto another
+//! (narrower over wider); [`StyleOverride::resolve`] picks whichever of
+//! `hover`/`pressed`/`focus` currently applies and folds that branch over
+//! the override's own base tokens.
+//!
+//! This module only computes values — it has no opinion on *when* an
+//! override applies, and nothing here reads live pointer/focus state on
+//! its own. A caller that wants to vary a subtree's theme/style brackets
+//! its own paint call with [`StyleOverride::apply_theme`]/
+//! [`StyleOverride::apply_style`] the same way [`crate::Backend::set_theme`]'s
+//! own doc already documents for "vary the theme per-pane", and decides
+//! for itself which of `is_hovered`/`is_pressed`/`is_focused` to pass to
+//! [`StyleOverride::resolve`] — for an app built directly on this crate,
+//! that is [`crate::interaction::InteractionState`]'s own
+//! `is_hovered`/`is_pressed` plus a focus-ring signal; a binding that
+//! decodes its own wire format (for example `quadraui-binding-core`'s
+//! `"style"`/`"class"` keys) derives the same three booleans from its own
+//! hit-test/focus tracking.
+//!
+//! # Token mapping
+//!
+//! Beyond the handful of semantic aliases below, every other
+//! [`crate::Theme`] colour field and every [`crate::Style`] metric field
+//! is overridable too, under the same name the struct it comes from
+//! already uses (`tab_bar_bg`, `selected_bg`, `row_height`,
+//! `scrollbar_width`, …) — [`style_override_tokens!`] is the single
+//! source of truth this struct and its impls expand from. Adding a field
+//! to `Theme`/`Style` and wiring it up here is one appended line to that
+//! one table, not a hand-sync across several call sites.
+//!
+//! | Field | Resolved onto | Typical use |
+//! |---|---|---|
+//! | `bg` | [`crate::Theme::background`] | plain container areas; an `Icon`-variant `Button`; a non-bordered list/tree |
+//! | `fg` | [`crate::Theme::foreground`] | generic chrome text |
+//! | `border` | [`crate::Theme::border_fg`] | bordered-surface border glyphs |
+//! | `accent` | [`crate::Theme::accent_fg`] | focus/active-state accents |
+//! | `surface_bg` | [`crate::Theme::surface_bg`] | a `Secondary`/`Danger`/`Warning`/disabled `Button`, a bordered list, dialog/toast/overlay chrome |
+//! | `accent_bg` | [`crate::Theme::accent_bg`] | a `Primary` `Button`'s solid fill, an active progress/switch fill |
+//! | `padding` | [`crate::Style::padding`] | inner inset shared by most bordered/overlay primitives |
+//! | `corner_radius` | [`crate::Style::corner_radius`] | rounded-rect radius shared by every rounded overlay |
+//! | `border_width` | [`crate::Style::border_width`] | border stroke width on a pixel backend (no-op on TUI) |
+//!
+//! A generic `bg` override does not necessarily change every filled
+//! surface's fill: which of `surface_bg`/`accent_bg` a given primitive's
+//! own painter reads depends on that primitive (a `Button`'s `Primary`
+//! variant reads `accent_bg`, every other variant reads `surface_bg`,
+//! neither ever reads `background`) — see the table above for which
+//! token a given surface actually paints with before assuming `bg` alone
+//! covers it.
+//!
+//! # Font and interaction-state tokens
+//!
+//! [`StyleOverride::font_family`]/[`StyleOverride::font_size`]/
+//! [`StyleOverride::font_weight`] and [`StyleOverride::hover`]/
+//! [`StyleOverride::pressed`]/[`StyleOverride::focus`] are **not**
+//! generated from [`style_override_tokens!`]'s table — unlike every
+//! other field, none of them maps onto an existing `Theme`/`Style`
+//! field, so [`StyleOverride::apply_theme`]/[`StyleOverride::apply_style`]
+//! never touch them. They are read straight off a resolved override
+//! instead: a paint path calls [`StyleOverride::resolve`] to fold the
+//! matching state branch over the base tokens, then reads
+//! `font_family`/`font_size`/`font_weight` off the result directly.
+//!
+//! # Built-in style sets
+//!
+//! [`StyleSets::new`] starts with four sets, each derived from the live
+//! [`crate::Theme`] rather than from literal colours, so a built-in
+//! tracks whatever palette a consumer's own `set_theme` call installed:
+//!
+//! | Name | Tokens | Intent |
+//! |---|---|---|
+//! | `primary` | `accent_bg`/`surface_bg` = [`crate::Theme::accent_bg`], `accent` = [`crate::Theme::accent_fg`] | a `Primary`-variant `Button`'s own resting fill, extended to every filled surface in the subtree |
+//! | `secondary` | `accent_bg`/`surface_bg` = [`crate::Theme::surface_bg`], `fg` = [`crate::Theme::surface_fg`] | a `Secondary`-variant `Button`'s own resting fill |
+//! | `danger` | `accent_bg`/`surface_bg` = [`crate::Theme::button_danger_bg`], `border`/`accent` = [`crate::Theme::error_fg`] | a `Danger`-variant `Button`'s own resting fill |
+//! | `subtle` | `fg`/`border` = [`crate::Theme::muted_fg`], `accent_bg`/`surface_bg` = [`crate::Theme::background`] | de-emphasised chrome: muted text, no raised surface |
+//!
+//! [`StyleSets::define`] replaces a built-in under the same name, so a
+//! consumer that wants its own `primary` simply defines one.
+
+use std::collections::HashMap;
+
+use crate::{CellOverflow, Color, Style, Theme};
+
+/// Lists every colour field (`$struct_field => $theme_field`, same
+/// identifier on both sides except the semantic aliases this module's
+/// own doc table calls out), every `Theme` float field, and every metric
+/// field (`$field: $ty => $setter => $decode`, `$setter` being the
+/// [`crate::Style`] `with_*` builder [`StyleOverride::apply_style`] calls
+/// and `$decode` a value-reader identifier a wire-decoding callback uses)
+/// exactly once, then hands that table to a callback macro.
+/// [`define_style_override`] below is this module's own callback;
+/// `quadraui-binding-core`'s wire-decode layer supplies a second callback
+/// that builds its own JSON decode from the identical table, so a token a
+/// decode accepts and a token this struct carries can never drift apart.
+#[macro_export]
+macro_rules! style_override_tokens {
+    ($callback:ident $(, $extra:tt)*) => {
+        $callback! {
+            $($extra)*
+            colors: [
+                bg => background,
+                fg => foreground,
+                border => border_fg,
+                accent => accent_fg,
+                surface_bg => surface_bg,
+                accent_bg => accent_bg,
+                tab_bar_bg => tab_bar_bg,
+                tab_active_bg => tab_active_bg,
+                tab_active_fg => tab_active_fg,
+                tab_inactive_fg => tab_inactive_fg,
+                tab_preview_active_fg => tab_preview_active_fg,
+                tab_preview_inactive_fg => tab_preview_inactive_fg,
+                separator => separator,
+                surface_fg => surface_fg,
+                selected_bg => selected_bg,
+                inactive_selected_bg => inactive_selected_bg,
+                title_fg => title_fg,
+                header_bg => header_bg,
+                header_fg => header_fg,
+                muted_fg => muted_fg,
+                error_fg => error_fg,
+                warning_fg => warning_fg,
+                query_fg => query_fg,
+                match_fg => match_fg,
+                hover_bg => hover_bg,
+                hover_fg => hover_fg,
+                hover_border => hover_border,
+                input_bg => input_bg,
+                inactive_fg => inactive_fg,
+                selection_bg => selection_bg,
+                link_fg => link_fg,
+                completion_bg => completion_bg,
+                completion_fg => completion_fg,
+                completion_border => completion_border,
+                completion_selected_bg => completion_selected_bg,
+                scrollbar_track => scrollbar_track,
+                scrollbar_thumb => scrollbar_thumb,
+                editor_active_background => editor_active_background,
+                cursorline_bg => cursorline_bg,
+                dap_stopped_bg => dap_stopped_bg,
+                colorcolumn_bg => colorcolumn_bg,
+                diff_added_bg => diff_added_bg,
+                diff_removed_bg => diff_removed_bg,
+                diff_changed_bg => diff_changed_bg,
+                diff_padding_bg => diff_padding_bg,
+                line_number_fg => line_number_fg,
+                line_number_active_fg => line_number_active_fg,
+                diagnostic_error => diagnostic_error,
+                diagnostic_warning => diagnostic_warning,
+                diagnostic_info => diagnostic_info,
+                diagnostic_hint => diagnostic_hint,
+                git_added => git_added,
+                git_modified => git_modified,
+                git_deleted => git_deleted,
+                lightbulb => lightbulb,
+                spell_error => spell_error,
+                cursor => cursor,
+                selection => selection,
+                yank_highlight_bg => yank_highlight_bg,
+                bracket_match_bg => bracket_match_bg,
+                indent_guide_fg => indent_guide_fg,
+                indent_guide_active_fg => indent_guide_active_fg,
+                annotation_fg => annotation_fg,
+                ghost_text_fg => ghost_text_fg,
+                command_line_bg => command_line_bg,
+                command_line_fg => command_line_fg,
+                board_selected_card_bg => board_selected_card_bg,
+                board_col_header_bg => board_col_header_bg,
+                badge_running => badge_running,
+                badge_passed => badge_passed,
+                badge_warning => badge_warning,
+                badge_blocked => badge_blocked,
+                card_hint_bg => card_hint_bg,
+                card_hint_fg => card_hint_fg,
+            ],
+            theme_floats: [
+                cursor_normal_alpha => cursor_normal_alpha,
+                selection_alpha => selection_alpha,
+                yank_highlight_alpha => yank_highlight_alpha,
+            ],
+            metrics: [
+                padding: f32 => with_padding => opt_f32,
+                corner_radius: f32 => with_corner_radius => opt_f32,
+                border_width: f32 => with_border_width => opt_f32,
+                focus_ring_width: f32 => with_focus_ring_width => opt_f32,
+                button_radius: f32 => with_button_radius => opt_f32,
+                shadow_elevation: u8 => with_shadow_elevation => opt_u8,
+                control_height: f32 => with_control_height => opt_f32,
+                backdrop_opacity: f32 => with_backdrop_opacity => opt_f32,
+                tab_height: f32 => with_tab_height => opt_f32,
+                status_bar_height: f32 => with_status_bar_height => opt_f32,
+                activity_bar_width: f32 => with_activity_bar_width => opt_f32,
+                row_height: f32 => with_row_height => opt_f32,
+                toolbar_height: f32 => with_toolbar_height => opt_f32,
+                scrollbar_width: f32 => with_scrollbar_width => opt_f32,
+                row_padding_x: f32 => with_row_padding_x => opt_f32,
+                tab_padding_x: f32 => with_tab_padding_x => opt_f32,
+                tooltip_delay_ms: u64 => with_tooltip_delay_ms => opt_u64,
+                tooltip_auto_dismiss_ms: u64 => with_tooltip_auto_dismiss_ms => opt_u64,
+                status_bar_cell_gap: f32 => with_status_bar_cell_gap => opt_f32,
+                status_bar_cell_overflow: CellOverflow
+                    => with_status_bar_cell_overflow => opt_cell_overflow,
+                list_cell_overflow: CellOverflow
+                    => with_list_cell_overflow => opt_cell_overflow,
+            ],
+        }
+    };
+}
+
+/// A per-node font-weight override — mirrors the one weight distinction
+/// every pixel backend's native font API already exposes through a
+/// plain bold flag (e.g. `measure_text_styled(text, bold)`), rather than
+/// modelling the full CSS `100`–`900` numeric scale no backend resolves
+/// today. A future backend that wants finer weights grows this enum
+/// additively; nothing here forecloses that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontWeight {
+    Normal,
+    Bold,
+}
+
+/// [`style_override_tokens!`]'s callback for [`StyleOverride`] itself:
+/// the struct (one `Option<Color>` field per colour token, one
+/// `Option<$ty>` per metric token) plus every impl this module's own
+/// callers need — [`StyleOverride::is_empty`], [`StyleOverride::apply_theme`],
+/// [`StyleOverride::apply_style`] and [`StyleOverride::merged_over`].
+macro_rules! define_style_override {
+    (
+        colors: [ $( $cfield:ident => $tfield:ident ),* $(,)? ],
+        theme_floats: [ $( $ffield:ident => $tffield:ident ),* $(,)? ],
+        metrics: [ $( $mfield:ident : $mty:ty => $setter:ident => $decode:ident ),* $(,)? ],
+    ) => {
+        /// A scoped subset of [`crate::Theme`]'s colour tokens and
+        /// [`crate::Style`]'s metric tokens that a consumer may override
+        /// for one subtree — merged onto whichever theme/style were
+        /// already in effect above it. See this module's own doc comment
+        /// for the full token list, the token-mapping table for the
+        /// semantic aliases, and [`FontWeight`]/[`Self::hover`] for the
+        /// fields this table doesn't cover.
+        ///
+        /// `font_family` being an owned `String` (rather than
+        /// `Option<Color>`/`Option<f32>`'s plain-data shapes) is why this
+        /// struct is `Clone`, not `Copy`, unlike most small token
+        /// structs in this crate — [`StyleSets::get`] clones a boxed
+        /// `Defined` entry instead of copying it out.
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub struct StyleOverride {
+            $(pub $cfield: Option<Color>,)*
+            $(pub $ffield: Option<f32>,)*
+            $(pub $mfield: Option<$mty>,)*
+            /// Per-node font family override (e.g. `"Fira Code"`) — see
+            /// this struct's own "Font and interaction-state tokens"
+            /// doc for why it isn't merged by [`Self::apply_theme`]/
+            /// [`Self::apply_style`].
+            pub font_family: Option<String>,
+            /// Per-node font size override, in surface-native pixels.
+            pub font_size: Option<f32>,
+            /// Per-node font weight override.
+            pub font_weight: Option<FontWeight>,
+            /// Override applied when the subtree is hovered, merged over
+            /// this override's own base tokens by [`Self::resolve`].
+            /// Boxed for the same reason a `StyleSets` entry is — inlining
+            /// a full [`StyleOverride`] three times over would make this
+            /// the dominant size of every value that embeds one.
+            pub hover: Option<Box<StyleOverride>>,
+            /// Override applied when the subtree is pressed. See
+            /// [`Self::hover`].
+            pub pressed: Option<Box<StyleOverride>>,
+            /// Override applied when the subtree has keyboard focus. See
+            /// [`Self::hover`].
+            pub focus: Option<Box<StyleOverride>>,
+        }
+
+        impl StyleOverride {
+            /// `true` when every field is `None` — an override that
+            /// changes nothing, equivalent to no override at all.
+            pub fn is_empty(&self) -> bool {
+                *self == Self::default()
+            }
+
+            /// Applies this override onto `theme`, leaving every field
+            /// this override didn't name unchanged. Every [`Theme`] field
+            /// is named by either the colour or `theme_floats` group, so
+            /// this struct literal is already exhaustive and needs no
+            /// `..theme` base.
+            pub fn apply_theme(&self, theme: Theme) -> Theme {
+                Theme {
+                    $($tfield: self.$cfield.unwrap_or(theme.$tfield),)*
+                    $($tffield: self.$ffield.unwrap_or(theme.$tffield),)*
+                }
+            }
+
+            /// [`Self::apply_theme`]'s [`crate::Style`] counterpart.
+            /// `Style` is `#[non_exhaustive]`, so this goes through its
+            /// own `with_*` builder methods rather than struct-update
+            /// syntax.
+            pub fn apply_style(&self, style: Style) -> Style {
+                let mut style = style;
+                $(
+                    if let Some(v) = self.$mfield {
+                        style = style.$setter(v);
+                    }
+                )*
+                style
+            }
+
+            /// Merges `self` *over* `base`: every token `self` names
+            /// wins, every token it leaves `None` falls through to
+            /// whatever `base` named (or stays `None` if neither did).
+            ///
+            /// `hover`/`pressed`/`focus` merge recursively: when both
+            /// `self` and `base` name the same state branch, that
+            /// branch's own tokens merge the same way (`self`'s branch
+            /// over `base`'s), rather than one branch replacing the
+            /// other wholesale — so a named set's `hover` tokens and a
+            /// subtree's own inline override's `hover` tokens combine
+            /// instead of the inline one silently discarding the set's.
+            pub fn merged_over(&self, base: StyleOverride) -> StyleOverride {
+                StyleOverride {
+                    $($cfield: self.$cfield.or(base.$cfield),)*
+                    $($ffield: self.$ffield.or(base.$ffield),)*
+                    $($mfield: self.$mfield.or(base.$mfield),)*
+                    font_family: self.font_family.clone().or(base.font_family),
+                    font_size: self.font_size.or(base.font_size),
+                    font_weight: self.font_weight.or(base.font_weight),
+                    hover: merge_state_branch(self.hover.as_deref(), base.hover.as_deref()),
+                    pressed: merge_state_branch(self.pressed.as_deref(), base.pressed.as_deref()),
+                    focus: merge_state_branch(self.focus.as_deref(), base.focus.as_deref()),
+                }
+            }
+
+            /// Resolves this override for the subtree's current
+            /// `is_hovered`/`is_pressed`/`is_focused` signals: picks the
+            /// matching state-variant branch and merges it *over* `self`'s
+            /// own base tokens via [`Self::merged_over`], so a state
+            /// branch only ever narrows what it names — a token the
+            /// branch leaves unset still falls through to the base
+            /// override, exactly like a nested set/inline merge.
+            ///
+            /// `is_pressed` takes precedence over `is_hovered`, which
+            /// takes precedence over `is_focused`, when more than one is
+            /// `true` at once — a subtree that is both hovered and
+            /// pressed (ordinary mouse-down-while-hovering) reads as
+            /// pressed, matching every `Button`-family primitive's own
+            /// resting/hover/pressed precedence. Precedence falls through
+            /// to the next-highest active state when a higher-ranked one
+            /// has no branch of its own set: an override that only
+            /// defines `hover` keeps its hover tint once the pointer goes
+            /// down, rather than losing it the instant `pressed` (unset)
+            /// would otherwise take over. All three `false` returns `self`
+            /// unchanged.
+            ///
+            /// The returned override still carries its own
+            /// `hover`/`pressed`/`focus` fields (unlike `font_family`/
+            /// `font_size`/`font_weight` and every colour/metric token,
+            /// which the chosen branch already folded in) — calling this
+            /// method again on the result for a *different* state layers
+            /// that state's branch on top of whichever one already got
+            /// applied, rather than resolving fresh against the original
+            /// base. Call this once per subtree per frame, on the
+            /// not-yet-resolved override, not on a previous call's result.
+            ///
+            /// No call site in this crate or in `quadraui-binding-core`
+            /// currently calls this against a live hover/press/focus
+            /// signal — treat its current unit-tested behaviour as the
+            /// contract this method documents, not as evidence it is
+            /// already wired to a real paint path; a caller that wants to
+            /// drive it from live interaction state should confirm its
+            /// own wiring reaches [`crate::interaction::InteractionState`]
+            /// (or the binding's own tracker) rather than assuming an
+            /// existing call site already does.
+            pub fn resolve(&self, is_hovered: bool, is_pressed: bool, is_focused: bool) -> StyleOverride {
+                let resolved = self.clone();
+                if is_pressed {
+                    if let Some(over) = self.pressed.as_deref() {
+                        return over.merged_over(resolved);
+                    }
+                }
+                if is_hovered {
+                    if let Some(over) = self.hover.as_deref() {
+                        return over.merged_over(resolved);
+                    }
+                }
+                if is_focused {
+                    if let Some(over) = self.focus.as_deref() {
+                        return over.merged_over(resolved);
+                    }
+                }
+                resolved
+            }
+        }
+    };
+}
+style_override_tokens!(define_style_override);
+
+/// [`StyleOverride::merged_over`]'s helper for one `hover`/`pressed`/
+/// `focus` branch: merges `over` onto `under` when both are set, keeps
+/// whichever one is set when only one is, and stays `None` when neither
+/// is — the same "narrow, never reset" merge [`StyleOverride::merged_over`]
+/// itself documents, applied one level down.
+fn merge_state_branch(
+    over: Option<&StyleOverride>,
+    under: Option<&StyleOverride>,
+) -> Option<Box<StyleOverride>> {
+    match (over, under) {
+        (Some(o), Some(u)) => Some(Box::new(o.merged_over(u.clone()))),
+        (Some(o), None) => Some(Box::new(o.clone())),
+        (None, Some(u)) => Some(Box::new(u.clone())),
+        (None, None) => None,
+    }
+}
+
+/// One [`BUILTIN_STYLE_SETS`] entry: a name paired with the `Theme`-deriving
+/// function it resolves through.
+type BuiltinStyleSet = (&'static str, fn(&Theme) -> StyleOverride);
+
+/// Each built-in style-set name paired with the `Theme`-deriving function
+/// [`StyleSets::new`] registers it under — the one source both `new()`
+/// and [`BUILTIN_STYLE_SET_NAMES`] read from, so a future fifth built-in
+/// (or a renamed one) can't update one and forget the other.
+const BUILTIN_STYLE_SETS: [BuiltinStyleSet; 4] = [
+    ("primary", builtin_primary),
+    ("secondary", builtin_secondary),
+    ("danger", builtin_danger),
+    ("subtle", builtin_subtle),
+];
+
+/// The names [`BUILTIN_STYLE_SETS`] registers, in that table's own order —
+/// **not** the sorted order [`StyleSets::names`] reports them in. Each
+/// maps onto existing `Theme` tokens (and, through them, onto an existing
+/// `ButtonVariant`'s own resting fill) rather than onto fixed literal
+/// colours, so a built-in set follows a consumer's own `set_theme`
+/// palette — see [`StyleSets`]'s own module-doc table.
+pub const BUILTIN_STYLE_SET_NAMES: [&str; 4] = [
+    BUILTIN_STYLE_SETS[0].0,
+    BUILTIN_STYLE_SETS[1].0,
+    BUILTIN_STYLE_SETS[2].0,
+    BUILTIN_STYLE_SETS[3].0,
+];
+
+/// How one named style set produces the [`StyleOverride`] a reference to
+/// it resolves to. `Defined` boxes its payload for the same size reason
+/// [`StyleOverride::hover`] does — [`StyleSets::get`] reads the boxed
+/// value back out with a clone (`StyleOverride` is `Clone`, not `Copy` —
+/// see its own doc comment for why).
+#[derive(Clone)]
+enum StyleSetDef {
+    /// A set a consumer defined through [`StyleSets::define`]: fixed
+    /// tokens, independent of the active [`Theme`].
+    Defined(Box<StyleOverride>),
+    /// One of [`BUILTIN_STYLE_SET_NAMES`], derived from whichever `Theme`
+    /// is active when it resolves.
+    Builtin(fn(&Theme) -> StyleOverride),
+}
+
+/// The named style sets a subtree's class reference resolves against —
+/// an app-owned registry a consumer builds once (its own `StyleSets`
+/// value, not a process-wide global — mirrors how this crate already
+/// threads other per-call state explicitly rather than through a static)
+/// and defines named overrides on, so a look the consumer wants to apply
+/// to many subtrees is stated once rather than repeated inline on every
+/// one that wants it. See this module's own doc comment for the four
+/// built-in sets [`Self::new`] starts with.
+///
+/// # Precedence
+///
+/// [`Self::resolve`] merges the named sets left to right (a later name in
+/// the list wins a token an earlier one also named). A consumer that also
+/// supports an inline, one-off override on top of a class reference
+/// should merge that inline override over [`Self::resolve`]'s result, so
+/// inline always wins — the same precedence a CSS `style=` attribute has
+/// over a `class=` rule. A name this registry has never heard of
+/// contributes nothing and is not an error.
+///
+/// # Which theme a built-in resolves against
+///
+/// A built-in resolves against whichever [`Theme`] is passed to
+/// [`Self::resolve`]/[`Self::get`] at the point of the call. A consumer
+/// that narrows `surface_bg` for one subtree's own override does not
+/// thereby change what a descendant's `{"class": "secondary"}` (or
+/// equivalent) resolves to unless it also passes the narrowed theme in.
+#[derive(Clone)]
+pub struct StyleSets {
+    sets: HashMap<String, StyleSetDef>,
+}
+
+impl Default for StyleSets {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StyleSets {
+    /// A registry holding exactly the [`BUILTIN_STYLE_SETS`] sets.
+    pub fn new() -> Self {
+        let mut sets: HashMap<String, StyleSetDef> = HashMap::new();
+        for (name, derive) in BUILTIN_STYLE_SETS {
+            sets.insert(name.to_owned(), StyleSetDef::Builtin(derive));
+        }
+        Self { sets }
+    }
+
+    /// Registers `overrides` under `name`, replacing whatever set (built-in
+    /// or previously defined) that name already held. Redefining a name
+    /// takes effect on the next resolve: nothing caches a resolved
+    /// override, so every class reference re-resolves through this
+    /// registry.
+    pub fn define(&mut self, name: impl Into<String>, overrides: StyleOverride) {
+        self.sets
+            .insert(name.into(), StyleSetDef::Defined(Box::new(overrides)));
+    }
+
+    /// Every registered set name, sorted so a caller enumerating them gets
+    /// a stable order out of the underlying [`HashMap`].
+    pub fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.sets.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// One set's own [`StyleOverride`], resolved against `theme` if it is a
+    /// built-in. `None` for a name this registry has never heard of.
+    pub fn get(&self, name: &str, theme: &Theme) -> Option<StyleOverride> {
+        self.sets.get(name).map(|def| match def {
+            StyleSetDef::Defined(overrides) => (**overrides).clone(),
+            StyleSetDef::Builtin(derive) => derive(theme),
+        })
+    }
+
+    /// Merges every set `names` refers to into one [`StyleOverride`], left
+    /// to right — a later name wins any token an earlier one also named.
+    /// A name this registry doesn't hold contributes nothing (see this
+    /// type's own doc for why that is not an error).
+    pub fn resolve(&self, names: &[String], theme: &Theme) -> StyleOverride {
+        let mut merged = StyleOverride::default();
+        for name in names {
+            if let Some(overrides) = self.get(name, theme) {
+                merged = overrides.merged_over(merged);
+            }
+        }
+        merged
+    }
+}
+
+/// The `primary` built-in — see this module's own doc table.
+fn builtin_primary(theme: &Theme) -> StyleOverride {
+    StyleOverride {
+        accent_bg: Some(theme.accent_bg),
+        surface_bg: Some(theme.accent_bg),
+        accent: Some(theme.accent_fg),
+        ..StyleOverride::default()
+    }
+}
+
+/// The `secondary` built-in — see this module's own doc table.
+fn builtin_secondary(theme: &Theme) -> StyleOverride {
+    StyleOverride {
+        accent_bg: Some(theme.surface_bg),
+        surface_bg: Some(theme.surface_bg),
+        fg: Some(theme.surface_fg),
+        ..StyleOverride::default()
+    }
+}
+
+/// The `danger` built-in — see this module's own doc table.
+fn builtin_danger(theme: &Theme) -> StyleOverride {
+    let fill = theme.button_danger_bg();
+    StyleOverride {
+        accent_bg: Some(fill),
+        surface_bg: Some(fill),
+        border: Some(theme.error_fg),
+        accent: Some(theme.error_fg),
+        ..StyleOverride::default()
+    }
+}
+
+/// The `subtle` built-in — see this module's own doc table.
+fn builtin_subtle(theme: &Theme) -> StyleOverride {
+    StyleOverride {
+        fg: Some(theme.muted_fg),
+        border: Some(theme.muted_fg),
+        accent_bg: Some(theme.background),
+        surface_bg: Some(theme.background),
+        ..StyleOverride::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_override_default_is_empty() {
+        assert!(StyleOverride::default().is_empty());
+    }
+
+    #[test]
+    fn style_override_with_any_field_set_is_not_empty() {
+        let over = StyleOverride {
+            bg: Some(Color::rgb(1, 2, 3)),
+            ..StyleOverride::default()
+        };
+        assert!(!over.is_empty());
+    }
+
+    #[test]
+    fn style_override_apply_theme_only_touches_named_fields() {
+        let base = Theme::default();
+        let over = StyleOverride {
+            bg: Some(Color::rgb(10, 20, 30)),
+            ..StyleOverride::default()
+        };
+        let derived = over.apply_theme(base);
+        assert_eq!(derived.background, Color::rgb(10, 20, 30));
+        // Every other field passes through unchanged.
+        assert_eq!(derived.foreground, base.foreground);
+        assert_eq!(derived.border_fg, base.border_fg);
+        assert_eq!(derived.accent_fg, base.accent_fg);
+    }
+
+    #[test]
+    fn style_override_apply_theme_covers_the_alpha_fields() {
+        let base = Theme::default();
+        let over = StyleOverride {
+            selection_alpha: Some(0.9),
+            ..StyleOverride::default()
+        };
+        let derived = over.apply_theme(base);
+        assert_eq!(derived.selection_alpha, 0.9);
+        // Every other alpha field, and every colour field, passes through
+        // unchanged.
+        assert_eq!(derived.cursor_normal_alpha, base.cursor_normal_alpha);
+        assert_eq!(derived.yank_highlight_alpha, base.yank_highlight_alpha);
+        assert_eq!(derived.background, base.background);
+    }
+
+    #[test]
+    fn style_override_apply_style_only_touches_named_fields() {
+        let base = Style::default();
+        let over = StyleOverride {
+            corner_radius: Some(99.0),
+            ..StyleOverride::default()
+        };
+        let derived = over.apply_style(base);
+        assert_eq!(derived.corner_radius, 99.0);
+        assert_eq!(derived.padding, base.padding);
+        assert_eq!(derived.border_width, base.border_width);
+    }
+
+    /// Font tokens are a plain part of the override, round-tripping
+    /// through construction just like any colour/metric field —
+    /// `apply_theme`/`apply_style` never touch them (no matching
+    /// `Theme`/`Style` field exists), so they are only observable by
+    /// reading them straight off the override.
+    #[test]
+    fn style_override_carries_font_tokens() {
+        let over = StyleOverride {
+            font_family: Some("Fira Code".to_string()),
+            font_size: Some(14.0),
+            font_weight: Some(FontWeight::Bold),
+            ..StyleOverride::default()
+        };
+        assert_eq!(over.font_family, Some("Fira Code".to_string()));
+        assert_eq!(over.font_size, Some(14.0));
+        assert_eq!(over.font_weight, Some(FontWeight::Bold));
+        assert!(!over.is_empty());
+    }
+
+    /// [`StyleOverride::resolve`] with every state `false` returns the
+    /// base override unchanged.
+    #[test]
+    fn resolve_with_no_states_returns_base_unchanged() {
+        let base = StyleOverride {
+            bg: Some(Color::rgb(10, 10, 10)),
+            ..StyleOverride::default()
+        };
+        assert_eq!(base.resolve(false, false, false), base);
+    }
+
+    /// A `hover` branch's tokens win over the base's once the subtree is
+    /// hovered; a token the branch doesn't name still falls through to
+    /// the base.
+    #[test]
+    fn resolve_hovered_applies_the_hover_branch_over_the_base() {
+        let base = StyleOverride {
+            bg: Some(Color::rgb(10, 10, 10)),
+            fg: Some(Color::rgb(20, 20, 20)),
+            hover: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(99, 99, 99)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+        let resolved = base.resolve(true, false, false);
+        assert_eq!(resolved.bg, Some(Color::rgb(99, 99, 99)));
+        // `fg` wasn't named by the hover branch, so the base's own value
+        // falls through.
+        assert_eq!(resolved.fg, Some(Color::rgb(20, 20, 20)));
+    }
+
+    /// With no matching branch set, resolving for a state the override
+    /// never named returns the base unchanged — an override that only
+    /// defines `hover` has nothing special to say about `focus`.
+    #[test]
+    fn resolve_falls_through_to_base_when_the_matching_branch_is_unset() {
+        let base = StyleOverride {
+            bg: Some(Color::rgb(10, 10, 10)),
+            hover: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(99, 99, 99)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+        assert_eq!(base.resolve(false, false, true), base);
+    }
+
+    /// An override that only defines `hover` keeps its hover tint once
+    /// the pointer goes down — `pressed` outranks `hovered` only when
+    /// `pressed` itself has a branch set; with none set, resolution falls
+    /// through to the next-ranked active state instead of losing the
+    /// tint entirely.
+    #[test]
+    fn resolve_falls_through_to_hover_when_pressed_has_no_branch_of_its_own() {
+        let base = StyleOverride {
+            bg: Some(Color::rgb(0, 0, 0)),
+            hover: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(10, 10, 10)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+        let resolved = base.resolve(true, true, false);
+        assert_eq!(resolved.bg, Some(Color::rgb(10, 10, 10)));
+    }
+
+    /// `pressed` outranks `hovered`, which outranks `focused`, when more
+    /// than one state is active at once — the ordinary
+    /// mouse-down-while-hovering case must read as pressed, not hover.
+    #[test]
+    fn resolve_prefers_pressed_over_hovered_over_focused() {
+        let base = StyleOverride {
+            bg: Some(Color::rgb(0, 0, 0)),
+            hover: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(10, 10, 10)),
+                ..StyleOverride::default()
+            })),
+            pressed: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(20, 20, 20)),
+                ..StyleOverride::default()
+            })),
+            focus: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(30, 30, 30)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+        let resolved = base.resolve(true, true, true);
+        assert_eq!(resolved.bg, Some(Color::rgb(20, 20, 20)));
+
+        let resolved = base.resolve(true, false, true);
+        assert_eq!(resolved.bg, Some(Color::rgb(10, 10, 10)));
+    }
+
+    /// `merged_over`'s `hover`/`pressed`/`focus` branches merge
+    /// recursively: a named set's `hover` tokens and a subtree's own
+    /// inline override's `hover` tokens combine rather than one
+    /// replacing the other wholesale.
+    #[test]
+    fn merged_over_combines_hover_branches_instead_of_replacing() {
+        let class_set = StyleOverride {
+            hover: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(1, 1, 1)),
+                fg: Some(Color::rgb(2, 2, 2)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+        let inline = StyleOverride {
+            hover: Some(Box::new(StyleOverride {
+                bg: Some(Color::rgb(9, 9, 9)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+        let merged = inline.merged_over(class_set);
+        let hover = merged.hover.expect("hover branch must survive the merge");
+        // Inline's own `bg` wins...
+        assert_eq!(hover.bg, Some(Color::rgb(9, 9, 9)));
+        // ...but the class's `fg` (which inline's hover branch never
+        // named) still comes through.
+        assert_eq!(hover.fg, Some(Color::rgb(2, 2, 2)));
+    }
+
+    /// A registered style set round-trips its own `hover` branch through
+    /// `StyleSets::define`/`get`, and that branch survives
+    /// `StyleSets::resolve`'s own merge — a class reference carries state
+    /// variants exactly like a subtree's own inline override does.
+    #[test]
+    fn named_style_set_round_trips_its_hover_branch() {
+        let mut sets = StyleSets::new();
+        sets.define(
+            "card",
+            StyleOverride {
+                bg: Some(Color::rgb(5, 5, 5)),
+                hover: Some(Box::new(StyleOverride {
+                    bg: Some(Color::rgb(50, 50, 50)),
+                    ..StyleOverride::default()
+                })),
+                ..StyleOverride::default()
+            },
+        );
+        let theme = Theme::default();
+
+        let got = sets.get("card", &theme).expect("just-defined set exists");
+        let hover = got.hover.expect("hover branch must round-trip through get");
+        assert_eq!(hover.bg, Some(Color::rgb(50, 50, 50)));
+
+        let resolved = sets.resolve(&["card".to_string()], &theme);
+        let hover = resolved
+            .hover
+            .as_deref()
+            .expect("hover branch must survive resolve's merge");
+        assert_eq!(hover.bg, Some(Color::rgb(50, 50, 50)));
+        // The resolved set's own hover-state tokens apply through
+        // `StyleOverride::resolve` the same way any other override's do.
+        assert_eq!(
+            resolved.resolve(true, false, false).bg,
+            Some(Color::rgb(50, 50, 50))
+        );
+    }
+}
