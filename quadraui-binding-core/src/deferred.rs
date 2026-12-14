@@ -55,6 +55,9 @@ pub enum DeferredAction {
     RevealInFileManager(PathBuf),
     MoveToTrash(PathBuf),
     RestoreFromTrash(PathBuf),
+    /// `argv[0]` with `argv[1..]` as its arguments — see
+    /// [`quadraui::PlatformServices::run_in_terminal`]'s doc.
+    RunInTerminal(Vec<String>),
     Title(String),
     DocumentEdited(bool),
     RepresentedFilename(Option<PathBuf>),
@@ -430,6 +433,9 @@ pub fn apply_deferred_action(
             "restore_from_trash",
             backend.services().restore_from_trash(&path),
         )?,
+        DeferredAction::RunInTerminal(argv) => {
+            backend_call("run_in_terminal", backend.services().run_in_terminal(&argv))?
+        }
         DeferredAction::Title(title) => {
             backend_call("set_title", with_window(backend, |w| w.set_title(&title)))?
         }

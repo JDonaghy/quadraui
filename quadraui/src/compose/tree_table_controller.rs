@@ -234,8 +234,19 @@ pub enum TreeTableControllerEvent {
         id: NodeId,
         position: crate::event::Point,
     },
-    /// User dragged a column divider to resize.
-    ColumnResized { col: usize, width: f32 },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// see [`crate::TreeTableEvent::HeaderContextMenuRequested`]. Distinct
+    /// from [`Self::ContextMenuRequested`] (a row's context menu).
+    HeaderContextMenuRequested {
+        col: usize,
+        position: crate::event::Point,
+    },
+    /// User dragged a column divider to resize — see
+    /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed ([`TreeTableController::selection_mode`]
     /// `Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move,
     /// Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. `ids` are
@@ -579,6 +590,8 @@ impl TreeTableController {
                 bordered: self.bordered,
                 striped: self.striped,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             },
             tree,
         }
@@ -745,14 +758,18 @@ impl TreeTableController {
             TreeTableEvent::ChildrenRequested { .. } | TreeTableEvent::Scroll { .. } => {
                 TreeTableControllerEvent::Consumed
             }
-            TreeTableEvent::ColumnResized { col, width } => {
-                TreeTableControllerEvent::ColumnResized { col, width }
+            TreeTableEvent::ColumnResized { col, overrides } => {
+                TreeTableControllerEvent::ColumnResized { col, overrides }
             }
             TreeTableEvent::ContextMenuRequested { idx, position, .. } => match id_at(idx) {
                 Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, position },
                 None => TreeTableControllerEvent::Consumed,
             },
+            TreeTableEvent::HeaderContextMenuRequested { col, position } => {
+                TreeTableControllerEvent::HeaderContextMenuRequested { col, position }
+            }
             TreeTableEvent::RowClicked { .. } => TreeTableControllerEvent::Ignored,
+            TreeTableEvent::KeyPressed { .. } => TreeTableControllerEvent::Ignored,
         }
     }
 
@@ -1406,8 +1423,11 @@ impl Interactive for TreeTableModel {
             TreeTableControllerEvent::ContextMenuRequested { id, position } => {
                 Some(TreeTableModelEvent::ContextMenuRequested { id, position })
             }
-            TreeTableControllerEvent::ColumnResized { col, width } => {
-                Some(TreeTableModelEvent::ColumnResized { col, width })
+            TreeTableControllerEvent::HeaderContextMenuRequested { col, position } => {
+                Some(TreeTableModelEvent::HeaderContextMenuRequested { col, position })
+            }
+            TreeTableControllerEvent::ColumnResized { col, overrides } => {
+                Some(TreeTableModelEvent::ColumnResized { col, overrides })
             }
             TreeTableControllerEvent::SelectionSet { ids } => {
                 Some(TreeTableModelEvent::SelectionSet { ids })
@@ -2109,6 +2129,27 @@ mod tests {
         }
 
         #[test]
+        fn right_click_on_the_header_reports_the_column_and_position() {
+            let mut c = controller(vec![leaf("alpha", "alpha"), leaf("beta", "beta")]);
+            let mut backend = TuiBackend::new();
+            let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
+            let right_click = UiEvent::MouseDown {
+                widget: None,
+                button: MouseButton::Right,
+                position: Point::new(2.0, 0.0),
+                modifiers: Modifiers::default(),
+            };
+            let ev = c.handle(&right_click, &mut backend, rect, columns());
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::HeaderContextMenuRequested {
+                    col: 0,
+                    position: Point::new(2.0, 0.0),
+                }
+            );
+        }
+
+        #[test]
         fn ctrl_click_in_multi_mode_grows_the_selection_set() {
             let mut c = controller(vec![
                 leaf("a", "alpha"),
@@ -2204,11 +2245,14 @@ mod tests {
             );
             assert_eq!(ev, TreeTableControllerEvent::Consumed);
             let ev = c.handle(&mouse_moved(14.0, 0.0), &mut backend, rect, two_columns);
+            // Reciprocal resize: column 0 and column 1, the last column,
+            // trade space — the same `DataTableLayout::drag_divider` a
+            // direct call against this same layout would produce.
             assert_eq!(
                 ev,
                 TreeTableControllerEvent::ColumnResized {
                     col: 0,
-                    width: 14.0
+                    overrides: vec![Some(14.0), Some(5.0)],
                 }
             );
         }
@@ -2652,6 +2696,27 @@ mod tests {
         }
 
         #[test]
+        fn right_click_on_the_header_reports_the_column_and_position() {
+            let m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
+            let mut state = TreeTableModelState::default();
+            // Row 0 is the header strip.
+            let position = Point::new(2.0, 0.0);
+            let right_click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(crate::event::MouseButton::Right),
+                sub: None,
+                local: position,
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                run(&m, &mut state, right_click),
+                Handled::Event(TreeTableModelEvent::HeaderContextMenuRequested {
+                    col: 0,
+                    position,
+                })
+            );
+        }
+
+        #[test]
         fn a_column_divider_drag_reports_on_column_resized() {
             let mut m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
             m.columns = vec![
@@ -2684,7 +2749,7 @@ mod tests {
                 run(&m, &mut state, drag),
                 Handled::Event(TreeTableModelEvent::ColumnResized {
                     col: 0,
-                    width: 14.0
+                    overrides: vec![Some(14.0), Some(16.0)],
                 })
             );
         }

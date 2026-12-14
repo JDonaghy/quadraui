@@ -212,3 +212,20 @@ def test_restore_from_trash_on_a_path_never_trashed_raises():
 
     with pytest.raises(Exception):
         app.restore_from_trash("/tmp/quadraui-1924-never-trashed-does-not-exist.txt")
+
+
+def test_run_in_terminal_on_a_headless_app_raises_unsupported():
+    # This `QuiApp` never called `run_tui`, so its backend never
+    # negotiated a real terminal to suspend -- `run_in_terminal` must
+    # raise rather than silently no-op or spawn anything.
+    app = QuiApp(10, 10)
+
+    with pytest.raises(Exception):
+        app.run_in_terminal(["true"])
+
+
+def test_run_in_terminal_rejects_empty_argv():
+    app = QuiApp(10, 10)
+
+    with pytest.raises(Exception):
+        app.run_in_terminal([])

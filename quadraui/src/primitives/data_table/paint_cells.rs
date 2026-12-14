@@ -159,6 +159,15 @@ fn usable_width(ctx: &RowPaintCtx<'_>, col_idx: usize, col_w: u16) -> u16 {
     col_w.saturating_sub(u16::from(col_idx + 1 < ctx.table.columns.len()))
 }
 
+/// [`usable_width`] inset on both sides by [`DataTable::padding_cells`] —
+/// the left offset a cell's content starts at (added to `col_x`), and the
+/// narrowed width budget it aligns and ellipsis-truncates within.
+fn padded_usable(ctx: &RowPaintCtx<'_>, col_idx: usize, col_w: u16) -> (i32, u16) {
+    let pad = ctx.table.padding_cells();
+    let usable = usable_width(ctx, col_idx, col_w).saturating_sub(2 * pad);
+    (pad as i32, usable)
+}
+
 /// Fill a full-width band at `y` with `(fg, bg)`, then walk every
 /// visible column, handing its index and screen bounds to `cell`. With
 /// `separators`, each column but the last also gets its right-edge
@@ -247,9 +256,9 @@ pub(crate) fn draw_header(
             Some((si, glyph)) if si == col_idx => format!("{} {glyph}", col.title),
             _ => col.title.clone(),
         };
-        let usable_w = usable_width(ctx, col_idx, col_w);
-        let start = align_offset(col.align, title.chars().count() as u16, usable_w) as i32;
-        let clip = (x0, x1.min(col_x + usable_w as i32));
+        let (pad, usable_w) = padded_usable(ctx, col_idx, col_w);
+        let start = pad + align_offset(col.align, title.chars().count() as u16, usable_w) as i32;
+        let clip = (x0, x1.min(col_x + pad + usable_w as i32));
         let chars = title.chars().map(|ch| (ch, fg));
         draw_bold_chars(surface, col_x + start, header_y, clip, bg, chars);
     };
@@ -286,14 +295,14 @@ pub(crate) fn draw_cell(
     let (table, (inner_x0, inner_x1)) = (ctx.table, ctx.bounds());
 
     let align = column_align(table, col_idx);
-    let usable_w = usable_width(ctx, col_idx, col_w);
+    let (pad, usable_w) = padded_usable(ctx, col_idx, col_w);
 
     // `displayed_len` is the run's cell width, which diverges from
     // `visible_chars` whenever a wide glyph is in play — so it, not the
     // char count, is what `align_offset` positions by.
     let (visible_chars, needs_ellipsis, displayed_len) =
         crate::text_util::fit_chars_to_cells(&full_text, usable_w);
-    let start = align_offset(align, displayed_len, usable_w) as i32;
+    let start = pad + align_offset(align, displayed_len, usable_w) as i32;
 
     let is_muted = row.decoration == crate::types::Decoration::Muted;
     let mut chars_emitted = 0u16;
@@ -570,7 +579,9 @@ pub(crate) fn draw_data_table_body(
             })
             .collect();
         let align = column_align(table, col_idx);
-        let start = align_offset(align, chars.len() as u16, col_w) as i32;
+        let pad = ctx.table.padding_cells() as i32;
+        let usable_w = col_w.saturating_sub(2 * ctx.table.padding_cells());
+        let start = pad + align_offset(align, chars.len() as u16, usable_w) as i32;
         let (clip, chars) = ((inner_x0, inner_x1), chars.into_iter());
         draw_bold_chars(surface, col_x + start, footer_y, clip, bg, chars);
     };
@@ -690,6 +701,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -725,6 +738,59 @@ mod tests {
         assert!(
             header.contains("▲"),
             "sorted column should show ▲, got: {header}"
+        );
+    }
+
+    /// `cell_padding_x` shifts both the header title and a left-aligned
+    /// body cell right by exactly that many terminal cells, without
+    /// moving where the next column's separator/content starts.
+    #[test]
+    fn cell_padding_x_shifts_header_and_body_text_right_by_whole_cells() {
+        let area = Rect::new(0, 0, 40, 10);
+
+        let unpadded = make_table();
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &unpadded,
+            &Theme::default(),
+            None,
+        );
+        let header: String = (0..40)
+            .map(|x| buf[(x, 0)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        let name_at = header.find("Name").expect("unpadded header has Name");
+        let row: String = (0..40)
+            .map(|x| buf[(x, 1)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        let pod_at = row.find("pod-abc").expect("unpadded row has pod-abc");
+
+        let mut padded = make_table();
+        padded.cell_padding_x = Some(2.0);
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &padded,
+            &Theme::default(),
+            None,
+        );
+        let padded_header: String = (0..40)
+            .map(|x| buf[(x, 0)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert_eq!(
+            padded_header.find("Name"),
+            Some(name_at + 2),
+            "a 2-cell padding shifts the header title right by 2 cells: {padded_header}"
+        );
+        let padded_row: String = (0..40)
+            .map(|x| buf[(x, 1)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert_eq!(
+            padded_row.find("pod-abc"),
+            Some(pod_at + 2),
+            "a 2-cell padding shifts a body cell right by 2 cells: {padded_row}"
         );
     }
 
@@ -1018,6 +1084,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let area = Rect::new(0, 0, 30, 10);
         let mut buf = Buffer::empty(area);
@@ -1098,6 +1166,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let area = Rect::new(0, 0, 10, 10);
         let mut buf = Buffer::empty(area);
@@ -1614,6 +1684,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -1762,6 +1834,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -2192,6 +2266,8 @@ mod multi_select_driver_tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 

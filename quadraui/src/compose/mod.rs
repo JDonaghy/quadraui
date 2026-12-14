@@ -49,6 +49,9 @@
 //! - [`Handled`] — the shared "did you handle it" return type new
 //!   `handle_*` controller methods converge on: a semantic event to
 //!   route, a state-only consumption, or "not mine".
+//! - [`Ribbon`] — a [`crate::TabBar`] stacked over a per-tab
+//!   [`crate::Toolbar`], the Office-style tab-strip-plus-command-strip
+//!   chrome shape.
 //!
 //! [`crate::ScrollView`] is a `primitives` type, not a controller here —
 //! it is the generic seam for a host that scrolls content it lays out
@@ -75,6 +78,7 @@ pub mod message_dialog;
 pub mod notification;
 mod palette_host;
 mod path_picker;
+pub mod ribbon;
 mod shell_layout;
 pub mod sidebar;
 pub mod sidebar_panel_body;
@@ -124,6 +128,7 @@ pub use path_picker::{
     walk_entries, PathPicker, PathPickerAction, PathPickerEditState, PathPickerState, PickerKind,
     WalkOptions, DEFAULT_IGNORE_DIRS, DEFAULT_MAX_DEPTH, PALETTE_CHROME_ROWS,
 };
+pub use ribbon::{Ribbon, RibbonAction, RibbonLayout, RibbonState};
 #[cfg(any(
     feature = "gtk",
     feature = "tui",

@@ -230,7 +230,7 @@ export interface ButtonSpec {
 }
 
 /** Visual emphasis variant. Purely descriptive — `Button` carries no backend painting, so a rasteriser reads this field to choose its own chrome (filled vs. outlined vs. icon-only). */
-export type ButtonVariant = "Primary" | "Secondary" | "Icon" | "Danger" | "Warning";
+export type ButtonVariant = "Primary" | "Secondary" | "Icon" | "Danger" | "Warning" | "Ghost";
 
 /** A calendar date in the proleptic Gregorian calendar — no timezone, no clock. `month` is `1..=12`, `day` is `1..=31` (bounded by `CalendarDate::days_in_month` for the given `year`/`month`). */
 export interface CalendarDate {
@@ -499,6 +499,7 @@ export interface DataRow {
 /** Declarative description of a `DataTable` widget. */
 export interface DataTable {
   bordered?: boolean; // Reserve a 1-cell/pixel margin on every edge of the table's viewport for a decorative frame, mirroring `crate::primitives::list::ListView::bordered` and `crate::types::TreeStyle::bordered`.
+  cell_padding_x?: number | null; // Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell).
   column_overrides?: (number | null)[]; // Per-column width overrides from user drag.
   columns: Column[];
   footer?: DataRow | null; // Optional pinned summary/totals row, laid out against the same resolved columns as the body.
@@ -508,6 +509,7 @@ export interface DataTable {
   id: WidgetId;
   items_window?: ItemsWindow | null; // Where the loaded rows sit in the real collection: when set, the payload holds rows `start..` of `total`, and `scroll_offset`, the selection and every row index in this widget's events are absolute indices into those `total` rows.
   min_total_width?: number | null; // Minimum total width for all columns.
+  row_height?: number | null; // Row (and header) pitch override, in surface-native units — pixels on GTK/macOS/Win, matching the same `row_height` `DataTable::layout` already takes as a parameter.
   rows: DataRow[];
   scroll_offset?: number;
   scroll_px?: number | null; // Scroll position finer than a whole row, in the surface's native units — pixels on GTK, macOS and Windows, rows on TUI (where 1.0 is one row); when set it wins over `scroll_offset`.
@@ -520,7 +522,7 @@ export interface DataTable {
 }
 
 /** Events a `DataTable` emits back to the app. */
-export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; };
+export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { HeaderContextMenuRequested: _DataTableEventHeaderContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; };
 
 /** Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title. */
 export interface DataTableGlyphs {
@@ -831,6 +833,7 @@ export interface FormSpacing {
   item_gap?: number | null; // Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons).
   padding?: number; // Uniform inset, applied on all four edges of the form's content area before any field is laid out.
   row_align?: RowAlign; // Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`).
+  row_gap?: number; // Vertical space inserted *between* adjacent field rows (not before the first row or after the last).
 }
 
 /** A hit region within the find/replace panel, expressed in character-cell units relative to the panel's top-left **content** corner (inside borders). */
@@ -864,7 +867,7 @@ export type HeaderHit = ("Chevron" | "TitleArea") | _HeaderHitDict;
 export type HelpOverlayAction = "Opened" | "Closed";
 
 /** The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself. */
-export type HitDetail = _HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter;
+export type HitDetail = _HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow;
 
 /** `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first. */
 export type Icon = _Icon1 | _Icon2;
@@ -1035,6 +1038,7 @@ export interface LayoutLeafNode {
   text_field?: TextField;
   text_input?: TextInput;
   textarea?: TextArea;
+  title_bar?: boolean | null; // Designates this leaf as title-bar content (see `crate::layout::LayoutNode::TitleBarContent`) rather than an ordinary in-window node.
   toolbar?: Toolbar;
   tree?: TreeView;
   tree_table?: TreeTable;
@@ -1095,6 +1099,8 @@ export interface LayoutSidebarPanelNode {
 
 export interface LayoutSidebarPanelPayload {
   content: LayoutNode;
+  draggable?: boolean | null; // Same `"draggable"` flag a leaf's `LeafCommon` carries.
+  drop_target?: boolean | null; // Same `"drop_target"` flag a leaf's `LeafCommon` carries.
   id: string;
   toolbar?: Toolbar | null;
   toolbar_height?: number | null;
@@ -1776,6 +1782,7 @@ export interface StyleValue {
   diagnostic_info?: StyleColorValue | null;
   diagnostic_warning?: StyleColorValue | null;
   diff_added_bg?: StyleColorValue | null;
+  diff_changed_bg?: StyleColorValue | null;
   diff_padding_bg?: StyleColorValue | null;
   diff_removed_bg?: StyleColorValue | null;
   editor_active_background?: StyleColorValue | null;
@@ -2029,6 +2036,7 @@ export interface TextInput {
   cursor_line?: number; // Cursor line index.
   has_focus?: boolean; // Whether the input has keyboard focus.
   id: WidgetId;
+  line_spans?: StyledSpan[][] | null; // Optional per-line styled spans overlaying `Self::lines` for syntax highlighting (keyword colour, string colour, …): entry `i` styles `lines[i]`.
   lines: string[]; // One entry per logical line.
   placeholder?: string | null; // Optional placeholder shown when `lines` is empty or contains a single empty string.
   scroll_col?: number; // Horizontal scroll, in char columns.
@@ -2055,6 +2063,7 @@ export interface Toolbar {
   focused_index?: number | null; // Index of the keyboard-focused button within `Self::buttons`.
   hovered_index?: number | null; // Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
   id: WidgetId;
+  item_gap?: number; // Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`.
   orientation?: ToolbarOrientation; // Main-axis direction the buttons flow along.
   overflow?: ToolbarOverflow; // How items that don't fit the bar are handled.
   overflow_priorities?: ToolbarOverflowPriorities; // Per-item drop order for `ToolbarOverflow::Menu`, keyed by the owning `Action`/`Group`'s id.
@@ -2160,10 +2169,10 @@ export interface TreeTableControllerNode {
 }
 
 /** Events a `TreeTableModel` (the wire kind `"tree_table_controller"`) reports to the app. Rows are named by the app's own stable node id rather than by position, since a sort or an expand moves a node's flattened row. Serialized under the `"TreeTableController"` event key. */
-export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; } | { SelectionSet: _TreeTableControllerWireEventSelectionSet; };
+export type TreeTableControllerWireEvent = { RowSelected: _TreeTableControllerWireEventRowSelected; } | { RowActivated: _TreeTableControllerWireEventRowActivated; } | { ToggleExpand: _TreeTableControllerWireEventToggleExpand; } | { ChildrenRequested: _TreeTableControllerWireEventChildrenRequested; } | { SortChanged: _TreeTableControllerWireEventSortChanged; } | { ContextMenuRequested: _TreeTableControllerWireEventContextMenuRequested; } | { HeaderContextMenuRequested: _TreeTableControllerWireEventHeaderContextMenuRequested; } | { ColumnResized: _TreeTableControllerWireEventColumnResized; } | { SelectionSet: _TreeTableControllerWireEventSelectionSet; };
 
 /** Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index. */
-export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; };
+export type TreeTableEvent = { SortChanged: _TreeTableEventSortChanged; } | { HeaderContextMenuRequested: _TreeTableEventHeaderContextMenuRequested; } | { RowActivated: _TreeTableEventRowActivated; } | { RowSelected: _TreeTableEventRowSelected; } | { RowDoubleClicked: _TreeTableEventRowDoubleClicked; } | { Scroll: _TreeTableEventScroll; } | { ScrollChanged: _TreeTableEventScrollChanged; } | { ColumnResized: _TreeTableEventColumnResized; } | { SelectionSet: _TreeTableEventSelectionSet; } | { ToggleExpanded: _TreeTableEventToggleExpanded; } | { ChildrenRequested: _TreeTableEventChildrenRequested; } | { ContextMenuRequested: _TreeTableEventContextMenuRequested; } | { RowClicked: _TreeTableEventRowClicked; } | { KeyPressed: _TreeTableEventKeyPressed; };
 
 /** Per-row tree metadata for one `TreeTable` row, parallel to `DataTable::rows` on `TreeTable::table`. */
 export interface TreeTableNode {
@@ -2426,7 +2435,7 @@ export interface _DataTableEventColumnFocused {
 
 export interface _DataTableEventColumnResized {
   col: number;
-  width: number;
+  overrides: (number | null)[];
 }
 
 export interface _DataTableEventContextMenuRequested {
@@ -2436,6 +2445,16 @@ export interface _DataTableEventContextMenuRequested {
 
 export interface _DataTableEventHeaderClicked {
   col: number;
+}
+
+export interface _DataTableEventHeaderContextMenuRequested {
+  col: number;
+  position: Point;
+}
+
+export interface _DataTableEventKeyPressed {
+  key: string;
+  modifiers: Modifiers;
 }
 
 export interface _DataTableEventRowActivated {
@@ -2841,6 +2860,12 @@ export interface _FormEventToolbarButtonClicked {
 
 export type _HeaderHitDict = { Action: string; };
 
+/** Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover. */
+export interface _HitDetailRow {
+  index: number;
+  kind: "row";
+}
+
 /** Landed inside a `crate::layout::LayoutNode::Scroll`'s viewport but on no more specific descendant hit — e.g. empty space between stacked content items. Carries no sub-region detail, mirroring `Self::WidgetBody`; the binding's own wheel routing uses this to resolve which `Scroll` a wheel event targets. */
 export interface _HitDetailScrollBody {
   kind: "scroll_body";
@@ -3041,7 +3066,11 @@ export interface _PathPickerActionConfirmed {
   path: string; // The resolved, absolute path.
 }
 
-export type _PathPickerActionDict = { Confirmed: _PathPickerActionConfirmed; } | { QueryChanged: _PathPickerActionQueryChanged; } | { SelectionChanged: _PathPickerActionSelectionChanged; } | { Navigated: _PathPickerActionNavigated; };
+export type _PathPickerActionDict = { Confirmed: _PathPickerActionConfirmed; } | { QueryChanged: _PathPickerActionQueryChanged; } | { SelectionChanged: _PathPickerActionSelectionChanged; } | { Navigated: _PathPickerActionNavigated; } | { MarksChanged: _PathPickerActionMarksChanged; };
+
+export interface _PathPickerActionMarksChanged {
+  marked: string[]; // The new marked set, by path identity relative to `root` (not list index, so a fuzzy-filter reorder never strands a mark on the wrong row).
+}
 
 export interface _PathPickerActionNavigated {
   root: string; // The new browsing root.
@@ -3473,11 +3502,16 @@ export interface _TreeTableControllerWireEventChildrenRequested {
 
 export interface _TreeTableControllerWireEventColumnResized {
   col: number;
-  width: number;
+  overrides: (number | null)[];
 }
 
 export interface _TreeTableControllerWireEventContextMenuRequested {
   id: string;
+  position: Point;
+}
+
+export interface _TreeTableControllerWireEventHeaderContextMenuRequested {
+  col: number;
   position: Point;
 }
 
@@ -3510,13 +3544,23 @@ export interface _TreeTableEventChildrenRequested {
 
 export interface _TreeTableEventColumnResized {
   col: number;
-  width: number;
+  overrides: (number | null)[];
 }
 
 export interface _TreeTableEventContextMenuRequested {
   idx: number;
   path: number[];
   position: Point;
+}
+
+export interface _TreeTableEventHeaderContextMenuRequested {
+  col: number;
+  position: Point;
+}
+
+export interface _TreeTableEventKeyPressed {
+  key: string;
+  modifiers: Modifiers;
 }
 
 export interface _TreeTableEventRowActivated {

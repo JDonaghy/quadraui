@@ -1196,8 +1196,30 @@ impl AppMenu {
     /// nothing paints in the window; otherwise the strip paints through
     /// the widget contract, then each open level through
     /// [`ContextMenu`]'s.
+    ///
+    /// This paints the bar and the cascade back-to-back, so it assumes
+    /// nothing painted after this call can land on top of the dropdown.
+    /// A host whose own content (a sidebar, a tab strip, …) paints below
+    /// the bar row and can spatially overlap where the dropdown opens
+    /// should not call this directly; see [`Self::render_dropdown`].
     pub fn render(&self, backend: &mut dyn Backend, bar_rect: Rect) {
         let _ = self.build_menu_bar().present(backend, bar_rect);
+        self.render_dropdown(backend, bar_rect);
+    }
+
+    /// Draw only the open dropdown cascade (including nested submenus)
+    /// for the bar at `bar_rect`, without repainting the bar strip
+    /// itself. A no-op when nothing is open, and under
+    /// [`ResolvedMenuStyle::Native`] (the platform owns that cascade).
+    ///
+    /// Use this instead of [`Self::render`] when other content in the
+    /// same frame paints after the bar but can spatially overlap the
+    /// dropdown's own placement (a sidebar or tab strip taller than the
+    /// bar row, for instance): paint the bar early with
+    /// [`Self::build_menu_bar`] + [`MenuBar::present`], paint that other
+    /// content, then call this last so the cascade lands on top of it
+    /// instead of underneath it.
+    pub fn render_dropdown(&self, backend: &mut dyn Backend, bar_rect: Rect) {
         for (menu, layout) in self.dropdown_stack(backend, bar_rect) {
             paint_placed_menu(backend, &menu, &layout);
         }

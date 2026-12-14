@@ -891,6 +891,31 @@ pub trait ShellApp {
         None
     }
 
+    /// Poll for a pending **app-initiated** bottom-panel tab switch —
+    /// [`Self::take_requested_panel`]'s own counterpart for the bottom
+    /// panel's tab strip (a menu command or action handler that jumps
+    /// straight to a specific tab — e.g. "open a terminal" — without the
+    /// user clicking the tab strip itself).
+    ///
+    /// [`ShellAdapter`](crate::shell_adapter::ShellAdapter) calls this once
+    /// immediately after every [`Self::handle`] dispatch, the same point it
+    /// polls [`Self::take_requested_panel`]. Returning `Some(tab_id)` applies
+    /// [`crate::compose::bottom_panel::BottomPanelEvent::TabActivated`] to
+    /// the underlying bottom panel (otherwise owned entirely by
+    /// [`ShellAdapter`] and invisible to `ShellApp` implementors), shows the
+    /// bottom panel if it was hidden, and re-notifies via
+    /// [`Self::on_bottom_panel_event`] with that same event — the same
+    /// notification a tab-strip click produces — so app code that already
+    /// mirrors the active tab from `on_bottom_panel_event` doesn't need a
+    /// second code path.
+    ///
+    /// Default: never requests a switch. `&mut self` (not `&self`) so
+    /// implementors can `.take()` a stored `Option` field, the same
+    /// convention [`Self::take_requested_panel`] uses.
+    fn take_requested_bottom_panel_tab(&mut self) -> Option<WidgetId> {
+        None
+    }
+
     /// Notified when the bottom panel tab strip emits an event
     /// (tab activation, close, maximise toggle, or resize).
     ///

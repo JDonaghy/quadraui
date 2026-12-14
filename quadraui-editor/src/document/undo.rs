@@ -2,8 +2,8 @@
 //!
 //! [`UndoHistory`] is what [`crate::Document`] drives; it wraps either:
 //!
-//! - [`quadraui::undo::UndoStack`] — linear history, `u`/`<C-r>` only. A
-//!   fresh edit after an undo discards whatever was undone.
+//! - [`UndoStack`] — linear history, `u`/`<C-r>` only. A fresh edit after
+//!   an undo discards whatever was undone.
 //! - [`UndoTree`] — a tree of every state ever committed, so an edit made
 //!   after undoing doesn't discard the abandoned branch; it survives and
 //!   stays reachable by [`UndoHistory::tree_jump_to`], the layer
@@ -18,12 +18,74 @@
 //! state to restore, so jumping to it (including across branches) never
 //! needs to replay a chain of edits to get there.
 
-use quadraui::undo::UndoStack;
+use std::collections::VecDeque;
+
+/// Generic bounded undo/redo stack over snapshots of type `T`, unbounded
+/// via [`UndoStack::new`]. A self-contained copy of the same linear
+/// two-stack algorithm this crate's own [`UndoTree`] backend sits next to
+/// — kept local rather than shared so this crate carries no dependency
+/// back on a widget library for a data-structure this small.
+///
+/// `record` pushes the pre-mutation state onto the undo side and clears
+/// any redo history (a fresh edit invalidates a previously-undone
+/// future). `undo`/`redo` take the caller's *current* live state so they
+/// can push it onto the opposite side.
+#[derive(Debug, Clone)]
+pub(crate) struct UndoStack<T> {
+    past: VecDeque<T>,
+    future: Vec<T>,
+}
+
+impl<T> UndoStack<T> {
+    fn new() -> Self {
+        Self {
+            past: VecDeque::new(),
+            future: Vec::new(),
+        }
+    }
+
+    /// Record `before` — the state immediately prior to a mutation the
+    /// caller is about to apply. Clears the redo side.
+    fn record(&mut self, before: T) {
+        self.past.push_back(before);
+        self.future.clear();
+    }
+
+    /// Undo one step. `current` is the caller's live state — pushed onto
+    /// the redo side so a following [`Self::redo`] can restore it.
+    fn undo(&mut self, current: T) -> Option<T> {
+        let prev = self.past.pop_back()?;
+        self.future.push(current);
+        Some(prev)
+    }
+
+    /// Redo one step, mirroring [`Self::undo`]: `current` is pushed back
+    /// onto the undo side.
+    fn redo(&mut self, current: T) -> Option<T> {
+        let next = self.future.pop()?;
+        self.past.push_back(current);
+        Some(next)
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    /// Drop all history.
+    fn clear(&mut self) {
+        self.past.clear();
+        self.future.clear();
+    }
+}
 
 /// Which backend a [`crate::Document`]'s undo history uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndoKind {
-    /// `quadraui::undo::UndoStack` — linear, `u`/`<C-r>` only.
+    /// [`UndoStack`] — linear, `u`/`<C-r>` only.
     Linear,
     /// [`UndoTree`] — every branch stays reachable.
     Tree,

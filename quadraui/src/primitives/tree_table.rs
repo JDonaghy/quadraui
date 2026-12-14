@@ -201,6 +201,8 @@ impl NavRow for TreeTableNode {
 ///     bordered: false,
 ///     striped: false,
 ///     glyphs: None,
+///     row_height: None,
+///     cell_padding_x: None,
 /// };
 /// let tree = vec![
 ///     TreeTableNode::new(vec![0], 0).with_expanded(true),
@@ -484,6 +486,13 @@ pub enum TreeTableEvent {
     /// table is already sorted ascending by `col`. The app re-orders each
     /// level's children and sets `table.sort`.
     SortChanged { col: usize, ascending: bool },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// see [`crate::DataTableEvent::HeaderContextMenuRequested`]. Distinct
+    /// from [`Self::ContextMenuRequested`] (a row's context menu).
+    HeaderContextMenuRequested {
+        col: usize,
+        position: crate::event::Point,
+    },
     /// Enter (or the assistive "activate" action) on the selected row.
     RowActivated { idx: usize, path: TreePath },
     /// User selected a row — arrow-key navigation or a plain single click.
@@ -496,8 +505,12 @@ pub enum TreeTableEvent {
     /// brought the selection into view. The app stores `scroll_offset`
     /// as `table.scroll_offset`.
     ScrollChanged { scroll_offset: usize },
-    /// User dragged a column divider to resize.
-    ColumnResized { col: usize, width: f32 },
+    /// User dragged a column divider to resize — see
+    /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed. `indices`/`paths` are the
     /// complete, sorted, de-duplicated selection, parallel to each other.
     SelectionSet {
@@ -529,6 +542,12 @@ pub enum TreeTableEvent {
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
+    /// A key was pressed while the table had focus and tree navigation
+    /// had no use for it. Reported whether or not the wrapped table
+    /// claimed the key itself, forwarded unchanged from the wrapped
+    /// table's own [`crate::DataTableEvent::KeyPressed`] — see that
+    /// variant's doc.
+    KeyPressed { key: String, modifiers: Modifiers },
 }
 
 impl TreeTableEvent {
@@ -585,8 +604,19 @@ pub enum TreeTableModelEvent {
         id: String,
         position: crate::event::Point,
     },
-    /// User dragged a column divider to resize.
-    ColumnResized { col: usize, width: f32 },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// `col` is the header cell under the pointer. Distinct from
+    /// [`Self::ContextMenuRequested`] (a row's context menu).
+    HeaderContextMenuRequested {
+        col: usize,
+        position: crate::event::Point,
+    },
+    /// User dragged a column divider to resize — see
+    /// [`crate::DataTableEvent::ColumnResized`] for `overrides`' shape.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed (`selection_mode: Multi`): a
     /// Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A
     /// or Ctrl+Space/Insert grew or shrank the set. `ids` are the
@@ -903,6 +933,8 @@ pub(crate) mod native_surface_paint {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             }
         }
 
@@ -1216,6 +1248,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -1411,6 +1445,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let tree: Vec<TreeTableNode> = (0..3).map(|i| node(&[i as u16], 0, None)).collect();
         TreeTable::new(dt, tree)
@@ -1564,6 +1600,8 @@ mod primitive_parity_tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let tree = vec![
             node(&[0], 0, Some(true)),

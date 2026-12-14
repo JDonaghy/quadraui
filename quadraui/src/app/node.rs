@@ -24,7 +24,7 @@
 
 use std::any::Any;
 
-use crate::event::{Rect, UiEvent};
+use crate::event::{Key, Rect, UiEvent};
 use crate::layout::stack::{
     quantise_spacing_horizontal, quantise_spacing_vertical, stack_rects, Align, EdgeInsets,
     Justify, Spacing, StackChild, StackStyle,
@@ -37,6 +37,7 @@ use crate::primitives::list::{ListItem, ListView, ListViewEvent};
 use crate::primitives::multi_section_view::SectionSize;
 use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
 use crate::primitives::text_display::{TextDisplay, TextDisplayLine};
+use crate::types::Modifiers;
 use crate::types::{StyledText, WidgetId};
 
 /// A widget a [`Node`] can hold: any [`DynWidget`] that can be cloned and
@@ -67,6 +68,7 @@ leaf_with_id_field!(
     crate::ComboBox,
     crate::DatePicker,
     crate::DiffView,
+    crate::Editor,
     crate::Form,
     crate::ListView,
     crate::Markdown,
@@ -122,9 +124,28 @@ impl<W: Leaf> ErasedLeaf for W {
     }
 }
 
-/// Maps a semantic event to a message, given the id of the leaf it is
-/// attached to.
-pub(crate) type Handler<M> = Box<dyn Fn(WidgetId, &UiEvent) -> Option<M>>;
+/// Maps a semantic event to a message, given the leaf it is attached to.
+pub(crate) type Handler<M> = Box<dyn Fn(&LeafCx, &UiEvent) -> Option<M>>;
+
+/// The leaf a [`Handler`] runs for, as of the frame the event routes
+/// through: its id, whether it holds keyboard focus, and where it was
+/// placed.
+pub(crate) struct LeafCx {
+    pub id: WidgetId,
+    pub focused: bool,
+    pub rect: Rect,
+    pub char_width: f32,
+    pub line_height: f32,
+}
+
+impl LeafCx {
+    /// The placed rect in whole text rows and columns.
+    pub fn cells(&self) -> (usize, usize) {
+        let rows = (self.rect.height / self.line_height.max(1.0)).floor();
+        let cols = (self.rect.width / self.char_width.max(1.0)).floor();
+        (rows.max(0.0) as usize, cols.max(0.0) as usize)
+    }
+}
 
 /// One node of a view tree: a leaf wrapping a widget, or a
 /// [`column`]/[`row`] container of child nodes, plus the size it asks its
@@ -390,7 +411,34 @@ impl<M> Node<M> {
     /// Maps any event to a message, given this leaf's id: the general
     /// form of [`Self::on_click`]/[`Self::on_select`]. No effect on a
     /// container.
-    pub fn on(mut self, handler: impl Fn(WidgetId, &UiEvent) -> Option<M> + 'static) -> Self {
+    pub fn on(self, handler: impl Fn(WidgetId, &UiEvent) -> Option<M> + 'static) -> Self {
+        self.on_leaf(move |cx, event| handler(cx.id, event))
+    }
+
+    /// Maps a key press to a message while this leaf holds keyboard
+    /// focus: a `KeyPressed` the focused widget left for the app, or an
+    /// IME-committed character (as `Key::Char` with no modifiers). A key
+    /// it maps claims the event, so it neither reaches
+    /// [`super::View::on_event`] nor quits the app. No effect on a
+    /// container.
+    pub fn on_key(self, handler: impl Fn(&Key, Modifiers) -> Option<M> + 'static) -> Self {
+        self.on_leaf(move |cx, event| {
+            if !cx.focused {
+                return None;
+            }
+            match event {
+                UiEvent::KeyPressed { key, modifiers, .. } => handler(key, *modifiers),
+                UiEvent::CharTyped(c) => handler(&Key::Char(*c), Modifiers::default()),
+                _ => None,
+            }
+        })
+    }
+
+    /// Adds a handler that sees the whole [`LeafCx`].
+    pub(crate) fn on_leaf(
+        mut self,
+        handler: impl Fn(&LeafCx, &UiEvent) -> Option<M> + 'static,
+    ) -> Self {
         if let Kind::Leaf { handlers, .. } = &mut self.kind {
             handlers.push(Box::new(handler));
         }

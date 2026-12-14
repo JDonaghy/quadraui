@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.18.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.19.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -1007,13 +1007,13 @@ pub use compose::{
     ChatZones, ContextMenuController, ContextMenuOutcome, DualModePaletteAction, Edge,
     FilePickerMode, FormDialogAction, GroupLayout, Handled, HelpAction, HelpNote,
     HelpOverlayAction, HelpRegistry, MenuDef, NavigationMode, PanelDefinition, PathPickerAction,
-    SectionKind, ShellDrag, ShellEvent, ShellLayout, ShellPosition, ShellRegion, ShellView,
-    ShellViewLayout, ShellViewState, Sidebar, SidebarAction, SidebarBody, SidebarPanelBody,
-    SidebarPanelBodyLayout, SidebarPanelChrome, SidebarSection, SidebarSectionDef,
-    StatusBarInteraction, TabGroup, TabGroupEvent, TabGroupPane, TabGroupPaneLayout,
-    TabGroupPrimitiveLayout, TabGroupState, TabGroupSubPart, TabGroupTab, ToastStackAction,
-    ToastStackController, ToolbarHoverTracker, ViewHelp, Workspace, WorkspaceDoc, WorkspaceEvent,
-    WorkspacePrimitiveLayout, WorkspaceState, PALETTE_CHROME_ROWS,
+    Ribbon, RibbonAction, RibbonLayout, RibbonState, SectionKind, ShellDrag, ShellEvent,
+    ShellLayout, ShellPosition, ShellRegion, ShellView, ShellViewLayout, ShellViewState, Sidebar,
+    SidebarAction, SidebarBody, SidebarPanelBody, SidebarPanelBodyLayout, SidebarPanelChrome,
+    SidebarSection, SidebarSectionDef, StatusBarInteraction, TabGroup, TabGroupEvent, TabGroupPane,
+    TabGroupPaneLayout, TabGroupPrimitiveLayout, TabGroupState, TabGroupSubPart, TabGroupTab,
+    ToastStackAction, ToastStackController, ToolbarHoverTracker, ViewHelp, Workspace, WorkspaceDoc,
+    WorkspaceEvent, WorkspacePrimitiveLayout, WorkspaceState, PALETTE_CHROME_ROWS,
 };
 pub use compose::{
     AppMenu, AppMenuEvent, AppMenuState, AppMenuView, DualModePalette, DualModePaletteState,

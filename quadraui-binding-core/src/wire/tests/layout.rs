@@ -1,5 +1,8 @@
 use serde_json::json;
 
+use quadraui::Theme;
+
+use crate::layout::StyleSets;
 use crate::wire::test_support::{decode, err};
 
 use super::*;
@@ -518,6 +521,59 @@ fn round_trips_a_sidebar_panel_node() {
     assert!(matches!(*sidebar.content, LayoutNode::Leaf(_)));
 }
 
+/// Decodes a `"sidebar_panel"` with id `sb1` whose chrome dict also
+/// carries `extra`'s keys, returning the result and the diagnostics.
+fn decode_sidebar_panel_with(
+    extra: serde_json::Value,
+) -> (Result<LayoutSidebarPanel, DecodeError>, DecodeDiagnostics) {
+    let mut chrome =
+        json!({"id": "sb1", "content": {"id": "b", "button": {"id": "b", "label": "Go"}}});
+    chrome
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let diagnostics = DecodeDiagnostics::warn();
+    let (sets, theme) = (StyleSets::new(), Theme::default());
+    let ctx = StyleContext::new(&sets, &theme);
+    let result = layout_sidebar_panel_from_value("test", &chrome, ctx, &diagnostics);
+    (result, diagnostics)
+}
+
+/// A `"sidebar_panel"` chrome dict's drag-role keys land in the same
+/// id-keyed side table a leaf's do; setting neither records nothing.
+#[test]
+fn sidebar_panel_drag_role_keys_round_trip_into_the_id_keyed_side_table() {
+    use crate::wire::value::DragRole;
+    let (result, diagnostics) =
+        decode_sidebar_panel_with(json!({"draggable": true, "drop_target": true}));
+    result.expect("sidebar_panel with draggable/drop_target decodes cleanly");
+    let both = DragRole {
+        draggable: true,
+        drop_target: true,
+    };
+    assert_eq!(diagnostics.drag_roles().get("sb1"), Some(&both));
+    let (result, diagnostics) = decode_sidebar_panel_with(json!({}));
+    result.expect("plain sidebar_panel decodes cleanly");
+    assert_eq!(diagnostics.drag_roles().get("sb1"), None);
+}
+
+/// A non-bool `"draggable"` in the chrome dict is a decode error, and the
+/// key is still rejected at the outer node-dict level.
+#[test]
+fn sidebar_panel_rejects_non_bool_or_outer_level_drag_role_keys() {
+    let error = err(decode_sidebar_panel_with(json!({"draggable": "yes"})).0);
+    assert!(error.to_string().contains("draggable"), "{error}");
+    let value = json!({
+        "sidebar_panel": {"id": "sb1", "content": {"id": "b", "button": {"id": "b", "label": "Go"}}},
+        "draggable": true,
+    });
+    let error = err(decode(&value)).to_string();
+    assert!(
+        error.contains("draggable") && error.contains("leaf"),
+        "{error}"
+    );
+}
+
 /// A `"split_tree"` node builds a `SplitTree` geometry with one leaf
 /// per `{"leaf": ...}` entry, in pre-order.
 #[test]
@@ -817,6 +873,48 @@ fn rejects_a_bad_orientation() {
         "{}",
         err.to_string()
     );
+}
+
+/// A leaf dict's `"title_bar": true` wraps the decoded leaf in a
+/// [`LayoutNode::TitleBarContent`] rather than leaving it a bare `Leaf`.
+#[test]
+fn a_leaf_s_title_bar_key_wraps_it_in_title_bar_content() {
+    let value = json!({
+        "id": "cc",
+        "command_center": {"id": "cc", "back_enabled": false, "forward_enabled": false},
+        "title_bar": true,
+    });
+    let node = decode(&value).expect("valid title-bar leaf");
+    let LayoutNode::TitleBarContent(inner) = node else {
+        panic!("expected a TitleBarContent wrapper");
+    };
+    assert!(matches!(*inner, LayoutNode::Leaf(leaf) if leaf.id == "cc"));
+}
+
+/// A leaf dict with no `"title_bar"` key decodes to a bare `Leaf`, same as
+/// before the key existed.
+#[test]
+fn a_leaf_with_no_title_bar_key_decodes_to_a_bare_leaf() {
+    let value = json!({"id": "cc", "button": {"id": "cc", "label": "CC"}});
+    let node = decode(&value).expect("valid leaf");
+    assert!(matches!(node, LayoutNode::Leaf(_)));
+}
+
+/// `"title_bar": false` is the same as omitting the key entirely.
+#[test]
+fn a_leaf_s_title_bar_key_set_to_false_decodes_to_a_bare_leaf() {
+    let value = json!({"id": "cc", "button": {"id": "cc", "label": "CC"}, "title_bar": false});
+    let node = decode(&value).expect("valid leaf");
+    assert!(matches!(node, LayoutNode::Leaf(_)));
+}
+
+/// `"title_bar"` set to a non-bool is a type-mismatch decode error, not a
+/// silently-dropped or defaulted flag.
+#[test]
+fn a_non_bool_title_bar_value_is_a_decode_error() {
+    let value = json!({"id": "cc", "button": {"id": "cc", "label": "CC"}, "title_bar": "yes"});
+    let error = err(decode(&value));
+    assert!(error.to_string().contains("title_bar"), "{error}");
 }
 
 /// A tabs node's `"selected"` index must be in range for its tab list.

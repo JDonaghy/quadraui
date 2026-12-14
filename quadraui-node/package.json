@@ -1,6 +1,6 @@
 {
   "name": "@quadraui/node",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "description": "napi-rs bindings: insert quadraui descriptors from JavaScript/TypeScript and render them headlessly.",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -49,6 +49,7 @@
   },
   "files": [
     "README.md",
+    "AGENTS.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "dist/",

@@ -116,6 +116,8 @@
 // whenever this feature gate is active, including the non-native-`target_os`
 // typecheck arms, since `CapturedWaker` itself is defined and referenced at
 // that same gate.
+mod code_editor;
+
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -901,6 +903,22 @@ fn decode_show_overlay(
 /// for `PlatformServices`' own `ServiceResult`-returning methods.
 fn service_result(what: &str, result: ServiceResult<()>) -> PyResult<()> {
     result.map_err(|err| InternalError::new_err(format!("{what}: {err:?}")))
+}
+
+/// Runs `f` against the lazily constructed, lifetime-persistent clipboard
+/// `TuiBackend` behind `cell` -- shared by [`QuiApp::clipboard_backend`]
+/// and [`QuiAppActions`]'s own clipboard methods, which hold a clone of
+/// the same `Rc` so a handler can reach the clipboard without re-borrowing
+/// the `QuiApp` pyclass instance itself. See [`QuiApp`]'s `clipboard`
+/// field doc for why the backend is constructed once and kept alive
+/// rather than fresh per call.
+fn with_clipboard_backend<R>(
+    cell: &Rc<RefCell<Option<TuiBackend>>>,
+    f: impl FnOnce(&TuiBackend) -> R,
+) -> R {
+    let mut slot = cell.borrow_mut();
+    let backend = slot.get_or_insert_with(TuiBackend::new);
+    f(backend)
 }
 
 /// Maps a [`quadraui_binding_core::services`] call's [`ServiceError`] to
@@ -1932,6 +1950,9 @@ fn apply_pending_script_widgets_node(
         LayoutNode::Styled(styled_node) => {
             apply_pending_script_widgets_node(&mut styled_node.node, pending, pending_error);
         }
+        LayoutNode::TitleBarContent(inner) => {
+            apply_pending_script_widgets_node(inner, pending, pending_error);
+        }
     }
 }
 
@@ -2275,7 +2296,15 @@ struct QuiApp {
     /// X11/Wayland clipboard-serving thread to keep running: constructing
     /// and dropping a fresh `TuiBackend` per call would risk the clipboard
     /// being silently cleared again right after a write.
-    clipboard: Option<TuiBackend>,
+    ///
+    /// `Rc<RefCell<..>>`, not a bare field, so [`QuiApp::actions`] can hand
+    /// a [`QuiAppActions`] a clone of the same cell: clipboard access never
+    /// touches `self.driver` (the live `(Backend, PyAppLogic)` pair a
+    /// handler's own dispatch already holds borrowed), so
+    /// `QuiAppActions`'s clipboard methods apply straight through this
+    /// cell instead of going through the deferred-action queue every
+    /// other `QuiAppActions` method uses.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
     /// Set once `run_native` has moved this app's [`PyAppLogic`] into a
     /// native window. A later `run_native` call on the same `QuiApp` raises
     /// `NativeAlreadyRunError` instead of silently opening a window backed
@@ -2465,6 +2494,7 @@ impl QuiAppWaker {
 /// `send_notification`,
 /// `open_path`,
 /// `reveal_in_file_manager`, `move_to_trash`, `restore_from_trash`,
+/// `list_trash`,
 /// `set_title`, `set_document_edited`, `set_represented_filename`,
 /// `set_tray_icon`, `set_tray_tooltip`, `set_tray_menu`, `set_cursor`,
 /// `set_focus`,
@@ -2506,9 +2536,22 @@ impl QuiAppWaker {
 /// equally under `step`/`run`, `run_tui`, and `run_native` (`gtk`/`macos`/
 /// `win`): whichever live [`Backend`] that dispatch was given is the one
 /// each queued action lands on.
+///
+/// `clipboard_write_text`/`clipboard_read_file_list`/
+/// `clipboard_write_file_list` are the one exception to "queued, applied
+/// after the handler returns": see
+/// [`QuiAppActions::clipboard_write_text`]'s own doc for why those apply
+/// immediately instead. [`Self::list_trash`] is a second: it is a query
+/// with a value to hand back right away, not a command, so it reads off
+/// the same backend-neutral [`TuiBackend`] those three clipboard methods
+/// already share rather than queuing anything.
 #[pyclass(module = "quadraui", unsendable)]
 struct QuiAppActions {
     queue: Rc<RefCell<VecDeque<DeferredAction>>>,
+    /// Shares `QuiApp`'s own lazily constructed clipboard `TuiBackend` —
+    /// see that field's doc comment on [`QuiApp`] for why clipboard access
+    /// never needs to go through `queue`.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
 }
 
 #[pymethods]
@@ -2609,6 +2652,39 @@ impl QuiAppActions {
             .borrow_mut()
             .push_back(DeferredAction::RestoreFromTrash(PathBuf::from(path)));
         Ok(())
+    }
+
+    /// Queues a [`DeferredAction::RunInTerminal`] — same argument as
+    /// `QuiApp::run_in_terminal`. This is the one most call sites want:
+    /// `QuiApp::run_in_terminal` only works outside a running handler
+    /// (re-entrant-borrow reason [`QuiAppActions`]'s own doc describes),
+    /// so suspending the terminal from inside a handler — the
+    /// `$EDITOR`/`$PAGER` keypress case — goes through here.
+    #[pyo3(signature = (argv))]
+    fn run_in_terminal(&self, argv: Vec<String>) -> PyResult<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::RunInTerminal(argv));
+        Ok(())
+    }
+
+    /// Lists every item currently in the platform trash/recycle bin —
+    /// same shape as `QuiApp::list_trash`. Unlike every other method on
+    /// this page, this is a query with a value to hand back immediately,
+    /// not a command to queue — so it is the trash-side exception
+    /// [`Self::clipboard_write_text`]'s own doc already names for
+    /// `clipboard_read_file_list`/`clipboard_write_file_list`: it reads
+    /// off a fresh, backend-neutral [`TuiBackend`] right away via
+    /// [`with_clipboard_backend`] (the same `trash`-crate-backed
+    /// implementation every real backend shares, so which backend answers
+    /// it is immaterial) rather than touching `queue`.
+    fn list_trash(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let items =
+            with_clipboard_backend(&self.clipboard, |backend| backend.services().list_trash())
+                .map_err(|err| InternalError::new_err(format!("list_trash: {err:?}")))?;
+        pythonize::pythonize(py, &items)
+            .map(|v| v.unbind())
+            .map_err(|err| InternalError::new_err(format!("list_trash: {err}")))
     }
 
     /// Queues a [`DeferredAction::Title`] — same argument as
@@ -2890,6 +2966,58 @@ impl QuiAppActions {
             ));
         Ok(())
     }
+
+    /// Writes `text` to the system clipboard — same effect as
+    /// [`QuiApp::clipboard_write_text`], usable from inside a registered
+    /// event/tick handler where calling that method directly on `QuiApp`
+    /// raises PyO3's raw `RuntimeError: Already borrowed`.
+    ///
+    /// Unlike every other method on this type, this does not queue a
+    /// [`DeferredAction`] for [`flush_deferred_actions`] to apply once the
+    /// handler returns: clipboard access only ever touches this app's own
+    /// standalone clipboard `TuiBackend` (see [`QuiApp`]'s `clipboard`
+    /// field doc), never the live `(Backend, PyAppLogic)` pair a handler's
+    /// dispatch already holds borrowed, so there is nothing that needs
+    /// deferring — this calls straight through the `Rc<RefCell<..>>` cell
+    /// shared with `QuiApp`, which is exactly how `QuiApp`'s own
+    /// `clipboard_write_text` reaches it.
+    fn clipboard_write_text(&self, text: &str) -> PyResult<()> {
+        with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().write_text(text)
+        });
+        Ok(())
+    }
+
+    /// Reads the list of file paths currently on the clipboard (a
+    /// Finder/Explorer copy), as a list of their string representations —
+    /// same effect, same `None` collapsing of "empty" and "unsupported",
+    /// as [`QuiApp::clipboard_read_file_list`]. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_read_file_list(&self) -> PyResult<Option<Vec<String>>> {
+        Ok(with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().read_file_list()
+        })
+        .ok()
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        }))
+    }
+
+    /// Writes `paths` to the clipboard as a file-path list — same effect
+    /// as [`QuiApp::clipboard_write_file_list`]. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_write_file_list(&self, paths: Vec<String>) -> PyResult<()> {
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().write_file_list(&paths)
+        })
+        .map_err(|err| InternalError::new_err(format!("clipboard_write_file_list: {err:?}")))
+    }
 }
 
 /// Applies every action queued on `app_logic.deferred_actions` directly
@@ -3069,7 +3197,7 @@ impl QuiApp {
             driver,
             pending_events: VecDeque::new(),
             poisoned: false,
-            clipboard: None,
+            clipboard: Rc::new(RefCell::new(None)),
             #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
             native_consumed: false,
             current_waker,
@@ -3334,13 +3462,17 @@ impl QuiApp {
     /// Returns a [`QuiAppActions`] handle: an object a registered event
     /// handler can call `show_overlay`/`dismiss_overlay`/`send_notification`/
     /// `open_path`/
-    /// `reveal_in_file_manager`/`move_to_trash`/`restore_from_trash` on
-    /// instead of this `QuiApp` itself, since the handler already holds
-    /// this app's one mutable borrow for the whole dispatch that invoked
-    /// it and a direct call on `self` from there raises "already
-    /// borrowed" — see [`QuiAppActions`]'s own doc for the full story and
-    /// [`flush_deferred_actions`] for when and how a queued action is
-    /// actually applied.
+    /// `reveal_in_file_manager`/`move_to_trash`/`restore_from_trash`/
+    /// `clipboard_write_text`/`clipboard_read_file_list`/
+    /// `clipboard_write_file_list` on instead of this `QuiApp` itself,
+    /// since the handler already holds this app's one mutable borrow for
+    /// the whole dispatch that invoked it and a direct call on `self` from
+    /// there raises "already borrowed" — see [`QuiAppActions`]'s own doc
+    /// for the full story and [`flush_deferred_actions`] for when and how
+    /// a queued action is actually applied. The clipboard methods are the
+    /// one exception: they apply immediately rather than through that
+    /// queue — see [`QuiAppActions::clipboard_write_text`]'s own doc for
+    /// why that is still sound.
     ///
     /// Call this once up front, same restriction [`Self::waker`]'s own doc
     /// gives for the same reason: `QuiApp` is `unsendable` and blocks the
@@ -3356,6 +3488,7 @@ impl QuiApp {
         }
         Ok(QuiAppActions {
             queue: self.driver.app().deferred_actions.clone(),
+            clipboard: self.clipboard.clone(),
         })
     }
 
@@ -3452,6 +3585,16 @@ impl QuiApp {
     /// more than one is enabled in the same build, `gtk` wins over `macos`,
     /// and both win over `win` — the branches below never run for whichever
     /// features lose that precedence.
+    ///
+    /// `client_side_titlebar` (default `False`) opts into
+    /// `quadraui::macos::RunConfig::client_side_titlebar` on the `macos`
+    /// feature: the window's content extends under a transparent title
+    /// bar, with AppKit's native traffic lights still floating over its
+    /// leading edge — query [`Self::titlebar_control_inset`] for the
+    /// region they occupy. GTK's and Win-GUI's runners have no
+    /// client-side-titlebar mode, so on the `gtk` and `win` features the
+    /// flag is accepted and silently ignored, the same way `app_id`,
+    /// `icon_name` and `single_instance` are on `macos`.
     ///
     /// Raises `NativeAlreadyRunError` if this `QuiApp` already ran
     /// `run_native` once before — see that exception's doc for why a
@@ -3585,7 +3728,13 @@ impl QuiApp {
     /// raised while the window was open, or a `KeyboardInterrupt` from a
     /// Ctrl-C the pump loop observed.
     #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
-    #[pyo3(signature = (title=None, app_id=None, icon_name=None, single_instance=false))]
+    #[pyo3(signature = (
+        title=None,
+        app_id=None,
+        icon_name=None,
+        single_instance=false,
+        client_side_titlebar=false
+    ))]
     fn run_native(
         &mut self,
         py: Python<'_>,
@@ -3593,6 +3742,7 @@ impl QuiApp {
         app_id: Option<String>,
         icon_name: Option<String>,
         single_instance: bool,
+        client_side_titlebar: bool,
     ) -> PyResult<()> {
         self.guarded(|app| {
             if app.native_consumed {
@@ -3605,6 +3755,10 @@ impl QuiApp {
 
             #[cfg(feature = "gtk")]
             {
+                // `GtkRunner` has no client-side-titlebar mode; accepted
+                // for signature parity with the `macos` build and
+                // silently ignored here.
+                let _ = client_side_titlebar;
                 if !quadraui::gtk::display_available() {
                     return Err(NoDisplayError::new_err(
                         "run_native found no display to open a window on (no \
@@ -3750,7 +3904,8 @@ impl QuiApp {
                 let captured_waker = app_logic.captured_waker.clone();
                 let config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
-                );
+                )
+                .with_client_side_titlebar(client_side_titlebar);
                 // Built before `py.detach` below (not inside its closure)
                 // specifically so this call can read `captured_waker` back
                 // and swap it onto `app.current_waker` for the pump loop's
@@ -3840,7 +3995,14 @@ impl QuiApp {
                 // Every argument the two real arms consume, discarded in one
                 // place: this arm opens no window, so each would otherwise
                 // be an unused-variable warning under `-D warnings`.
-                let _ = (py, &app_id, &icon_name, single_instance, &title);
+                let _ = (
+                    py,
+                    &app_id,
+                    &icon_name,
+                    single_instance,
+                    client_side_titlebar,
+                    &title,
+                );
                 Err(InternalError::new_err(
                     "run_native with the `macos` feature requires building for a \
                     macOS target_os; this binary was built for a different platform",
@@ -3863,8 +4025,10 @@ impl QuiApp {
                 // `RunConfig::single_instance` is only ever consumed by
                 // `win::run::run` (the mutex guard and `WM_COPYDATA`
                 // forwarding live there), not by `WinRunner::new_with`,
-                // which this binding uses instead.
-                let _ = (&app_id, &icon_name, single_instance);
+                // which this binding uses instead. `client_side_titlebar`
+                // is ignored as well: `WinRunner` keeps its window controls
+                // in native chrome and has no client-side-titlebar mode.
+                let _ = (&app_id, &icon_name, single_instance, client_side_titlebar);
 
                 app.native_consumed = true;
 
@@ -3976,7 +4140,14 @@ impl QuiApp {
                 not(target_os = "windows")
             ))]
             {
-                let _ = (py, &app_id, &icon_name, single_instance, &title);
+                let _ = (
+                    py,
+                    &app_id,
+                    &icon_name,
+                    single_instance,
+                    client_side_titlebar,
+                    &title,
+                );
                 Err(InternalError::new_err(
                     "run_native with the `win` feature requires building for a \
                     Windows target_os; this binary was built for a different platform",
@@ -4124,10 +4295,7 @@ impl QuiApp {
     /// `run_tui(mouse=False)` to leave that native selection usable too.
     fn clipboard_write_text(&mut self, text: &str) -> PyResult<()> {
         self.guarded(|app| {
-            app.clipboard_backend()
-                .services()
-                .clipboard()
-                .write_text(text);
+            app.clipboard_backend(|backend| backend.services().clipboard().write_text(text));
             Ok(())
         })
     }
@@ -4135,7 +4303,9 @@ impl QuiApp {
     /// Reads the system clipboard's current plain-text contents, or `None`
     /// on an empty / non-text clipboard, or a platform error reading it.
     fn clipboard_read_text(&mut self) -> PyResult<Option<String>> {
-        self.guarded(|app| Ok(app.clipboard_backend().services().clipboard().read_text()))
+        self.guarded(|app| {
+            Ok(app.clipboard_backend(|backend| backend.services().clipboard().read_text()))
+        })
     }
 
     /// Reads the X11/Wayland PRIMARY selection — the platform convention
@@ -4147,11 +4317,9 @@ impl QuiApp {
     /// `run_native` backend (if any) is active.
     fn clipboard_read_primary_selection(&mut self) -> PyResult<Option<String>> {
         self.guarded(|app| {
-            Ok(app
-                .clipboard_backend()
-                .services()
-                .clipboard()
-                .read_primary_selection())
+            Ok(app.clipboard_backend(|backend| {
+                backend.services().clipboard().read_primary_selection()
+            }))
         })
     }
 
@@ -4175,10 +4343,7 @@ impl QuiApp {
     fn clipboard_read_image(&mut self) -> PyResult<Option<(u32, u32, Vec<u8>)>> {
         self.guarded(|app| {
             Ok(app
-                .clipboard_backend()
-                .services()
-                .clipboard()
-                .read_image()
+                .clipboard_backend(|backend| backend.services().clipboard().read_image())
                 .ok()
                 .map(|img| (img.width, img.height, img.pixels)))
         })
@@ -4211,15 +4376,14 @@ impl QuiApp {
                     pixels.len()
                 )));
             }
-            app.clipboard_backend()
-                .services()
-                .clipboard()
-                .write_image(&RgbaImage {
+            app.clipboard_backend(|backend| {
+                backend.services().clipboard().write_image(&RgbaImage {
                     width,
                     height,
                     pixels,
                 })
-                .map_err(|err| InternalError::new_err(format!("clipboard_write_image: {err:?}")))
+            })
+            .map_err(|err| InternalError::new_err(format!("clipboard_write_image: {err:?}")))
         })
     }
 
@@ -4229,11 +4393,10 @@ impl QuiApp {
     /// `Unsupported` on TUI, which has no HTML clipboard channel.
     fn clipboard_write_html(&mut self, html: &str, alt_text: &str) -> PyResult<()> {
         self.guarded(|app| {
-            app.clipboard_backend()
-                .services()
-                .clipboard()
-                .write_html(html, alt_text)
-                .map_err(|err| InternalError::new_err(format!("clipboard_write_html: {err:?}")))
+            app.clipboard_backend(|backend| {
+                backend.services().clipboard().write_html(html, alt_text)
+            })
+            .map_err(|err| InternalError::new_err(format!("clipboard_write_html: {err:?}")))
         })
     }
 
@@ -4246,10 +4409,7 @@ impl QuiApp {
     fn clipboard_read_file_list(&mut self) -> PyResult<Option<Vec<String>>> {
         self.guarded(|app| {
             Ok(app
-                .clipboard_backend()
-                .services()
-                .clipboard()
-                .read_file_list()
+                .clipboard_backend(|backend| backend.services().clipboard().read_file_list())
                 .ok()
                 .map(|paths| {
                     paths
@@ -4257,6 +4417,24 @@ impl QuiApp {
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect()
                 }))
+        })
+    }
+
+    /// Writes `paths` to the clipboard as a file-path list (the write
+    /// twin of [`Self::clipboard_read_file_list`]), for a Python app that
+    /// wants to hand another app (a Finder/Explorer window, a terminal
+    /// drop target) a multi-file copy rather than plain text. Raises
+    /// `InternalError` on failure, including `Unsupported` on every
+    /// backend today — see [`quadraui::Clipboard::write_file_list`]'s own
+    /// doc: it is a backend-neutral seam only, with no native
+    /// implementation (TUI, GTK, macOS, Win) wired up yet.
+    fn clipboard_write_file_list(&mut self, paths: Vec<String>) -> PyResult<()> {
+        self.guarded(|app| {
+            let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+            app.clipboard_backend(|backend| backend.services().clipboard().write_file_list(&paths))
+                .map_err(|err| {
+                    InternalError::new_err(format!("clipboard_write_file_list: {err:?}"))
+                })
         })
     }
 
@@ -4535,6 +4713,23 @@ impl QuiApp {
                 app.driver.backend().kitty_graphics().is_some(),
             )?;
             Ok(dict.unbind())
+        })
+    }
+
+    /// The leading-edge region of the title-bar band occupied by
+    /// backend-drawn window controls -- [`Backend::titlebar_control_inset`]
+    /// -- as an `(x, y, width, height)` tuple in the backend's native
+    /// units. `(0.0, 0.0, 0.0, 0.0)` means the backend puts nothing of its
+    /// own into that band, so the app may paint its whole width. That is
+    /// always the answer on the headless backend this `QuiApp` wraps
+    /// (a terminal has no window controls), and on GTK/Win-GUI. On macOS
+    /// with `run_native(client_side_titlebar=True)` a non-empty rect marks
+    /// where AppKit's native traffic lights float, which the app must
+    /// leave unpainted.
+    fn titlebar_control_inset(&mut self) -> PyResult<(f32, f32, f32, f32)> {
+        self.guarded(|app| {
+            let r = app.driver.backend().titlebar_control_inset();
+            Ok((r.x, r.y, r.width, r.height))
         })
     }
 
@@ -5382,6 +5577,63 @@ impl QuiApp {
         })
     }
 
+    /// Suspends the live terminal session and hands it to `argv[0]`
+    /// (with `argv[1..]` as its arguments), blocking until the child
+    /// exits, then restores the session --
+    /// [`quadraui::PlatformServices::run_in_terminal`]. The
+    /// `$EDITOR`/`$PAGER`/subshell shape: raw mode and the alternate
+    /// screen are left so the child inherits a normal terminal directly,
+    /// then re-negotiated and a full repaint forced once it exits. A
+    /// nonzero exit from the child is not itself a failure; raises
+    /// `InternalError` only when the terminal can't be suspended/resumed
+    /// or the child can't be spawned at all.
+    ///
+    /// **Headless before `run_tui`**: with no live session yet
+    /// negotiated, this raises `InternalError` wrapping
+    /// `BackendError::Unsupported` -- same "no terminal to suspend" gap
+    /// as calling it before any terminal was ever opened. Call
+    /// [`QuiAppActions::run_in_terminal`] (via [`QuiApp::actions`]) from
+    /// a running handler instead, same handler restriction as
+    /// `reveal_in_file_manager`.
+    #[pyo3(signature = (argv))]
+    fn run_in_terminal(slf: Py<Self>, py: Python<'_>, argv: Vec<String>) -> PyResult<()> {
+        let mut this = guard_against_reentrant_call(&slf, py, "run_in_terminal")?;
+        this.guarded(|app| {
+            app.driver
+                .backend()
+                .services()
+                .run_in_terminal(&argv)
+                .map_err(|err| InternalError::new_err(format!("run_in_terminal: {err:?}")))
+        })
+    }
+
+    /// Lists every item currently in the platform trash/recycle bin --
+    /// [`quadraui::PlatformServices::list_trash`] -- as a list of
+    /// `{"id": str, "original_path": str, "time_deleted": int}` dicts, the
+    /// enumeration side of [`Self::move_to_trash`]/[`Self::restore_from_trash`]'s
+    /// write side. Same full support on the headless `TuiBackend` built
+    /// for Windows or Linux those two already have, and the identical
+    /// `InternalError` on macOS where no listing API exists. Raises
+    /// `InternalError` on a real filesystem failure too.
+    ///
+    /// Same handler restriction as `reveal_in_file_manager` -- call
+    /// [`QuiAppActions::list_trash`] (via [`QuiApp::actions`]) from a
+    /// handler instead.
+    fn list_trash(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let mut this = guard_against_reentrant_call(&slf, py, "list_trash")?;
+        this.guarded(|app| {
+            let items = app
+                .driver
+                .backend()
+                .services()
+                .list_trash()
+                .map_err(|err| InternalError::new_err(format!("list_trash: {err:?}")))?;
+            pythonize::pythonize(py, &items)
+                .map(|v| v.unbind())
+                .map_err(|err| InternalError::new_err(format!("list_trash: {err}")))
+        })
+    }
+
     /// Rings the terminal bell -- [`quadraui::PlatformServices::beep`].
     /// Writes BEL (`\x07`) to both stdout and (Unix) `/dev/tty`; harmless
     /// under `pytest`'s captured stdout, but not itself observable from a
@@ -5829,11 +6081,14 @@ impl QuiApp {
         )
     }
 
-    /// Returns this app's lazily constructed, lifetime-persistent
+    /// Runs `f` against this app's lazily constructed, lifetime-persistent
     /// clipboard backend — see the `clipboard` field's doc comment for why
-    /// it must not be constructed fresh per call.
-    fn clipboard_backend(&mut self) -> &TuiBackend {
-        self.clipboard.get_or_insert_with(TuiBackend::new)
+    /// it must not be constructed fresh per call. A thin wrapper over
+    /// [`with_clipboard_backend`], the same free function
+    /// [`QuiAppActions`]'s own clipboard methods call directly on their
+    /// cloned `Rc`.
+    fn clipboard_backend<R>(&self, f: impl FnOnce(&TuiBackend) -> R) -> R {
+        with_clipboard_backend(&self.clipboard, f)
     }
 
     /// Shared body of `show_overlay`: runs `open` against this app's live
@@ -6021,6 +6276,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QuiAppActions>()?;
     m.add_class::<QuiShellApp>()?;
     m.add_class::<RenderCtx>()?;
+    m.add_class::<code_editor::CodeEditorHandle>()?;
     m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
@@ -6675,6 +6931,7 @@ def render():
             let mut app_logic = PyAppLogic::default();
             let actions = QuiAppActions {
                 queue: app_logic.deferred_actions.clone(),
+                clipboard: Rc::new(RefCell::new(None)),
             };
             let locals = PyDict::new(py);
             locals
@@ -7252,12 +7509,12 @@ def render():
             let callback = py
                 .eval(
                     c"lambda: {\"row\": [\
-                        {\"id\": \"a\", \"button\": {\"id\": \"a\", \"label\": \"Alpha\"}}, \
+                        {\"id\": \"a\", \"button\": {\"id\": \"a\", \"label\": \"Alpha\", \"variant\": \"Secondary\"}}, \
                         {\
-                            \"id\": \"b\", \"button\": {\"id\": \"b\", \"label\": \"Bravo\"}, \
+                            \"id\": \"b\", \"button\": {\"id\": \"b\", \"label\": \"Bravo\", \"variant\": \"Secondary\"}, \
                             \"style\": {\"fg\": \"#00ff00\"}\
                         }, \
-                        {\"id\": \"c\", \"button\": {\"id\": \"c\", \"label\": \"Charlie\"}}\
+                        {\"id\": \"c\", \"button\": {\"id\": \"c\", \"label\": \"Charlie\", \"variant\": \"Secondary\"}}\
                     ], \"style\": {\"fg\": \"#ff0000\"}}",
                     None,
                     None,

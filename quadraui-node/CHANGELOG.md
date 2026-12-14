@@ -16,6 +16,15 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-13
+### Added
+
+- `QuiAppActions.showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`, the deferred-queue twins of `QuiApp`'s own direct file/folder dialog methods, for use from inside a registered handler/tick callback -- same calling convention as `openPath`/`revealInFileManager`/`moveToTrash`/`restoreFromTrash`, plus a callback argument the dialog's resolved path (or `null` on cancel) is handed to once it opens, right after the current dispatch returns (#3239).
+
+### Changed
+
+- `Table` and `TreeTable`'s `onColumnResized` option now receives `(col, overrides)` instead of `(col, width)`: `overrides` is the complete `columnOverrides`-shaped list produced by the divider drag (the dragged column and the neighbor it traded space with), not just the dragged column's new width. Pass `overrides` straight back as `columnOverrides` (for `Table`) or apply every non-`null` entry to that column's `ColumnDescriptor.width` (for `TreeTable`) (#3390).
+
 ## [0.18.0] - 2026-12-10
 ## [0.17.0] - 2026-12-09
 ### Added

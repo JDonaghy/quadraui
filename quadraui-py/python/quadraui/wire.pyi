@@ -221,7 +221,7 @@ class ButtonSpec(TypedDict):
     variant: NotRequired[ButtonVariant]
 
 # Visual emphasis variant. Purely descriptive — `Button` carries no backend painting, so a rasteriser reads this field to choose its own chrome (filled vs. outlined vs. icon-only).
-ButtonVariant = Literal['Primary', 'Secondary', 'Icon', 'Danger', 'Warning']
+ButtonVariant = Literal['Primary', 'Secondary', 'Icon', 'Danger', 'Warning', 'Ghost']
 
 class CalendarDate(TypedDict):
     """A calendar date in the proleptic Gregorian calendar — no timezone, no clock. `month` is `1..=12`, `day` is `1..=31` (bounded by `CalendarDate::days_in_month` for the given `year`/`month`)."""
@@ -492,6 +492,7 @@ class DataRow(TypedDict):
 class DataTable(TypedDict):
     """Declarative description of a `DataTable` widget."""
     bordered: NotRequired[bool]  # Reserve a 1-cell/pixel margin on every edge of the table's viewport for a decorative frame, mirroring `crate::primitives::list::ListView::bordered` and `crate::types::TreeStyle::bordered`.
+    cell_padding_x: NotRequired[Optional[float]]  # Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell).
     column_overrides: NotRequired[List[Optional[float]]]  # Per-column width overrides from user drag.
     columns: List[Column]
     footer: NotRequired[Optional[DataRow]]  # Optional pinned summary/totals row, laid out against the same resolved columns as the body.
@@ -501,6 +502,7 @@ class DataTable(TypedDict):
     id: WidgetId
     items_window: NotRequired[Optional[ItemsWindow]]  # Where the loaded rows sit in the real collection: when set, the payload holds rows `start..` of `total`, and `scroll_offset`, the selection and every row index in this widget's events are absolute indices into those `total` rows.
     min_total_width: NotRequired[Optional[float]]  # Minimum total width for all columns.
+    row_height: NotRequired[Optional[float]]  # Row (and header) pitch override, in surface-native units — pixels on GTK/macOS/Win, matching the same `row_height` `DataTable::layout` already takes as a parameter.
     rows: List[DataRow]
     scroll_offset: NotRequired[int]
     scroll_px: NotRequired[Optional[float]]  # Scroll position finer than a whole row, in the surface's native units — pixels on GTK, macOS and Windows, rows on TUI (where 1.0 is one row); when set it wins over `scroll_offset`.
@@ -523,7 +525,9 @@ class DataTableEvent(TypedDict):
     ScrollChanged: NotRequired[_DataTableEventScrollChanged]  # The widget scrolled — a wheel, a scrollbar gesture, or a cursor move brought its row into view.
     ColumnFocused: NotRequired[_DataTableEventColumnFocused]  # Left/Right moved the keyboard's column cursor to `col`.
     ContextMenuRequested: NotRequired[_DataTableEventContextMenuRequested]  # The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in.
+    HeaderContextMenuRequested: NotRequired[_DataTableEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in.
     RowClicked: NotRequired[_DataTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button.
+    KeyPressed: NotRequired[_DataTableEventKeyPressed]  # A key was pressed while the table had focus.
 
 class DataTableGlyphs(TypedDict):
     """Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title."""
@@ -842,6 +846,7 @@ class FormSpacing(TypedDict):
     item_gap: NotRequired[Optional[float]]  # Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons).
     padding: NotRequired[float]  # Uniform inset, applied on all four edges of the form's content area before any field is laid out.
     row_align: NotRequired[RowAlign]  # Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`).
+    row_gap: NotRequired[float]  # Vertical space inserted *between* adjacent field rows (not before the first row or after the last).
 
 class FrHitRegion(TypedDict):
     """A hit region within the find/replace panel, expressed in character-cell units relative to the panel's top-left **content** corner (inside borders)."""
@@ -876,7 +881,7 @@ HeaderHit = Union[Literal['Chevron', 'TitleArea'], _HeaderHitDict]
 HelpOverlayAction = Literal['Opened', 'Closed']
 
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
-HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter]
+HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow]
 
 # `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
 Icon = Union[_Icon1, _Icon2]
@@ -1055,6 +1060,7 @@ LayoutLeafNode = TypedDict(
         "text_field": NotRequired[TextField],
         "text_input": NotRequired[TextInput],
         "textarea": NotRequired[TextArea],
+        "title_bar": NotRequired[Optional[bool]],  # Designates this leaf as title-bar content (see `crate::layout::LayoutNode::TitleBarContent`) rather than an ordinary in-window node.
         "toolbar": NotRequired[Toolbar],
         "tree": NotRequired[TreeView],
         "tree_table": NotRequired[TreeTable],
@@ -1125,6 +1131,8 @@ LayoutSidebarPanelNode = TypedDict(
 
 class LayoutSidebarPanelPayload(TypedDict):
     content: LayoutNode
+    draggable: NotRequired[Optional[bool]]  # Same `"draggable"` flag a leaf's `LeafCommon` carries.
+    drop_target: NotRequired[Optional[bool]]  # Same `"drop_target"` flag a leaf's `LeafCommon` carries.
     id: str
     toolbar: NotRequired[Optional[Toolbar]]
     toolbar_height: NotRequired[Optional[float]]
@@ -1817,6 +1825,7 @@ class StyleValue(TypedDict):
     diagnostic_info: NotRequired[Optional[StyleColorValue]]
     diagnostic_warning: NotRequired[Optional[StyleColorValue]]
     diff_added_bg: NotRequired[Optional[StyleColorValue]]
+    diff_changed_bg: NotRequired[Optional[StyleColorValue]]
     diff_padding_bg: NotRequired[Optional[StyleColorValue]]
     diff_removed_bg: NotRequired[Optional[StyleColorValue]]
     editor_active_background: NotRequired[Optional[StyleColorValue]]
@@ -2074,6 +2083,7 @@ class TextInput(TypedDict):
     cursor_line: NotRequired[int]  # Cursor line index.
     has_focus: NotRequired[bool]  # Whether the input has keyboard focus.
     id: WidgetId
+    line_spans: NotRequired[Optional[List[List[StyledSpan]]]]  # Optional per-line styled spans overlaying `Self::lines` for syntax highlighting (keyword colour, string colour, …): entry `i` styles `lines[i]`.
     lines: List[str]  # One entry per logical line.
     placeholder: NotRequired[Optional[str]]  # Optional placeholder shown when `lines` is empty or contains a single empty string.
     scroll_col: NotRequired[int]  # Horizontal scroll, in char columns.
@@ -2097,6 +2107,7 @@ class Toolbar(TypedDict):
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.
     hovered_index: NotRequired[Optional[int]]  # Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
     id: WidgetId
+    item_gap: NotRequired[float]  # Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`.
     orientation: NotRequired[ToolbarOrientation]  # Main-axis direction the buttons flow along.
     overflow: NotRequired[ToolbarOverflow]  # How items that don't fit the bar are handled.
     overflow_priorities: NotRequired[ToolbarOverflowPriorities]  # Per-item drop order for `ToolbarOverflow::Menu`, keyed by the owning `Action`/`Group`'s id.
@@ -2143,7 +2154,7 @@ class TreeEvent(TypedDict):
     RowDoubleClicked: NotRequired[_TreeEventRowDoubleClicked]  # Double-click on a row (typically "open" / "activate").
     RowToggleExpand: NotRequired[_TreeEventRowToggleExpand]  # The chevron was clicked, or Space/arrow-keys expanded/collapsed a branch.
     SelectionChanged: NotRequired[_TreeEventSelectionChanged]  # Keyboard selection moved to a new row.
-    KeyPressed: NotRequired[_TreeEventKeyPressed]  # A key was pressed while the tree had focus and the primitive did not consume it.
+    KeyPressed: NotRequired[_TreeEventKeyPressed]  # A key was pressed while the tree had focus.
     SelectionSet: NotRequired[_TreeEventSelectionSet]  # The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd click toggled a row, Shift click/extend selected a range, or a keyboard extension grew the set.
     RowRenameChanged: NotRequired[_TreeEventRowRenameChanged]  # A keystroke was applied to the row at `path`'s `TreeRow::edit` — a character typed/deleted, or the cursor/selection moved.
     RowRenameCommitted: NotRequired[_TreeEventRowRenameCommitted]  # Enter was pressed while renaming the row at `path`: the app should apply `text` as the row's new name and clear `edit` back to `None`.
@@ -2222,23 +2233,26 @@ class TreeTableControllerWireEvent(TypedDict):
     ChildrenRequested: NotRequired[_TreeTableControllerWireEventChildrenRequested]  # A lazy branch (`has_children` with no `children`) was expanded for the first time.
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
     ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
-    ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize.
+    HeaderContextMenuRequested: NotRequired[_TreeTableControllerWireEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer.
+    ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableControllerWireEventSelectionSet]  # The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set.
 
 class TreeTableEvent(TypedDict):
     """Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index."""
     SortChanged: NotRequired[_TreeTableEventSortChanged]  # A header click asked for a sort by `col`: ascending, unless the table is already sorted ascending by `col`.
+    HeaderContextMenuRequested: NotRequired[_TreeTableEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — see `crate::DataTableEvent::HeaderContextMenuRequested`.
     RowActivated: NotRequired[_TreeTableEventRowActivated]  # Enter (or the assistive "activate" action) on the selected row.
     RowSelected: NotRequired[_TreeTableEventRowSelected]  # User selected a row — arrow-key navigation or a plain single click.
     RowDoubleClicked: NotRequired[_TreeTableEventRowDoubleClicked]  # User double-clicked a row.
     Scroll: NotRequired[_TreeTableEventScroll]  # User scrolled the table.
     ScrollChanged: NotRequired[_TreeTableEventScrollChanged]  # The widget scrolled — a wheel, a scrollbar gesture, or a move that brought the selection into view.
-    ColumnResized: NotRequired[_TreeTableEventColumnResized]  # User dragged a column divider to resize.
+    ColumnResized: NotRequired[_TreeTableEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableEventSelectionSet]  # The full multi-selection changed.
     ToggleExpanded: NotRequired[_TreeTableEventToggleExpanded]  # The chevron was clicked, or Left/Right/Space resolved to an expand/collapse.
     ChildrenRequested: NotRequired[_TreeTableEventChildrenRequested]  # Expanding a `TreeTableNode::children_pending` branch: the app should load its children and supply them, clearing the flag.
     ContextMenuRequested: NotRequired[_TreeTableEventContextMenuRequested]  # The user asked for row `idx`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
     RowClicked: NotRequired[_TreeTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones.
+    KeyPressed: NotRequired[_TreeTableEventKeyPressed]  # A key was pressed while the table had focus and tree navigation had no use for it.
 
 class TreeTableNode(TypedDict):
     """Per-row tree metadata for one `TreeTable` row, parallel to `DataTable::rows` on `TreeTable::table`."""
@@ -2494,7 +2508,7 @@ class _DataTableEventColumnFocused(TypedDict):
 
 class _DataTableEventColumnResized(TypedDict):
     col: int
-    width: float
+    overrides: List[Optional[float]]
 
 class _DataTableEventContextMenuRequested(TypedDict):
     idx: int
@@ -2502,6 +2516,14 @@ class _DataTableEventContextMenuRequested(TypedDict):
 
 class _DataTableEventHeaderClicked(TypedDict):
     col: int
+
+class _DataTableEventHeaderContextMenuRequested(TypedDict):
+    col: int
+    position: Point
+
+class _DataTableEventKeyPressed(TypedDict):
+    key: str
+    modifiers: Modifiers
 
 class _DataTableEventRowActivated(TypedDict):
     idx: int
@@ -2888,6 +2910,11 @@ class _FormEventToolbarButtonClicked(TypedDict):
 class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
 
+class _HitDetailRow(TypedDict):
+    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
+    index: int
+    kind: Literal['row']
+
 class _HitDetailScrollBody(TypedDict):
     """Landed inside a `crate::layout::LayoutNode::Scroll`'s viewport but on no more specific descendant hit — e.g. empty space between stacked content items. Carries no sub-region detail, mirroring `Self::WidgetBody`; the binding's own wheel routing uses this to resolve which `Scroll` a wheel event targets."""
     kind: Literal['scroll_body']
@@ -3065,6 +3092,10 @@ class _PathPickerActionDict(TypedDict):
     QueryChanged: NotRequired[_PathPickerActionQueryChanged]  # The query text changed: the host sets `PathPickerState::query` and refilters.
     SelectionChanged: NotRequired[_PathPickerActionSelectionChanged]  # The highlight moved to row `idx` of `PathPickerState::filtered`.
     Navigated: NotRequired[_PathPickerActionNavigated]  # The picker asked to browse `root` instead — the parent directory, or a directory row the user confirmed.
+    MarksChanged: NotRequired[_PathPickerActionMarksChanged]  # The multi-select marked set changed — the host replaces `PathPickerState::marked` wholesale with `marked`, the same way `Self::QueryChanged` replaces the query.
+
+class _PathPickerActionMarksChanged(TypedDict):
+    marked: List[str]  # The new marked set, by path identity relative to `root` (not list index, so a fuzzy-filter reorder never strands a mark on the wrong row).
 
 class _PathPickerActionNavigated(TypedDict):
     root: str  # The new browsing root.
@@ -3435,10 +3466,14 @@ class _TreeTableControllerWireEventChildrenRequested(TypedDict):
 
 class _TreeTableControllerWireEventColumnResized(TypedDict):
     col: int
-    width: float
+    overrides: List[Optional[float]]
 
 class _TreeTableControllerWireEventContextMenuRequested(TypedDict):
     id: str
+    position: Point
+
+class _TreeTableControllerWireEventHeaderContextMenuRequested(TypedDict):
+    col: int
     position: Point
 
 class _TreeTableControllerWireEventRowActivated(TypedDict):
@@ -3464,12 +3499,20 @@ class _TreeTableEventChildrenRequested(TypedDict):
 
 class _TreeTableEventColumnResized(TypedDict):
     col: int
-    width: float
+    overrides: List[Optional[float]]
 
 class _TreeTableEventContextMenuRequested(TypedDict):
     idx: int
     path: List[int]
     position: Point
+
+class _TreeTableEventHeaderContextMenuRequested(TypedDict):
+    col: int
+    position: Point
+
+class _TreeTableEventKeyPressed(TypedDict):
+    key: str
+    modifiers: Modifiers
 
 class _TreeTableEventRowActivated(TypedDict):
     idx: int

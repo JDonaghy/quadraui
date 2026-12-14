@@ -28,6 +28,8 @@ is ~150 KB). Open one when the task needs it:
 - `quadraui/docs/TESTING.md` — coverage taxonomy, backend testability
   requirement, the Win-GUI playbook.
 - `quadraui/docs/LESSONS.md` — durable rules from real failures + "What NOT to do."
+- `quadraui/docs/AGENT_CAPABILITY_NOTES.md` — non-obvious primitive/compose
+  capabilities per file; check before hand-rolling a composition.
 
 ## TUI is not a second-class backend — the full rationale
 

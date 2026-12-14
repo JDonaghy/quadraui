@@ -5736,6 +5736,8 @@ mod tests {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             let header_height;
@@ -5821,6 +5823,8 @@ mod tests {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             {

@@ -27,14 +27,21 @@
 //! top of [`Document`] — range syntax plus a small built-in verb set
 //! (`:s`, `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`),
 //! surfacing anything else (`:w`, `:wq`, `:e foo`, …) unexecuted for
-//! [`EditorHost::unknown_command`].
+//! [`EditorHost::unknown_command`]. [`find_match`]/[`line_matches`] are
+//! the companion piece for a `/`/`?`-style interactive search prompt
+//! (column-level, with wrapping next-match search), rather than a `:`
+//! line.
 //!
 //! [`decorations`] layers diagnostics, gutter signs, spell errors, ghost
 //! text, semantic tokens, blame and search matches onto a `Document`,
 //! each host-owned and independently replaceable, anchored the same way
-//! marks are; [`decorations::render`] turns them into the fields
-//! `quadraui`'s `Editor`/`EditorLine` widget primitive already has for
-//! exactly this purpose.
+//! marks are. This crate carries no dependency on `quadraui`, so a
+//! layer's severity/style payload (`DiagnosticSeverity`, `GitLineStatus`,
+//! `DecorationStyle`) is this crate's own copy rather than `quadraui`'s
+//! widget-primitive type; a host that paints through `quadraui`'s
+//! `Editor`/`EditorLine` widget primitive converts between the two at
+//! its own boundary, the same place it already turns a `Decorations`
+//! into that primitive's fields.
 //!
 //! # Example
 //!
@@ -59,10 +66,11 @@ pub mod registers;
 pub mod view;
 
 pub use decorations::{
-    DecorationId, Decorations, Diagnostic, GutterSign, RangeLayer, SemanticToken,
+    DecorationId, DecorationStyle, Decorations, Diagnostic, DiagnosticSeverity, GitLineStatus,
+    GutterSign, RangeLayer, SemanticToken,
 };
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
-pub use ex::{execute_line, ExState};
+pub use ex::{execute_line, find_match, line_matches, ExState};
 pub use host::EditorHost;
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
 pub use registers::{GlobalMarks, Registers};

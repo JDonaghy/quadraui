@@ -15,9 +15,10 @@ types (`quadraui-binding-core/src/wire/schema.rs`) -- the same schema that
 produces `quadraui-py/python/quadraui/wire.pyi` and
 `quadraui-node/js/wire.d.ts`. A hand-edit to the generated section is
 overwritten the next time the script runs, and `scripts/gen_wire_types.py
---check` (wired into CI's `wire-types-check` job) fails if the committed
-page doesn't match a fresh generation. Everything above *Generated
-reference* is hand-written prose and is left untouched by the generator.
+--check` (wired into CI's `wire-types-staleness` job) fails if the
+committed page doesn't match a fresh generation. Everything above
+*Generated reference* is hand-written prose and is left untouched by the
+generator.
 
 ## Node kinds
 
@@ -794,6 +795,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_DataTableEventColumnResized`](#wire-_datatableeventcolumnresized)
 - [`_DataTableEventContextMenuRequested`](#wire-_datatableeventcontextmenurequested)
 - [`_DataTableEventHeaderClicked`](#wire-_datatableeventheaderclicked)
+- [`_DataTableEventHeaderContextMenuRequested`](#wire-_datatableeventheadercontextmenurequested)
+- [`_DataTableEventKeyPressed`](#wire-_datatableeventkeypressed)
 - [`_DataTableEventRowActivated`](#wire-_datatableeventrowactivated)
 - [`_DataTableEventRowClicked`](#wire-_datatableeventrowclicked)
 - [`_DataTableEventRowDoubleClicked`](#wire-_datatableeventrowdoubleclicked)
@@ -873,6 +876,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_FormEventToggleChanged`](#wire-_formeventtogglechanged)
 - [`_FormEventToolbarButtonClicked`](#wire-_formeventtoolbarbuttonclicked)
 - [`_HeaderHitDict`](#wire-_headerhitdict)
+- [`_HitDetailRow`](#wire-_hitdetailrow)
 - [`_HitDetailScrollBody`](#wire-_hitdetailscrollbody)
 - [`_HitDetailScrollScrollbarThumb`](#wire-_hitdetailscrollscrollbarthumb)
 - [`_HitDetailScrollScrollbarTrackAfter`](#wire-_hitdetailscrollscrollbartrackafter)
@@ -918,6 +922,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_PaletteEventSelectionChanged`](#wire-_paletteeventselectionchanged)
 - [`_PathPickerActionConfirmed`](#wire-_pathpickeractionconfirmed)
 - [`_PathPickerActionDict`](#wire-_pathpickeractiondict)
+- [`_PathPickerActionMarksChanged`](#wire-_pathpickeractionmarkschanged)
 - [`_PathPickerActionNavigated`](#wire-_pathpickeractionnavigated)
 - [`_PathPickerActionQueryChanged`](#wire-_pathpickeractionquerychanged)
 - [`_PathPickerActionSelectionChanged`](#wire-_pathpickeractionselectionchanged)
@@ -1010,6 +1015,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableControllerWireEventChildrenRequested`](#wire-_treetablecontrollerwireeventchildrenrequested)
 - [`_TreeTableControllerWireEventColumnResized`](#wire-_treetablecontrollerwireeventcolumnresized)
 - [`_TreeTableControllerWireEventContextMenuRequested`](#wire-_treetablecontrollerwireeventcontextmenurequested)
+- [`_TreeTableControllerWireEventHeaderContextMenuRequested`](#wire-_treetablecontrollerwireeventheadercontextmenurequested)
 - [`_TreeTableControllerWireEventRowActivated`](#wire-_treetablecontrollerwireeventrowactivated)
 - [`_TreeTableControllerWireEventRowSelected`](#wire-_treetablecontrollerwireeventrowselected)
 - [`_TreeTableControllerWireEventSelectionSet`](#wire-_treetablecontrollerwireeventselectionset)
@@ -1018,6 +1024,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableEventChildrenRequested`](#wire-_treetableeventchildrenrequested)
 - [`_TreeTableEventColumnResized`](#wire-_treetableeventcolumnresized)
 - [`_TreeTableEventContextMenuRequested`](#wire-_treetableeventcontextmenurequested)
+- [`_TreeTableEventHeaderContextMenuRequested`](#wire-_treetableeventheadercontextmenurequested)
+- [`_TreeTableEventKeyPressed`](#wire-_treetableeventkeypressed)
 - [`_TreeTableEventRowActivated`](#wire-_treetableeventrowactivated)
 - [`_TreeTableEventRowClicked`](#wire-_treetableeventrowclicked)
 - [`_TreeTableEventRowDoubleClicked`](#wire-_treetableeventrowdoubleclicked)
@@ -1432,7 +1440,7 @@ Shared, kind-agnostic button description — the fields `Button` itself carries 
 
 Visual emphasis variant. Purely descriptive — `Button` carries no backend painting, so a rasteriser reads this field to choose its own chrome (filled vs. outlined vs. icon-only).
 
-Alias for `"Primary" | "Secondary" | "Icon" | "Danger" | "Warning"`.
+Alias for `"Primary" | "Secondary" | "Icon" | "Danger" | "Warning" | "Ghost"`.
 
 <a id="wire-calendardate"></a>
 #### `CalendarDate`
@@ -1908,6 +1916,7 @@ Declarative description of a `DataTable` widget.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `bordered` | `boolean` | no | Reserve a 1-cell/pixel margin on every edge of the table's viewport for a decorative frame, mirroring `crate::primitives::list::ListView::bordered` and `crate::types::TreeStyle::bordered`. |
+| `cell_padding_x` | `number \| null` | no | Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell). |
 | `column_overrides` | `(number \| null)[]` | no | Per-column width overrides from user drag. |
 | `columns` | `Column[]` | yes |  |
 | `footer` | `DataRow \| null` | no | Optional pinned summary/totals row, laid out against the same resolved columns as the body. |
@@ -1917,6 +1926,7 @@ Declarative description of a `DataTable` widget.
 | `id` | `WidgetId` | yes |  |
 | `items_window` | `ItemsWindow \| null` | no | Where the loaded rows sit in the real collection: when set, the payload holds rows `start..` of `total`, and `scroll_offset`, the selection and every row index in this widget's events are absolute indices into those `total` rows. |
 | `min_total_width` | `number \| null` | no | Minimum total width for all columns. |
+| `row_height` | `number \| null` | no | Row (and header) pitch override, in surface-native units — pixels on GTK/macOS/Win, matching the same `row_height` `DataTable::layout` already takes as a parameter. |
 | `rows` | `DataRow[]` | yes |  |
 | `scroll_offset` | `number` | no |  |
 | `scroll_px` | `number \| null` | no | Scroll position finer than a whole row, in the surface's native units — pixels on GTK, macOS and Windows, rows on TUI (where 1.0 is one row); when set it wins over `scroll_offset`. |
@@ -1946,7 +1956,9 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ScrollChanged` | `_DataTableEventScrollChanged` | The widget scrolled — a wheel, a scrollbar gesture, or a cursor move brought its row into view. |
 | `ColumnFocused` | `_DataTableEventColumnFocused` | Left/Right moved the keyboard's column cursor to `col`. |
 | `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in. |
+| `HeaderContextMenuRequested` | `_DataTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
+| `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
 
 <a id="wire-datatableglyphs"></a>
 #### `DataTableGlyphs`
@@ -2466,6 +2478,7 @@ Form-wide padding/item-gap/row-alignment knobs. Set on `Form::spacing`; every fi
 | `item_gap` | `number \| null` | no | Overrides every item-bearing field's own backend-supplied gap between items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`'s buttons). |
 | `padding` | `number` | no | Uniform inset, applied on all four edges of the form's content area before any field is laid out. |
 | `row_align` | `RowAlign` | no | Form-wide default for how an item-bearing field's items pack within their row's available width (see `RowAlign`). |
+| `row_gap` | `number` | no | Vertical space inserted *between* adjacent field rows (not before the first row or after the last). |
 
 <a id="wire-frhitregion"></a>
 #### `FrHitRegion`
@@ -2537,7 +2550,7 @@ Alias for `"Opened" | "Closed"`.
 
 The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 
-Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter`.
+Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow`.
 
 <a id="wire-icon"></a>
 #### `Icon`
@@ -2800,6 +2813,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `text_field` | `TextField` | no |  |
 | `text_input` | `TextInput` | no |  |
 | `textarea` | `TextArea` | no |  |
+| `title_bar` | `boolean \| null` | no | Designates this leaf as title-bar content (see `crate::layout::LayoutNode::TitleBarContent`) rather than an ordinary in-window node. |
 | `toolbar` | `Toolbar` | no |  |
 | `tree` | `TreeView` | no |  |
 | `tree_table` | `TreeTable` | no |  |
@@ -2882,6 +2896,8 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `content` | `LayoutNode` | yes |  |
+| `draggable` | `boolean \| null` | no | Same `"draggable"` flag a leaf's `LeafCommon` carries. |
+| `drop_target` | `boolean \| null` | no | Same `"drop_target"` flag a leaf's `LeafCommon` carries. |
 | `id` | `string` | yes |  |
 | `toolbar` | `Toolbar \| null` | no |  |
 | `toolbar_height` | `number \| null` | no |  |
@@ -4002,6 +4018,7 @@ A node's `"style"` override, scoped to its subtree: every `Theme` colour token a
 | `diagnostic_info` | `StyleColorValue \| null` | no |  |
 | `diagnostic_warning` | `StyleColorValue \| null` | no |  |
 | `diff_added_bg` | `StyleColorValue \| null` | no |  |
+| `diff_changed_bg` | `StyleColorValue \| null` | no |  |
 | `diff_padding_bg` | `StyleColorValue \| null` | no |  |
 | `diff_removed_bg` | `StyleColorValue \| null` | no |  |
 | `editor_active_background` | `StyleColorValue \| null` | no |  |
@@ -4389,6 +4406,7 @@ Multi-line text input. Text is stored as one entry per line — empty lines are 
 | `cursor_line` | `number` | no | Cursor line index. |
 | `has_focus` | `boolean` | no | Whether the input has keyboard focus. |
 | `id` | `WidgetId` | yes |  |
+| `line_spans` | `StyledSpan[][] \| null` | no | Optional per-line styled spans overlaying `Self::lines` for syntax highlighting (keyword colour, string colour, …): entry `i` styles `lines[i]`. |
 | `lines` | `string[]` | yes | One entry per logical line. |
 | `placeholder` | `string \| null` | no | Optional placeholder shown when `lines` is empty or contains a single empty string. |
 | `scroll_col` | `number` | no | Horizontal scroll, in char columns. |
@@ -4427,6 +4445,7 @@ Declarative description of a horizontal toolbar.
 | `focused_index` | `number \| null` | no | Index of the keyboard-focused button within `Self::buttons`. |
 | `hovered_index` | `number \| null` | no | Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all). |
 | `id` | `WidgetId` | yes |  |
+| `item_gap` | `number` | no | Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`. |
 | `orientation` | `ToolbarOrientation` | no | Main-axis direction the buttons flow along. |
 | `overflow` | `ToolbarOverflow` | no | How items that don't fit the bar are handled. |
 | `overflow_priorities` | `ToolbarOverflowPriorities` | no | Per-item drop order for `ToolbarOverflow::Menu`, keyed by the owning `Action`/`Group`'s id. |
@@ -4518,7 +4537,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowDoubleClicked` | `_TreeEventRowDoubleClicked` | Double-click on a row (typically "open" / "activate"). |
 | `RowToggleExpand` | `_TreeEventRowToggleExpand` | The chevron was clicked, or Space/arrow-keys expanded/collapsed a branch. |
 | `SelectionChanged` | `_TreeEventSelectionChanged` | Keyboard selection moved to a new row. |
-| `KeyPressed` | `_TreeEventKeyPressed` | A key was pressed while the tree had focus and the primitive did not consume it. |
+| `KeyPressed` | `_TreeEventKeyPressed` | A key was pressed while the tree had focus. |
 | `SelectionSet` | `_TreeEventSelectionSet` | The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd click toggled a row, Shift click/extend selected a range, or a keyboard extension grew the set. |
 | `RowRenameChanged` | `_TreeEventRowRenameChanged` | A keystroke was applied to the row at `path`'s `TreeRow::edit` — a character typed/deleted, or the cursor/selection moved. |
 | `RowRenameCommitted` | `_TreeEventRowRenameCommitted` | Enter was pressed while renaming the row at `path`: the app should apply `text` as the row's new name and clear `edit` back to `None`. |
@@ -4634,7 +4653,8 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ChildrenRequested` | `_TreeTableControllerWireEventChildrenRequested` | A lazy branch (`has_children` with no `children`) was expanded for the first time. |
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
 | `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
-| `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize. |
+| `HeaderContextMenuRequested` | `_TreeTableControllerWireEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer. |
+| `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape. |
 | `SelectionSet` | `_TreeTableControllerWireEventSelectionSet` | The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. |
 
 <a id="wire-treetableevent"></a>
@@ -4647,17 +4667,19 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Tag | Payload type | Description |
 | --- | --- | --- |
 | `SortChanged` | `_TreeTableEventSortChanged` | A header click asked for a sort by `col`: ascending, unless the table is already sorted ascending by `col`. |
+| `HeaderContextMenuRequested` | `_TreeTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — see `crate::DataTableEvent::HeaderContextMenuRequested`. |
 | `RowActivated` | `_TreeTableEventRowActivated` | Enter (or the assistive "activate" action) on the selected row. |
 | `RowSelected` | `_TreeTableEventRowSelected` | User selected a row — arrow-key navigation or a plain single click. |
 | `RowDoubleClicked` | `_TreeTableEventRowDoubleClicked` | User double-clicked a row. |
 | `Scroll` | `_TreeTableEventScroll` | User scrolled the table. |
 | `ScrollChanged` | `_TreeTableEventScrollChanged` | The widget scrolled — a wheel, a scrollbar gesture, or a move that brought the selection into view. |
-| `ColumnResized` | `_TreeTableEventColumnResized` | User dragged a column divider to resize. |
+| `ColumnResized` | `_TreeTableEventColumnResized` | User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape. |
 | `SelectionSet` | `_TreeTableEventSelectionSet` | The full multi-selection changed. |
 | `ToggleExpanded` | `_TreeTableEventToggleExpanded` | The chevron was clicked, or Left/Right/Space resolved to an expand/collapse. |
 | `ChildrenRequested` | `_TreeTableEventChildrenRequested` | Expanding a `TreeTableNode::children_pending` branch: the app should load its children and supply them, clearing the flag. |
 | `ContextMenuRequested` | `_TreeTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
 | `RowClicked` | `_TreeTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones. |
+| `KeyPressed` | `_TreeTableEventKeyPressed` | A key was pressed while the table had focus and tree navigation had no use for it. |
 
 <a id="wire-treetablenode"></a>
 #### `TreeTableNode`
@@ -5158,7 +5180,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
-| `width` | `number` | yes |  |
+| `overrides` | `(number \| null)[]` | yes |  |
 
 <a id="wire-_datatableeventcontextmenurequested"></a>
 #### `_DataTableEventContextMenuRequested`
@@ -5174,6 +5196,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
+
+<a id="wire-_datatableeventheadercontextmenurequested"></a>
+#### `_DataTableEventHeaderContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
+<a id="wire-_datatableeventkeypressed"></a>
+#### `_DataTableEventKeyPressed`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `key` | `string` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
 
 <a id="wire-_datatableeventrowactivated"></a>
 #### `_DataTableEventRowActivated`
@@ -5881,6 +5919,16 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- |
 | `Action` | `string` | Right-aligned action button. |
 
+<a id="wire-_hitdetailrow"></a>
+#### `_HitDetailRow`
+
+Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+| `kind` | `"row"` | yes |  |
+
 <a id="wire-_hitdetailscrollbody"></a>
 #### `_HitDetailScrollBody`
 
@@ -6257,6 +6305,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `QueryChanged` | `_PathPickerActionQueryChanged` | The query text changed: the host sets `PathPickerState::query` and refilters. |
 | `SelectionChanged` | `_PathPickerActionSelectionChanged` | The highlight moved to row `idx` of `PathPickerState::filtered`. |
 | `Navigated` | `_PathPickerActionNavigated` | The picker asked to browse `root` instead — the parent directory, or a directory row the user confirmed. |
+| `MarksChanged` | `_PathPickerActionMarksChanged` | The multi-select marked set changed — the host replaces `PathPickerState::marked` wholesale with `marked`, the same way `Self::QueryChanged` replaces the query. |
+
+<a id="wire-_pathpickeractionmarkschanged"></a>
+#### `_PathPickerActionMarksChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `marked` | `string[]` | yes | The new marked set, by path identity relative to `root` (not list index, so a fuzzy-filter reorder never strands a mark on the wrong row). |
 
 <a id="wire-_pathpickeractionnavigated"></a>
 #### `_PathPickerActionNavigated`
@@ -7003,7 +7059,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
-| `width` | `number` | yes |  |
+| `overrides` | `(number \| null)[]` | yes |  |
 
 <a id="wire-_treetablecontrollerwireeventcontextmenurequested"></a>
 #### `_TreeTableControllerWireEventContextMenuRequested`
@@ -7011,6 +7067,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
+| `position` | `Point` | yes |  |
+
+<a id="wire-_treetablecontrollerwireeventheadercontextmenurequested"></a>
+#### `_TreeTableControllerWireEventHeaderContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
 | `position` | `Point` | yes |  |
 
 <a id="wire-_treetablecontrollerwireeventrowactivated"></a>
@@ -7064,7 +7128,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `col` | `number` | yes |  |
-| `width` | `number` | yes |  |
+| `overrides` | `(number \| null)[]` | yes |  |
 
 <a id="wire-_treetableeventcontextmenurequested"></a>
 #### `_TreeTableEventContextMenuRequested`
@@ -7074,6 +7138,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `idx` | `number` | yes |  |
 | `path` | `number[]` | yes |  |
 | `position` | `Point` | yes |  |
+
+<a id="wire-_treetableeventheadercontextmenurequested"></a>
+#### `_TreeTableEventHeaderContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
+<a id="wire-_treetableeventkeypressed"></a>
+#### `_TreeTableEventKeyPressed`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `key` | `string` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
 
 <a id="wire-_treetableeventrowactivated"></a>
 #### `_TreeTableEventRowActivated`

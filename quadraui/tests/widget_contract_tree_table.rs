@@ -80,6 +80,8 @@ fn tree_table() -> TreeTable {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         },
         tree,
     )
@@ -299,6 +301,19 @@ fn header_click_asks_for_the_next_sort_direction() {
             ascending: false,
         })
     );
+}
+
+/// Right-click on the header strip itself — distinct from a row's own
+/// context menu — asks for the header's context menu instead of a sort.
+#[test]
+fn right_click_on_the_header_requests_its_context_menu() {
+    let mut driver = driver();
+    let (x, y) = (TABLE.x + 10.0, TABLE.y);
+    driver.right_click(x, y);
+    assert!(matches!(
+        applied(&driver).last(),
+        Some(TreeTableEvent::HeaderContextMenuRequested { col: 0, .. })
+    ));
 }
 
 #[test]

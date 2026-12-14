@@ -156,7 +156,8 @@ pub fn draw_toolbar_with_options(
         ));
     }
 
-    let (effective, layout) = tui_toolbar_effective_layout(bar, area, options.valign);
+    let (effective, layout) =
+        tui_toolbar_effective_layout(bar, area, bar.layout_options(), options.valign);
 
     let bar_bg = bar.bg.unwrap_or(theme.header_bg);
     let fg = theme.foreground;
@@ -2720,6 +2721,36 @@ mod tests {
 
         assert_eq!(plain_buf, oriented_buf);
         assert_eq!(plain_layout, oriented_layout);
+    }
+
+    /// [`tui_toolbar_layout_with_options`]'s default (`Horizontal` +
+    /// `Clip`) path honours the caller's own `ToolbarLayoutOptions::item_gap`
+    /// rather than only the descriptor's own [`Toolbar::item_gap`] — the
+    /// gap passed in here opens real cell-grid space between the two
+    /// items even though the bar itself was built with no gap at all.
+    #[test]
+    fn item_gap_option_applies_on_horizontal_clip_path() {
+        let area = Rect::new(0, 0, 40, 1);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_action("a", "A", true), mk_action("b", "B", true)],
+            bg: None,
+            ..Default::default()
+        };
+
+        let gapless = tui_toolbar_layout_with_options(&bar, area, ToolbarLayoutOptions::new());
+        let gapped = tui_toolbar_layout_with_options(
+            &bar,
+            area,
+            ToolbarLayoutOptions::new().with_item_gap(3.0),
+        );
+
+        assert_eq!(gapless.visible_items[0].bounds.x, 0.0);
+        assert_eq!(gapped.visible_items[0].bounds.x, 0.0);
+        assert_eq!(
+            gapped.visible_items[1].bounds.x - gapless.visible_items[1].bounds.x,
+            3.0
+        );
     }
 
     /// `ToolbarOrientation::Vertical` degrades to one item per terminal

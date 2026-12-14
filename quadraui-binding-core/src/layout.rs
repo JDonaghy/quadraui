@@ -29,8 +29,9 @@ use crate::DecodeError;
 /// content subtrees, a `Scroll` holding one content subtree painted at
 /// its own natural size and offset inside a clipped viewport, a `Grid`
 /// holding one child subtree per cell of a two-dimensional column/row
-/// track grid, or a `Styled` wrapper applying a [`StyleOverride`] to one
-/// wrapped subtree.
+/// track grid, a `Styled` wrapper applying a [`StyleOverride`] to one
+/// wrapped subtree, or a `TitleBarContent` wrapper marking one wrapped
+/// subtree (e.g. a `command_center` leaf) as title-bar content.
 pub enum LayoutNode {
     Row(LayoutContainer),
     Column(LayoutContainer),
@@ -42,6 +43,7 @@ pub enum LayoutNode {
     SplitTree(LayoutSplitTree),
     Scroll(LayoutScroll),
     Styled(LayoutStyled),
+    TitleBarContent(Box<LayoutNode>),
 }
 
 impl LayoutNode {
@@ -147,7 +149,11 @@ pub struct LayoutStyled {
 /// (`Secondary`/`Danger`/`Warning`/disabled) or `accent_bg` (`Primary`),
 /// never `background`, so `{"style": {"bg": "#…"}}` on a `"button"` leaf is
 /// a silent no-op. Use `surface_bg`/`accent_bg` instead — see the table
-/// above for which variant reads which. The same split applies to every
+/// above for which variant reads which. Likewise `fg` colours a
+/// `Secondary`/`Danger`/`Warning`/`Icon` button's label but not a
+/// `Primary` one's: that label paints in
+/// [`quadraui::Theme::button_primary_fg`], derived from `accent_bg` so it
+/// stays legible on the accent fill. The same split applies to every
 /// other bordered/filled surface (`List`, `Dialog`, `Toast`, `Palette`,
 /// `Switch`, `Progress`, `Toolbar`, `FindReplace`, `Float`): `bg` only ever
 /// reaches `background`.
@@ -249,6 +255,7 @@ macro_rules! style_override_tokens {
                 colorcolumn_bg => colorcolumn_bg,
                 diff_added_bg => diff_added_bg,
                 diff_removed_bg => diff_removed_bg,
+                diff_changed_bg => diff_changed_bg,
                 diff_padding_bg => diff_padding_bg,
                 line_number_fg => line_number_fg,
                 line_number_active_fg => line_number_active_fg,
@@ -962,6 +969,32 @@ pub struct LayoutSplitTree {
     pub leaves: Vec<LayoutNode>,
 }
 
+/// Shrinks `area`'s leading edge past the part of `inset` (the
+/// [`quadraui::Backend::titlebar_control_inset`] union rect, in window
+/// coordinates) that overlaps it, clamped to zero width; `y`/`height` pass
+/// through. Shared by the resolve and paint `TitleBarContent` arms so both
+/// see the same rect.
+pub(crate) fn carve_titlebar_leading_edge(area: Rect, inset: Rect) -> Rect {
+    if inset.width <= 0.0 {
+        return area;
+    }
+    let carve = (titlebar_leading_extent(inset) - area.x)
+        .max(0.0)
+        .min(area.width);
+    Rect::new(area.x + carve, area.y, area.width - carve, area.height)
+}
+
+/// The most [`carve_titlebar_leading_edge`] can take off any area: the
+/// inset's trailing x (`inset.x + inset.width`), or zero for an empty
+/// inset. A `TitleBarContent`'s natural width adds this so the carve never
+/// eats into the wrapped leaf's own natural extent.
+pub(crate) fn titlebar_leading_extent(inset: Rect) -> f32 {
+    if inset.width <= 0.0 {
+        return 0.0;
+    }
+    (inset.x + inset.width).max(0.0)
+}
+
 /// One id-addressable primitive inside a layout tree, decoded from a
 /// `{"id": ..., "<kind>": <descriptor>}` dict. `id` is unique across the
 /// whole tree ([`validate_unique_leaf_ids`] checks this, called by
@@ -1091,6 +1124,7 @@ pub fn validate_unique_leaf_ids(what: &str, node: &LayoutNode) -> Result<(), Dec
             // a paint-time overlay around whatever node it wraps, so this
             // walk passes straight through to it.
             LayoutNode::Styled(styled) => walk(what, &styled.node, seen),
+            LayoutNode::TitleBarContent(inner) => walk(what, inner, seen),
         }
     }
     let mut seen = HashSet::new();
@@ -1102,6 +1136,52 @@ mod tests {
     use quadraui::Button;
 
     use super::*;
+
+    /// A non-default inset (standing in for a live macOS window's
+    /// traffic-light cluster, which `quadraui::Backend`'s sealed trait
+    /// keeps this crate from mocking directly) carves exactly its own
+    /// leading-edge extent — `inset.x + inset.width` — off `area`'s own
+    /// leading edge, leaving `y`/`height` untouched.
+    #[test]
+    fn carve_titlebar_leading_edge_carves_the_inset_leading_extent() {
+        let area = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let inset = Rect::new(4.0, 6.0, 70.0, 16.0);
+        let carved = carve_titlebar_leading_edge(area, inset);
+        assert_eq!(carved, Rect::new(74.0, 0.0, 126.0, 32.0));
+    }
+
+    /// `Rect::default()` -- every non-macOS backend's own answer -- carves
+    /// nothing: the leaf gets the whole area, unchanged.
+    #[test]
+    fn carve_titlebar_leading_edge_is_a_no_op_for_the_default_inset() {
+        let area = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let carved = carve_titlebar_leading_edge(area, Rect::default());
+        assert_eq!(carved, area);
+    }
+
+    /// A leaf offset from the window's leading edge loses only the part of
+    /// the inset that overlaps it, and nothing once it starts past it.
+    #[test]
+    fn carve_titlebar_leading_edge_is_relative_to_the_area_origin() {
+        let inset = Rect::new(4.0, 6.0, 70.0, 16.0);
+        let overlapping = Rect::new(50.0, 0.0, 100.0, 32.0);
+        assert_eq!(
+            carve_titlebar_leading_edge(overlapping, inset),
+            Rect::new(74.0, 0.0, 76.0, 32.0)
+        );
+        let past = Rect::new(120.0, 0.0, 80.0, 32.0);
+        assert_eq!(carve_titlebar_leading_edge(past, inset), past);
+    }
+
+    /// An inset wider than `area` itself collapses the carved rect to
+    /// zero width rather than going negative.
+    #[test]
+    fn carve_titlebar_leading_edge_clamps_an_oversized_inset() {
+        let area = Rect::new(0.0, 0.0, 50.0, 32.0);
+        let inset = Rect::new(0.0, 0.0, 999.0, 16.0);
+        let carved = carve_titlebar_leading_edge(area, inset);
+        assert_eq!(carved, Rect::new(50.0, 0.0, 0.0, 32.0));
+    }
 
     #[test]
     fn layout_child_new_defaults_to_equal_share_with_no_min_max() {

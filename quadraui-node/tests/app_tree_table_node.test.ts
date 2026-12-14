@@ -241,11 +241,11 @@ test("a right-click fires onContextMenu", () => {
 });
 
 test("onColumnResized fires on a divider drag", () => {
-  const seen: Array<[number, number]> = [];
+  const seen: Array<[number, (number | null)[]]> = [];
   const nodes = [node("a", "alpha")];
-  const h = ui(nodes, { onColumnResized: (col: number, width: number) => seen.push([col, width]) });
-  h.dispatch({ TreeTableController: ["tt", { ColumnResized: { col: 0, width: 14.0 } }] });
-  assert.deepEqual(seen, [[0, 14]]);
+  const h = ui(nodes, { onColumnResized: (col: number, overrides: (number | null)[]) => seen.push([col, overrides]) });
+  h.dispatch({ TreeTableController: ["tt", { ColumnResized: { col: 0, overrides: [14.0] } }] });
+  assert.deepEqual(seen, [[0, [14]]]);
 });
 
 test("a Ctrl-click after arrow keys grows the selection and fires onSelection", () => {

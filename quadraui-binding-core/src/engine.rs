@@ -32,7 +32,9 @@ use crate::drag::{
     enclosing_scroll_child, find_split_layout, find_split_tree_layout, gesture_target_at,
     scroll_scrollbar, scroll_view_at, ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
 };
-use crate::hit::{event_position, hit_test_painted, set_event_widget, HitDetail, PaintedHit};
+use crate::hit::{
+    event_position, hit_test_painted, set_event_widget, widget_row_at, HitDetail, PaintedHit,
+};
 use crate::host::{apply_scroll_offset, apply_split_divider_drag};
 use crate::layout::LayoutNode;
 use crate::render::paint_layout;
@@ -449,6 +451,34 @@ fn dyn_widget_layout(
         .with_style(&style)
         .with_paint_state(&painted);
     (ctx.units(), widget.layout(&ctx, area))
+}
+
+/// Refines a [`HitDetail::WidgetBody`] hit on the [`PaintedHit::Widget`]
+/// `id` into [`HitDetail::Row`] when `point` lands on one of its rows
+/// (see [`widget_row_at`]); any other `detail` is returned unchanged.
+fn drag_row_detail(
+    hit_map: &[PaintedHit],
+    id: WidgetId,
+    detail: HitDetail,
+    point: Point,
+    backend: &mut dyn Backend,
+) -> HitDetail {
+    let widget = hit_map.iter().rev().find_map(|hit| match hit {
+        PaintedHit::Widget {
+            id: i,
+            area,
+            widget,
+        } if *i == id => Some((widget.clone(), *area)),
+        _ => None,
+    });
+    match widget {
+        Some((widget, area)) if detail == HitDetail::WidgetBody => {
+            let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+            widget_row_at(widget.as_ref(), layout.as_ref(), area, point)
+                .map_or(detail, |index| HitDetail::Row { index })
+        }
+        _ => detail,
+    }
 }
 
 /// The key a generic leaf's persistent state is stored under: the
@@ -3501,7 +3531,13 @@ impl InteractionEngine {
                         &self.hit_map.borrow(),
                         &self.drag_roles.borrow(),
                         *position,
-                    );
+                    )
+                    .map(|(t, d)| {
+                        (
+                            t,
+                            drag_row_detail(&self.hit_map.borrow(), t, d, *position, backend),
+                        )
+                    });
                     if new_target == active.target {
                         return None;
                     }
@@ -3620,13 +3656,16 @@ impl InteractionEngine {
         // of one press). Mirrors `Self::active_drag`'s own arm timing,
         // right after `hit`/`set_event_widget` resolve the id this
         // `MouseDown` landed on.
-        if let (UiEvent::MouseDown { .. }, Some((id, detail))) = (&event, &hit) {
+        if let (UiEvent::MouseDown { position, .. }, Some((id, detail))) = (&event, &hit) {
             if self
                 .drag_roles
                 .borrow()
                 .get(id)
                 .is_some_and(|role| role.draggable)
             {
+                let hit_map = self.hit_map.borrow();
+                let detail = drag_row_detail(&hit_map, *id, detail.clone(), *position, backend);
+                drop(hit_map);
                 *self.gesture_drag.borrow_mut() = Some(GestureDrag {
                     source: *id,
                     source_detail: detail.clone(),
@@ -3635,7 +3674,7 @@ impl InteractionEngine {
                 drag_started_reaction =
                     sink.dispatch_drag_gesture(DragGestureWireEvent::DragStarted {
                         source: *id,
-                        source_detail: detail.clone(),
+                        source_detail: detail,
                     });
             }
         }
@@ -5645,6 +5684,185 @@ mod tests {
             "expected a ButtonActivated event for the clicked button: {:?}",
             dispatched
         );
+    }
+
+    /// Mirrors [`MinimalLogic`], but wraps its one `"button"` leaf in a
+    /// [`LayoutNode::TitleBarContent`] and resolves/paints it through
+    /// [`crate::host::resolve_layout_node`] + [`paint_layout`] over the
+    /// full viewport, the shape a render callback's `{"id": "go",
+    /// "button": {...}, "title_bar": true}` leaf decodes to.
+    struct TitleBarLeafLogic {
+        button: Button,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl AppLogic for TitleBarLeafLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut node = LayoutNode::TitleBarContent(Box::new(LayoutNode::Leaf(LayoutLeaf {
+                id: "go".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "button",
+                    widget: Rc::new(self.button.clone()),
+                },
+            })));
+            resolve_layout_node(&self.engine, backend, area, &mut node);
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.engine.tab_stops()
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// On TUI — every backend's own `titlebar_control_inset` default,
+    /// since only macOS overrides it — a `TitleBarContent`-wrapped leaf
+    /// is painted and routed exactly like a bare one: its painted hit
+    /// fills the whole area its container gave it (the carve subtracted
+    /// nothing), and a click on it still round-trips through
+    /// [`InteractionEngine::handle`] to `ButtonActivated`, the same as
+    /// [`click_on_a_button_focuses_it_then_dispatches_button_activated`].
+    /// The carve math itself, against a non-default inset, is
+    /// unit-tested directly in `crate::layout`'s own
+    /// `carve_titlebar_leading_edge_carves_the_inset_leading_extent` —
+    /// [`quadraui::Backend`] is sealed to `quadraui`'s own backends, so
+    /// this crate cannot stand up a mock reporting a non-default inset to
+    /// drive that case through the full engine.
+    #[test]
+    fn a_title_bar_wrapped_leaf_paints_full_area_and_still_dispatches_its_click() {
+        let logic = TitleBarLeafLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 20, 5);
+        driver.render();
+
+        let (button_bounds, viewport) = {
+            let hits = driver.app().engine.hit_map();
+            let area = hits
+                .iter()
+                .find_map(|hit| match hit {
+                    crate::hit::PaintedHit::Widget { id, area, widget }
+                        if *id == WidgetId::new("go") && widget.as_any().is::<Button>() =>
+                    {
+                        Some(*area)
+                    }
+                    _ => None,
+                })
+                .expect("button should have painted a hit");
+            (area, viewport_rect(driver.backend()))
+        };
+        assert_eq!(
+            button_bounds, viewport,
+            "the default (empty) titlebar_control_inset carves nothing"
+        );
+
+        let click_point = Point::new(
+            button_bounds.x + button_bounds.width / 2.0,
+            button_bounds.y + button_bounds.height / 2.0,
+        );
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: click_point,
+            modifiers: Modifiers::default(),
+        });
+
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::ButtonActivated { widget } if *widget == WidgetId::new("go")
+            )),
+            "expected a ButtonActivated event for the clicked title-bar leaf: {:?}",
+            dispatched
+        );
+    }
+
+    /// Resolves and paints one wire-decoded layout tree over the full
+    /// viewport, the path a binding's render callback takes.
+    struct DecodedLayoutLogic {
+        value: serde_json::Value,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl AppLogic for DecodedLayoutLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut node =
+                crate::wire::decode_layout_node("layout", &self.value).expect("valid layout tree");
+            resolve_layout_node(&self.engine, backend, area, &mut node);
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &node, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// A `"size": "Content"` `title_bar` leaf inside a row paints at its
+    /// wrapped widget's own natural width — the same width the identical
+    /// leaf gets without the `title_bar` key — rather than collapsing to
+    /// zero, under a stretched and a centred cross axis alike.
+    #[test]
+    fn a_content_sized_title_bar_leaf_in_a_row_paints_at_its_natural_width() {
+        fn painted_width(title_bar: bool, align: &str) -> f32 {
+            let value = serde_json::json!({
+                "row": [
+                    {
+                        "id": "cc",
+                        "command_center": {"id": "cc", "back_enabled": false, "forward_enabled": false},
+                        "title_bar": title_bar,
+                        "size": "Content",
+                    },
+                    {"id": "rest", "button": {"id": "rest", "label": "Rest"}},
+                ],
+                "align": align.to_lowercase(),
+            });
+            let logic = DecodedLayoutLogic {
+                value,
+                engine: InteractionEngine::new(),
+                sink: RefCell::new(RecordingSink::default()),
+            };
+            let mut driver = TuiDriver::new(logic, 60, 3);
+            driver.render();
+            let hits = driver.app().engine.hit_map();
+            hits.iter()
+                .find_map(|hit| match hit {
+                    PaintedHit::Widget { id, area, .. } if *id == WidgetId::new("cc") => {
+                        Some(area.width)
+                    }
+                    _ => None,
+                })
+                .expect("the command center should have painted a hit")
+        }
+
+        for align in ["Stretch", "Center"] {
+            let bare = painted_width(false, align);
+            let wrapped = painted_width(true, align);
+            assert!(wrapped > 0.0, "title_bar leaf collapsed under {align}");
+            assert!(wrapped < 60.0, "title_bar leaf was not content-sized");
+            assert_eq!(wrapped, bare, "title_bar changed the leaf's width");
+        }
     }
 
     /// Mirrors [`MinimalLogic`], painting one `"command_center"` widget
@@ -8428,6 +8646,8 @@ mod tests {
             bordered,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let logic = DataTableLogic {
             data_table,
@@ -8769,6 +8989,9 @@ mod tests {
     /// [`DataTableLogic`], swapping the data-table band for a list one.
     struct ListLogic {
         list: quadraui::ListView,
+        /// Rows left blank above the list; non-zero paints the list as a
+        /// layout leaf below that header band instead of in its flat band.
+        top: f32,
         engine: InteractionEngine,
         sink: RefCell<RecordingSink>,
     }
@@ -8778,6 +9001,20 @@ mod tests {
 
         fn render(&self, backend: &mut dyn Backend, _area: ()) {
             let mut hits = Vec::new();
+            if self.top > 0.0 {
+                let viewport = backend.viewport();
+                let area = Rect::new(0.0, self.top, viewport.width, viewport.height - self.top);
+                let node = LayoutNode::Leaf(LayoutLeaf {
+                    id: "list".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "list",
+                        widget: Rc::new(self.list.clone()),
+                    },
+                });
+                paint_layout(backend, area, &node, &mut hits);
+                self.engine.set_hits(hits);
+                return;
+            }
             draw_bands(
                 backend,
                 &{
@@ -8833,6 +9070,7 @@ mod tests {
         };
         let logic = ListLogic {
             list,
+            top: 0.0,
             engine: InteractionEngine::new(),
             sink: RefCell::new(RecordingSink::default()),
         };
@@ -8907,6 +9145,122 @@ mod tests {
             )),
             "no items means no row to activate: {:?}",
             dispatched
+        );
+    }
+
+    /// A `MouseDown` landing on a `List` row [`InteractionEngine::set_drag_roles`]
+    /// marks [`DragRole::draggable`] arms the gesture with
+    /// [`HitDetail::Row`] — not the generic [`HitDetail::WidgetBody`]
+    /// every other click/hover on that same row still resolves to — so a
+    /// host's own `DragStarted` handler gets the row index without
+    /// re-deriving it from a raw pixel position.
+    #[test]
+    fn drag_started_on_a_draggable_list_row_carries_its_own_row_detail() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+            },
+        )]));
+
+        let (x, y) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.as_slice(),
+            [DragGestureWireEvent::DragStarted {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 1 },
+            }]
+        );
+    }
+
+    /// A `MouseMoved` continuing an armed gesture onto a different row of
+    /// the SAME `List` (both `draggable` and `drop_target`, the reordering
+    /// shape) reports `DragOver` with that new row's own
+    /// [`HitDetail::Row`] as `target_detail` — distinct from the gesture's
+    /// own `source_detail`, even though both addresses share one
+    /// `WidgetId`.
+    #[test]
+    fn drag_over_a_different_row_of_the_same_list_carries_its_own_row_detail() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+            },
+        )]));
+
+        let (x0, y0) = driver.find("item 0").expect("item 0 is painted");
+        driver.mouse_down(x0, y0);
+        let (x2, y2) = driver.find("item 2").expect("item 2 is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 0 },
+                target: WidgetId::new("list"),
+                target_detail: HitDetail::Row { index: 2 },
+            }),
+            "expected a DragOver onto row 2: {:?}",
+            dispatched
+        );
+    }
+
+    /// A `List` painted below a header band (its `area.y` is non-zero)
+    /// still reports the row actually under the pointer: the drag's
+    /// [`HitDetail::Row`] resolves the absolute press position against the
+    /// list's widget-local row rects, not the frame origin.
+    #[test]
+    fn drag_on_a_list_painted_below_a_header_carries_the_pressed_rows_detail() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.app_mut().top = 3.0;
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+            },
+        )]));
+
+        let (x1, y1) = driver.find("item 1").expect("item 1 is painted");
+        assert!(y1 >= 3.0, "item 1 is painted below the header band");
+        driver.mouse_down(x1, y1);
+        let (x2, y2) = driver.find("item 2").expect("item 2 is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.first(),
+            Some(&DragGestureWireEvent::DragStarted {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 1 },
+            }),
+            "{dispatched:?}"
+        );
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                source: WidgetId::new("list"),
+                source_detail: HitDetail::Row { index: 1 },
+                target: WidgetId::new("list"),
+                target_detail: HitDetail::Row { index: 2 },
+            }),
+            "expected a DragOver onto row 2: {dispatched:?}"
         );
     }
 

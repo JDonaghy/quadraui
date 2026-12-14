@@ -79,6 +79,26 @@ function keyEscape() {
   };
 }
 
+function keyDown() {
+  return {
+    KeyPressed: {
+      key: { Named: "Down" },
+      modifiers: { shift: false, ctrl: false, alt: false, cmd: false },
+      repeat: false,
+    },
+  };
+}
+
+function keyTab() {
+  return {
+    KeyPressed: {
+      key: { Named: "Tab" },
+      modifiers: { shift: false, ctrl: false, alt: false, cmd: false },
+      repeat: false,
+    },
+  };
+}
+
 function tmpDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quadraui-node-platform-"));
   createdTmpDirs.push(dir);
@@ -146,6 +166,61 @@ test("showFileOpenDialog confirms a selected path", () => {
   assert.equal(result, path.join(dir, "report.txt"));
 });
 
+// `Tab` marks a row without closing the picker; `Enter` then resolves
+// every marked row, not just the one Enter lands on -- the multi-select
+// twin of `showFileOpenDialog` above.
+test("showFileOpenDialogMulti confirms every marked path", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "alpha.rs"), "");
+  fs.writeFileSync(path.join(dir, "beta.rs"), "");
+  const app = new QuiApp(60, 20);
+
+  app.queueDialogEvents([
+    // Filtered rows: "..", "alpha.rs", "beta.rs".
+    keyDown(),
+    keyTab(),
+    keyDown(),
+    keyTab(),
+    keyEnter(),
+  ]);
+
+  const result = app.showFileOpenDialogMulti(undefined, dir);
+
+  assert.deepEqual(
+    [...(result ?? [])].sort(),
+    [path.join(dir, "alpha.rs"), path.join(dir, "beta.rs")].sort(),
+  );
+});
+
+// With nothing marked, `showFileOpenDialogMulti` resolves to the single
+// highlighted row, wrapped in a one-element array.
+test("showFileOpenDialogMulti with nothing marked falls back to the single highlighted row", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "target.txt"), "");
+  const app = new QuiApp(60, 20);
+
+  app.queueDialogEvents([
+    keyChar("t"),
+    keyChar("a"),
+    keyChar("r"),
+    keyChar("g"),
+    keyEnter(),
+  ]);
+
+  const result = app.showFileOpenDialogMulti(undefined, dir);
+
+  assert.deepEqual(result, [path.join(dir, "target.txt")]);
+});
+
+test("showFileOpenDialogMulti cancelled returns null", () => {
+  const dir = tmpDir();
+  const app = new QuiApp(60, 20);
+
+  app.queueDialogEvents([keyEscape()]);
+
+  assert.equal(app.showFileOpenDialogMulti(undefined, dir), null);
+});
+
 test("showFileSaveDialog seeds the initial filename", () => {
   const dir = tmpDir();
   const app = new QuiApp(60, 20);
@@ -154,6 +229,81 @@ test("showFileSaveDialog seeds the initial filename", () => {
   const result = app.showFileSaveDialog(undefined, dir, "untitled.txt");
 
   assert.equal(result, path.join(dir, "untitled.txt"));
+});
+
+// ─── Deferred dialog twin (QuiAppActions) ───────────────────────────────
+//
+// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog` called
+// directly from inside a registered handler raise `ReentrantCallError`
+// (`tests/reentrant_call_guard.test.ts` covers that message) -- exactly
+// the button-click-handler scenario a real app needs a file dialog from.
+// `actions().showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`
+// are each callable from there instead: this section proves the dialog
+// still opens and resolves -- via the callback argument, since the
+// dialog itself only actually runs once the handler's own dispatch
+// returns -- for a confirmed path and for a cancelled one.
+
+test("actions().showFileOpenDialog resolves the picked path via its callback, queued from a handler", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "report.txt"), "hi");
+  const app = new QuiApp(60, 20);
+  const actions = app.actions();
+
+  app.queueDialogEvents([
+    keyChar("r"),
+    keyChar("e"),
+    keyChar("p"),
+    keyChar("o"),
+    keyChar("r"),
+    keyChar("t"),
+    keyEnter(),
+  ]);
+
+  let resolved: unknown = "callback never ran";
+  app.setHandler(() => {
+    actions.showFileOpenDialog(undefined, dir, null, (result: unknown) => {
+      resolved = result;
+    });
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+
+  assert.equal(resolved, path.join(dir, "report.txt"));
+});
+
+test("actions().showFileSaveDialog seeds the initial filename and resolves it via its callback", () => {
+  const dir = tmpDir();
+  const app = new QuiApp(60, 20);
+  const actions = app.actions();
+  app.queueDialogEvents([keyEnter()]);
+
+  let resolved: unknown = "callback never ran";
+  app.setHandler(() => {
+    actions.showFileSaveDialog(undefined, dir, "untitled.txt", null, (result: unknown) => {
+      resolved = result;
+    });
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+
+  assert.equal(resolved, path.join(dir, "untitled.txt"));
+});
+
+test("actions().showFolderDialog resolves null via its callback when cancelled", () => {
+  const dir = tmpDir();
+  const app = new QuiApp(40, 20);
+  const actions = app.actions();
+  app.queueDialogEvents([keyEscape()]);
+
+  let resolved: unknown = "callback never ran";
+  app.setTickHandler(() => {
+    actions.showFolderDialog(undefined, dir, (result: unknown) => {
+      resolved = result;
+    });
+  });
+  app.step();
+
+  assert.equal(resolved, null);
 });
 
 // ─── System theme / platform identity ──────────────────────────────────

@@ -156,7 +156,7 @@ use crate::primitives::tab_bar::{
     tab_bar_sub_regions, TabBar, TabBarEvent, TabBarPrimitiveLayout, TabBarState, TabItem,
 };
 use crate::text_util::display_width;
-use crate::types::{Modifiers, WidgetId};
+use crate::types::{Color, Modifiers, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
 
@@ -301,6 +301,11 @@ pub struct Workspace {
     /// Opaque id of the single preview document, if any — see the module
     /// doc's *Preview tabs* section.
     pub preview: Option<String>,
+    /// The active tab's accent colour, painted by the [`TabBar`] child
+    /// this workspace builds (`None` paints no accent) — TUI as an
+    /// underline, GTK as a 2px top bar. `None` by default; a host sets
+    /// one with [`Self::with_active_accent`].
+    pub active_accent: Option<Color>,
 }
 
 impl Workspace {
@@ -311,6 +316,7 @@ impl Workspace {
             docs: Vec::new(),
             active: None,
             preview: None,
+            active_accent: None,
         }
     }
 
@@ -332,6 +338,13 @@ impl Workspace {
     #[must_use]
     pub fn with_preview(mut self, preview: Option<String>) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// Set the active tab's accent colour.
+    #[must_use]
+    pub fn with_active_accent(mut self, active_accent: Option<Color>) -> Self {
+        self.active_accent = active_accent;
         self
     }
 
@@ -359,7 +372,7 @@ impl Workspace {
                 .collect(),
             scroll_offset,
             right_segments: Vec::new(),
-            active_accent: None,
+            active_accent: self.active_accent,
             show_tab_close: true,
             compact: false,
             ..Default::default()
@@ -469,6 +482,25 @@ impl Workspace {
                 }
             }
             TabBarEvent::TabClosed { index } => self.close_intent(index),
+            // A press-drag-release gesture within this strip's own
+            // `TabBar` child — reordering across two different bars is
+            // `compose::TabGroup`'s job (see `TabBarEvent::TabReordered`'s
+            // own doc), not this single-strip widget's, but a same-bar
+            // move is exactly what this workspace's own
+            // `WorkspaceEvent::Reordered`/`Self::reorder` already model.
+            TabBarEvent::TabReordered {
+                from_index,
+                to_index,
+            } => {
+                let Some(doc) = self.docs.get(from_index) else {
+                    return Handled::Consumed;
+                };
+                Handled::Event(WorkspaceEvent::Reordered {
+                    id: doc.id.clone(),
+                    from: from_index,
+                    to: to_index,
+                })
+            }
             _ => Handled::Consumed,
         }
     }
@@ -1091,6 +1123,28 @@ mod tests {
             })
         }
 
+        /// A pointer move to absolute `(x, y)`, no button transition —
+        /// the middle leg of a drag started by [`Self::click`].
+        fn move_to(&mut self, x: f32, y: f32) -> Handled<Vec<WorkspaceEvent>> {
+            self.route(RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                sub: None,
+                local: Point::new(x - self.rect.x, y - self.rect.y),
+                mods: Modifiers::default(),
+            })
+        }
+
+        /// A button release at absolute `(x, y)` — ends a drag started by
+        /// [`Self::click`].
+        fn release(&mut self, x: f32, y: f32, button: MouseButton) -> Handled<Vec<WorkspaceEvent>> {
+            self.route(RoutedEvent::Pointer {
+                kind: PointerKind::Up(button),
+                sub: None,
+                local: Point::new(x - self.rect.x, y - self.rect.y),
+                mods: Modifiers::default(),
+            })
+        }
+
         fn key(&mut self, key: Key, modifiers: Modifiers) -> Handled<Vec<WorkspaceEvent>> {
             self.route(RoutedEvent::Key(KeyEvent {
                 key,
@@ -1112,6 +1166,52 @@ mod tests {
             let strip = self.layout.strip_bounds;
             (strip.x + vt.bounds.x + 0.5, strip.y + vt.bounds.y)
         }
+    }
+
+    /// A press-drag-release gesture on the strip's own `TabBar` child
+    /// reorders the workspace — `TabBarEvent::TabReordered` round-trips
+    /// to `WorkspaceEvent::Reordered` through `map_tab_event`, and
+    /// `Workspace::apply`/`reorder` (already exercised by
+    /// `reorder_moves_a_tab_and_preserves_the_active_document`) carries
+    /// it the rest of the way.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn dragging_a_tab_past_another_reorders_the_strip() {
+        let mut strip = Strip::new(ws(&["a", "b", "c"]), Rect::new(0.0, 0.0, 60.0, 3.0));
+        let (x0, y0) = strip.tab_body(0);
+        assert_eq!(
+            strip.click(x0, y0, MouseButton::Left),
+            Handled::Event(vec![WorkspaceEvent::Activated {
+                id: "a".into(),
+                index: 0
+            }])
+        );
+        let (x2, y2) = strip.tab_body(2);
+        // Past the drag threshold and landing on tab 2's body.
+        let _ = strip.move_to(x2, y2);
+        assert_eq!(
+            strip.release(x2, y2, MouseButton::Left),
+            Handled::Event(vec![WorkspaceEvent::Reordered {
+                id: "a".into(),
+                from: 0,
+                to: 2,
+            }])
+        );
+        assert_eq!(ids(&strip.ws), ["b", "c", "a"]);
+    }
+
+    /// A press that never crosses the drag threshold is a plain click —
+    /// activation only, no reorder. The release is still `Consumed` (the
+    /// drag candidate `Down` armed was never promoted to `active`, so
+    /// `handle_drag_release` claims it without emitting anything).
+    #[cfg(feature = "tui")]
+    #[test]
+    fn a_press_release_without_crossing_the_drag_threshold_does_not_reorder() {
+        let mut strip = Strip::new(ws(&["a", "b", "c"]), Rect::new(0.0, 0.0, 60.0, 3.0));
+        let (x0, y0) = strip.tab_body(0);
+        let _ = strip.click(x0, y0, MouseButton::Left);
+        assert_eq!(strip.release(x0, y0, MouseButton::Left), Handled::Consumed);
+        assert_eq!(ids(&strip.ws), ["a", "b", "c"]);
     }
 
     #[test]
@@ -1467,6 +1567,20 @@ mod tests {
         assert!(bar.tabs[0].is_closable);
         assert!(!bar.tabs[1].is_closable);
         assert_eq!(bar.tabs[1].label, "beta");
+    }
+
+    #[test]
+    fn tab_bar_carries_the_set_active_accent() {
+        let ws = named("w");
+        assert_eq!(
+            ws.tab_bar(0).active_accent,
+            None,
+            "no accent set: the built TabBar carries none either"
+        );
+
+        let accent = Color::rgb(52, 152, 219);
+        let ws = ws.with_active_accent(Some(accent));
+        assert_eq!(ws.tab_bar(0).active_accent, Some(accent));
     }
 
     #[test]

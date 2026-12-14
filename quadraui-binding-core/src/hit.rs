@@ -214,6 +214,41 @@ pub enum HitDetail {
     ScrollScrollbarThumb,
     /// Landed after a `Scroll`'s own scrollbar thumb (page-down/right zone).
     ScrollScrollbarTrackAfter,
+    /// Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built
+    /// only for drag gestures (via [`widget_row_at`]); [`hit_test_painted`]
+    /// still reports [`Self::WidgetBody`] for clicks and hover.
+    Row {
+        index: usize,
+    },
+}
+
+/// The row the absolute `point` lands on in a `ListView`/`DataTable`/
+/// `TreeTable` painted at `area`, read from the widget's own
+/// `sub_regions` (which are widget-local, so `point` is shifted by
+/// `area`'s origin first); `None` for other widgets or non-row sub-parts.
+pub fn widget_row_at(
+    widget: &dyn DynWidget,
+    layout: &dyn quadraui::primitive::PrimitiveLayout,
+    area: Rect,
+    point: Point,
+) -> Option<usize> {
+    let local = Point::new(point.x - area.x, point.y - area.y);
+    let (_, sub) = widget
+        .sub_regions(layout)
+        .into_iter()
+        .rev()
+        .find(|(rect, _)| rect.contains(local))?;
+    if widget.downcast_ref::<quadraui::ListView>().is_some() {
+        quadraui::ListViewSubPart::from_sub_target(sub).and_then(quadraui::ListViewSubPart::item)
+    } else if widget.downcast_ref::<quadraui::DataTable>().is_some() {
+        quadraui::primitives::data_table::DataTableSubPart::from_sub_target(sub)
+            .and_then(quadraui::primitives::data_table::DataTableSubPart::row)
+    } else if widget.downcast_ref::<quadraui::TreeTable>().is_some() {
+        quadraui::primitives::tree_table::TreeTableSubPart::from_sub_target(sub)
+            .and_then(quadraui::primitives::tree_table::TreeTableSubPart::row)
+    } else {
+        None
+    }
 }
 
 /// Hit-tests `point` (in the backend's native absolute coordinate space,
@@ -337,7 +372,11 @@ pub fn set_event_widget(event: &mut UiEvent, id: WidgetId) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quadraui::Button;
+    use quadraui::primitive::{LayoutCtx, Primitive, PrimitiveLayout};
+    use quadraui::{
+        Button, Column, ColumnAlign, ColumnWidth, DataRow, DataTable, Decoration, ListItem,
+        ListView, ListViewSubPart, StyledText, TreeTable, TreeTableNode,
+    };
 
     /// A widget hit whose `area` reaches well past `viewport` on every
     /// side, standing in for a scroll's oversized atomic content.
@@ -500,5 +539,209 @@ mod tests {
     #[test]
     fn drag_roles_by_widget_id_of_an_empty_table_is_empty() {
         assert!(drag_roles_by_widget_id(&HashMap::new()).is_empty());
+    }
+
+    fn two_item_list() -> ListView {
+        ListView {
+            id: WidgetId::new("list:drag"),
+            title: None,
+            items: vec![
+                ListItem {
+                    text: StyledText::plain("alpha"),
+                    icon: None,
+                    detail: None,
+                    decoration: Decoration::Normal,
+                },
+                ListItem {
+                    text: StyledText::plain("beta"),
+                    icon: None,
+                    detail: None,
+                    decoration: Decoration::Normal,
+                },
+            ],
+            selected_idx: 0,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            has_focus: true,
+            bordered: false,
+            h_scroll: 0,
+            max_content_width: None,
+            show_v_scrollbar: false,
+            striped: false,
+        }
+    }
+
+    fn two_row_table(id: &str) -> DataTable {
+        DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
+            id: WidgetId::new(id),
+            columns: vec![Column {
+                title: "Name".into(),
+                width: ColumnWidth::Flex(1.0),
+                align: ColumnAlign::Left,
+            }],
+            rows: vec![
+                DataRow {
+                    cells: vec![StyledText::plain("alpha")],
+                    decoration: Decoration::Normal,
+                },
+                DataRow {
+                    cells: vec![StyledText::plain("beta")],
+                    decoration: Decoration::Normal,
+                },
+            ],
+            selected_idx: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: None,
+            has_focus: true,
+            show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: vec![],
+            footer: None,
+            bordered: false,
+            striped: false,
+            glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
+        }
+    }
+
+    fn two_row_tree_table() -> TreeTable {
+        TreeTable::new(
+            two_row_table("tree_table:drag"),
+            vec![
+                TreeTableNode::new(vec![0], 0),
+                TreeTableNode::new(vec![1], 0),
+            ],
+        )
+    }
+
+    /// The absolute center point of `widget`'s own row `index` sub-region,
+    /// read back from [`DynWidget::sub_regions`] itself — never a
+    /// hardcoded coordinate — so a layout change to any of these widgets'
+    /// row geometry can't make this test pass for the wrong reason.
+    fn row_center(
+        widget: &dyn DynWidget,
+        layout: &dyn PrimitiveLayout,
+        area: Rect,
+        sub: quadraui::interactive::SubTarget,
+    ) -> Point {
+        let (rect, _) = widget
+            .sub_regions(layout)
+            .into_iter()
+            .find(|(_, s)| *s == sub)
+            .expect("row sub-region is present");
+        Point::new(
+            area.x + rect.x + rect.width / 2.0,
+            area.y + rect.y + rect.height / 2.0,
+        )
+    }
+
+    /// [`widget_row_at`]'s whole contract for a [`ListView`] painted away
+    /// from the origin: an absolute point inside row 1's painted rect
+    /// resolves to that row's index.
+    #[test]
+    fn widget_row_at_resolves_a_list_items_own_row() {
+        let list = two_item_list();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(3.0, 5.0, 20.0, 10.0);
+        let layout = Primitive::layout(&list, &ctx, area);
+        let widget: &dyn DynWidget = &list;
+        let point = row_center(widget, &layout, area, ListViewSubPart::Item(1).sub_target());
+        assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
+    }
+
+    /// A list painted below a header band (non-zero `area.y`) resolves an
+    /// absolute point against its widget-local sub-regions: row 0's
+    /// painted rect names row 0, and the point that would be row 0 if the
+    /// widget sat at the origin (now above the list) names no row.
+    #[test]
+    fn widget_row_at_converts_an_absolute_point_into_widget_local_space() {
+        let list = two_item_list();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(0.0, 5.0, 20.0, 10.0);
+        let layout = Primitive::layout(&list, &ctx, area);
+        let widget: &dyn DynWidget = &list;
+        let sub = ListViewSubPart::Item(0).sub_target();
+        let painted = row_center(widget, &layout, area, sub);
+        assert_eq!(widget_row_at(widget, &layout, area, painted), Some(0));
+        let unshifted = row_center(widget, &layout, Rect::new(0.0, 0.0, 20.0, 10.0), sub);
+        assert_eq!(widget_row_at(widget, &layout, area, unshifted), None);
+    }
+
+    /// Same contract for a [`DataTable`]: lands on `DataTableSubPart::Row`,
+    /// decoded through that type's own `row()` rather than `ListViewSubPart`'s.
+    #[test]
+    fn widget_row_at_resolves_a_data_tables_own_row() {
+        let table = two_row_table("table:drag");
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(4.0, 6.0, 20.0, 10.0);
+        let layout = Primitive::layout(&table, &ctx, area);
+        let widget: &dyn DynWidget = &table;
+        let point = row_center(
+            widget,
+            &layout,
+            area,
+            quadraui::primitives::data_table::DataTableSubPart::Row(1).sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
+    }
+
+    /// Same contract for a [`TreeTable`]: lands on the wrapped table's own
+    /// row, decoded through `TreeTableSubPart::row()`.
+    #[test]
+    fn widget_row_at_resolves_a_tree_tables_own_row() {
+        let tree_table = two_row_tree_table();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(2.0, 7.0, 30.0, 10.0);
+        let layout = Primitive::layout(&tree_table, &ctx, area);
+        let widget: &dyn DynWidget = &tree_table;
+        let point = row_center(
+            widget,
+            &layout,
+            area,
+            quadraui::primitives::tree_table::TreeTableSubPart::Table(
+                quadraui::primitives::data_table::DataTableSubPart::Row(1),
+            )
+            .sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
+    }
+
+    /// A point that misses every sub-region entirely (far outside the
+    /// widget's own painted area) resolves to no row, not a panic or a
+    /// stale index.
+    #[test]
+    fn widget_row_at_misses_a_point_outside_every_sub_region() {
+        let list = two_item_list();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let layout = Primitive::layout(&list, &ctx, area);
+        let widget: &dyn DynWidget = &list;
+        assert_eq!(
+            widget_row_at(widget, &layout, area, Point::new(1000.0, 1000.0)),
+            None
+        );
+    }
+
+    /// A widget kind this function doesn't special-case (a plain
+    /// [`Button`]) never resolves to a row, whatever `point` is — the
+    /// downcast chain simply finds nothing to decode.
+    #[test]
+    fn widget_row_at_is_none_for_a_widget_kind_with_no_row_concept() {
+        let button = Button::new(WidgetId::new("btn:drag"), "Go");
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(0.0, 0.0, 10.0, 1.0);
+        let layout = Primitive::layout(&button, &ctx, area);
+        let widget: &dyn DynWidget = &button;
+        assert_eq!(
+            widget_row_at(widget, &layout, area, Point::new(1.0, 0.0)),
+            None
+        );
     }
 }

@@ -91,7 +91,13 @@ def test_dragging_a_header_divider_emits_column_resized():
         for event in received
         if "DataTable" in event and "ColumnResized" in event["DataTable"][1]
     ]
-    assert resized == [{"col": 0, "width": 13.0}], received
+    # Reciprocal resize: column 0 (13) and column 1, the last column,
+    # trade space. Column 1's laid-out width before the drag is not its
+    # declared 8 -- the layout stretches the last column to fill the
+    # 24-wide viewport (8 + 8 == 16 of 24), so the pre-drag pair is
+    # `8 + 16 == 24`, and dragging column 0 to 13 leaves `24 - 13 == 11`
+    # for column 1.
+    assert resized == [{"col": 0, "overrides": [13.0, 11.0]}], received
 
 
 def test_single_click_on_a_row_emits_row_selected_not_row_activated():

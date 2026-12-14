@@ -40,7 +40,7 @@ use crate::interactive::{EventCx, FocusSpec, Interactive, RoutedEvent, SubTarget
 use crate::primitive::{LayoutCtx, Primitive, Size};
 use crate::primitives::palette::{Palette, PaletteItem, PalettePrimitiveLayout, PaletteState};
 use crate::types::WidgetId;
-use crate::{Icon, Key, Rect, StyledText, UiEvent};
+use crate::{Icon, Key, NamedKey, Rect, StyledText, UiEvent};
 
 /// Overhead rows consumed by the `Palette` chrome (title + query + borders).
 ///
@@ -104,6 +104,18 @@ pub enum PathPickerAction {
     Navigated {
         /// The new browsing root.
         root: PathBuf,
+    },
+    /// The multi-select marked set changed — the host replaces
+    /// [`PathPickerState::marked`] wholesale with `marked`, the same way
+    /// [`Self::QueryChanged`] replaces the query. Only reported when the
+    /// picker was built with [`PathPicker::with_multi_select`]; the
+    /// toggle key is otherwise left untouched (see
+    /// [`PathPicker::with_multi_select`]'s doc).
+    MarksChanged {
+        /// The new marked set, by path identity relative to `root` (not
+        /// list index, so a fuzzy-filter reorder never strands a mark on
+        /// the wrong row).
+        marked: Vec<PathBuf>,
     },
 }
 
@@ -214,6 +226,10 @@ pub struct PathPickerState {
     pub selected: usize,
     /// First visible row index (scroll offset into `filtered`).
     pub scroll_top: usize,
+    /// The multi-select marked set, by path identity relative to `root`
+    /// (see [`PathPickerAction::MarksChanged`]). Always empty unless the
+    /// picker was built with [`PathPicker::with_multi_select`].
+    pub marked: Vec<PathBuf>,
 }
 
 impl PathPickerState {
@@ -228,11 +244,15 @@ impl PathPickerState {
             filtered,
             selected: 0,
             scroll_top: 0,
+            marked: Vec::new(),
         }
     }
 
     /// Navigate to `new_root`: clear the query, replace `all_entries` with
-    /// the caller's fresh walk, and reset selection/scroll.
+    /// the caller's fresh walk, reset selection/scroll, and drop every
+    /// mark — a mark's identity is a path relative to the *old* root, so
+    /// carrying it into a new root would silently mismatch an unrelated
+    /// entry that happens to share the same relative name.
     pub fn navigate_to(&mut self, new_root: PathBuf, all_entries: Vec<PathBuf>) {
         self.root = new_root;
         self.query.clear();
@@ -240,6 +260,7 @@ impl PathPickerState {
         self.filtered = self.all_entries.iter().take(50).cloned().collect();
         self.selected = 0;
         self.scroll_top = 0;
+        self.marked.clear();
     }
 
     /// Replace `all_entries` in place (same `root`, same `query`) and
@@ -313,6 +334,16 @@ impl PathPickerState {
         self.filtered.get(self.selected)
     }
 
+    /// Whether `rel` (a row relative to `root`) is in [`Self::marked`].
+    pub fn is_marked(&self, rel: &Path) -> bool {
+        self.marked.iter().any(|m| m == rel)
+    }
+
+    /// Whether row `rel` is a directory (`..` and `.` always are).
+    pub fn is_dir_entry(&self, rel: &Path) -> bool {
+        rel.as_os_str() == ".." || rel.as_os_str() == "." || self.root.join(rel).is_dir()
+    }
+
     /// The root's parent, unless the root is a filesystem root.
     pub fn parent(&self) -> Option<PathBuf> {
         self.root.parent().map(Path::to_path_buf)
@@ -355,12 +386,17 @@ pub(crate) fn painted_caret(query: &str, state: Option<&PaletteState>) -> usize 
 /// `palette`.
 ///
 /// With `vim_keys`, an unmodified `-` browses up to the root's parent
-/// instead of typing. Everything else goes through the shared palette-host
-/// prelude ([`route_palette_host`]): Escape cancels, Enter resolves through
-/// `confirm`, `vim_keys` makes an unmodified `k`/`j` move the highlight, and
-/// the palette's own input reports the browsing change it names. A reported
-/// navigation clears `state`, because the query it was editing is cleared
-/// with the old root.
+/// instead of typing. With `multi_select`, an unmodified `Tab` toggles the
+/// highlighted row's mark instead of typing or cycling focus — `Tab` is
+/// otherwise unclaimed by a palette host (see [`Palette::handle_key`]'s
+/// doc), so this never competes with type-to-filter. Everything else goes
+/// through the shared palette-host prelude ([`route_palette_host`]):
+/// Escape cancels, Enter resolves through `confirm`, `vim_keys` makes an
+/// unmodified `k`/`j` move the highlight, and the palette's own input
+/// reports the browsing change it names. A reported navigation clears
+/// `state`, because the query it was editing is cleared with the old root.
+///
+/// [`Palette::handle_key`]: crate::primitives::palette::Palette::handle_key
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_picker_event(
     paths: &PathPickerState,
@@ -370,13 +406,52 @@ pub(crate) fn handle_picker_event(
     layout: &PalettePrimitiveLayout,
     cx: &mut EventCx,
     vim_keys: bool,
+    multi_select: bool,
+    marks_directories: bool,
     confirm: impl Fn() -> Handled<PathPickerAction>,
 ) -> Handled<PathPickerAction> {
-    let handled = resolve_picker_event(paths, palette, state, event, layout, cx, vim_keys, confirm);
+    let handled = resolve_picker_event(
+        paths,
+        palette,
+        state,
+        event,
+        layout,
+        cx,
+        vim_keys,
+        multi_select,
+        marks_directories,
+        confirm,
+    );
     if matches!(handled, Handled::Event(PathPickerAction::Navigated { .. })) {
         *state = PaletteState::default();
     }
     handled
+}
+
+/// Toggle `paths`' highlighted row in or out of [`PathPickerState::marked`],
+/// reporting the full new set. `..` is never markable — it is a navigation
+/// shortcut, not a selectable entry — and an empty row list has nothing to
+/// toggle. A directory row is markable only when `marks_directories` is
+/// true ([`PickerKind::marks_directories`]); a file dialog in Open mode
+/// must never resolve a mark to a directory.
+fn toggle_highlighted_mark(
+    paths: &PathPickerState,
+    marks_directories: bool,
+) -> Handled<PathPickerAction> {
+    let Some(entry) = paths.highlighted() else {
+        return Handled::Consumed;
+    };
+    if entry.as_os_str() == ".." || (!marks_directories && paths.is_dir_entry(entry)) {
+        return Handled::Consumed;
+    }
+    let mut marked = paths.marked.clone();
+    match marked.iter().position(|m| m == entry) {
+        Some(pos) => {
+            marked.remove(pos);
+        }
+        None => marked.push(entry.clone()),
+    }
+    Handled::Event(PathPickerAction::MarksChanged { marked })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,6 +463,8 @@ fn resolve_picker_event(
     layout: &PalettePrimitiveLayout,
     cx: &mut EventCx,
     vim_keys: bool,
+    multi_select: bool,
+    marks_directories: bool,
     confirm: impl Fn() -> Handled<PathPickerAction>,
 ) -> Handled<PathPickerAction> {
     if let RoutedEvent::Key(key) = event {
@@ -397,6 +474,9 @@ fn resolve_picker_event(
                 Some(root) => Handled::Event(PathPickerAction::Navigated { root }),
                 None => Handled::Consumed,
             };
+        }
+        if multi_select && !modified && key.key == Key::Named(NamedKey::Tab) {
+            return toggle_highlighted_mark(paths, marks_directories);
         }
     }
     route_palette_host(
@@ -557,6 +637,17 @@ pub trait PickerKind: std::fmt::Debug + Clone + PartialEq + Eq + 'static {
 
     /// What Enter means for `picker` right now.
     fn confirm(picker: &PathPicker<Self>) -> Handled<PathPickerAction>;
+
+    /// Whether a directory row can be toggled into
+    /// [`PathPickerState::marked`] (see [`PathPicker::with_multi_select`]).
+    /// `false` by default, since a file dialog's marks must resolve to
+    /// files it can open —
+    /// [`crate::tui::services::TuiPlatformServices::show_file_open_dialog_multi`]
+    /// would otherwise try to open a directory as a file. A picker whose
+    /// marks *are* directories (a folder picker) overrides this to `true`.
+    fn marks_directories(&self) -> bool {
+        false
+    }
 }
 
 /// A filesystem picker, painted as a [`Palette`].
@@ -571,10 +662,14 @@ pub struct PathPicker<K: PickerKind> {
     pub id: WidgetId,
     /// What this picker browses for.
     pub kind: K,
-    /// Root, query, entries, highlight and scroll.
+    /// Root, query, entries, highlight, scroll and the multi-select
+    /// marked set.
     pub paths: PathPickerState,
     /// What the walk surfaces.
     pub walk: WalkOptions,
+    /// Whether `Tab` toggles the highlighted row's mark — see
+    /// [`Self::with_multi_select`].
+    pub multi_select: bool,
 }
 
 /// [`Interactive::State`] for [`PathPicker`]: the composed palette's own
@@ -595,6 +690,7 @@ impl<K: PickerKind> PathPicker<K> {
             kind,
             paths: PathPickerState::new(root.into(), Vec::new()),
             walk: WalkOptions::default(),
+            multi_select: false,
         };
         picker.rewalk();
         picker
@@ -604,6 +700,27 @@ impl<K: PickerKind> PathPicker<K> {
     /// builder-style chaining.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = WidgetId::new(id.into());
+        self
+    }
+
+    /// Turn on multi-select: an unmodified `Tab` marks/unmarks the
+    /// highlighted row (reported as [`PathPickerAction::MarksChanged`])
+    /// instead of doing nothing, and [`Self::palette`] paints a
+    /// `[x]`/`[ ]` checkbox before every markable row's name. Whether a
+    /// *directory* row is markable is [`K`]'s own call
+    /// ([`PickerKind::marks_directories`]) — a file dialog's marks must
+    /// resolve to files it can open, so `Tab` on a directory row there is a
+    /// no-op, while a folder picker's marks are exactly its directory
+    /// rows. `Enter` keeps confirming the single highlighted row exactly
+    /// as it always has — a host that wants "confirm every mark" reads
+    /// [`Self::marked_paths`] once [`PathPickerAction::Confirmed`] lands
+    /// (this is how `TuiPlatformServices::show_file_open_dialog_multi`
+    /// resolves its own nested loop, dropping the highlighted row entirely
+    /// once a mark exists). Off by default, so every existing
+    /// single-select picker keeps `Tab` free for whatever the host already
+    /// does with it. Returns `self` for builder-style chaining.
+    pub fn with_multi_select(mut self, enabled: bool) -> Self {
+        self.multi_select = enabled;
         self
     }
 
@@ -654,7 +771,7 @@ impl<K: PickerKind> PathPicker<K> {
 
     /// Whether row `rel` is a directory (`..` and `.` always are).
     pub fn is_dir_entry(&self, rel: &Path) -> bool {
-        rel.as_os_str() == ".." || rel.as_os_str() == "." || self.paths.root.join(rel).is_dir()
+        self.paths.is_dir_entry(rel)
     }
 
     /// The absolute path a row resolves to: `..` is the root's parent,
@@ -673,6 +790,31 @@ impl<K: PickerKind> PathPicker<K> {
         self.resolve(self.paths.highlighted()?)
     }
 
+    /// The resolved, absolute paths of every currently marked row, in the
+    /// order they were marked — the multi-select counterpart of
+    /// [`Self::selected_path`]. Empty unless [`Self::with_multi_select`]
+    /// is on and at least one row has been toggled.
+    pub fn marked_paths(&self) -> Vec<PathBuf> {
+        self.paths
+            .marked
+            .iter()
+            .filter_map(|rel| self.resolve(rel))
+            .collect()
+    }
+
+    /// Every path a [`PathPickerAction::Confirmed`] carrying `confirmed`
+    /// stands for: [`Self::marked_paths`] when at least one row is marked,
+    /// otherwise just `confirmed` — so a picker without marks (or without
+    /// [`Self::with_multi_select`]) always resolves to exactly one path.
+    pub fn confirmed_paths(&self, confirmed: PathBuf) -> Vec<PathBuf> {
+        let marked = self.marked_paths();
+        if marked.is_empty() {
+            vec![confirmed]
+        } else {
+            marked
+        }
+    }
+
     /// What Enter means right now ([`PickerKind::confirm`]). With nothing
     /// to confirm it is [`Handled::Consumed`] for every kind: the picker is
     /// modal, so Enter never falls through to the view behind it.
@@ -682,7 +824,8 @@ impl<K: PickerKind> PathPicker<K> {
 
     /// Apply a browsing change this picker reported: a query edit
     /// refilters, a highlight move scrolls it into a `visible_rows`-tall
-    /// list, and a navigation re-walks the new root. A confirmation or a
+    /// list, a navigation re-walks the new root, and a mark toggle
+    /// replaces [`PathPickerState::marked`] wholesale. A confirmation or a
     /// dismissal changes nothing here.
     pub fn apply(&mut self, action: &PathPickerAction, visible_rows: usize) {
         match action {
@@ -692,6 +835,7 @@ impl<K: PickerKind> PathPicker<K> {
                 self.paths.sync_scroll(visible_rows);
             }
             PathPickerAction::Navigated { root } => self.navigate_to(root.clone()),
+            PathPickerAction::MarksChanged { marked } => self.paths.marked = marked.clone(),
             _ => {}
         }
     }
@@ -765,8 +909,22 @@ impl<K: PickerKind> PathPicker<K> {
                 } else {
                     file_icon.clone()
                 };
+                let name = entry.to_string_lossy();
+                let markable = self.multi_select
+                    && entry.as_os_str() != ".."
+                    && (self.kind.marks_directories() || !self.is_dir_entry(entry));
+                let text = if markable {
+                    let mark = if self.paths.is_marked(entry) {
+                        "[x] "
+                    } else {
+                        "[ ] "
+                    };
+                    StyledText::plain(format!("{mark}{name}"))
+                } else {
+                    StyledText::plain(name.into_owned())
+                };
                 PaletteItem {
-                    text: StyledText::plain(entry.to_string_lossy().to_string()),
+                    text,
                     detail: None,
                     icon: Some(icon),
                     match_positions: Vec::new(),
@@ -875,7 +1033,8 @@ impl<K: PickerKind> Interactive for PathPicker<K> {
         Interactive::sub_regions(&self.palette(layout.area.width, 0), layout)
     }
 
-    /// The vim shortcuts follow [`PickerKind::vim_keys`].
+    /// The vim shortcuts follow [`PickerKind::vim_keys`]; the `Tab`
+    /// mark-toggle follows [`Self::multi_select`].
     fn handle(
         &self,
         state: &mut PathPickerEditState,
@@ -892,6 +1051,8 @@ impl<K: PickerKind> Interactive for PathPicker<K> {
             layout,
             cx,
             self.kind.vim_keys(),
+            self.multi_select,
+            self.kind.marks_directories(),
             || self.confirm(),
         )
     }

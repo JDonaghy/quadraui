@@ -7485,6 +7485,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let diff = chrome_font_diff_pixel_count(
             200,
@@ -7831,6 +7833,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let (small, big) = chrome_font_diff_layout(
             &format!("{DEFAULT_UI_FONT_FAMILY} 6.0"),

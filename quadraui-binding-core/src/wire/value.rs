@@ -191,11 +191,20 @@ pub(super) const UNIVERSAL_NODE_SIBLING_KEYS: [&str; 6] =
 /// reads: `"draggable"` (this leaf can be picked up and dragged) and
 /// `"drop_target"` (this leaf accepts a drop). Both are optional and
 /// independent — a leaf may set either, both, or neither. Valid only on an
-/// id-addressable leaf node dict (folded into [`super::leaf`]'s own
-/// known-key list alongside `"id"`); a container dict carrying either is a
-/// hard [`DecodeError`], checked by [`super::layout`] unconditionally
+/// id-addressable leaf or `"sidebar_panel"` chrome dict (each folds them
+/// into its known-key list alongside `"id"`); any other container dict
+/// carrying either is a hard [`DecodeError`], checked by [`super::layout`] unconditionally
 /// rather than through the warn/strict [`DecodeDiagnostics`] policy.
 pub(super) const DRAG_ROLE_KEYS: [&str; 2] = ["draggable", "drop_target"];
+
+/// The leaf-only `"title_bar"` key, marking a leaf as
+/// [`crate::layout::LayoutNode::TitleBarContent`].
+pub(super) const TITLE_BAR_KEYS: [&str; 1] = ["title_bar"];
+
+/// Reads a leaf's `"title_bar"` key (`false` when absent).
+pub(super) fn title_bar_from_leaf_value(context: &str, value: &Value) -> Result<bool, DecodeError> {
+    Ok(opt_bool(value, "title_bar", context)?.unwrap_or(false))
+}
 
 /// One leaf's decoded drag-role flags — see [`DRAG_ROLE_KEYS`]. Recorded
 /// into [`DecodeDiagnostics::drag_roles`]'s id-keyed side table rather than
@@ -370,8 +379,8 @@ impl DecodeDiagnostics {
         self.warned.borrow().clone()
     }
 
-    /// Records leaf `id`'s decoded [`DragRole`] — called by
-    /// [`super::leaf::layout_leaf_from_value`] once per leaf dict that sets
+    /// Records node `id`'s decoded [`DragRole`] — called by
+    /// [`super::leaf::layout_leaf_from_value`] or a `"sidebar_panel"` decode, per dict setting
     /// at least one of [`DRAG_ROLE_KEYS`]. A later call for the same `id`
     /// overwrites the earlier entry, matching how a re-decoded frame's
     /// other diagnostics state (the warned-key set) is also carried

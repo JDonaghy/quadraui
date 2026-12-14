@@ -3030,6 +3030,10 @@ pub enum ServiceKind {
     JumpList,
     /// Guards [`PlatformServices::secret_store`].
     Keyring,
+    /// Guards [`PlatformServices::icon_for_path`].
+    IconForPath,
+    /// Guards [`PlatformServices::thumbnail_for_path`].
+    ThumbnailForPath,
 }
 
 /// Platform services the backend exposes to apps: clipboard, file
@@ -3059,6 +3063,26 @@ pub trait PlatformServices {
     /// nested draw-and-read loop and return the path it resolves, the
     /// same `Some(path)`/`None` contract as a native chooser.
     fn show_file_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf>;
+
+    /// Show a native file-open dialog that lets the user pick more than
+    /// one file (blocking). Returns `None` if the user cancelled,
+    /// otherwise every path they picked — one entry for a single
+    /// selection, matching [`Self::show_file_open_dialog`]'s `Some(path)`
+    /// for that case.
+    ///
+    /// Default: falls back to [`Self::show_file_open_dialog`] and wraps
+    /// its single path in a one-element `Vec`, so no backend is forced to
+    /// grow real multi-select support to keep compiling. TUI overrides
+    /// this with a genuine multi-select nested draw-and-read loop over
+    /// [`crate::compose::FilePicker`] (`Tab` marks/unmarks the
+    /// highlighted row — see [`crate::compose::PathPicker::confirmed_paths`];
+    /// with at least one row marked, Enter resolves to exactly the marks,
+    /// dropping an unmarked highlighted row); GTK, macOS and Win keep this
+    /// default until they grow a native multi-select chooser of their
+    /// own.
+    fn show_file_open_dialog_multi(&self, opts: FileDialogOptions) -> Option<Vec<PathBuf>> {
+        self.show_file_open_dialog(opts).map(|path| vec![path])
+    }
 
     /// Show a native file-save dialog.
     fn show_file_save_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf>;
@@ -3243,6 +3267,53 @@ pub trait PlatformServices {
     /// stays a real, reportable gap rather than a faked success.
     fn restore_from_trash(&self, path: &Path) -> ServiceResult<()> {
         let _ = path;
+        Err(BackendError::Unsupported)
+    }
+
+    /// Hand the real terminal to a child process (`argv[0]` with
+    /// `argv[1..]` as its arguments) and block until it exits — the
+    /// `$EDITOR`/`$PAGER`/subshell shape a file manager or REPL needs:
+    /// suspend whatever this session negotiated with the terminal, let
+    /// the child own stdin/stdout/stderr directly, then put the session's
+    /// own negotiation back and force a full repaint, since the child was
+    /// free to scribble over the whole screen.
+    ///
+    /// `argv` empty is a caller error, reported as
+    /// [`BackendError::PlatformFailure`] rather than silently no-opping.
+    /// A nonzero exit status from the child is not itself a failure —
+    /// `vim`'s `:cq`, a `$PAGER` closed with `q`, and plenty of ordinary
+    /// shell commands exit nonzero on paths this call has no opinion
+    /// about — only a failure to leave/restore the terminal or to spawn
+    /// the child at all reports [`BackendError::PlatformFailure`].
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. **TUI** is the one
+    /// override in this crate (`tui::services::TuiPlatformServices`):
+    /// leaving raw mode and the alternate screen is only meaningful where
+    /// those were negotiated in the first place. GTK, macOS and Win-GUI
+    /// keep the default — a GUI app has no controlling terminal session
+    /// of its own to hand over, the same "physically absent" gap
+    /// [`Self::beep`]'s doc below draws for a notification channel no
+    /// desktop surface has either.
+    fn run_in_terminal(&self, argv: &[String]) -> ServiceResult<()> {
+        let _ = argv;
+        Err(BackendError::Unsupported)
+    }
+
+    /// List every item currently in the platform trash/recycle bin —
+    /// enumeration, where [`Self::move_to_trash`]/[`Self::restore_from_trash`]
+    /// are the write side of the same facility (a Trash/Recycle Bin sidebar
+    /// place with a "Put Back" action needs this to know what to show).
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI, GTK, and
+    /// Win-GUI override it with the same real implementation
+    /// ([`crate::desktop::list_trash`]): the `trash` crate's `os_limited`
+    /// module backs this the same way it backs
+    /// [`Self::restore_from_trash`], so this has the identical Windows/
+    /// freedesktop.org-Unix support and the identical macOS gap — see that
+    /// method's doc for why.
+    fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
         Err(BackendError::Unsupported)
     }
 
@@ -3782,6 +3853,64 @@ pub trait PlatformServices {
         Err(BackendError::Unsupported)
     }
 
+    /// The OS's own icon for `path` by file type — the generic
+    /// document/folder/app glyph Finder, Explorer, or a GTK file manager
+    /// shows next to a file, not a preview of its content. `size` is the
+    /// requested square edge length in device-independent pixels; a
+    /// backend may hand back the nearest size its icon cache actually
+    /// has rather than this exact value — same "request a size, get
+    /// what the platform actually has" latitude
+    /// [`crate::primitives::image::Image`]'s own paint-time decode
+    /// already gives every [`ImageSource`]. The result is encoded image
+    /// bytes ([`ImageSource::Bytes`]), the same shape
+    /// [`TrayService::set_icon`] consumes, so a caller can hand this
+    /// straight to an `Image` primitive or a tray/dock icon with no
+    /// extra decode step of its own.
+    ///
+    /// Distinct from [`Self::thumbnail_for_path`]: this is a by-*type*
+    /// icon (every `.txt` file gets the same glyph), that method is a
+    /// by-*content* preview (two different photos get two different
+    /// thumbnails).
+    ///
+    /// Default: [`BackendError::Unsupported`] — no in-tree backend owns a
+    /// real per-platform icon lookup yet. A genuine implementation needs
+    /// a native facility this seam deliberately doesn't guess at: GTK's
+    /// `gio::File::query_info("standard::icon")` plus `gtk4::IconTheme`
+    /// lookup, macOS's `NSWorkspace::iconForFile(_:)`, and Windows'
+    /// `SHGetFileInfoW(SHGFI_ICON)` each return a different native
+    /// handle with a different lifetime/threading contract, so wiring
+    /// one is a separate, backend-specific follow-on — this method only
+    /// has to give it a contract to implement against. TUI has no icon
+    /// cache of its own, but the desktop session underneath the terminal
+    /// does (the same reasoning [`Self::reveal_in_file_manager`]'s doc
+    /// gives for shelling out to it); a TUI override that queries the
+    /// host desktop's icon theme is a legitimate future follow-on too,
+    /// not a backend this method rules out by its own shape.
+    fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        let _ = (path, size);
+        Err(BackendError::Unsupported)
+    }
+
+    /// A preview of `path`'s actual content, scaled to fit a `size`
+    /// square — the thumbnail a file manager shows for a specific photo
+    /// or video, not the generic by-type glyph [`Self::icon_for_path`]
+    /// returns. `size` and the returned [`ImageSource::Bytes`] shape
+    /// mirror that method's exactly.
+    ///
+    /// Default: [`BackendError::Unsupported`] — same placeholder
+    /// reasoning as [`Self::icon_for_path`]'s own doc. A real
+    /// implementation differs by platform and by content type (macOS's
+    /// QuickLook thumbnail generation, the freedesktop.org thumbnail
+    /// spec on Linux, `IThumbnailProvider` on Windows), so it is a
+    /// separate, backend-specific follow-on rather than something this
+    /// seam can honestly fake with a generic image decode — a `.docx` or
+    /// `.mov` thumbnail needs the platform's own content-aware generator,
+    /// not just a raster decoder.
+    fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        let _ = (path, size);
+        Err(BackendError::Unsupported)
+    }
+
     /// Platform identifier — matches the `BackendNative.backend` field.
     /// One of `"tui"`, `"gtk"`, `"win-gui"`, `"macos"`.
     fn platform_name(&self) -> &'static str;
@@ -4080,6 +4209,38 @@ mod system_theme_tests {
     }
 }
 
+/// One entry [`PlatformServices::list_trash`] reports — a path, the
+/// location it was trashed from, and when.
+///
+/// `Serialize` only (no `Deserialize`, no `schemars::JsonSchema`): unlike
+/// [`SystemTheme`], this never travels inside a [`crate::UiEvent`] — it
+/// exists so the Python/Node bindings can hand a query result straight to
+/// their own serializer (`pythonize`/`serde_json`) without a bespoke wire
+/// struct of their own, the same reason [`JumpListItem`] derives it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrashItem {
+    /// This item's platform-specific identifier inside the trash — on
+    /// Windows and freedesktop.org-Unix (the only two targets
+    /// [`PlatformServices::list_trash`] ever has a real value for; see
+    /// that method's doc for the matching [`PlatformServices::restore_from_trash`]
+    /// gap on macOS), the `trash` crate's `TrashItem::id`: a path to the
+    /// `.trashinfo` file on Linux, an opaque display name on Windows.
+    /// Lossily converted to UTF-8 — same posture as every other path this
+    /// crate's platform-services layer already hands a caller as `String`
+    /// rather than carrying an `OsString` across the binding boundary.
+    pub id: String,
+    /// The absolute path this item lived at before it was trashed —
+    /// `trash::TrashItem::original_path()`. Passing this straight back to
+    /// [`PlatformServices::restore_from_trash`] restores this exact item
+    /// (the most recently trashed one at that path, if more than one
+    /// matches).
+    pub original_path: PathBuf,
+    /// Seconds since the Unix epoch when this item was trashed —
+    /// `trash::TrashItem::time_deleted`, the same field a "Put Back" list
+    /// sorts by to show the most recently deleted item first.
+    pub time_deleted: i64,
+}
+
 /// Decoded RGBA8 pixel buffer for a clipboard image round-trip
 /// ([`Clipboard::read_image`] / [`Clipboard::write_image`]).
 ///
@@ -4204,6 +4365,20 @@ pub trait Clipboard {
     ///
     /// Default: `Err(BackendError::Unsupported)` — see [`Self::read_image`].
     fn read_file_list(&self) -> ServiceResult<Vec<PathBuf>> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Write a list of file paths to the clipboard — the write twin of
+    /// [`Self::read_file_list`], for a caller that wants to hand another
+    /// app (or itself, via a later [`Self::read_file_list`]) a
+    /// Finder/Explorer-style file-list copy rather than a plain-text path.
+    ///
+    /// Default: `Err(BackendError::Unsupported)` — see [`Self::read_image`].
+    /// Backend-neutral seam only: writing a real native file-list format
+    /// (`CF_HDROP` on Windows, `NSFilenamesPboardType`/`writeObjects` on
+    /// macOS, `text/uri-list` on Linux, whatever OSC 52 can carry on TUI)
+    /// is a per-backend follow-up; none of them override this yet.
+    fn write_file_list(&self, _paths: &[PathBuf]) -> ServiceResult<()> {
         Err(BackendError::Unsupported)
     }
 
@@ -5147,6 +5322,24 @@ mod service_default_tests {
         let items = [JumpListItem::new().with_title("Recent project")];
         assert_eq!(
             services.set_jump_list(&items),
+            Err(BackendError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn icon_for_path_defaults_to_unsupported() {
+        let services = NullPlatformServices::default();
+        assert_eq!(
+            services.icon_for_path(Path::new("/tmp/report.pdf"), 32),
+            Err(BackendError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn thumbnail_for_path_defaults_to_unsupported() {
+        let services = NullPlatformServices::default();
+        assert_eq!(
+            services.thumbnail_for_path(Path::new("/tmp/photo.jpg"), 128),
             Err(BackendError::Unsupported)
         );
     }

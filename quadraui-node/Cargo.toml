@@ -56,6 +56,13 @@ quadraui = { path = "../quadraui", features = ["tui", "tui-images"] }
 # render -> frame assembly) this binding is a thin napi-rs leaf over. See
 # `quadraui-binding-core/src/lib.rs`'s module doc.
 quadraui-binding-core = { path = "../quadraui-binding-core" }
+# `code_editor.rs`'s own dependency, not `quadraui-binding-core`'s: naming
+# `Effect::HostCommand` in `EditorWidget::update`'s return value needs this
+# crate directly, since `quadraui` itself re-exports `quadraui_editor` (see
+# `quadraui::app`'s own `pub use`) but not `quadraui-text`. Same path/version
+# `quadraui/Cargo.toml` depends on, so it's always the same crate, never a
+# second copy.
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # `napi4` is the lowest N-API version with `ThreadsafeFunction` support.
 # `QuiApp.waker` deliberately does not use one -- its `SharedWaker` payload
 # only ever needs to cross into a plain queue a later `step()` drains, not

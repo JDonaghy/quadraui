@@ -3256,6 +3256,18 @@ impl TreeView {
         }
         match &event.key {
             Key::Char(c) if no_accel && !c.is_control() => {
+                // Reported via `KeyPressed` too, alongside whatever the
+                // typeahead jump itself resolves to, so an app with its
+                // own shortcut on the same key (a filter box's `/`, a
+                // rename session's letters) still sees it even though
+                // the tree's own typeahead also acted on it.
+                cx.emit(
+                    TreeEvent::KeyPressed {
+                        key: c.to_string(),
+                        modifiers: event.modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
                 let from = state.nav.selected_row_index(&self.rows).unwrap_or(0);
                 let labels: Vec<String> = self
                     .rows
@@ -3937,8 +3949,12 @@ pub enum TreeEvent {
     RowToggleExpand { path: TreePath },
     /// Keyboard selection moved to a new row.
     SelectionChanged { path: TreePath },
-    /// A key was pressed while the tree had focus and the primitive did not
-    /// consume it. App may interpret it (e.g. `s` stages a file).
+    /// A key was pressed while the tree had focus. Reported whether or
+    /// not the primitive also claimed the key itself — an unmodified
+    /// printable char that fed the typeahead jump is reported here too,
+    /// alongside whatever event the jump itself resolves to — so an app
+    /// with its own shortcut on the same key (`s` stages a file, `/`
+    /// opens a filter box) always sees it.
     KeyPressed { key: String, modifiers: Modifiers },
     /// The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd
     /// click toggled a row, Shift click/extend selected a range, or a

@@ -9,7 +9,8 @@
 //! Render column headers (with sort indicators when `sort_column` is
 //! set), then `rows[scroll_offset..]` until the viewport fills. Each
 //! cell is a `StyledText` positioned within its column bounds.
-//! Click on header → `DataTableEvent::HeaderClicked { col }`.
+//! Click on header → `DataTableEvent::HeaderClicked { col }`; right-click
+//! on header → `DataTableEvent::HeaderContextMenuRequested { col, position }`.
 //! A single click on a row → `DataTableEvent::RowSelected { idx }` (select);
 //! a double-click → the distinct `DataTableEvent::RowDoubleClicked { idx }`
 //! (open), so an app can tell "select" from "open" apart — see
@@ -278,6 +279,8 @@ impl DataTableGlyphs {
 ///     bordered: false,
 ///     striped: false,
 ///     glyphs: None,
+///     row_height: None,
+///     cell_padding_x: None,
 /// };
 ///
 /// let layout = table.layout(80.0, 10.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(20.0));
@@ -395,6 +398,35 @@ pub struct DataTable {
     /// [`DataTableGlyphs`]. `None` keeps each backend's default arrows.
     #[serde(default)]
     pub glyphs: Option<DataTableGlyphs>,
+    /// Row (and header) pitch override, in surface-native units — pixels
+    /// on GTK/macOS/Win, matching the same `row_height` [`DataTable::layout`]
+    /// already takes as a parameter. `None` (the default) uses the
+    /// backend's own chrome line height, unchanged from before this field
+    /// existed; `Some` lets one table paint denser or more generously than
+    /// the app's ambient font without touching [`crate::style::Style`],
+    /// which only floors every widget's row pitch app-wide and never
+    /// shrinks it (see [`crate::primitive::LayoutCtx::resolve_row_height`]).
+    /// The header height scales with it (`row_height * 1.2`, same ratio as
+    /// the unscaled default).
+    ///
+    /// **No effect on TUI.** A terminal cell is the smallest unit a
+    /// rasteriser can address — [`crate::primitives::data_table::paint_cells`]
+    /// paints exactly one cell per row regardless of this field, the same
+    /// "cell-grid has nothing to refine" story every [`crate::style::Style`]
+    /// chrome-height token already documents.
+    #[serde(default)]
+    pub row_height: Option<f32>,
+    /// Horizontal padding inside every header, body and footer cell, in
+    /// surface-native units — pixels on GTK/macOS/Win, terminal cells on
+    /// TUI (rounded to the nearest whole cell). Applied on both sides of a
+    /// cell's content: the text budget shrinks by `2.0 * cell_padding_x`
+    /// and a left-aligned (header: also centred/right) run starts
+    /// `cell_padding_x` in from the column edge, so an over-full cell
+    /// still ellipsis-truncates inside the padded box rather than under
+    /// it. `None`/`0.0` (the default) keeps text flush with the column
+    /// edge, the behavior before this field existed.
+    #[serde(default)]
+    pub cell_padding_x: Option<f32>,
 }
 
 /// Events a `DataTable` emits back to the app.
@@ -419,9 +451,17 @@ pub enum DataTableEvent {
     /// User scrolled the table.
     Scroll { delta: i32, modifiers: Modifiers },
     /// User dragged a column divider to resize. `col` is the column to
-    /// the left of the divider. `width` is the new width in surface
-    /// units. App should update `column_overrides[col]`.
-    ColumnResized { col: usize, width: f32 },
+    /// the left of the dragged divider; `overrides` is the complete
+    /// `column_overrides`-shaped result of
+    /// [`DataTableLayout::drag_divider`] for this drag — `col` and the
+    /// table's rightmost column have traded space (reciprocal resize),
+    /// and every other column is pinned to its currently-resolved width
+    /// so it doesn't reshuffle. App should replace `column_overrides`
+    /// with `overrides` wholesale, not just `overrides[col]`.
+    ColumnResized {
+        col: usize,
+        overrides: Vec<Option<f32>>,
+    },
     /// The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd
     /// click toggled a row, Shift click/extend selected a range, or a
     /// keyboard extension grew the set. `indices` is the complete,
@@ -441,6 +481,15 @@ pub enum DataTableEvent {
         idx: usize,
         position: crate::event::Point,
     },
+    /// The user right-clicked the header strip itself rather than a row —
+    /// `col` is the header cell under the pointer, `position` is where, in
+    /// the same coordinates the table was laid out in. Distinct from
+    /// [`Self::ContextMenuRequested`] (a row's context menu) and
+    /// [`Self::HeaderClicked`] (a left click, which asks for a sort).
+    HeaderContextMenuRequested {
+        col: usize,
+        position: crate::event::Point,
+    },
     /// Row `idx` was pressed with a button other than the primary and
     /// secondary ones — middle (open in a new tab), `X1`/`X2` (back /
     /// forward) or a backend-specific button. A left press selects
@@ -451,6 +500,14 @@ pub enum DataTableEvent {
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
+    /// A key was pressed while the table had focus. Reported whether or
+    /// not the table also claimed the key itself — an unmodified
+    /// printable char that fed the typeahead jump is reported here too,
+    /// alongside whatever event the jump itself resolves to — so an app
+    /// with its own shortcut on the same key (a filter box's `/`, a
+    /// rename session's letters) always sees it. Mirrors
+    /// [`crate::TreeEvent::KeyPressed`].
+    KeyPressed { key: String, modifiers: Modifiers },
 }
 
 impl DataTableEvent {
@@ -870,6 +927,19 @@ impl DataTable {
         self.selected_idx == Some(idx) || self.selected_indices.contains(&idx)
     }
 
+    /// [`Self::cell_padding_x`], clamped to `0.0` — the inset every
+    /// column's content shrinks by on both sides, on every backend.
+    pub(crate) fn padding_x(&self) -> f32 {
+        self.cell_padding_x.unwrap_or(0.0).max(0.0)
+    }
+
+    /// [`Self::padding_x`] rounded to the nearest whole terminal cell —
+    /// the unit [`crate::primitives::data_table::paint_cells`] insets by.
+    #[cfg(feature = "tui")]
+    pub(crate) fn padding_cells(&self) -> u16 {
+        self.padding_x().round() as u16
+    }
+
     /// Compute layout from viewport dimensions and a column measurer.
     ///
     /// `row_height` is the backend's row height (1.0 for TUI, line_height
@@ -924,6 +994,7 @@ impl DataTable {
             row_height,
             &measure,
             &self.column_overrides,
+            self.padding_x(),
         );
         let content_width = resolved.last().map(|c| c.x + c.width).unwrap_or(0.0);
         let h_scrolling = content_width > visible_col_area + 0.5;
@@ -1071,12 +1142,20 @@ pub type DataTablePaintState = crate::primitives::row_stack::RowPaintState;
 /// threshold [`DataTable::layout`] already uses to pick `h_sb_h`'s unit.
 /// Used only to resolve [`ColumnWidth::FixedCells`]/[`ColumnWidth::FixedPx`]
 /// into the *other* backend family's native unit.
+///
+/// `padding_x` is [`DataTable::padding_x`] — added to a [`ColumnWidth::Content`]
+/// column's clamped measurement (`2.0 * padding_x`, both sides) so a table
+/// that starts setting [`DataTable::cell_padding_x`] doesn't regress an
+/// auto-sized column straight into ellipsis; every other strategy is a
+/// caller-declared width padding simply insets into at paint time, with no
+/// compensation here.
 fn resolve_columns<F>(
     columns: &[Column],
     viewport_width: f32,
     row_height: f32,
     measure: &F,
     overrides: &[Option<f32>],
+    padding_x: f32,
 ) -> Vec<ResolvedColumn>
 where
     F: Fn(&Column) -> ColumnMeasure,
@@ -1166,7 +1245,10 @@ where
             }
             ColumnWidth::Content { min, max } => {
                 let m = measure(col);
-                let w = m.content_width.clamp(min, max).min(remaining).max(0.0);
+                let w = (m.content_width + 2.0 * padding_x)
+                    .clamp(min, max)
+                    .min(remaining)
+                    .max(0.0);
                 widths.push(w);
                 remaining -= w;
             }
@@ -1323,6 +1405,18 @@ pub(crate) mod native_surface_paint {
             Rect::new(x, y, rc.width, height)
         }
 
+        /// [`Self::column_rect`] inset on both sides by
+        /// [`DataTable::padding_x`] — the box a cell's text positions,
+        /// measures and clips within. Background fills and separators use
+        /// the unpadded [`Self::column_rect`] directly; only text ever
+        /// reads this.
+        fn content_rect(&self, rc: &ResolvedColumn, y: f32, height: f32) -> Rect {
+            let cell = self.column_rect(rc, y, height);
+            let pad = self.table.padding_x();
+            let width = (cell.width - 2.0 * pad).max(0.0);
+            Rect::new(cell.x + pad, cell.y, width, cell.height)
+        }
+
         /// A half-pixel-inset 1-unit divider rule on the right edge of
         /// every column but the last, filling `y..y + h`. `skip_empty`
         /// drops the rule for a zero-width column: body rows do, the
@@ -1385,7 +1479,7 @@ pub(crate) mod native_surface_paint {
                 }
                 _ => col.title.clone(),
             };
-            let cell = ctx.column_rect(rc, rect.y, header_height);
+            let cell = ctx.content_rect(rc, rect.y, header_height);
 
             surface.surface_push_clip(cell);
             let (raw_tw, _) = surface.surface_measure_text_styled(&title, true);
@@ -1563,7 +1657,7 @@ pub(crate) mod native_surface_paint {
                 surface,
                 theme,
                 row.cells.get(col_idx),
-                cell_rect,
+                ctx.content_rect(rc, row_y, line_height),
                 align,
                 is_muted,
             );
@@ -1600,7 +1694,7 @@ pub(crate) mod native_surface_paint {
             if rc.width <= 0.0 {
                 continue;
             }
-            let cell = ctx.column_rect(rc, footer_y, line_height);
+            let cell = ctx.content_rect(rc, footer_y, line_height);
             surface.surface_push_clip(cell);
 
             let full_text: String = styled.spans.iter().map(|s| s.text.as_str()).collect();
@@ -1656,6 +1750,7 @@ pub(crate) mod native_surface_paint {
         glyphs: Option<&DataTableGlyphs>,
         nerd_fonts_enabled: bool,
     ) -> DataTableLayout {
+        let line_height = table.effective_row_height(line_height);
         let layout = {
             let measure = SurfaceTextMeasure(&*surface);
             pixel_data_table_layout(table, rect.width, rect.height, line_height, &measure)
@@ -1691,6 +1786,7 @@ pub(crate) mod native_surface_paint {
         nerd_fonts_enabled: bool,
         layout: DataTableLayout,
     ) -> DataTableLayout {
+        let line_height = table.effective_row_height(line_height);
         paint_with_layout(
             table,
             surface,
@@ -1988,6 +2084,8 @@ pub(crate) mod native_surface_paint {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             }
         }
 
@@ -2015,6 +2113,97 @@ pub(crate) mod native_surface_paint {
             // Body cell text via plain (non-bold) runs.
             assert!(surface.text_runs.iter().any(|r| r.1 == "alpha"));
             assert!(surface.text_runs.iter().any(|r| r.1 == "beta"));
+        }
+
+        /// `cell_padding_x` shifts both the header title's and a body
+        /// cell's text-run rect right by exactly the padding amount, on
+        /// the pixel paint path — the same cells `TablePaintCtx::content_rect`
+        /// insets for every band.
+        #[test]
+        fn cell_padding_x_shifts_header_and_body_runs_right() {
+            let theme = Theme::default();
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+
+            let unpadded = two_col_table();
+            let mut surface = RecordingSurface::default();
+            paint_with_state(
+                &unpadded,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
+            let header_x = surface
+                .styled_runs
+                .iter()
+                .find(|r| r.1 == "Name")
+                .expect("unpadded header run")
+                .0
+                .x;
+            let body_x = surface
+                .text_runs
+                .iter()
+                .find(|r| r.1 == "alpha")
+                .expect("unpadded body run")
+                .0
+                .x;
+
+            let mut padded = two_col_table();
+            padded.cell_padding_x = Some(5.0);
+            let mut surface = RecordingSurface::default();
+            paint_with_state(
+                &padded,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
+            let padded_header_x = surface
+                .styled_runs
+                .iter()
+                .find(|r| r.1 == "Name")
+                .expect("padded header run")
+                .0
+                .x;
+            let padded_body_x = surface
+                .text_runs
+                .iter()
+                .find(|r| r.1 == "alpha")
+                .expect("padded body run")
+                .0
+                .x;
+            assert!((padded_header_x - (header_x + 5.0)).abs() < 0.01);
+            assert!((padded_body_x - (body_x + 5.0)).abs() < 0.01);
+        }
+
+        /// `row_height` overrides the row/header pitch
+        /// [`paint_with_state`] resolves and returns, matching
+        /// [`DataTable::layout`]'s own `row_height * 1.2` header ratio.
+        #[test]
+        fn row_height_override_resizes_the_resolved_layout() {
+            let theme = Theme::default();
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let mut table = two_col_table();
+            table.row_height = Some(40.0);
+            let mut surface = RecordingSurface::default();
+            let layout = paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
+            assert_eq!(layout.row_height, 40.0);
+            assert!((layout.header_height - 48.0).abs() < 0.01);
         }
 
         /// Cross-backend parity: the sorted column's title
@@ -2665,6 +2854,24 @@ impl DataTable {
     all(feature = "macos", target_os = "macos")
 ))]
 impl DataTable {
+    /// [`Self::row_height`] resolved against the backend's own row height:
+    /// the override when set and positive, else `backend` unchanged. Every
+    /// layout/paint/measure entry point calls this once on the raw
+    /// `ctx.line_height` it would otherwise use directly, so an override
+    /// reaches geometry, scrolling and hit-testing identically everywhere.
+    ///
+    /// `backend <= 1.0` is passed through unchanged regardless of
+    /// `self.row_height` — TUI's cell-grid convention ([`Self::row_height`]
+    /// has no effect there, same reasoning as
+    /// [`crate::primitive::LayoutCtx::resolve_row_height`]'s identical
+    /// guard), so a call site never has to branch on backend first.
+    fn effective_row_height(&self, backend: f32) -> f32 {
+        if backend <= 1.0 {
+            return backend;
+        }
+        self.row_height.filter(|h| *h > 0.0).unwrap_or(backend)
+    }
+
     /// The unwindowed layout at an explicit sub-row `scroll_px`.
     fn layout_at(
         &self,
@@ -2675,9 +2882,9 @@ impl DataTable {
         // `ctx.units()` separates TUI's whole-cell `line_height`
         // convention from a real pixel font metric, even when both
         // features are compiled into the same binary.
-        let scroll_offset = self.effective_scroll_offset(ctx.line_height, scroll_px);
         #[cfg(feature = "tui")]
         if ctx.units() == crate::primitive::Units::Cells {
+            let scroll_offset = self.effective_scroll_offset(ctx.line_height, scroll_px);
             let area = crate::tui::backend::q_rect_to_ratatui(rect);
             let layout = paint_cells::cell_data_table_layout(area, self);
             return DataTablePrimitiveLayout {
@@ -2692,6 +2899,12 @@ impl DataTable {
                 vscrollbar_layout: None,
             };
         }
+        // `self.row_height`, when set, wins over the backend's own chrome
+        // line height from here on — layout, scroll resolution and the
+        // returned `line_height` (which `Primitive::paint` hands straight
+        // back to the painter) all derive from the same resolved value.
+        let line_height = self.effective_row_height(ctx.line_height);
+        let scroll_offset = self.effective_scroll_offset(line_height, scroll_px);
         // Content columns measure their titles through the backend's own
         // text measurer in the bold chrome font the header paints them
         // in, so a title that sized its column paints in full and the
@@ -2708,14 +2921,14 @@ impl DataTable {
             self,
             rect.width,
             rect.height,
-            ctx.line_height,
+            line_height,
             &measure,
             &header_measure,
         );
-        layout.scroll_sub_px = self.scroll_sub_row_px(ctx.line_height, scroll_px);
+        layout.scroll_sub_px = self.scroll_sub_row_px(line_height, scroll_px);
         DataTablePrimitiveLayout {
             area: rect,
-            line_height: ctx.line_height,
+            line_height,
             nerd_fonts_enabled: ctx.nerd_fonts_enabled,
             scroll_offset,
             total_rows: self.rows.len(),
@@ -2739,7 +2952,11 @@ impl DataTable {
     ) -> DataTablePrimitiveLayout {
         use crate::behaviour::row_window;
         let cells = ctx.units() == crate::primitive::Units::Cells;
-        let row_h = if cells { 1.0 } else { ctx.line_height };
+        let row_h = if cells {
+            1.0
+        } else {
+            self.effective_row_height(ctx.line_height)
+        };
         let (scroll, rem) = row_window::split_scroll_px(self.scroll_offset, scroll_px, row_h);
         let rem = if cells { None } else { rem };
         let loaded = self.rows.len();
@@ -2854,10 +3071,8 @@ impl crate::primitive::Primitive for DataTable {
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
         let _ = avail;
-        crate::NaturalSize::new(
-            None,
-            Some(self.row_count() as f32 * ctx.line_height.max(1.0)),
-        )
+        let row_height = self.effective_row_height(ctx.line_height).max(1.0);
+        crate::NaturalSize::new(None, Some(self.row_count() as f32 * row_height))
     }
 
     /// The table resolves through its own state first
@@ -2984,6 +3199,11 @@ pub struct ColumnResizeDrag {
     pub col: usize,
     /// The table-local layout at the press.
     pub base: DataTableLayout,
+    /// The table's `column_overrides` in effect at the press — the
+    /// baseline [`DataTableLayout::drag_divider`] layers every move's
+    /// result on top of, so a column an earlier drag already pinned
+    /// stays pinned rather than snapping back to its declared strategy.
+    pub overrides: Vec<Option<f32>>,
 }
 
 /// [`crate::interactive::Interactive::State`] for [`DataTable`]: gesture
@@ -3174,6 +3394,7 @@ impl DataTable {
     ) -> crate::Handled<DataTableEvent> {
         use crate::behaviour::nav::{FlatNav, NavKey};
         use crate::event::{Key, NamedKey};
+        use crate::interactive::WidgetAction;
         use crate::Handled;
 
         let mods = event.modifiers;
@@ -3227,8 +3448,19 @@ impl DataTable {
                 _ => Handled::Ignored,
             },
             // Typeahead matches the loaded rows only, which a windowed
-            // table's absolute cursor does not index.
+            // table's absolute cursor does not index. Reported via
+            // `KeyPressed` too, alongside whatever the jump itself
+            // resolves to, so an app with its own shortcut on the same
+            // key (a filter box's `/`, a rename session's letters) still
+            // sees it.
             Key::Char(c) if no_accel && !c.is_control() && self.items_window.is_none() => {
+                cx.emit(
+                    DataTableEvent::KeyPressed {
+                        key: c.to_string(),
+                        modifiers: event.modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
                 let labels: Vec<String> = self
                     .rows
                     .iter()
@@ -3248,7 +3480,16 @@ impl DataTable {
                     None => Handled::Consumed,
                 }
             }
-            _ => Handled::Ignored,
+            key => {
+                cx.emit(
+                    DataTableEvent::KeyPressed {
+                        key: crate::primitives::list::key_to_event_string(key),
+                        modifiers: event.modifiers,
+                    }
+                    .into_ui_event(cx.id),
+                );
+                Handled::Ignored
+            }
         }
     }
 
@@ -3424,6 +3665,7 @@ impl crate::interactive::Interactive for DataTable {
                         state.resize = Some(ColumnResizeDrag {
                             col,
                             base: layout.layout.clone(),
+                            overrides: self.column_overrides.clone(),
                         });
                         cx.capture_pointer();
                         Handled::Consumed
@@ -3456,6 +3698,12 @@ impl crate::interactive::Interactive for DataTable {
                 DataTableHit::Row { idx } => {
                     self.handle_row_press(state, idx, *button, *mods, abs(local))
                 }
+                DataTableHit::Header { col } if *button == MouseButton::Right => {
+                    Handled::Event(DataTableEvent::HeaderContextMenuRequested {
+                        col,
+                        position: abs(local),
+                    })
+                }
                 _ => Handled::Ignored,
             },
             RoutedEvent::Pointer {
@@ -3464,11 +3712,15 @@ impl crate::interactive::Interactive for DataTable {
                 ..
             } if state.resize.is_some() || state.thumb.is_some() => {
                 if let Some(drag) = &state.resize {
-                    let col_x = drag.base.columns[drag.col].x;
-                    let width = (drag.base.content_x(local.x) - col_x).max(MIN_RESIZE_WIDTH);
+                    let overrides = drag.base.drag_divider(
+                        &drag.overrides,
+                        drag.col,
+                        local.x,
+                        MIN_RESIZE_WIDTH,
+                    );
                     return Handled::Event(DataTableEvent::ColumnResized {
                         col: drag.col,
-                        width,
+                        overrides,
                     });
                 }
                 match state.thumb.as_ref().and_then(|t| t.offset_at(local.y)) {
@@ -3585,6 +3837,46 @@ mod tests {
         assert!(!Interactive::settle(&table, &mut state, &layout));
     }
 
+    /// `row_height` overrides the pixel-backend row/header pitch — the
+    /// header height scales with it (`* 1.2`, the same ratio the
+    /// unscaled default uses) — and has no effect at all on a cell-grid
+    /// (TUI) `LayoutCtx`, where every row is architecturally one cell.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn row_height_overrides_pixel_pitch_and_is_a_tui_no_op() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        let mut table = make_table(1, 5);
+        let rect = Rect::new(0.0, 0.0, 30.0, 100.0);
+
+        let pixel_ctx = LayoutCtx::new(16.0, 8.0, false);
+        let default_layout = Primitive::layout(&table, &pixel_ctx, rect);
+        table.row_height = Some(40.0);
+        let overridden_layout = Primitive::layout(&table, &pixel_ctx, rect);
+        assert_eq!(overridden_layout.layout.row_height, 40.0);
+        assert!((overridden_layout.layout.header_height - 48.0).abs() < 0.01);
+        assert_ne!(
+            overridden_layout.layout.row_height,
+            default_layout.layout.row_height
+        );
+
+        #[cfg(feature = "tui")]
+        {
+            let cell_ctx = LayoutCtx::new(1.0, 1.0, false);
+            let cell_default = Primitive::layout(&table, &cell_ctx, rect);
+            table.row_height = None;
+            let cell_no_override = Primitive::layout(&table, &cell_ctx, rect);
+            assert_eq!(
+                cell_default.layout.row_height, cell_no_override.layout.row_height,
+                "row_height must not affect a cell-grid LayoutCtx"
+            );
+        }
+    }
+
     fn make_table(ncols: usize, nrows: usize) -> DataTable {
         let columns: Vec<Column> = (0..ncols)
             .map(|i| Column {
@@ -3621,6 +3913,8 @@ mod tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 
@@ -3763,6 +4057,38 @@ mod tests {
         // Measure returns 20.0, which is above max → clamped to 15.0
         let layout = table.layout(80.0, 20.0, 1.0, 1.0, 0.0, |_| ColumnMeasure::new(20.0));
         assert!((layout.columns[0].width - 15.0).abs() < 0.01);
+    }
+
+    /// `cell_padding_x` grows a `Content` column's resolved width by
+    /// `2.0 * padding` so a table that starts padding its cells doesn't
+    /// regress an auto-sized column into ellipsis for text that used to
+    /// fit it exactly.
+    #[test]
+    fn cell_padding_x_grows_a_content_columns_resolved_width() {
+        let mut table = make_table(2, 0);
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        let unpadded = table.layout(80.0, 20.0, 1.0, 1.0, 0.0, |_| ColumnMeasure::new(10.0));
+        table.cell_padding_x = Some(3.0);
+        let padded = table.layout(80.0, 20.0, 1.0, 1.0, 0.0, |_| ColumnMeasure::new(10.0));
+        assert!(
+            (padded.columns[0].width - (unpadded.columns[0].width + 6.0)).abs() < 0.01,
+            "padded={:?} unpadded={:?}",
+            padded.columns[0],
+            unpadded.columns[0]
+        );
+    }
+
+    /// A negative `cell_padding_x` is clamped to `0.0`, matching
+    /// `min_total_width`/every other geometry field's "garbage in, inert
+    /// out" convention rather than growing a column or inverting text.
+    #[test]
+    fn cell_padding_x_negative_is_clamped_to_zero() {
+        let mut table = make_table(1, 0);
+        table.cell_padding_x = Some(-5.0);
+        assert_eq!(table.padding_x(), 0.0);
     }
 
     #[test]
@@ -5044,6 +5370,8 @@ mod primitive_parity_tests {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         }
     }
 

@@ -15,12 +15,17 @@ use crate::demos::caret_shape::CaretShapeDemo;
 use crate::demos::cell_grid::CellGridDemo;
 use crate::demos::chart::ChartDemo;
 use crate::demos::chat::ChatDemo;
+use crate::demos::checkbox::CheckboxDemo;
 use crate::demos::clipboard::ClipboardDemo;
+use crate::demos::combo_box::ComboBoxDemo;
+use crate::demos::command_center::CommandCenterDemo;
 use crate::demos::command_line::CommandLineDemo;
+use crate::demos::completions::CompletionsDemo;
 use crate::demos::context_menu::ContextMenuDemo;
 use crate::demos::data_table::DataTableDemo;
 use crate::demos::dialog::DialogDemo;
 use crate::demos::diff_view::DiffViewDemo;
+use crate::demos::drop_zone::DropZoneDemo;
 use crate::demos::editor::EditorDemo;
 use crate::demos::file_dialog::FileDialogDemo;
 use crate::demos::file_picker::FilePickerDemo;
@@ -37,8 +42,11 @@ use crate::demos::menu_bar::MenuBarDemo;
 use crate::demos::message_dialog::MessageDialogDemo;
 use crate::demos::message_list::MessageListDemo;
 use crate::demos::minimap::MinimapDemo;
+use crate::demos::number_input::NumberInputDemo;
 use crate::demos::palette::PaletteDemo;
 use crate::demos::pipeline::PipelineDemo;
+use crate::demos::radio_group::RadioGroupDemo;
+use crate::demos::scroll_view::ScrollViewDemo;
 use crate::demos::search_panel::SearchPanelDemo;
 use crate::demos::sidebar::SidebarDemo;
 use crate::demos::split::SplitDemo;
@@ -77,6 +85,7 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(ContextMenuDemo::new()),
         Box::new(ClipboardDemo::new()),
         Box::new(FileDialogDemo::new()),
+        Box::new(CompletionsDemo::new()),
         // Layout & chrome.
         Box::new(ActivityBarDemo::new()),
         Box::new(MenuBarDemo::new()),
@@ -90,6 +99,9 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(FloatDemo::new()),
         Box::new(WindowControlDemo::new()),
         Box::new(WorkspaceDemo::new()),
+        Box::new(CommandCenterDemo::new()),
+        Box::new(ScrollViewDemo::new()),
+        Box::new(DropZoneDemo::new()),
         // Input & forms.
         Box::new(TextInputDemo::new()),
         Box::new(TextFieldDemo::new()),
@@ -101,6 +113,10 @@ pub fn registry() -> Vec<Box<dyn Demo>> {
         Box::new(FocusDemo::new()),
         Box::new(PaletteDemo::new()),
         Box::new(FilePickerDemo::new()),
+        Box::new(CheckboxDemo::new()),
+        Box::new(ComboBoxDemo::new()),
+        Box::new(RadioGroupDemo::new()),
+        Box::new(NumberInputDemo::new()),
         // Text & content.
         Box::new(MarkdownDemo::new()),
         Box::new(TextDisplayDemo::new()),

@@ -23,18 +23,55 @@
 //! [`bracket_match::find_match`]), cheap enough to recompute every frame,
 //! so there is nothing to anchor or shift.
 //!
-//! [`render`] turns a `Decorations` (plus the two pure-function layers)
-//! into the fields `quadraui`'s `Editor`/`EditorLine` widget primitive
-//! already has for exactly this purpose, in a documented z-order.
+//! A host painting through `quadraui`'s `Editor`/`EditorLine` widget
+//! primitive turns a `Decorations` (plus the two pure-function layers)
+//! into that primitive's fields itself, in whatever z-order it wants —
+//! this crate has no such adapter of its own since it carries no
+//! dependency on `quadraui` to build an `EditorLine` with.
 
 pub mod bracket_match;
 pub mod indent_guides;
-pub mod render;
 
 use crate::document::marks::shift_pos_for_edit;
-use quadraui::{DiagnosticSeverity, EditorStyle, GitLineStatus};
 use quadraui_text::{Edit, Range};
 use std::collections::HashMap;
+
+/// LSP diagnostic severity, this crate's own copy of the same 1–4 LSP
+/// wire scale as `quadraui::DiagnosticSeverity` — kept local rather than
+/// shared so this crate carries no dependency on a widget library for an
+/// enum this small. `Ord` makes "the worst severity on a line" a plain
+/// `min` over its diagnostics, matching LSP's convention that a lower
+/// number is worse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticSeverity {
+    Error = 1,
+    Warning = 2,
+    Information = 3,
+    Hint = 4,
+}
+
+/// Per-line git diff status, this crate's own copy of the same shape as
+/// `quadraui::GitLineStatus`, for the same reason as [`DiagnosticSeverity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitLineStatus {
+    Added,
+    Modified,
+    /// Lines were deleted at this position.
+    Deleted,
+}
+
+/// Per-span style for a [`SemanticToken`], this crate's own copy of the
+/// same fields as `quadraui::EditorStyle`, for the same reason as
+/// [`DiagnosticSeverity`]. Colours are plain `(r, g, b, a)` tuples rather
+/// than a dedicated colour type — this crate has no other use for one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecorationStyle {
+    pub fg: (u8, u8, u8, u8),
+    pub bg: Option<(u8, u8, u8, u8)>,
+    pub bold: bool,
+    pub italic: bool,
+    pub font_scale: f32,
+}
 
 /// Opaque id for one entry in a [`RangeLayer`], unique within the layer
 /// that minted it.
@@ -153,8 +190,8 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-/// One gutter sign, the payload of [`Decorations::gutter_signs`]. Reuses
-/// `quadraui`'s own [`GitLineStatus`] rather than minting a parallel enum
+/// One gutter sign, the payload of [`Decorations::gutter_signs`]. Uses
+/// this crate's own [`GitLineStatus`] rather than minting a parallel enum
 /// — a gutter sign *is* a git line status today; a future non-git sign
 /// kind grows this type, not a sibling one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,12 +200,13 @@ pub struct GutterSign {
 }
 
 /// One semantic-highlight span, the payload of [`Decorations::semantic_tokens`].
-/// Carries the full [`EditorStyle`] (fg/bg/bold/italic) an LSP semantic
-/// token or any other higher-fidelity highlighter wants to paint, merged
-/// over the buffer's tree-sitter spans by [`render::merge_spans`].
+/// Carries the full [`DecorationStyle`] (fg/bg/bold/italic) an LSP semantic
+/// token or any other higher-fidelity highlighter wants to paint — a host
+/// merges it over the buffer's tree-sitter spans at its own paint
+/// boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SemanticToken {
-    pub style: EditorStyle,
+    pub style: DecorationStyle,
 }
 
 /// Every decoration layer a host may push onto one [`crate::Document`].

@@ -94,10 +94,10 @@ pub fn row_colors(kind: DiffRowKind, theme: &Theme) -> (Color, Color, Color, Col
             theme.background,
         ),
         DiffRowKind::Changed => (
-            theme.git_deleted,
-            theme.diff_removed_bg,
-            theme.git_added,
-            theme.diff_added_bg,
+            theme.git_modified,
+            theme.diff_changed_bg,
+            theme.git_modified,
+            theme.diff_changed_bg,
         ),
         DiffRowKind::Removed => (
             theme.git_deleted,
@@ -111,6 +111,30 @@ pub fn row_colors(kind: DiffRowKind, theme: &Theme) -> (Color, Color, Color, Col
             theme.git_added,
             theme.diff_added_bg,
         ),
+    }
+}
+
+/// The `row kind → (left_marker, right_marker)` glyph table for
+/// **side-by-side** mode's status gutter.
+///
+/// Side-by-side mode shows both texts in a neutral colour (status no
+/// longer tints the body text — only the pane background does), so the
+/// row's status is carried instead by a narrow marker glyph in front of
+/// each pane's text. Colour the left marker with `row_colors`'s
+/// `left_fg` and the right marker with its `right_fg`: those already
+/// resolve to `git_deleted`/`git_added`/`muted_fg` per side, which is
+/// exactly the right marker colour, just no longer the text colour.
+///
+/// A space means "no marker" (the side has nothing noteworthy to flag):
+/// both sides on `Same`, and the side that has no counterpart line
+/// (`Removed`'s right side, `Added`'s left side — already blank, so a
+/// marker there would be floating without content next to it).
+pub fn side_by_side_markers(kind: DiffRowKind) -> (char, char) {
+    match kind {
+        DiffRowKind::Same => (' ', ' '),
+        DiffRowKind::Changed => ('~', '~'),
+        DiffRowKind::Removed => ('-', ' '),
+        DiffRowKind::Added => (' ', '+'),
     }
 }
 
@@ -837,8 +861,8 @@ impl crate::interactive::Interactive for DiffView {
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        row_colors, unified_hunk_header, unified_row_style, unified_row_text, DiffLineContent,
-        DiffMode, DiffView, DiffViewGeometry, DiffViewLayout,
+        row_colors, side_by_side_markers, unified_hunk_header, unified_row_style, unified_row_text,
+        DiffLineContent, DiffMode, DiffView, DiffViewGeometry, DiffViewLayout,
     };
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
@@ -851,6 +875,13 @@ pub(crate) mod native_surface_paint {
     /// Text inset used in unified mode — mirrors every deleted
     /// per-backend `UNIFIED_PAD`/`UNIFIED_PAD_DIP` constant (all `2.0`).
     const UNIFIED_PAD: f32 = 2.0;
+    /// Width of the side-by-side status-marker column, drawn before a
+    /// pane's text. Wide enough for one glyph plus breathing room.
+    const MARKER_WIDTH: f32 = 10.0;
+    /// Placeholder drawn in place of text on the side with no
+    /// counterpart line (a `Removed` row's right side, an `Added` row's
+    /// left side).
+    const NO_COUNTERPART: &str = "—";
 
     /// Paint a [`DiffView`] into `rect` on `surface`, returning
     /// [`DiffViewLayout`] for scroll clamping.
@@ -904,6 +935,19 @@ pub(crate) mod native_surface_paint {
         surface.surface_pop_clip();
     }
 
+    /// Paint `marker` right-abutting a pane rect's left edge, in its own
+    /// narrow column so it never overlaps the text that follows at
+    /// `MARKER_WIDTH + TEXT_PAD`. A space marker paints nothing.
+    fn paint_marker(surface: &mut dyn PaintSurface, rect: Rect, marker: char, color: Color) {
+        if marker == ' ' {
+            return;
+        }
+        let mut buf = [0u8; 4];
+        let text = marker.encode_utf8(&mut buf);
+        let marker_rect = Rect::new(rect.x, rect.y, MARKER_WIDTH, rect.height);
+        paint_clipped_text(surface, marker_rect, TEXT_PAD, text, color);
+    }
+
     fn paint_side_by_side(
         view: &DiffView,
         surface: &mut dyn PaintSurface,
@@ -936,6 +980,7 @@ pub(crate) mod native_surface_paint {
             };
             let row = flat[row_idx];
             let (left_fg, left_bg, right_fg, right_bg) = row_colors(row.kind, theme);
+            let (left_marker, right_marker) = side_by_side_markers(row.kind);
 
             let left_r = line.left.expect("side-by-side row has left bounds");
             let right_r = line.right.expect("side-by-side row has right bounds");
@@ -945,12 +990,24 @@ pub(crate) mod native_surface_paint {
             surface.surface_fill_rect(right_r, right_bg);
             surface.surface_fill_rect(divider_r, theme.border_fg);
 
-            if let Some(text) = &row.left {
-                paint_clipped_text(surface, left_r, TEXT_PAD, text, left_fg);
-            }
-            if let Some(text) = &row.right {
-                paint_clipped_text(surface, right_r, TEXT_PAD, text, right_fg);
-            }
+            paint_marker(surface, left_r, left_marker, left_fg);
+            paint_marker(surface, right_r, right_marker, right_fg);
+
+            let text_pad = MARKER_WIDTH + TEXT_PAD;
+            let left_fg = if row.left.is_some() {
+                theme.foreground
+            } else {
+                theme.muted_fg
+            };
+            let right_fg = if row.right.is_some() {
+                theme.foreground
+            } else {
+                theme.muted_fg
+            };
+            let left_text = row.left.as_deref().unwrap_or(NO_COUNTERPART);
+            let right_text = row.right.as_deref().unwrap_or(NO_COUNTERPART);
+            paint_clipped_text(surface, left_r, text_pad, left_text, left_fg);
+            paint_clipped_text(surface, right_r, text_pad, right_text, right_fg);
         }
     }
 
@@ -1222,11 +1279,11 @@ pub(crate) mod native_surface_paint {
             assert!(surface.text_runs.iter().any(|(_, t, _)| t == "-"));
         }
 
-        /// A padding row (`None` on one side) must not push/pop a clip for
-        /// the missing side — mirrors every pre-migration backend's `if
-        /// let Some(text)` guard.
+        /// A padding row (`None` on one side) paints a status marker and
+        /// text in a neutral colour on the side that has content, and a
+        /// "—" placeholder (also neutral) on the side that doesn't.
         #[test]
-        fn padding_row_paints_no_clip_for_missing_side() {
+        fn padding_row_paints_a_marker_and_placeholder_for_the_missing_side() {
             let view = DiffView {
                 id: WidgetId::new("diff"),
                 left: String::new(),
@@ -1258,10 +1315,21 @@ pub(crate) mod native_surface_paint {
                 16.0,
             );
 
-            assert_eq!(surface.text_runs.len(), 1);
-            assert_eq!(surface.text_runs[0].1, "x");
-            assert_eq!(surface.clip_pushes.len(), 1);
-            assert_eq!(surface.clip_pops, 1);
+            // Left marker ('-'), left text ("x") in the plain
+            // foreground, and a "—" placeholder for the right side
+            // (which has no counterpart line) in the muted foreground
+            // — a real line of content reads differently from an empty
+            // one, the same way the Electron reference's own
+            // `.schema-diff-cell--empty` dims its placeholder.
+            assert_eq!(surface.text_runs.len(), 3);
+            assert_eq!(surface.text_runs[0].1, "-");
+            assert_eq!(surface.text_runs[0].2, theme.git_deleted);
+            assert_eq!(surface.text_runs[1].1, "x");
+            assert_eq!(surface.text_runs[1].2, theme.foreground);
+            assert_eq!(surface.text_runs[2].1, "—");
+            assert_eq!(surface.text_runs[2].2, theme.muted_fg);
+            assert_eq!(surface.clip_pushes.len(), 3);
+            assert_eq!(surface.clip_pops, 3);
         }
     }
 }
@@ -1524,6 +1592,27 @@ mod tests {
         let (_, left_bg, _, right_bg) = row_colors(DiffRowKind::Same, &theme);
         assert_eq!(left_bg, theme.background);
         assert_eq!(right_bg, theme.background);
+    }
+
+    /// `Changed` paints the same colour on both sides (one modification,
+    /// not an independent removal-on-the-left plus addition-on-the-right)
+    /// — and that colour is `git_modified`/`diff_changed_bg`, distinct
+    /// from what `Removed`/`Added` each use.
+    #[test]
+    fn row_colors_changed_uses_uniform_modified_colour() {
+        let theme = Theme::default();
+        let (left_fg, left_bg, right_fg, right_bg) = row_colors(DiffRowKind::Changed, &theme);
+        assert_eq!(left_fg, theme.git_modified);
+        assert_eq!(left_bg, theme.diff_changed_bg);
+        assert_eq!(right_fg, theme.git_modified);
+        assert_eq!(right_bg, theme.diff_changed_bg);
+
+        let (removed_fg, removed_bg, ..) = row_colors(DiffRowKind::Removed, &theme);
+        let (_, _, added_fg, added_bg) = row_colors(DiffRowKind::Added, &theme);
+        assert_ne!(left_fg, removed_fg);
+        assert_ne!(left_bg, removed_bg);
+        assert_ne!(left_fg, added_fg);
+        assert_ne!(left_bg, added_bg);
     }
 
     /// `unified_row_style` assigns the conventional `-`/`+`/` ` prefixes.

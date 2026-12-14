@@ -136,6 +136,65 @@ pub(crate) fn restore_from_trash(path: &std::path::Path) -> crate::backend::Serv
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// list_trash
+// ─────────────────────────────────────────────────────────────────────
+
+/// List every item currently in the platform trash/recycle bin, shared by
+/// every `PlatformServices::list_trash` override that has one (`tui`/
+/// `gtk`/`win::services`; macOS has none, for the identical reason
+/// [`restore_from_trash`]'s doc gives: there is no macOS listing API to
+/// delegate to, only the one-way `move_to_trash` call).
+///
+/// Backed by the same `trash::os_limited::list()` [`restore_from_trash`]
+/// already uses, gated to the identical `target_os = "windows"` /
+/// freedesktop-ish-Unix set that crate's own `lib.rs` restricts
+/// `os_limited` to — there is no third branch to add here either, only
+/// the same honest `Unsupported` on every other target.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "win", any(target_os = "windows", test))
+))]
+pub(crate) fn list_trash() -> crate::backend::ServiceResult<Vec<crate::backend::TrashItem>> {
+    #[cfg(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    ))]
+    {
+        let items = trash::os_limited::list().map_err(|e| {
+            crate::backend::BackendError::PlatformFailure {
+                context: format!("trash::os_limited::list: {e}"),
+            }
+        })?;
+        Ok(items
+            .into_iter()
+            .map(|item| crate::backend::TrashItem {
+                id: item.id.to_string_lossy().into_owned(),
+                original_path: item.original_path(),
+                time_deleted: item.time_deleted,
+            })
+            .collect())
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    )))]
+    {
+        Err(crate::backend::BackendError::Unsupported)
+    }
+}
+
 /// The form [`restore_from_trash`] compares trash entries in: `path`
 /// made absolute against the current directory, with its parent directory
 /// canonicalized and its file name re-joined — the same normalization
@@ -395,5 +454,62 @@ mod restore_from_trash_tests {
         ));
         assert!(!path.exists());
         assert!(restore_from_trash(&path).is_err());
+    }
+}
+
+#[cfg(all(test, any(feature = "tui", feature = "gtk", feature = "win")))]
+mod list_trash_tests {
+    use super::*;
+
+    /// A freshly trashed file shows up in [`list_trash`]'s list, with its
+    /// [`crate::backend::TrashItem::original_path`] matching what
+    /// [`move_to_trash`] just moved — matching [`restore_from_trash_tests`]'s
+    /// own round-trip test, down to the "skip rather than fail with no live
+    /// trash session" posture. Doesn't assert anything about
+    /// `time_deleted`'s sign: without this crate's own "chrono" feature
+    /// enabled, `trash`'s own doc says that field is a negative number on
+    /// Linux. Restores
+    /// and removes the file again once the assertion runs, so this leaves
+    /// no stray entry behind in the host's real trash.
+    #[allow(clippy::print_stderr)]
+    #[test]
+    fn list_trash_includes_a_freshly_trashed_item() {
+        let path = std::env::temp_dir().join(format!(
+            "quadraui-3381-list-trash-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"quadraui#3381").expect("write temp file");
+
+        if let Err(e) = move_to_trash(&path) {
+            eprintln!(
+                "skipping: move_to_trash failed in this environment ({e:?}) — \
+                 likely no live desktop/trash session"
+            );
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+
+        let items = match list_trash() {
+            Ok(items) => items,
+            Err(e) => {
+                eprintln!(
+                    "skipping: list_trash failed in this environment ({e:?}) — \
+                     likely no live desktop/trash session"
+                );
+                return;
+            }
+        };
+        let target = trash_match_key(&path);
+        let found = items
+            .iter()
+            .any(|item| trash_match_key(&item.original_path) == target);
+        assert!(
+            found,
+            "list_trash must report the item this test just trashed at {}",
+            path.display()
+        );
+
+        let _ = restore_from_trash(&path);
+        let _ = std::fs::remove_file(&path);
     }
 }

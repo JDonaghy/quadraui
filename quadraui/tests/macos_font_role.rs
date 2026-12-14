@@ -372,6 +372,8 @@ fn draw_data_table_paints_in_chrome_font() {
             bordered: false,
             striped: false,
             glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
         };
         let _ = b.draw_primitive(area, &table);
     });

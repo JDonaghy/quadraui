@@ -330,6 +330,9 @@ const REENTRANT_RESTRICTED_METHODS: ReadonlySet<string> = new Set([
   "sendNotification",
   "openPath",
   "revealInFileManager",
+  "showFileOpenDialog",
+  "showFileSaveDialog",
+  "showFolderDialog",
   "moveToTrash",
   "restoreFromTrash",
   "setDocumentEdited",
@@ -646,6 +649,18 @@ export type QuiAppWaker = InstanceType<typeof native.QuiAppWaker>;
  * `showOverlay` through this type.
  */
 export type QuiAppActions = InstanceType<typeof native.QuiAppActions>;
+
+/**
+ * A persistent `quadraui::app::EditorWidget` session (vim/VS Code keymap
+ * engine, undo, the built-in `:`/`/`/`?` command line) — the native state
+ * `@quadraui/node/app`'s `Document`/`CodeEditor` wrap. Unlike every other
+ * handle above, it is constructed directly (`new CodeEditorHandle(text,
+ * keymap)`), not handed out by a live `QuiApp`: it has no dependency on the
+ * render/dispatch pipeline at all. See the native binding's own doc comment
+ * (`quadraui-node/src/code_editor.rs`) for the full method list.
+ */
+export const CodeEditorHandle = native.CodeEditorHandle;
+export type CodeEditorHandle = InstanceType<typeof native.CodeEditorHandle>;
 
 /**
  * A handle returned by `pump()`: stops the `setInterval` loop it started.

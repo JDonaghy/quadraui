@@ -131,6 +131,8 @@ impl WindowApp {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             }),
             Kind::Tree => Box::new(TreeView {
                 id: self.id,

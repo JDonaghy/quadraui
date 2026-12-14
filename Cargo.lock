@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "jsonschema",
  "quadraui",
@@ -3626,7 +3626,6 @@ dependencies = [
 name = "quadraui-editor"
 version = "0.1.0"
 dependencies = [
- "quadraui",
  "quadraui-edit",
  "quadraui-syntax",
  "quadraui-text",
@@ -3667,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "jsonschema",
  "mlua",
@@ -3706,6 +3705,7 @@ dependencies = [
  "objc2",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-text",
  "serde",
  "serde_json",
 ]
@@ -3720,13 +3720,14 @@ dependencies = [
 
 [[package]]
 name = "quadraui-py"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "objc2",
  "pyo3",
  "pythonize",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-text",
  "serde",
  "serde_json",
 ]
@@ -3771,9 +3772,6 @@ dependencies = [
 [[package]]
 name = "quadraui-text"
 version = "0.1.0"
-dependencies = [
- "quadraui",
-]
 
 [[package]]
 name = "quadraui-vim"

@@ -127,6 +127,22 @@ quadraui code. Use the `--exclude` forms above.
 Compiler warnings count as failures. If clippy or the build emits one,
 fix it before you open the PR — don't leave it for review.
 
+### Catching a stale wire-type stub before you push
+
+Touching `quadraui-binding-core`, `quadraui/src` (the widget-kind registry),
+or `quadraui-py/src/lib.rs` can change the generated `wire.pyi`/`wire.d.ts`/
+`_quadraui.pyi`; CI's `wire-types-staleness` job fails if you forgot to
+regenerate them (`python3 scripts/gen_wire_types.py`). Opt into
+`.githooks/pre-commit`, which runs the same check locally before the commit
+is even made:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Set `WIRE_TYPES_SKIP_REGEN_CHECK=1` to skip it for one commit (e.g. no Rust
+toolchain handy, or you're about to regenerate anyway).
+
 ## Commit messages
 
 `<type>(<scope>): <imperative summary>`, e.g.:

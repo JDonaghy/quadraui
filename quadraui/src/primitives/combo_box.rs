@@ -533,10 +533,22 @@ impl ComboBox {
     /// [`Interactive::handle`]'s answer to an event that landed on the
     /// open dropdown: a left press on a row commits that row, and
     /// anything else over the list is swallowed.
+    ///
+    /// A left *double*-click on a row commits it the same way: the
+    /// backend's own [`crate::dispatch::DoubleClickDetector`] folds a
+    /// `MouseDown` into a `DoubleClick` whenever it lands within its
+    /// position/time window of the previous left press, regardless of
+    /// which widget either press landed on — opening the box with one
+    /// click and then picking a nearby row with the next is exactly the
+    /// shape of input that can fold this way, so a row's own commit must
+    /// answer both `Down` and `DoubleClick` or that fold silently
+    /// swallows the pick.
     fn handle_dropdown_event(&self, event: &RoutedEvent) -> Handled<ComboBoxEvent> {
         match event {
             RoutedEvent::Pointer {
-                kind: PointerKind::Down(crate::MouseButton::Left),
+                kind:
+                    PointerKind::Down(crate::MouseButton::Left)
+                    | PointerKind::DoubleClick(crate::MouseButton::Left),
                 sub: Some(SubTarget(index)),
                 ..
             } => match self.pick(*index as usize) {
@@ -884,7 +896,22 @@ pub(crate) mod cell_paint {
         surface.fill(field, field_style);
         stroke_square_frame(surface, field, solid_style(border, theme.background));
         if !combo_box.text.is_empty() {
-            draw_text_row(surface, field, &combo_box.text, field_style);
+            // One column in from each of the frame's own left/right
+            // border columns `stroke_square_frame` just drew — the same
+            // inset the dropdown's own row labels use (`x + 1`, width
+            // `w - 2`, just above) — so the text never overwrites the
+            // border it sits inside. On a one-row field (the common case
+            // for a toolbar combo box) that border is the degenerate
+            // `┌───┐` frame `stroke_square_frame`'s own doc describes;
+            // writing text from the field's own left edge, as before,
+            // clobbered that frame's opening corner and, whenever the
+            // text was shorter than the field, left a dash trail and the
+            // closing corner dangling to its right.
+            let inset_width = (field.width - 2.0).max(0.0);
+            if inset_width > 0.0 {
+                let text_area = Rect::new(field.x + 1.0, field.y, inset_width, field.height);
+                draw_text_row(surface, text_area, &combo_box.text, field_style);
+            }
         }
     }
 
@@ -1540,7 +1567,16 @@ mod tests {
                 &Theme::default(),
             );
 
-            assert_eq!(cell_char(&buf, 0, 0), 'a', "text paints over the frame");
+            assert_eq!(
+                cell_char(&buf, 0, 0),
+                '┌',
+                "the frame's left corner survives"
+            );
+            assert_eq!(
+                cell_char(&buf, 1, 0),
+                'a',
+                "text paints inset from the frame"
+            );
             assert_eq!(cell_char(&buf, 0, 1), ' ');
         }
     }
@@ -1793,6 +1829,40 @@ mod interactive_tests {
             dispatch(&c, &on_row(None)).0,
             Handled::Consumed,
             "a press between rows is still swallowed"
+        );
+    }
+
+    /// A left double-click on a row commits it exactly like a single
+    /// press — the backend's own `DoubleClickDetector` folds a
+    /// `MouseDown` into a `DoubleClick` whenever it lands close enough
+    /// (in position and time) to the *previous* left press, regardless
+    /// of which widget that previous press landed on. Opening the box
+    /// with one click and picking a nearby row with the next is exactly
+    /// that shape, so a row's own commit must answer both `Down` and
+    /// `DoubleClick` or a fold like that silently swallows the pick.
+    #[test]
+    fn a_double_click_on_a_dropdown_row_also_commits_that_option() {
+        let c = combo(true);
+        let on_row = |sub: Option<SubTarget>| RoutedEvent::PopupEvent {
+            popup: DROPDOWN,
+            event: Box::new(RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(crate::MouseButton::Left),
+                sub,
+                local: Point::new(1.0, 2.0),
+                mods: Modifiers::default(),
+            }),
+        };
+        assert_eq!(
+            dispatch(&c, &on_row(Some(SubTarget(2)))).0,
+            Handled::Event(ComboBoxEvent::Committed {
+                id: c.id,
+                value: "Banana".into()
+            })
+        );
+        assert_eq!(
+            dispatch(&c, &on_row(None)).0,
+            Handled::Consumed,
+            "a double-click between rows is still swallowed"
         );
     }
 

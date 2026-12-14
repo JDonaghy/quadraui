@@ -89,6 +89,8 @@
 export { App, WIRE_VERSION, keyName } from "./runtime";
 export { Component } from "./component";
 export { defineWidget } from "./widget";
+export { CodeEditor, Document } from "./codeEditor";
+export type { CodeEditorOptions, DocPos, DocSelection, DocCommand } from "./codeEditor";
 export {
   Split,
   Column,

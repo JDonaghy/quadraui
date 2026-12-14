@@ -43,6 +43,18 @@ impl PickerApp {
             cancelled: false,
         }
     }
+
+    /// Same as [`Self::new`], with [`FilePicker::with_multi_select`]
+    /// turned on. Only the TUI tests drive multi-select.
+    #[cfg(feature = "tui")]
+    fn new_multi(mode: FilePickerMode, root: &Path, area: Rect) -> Self {
+        Self {
+            picker: FilePicker::new(mode, root, Vec::new()).with_multi_select(true),
+            area,
+            confirmed: None,
+            cancelled: false,
+        }
+    }
 }
 
 impl AppLogic for PickerApp {
@@ -177,6 +189,94 @@ mod tui {
         assert_eq!(
             picker.paths.filtered[picker.paths.selected],
             PathBuf::from("beta.txt")
+        );
+    }
+
+    // ── Multi-select (`with_multi_select`) ──────────────────────────────
+
+    fn driver_multi(mode: FilePickerMode, root: &Path) -> TuiDriver<PickerApp> {
+        let mut driver = TuiDriver::new(PickerApp::new_multi(mode, root, AREA), COLS, ROWS);
+        driver.set_double_click_folding(false);
+        let (x, y) = driver.find("Open File").unwrap();
+        driver.click(x, y);
+        driver
+    }
+
+    #[test]
+    fn tab_marks_the_highlighted_row_and_paints_a_checkbox_without_closing() {
+        let dir = scratch();
+        let mut driver = driver_multi(FilePickerMode::Open, dir.path());
+        let (x, y) = driver.find("beta.txt").expect("row on screen");
+        driver.click(x, y);
+        driver.press_named(NamedKey::Tab);
+
+        assert!(
+            driver.app().picker.paths.is_marked(Path::new("beta.txt")),
+            "Tab must mark the clicked/highlighted row"
+        );
+        assert!(
+            driver.app().confirmed.is_none() && !driver.app().cancelled,
+            "Tab must not close the picker"
+        );
+        assert!(
+            driver.screen_contains("[x] beta.txt"),
+            "a marked row paints a checked checkbox:\n{}",
+            driver.screen()
+        );
+        assert!(
+            driver.screen_contains("[ ] alpha.rs"),
+            "an unmarked row paints an empty checkbox:\n{}",
+            driver.screen()
+        );
+    }
+
+    #[test]
+    fn tab_again_unmarks_the_row() {
+        let dir = scratch();
+        let mut driver = driver_multi(FilePickerMode::Open, dir.path());
+        let (x, y) = driver.find("beta.txt").expect("row on screen");
+        driver.click(x, y);
+        driver.press_named(NamedKey::Tab);
+        assert!(driver.app().picker.paths.is_marked(Path::new("beta.txt")));
+        driver.press_named(NamedKey::Tab);
+        assert!(!driver.app().picker.paths.is_marked(Path::new("beta.txt")));
+    }
+
+    #[test]
+    fn marks_survive_a_fuzzy_filter_that_narrows_the_row_out_of_view() {
+        let dir = scratch();
+        let mut driver = driver_multi(FilePickerMode::Open, dir.path());
+        let (x, y) = driver.find("beta.txt").expect("row on screen");
+        driver.click(x, y);
+        driver.press_named(NamedKey::Tab);
+
+        for c in "alpha".chars() {
+            driver.type_char(c);
+        }
+        assert!(
+            !driver.screen_contains("beta.txt"),
+            "the filter must have narrowed beta.txt out:\n{}",
+            driver.screen()
+        );
+        assert!(
+            driver.app().picker.paths.is_marked(Path::new("beta.txt")),
+            "the mark survives being filtered out of the visible rows"
+        );
+    }
+
+    #[test]
+    fn enter_still_confirms_only_the_highlighted_row() {
+        let dir = scratch();
+        let mut driver = driver_multi(FilePickerMode::Open, dir.path());
+        let (x, y) = driver.find("beta.txt").expect("row on screen");
+        driver.click(x, y);
+        driver.press_named(NamedKey::Tab);
+        driver.press_named(NamedKey::Enter);
+        assert_eq!(
+            driver.app().confirmed,
+            Some(dir.path().join("beta.txt")),
+            "the widget's own Enter resolution is unaffected by marking — \
+             a host that wants every mark reads `FilePicker::marked_paths`"
         );
     }
 }

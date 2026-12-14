@@ -828,6 +828,12 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
         "show_file_open_dialog",
         ServiceHonesty::CapBacked("file_dialogs"),
     ),
+    // `show_file_open_dialog_multi` has the same `None`-is-ambiguous shape
+    // as `show_file_open_dialog`, whose result its default wraps.
+    (
+        "show_file_open_dialog_multi",
+        ServiceHonesty::CapBacked("file_dialogs"),
+    ),
     (
         "show_file_save_dialog",
         ServiceHonesty::CapBacked("file_dialogs"),
@@ -858,6 +864,14 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     ("open_path", ServiceHonesty::AlwaysReal),
     ("move_to_trash", ServiceHonesty::AlwaysReal),
     ("restore_from_trash", ServiceHonesty::AlwaysReal),
+    // `run_in_terminal` returns `ServiceResult<()>` directly — the
+    // `Result` type itself already carries the "no terminal session to hand
+    // over" signal (`Unsupported` on every GUI backend and on a TUI session
+    // with no live terminal wired).
+    ("run_in_terminal", ServiceHonesty::AlwaysReal),
+    // `list_trash` returns `ServiceResult<Vec<TrashItem>>` directly — same
+    // always-real-`Result` shape as `restore_from_trash` just above.
+    ("list_trash", ServiceHonesty::AlwaysReal),
     ("beep", ServiceHonesty::AlwaysReal),
     // `system_theme` returns `ServiceResult<SystemTheme>`
     // directly — same reasoning as `open_url_result` just above: the
@@ -933,6 +947,12 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     ("clear_recent_documents", ServiceHonesty::AlwaysReal),
     ("set_dock_menu", ServiceHonesty::AlwaysReal),
     ("set_jump_list", ServiceHonesty::AlwaysReal),
+    // `icon_for_path`/`thumbnail_for_path` return `ServiceResult<ImageSource>`
+    // directly — same always-real-`Result` shape as `list_trash` above:
+    // `Err(BackendError::Unsupported)` is the honest default on every
+    // backend until a real per-platform icon/thumbnail lookup lands.
+    ("icon_for_path", ServiceHonesty::AlwaysReal),
+    ("thumbnail_for_path", ServiceHonesty::AlwaysReal),
     ("platform_name", ServiceHonesty::AlwaysReal),
 ];
 

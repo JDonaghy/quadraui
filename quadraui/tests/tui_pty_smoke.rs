@@ -1006,3 +1006,65 @@ mod embedded_runner {
         );
     }
 }
+
+// ─── tui_platform_seams: `PlatformServices::run_in_terminal` ──────────────
+
+/// Byte-level proof that `run_in_terminal` actually leaves and re-enters
+/// the alternate screen around the child process, instead of just
+/// reporting `Ok(())` without ever touching the real terminal.
+/// `TuiDriver`'s in-memory `TestBackend` has no raw mode / alt screen to
+/// leave at all, so this is exactly the "terminal behaviour itself" case
+/// that needs a real pty, not the deterministic driver.
+///
+/// **`#[cfg(unix)]` — deliberately, for the same transport reason as
+/// `sgr_color_depth`/`kitty_keyboard_protocol` above.** The exact escape
+/// bytes crossterm's `EnterAlternateScreen`/`LeaveAlternateScreen` write
+/// (`ESC[?1049h`/`ESC[?1049l`) only pass through a real pty verbatim on
+/// Unix; ConPTY re-serialises its own view of the session on Windows, and
+/// also owns the child's own stdio directly rather than handing it a real
+/// controlling terminal, so a byte-exact leave/enter claim there would
+/// prove something about ConPTY, not about `LiveTerminalSuspend`. What
+/// Windows keeps: `TuiPlatformServices::run_in_terminal`'s unit tests in
+/// `src/tui/services.rs` (the "no live session"/"empty argv" error
+/// contracts), platform-independent either way.
+#[cfg(unix)]
+#[test]
+fn tui_platform_seams_run_in_terminal_leaves_and_reenters_alt_screen() {
+    const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+    const ENTER_ALT_SCREEN: &[u8] = b"\x1b[?1049h";
+
+    let mut ex = PtyExample::spawn("tui_platform_seams", 100, 30);
+
+    assert!(
+        ex.wait_for("Platform services demo", WAIT),
+        "tui_platform_seams did not render its status bar over the pty; screen:\n{}",
+        ex.screen_text()
+    );
+    // The initial render already wrote one `EnterAlternateScreen` during
+    // setup — record that it's seen before clearing the channel this
+    // assertion cares about, so the "re-entered" check below can't pass
+    // for free off that earlier write.
+    assert!(ex.wait_for_raw(ENTER_ALT_SCREEN, WAIT));
+
+    ex.send(b"x");
+    assert!(
+        ex.wait_for("run_in_terminal: ()", WAIT),
+        "run_in_terminal did not report Ok(()) on the status line after 'x'; screen:\n{}",
+        ex.screen_text()
+    );
+    assert!(
+        ex.wait_for_raw(LEAVE_ALT_SCREEN, WAIT),
+        "run_in_terminal did not leave the alternate screen for the child process"
+    );
+    assert!(
+        ex.raw_contains(ENTER_ALT_SCREEN),
+        "run_in_terminal left the alternate screen but never re-entered it afterward"
+    );
+
+    ex.send(b"\x1b"); // Escape — quits per the demo's own key list.
+    assert!(
+        ex.wait_exit(WAIT),
+        "tui_platform_seams did not exit after Escape — raw-mode teardown or the event loop may \
+         be hanging"
+    );
+}

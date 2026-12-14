@@ -113,6 +113,17 @@ fn default_true() -> bool {
 /// the `with_*` builder per field below (or `Default`), never an
 /// exhaustive struct literal.
 ///
+/// # Before placing a widget next to a `Toolbar` instead of in it
+///
+/// [`Self::overflow`] only reflows items inside [`Self::buttons`]; a
+/// widget hand-positioned beside the bar gets no reflow and will overlap
+/// at reduced width (real incident: #3375). Check these
+/// [`ToolbarButton`] variants first: `Action { is_active, .. }` for a
+/// toggle, [`ToolbarButton::Field`] for a search/filter box (embeds a
+/// `TextField` specifically, not an arbitrary widget), `MenuButton` for
+/// a dropdown picker, `Group` for a labelled cluster. If none fit, that's
+/// a real gap — flag it, don't hand-roll around it.
+///
 /// # Examples
 ///
 /// ```
@@ -207,6 +218,18 @@ pub struct Toolbar {
     /// row. See [`ToolbarVAlign`]; only visible on a multi-row bar.
     #[serde(default)]
     pub valign: ToolbarVAlign,
+    /// Fixed blank space inserted between each pair of adjacent top-level
+    /// [`Self::buttons`] along the main axis — the un-grouped-items
+    /// counterpart of [`crate::Dialog`]'s own footer `button_gap`. `0.0`
+    /// (the default) packs items edge-to-edge, today's behaviour.
+    ///
+    /// Applies once per gap between two adjacent items, never before the
+    /// first item or after the last, and never across a
+    /// [`ToolbarButton::Spacer`]'s own split (the leading and trailing
+    /// groups each get their own internal gaps; the `Spacer`'s flexible
+    /// push-gap is unaffected). Read by [`Self::layout_options`].
+    #[serde(default)]
+    pub item_gap: f32,
 }
 
 /// Vertical alignment of button/label text within a toolbar slot taller
@@ -405,8 +428,10 @@ pub enum ToolbarItemRole {
 /// `#[non_exhaustive]`: a future layout knob (e.g. a cross-axis alignment)
 /// is additive. Construct via [`Self::new`] / [`Self::default`] and the
 /// `with_*` builders.
+// Not `Eq`: `item_gap` is an `f32`, which has no total order — same
+// rationale `ToolbarButton`'s own doc gives for `ButtonSpec::icon_gap`.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolbarLayoutOptions {
     /// Main-axis direction. See [`ToolbarOrientation`].
     pub orientation: ToolbarOrientation,
@@ -432,6 +457,11 @@ pub struct ToolbarLayoutOptions {
     /// already ignore any option added after their own signature froze.
     /// See [`ToolbarOverflow`].
     pub overflow: ToolbarOverflow,
+    /// Fixed blank space between each pair of adjacent top-level items.
+    /// See [`Toolbar::item_gap`], whose value this carries for the
+    /// per-call `layout_with_options`/`layout_with_overflow` entry
+    /// points.
+    pub item_gap: f32,
 }
 
 impl ToolbarLayoutOptions {
@@ -460,6 +490,13 @@ impl ToolbarLayoutOptions {
     #[must_use]
     pub fn with_overflow(mut self, overflow: ToolbarOverflow) -> Self {
         self.overflow = overflow;
+        self
+    }
+
+    /// Set [`Self::item_gap`].
+    #[must_use]
+    pub fn with_item_gap(mut self, item_gap: f32) -> Self {
+        self.item_gap = item_gap;
         self
     }
 }
@@ -585,9 +622,11 @@ pub enum ToolbarButton {
         /// "Font", "Alignment" — distinct from `label` above, which only
         /// an assistive technology reads. `None` (the default) paints no
         /// caption row at all, matching every existing `Group` unchanged
-        /// — see `cell_paint::draw_group_horizontal` (the TUI rasteriser
-        /// that paints it) and [`Toolbar::measure`]'s `Units::Cells` arm
-        /// (which reserves the extra row it needs).
+        /// — see `cell_paint::draw_group_horizontal` (the TUI rasteriser)
+        /// and [`native_surface_paint::paint_group`] (the GTK/macOS/Win
+        /// one, the Excel ribbon "labelled group box" look), plus
+        /// [`Toolbar::measure`]'s own arm for each unit (which reserves
+        /// the extra line it needs).
         #[serde(default)]
         caption: Option<String>,
     },
@@ -1723,6 +1762,7 @@ impl Toolbar {
             pin_trailing_overflow_to_origin: false,
             overflow_priorities: ToolbarOverflowPriorities::new(),
             valign: ToolbarVAlign::default(),
+            item_gap: 0.0,
         }
     }
 
@@ -1794,22 +1834,31 @@ impl Toolbar {
         self
     }
 
-    /// Set [`Self::orientation`], [`Self::overflow`] and
-    /// [`Self::pin_trailing_overflow_to_origin`] from one
-    /// [`ToolbarLayoutOptions`] — the inverse of [`Self::layout_options`],
-    /// for a host that already holds the options struct the per-call
+    /// Set [`Self::item_gap`].
+    #[must_use]
+    pub fn with_item_gap(mut self, item_gap: f32) -> Self {
+        self.item_gap = item_gap;
+        self
+    }
+
+    /// Set [`Self::orientation`], [`Self::overflow`],
+    /// [`Self::pin_trailing_overflow_to_origin`] and [`Self::item_gap`]
+    /// from one [`ToolbarLayoutOptions`] — the inverse of
+    /// [`Self::layout_options`], for a host that already holds the
+    /// options struct the per-call
     /// `layout_with_options`/`layout_with_overflow` entry points take.
     #[must_use]
     pub fn with_layout_options(mut self, options: ToolbarLayoutOptions) -> Self {
         self.orientation = options.orientation;
         self.overflow = options.overflow;
         self.pin_trailing_overflow_to_origin = options.pin_trailing_overflow_to_origin;
+        self.item_gap = options.item_gap;
         self
     }
 
     /// This bar's own [`ToolbarLayoutOptions`], assembled from
-    /// [`Self::orientation`], [`Self::overflow`] and
-    /// [`Self::pin_trailing_overflow_to_origin`].
+    /// [`Self::orientation`], [`Self::overflow`],
+    /// [`Self::pin_trailing_overflow_to_origin`] and [`Self::item_gap`].
     ///
     /// [`Self::layout_with_overflow`] — and
     /// [`crate::primitive::Primitive::layout`], which calls it — take
@@ -1821,6 +1870,7 @@ impl Toolbar {
             .with_orientation(self.orientation)
             .with_overflow(self.overflow)
             .with_pin_trailing_overflow_to_origin(self.pin_trailing_overflow_to_origin)
+            .with_item_gap(self.item_gap)
     }
 
     /// The semantic event a click on the `Action` button `id` stands for
@@ -1925,8 +1975,12 @@ impl Toolbar {
     /// each taking the width returned by `measure`. Items that would
     /// extend past `bar_width` are clipped: they appear in
     /// `visible_items` with truncated bounds (or `width == 0` if they
-    /// would start beyond the edge). Apps that need overflow handling
-    /// (chevron menu) compose that outside the primitive.
+    /// would start beyond the edge). **Ignores [`Self::overflow`]
+    /// entirely** — always clips, regardless of that field's value. For
+    /// real overflow handling, call [`Self::layout_with_overflow`]
+    /// directly, or reach this type through the widget contract
+    /// ([`crate::primitive::Primitive::layout`]), which already resolves
+    /// `Self::overflow` for you — that's the path to prefer.
     ///
     /// `bar_height` is shared by every item. Numeric arguments share
     /// the same unit; the primitive itself is unit-agnostic.
@@ -1962,7 +2016,9 @@ impl Toolbar {
     /// [`Self::layout`], plus [`ToolbarLayoutOptions`]: `options.orientation`
     /// picks the main axis buttons flow along (see [`ToolbarOrientation`]),
     /// and a [`ToolbarButton::Spacer`] in [`Self::buttons`] pushes every
-    /// item after it to the bar's trailing edge.
+    /// item after it to the bar's trailing edge. Also ignores
+    /// [`Self::overflow`] like [`Self::layout`] does — see that method's
+    /// doc for the alternative.
     ///
     /// With no `Spacer` present this is bit-for-bit identical to the
     /// pre-`Spacer` algorithm on either axis: items pack from
@@ -2067,9 +2123,11 @@ impl Toolbar {
                     .iter()
                     .map(|btn| measure(btn).width.max(0.0))
                     .collect();
-                let mut extra = (main_len - sizes.iter().sum::<f32>()).max(0.0);
+                let gap_total = item_gap_total(options.item_gap, sizes.len());
+                let mut extra = (main_len - sizes.iter().sum::<f32>() - gap_total).max(0.0);
                 distribute_flex_width(&mut sizes, &self.buttons, &mut extra);
-                let cursors = item_cursor_positions(main_origin, cross_len, &sizes);
+                let cursors =
+                    item_cursor_positions(main_origin, cross_len, &sizes, options.item_gap);
 
                 for (i, btn) in self.buttons.iter().enumerate() {
                     let size = sizes[i];
@@ -2103,10 +2161,14 @@ impl Toolbar {
                 // would otherwise have left blank, trailing group first —
                 // the common Finder shape puts the search field after
                 // the spacer, flush against the trailing edge.
+                let leading_gap_total = item_gap_total(options.item_gap, leading_sizes.len());
+                let trailing_gap_total = item_gap_total(options.item_gap, trailing_sizes.len());
                 let mut extra = (main_len
                     - leading_sizes.iter().sum::<f32>()
-                    - trailing_sizes.iter().sum::<f32>())
-                .max(0.0);
+                    - trailing_sizes.iter().sum::<f32>()
+                    - leading_gap_total
+                    - trailing_gap_total)
+                    .max(0.0);
                 distribute_flex_width(
                     &mut trailing_sizes,
                     &self.buttons[spacer_idx + 1..],
@@ -2114,8 +2176,9 @@ impl Toolbar {
                 );
                 distribute_flex_width(&mut leading_sizes, &self.buttons[..spacer_idx], &mut extra);
 
-                let leading_end = main_origin + leading_sizes.iter().sum::<f32>();
-                let trailing_total: f32 = trailing_sizes.iter().sum();
+                let leading_end =
+                    main_origin + leading_sizes.iter().sum::<f32>() + leading_gap_total;
+                let trailing_total: f32 = trailing_sizes.iter().sum::<f32>() + trailing_gap_total;
                 let mut trailing_origin = main_edge - trailing_total;
                 if options.pin_trailing_overflow_to_origin {
                     // The trailing group alone is bigger than the bar:
@@ -2125,9 +2188,14 @@ impl Toolbar {
                     trailing_origin = trailing_origin.max(main_origin);
                 }
 
-                let leading_cursors = item_cursor_positions(main_origin, cross_len, &leading_sizes);
-                let trailing_cursors =
-                    item_cursor_positions(trailing_origin, cross_len, &trailing_sizes);
+                let leading_cursors =
+                    item_cursor_positions(main_origin, cross_len, &leading_sizes, options.item_gap);
+                let trailing_cursors = item_cursor_positions(
+                    trailing_origin,
+                    cross_len,
+                    &trailing_sizes,
+                    options.item_gap,
+                );
 
                 // Trailing wins on collision: the leading group's
                 // trailing-edge clip is the gap's end, not the bar's own
@@ -2262,10 +2330,12 @@ impl Toolbar {
             ToolbarOrientation::Vertical => (origin_y, bar_height, origin_x, bar_width),
         };
 
-        let lines = wrap_line_assignment(&self.buttons, main_len.max(0.0), &measure);
+        let lines =
+            wrap_line_assignment(&self.buttons, main_len.max(0.0), options.item_gap, &measure);
         let line_options = ToolbarLayoutOptions::new()
             .with_orientation(options.orientation)
-            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin);
+            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin)
+            .with_item_gap(options.item_gap);
 
         let mut visible_items = Vec::with_capacity(self.buttons.len());
         for (line_idx, indices) in lines.iter().enumerate() {
@@ -2334,7 +2404,8 @@ impl Toolbar {
             .iter()
             .map(|b| measure(b).width.max(0.0))
             .collect();
-        let total: f32 = widths.iter().sum();
+        let total: f32 =
+            widths.iter().sum::<f32>() + item_gap_total(options.item_gap, widths.len());
 
         if total <= main_len {
             let mut layout = self
@@ -2404,7 +2475,8 @@ impl Toolbar {
         let sub = Toolbar::new(self.id).with_buttons(sub_buttons);
         let sub_options = ToolbarLayoutOptions::new()
             .with_orientation(options.orientation)
-            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin);
+            .with_pin_trailing_overflow_to_origin(options.pin_trailing_overflow_to_origin)
+            .with_item_gap(options.item_gap);
         let sub_layout = sub.layout_with_options(
             origin_x,
             origin_y,
@@ -2445,7 +2517,12 @@ impl Toolbar {
 /// uses — so it never itself forces a break). Returns each line as the
 /// original `buttons` indices it holds, in order; an empty `buttons` list
 /// returns a single empty line.
-fn wrap_line_assignment<F>(buttons: &[ToolbarButton], main_len: f32, measure: &F) -> Vec<Vec<usize>>
+fn wrap_line_assignment<F>(
+    buttons: &[ToolbarButton],
+    main_len: f32,
+    gap: f32,
+    measure: &F,
+) -> Vec<Vec<usize>>
 where
     F: Fn(&ToolbarButton) -> ToolbarItemMeasure,
 {
@@ -2453,12 +2530,17 @@ where
     let mut cursor = 0.0_f32;
     for (i, btn) in buttons.iter().enumerate() {
         let w = measure(btn).width.max(0.0);
-        if !lines.last().unwrap().is_empty() && cursor + w > main_len {
-            lines.push(Vec::new());
-            cursor = 0.0;
+        let starting_new_line = lines.last().unwrap().is_empty();
+        // The gap only opens before an item that isn't the first on its
+        // line — a line never pays for a gap at its own leading edge.
+        let needed = if starting_new_line { w } else { gap + w };
+        if !starting_new_line && cursor + needed > main_len {
+            lines.push(vec![i]);
+            cursor = w;
+            continue;
         }
+        cursor += needed;
         lines.last_mut().unwrap().push(i);
-        cursor += w;
     }
     lines
 }
@@ -2578,15 +2660,24 @@ where
 /// Compute each item's left edge given its width, left-to-right, never
 /// shrinking — items past the available width still get a cursor position
 /// (the full cumulative sum), so overflow is clipped by the caller
-/// afterwards rather than by squeezing items to fit.
-fn item_cursor_positions(origin_x: f32, _bar_height: f32, widths: &[f32]) -> Vec<f32> {
+/// afterwards rather than by squeezing items to fit. `gap` (see
+/// [`Toolbar::item_gap`]) opens blank space after every item but the last;
+/// the trailing add after the final item is computed but never read by any
+/// caller, so it costs nothing to leave unconditional.
+fn item_cursor_positions(origin_x: f32, _bar_height: f32, widths: &[f32], gap: f32) -> Vec<f32> {
     let mut cursor = origin_x;
     let mut cursors = Vec::with_capacity(widths.len());
     for &w in widths {
         cursors.push(cursor);
-        cursor += w;
+        cursor += w + gap;
     }
     cursors
+}
+
+/// Total blank space [`Toolbar::item_gap`] opens across `n` adjacent
+/// items: one gap fewer than the item count, floored at zero items.
+fn item_gap_total(gap: f32, n: usize) -> f32 {
+    gap * n.saturating_sub(1) as f32
 }
 
 /// Grow each [`ToolbarButton::Field`] in `buttons` whose
@@ -2658,6 +2749,7 @@ pub(crate) mod native_surface_paint {
         rect: Rect,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
     ) -> ToolbarLayout {
         struct SurfaceMeasure<'a>(&'a dyn PaintSurface);
         impl crate::primitives::layout_metrics::TextMeasure for SurfaceMeasure<'_> {
@@ -2680,6 +2772,7 @@ pub(crate) mod native_surface_paint {
             &layout,
             surface,
             theme,
+            style,
             None,
             None,
             ToolbarPaintOptions::default(),
@@ -2695,11 +2788,13 @@ pub(crate) mod native_surface_paint {
     /// is an alternate, host-driven hover source — a button paints hovered
     /// when either names it. `options.valign` resolves where text paints
     /// within a slot taller than one text row — see [`valign_offset_y`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         bar: &Toolbar,
         layout: &ToolbarLayout,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         hovered_id: Option<&WidgetId>,
         pressed_id: Option<&WidgetId>,
         options: ToolbarPaintOptions,
@@ -2784,16 +2879,9 @@ pub(crate) mod native_surface_paint {
                     // `is_pressed` (there is no separate "toggled on"
                     // visual in `Button`, so pressed is the closest
                     // match — this mirrors `tui::toolbar`'s own
-                    // pressed > ... > is_active priority). `Style::
-                    // default()` stands in for a live `&Style`: this fn
-                    // takes no `&Style` parameter, so a host's
-                    // `Backend::set_style` override doesn't reach a
-                    // spec-backed toolbar button's corner radius/padding
-                    // — same limit `ButtonSpec::min_cell_width`'s TUI
-                    // sibling has no such gap for, since TUI has no
-                    // sub-cell geometry to miss. A `spec: None` action
-                    // keeps painting through the plain pill/label path
-                    // below, unchanged.
+                    // pressed > ... > is_active priority). A `spec: None`
+                    // action keeps painting through the plain pill/label
+                    // path below, unchanged.
                     if let Some(spec) = spec {
                         let mut resolved = spec.clone();
                         resolved.disabled = resolved.disabled || !*enabled;
@@ -2803,7 +2891,7 @@ pub(crate) mod native_surface_paint {
                             surface,
                             theme,
                             item,
-                            &Style::default(),
+                            style,
                             is_hovered,
                             is_pressed || *is_active,
                         );
@@ -2880,16 +2968,18 @@ pub(crate) mod native_surface_paint {
                 // Invisible by definition — see `ToolbarButton::Spacer`'s
                 // own doc.
                 ToolbarButton::Spacer => {}
-                ToolbarButton::Group { items, .. } => {
+                ToolbarButton::Group { items, caption, .. } => {
                     paint_group(
                         item,
                         &vis.group_children,
                         items,
                         surface,
                         theme,
+                        style,
                         hovered_id,
                         pressed_id,
                         options,
+                        caption.as_deref(),
                     );
                 }
                 ToolbarButton::Field { field, .. } => {
@@ -3018,10 +3108,23 @@ pub(crate) mod native_surface_paint {
     /// Paint one [`ToolbarButton::Group`] slot: a shared border around
     /// `item` (the group's own bounds), a 1px divider between adjacent
     /// children, the active child filled with `theme.selected_bg` (the
-    /// VS Code / Finder segmented look), and each child's own
+    /// VS Code / Finder segmented look), each child's own
     /// icon/label/key-hint text — the same content
     /// [`ToolbarButton::Action`]'s own arm above paints, just scoped to
-    /// the child's bounds instead of the whole slot.
+    /// the child's bounds instead of the whole slot — and, when `caption`
+    /// is set and there's a spare strip to paint it into, the group's own
+    /// visible caption underneath, in `theme.muted_fg` — the Excel
+    /// ribbon "labelled group box" look.
+    ///
+    /// Whether there *is* a spare strip is read straight off the
+    /// children's own bounds rather than re-derived here: a group whose
+    /// slot [`super::contract::exclude_group_caption_from_children`]
+    /// carved leaves every child shorter than `item` itself, and the
+    /// leftover band between a child's bounds and `item`'s own is
+    /// exactly where the caption paints — so paint can never disagree
+    /// with layout about whether (or where) it fits. A `caption: None`
+    /// group, or one whose slot had no room, carved nothing, every
+    /// child's bounds fill `item` exactly, and this paints no caption.
     #[allow(clippy::too_many_arguments)]
     fn paint_group(
         item: Rect,
@@ -3029,11 +3132,27 @@ pub(crate) mod native_surface_paint {
         items: &[ToolbarButton],
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         hovered_id: Option<&WidgetId>,
         pressed_id: Option<&WidgetId>,
         options: ToolbarPaintOptions,
+        caption: Option<&str>,
     ) {
-        surface.surface_stroke_rect(item, theme.separator, 1.0);
+        // `style.corner_radius` (the general container radius, not the
+        // narrower `style.button_radius` individual buttons use below) —
+        // matches the Electron reference's own distinction between a
+        // toolbar group's `--radius-sm` and a button's own `--radius-input`.
+        // The subtle fill behind the border (matching the reference's own
+        // `.toolbar__group { background: rgba(0, 0, 0, 0.15) }`) reads
+        // correctly on every pixel backend's own alpha compositing.
+        surface.surface_fill_rounded_rect(
+            item,
+            style.corner_radius,
+            Color::rgba(0, 0, 0, 38), // 0.15 * 255 ≈ 38
+        );
+        surface.surface_stroke_rounded_rect(item, style.corner_radius, theme.separator, 1.0);
+
+        let content_bounds = group_children.first().map(|c| c.bounds).unwrap_or(item);
 
         for child in group_children {
             let r = child.bounds;
@@ -3042,7 +3161,7 @@ pub(crate) mod native_surface_paint {
             }
             if child.item_idx > 0 {
                 surface.surface_fill_rect(
-                    Rect::new(r.x - 1.0, item.y, 1.0, item.height),
+                    Rect::new(r.x - 1.0, content_bounds.y, 1.0, content_bounds.height),
                     theme.separator,
                 );
             }
@@ -3052,6 +3171,38 @@ pub(crate) mod native_surface_paint {
             };
             let is_hovered = child.clickable && hovered_id == child.action_id.as_ref();
             let is_pressed = child.clickable && pressed_id == child.action_id.as_ref();
+
+            // Same `spec: Some(..)` override the top-level `Action` arm
+            // in `paint` honours, just scoped to this one child's slot
+            // instead of the whole bar: a grouped button with a
+            // `ButtonSpec` gets the real filled/bordered pill chrome,
+            // not the flat highlight below. `is_focused` has no
+            // group-child equivalent of `bar.focused_index` to read, so
+            // it stays `false` here, same as the group painting no
+            // focus ring for any child today.
+            if let ToolbarButton::Action {
+                id,
+                enabled,
+                is_active,
+                spec: Some(spec),
+                ..
+            } = child_btn
+            {
+                let mut resolved = spec.clone();
+                resolved.disabled = resolved.disabled || !*enabled;
+                let resolved_button = resolved.to_button(*id, false);
+                button::native_surface_paint::paint(
+                    &resolved_button,
+                    surface,
+                    theme,
+                    r,
+                    style,
+                    is_hovered,
+                    is_pressed || *is_active,
+                );
+                continue;
+            }
+
             let highlight = if child.is_active || is_pressed {
                 Some(theme.selected_bg)
             } else if is_hovered {
@@ -3095,6 +3246,30 @@ pub(crate) mod native_surface_paint {
             let tx = r.x + (r.width - tw) / 2.0;
             let ty = valign_offset_y(options.valign, r.y, r.height, th);
             surface.surface_draw_text_run(Rect::new(tx, ty, tw.max(0.0), th.max(0.0)), &text, fg);
+        }
+
+        if let Some(caption) = caption {
+            if content_bounds.height < item.height {
+                let caption_rect = if content_bounds.y > item.y {
+                    Rect::new(item.x, item.y, item.width, content_bounds.y - item.y)
+                } else {
+                    let caption_y = content_bounds.y + content_bounds.height;
+                    Rect::new(
+                        item.x,
+                        caption_y,
+                        item.width,
+                        (item.y + item.height) - caption_y,
+                    )
+                };
+                let (tw, th) = surface.surface_measure_text(caption);
+                let tx = caption_rect.x + (caption_rect.width - tw) / 2.0;
+                let ty = caption_rect.y + (caption_rect.height - th) / 2.0;
+                surface.surface_draw_text_run(
+                    Rect::new(tx, ty, tw.max(0.0), th.max(0.0)),
+                    caption,
+                    theme.muted_fg,
+                );
+            }
         }
     }
 
@@ -3320,6 +3495,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 None,
                 None,
                 ToolbarPaintOptions::default(),
@@ -3371,6 +3547,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 None,
                 Some(&id),
                 ToolbarPaintOptions::default(),
@@ -3424,6 +3601,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 None,
                 None,
                 ToolbarPaintOptions::default(),
@@ -3532,6 +3710,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 Some(&id),
                 None,
                 ToolbarPaintOptions::default(),
@@ -3580,6 +3759,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 None,
                 None,
                 ToolbarPaintOptions::default(),
@@ -3636,6 +3816,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 None,
                 None,
                 ToolbarPaintOptions::default(),
@@ -3718,6 +3899,7 @@ pub(crate) mod native_surface_paint {
                 &layout,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 None,
                 None,
                 ToolbarPaintOptions::default(),
@@ -3745,6 +3927,211 @@ pub(crate) mod native_surface_paint {
             assert!(
                 labels.iter().any(|t| t.contains("List")),
                 "the inactive child's own label must still paint: {labels:?}"
+            );
+        }
+
+        /// A `Group` child carrying an explicit `spec` paints through
+        /// the shared `button::native_surface_paint::paint` path, same
+        /// as a top-level spec-backed `Action` — `theme.button_danger_bg()`
+        /// fills the child's own slot, not just this module's flat
+        /// highlight.
+        #[test]
+        fn group_child_with_spec_paints_through_the_shared_button_path() {
+            let mut danger_spec = crate::primitives::button::ButtonSpec::new("Delete");
+            danger_spec.variant = crate::primitives::button::ButtonVariant::Danger;
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![ToolbarButton::Group {
+                    id: WidgetId::new("actions"),
+                    exclusive: false,
+                    label: None,
+                    caption: None,
+                    items: vec![
+                        ToolbarButton::Action {
+                            spec: None,
+                            id: WidgetId::new("plain"),
+                            label: "Plain".to_string(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: String::new(),
+                        },
+                        mk_spec_action("actions:delete", "Delete", danger_spec),
+                    ],
+                }],
+                bg: None,
+                focused_index: None,
+                ..Default::default()
+            };
+            let measure = |btn: &ToolbarButton| {
+                ToolbarItemMeasure::new(match btn {
+                    ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
+                    ToolbarButton::Group { items, .. } => {
+                        let inner_measure = |b: &ToolbarButton| match b {
+                            ToolbarButton::Action { label, .. } => {
+                                label.chars().count() as f32 * 7.0 + 8.0
+                            }
+                            _ => 0.0,
+                        };
+                        items.iter().map(inner_measure).sum::<f32>()
+                            + crate::primitives::toolbar::GROUP_CHROME_PX
+                                * (items.len() as f32 + 1.0)
+                    }
+                    _ => 0.0,
+                })
+            };
+            let layout = bar.layout(0.0, 0.0, 200.0, 1.0, measure);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == theme.button_danger_bg()),
+                "a Group child with an explicit Danger spec must fill the \
+                 shared Button's danger colour, not just paint plain text; \
+                 fills were {:?}",
+                surface.fills,
+            );
+            let labels: Vec<&str> = surface
+                .text_runs
+                .iter()
+                .map(|(_, t, _)| t.as_str())
+                .collect();
+            assert!(
+                labels.iter().any(|t| t.contains("Delete")),
+                "the spec-backed child's label must still paint through the \
+                 shared Button path: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t.contains("Plain")),
+                "the sibling spec:None child must keep painting through \
+                 this module's own plain text path: {labels:?}"
+            );
+        }
+
+        fn mk_captioned_group_bar(caption: Option<&str>) -> Toolbar {
+            Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![ToolbarButton::Group {
+                    id: WidgetId::new("align"),
+                    exclusive: false,
+                    label: None,
+                    caption: caption.map(str::to_string),
+                    items: vec![ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("left"),
+                        label: "Left".to_string(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    }],
+                }],
+                bg: None,
+                focused_index: None,
+                ..Default::default()
+            }
+        }
+
+        fn captioned_group_measure(btn: &ToolbarButton) -> ToolbarItemMeasure {
+            ToolbarItemMeasure::new(match btn {
+                ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
+                ToolbarButton::Group { items, .. } => {
+                    let inner = |b: &ToolbarButton| match b {
+                        ToolbarButton::Action { label, .. } => {
+                            label.chars().count() as f32 * 7.0 + 8.0
+                        }
+                        _ => 0.0,
+                    };
+                    items.iter().map(inner).sum::<f32>()
+                        + crate::primitives::toolbar::GROUP_CHROME_PX * (items.len() as f32 + 1.0)
+                }
+                _ => 0.0,
+            })
+        }
+
+        /// A captioned [`ToolbarButton::Group`] whose child's own bounds
+        /// leave a spare strip under (or over) them — the geometry
+        /// [`super::contract::exclude_group_caption_from_children`]
+        /// produces once a pixel slot has room for two text lines —
+        /// paints `caption` into it, in `theme.muted_fg`, the Excel
+        /// ribbon "labelled group box" look. `paint_group` reads this
+        /// strip straight off the carved child bounds, so this test
+        /// stands in for that carve without depending on it.
+        #[test]
+        fn group_caption_paints_in_the_strip_a_carved_childs_bounds_leave_spare() {
+            let bar = mk_captioned_group_bar(Some("Align"));
+            let mut layout = bar.layout(0.0, 0.0, 200.0, 48.0, captioned_group_measure);
+            for vis in &mut layout.visible_items {
+                if vis.kind == ToolbarItemKind::Group {
+                    for child in &mut vis.group_children {
+                        child.bounds.height = 24.0;
+                    }
+                }
+            }
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface.text_runs.iter().any(|(_, t, _)| t == "Align"),
+                "the caption must paint in the carved strip; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// The same bar, but with no spare strip carved (every child
+        /// still fills the group's own full height) — the shape a
+        /// `caption: None` group, or a captioned one whose slot had no
+        /// room, actually produces. The caption must not paint: there is
+        /// nowhere for it to go without overwriting a child.
+        #[test]
+        fn group_caption_does_not_paint_without_a_carved_strip() {
+            let bar = mk_captioned_group_bar(Some("Align"));
+            let layout = bar.layout(0.0, 0.0, 200.0, 48.0, captioned_group_measure);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "Align"),
+                "no carved strip: the caption must not paint; text runs were {:?}",
+                surface.text_runs,
             );
         }
 
@@ -4237,6 +4624,126 @@ mod tests {
         // absorbing any more of the leftover room.
         assert_eq!(layout.visible_items[3].kind, ToolbarItemKind::Spacer);
         assert_eq!(layout.visible_items[3].bounds.width, 0.0);
+    }
+
+    /// `item_gap` opens fixed blank space between each pair of adjacent
+    /// items, with none before the first or after the last — the no-`Spacer`
+    /// path.
+    #[test]
+    fn item_gap_opens_fixed_space_between_adjacent_items() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            mk_action("a", "A", true),
+            mk_action("b", "B", true),
+            mk_action("c", "C", true),
+        ]);
+        let options = ToolbarLayoutOptions::new().with_item_gap(3.0);
+        let layout = bar.layout_with_options(0.0, 0.0, 100.0, 1.0, options, fixed_width_measure);
+
+        assert_eq!(layout.visible_items[0].bounds.x, 0.0);
+        assert_eq!(layout.visible_items[0].bounds.width, 10.0);
+        // 10 (item a) + 3 (gap) = 13.
+        assert_eq!(layout.visible_items[1].bounds.x, 13.0);
+        assert_eq!(layout.visible_items[1].bounds.width, 10.0);
+        // 13 + 10 (item b) + 3 (gap) = 26.
+        assert_eq!(layout.visible_items[2].bounds.x, 26.0);
+        assert_eq!(layout.visible_items[2].bounds.width, 10.0);
+    }
+
+    /// `item_gap` defaults to `0.0`, so an untouched descriptor packs
+    /// items edge-to-edge exactly as before this field existed.
+    #[test]
+    fn item_gap_defaults_to_zero_and_packs_edge_to_edge() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![mk_action("a", "A", true), mk_action("b", "B", true)]);
+        let gapless = bar.layout(0.0, 0.0, 100.0, 1.0, fixed_width_measure);
+        let via_options = bar.layout_with_options(
+            0.0,
+            0.0,
+            100.0,
+            1.0,
+            ToolbarLayoutOptions::new(),
+            fixed_width_measure,
+        );
+        assert_eq!(gapless, via_options);
+        assert_eq!(gapless.visible_items[1].bounds.x, 10.0);
+    }
+
+    /// `item_gap` applies independently inside the leading and trailing
+    /// groups a [`ToolbarButton::Spacer`] splits a bar into — the gap
+    /// never opens across the `Spacer`'s own flexible push-gap.
+    #[test]
+    fn item_gap_applies_within_each_side_of_a_spacer_split() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            mk_action("a", "A", true),
+            mk_action("b", "B", true),
+            ToolbarButton::Spacer,
+            mk_action("c", "C", true),
+            mk_action("d", "D", true),
+        ]);
+        let options = ToolbarLayoutOptions::new().with_item_gap(2.0);
+        let layout = bar.layout_with_options(0.0, 0.0, 100.0, 1.0, options, fixed_width_measure);
+
+        // Leading group: a (0..10), gap (2), b (12..22).
+        assert_eq!(layout.visible_items[0].bounds.x, 0.0);
+        assert_eq!(layout.visible_items[1].bounds.x, 12.0);
+        // Trailing group packs flush against the bar's right edge (100):
+        // d at 90..100, gap (2), c at 78..88.
+        assert_eq!(layout.visible_items[4].bounds.x, 90.0);
+        assert_eq!(layout.visible_items[3].bounds.x, 78.0);
+    }
+
+    /// `item_gap` survives [`Toolbar::layout_options`]/[`Toolbar::with_layout_options`]
+    /// wired through the widget contract's descriptor-only path, and is
+    /// honoured by both [`ToolbarOverflow::Wrap`] (per line) and
+    /// [`ToolbarOverflow::Menu`] (on the surviving items).
+    #[test]
+    fn item_gap_propagates_through_wrap_and_menu_overflow() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![
+                mk_action("a", "A", true),
+                mk_action("b", "B", true),
+                mk_action("c", "C", true),
+            ])
+            .with_item_gap(5.0);
+
+        let wrap_options = bar.layout_options().with_overflow(ToolbarOverflow::Wrap);
+        let wrapped = bar.layout_with_overflow(
+            0.0,
+            0.0,
+            28.0,
+            1.0,
+            wrap_options,
+            &ToolbarOverflowPriorities::new(),
+            fixed_width_measure,
+        );
+        // 28 cells fits "a" (10) + gap (5) + "b" (10) = 25, so both share
+        // line 1 with the gap opened between them; "c" needs another
+        // 5 (gap) + 10 = 15 more, which doesn't fit in the remaining 3,
+        // so it wraps to a line of its own.
+        assert_eq!(wrapped.visible_items[0].bounds.x, 0.0);
+        assert_eq!(wrapped.visible_items[1].bounds.x, 15.0);
+        assert_eq!(
+            wrapped.visible_items[0].bounds.y,
+            wrapped.visible_items[1].bounds.y
+        );
+        assert_ne!(
+            wrapped.visible_items[1].bounds.y,
+            wrapped.visible_items[2].bounds.y
+        );
+
+        let menu_options = bar.layout_options().with_overflow(ToolbarOverflow::Menu);
+        let menu_fit = bar.layout_with_overflow(
+            0.0,
+            0.0,
+            40.0,
+            1.0,
+            menu_options,
+            &ToolbarOverflowPriorities::new(),
+            fixed_width_measure,
+        );
+        // 3 * 10 + 2 * 5 = 40: fits exactly, so nothing drops.
+        assert!(menu_fit.overflow_dropped.is_empty());
+        assert_eq!(menu_fit.visible_items[2].bounds.x, 30.0);
     }
 
     /// Default [`ToolbarLayoutOptions`]

@@ -42,9 +42,14 @@
 //! dedicated chain-link icon distinct from `"link"`, cell-border presets
 //! (all-sides, outside, individual edges), and number-format glyphs other
 //! than `"percentage"` (also added below) — e.g. currency or
-//! decimal-places icons. An app needing one of those draws it from
-//! outside this crate's bundled font (its own glyph, or a user-supplied
-//! Nerd Font covering a donor set codicon doesn't).
+//! decimal-places icons, and a dedicated "grid view" glyph (a card/icon
+//! grid, as distinct from `"layout"`'s window-panel-arrangement sense or
+//! `"table"`'s tabular-data sense) — confirmed via the bundled font's own
+//! `post` table, not just the upstream name list, since the font's PUA
+//! coverage is a specific pinned subset of upstream's full set. An app
+//! needing one of those draws it from outside this crate's bundled font
+//! (its own glyph, or a user-supplied Nerd Font covering a donor set
+//! codicon doesn't).
 
 pub(crate) const NAMES: &[(&str, char)] = &[
     ("folder", '\u{ea83}'),
@@ -127,6 +132,16 @@ pub(crate) const NAMES: &[(&str, char)] = &[
     ("graph", '\u{eb03}'),
     ("graph-line", '\u{ebe2}'),
     ("pie-chart", '\u{ebe4}'),
+    // Exact upstream name — a bulleted/unordered-list glyph, the real
+    // icon for a "list view" toggle (confirmed via the bundled font's
+    // own `post` table, not assumed from the upstream name alone).
+    // There is no equivalent for "grid view": the bundled font has no
+    // glyph whose `post`-table name contains "grid" at all, and the
+    // closest candidates (the `layout-*` family, `"table"` above) are
+    // about window/panel layout or tabular data, not a card/icon grid —
+    // an app needing a grid-view glyph draws it from outside this
+    // crate's bundled font.
+    ("list-unordered", '\u{eb17}'),
 ];
 
 /// Resolve a codicon.css name (e.g. `"folder"`) to its codepoint in the

@@ -598,6 +598,9 @@ impl TreeTable {
                 col,
                 ascending: self.table.sort != Some((col, SortDirection::Ascending)),
             }),
+            DataTableEvent::HeaderContextMenuRequested { col, position } => {
+                Handled::Event(TreeTableEvent::HeaderContextMenuRequested { col, position })
+            }
             DataTableEvent::RowSelected { idx } => {
                 if !self.is_placeholder(idx) {
                     state.nav.set_selected_path(Some(self.path_of(idx)));
@@ -632,8 +635,8 @@ impl TreeTable {
             DataTableEvent::Scroll { delta, modifiers } => {
                 Handled::Event(TreeTableEvent::Scroll { delta, modifiers })
             }
-            DataTableEvent::ColumnResized { col, width } => {
-                Handled::Event(TreeTableEvent::ColumnResized { col, width })
+            DataTableEvent::ColumnResized { col, overrides } => {
+                Handled::Event(TreeTableEvent::ColumnResized { col, overrides })
             }
             DataTableEvent::ScrollChanged { scroll_offset } => {
                 state.nav.set_scroll_offset(scroll_offset);
@@ -651,6 +654,9 @@ impl TreeTable {
             }),
             DataTableEvent::RowClicked { .. } => Handled::Consumed,
             DataTableEvent::ColumnFocused { .. } => Handled::Consumed,
+            DataTableEvent::KeyPressed { key, modifiers } => {
+                Handled::Event(TreeTableEvent::KeyPressed { key, modifiers })
+            }
         }
     }
 }
@@ -916,6 +922,8 @@ mod tests {
                 bordered: false,
                 striped: false,
                 glyphs: None,
+                row_height: None,
+                cell_padding_x: None,
             },
             tree,
         )
@@ -955,6 +963,15 @@ mod tests {
     fn press(x: f32, y: f32) -> RoutedEvent {
         RoutedEvent::Pointer {
             kind: PointerKind::Down(crate::event::MouseButton::Left),
+            sub: None,
+            local: Point::new(x, y),
+            mods: Modifiers::default(),
+        }
+    }
+
+    fn right_press(x: f32, y: f32) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind: PointerKind::Down(crate::event::MouseButton::Right),
             sub: None,
             local: Point::new(x, y),
             mods: Modifiers::default(),
@@ -1112,6 +1129,26 @@ mod tests {
         assert!(emitted_tree_events(&host).is_empty());
     }
 
+    /// A printable key the tree's own navigation has no use for forwards
+    /// to the wrapped table, whose typeahead consumes it — and still
+    /// reports it as `KeyPressed` (via the wrapped
+    /// `DataTableEvent::KeyPressed`, forwarded unchanged), so an app with
+    /// its own shortcut on the same key sees it either way.
+    #[test]
+    fn an_unmatched_typeahead_key_still_bubbles_as_key_pressed() {
+        let tt = tree_table(4);
+        let mut state = TreeTableState::default();
+        let (handled, host) = run(&tt, &mut state, key(Key::Char('z')), 10.0);
+        assert_eq!(handled, Handled::Consumed);
+        assert_eq!(
+            emitted_tree_events(&host),
+            vec![TreeTableEvent::KeyPressed {
+                key: "z".to_string(),
+                modifiers: Modifiers::default()
+            }]
+        );
+    }
+
     #[test]
     fn a_chevron_press_toggles_without_selecting() {
         let tt = tree_table(4);
@@ -1150,6 +1187,20 @@ mod tests {
             Handled::Event(TreeTableEvent::SortChanged {
                 col: 0,
                 ascending: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_right_press_on_the_header_asks_for_its_context_menu() {
+        let tt = tree_table(4);
+        let mut state = TreeTableState::default();
+        let (handled, _) = run(&tt, &mut state, right_press(1.0, 0.0), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::HeaderContextMenuRequested {
+                col: 0,
+                position: Point::new(1.0, 0.0),
             })
         );
     }

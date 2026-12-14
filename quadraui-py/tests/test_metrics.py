@@ -1,7 +1,8 @@
 """Black-box coverage for `QuiApp`'s metrics/capabilities surface:
 `viewport`, `line_height`, `char_width`,
 `chrome_line_height`, `scales_text_rows`,
-`snap_height`, `measure_text`, and `backend_caps`. All of these read the
+`snap_height`, `measure_text`, `backend_caps`, and
+`titlebar_control_inset`. All of these read the
 headless `TuiBackend` this `QuiApp` wraps, so the values asserted here are
 the fixed-cell-grid truth: a terminal cell is `1.0` wide and `1.0` tall by
 construction, no overlay scrollbar chrome, no per-row font scaling.
@@ -11,6 +12,8 @@ Run against a built wheel/extension, e.g.:
     maturin develop
     pytest quadraui-py/tests/test_metrics.py
 """
+
+import inspect
 
 import pytest
 
@@ -110,3 +113,29 @@ def test_quadraui_tui_graphics_off_keeps_backend_caps_kitty_graphics_false(monke
     monkeypatch.setenv("QUADRAUI_TUI_GRAPHICS", "off")
     app = QuiApp(10, 10)
     assert app.backend_caps()["kitty_graphics"] is False
+
+
+def test_titlebar_control_inset_is_empty_on_the_headless_backend():
+    # A terminal has no window controls of its own, so the headless
+    # backend reserves nothing in the title-bar band.
+    app = QuiApp(10, 10)
+    inset = app.titlebar_control_inset()
+    assert isinstance(inset, tuple)
+    assert inset == (0.0, 0.0, 0.0, 0.0)
+
+
+def test_titlebar_control_inset_is_stable_across_a_resize():
+    app = QuiApp(10, 10)
+    app.resize(40, 12)
+    assert app.titlebar_control_inset() == (0.0, 0.0, 0.0, 0.0)
+
+
+def test_run_native_accepts_a_client_side_titlebar_keyword():
+    # `run_native` is either the native method or the pure-Python
+    # `UnsupportedError` stand-in; both must take the opt-in keyword,
+    # defaulting to False, so callers can pass it on every platform.
+    if not hasattr(QuiApp, "run_native"):
+        pytest.skip("no run_native on this build")
+    params = inspect.signature(QuiApp.run_native).parameters
+    assert "client_side_titlebar" in params
+    assert params["client_side_titlebar"].default is False
