@@ -294,7 +294,7 @@ pub use host::{
 };
 pub use layout::LayoutGrid;
 pub use layout::{validate_unique_leaf_ids, LayoutContainer, LayoutLeaf, LayoutNode};
-pub use layout::{FontWeight, InteractionState, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES};
+pub use layout::{FontWeight, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES};
 pub use layout::{LayoutScroll, LayoutSidebarPanel, LayoutSplit, LayoutSplitTree};
 pub use layout::{LayoutTabEntry, LayoutTabs, LeafDescriptor};
 pub use render::{collect_leaf_tooltips, draw_bands, paint_layout, paint_leaf, RenderFrame};
