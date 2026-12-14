@@ -228,6 +228,12 @@ pub struct Theme {
     // Diff backgrounds (two-way `:diffthis` mode).
     pub diff_added_bg: Color,
     pub diff_removed_bg: Color,
+    /// Background of a row whose content changed on both sides (as
+    /// opposed to one side being wholly added or removed) — paired with
+    /// [`Self::git_modified`] the same way [`Self::diff_added_bg`]/
+    /// [`Self::diff_removed_bg`] pair with [`Self::git_added`]/
+    /// [`Self::git_deleted`].
+    pub diff_changed_bg: Color,
     /// Background of synthetic alignment-padding rows (no buffer
     /// content) inserted to keep diff panes line-aligned.
     pub diff_padding_bg: Color,
@@ -1065,6 +1071,10 @@ impl Theme {
             colorcolumn_bg: Color::rgb(240, 240, 236),
             diff_added_bg: Color::rgb(220, 245, 220),
             diff_removed_bg: Color::rgb(250, 220, 220),
+            // A pale wash of `git_modified` below (`rgb(220, 180, 80)`),
+            // the same lightening `diff_added_bg`/`diff_removed_bg` give
+            // their own `git_added`/`git_deleted` markers.
+            diff_changed_bg: Color::rgb(245, 232, 205),
             diff_padding_bg: Color::rgb(240, 240, 236),
             line_number_fg: muted,
             line_number_active_fg: Color::rgb(40, 40, 50),
@@ -1164,6 +1174,10 @@ impl Default for Theme {
             colorcolumn_bg: Color::rgb(30, 32, 42),
             diff_added_bg: Color::rgb(28, 50, 32),
             diff_removed_bg: Color::rgb(60, 30, 30),
+            // A dark wash of `git_modified` below (`rgb(170, 110, 10)`),
+            // the same darkening `diff_added_bg`/`diff_removed_bg` give
+            // their own `git_added`/`git_deleted` markers.
+            diff_changed_bg: Color::rgb(48, 40, 18),
             diff_padding_bg: Color::rgb(28, 30, 38),
             line_number_fg: muted,
             line_number_active_fg: Color::rgb(200, 200, 210),
@@ -1444,6 +1458,7 @@ mod tests {
             colorcolumn_bg: d.colorcolumn_bg,
             diff_added_bg: d.diff_added_bg,
             diff_removed_bg: d.diff_removed_bg,
+            diff_changed_bg: d.diff_changed_bg,
             diff_padding_bg: d.diff_padding_bg,
             line_number_fg: d.line_number_fg,
             line_number_active_fg: d.line_number_active_fg,

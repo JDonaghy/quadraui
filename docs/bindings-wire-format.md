@@ -4018,6 +4018,7 @@ A node's `"style"` override, scoped to its subtree: every `Theme` colour token a
 | `diagnostic_info` | `StyleColorValue \| null` | no |  |
 | `diagnostic_warning` | `StyleColorValue \| null` | no |  |
 | `diff_added_bg` | `StyleColorValue \| null` | no |  |
+| `diff_changed_bg` | `StyleColorValue \| null` | no |  |
 | `diff_padding_bg` | `StyleColorValue \| null` | no |  |
 | `diff_removed_bg` | `StyleColorValue \| null` | no |  |
 | `editor_active_background` | `StyleColorValue \| null` | no |  |
