@@ -156,7 +156,7 @@ use crate::primitives::tab_bar::{
     tab_bar_sub_regions, TabBar, TabBarEvent, TabBarPrimitiveLayout, TabBarState, TabItem,
 };
 use crate::text_util::display_width;
-use crate::types::{Modifiers, WidgetId};
+use crate::types::{Color, Modifiers, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
 
@@ -301,6 +301,11 @@ pub struct Workspace {
     /// Opaque id of the single preview document, if any — see the module
     /// doc's *Preview tabs* section.
     pub preview: Option<String>,
+    /// The active tab's accent colour, painted by the [`TabBar`] child
+    /// this workspace builds (`None` paints no accent) — TUI as an
+    /// underline, GTK as a 2px top bar. `None` by default; a host sets
+    /// one with [`Self::with_active_accent`].
+    pub active_accent: Option<Color>,
 }
 
 impl Workspace {
@@ -311,6 +316,7 @@ impl Workspace {
             docs: Vec::new(),
             active: None,
             preview: None,
+            active_accent: None,
         }
     }
 
@@ -332,6 +338,13 @@ impl Workspace {
     #[must_use]
     pub fn with_preview(mut self, preview: Option<String>) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// Set the active tab's accent colour.
+    #[must_use]
+    pub fn with_active_accent(mut self, active_accent: Option<Color>) -> Self {
+        self.active_accent = active_accent;
         self
     }
 
@@ -359,7 +372,7 @@ impl Workspace {
                 .collect(),
             scroll_offset,
             right_segments: Vec::new(),
-            active_accent: None,
+            active_accent: self.active_accent,
             show_tab_close: true,
             compact: false,
             ..Default::default()
@@ -1554,6 +1567,20 @@ mod tests {
         assert!(bar.tabs[0].is_closable);
         assert!(!bar.tabs[1].is_closable);
         assert_eq!(bar.tabs[1].label, "beta");
+    }
+
+    #[test]
+    fn tab_bar_carries_the_set_active_accent() {
+        let ws = named("w");
+        assert_eq!(
+            ws.tab_bar(0).active_accent,
+            None,
+            "no accent set: the built TabBar carries none either"
+        );
+
+        let accent = Color::rgb(52, 152, 219);
+        let ws = ws.with_active_accent(Some(accent));
+        assert_eq!(ws.tab_bar(0).active_accent, Some(accent));
     }
 
     #[test]
