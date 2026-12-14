@@ -217,6 +217,8 @@ mod status_bar_priority_demo;
 mod style_classes_demo;
 #[path = "../examples/common/submenu_app.rs"]
 mod submenu_app;
+#[path = "../examples/common/switch_style_demo.rs"]
+mod switch_style_demo;
 #[path = "../examples/common/tab_bar_reorder_demo.rs"]
 mod tab_bar_reorder_demo;
 #[path = "../examples/common/tab_chrome_demo.rs"]
@@ -320,6 +322,7 @@ use split_tree_app::SplitTreeApp;
 use status_bar_priority_demo::StatusBarPriorityDemo;
 use style_classes_demo::StyleClassesDemo;
 use submenu_app::SubmenuApp;
+use switch_style_demo::SwitchStyleDemo;
 use tab_bar_reorder_demo::TabBarReorderDemo;
 use tab_chrome_demo::TabChromeDemo;
 use tab_group_demo::TabGroupDemo;
@@ -15252,6 +15255,131 @@ fn style_classes_demo_click_still_activates_a_classed_button() {
 
     assert!(
         driver.screen_contains("Activated Save"),
+        "{}",
+        driver.screen()
+    );
+}
+
+// ── Rust-native style-classes pilot, second primitive (`tui_switch_style`) ─
+
+/// The driver's own fixed viewport, matched against
+/// [`switch_style_demo::SwitchStyleDemo::body_rect`]'s math by every test
+/// below — `Switch` paints no text label [`TuiDriver::find`] could locate,
+/// so these tests resolve each switch's own rect the same way the demo's
+/// `render` does, rather than hardcoding coordinates of their own.
+const SWITCH_STYLE_COLS: u16 = 60;
+const SWITCH_STYLE_ROWS: u16 = 6;
+
+/// `index`'s switch rect, computed exactly like
+/// [`switch_style_demo::SwitchStyleDemo::render`] computes it for a
+/// [`SWITCH_STYLE_COLS`]x[`SWITCH_STYLE_ROWS`] viewport (one line's worth
+/// of status bar at the bottom, per
+/// [`switch_style_demo::SwitchStyleDemo::body_rect`]).
+fn switch_style_rect(index: usize) -> quadraui::Rect {
+    let body = quadraui::Rect::new(
+        0.0,
+        0.0,
+        f32::from(SWITCH_STYLE_COLS),
+        f32::from(SWITCH_STYLE_ROWS) - 1.0,
+    );
+    switch_style_demo::SwitchStyleDemo::switch_rect(index, body)
+}
+
+/// Resting paint: every switch starts off, so each one's track reads
+/// `[● ]` (knob beside the opening bracket) regardless of which switch is
+/// classed — the class only ever touches colour, never the glyphs.
+#[test]
+fn switch_style_demo_paints_every_switch_off_at_rest() {
+    let driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+    let screen = driver.screen();
+    for index in 0..3 {
+        let rect = switch_style_rect(index);
+        let y = rect.y as usize;
+        let x0 = rect.x as usize;
+        let track: String = screen
+            .lines()
+            .nth(y)
+            .map(|line| line.chars().skip(x0).take(rect.width as usize).collect())
+            .unwrap_or_default();
+        assert_eq!(track, "[● ]", "switch {index} track:\n{screen}");
+    }
+}
+
+/// The core proof: hovering a switch styled with the `"accent-switch"`
+/// class changes its bracket colour, because the class's own `hover`
+/// branch sets [`quadraui::StyleOverride::border`] — a token `Switch`'s
+/// own cell painter never varies with hover on its own (only `focused`/
+/// `disabled` move it). Reverting the demo's `resolve(is_hovered, …)`
+/// call to a constant `false` makes this fail, because the bracket colour
+/// would then never move off its resting value.
+#[test]
+fn switch_style_demo_hover_changes_the_classed_switchs_bracket_colour() {
+    let mut driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+
+    // Index 1 ("Auto-save"), not index 0 ("Notifications") — index 0 is
+    // the demo's initially-*focused* switch, and `focused` already picks
+    // the accent-coloured bracket ahead of any `border` override (same
+    // precedence `Switch`'s own `cell_paint` always uses), which would
+    // mask the hover branch this test exists to pin.
+    let rect = switch_style_rect(1);
+    let (bx, by) = (rect.x as u16, rect.y as u16);
+    let resting = driver
+        .style_at(bx, by)
+        .expect("bracket cell should be on screen");
+
+    driver.mouse_move(f32::from(bx), f32::from(by));
+    driver.render();
+    let hovered = driver
+        .style_at(bx, by)
+        .expect("bracket cell should still be on screen while hovered");
+
+    assert_ne!(
+        hovered.fg,
+        resting.fg,
+        "hovering an \"accent-switch\"-classed switch must repaint its \
+         bracket through the class's own hover branch:\n{}",
+        driver.screen()
+    );
+}
+
+/// The unclassed "Telemetry" switch (index 2) has no `"accent-switch"`
+/// class applied, so its bracket colour must stay fixed under hover.
+#[test]
+fn switch_style_demo_hover_does_not_change_the_unclassed_switchs_bracket_colour() {
+    let mut driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+
+    let rect = switch_style_rect(2);
+    let (bx, by) = (rect.x as u16, rect.y as u16);
+    let resting = driver
+        .style_at(bx, by)
+        .expect("Telemetry's bracket cell should be on screen");
+
+    driver.mouse_move(f32::from(bx), f32::from(by));
+    driver.render();
+    let hovered = driver
+        .style_at(bx, by)
+        .expect("Telemetry's bracket cell should still be on screen while hovered");
+
+    assert_eq!(
+        hovered.fg,
+        resting.fg,
+        "hovering the unclassed switch must not move its bracket colour:\n{}",
+        driver.screen()
+    );
+}
+
+/// Clicking a switch still toggles it — the style-class wiring sits
+/// purely around the paint call and must not disturb routing.
+#[test]
+fn switch_style_demo_click_still_toggles_a_classed_switch() {
+    let mut driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+    driver.set_double_click_folding(false);
+
+    let rect = switch_style_rect(0);
+    driver.click(rect.x + 1.0, rect.y);
+
+    assert!(
+        driver.screen_contains("Notifications on"),
         "{}",
         driver.screen()
     );

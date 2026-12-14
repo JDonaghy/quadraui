@@ -290,6 +290,111 @@ macro_rules! define_style_override {
                 *self == Self::default()
             }
 
+            /// A builder starting point, equivalent to [`StyleOverride::default`]
+            /// (every token unset). Chain the per-token setters below —
+            /// generated one-for-one from [`style_override_tokens!`]'s own
+            /// table, under the same name this struct's module doc lists for
+            /// each token (`bg`, `padding`, …) — plus
+            /// [`Self::font_family`]/[`Self::font_size`]/[`Self::font_weight`]/
+            /// [`Self::hover`]/[`Self::pressed`]/[`Self::focus`] below, as a
+            /// fluent alternative to a struct literal with
+            /// `..StyleOverride::default()`:
+            ///
+            /// ```
+            /// use quadraui::{Color, StyleOverride};
+            ///
+            /// let over = StyleOverride::new()
+            ///     .bg(Color::rgb(10, 20, 30))
+            ///     .padding(8.0)
+            ///     .hover(|h| h.border(Color::rgb(90, 90, 90)));
+            ///
+            /// assert_eq!(over.bg, Some(Color::rgb(10, 20, 30)));
+            /// assert_eq!(over.padding, Some(8.0));
+            /// assert_eq!(
+            ///     over.hover.as_deref().and_then(|h| h.border),
+            ///     Some(Color::rgb(90, 90, 90)),
+            /// );
+            /// ```
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            $(
+                #[doc = concat!(
+                    "Builder setter for the `", stringify!($cfield),
+                    "` token — see this struct's own module doc for which ",
+                    "[`Theme`] field it resolves onto."
+                )]
+                pub fn $cfield(mut self, value: Color) -> Self {
+                    self.$cfield = Some(value);
+                    self
+                }
+            )*
+
+            $(
+                #[doc = concat!(
+                    "Builder setter for the `", stringify!($ffield),
+                    "` token — see this struct's own module doc for which ",
+                    "[`Theme`] field it resolves onto."
+                )]
+                pub fn $ffield(mut self, value: f32) -> Self {
+                    self.$ffield = Some(value);
+                    self
+                }
+            )*
+
+            $(
+                #[doc = concat!(
+                    "Builder setter for the `", stringify!($mfield),
+                    "` token — see this struct's own module doc for which ",
+                    "[`Style`] field it resolves onto."
+                )]
+                pub fn $mfield(mut self, value: $mty) -> Self {
+                    self.$mfield = Some(value);
+                    self
+                }
+            )*
+
+            /// Builder setter for [`Self::font_family`].
+            pub fn font_family(mut self, value: impl Into<String>) -> Self {
+                self.font_family = Some(value.into());
+                self
+            }
+
+            /// Builder setter for [`Self::font_size`].
+            pub fn font_size(mut self, value: f32) -> Self {
+                self.font_size = Some(value);
+                self
+            }
+
+            /// Builder setter for [`Self::font_weight`].
+            pub fn font_weight(mut self, value: FontWeight) -> Self {
+                self.font_weight = Some(value);
+                self
+            }
+
+            /// Builder setter for [`Self::hover`]: `build` receives a fresh
+            /// [`StyleOverride::default`] (the same starting point
+            /// [`Self::new`] gives) and returns the branch to box and store —
+            /// the builder equivalent of
+            /// `hover: Some(Box::new(StyleOverride { .. }))`.
+            pub fn hover(mut self, build: impl FnOnce(StyleOverride) -> StyleOverride) -> Self {
+                self.hover = Some(Box::new(build(StyleOverride::default())));
+                self
+            }
+
+            /// Builder setter for [`Self::pressed`]. See [`Self::hover`].
+            pub fn pressed(mut self, build: impl FnOnce(StyleOverride) -> StyleOverride) -> Self {
+                self.pressed = Some(Box::new(build(StyleOverride::default())));
+                self
+            }
+
+            /// Builder setter for [`Self::focus`]. See [`Self::hover`].
+            pub fn focus(mut self, build: impl FnOnce(StyleOverride) -> StyleOverride) -> Self {
+                self.focus = Some(Box::new(build(StyleOverride::default())));
+                self
+            }
+
             /// Applies this override onto `theme`, leaving every field
             /// this override didn't name unchanged. Every [`Theme`] field
             /// is named by either the colour or `theme_floats` group, so
@@ -1052,5 +1157,78 @@ mod tests {
         });
 
         assert_eq!(backend.theme(), Theme::default());
+    }
+
+    /// The builder's per-token setters round-trip onto the same fields a
+    /// struct literal would set directly — [`StyleOverride::new`] plus a
+    /// generated colour setter, a generated metric setter, and a
+    /// hand-written font setter all land on the field their doc says they
+    /// do.
+    #[test]
+    fn builder_setters_set_the_matching_fields() {
+        let over = StyleOverride::new()
+            .bg(Color::rgb(10, 20, 30))
+            .padding(8.0)
+            .font_family("Fira Code")
+            .font_size(14.0)
+            .font_weight(FontWeight::Bold);
+
+        assert_eq!(over.bg, Some(Color::rgb(10, 20, 30)));
+        assert_eq!(over.padding, Some(8.0));
+        assert_eq!(over.font_family, Some("Fira Code".to_string()));
+        assert_eq!(over.font_size, Some(14.0));
+        assert_eq!(over.font_weight, Some(FontWeight::Bold));
+    }
+
+    /// [`StyleOverride::hover`]/[`StyleOverride::pressed`]/
+    /// [`StyleOverride::focus`] each box a branch built from a fresh
+    /// [`StyleOverride::default`], the same base [`StyleOverride::new`]
+    /// starts from — matching a hand-built
+    /// `hover: Some(Box::new(StyleOverride { .. }))` field exactly.
+    #[test]
+    fn builder_state_branch_setters_match_a_hand_built_struct_literal() {
+        let built = StyleOverride::new()
+            .bg(Color::rgb(1, 1, 1))
+            .hover(|h| h.border(Color::rgb(2, 2, 2)))
+            .pressed(|p| p.border(Color::rgb(3, 3, 3)))
+            .focus(|f| f.border(Color::rgb(4, 4, 4)));
+
+        let literal = StyleOverride {
+            bg: Some(Color::rgb(1, 1, 1)),
+            hover: Some(Box::new(StyleOverride {
+                border: Some(Color::rgb(2, 2, 2)),
+                ..StyleOverride::default()
+            })),
+            pressed: Some(Box::new(StyleOverride {
+                border: Some(Color::rgb(3, 3, 3)),
+                ..StyleOverride::default()
+            })),
+            focus: Some(Box::new(StyleOverride {
+                border: Some(Color::rgb(4, 4, 4)),
+                ..StyleOverride::default()
+            })),
+            ..StyleOverride::default()
+        };
+
+        assert_eq!(built, literal);
+    }
+
+    /// The builder compiles and resolves against the same token table
+    /// [`style_override_tokens!`] generates [`StyleOverride`] itself from
+    /// — no second, hand-maintained token list backs it.
+    #[test]
+    fn builder_result_resolves_like_any_other_override() {
+        let over = StyleOverride::new()
+            .bg(Color::rgb(1, 1, 1))
+            .hover(|h| h.bg(Color::rgb(9, 9, 9)));
+
+        assert_eq!(
+            over.resolve(false, false, false).bg,
+            Some(Color::rgb(1, 1, 1))
+        );
+        assert_eq!(
+            over.resolve(true, false, false).bg,
+            Some(Color::rgb(9, 9, 9))
+        );
     }
 }
