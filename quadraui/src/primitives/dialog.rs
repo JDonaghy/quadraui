@@ -1157,7 +1157,7 @@ pub(crate) mod native_surface_paint {
             (dialog_layout.input_bounds, dialog.input.as_ref())
         {
             crate::primitives::toolbar::native_surface_paint::paint_embedded(
-                toolbar, input_b, surface, theme,
+                toolbar, input_b, surface, theme, style,
             );
         }
 
