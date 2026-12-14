@@ -10,6 +10,7 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-13
 ### Changed
 
 - `quadraui.app.Table` and `TreeTable`'s `on_column_resized` callback now receives `(col, overrides)` instead of `(col, width)`: `overrides` is the complete `column_overrides`-shaped list produced by the divider drag (the dragged column and the neighbor it traded space with), not just the dragged column's new width. Pass `overrides` straight back as `column_overrides` (for `Table`) or apply every non-`None` entry to that column's `ColumnDescriptor.width` (for `TreeTable`) (#3390).
