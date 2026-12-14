@@ -1782,6 +1782,7 @@ export interface StyleValue {
   diagnostic_info?: StyleColorValue | null;
   diagnostic_warning?: StyleColorValue | null;
   diff_added_bg?: StyleColorValue | null;
+  diff_changed_bg?: StyleColorValue | null;
   diff_padding_bg?: StyleColorValue | null;
   diff_removed_bg?: StyleColorValue | null;
   editor_active_background?: StyleColorValue | null;

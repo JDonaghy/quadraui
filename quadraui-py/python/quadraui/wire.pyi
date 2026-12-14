@@ -1825,6 +1825,7 @@ class StyleValue(TypedDict):
     diagnostic_info: NotRequired[Optional[StyleColorValue]]
     diagnostic_warning: NotRequired[Optional[StyleColorValue]]
     diff_added_bg: NotRequired[Optional[StyleColorValue]]
+    diff_changed_bg: NotRequired[Optional[StyleColorValue]]
     diff_padding_bg: NotRequired[Optional[StyleColorValue]]
     diff_removed_bg: NotRequired[Optional[StyleColorValue]]
     editor_active_background: NotRequired[Optional[StyleColorValue]]

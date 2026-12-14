@@ -94,10 +94,10 @@ pub fn row_colors(kind: DiffRowKind, theme: &Theme) -> (Color, Color, Color, Col
             theme.background,
         ),
         DiffRowKind::Changed => (
-            theme.git_deleted,
-            theme.diff_removed_bg,
-            theme.git_added,
-            theme.diff_added_bg,
+            theme.git_modified,
+            theme.diff_changed_bg,
+            theme.git_modified,
+            theme.diff_changed_bg,
         ),
         DiffRowKind::Removed => (
             theme.git_deleted,
@@ -1592,6 +1592,27 @@ mod tests {
         let (_, left_bg, _, right_bg) = row_colors(DiffRowKind::Same, &theme);
         assert_eq!(left_bg, theme.background);
         assert_eq!(right_bg, theme.background);
+    }
+
+    /// `Changed` paints the same colour on both sides (one modification,
+    /// not an independent removal-on-the-left plus addition-on-the-right)
+    /// — and that colour is `git_modified`/`diff_changed_bg`, distinct
+    /// from what `Removed`/`Added` each use.
+    #[test]
+    fn row_colors_changed_uses_uniform_modified_colour() {
+        let theme = Theme::default();
+        let (left_fg, left_bg, right_fg, right_bg) = row_colors(DiffRowKind::Changed, &theme);
+        assert_eq!(left_fg, theme.git_modified);
+        assert_eq!(left_bg, theme.diff_changed_bg);
+        assert_eq!(right_fg, theme.git_modified);
+        assert_eq!(right_bg, theme.diff_changed_bg);
+
+        let (removed_fg, removed_bg, ..) = row_colors(DiffRowKind::Removed, &theme);
+        let (_, _, added_fg, added_bg) = row_colors(DiffRowKind::Added, &theme);
+        assert_ne!(left_fg, removed_fg);
+        assert_ne!(left_bg, removed_bg);
+        assert_ne!(left_fg, added_fg);
+        assert_ne!(left_bg, added_bg);
     }
 
     /// `unified_row_style` assigns the conventional `-`/`+`/` ` prefixes.
