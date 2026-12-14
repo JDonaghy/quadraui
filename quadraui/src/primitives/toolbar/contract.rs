@@ -344,13 +344,13 @@ impl Primitive for Toolbar {
                 &translated,
                 surface,
                 theme,
+                style,
                 hovered.as_ref(),
                 pressed.as_ref(),
                 super::ToolbarPaintOptions {
                     valign: layout.valign,
                 },
             );
-            let _ = style;
         }
         #[cfg(not(any(
             feature = "gtk",

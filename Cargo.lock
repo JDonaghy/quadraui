@@ -3705,6 +3705,7 @@ dependencies = [
  "objc2",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-text",
  "serde",
  "serde_json",
 ]
@@ -3726,6 +3727,7 @@ dependencies = [
  "pythonize",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-text",
  "serde",
  "serde_json",
 ]

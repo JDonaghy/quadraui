@@ -328,6 +328,7 @@ use quadraui_binding_core::{decode_layout_node, decode_render_output, LayoutNode
 
 mod accelerators;
 mod clipboard;
+mod code_editor;
 mod metrics;
 mod overlays;
 mod platform;

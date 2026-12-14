@@ -316,7 +316,48 @@ that until the host sets the field. `AppMenu::view` does this: at
 widget both ways, once with a host that echoes every event back into the
 descriptor and once with a host that does not.
 
+## Composition work needs a capability survey before a build pass, not after
+
+First hit (2026-12-11, db_client showcase / #3375): an agent building a
+mixed-content toolbar row (action buttons alongside a `Checkbox` and a
+`ComboBox`) didn't know `Toolbar` already supports both non-button
+content (`ToolbarItemKind::Field`) and overflow
+(`ToolbarOverflow::Menu`/`::Clip`). It hand-positioned the extra widgets
+next to the real `Toolbar` instead, which meant the row had zero reflow
+behaviour and silently overlapped at any width narrower than the one
+size every build/review pass happened to render at. The capability
+existed; no pass of grep, review, or screenshot testing ever looked for
+it, because nothing in the build asked "does a primitive already do
+this" before the composition was written.
+
+This isn't specific to this one bug. quadraui has essentially no
+footprint in any model's training data, so an agent has to *rediscover*
+every non-obvious composition pattern from the source each session —
+there is no muscle memory to fall back on the way there is for a
+mainstream framework. Left to its own judgment under time pressure, an
+agent defaults to the fastest-looking path (hand-roll it) over the
+correct one (read the primitive, or query `graphify-out/` for it)
+unless the fastest path is explicitly closed off.
+
+The rule: **before writing code that composes more than one primitive
+into a nontrivial layout, spend a dedicated pass establishing what the
+primitives involved already support** — read the primitive's own
+source/doc comments for the capability in question, or run `graphify
+explain "<primitive>"` / `graphify query` for it — and treat anything
+found as the required mechanism, not a nice-to-have. A build step that
+skips straight to writing the composition, with no prior "what does
+this already do" step, reliably reinvents something the library already
+had. The repo-root `CLAUDE.md`'s "extend, don't fork" section carries
+this as a standing rule.
+
 ## What NOT to do
+
+- **Don't let a composition task skip straight to code.** An agent (or a
+  human unfamiliar with the codebase) composing several primitives
+  together surveys what each one already supports — overflow, embedded
+  non-button content, controlled/uncontrolled state — before writing the
+  composition. See *Composition work needs a capability survey before a
+  build pass, not after*.
 
 - **Don't re-derive layouts with different inputs in click vs paint.**
   Two independent layout computations that can diverge is the

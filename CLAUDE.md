@@ -17,6 +17,16 @@ existing one and **build from its parts**. A widget that combines existing ones
 existing descriptor, calls its layout, and paints through its helpers. It does not
 get its own copy of them.
 
+- **Survey the primitives involved before composing them.** Before writing layout
+  code that combines more than one primitive, read each primitive's own source/doc
+  comments — or run `graphify explain "<primitive>"` / `graphify query` — for the
+  specific capability your composition needs (overflow, embedded non-button
+  content, a controlled/uncontrolled mode, …), and treat anything found as the
+  required mechanism, not a nice-to-have. quadraui has no footprint in any model's
+  training data, so "I don't remember this having that" is not evidence it's
+  missing — check, don't assume. A composition built without this step reliably
+  reinvents something the library already had; see `docs/LESSONS.md`'s
+  "Composition work needs a capability survey before a build pass, not after."
 - **If the part you need isn't callable, extracting it is in scope.** That applies
   when it is private, inside a monolithic `paint`/`draw_*_inner` function, or tied
   to one row type. Do it even when the file is outside your issue's `## Files`, and

@@ -49,6 +49,7 @@
   },
   "files": [
     "README.md",
+    "AGENTS.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "dist/",

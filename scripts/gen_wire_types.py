@@ -55,6 +55,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PY_OUT = REPO_ROOT / "quadraui-py" / "python" / "quadraui" / "wire.pyi"
 TS_OUT = REPO_ROOT / "quadraui-node" / "js" / "wire.d.ts"
 LIB_RS = REPO_ROOT / "quadraui-py" / "src" / "lib.rs"
+# `CodeEditorHandle` (quadraui#3273) is the first `#[pymethods]` class not
+# declared directly in `lib.rs` -- every one before it lived there inline.
+# `render_pyi_stub` just needs its text concatenated onto `lib.rs`'s own
+# (order doesn't matter to the brace-scanning parser); nothing else here
+# treats `LIB_RS` as the sole source, so this is the one place a future
+# class split into its own module needs to be added too.
+CODE_EDITOR_RS = REPO_ROOT / "quadraui-py" / "src" / "code_editor.rs"
 STUB_OUT = REPO_ROOT / "quadraui-py" / "python" / "quadraui" / "_quadraui.pyi"
 DOC_OUT = REPO_ROOT / "docs" / "bindings-wire-format.md"
 
@@ -1008,14 +1015,21 @@ def _parse_impl_block(src: str, open_brace_idx: int) -> List[RustMethod]:
     return methods
 
 
-# The four `#[pymethods]` classes `lib.rs` has always declared. Any one of
-# them parsing to zero methods is this parser's own signal that something
-# went wrong upstream of it (a brace inside a string/char literal or
-# comment confusing `_find_matching`'s raw-text brace count, an attribute
-# between `#[pymethods]` and `impl` the detection regex doesn't expect) --
+# The `#[pymethods]` classes `main()`'s combined `lib.rs` + `code_editor.rs`
+# source has always declared. Any one of them parsing to zero methods is
+# this parser's own signal that something went wrong upstream of it (a
+# brace inside a string/char literal or comment confusing
+# `_find_matching`'s raw-text brace count, an attribute between
+# `#[pymethods]` and `impl` the detection regex doesn't expect) --
 # [`parse_pymethods`] asserts this floor so that kind of silent truncation
 # fails generation loudly instead of quietly shipping a thinner stub.
-_EXPECTED_PYMETHODS_CLASSES = ("QuiApp", "QuiShellApp", "QuiAppWaker", "QuiAppActions")
+_EXPECTED_PYMETHODS_CLASSES = (
+    "QuiApp",
+    "QuiShellApp",
+    "QuiAppWaker",
+    "QuiAppActions",
+    "CodeEditorHandle",
+)
 
 
 def parse_pymethods(src: str, check_floor: bool = True) -> "Dict[str, List[RustMethod]]":
@@ -1445,7 +1459,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     defs = get_defs()
     py_text = render_python(defs)
     ts_text = render_typescript(defs)
-    stub_text = render_pyi_stub(LIB_RS.read_text())
+    stub_text = render_pyi_stub(LIB_RS.read_text() + "\n" + CODE_EDITOR_RS.read_text())
     doc_text = render_doc_page(DOC_OUT.read_text(), defs)
 
     outputs = ((PY_OUT, py_text), (TS_OUT, ts_text), (STUB_OUT, stub_text), (DOC_OUT, doc_text))

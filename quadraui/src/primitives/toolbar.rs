@@ -113,6 +113,17 @@ fn default_true() -> bool {
 /// the `with_*` builder per field below (or `Default`), never an
 /// exhaustive struct literal.
 ///
+/// # Before placing a widget next to a `Toolbar` instead of in it
+///
+/// [`Self::overflow`] only reflows items inside [`Self::buttons`]; a
+/// widget hand-positioned beside the bar gets no reflow and will overlap
+/// at reduced width (real incident: #3375). Check these
+/// [`ToolbarButton`] variants first: `Action { is_active, .. }` for a
+/// toggle, [`ToolbarButton::Field`] for a search/filter box (embeds a
+/// `TextField` specifically, not an arbitrary widget), `MenuButton` for
+/// a dropdown picker, `Group` for a labelled cluster. If none fit, that's
+/// a real gap — flag it, don't hand-roll around it.
+///
 /// # Examples
 ///
 /// ```
@@ -1964,8 +1975,12 @@ impl Toolbar {
     /// each taking the width returned by `measure`. Items that would
     /// extend past `bar_width` are clipped: they appear in
     /// `visible_items` with truncated bounds (or `width == 0` if they
-    /// would start beyond the edge). Apps that need overflow handling
-    /// (chevron menu) compose that outside the primitive.
+    /// would start beyond the edge). **Ignores [`Self::overflow`]
+    /// entirely** — always clips, regardless of that field's value. For
+    /// real overflow handling, call [`Self::layout_with_overflow`]
+    /// directly, or reach this type through the widget contract
+    /// ([`crate::primitive::Primitive::layout`]), which already resolves
+    /// `Self::overflow` for you — that's the path to prefer.
     ///
     /// `bar_height` is shared by every item. Numeric arguments share
     /// the same unit; the primitive itself is unit-agnostic.
@@ -2001,7 +2016,9 @@ impl Toolbar {
     /// [`Self::layout`], plus [`ToolbarLayoutOptions`]: `options.orientation`
     /// picks the main axis buttons flow along (see [`ToolbarOrientation`]),
     /// and a [`ToolbarButton::Spacer`] in [`Self::buttons`] pushes every
-    /// item after it to the bar's trailing edge.
+    /// item after it to the bar's trailing edge. Also ignores
+    /// [`Self::overflow`] like [`Self::layout`] does — see that method's
+    /// doc for the alternative.
     ///
     /// With no `Spacer` present this is bit-for-bit identical to the
     /// pre-`Spacer` algorithm on either axis: items pack from
@@ -2732,6 +2749,7 @@ pub(crate) mod native_surface_paint {
         rect: Rect,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
     ) -> ToolbarLayout {
         struct SurfaceMeasure<'a>(&'a dyn PaintSurface);
         impl crate::primitives::layout_metrics::TextMeasure for SurfaceMeasure<'_> {
@@ -2754,6 +2772,7 @@ pub(crate) mod native_surface_paint {
             &layout,
             surface,
             theme,
+            style,
             None,
             None,
             ToolbarPaintOptions::default(),
@@ -2769,11 +2788,13 @@ pub(crate) mod native_surface_paint {
     /// is an alternate, host-driven hover source — a button paints hovered
     /// when either names it. `options.valign` resolves where text paints
     /// within a slot taller than one text row — see [`valign_offset_y`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         bar: &Toolbar,
         layout: &ToolbarLayout,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         hovered_id: Option<&WidgetId>,
         pressed_id: Option<&WidgetId>,
         options: ToolbarPaintOptions,
@@ -2858,16 +2879,9 @@ pub(crate) mod native_surface_paint {
                     // `is_pressed` (there is no separate "toggled on"
                     // visual in `Button`, so pressed is the closest
                     // match — this mirrors `tui::toolbar`'s own
-                    // pressed > ... > is_active priority). `Style::
-                    // default()` stands in for a live `&Style`: this fn
-                    // takes no `&Style` parameter, so a host's
-                    // `Backend::set_style` override doesn't reach a
-                    // spec-backed toolbar button's corner radius/padding
-                    // — same limit `ButtonSpec::min_cell_width`'s TUI
-                    // sibling has no such gap for, since TUI has no
-                    // sub-cell geometry to miss. A `spec: None` action
-                    // keeps painting through the plain pill/label path
-                    // below, unchanged.
+                    // pressed > ... > is_active priority). A `spec: None`
+                    // action keeps painting through the plain pill/label
+                    // path below, unchanged.
                     if let Some(spec) = spec {
                         let mut resolved = spec.clone();
                         resolved.disabled = resolved.disabled || !*enabled;
@@ -2877,7 +2891,7 @@ pub(crate) mod native_surface_paint {
                             surface,
                             theme,
                             item,
-                            &Style::default(),
+                            style,
                             is_hovered,
                             is_pressed || *is_active,
                         );
@@ -2961,6 +2975,7 @@ pub(crate) mod native_surface_paint {
                         items,
                         surface,
                         theme,
+                        style,
                         hovered_id,
                         pressed_id,
                         options,
@@ -3117,12 +3132,25 @@ pub(crate) mod native_surface_paint {
         items: &[ToolbarButton],
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         hovered_id: Option<&WidgetId>,
         pressed_id: Option<&WidgetId>,
         options: ToolbarPaintOptions,
         caption: Option<&str>,
     ) {
-        surface.surface_stroke_rect(item, theme.separator, 1.0);
+        // `style.corner_radius` (the general container radius, not the
+        // narrower `style.button_radius` individual buttons use below) —
+        // matches the Electron reference's own distinction between a
+        // toolbar group's `--radius-sm` and a button's own `--radius-input`.
+        // The subtle fill behind the border (matching the reference's own
+        // `.toolbar__group { background: rgba(0, 0, 0, 0.15) }`) reads
+        // correctly on every pixel backend's own alpha compositing.
+        surface.surface_fill_rounded_rect(
+            item,
+            style.corner_radius,
+            Color::rgba(0, 0, 0, 38), // 0.15 * 255 ≈ 38
+        );
+        surface.surface_stroke_rounded_rect(item, style.corner_radius, theme.separator, 1.0);
 
         let content_bounds = group_children.first().map(|c| c.bounds).unwrap_or(item);
 
@@ -3168,7 +3196,7 @@ pub(crate) mod native_surface_paint {
                     surface,
                     theme,
                     r,
-                    &Style::default(),
+                    style,
                     is_hovered,
                     is_pressed || *is_active,
                 );
