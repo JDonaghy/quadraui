@@ -8,11 +8,16 @@
 use crate::cell_surface::{solid_style, CellSurface};
 use crate::event::Rect;
 use crate::primitives::diff_view::{
-    row_colors, unified_hunk_header, unified_row_style, unified_row_text, DiffLineContent,
-    DiffMode, DiffView, DiffViewGeometry,
+    row_colors, side_by_side_markers, unified_hunk_header, unified_row_style, unified_row_text,
+    DiffLineContent, DiffMode, DiffView, DiffViewGeometry,
 };
 use crate::theme::Theme;
 use crate::types::Color;
+
+/// Placeholder drawn in place of text on the side-by-side side with no
+/// counterpart line (a `Removed` row's right side, an `Added` row's
+/// left side).
+const NO_COUNTERPART: &str = "—";
 
 /// A geometry rect as whole cells.
 struct CellRect {
@@ -99,18 +104,20 @@ fn paint_side_by_side(
         };
         let row = flat[row_idx];
         let (left_fg, left_bg, right_fg, right_bg) = row_colors(row.kind, theme);
+        let (left_marker, right_marker) = side_by_side_markers(row.kind);
+        let text_fg = theme.foreground;
 
         let left_r = cell_rect(line.left.expect("side-by-side row has left bounds"));
         let right_r = cell_rect(line.right.expect("side-by-side row has right bounds"));
         let divider_r = cell_rect(line.divider.expect("side-by-side row has divider bounds"));
 
-        blank_run(cells, left_r.x, left_r.y, left_r.width, left_fg, left_bg);
+        blank_run(cells, left_r.x, left_r.y, left_r.width, text_fg, left_bg);
         blank_run(
             cells,
             right_r.x,
             right_r.y,
             right_r.width,
-            right_fg,
+            text_fg,
             right_bg,
         );
         cells.put_char(
@@ -119,25 +126,55 @@ fn paint_side_by_side(
             '│',
             solid_style(theme.border_fg, left_bg),
         );
-        if let Some(text) = &row.left {
-            text_in(
-                cells,
+
+        if left_r.width > 0 {
+            cells.put_char(
                 left_r.x,
                 left_r.y,
-                left_r.width,
-                text,
-                left_fg,
+                left_marker,
+                solid_style(left_fg, left_bg),
+            );
+        }
+        if right_r.width > 0 {
+            cells.put_char(
+                right_r.x,
+                right_r.y,
+                right_marker,
+                solid_style(right_fg, right_bg),
+            );
+        }
+
+        let left_text = row.left.as_deref().unwrap_or(NO_COUNTERPART);
+        let right_text = row.right.as_deref().unwrap_or(NO_COUNTERPART);
+        let left_text_fg = if row.left.is_some() {
+            text_fg
+        } else {
+            theme.muted_fg
+        };
+        let right_text_fg = if row.right.is_some() {
+            text_fg
+        } else {
+            theme.muted_fg
+        };
+        if left_r.width > 1 {
+            text_in(
+                cells,
+                left_r.x + 1,
+                left_r.y,
+                left_r.width - 1,
+                left_text,
+                left_text_fg,
                 left_bg,
             );
         }
-        if let Some(text) = &row.right {
+        if right_r.width > 1 {
             text_in(
                 cells,
-                right_r.x,
+                right_r.x + 1,
                 right_r.y,
-                right_r.width,
-                text,
-                right_fg,
+                right_r.width - 1,
+                right_text,
+                right_text_fg,
                 right_bg,
             );
         }

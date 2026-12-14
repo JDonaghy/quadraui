@@ -184,3 +184,43 @@ fn tab_in_unified_mode_bubbles() {
     driver.press_named(NamedKey::Tab);
     assert!(events(&driver).is_empty(), "{:?}", events(&driver));
 }
+
+/// Regression: side-by-side mode must not tint body text by row status
+/// (only the pane background does), and the side with no counterpart
+/// line must show a "—" placeholder instead of staying blank. Status
+/// is carried by a narrow marker glyph in front of each pane's text.
+#[test]
+fn removed_row_marks_the_missing_side_with_a_placeholder() {
+    let removed_view = DiffView {
+        id: diff_id(),
+        left: String::new(),
+        right: String::new(),
+        left_label: None,
+        right_label: None,
+        hunks: vec![DiffHunk {
+            left_start: 1,
+            right_start: 1,
+            rows: vec![DiffRow {
+                left: Some("gone".to_string()),
+                right: None,
+                kind: DiffRowKind::Removed,
+            }],
+        }],
+        mode: DiffMode::SideBySide,
+        editability: DiffEditability::ReadOnly,
+        scroll_offset: 0,
+        focused_pane: DiffPane::Left,
+        has_focus: false,
+    };
+    let driver = one_widget::driver(removed_view, AREA, COLS, ROWS, apply);
+    assert!(
+        driver.screen_contains("-gone"),
+        "expected a '-' status marker directly before the left text:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("—"),
+        "expected a placeholder for the right side, which has no counterpart:\n{}",
+        driver.screen()
+    );
+}
