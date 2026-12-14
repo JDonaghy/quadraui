@@ -1075,6 +1075,11 @@ path = "examples/tui_style_classes.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_switch_style"
+path = "examples/tui_switch_style.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_tooltip"
 path = "examples/tui_tooltip.rs"
 required-features = ["tui"]

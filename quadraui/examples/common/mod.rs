@@ -89,6 +89,13 @@
 //!   tracks. A third, unclassed button shows the same `Primary` variant's
 //!   plain theme look for contrast. TUI-only (`tui_style_classes`) — see
 //!   the module's own doc for why.
+//! - [`SwitchStyleDemo`] (in [`switch_style_demo`]) — the same styling
+//!   shape's second pilot primitive: an `"accent-switch"` class (built
+//!   with [`quadraui::StyleOverride`]'s builder setters rather than a
+//!   struct literal) with its own `hover` branch, applied to two
+//!   `Switch`es the same way [`StyleClassesDemo`] applies `"primary"` to
+//!   two `Button`s. A third, unclassed switch shows for contrast.
+//!   TUI-only (`tui_switch_style`) — see the module's own doc for why.
 
 // Each example uses a subset of the shared items, so dead-code +
 // unused-import warnings are expected and not actionable here.
@@ -227,6 +234,7 @@ pub mod split_tree_app;
 pub mod status_bar_priority_demo;
 pub mod style_classes_demo;
 pub mod submenu_app;
+pub mod switch_style_demo;
 pub mod tab_bar_reorder_demo;
 pub mod tab_chrome_demo;
 pub mod tab_group_demo;
