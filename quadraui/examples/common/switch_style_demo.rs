@@ -30,8 +30,8 @@
 //! - Enter / Space        toggle the focused switch
 //! - click a switch       focus + toggle it
 //! - hover "Notifications"/"Auto-save"  the bracket colour changes (the
-//!                         style class's own `hover` branch); hovering
-//!                         "Telemetry" does not
+//!   style class's own `hover` branch); hovering
+//!   "Telemetry" does not
 //! - q / Esc              quit
 
 use std::cell::Cell;
@@ -166,7 +166,7 @@ impl AppLogic for SwitchStyleDemo {
         let theme = backend.theme();
         let interaction = quadraui::interaction::ambient_interaction();
 
-        for index in 0..SWITCH_IDS.len() {
+        for (index, _) in CLASSED.iter().enumerate().take(SWITCH_IDS.len()) {
             let rect = Self::switch_rect(index, body);
             self.switch_rects[index].set(rect);
             let switch = self.switch(index);
