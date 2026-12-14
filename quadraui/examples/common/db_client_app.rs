@@ -4865,7 +4865,11 @@ impl ShellApp for DbClientApp {
                     (body.height - band_h).max(0.0),
                 );
                 self.er_canvas_rect.set(Some(canvas_rect));
-                let canvas = self.build_er_canvas(canvas_rect);
+                let canvas = self.build_er_canvas(
+                    canvas_rect,
+                    backend.theme().background,
+                    backend.char_width(),
+                );
                 backend.draw_primitive(canvas_rect, &canvas);
             }
             TabKind::Query => {
@@ -6991,19 +6995,34 @@ impl DbClientApp {
         button
     }
 
-    /// Builds the ER diagram's whole [`Canvas`] — every [`ER_EDGES`]
-    /// line first (so tables paint over them, same z-order as the
-    /// Electron reference's `draw()`), then every [`ER_TABLES`] box —
-    /// all coordinates passed through [`DbClientApp::er_to_local`] so
-    /// painting always reflects the current pan/zoom.
-    fn build_er_canvas(&self, rect: Rect) -> Canvas {
+    /// Builds the ER diagram's whole [`Canvas`] — a full-bounds background
+    /// fill first, then every [`ER_EDGES`] line (so tables paint over
+    /// them, same z-order as the Electron reference's `draw()`), then
+    /// every [`ER_TABLES`] box — all coordinates passed through
+    /// [`DbClientApp::er_to_local`] so painting always reflects the
+    /// current pan/zoom.
+    ///
+    /// The background fill matters specifically for TUI: `canvas.rs`'s
+    /// own module doc says a `TextRun`'s cell always repaints
+    /// `theme.background` under itself, and an unfilled shape cell falls
+    /// back to the same colour, so without an explicit fill here those
+    /// cells show `bg` while the untouched canvas cells around them show
+    /// whatever the frame clear used instead — a visible seam around
+    /// every braille-degraded edge line and column row. Declaring this
+    /// fill first (`canvas.rs`'s own "background fill declared before a
+    /// label" pattern) makes both agree.
+    fn build_er_canvas(&self, rect: Rect, bg: Color, char_w: f32) -> Canvas {
         let scale = self.er_effective_scale(rect);
         let mut ops = Vec::new();
+        ops.push(DrawOp::Rect {
+            rect: Self::snap_rect_to_whole_cells(rect),
+            color: bg,
+        });
         for edge in ER_EDGES {
             self.er_edge_ops(rect, edge, scale, &mut ops);
         }
         for table in ER_TABLES {
-            self.er_table_ops(rect, table, scale, &mut ops);
+            self.er_table_ops(rect, table, scale, char_w, &mut ops);
         }
         Canvas {
             id: WidgetId::new(ER_CANVAS_ID),
@@ -7011,6 +7030,35 @@ impl DbClientApp {
             regions: Vec::new(),
             focusable: false,
         }
+    }
+
+    /// Truncates `text` to the widest prefix (plus a trailing `…`) that
+    /// fits within `width` units at `char_w` units per character —
+    /// `DrawOp::TextRun`'s own declared `rect` is advisory-only on TUI
+    /// (not used for clipping — only an active `PushClip` does that, per
+    /// `canvas.rs`'s own module doc), so an overlong column name/type
+    /// just overwrites whatever is painted after it instead of stopping
+    /// at its own column boundary. `char_w` is `1.0` on TUI (raw
+    /// character cells) and the real glyph advance on GUI backends, so
+    /// this clips correctly on both rather than assuming cell units.
+    fn truncate_to_width(text: &str, width: f32, char_w: f32) -> String {
+        if char_w <= 0.0 {
+            return text.to_string();
+        }
+        let max_chars = (width / char_w).floor().max(0.0) as usize;
+        let len = text.chars().count();
+        if len <= max_chars {
+            return text.to_string();
+        }
+        if max_chars == 0 {
+            return String::new();
+        }
+        if max_chars == 1 {
+            return text.chars().take(1).collect();
+        }
+        let mut truncated: String = text.chars().take(max_chars - 1).collect();
+        truncated.push('…');
+        truncated
     }
 
     /// Snaps `rect`'s four edges to whole units so a flat [`DrawOp::Rect`]
@@ -7037,7 +7085,14 @@ impl DbClientApp {
     /// with the table name, and one row per column with a key-icon
     /// marker on PK columns and an arrow marker on FK columns — matching
     /// the Electron reference's `drawTable`.
-    fn er_table_ops(&self, rect: Rect, table: &ErTable, scale: f32, ops: &mut Vec<DrawOp>) {
+    fn er_table_ops(
+        &self,
+        rect: Rect,
+        table: &ErTable,
+        scale: f32,
+        char_w: f32,
+        ops: &mut Vec<DrawOp>,
+    ) {
         let top_left = self.er_to_local(rect, Point::new(table.x, table.y));
         let card = Rect::new(
             top_left.x,
@@ -7085,8 +7140,18 @@ impl DbClientApp {
         for (i, col) in table.columns.iter().enumerate() {
             let row_y = card.y + header_h + i as f32 * row_h;
             if i % 2 == 1 {
+                // Snapped to whole cells so this reads as a flat subtle
+                // tint on TUI (`canvas.rs`'s own fast path), not braille
+                // dithering — the unsnapped version essentially never
+                // landed on cell boundaries, same issue the card/header
+                // fills above already had.
                 ops.push(DrawOp::Rect {
-                    rect: Rect::new(card.x + 1.0, row_y, (card.width - 2.0).max(0.0), row_h),
+                    rect: Self::snap_rect_to_whole_cells(Rect::new(
+                        card.x + 1.0,
+                        row_y,
+                        (card.width - 2.0).max(0.0),
+                        row_h,
+                    )),
                     color: Color::rgb(255, 255, 255).with_alpha(0.02),
                 });
             }
@@ -7104,24 +7169,26 @@ impl DbClientApp {
             } else {
                 Color::rgb(204, 204, 204)
             };
+            // Available width is measured from the text's own start (past
+            // the `8.0 * scale` left padding), not from `card.x` — the
+            // type column starts at `card.x + card.width * 0.55`
+            // regardless of that padding, so a width measured from
+            // `card.x` overstates how much room the name text actually
+            // has before the type column's own text starts overwriting
+            // it (declared-order Pass 2 painting has no per-op clip to
+            // stop that, this file's `truncate_to_width` is what does).
+            let name_width = (card.width * 0.55 - 8.0 * scale).max(1.0);
+            let name_text =
+                Self::truncate_to_width(&format!("{marker}{}", col.name), name_width, char_w);
             ops.push(DrawOp::TextRun {
-                rect: Rect::new(
-                    card.x + 8.0 * scale,
-                    row_y,
-                    (card.width * 0.55).max(1.0),
-                    row_h,
-                ),
-                text: format!("{marker}{}", col.name),
+                rect: Rect::new(card.x + 8.0 * scale, row_y, name_width, row_h),
+                text: name_text,
                 color: name_color,
             });
+            let ty_width = (card.width * 0.45 - 8.0 * scale).max(1.0);
             ops.push(DrawOp::TextRun {
-                rect: Rect::new(
-                    card.x + card.width * 0.55,
-                    row_y,
-                    (card.width * 0.45 - 8.0 * scale).max(1.0),
-                    row_h,
-                ),
-                text: col.ty.to_string(),
+                rect: Rect::new(card.x + card.width * 0.55, row_y, ty_width, row_h),
+                text: Self::truncate_to_width(col.ty, ty_width, char_w),
                 color: Color::rgb(157, 157, 157),
             });
         }

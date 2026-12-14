@@ -15896,3 +15896,101 @@ fn db_client_app_os_nerd_fonts_guess_enables_on_non_windows() {
          default except on Windows"
     );
 }
+
+/// Every cell a braille-degraded ER-diagram edge line touches shares its
+/// background with genuinely empty canvas space, not a mismatched
+/// `theme.background` default — `db_client_app.rs`'s own `build_er_canvas`
+/// declares an explicit whole-canvas background fill first (`canvas.rs`'s
+/// own "background fill declared before a label" pattern) specifically so
+/// these agree. Before that fill existed, every braille cell painted
+/// `theme.background` while the untouched canvas cells around it kept
+/// whatever the frame clear used, visible as a seam around every edge
+/// line and column row.
+#[test]
+fn db_client_app_er_diagram_edge_lines_match_the_canvas_background() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open ER diagram").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open ER diagram action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    // The *last* (bottom-most) braille cell, not the first — an edge
+    // line's dots nearest a table's header row can legitimately share
+    // the header's own solid fill colour, which is not the bug this
+    // test guards against. The lines this diagram draws run well below
+    // every card by the bottom of the canvas, clear of any card fill.
+    let (row, col) = screen
+        .lines()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            line.chars()
+                .position(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+                .map(|col| (row, col))
+        })
+        .last()
+        .unwrap_or_else(|| panic!("a braille-degraded edge line should be painted:\n{screen}"));
+
+    let line_bg = driver
+        .style_at(col as u16, row as u16)
+        .expect("the braille cell should be on screen")
+        .bg;
+    // Far right of the canvas pane, well clear of any table card or edge
+    // line — genuinely untouched canvas space on this row.
+    let empty_bg = driver
+        .style_at(95, row as u16)
+        .expect("the far-right canvas column should be on screen")
+        .bg;
+    assert_eq!(
+        line_bg, empty_bg,
+        "a braille edge-line cell's background should match untouched \
+         canvas space, not a mismatched default:\n{screen}"
+    );
+}
+
+/// A column whose name/type text is wider than its half of the card
+/// clips with a trailing `…` instead of running into the adjacent
+/// column's text — `DrawOp::TextRun`'s own `rect` isn't used for
+/// clipping on TUI (only an active `PushClip` is, per `canvas.rs`'s own
+/// module doc), so Pass 2 paints every `TextRun` in declared order with
+/// no per-op bound, and a later column's text simply overwrites an
+/// earlier column's trailing cells wherever they'd otherwise collide.
+/// `er_table_ops` truncates each column's name/type text itself before
+/// building the op, sized to the gap before the *next* column's text
+/// actually starts (not the nominal half-card split), so the two never
+/// collide.
+#[test]
+fn db_client_app_er_diagram_long_column_text_clips_instead_of_overlapping() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open ER diagram").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open ER diagram action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains('…'),
+        "a long column name/type (e.g. \"created_at\"/\"TIMESTAMP\") should \
+         truncate with an ellipsis rather than overlapping the next \
+         column:\n{screen}"
+    );
+    assert!(
+        !screen.contains("created_atTIMESTAMP") && !screen.contains("placed_atTIMESTAMP"),
+        "a column's name text must not run directly into the adjacent \
+         type column's text with no boundary between them:\n{screen}"
+    );
+}
