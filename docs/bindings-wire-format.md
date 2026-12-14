@@ -718,6 +718,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`TextDisplayLine`](#wire-textdisplayline)
 - [`TextField`](#wire-textfield)
 - [`TextInput`](#wire-textinput)
+- [`TextTransformValue`](#wire-texttransformvalue)
 - [`TimeOfDay`](#wire-timeofday)
 - [`ToggleGroupItem`](#wire-togglegroupitem)
 - [`Toolbar`](#wire-toolbar)
@@ -4079,6 +4080,7 @@ A node's `"style"` override, scoped to its subtree: every `Theme` colour token a
 | `tab_padding_x` | `number \| null` | no |  |
 | `tab_preview_active_fg` | `StyleColorValue \| null` | no |  |
 | `tab_preview_inactive_fg` | `StyleColorValue \| null` | no |  |
+| `text_transform` | `TextTransformValue \| null` | no |  |
 | `title_fg` | `StyleColorValue \| null` | no |  |
 | `toolbar_height` | `number \| null` | no |  |
 | `tooltip_auto_dismiss_ms` | `number \| null` | no |  |
@@ -4411,6 +4413,11 @@ Multi-line text input. Text is stored as one entry per line — empty lines are 
 | `placeholder` | `string \| null` | no | Optional placeholder shown when `lines` is empty or contains a single empty string. |
 | `scroll_col` | `number` | no | Horizontal scroll, in char columns. |
 | `scroll_offset` | `number` | no | First visible line index. |
+
+<a id="wire-texttransformvalue"></a>
+#### `TextTransformValue`
+
+Alias for `"none" | "uppercase" | "lowercase" | "capitalize"`.
 
 <a id="wire-timeofday"></a>
 #### `TimeOfDay`

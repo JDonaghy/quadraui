@@ -234,6 +234,8 @@ mod tab_mnemonics_demo;
 mod text_display_wrap_demo;
 #[path = "../examples/common/text_input_demo.rs"]
 mod text_input_demo;
+#[path = "../examples/common/text_transform_demo.rs"]
+mod text_transform_demo;
 #[path = "../examples/common/toast_actions_app.rs"]
 mod toast_actions_app;
 #[path = "../examples/common/toast_app.rs"]
@@ -330,6 +332,7 @@ use tab_icons_demo::TabIconsDemo;
 use tab_mnemonics_demo::TabMnemonicsDemo;
 use text_display_wrap_demo::{TextDisplayWrapDemo, TAIL_MARKER};
 use text_input_demo::TextInputDemo;
+use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
@@ -15380,6 +15383,56 @@ fn switch_style_demo_click_still_toggles_a_classed_switch() {
 
     assert!(
         driver.screen_contains("Notifications on"),
+        "{}",
+        driver.screen()
+    );
+}
+
+// ── `text_transform` style token (`tui_text_transform`) ───────────────────
+
+/// The plain (first) button paints its lower-case label unchanged; the
+/// `Uppercase`-overridden (second) button paints it upper-cased; the
+/// `Capitalize`-overridden (third) paints it with its one word's first
+/// letter upper-cased too — [`text_transform_demo::TextTransformDemo`]'s
+/// own doc for why all three share the identical "save" label. Reverting
+/// [`quadraui::with_scoped_style`]'s call in the demo to a bare
+/// `draw_dyn` makes the second/third assertions fail, because the pushed
+/// `Style::text_transform` would never reach `Button`'s own paint.
+#[test]
+fn text_transform_demo_paints_each_buttons_own_transform() {
+    let driver = TuiDriver::new(TextTransformDemo::new(), 60, 6);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save"),
+        "the plain button's label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE"),
+        "the Uppercase-overridden button's label must paint upper-cased:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Save"),
+        "the Capitalize-overridden button's label must paint with its first \
+         letter upper-cased:\n{screen}"
+    );
+}
+
+/// Clicking a transformed button still activates it — the token sits
+/// purely around the paint call and must not disturb routing or the
+/// button's own (untransformed) id/label the app's own event handling
+/// reads.
+#[test]
+fn text_transform_demo_click_still_activates_a_transformed_button() {
+    let mut driver = TuiDriver::new(TextTransformDemo::new(), 60, 6);
+    driver.set_double_click_folding(false);
+
+    let (x, y) = driver
+        .find("SAVE")
+        .unwrap_or_else(|| panic!("SAVE should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("Activated button 2"),
         "{}",
         driver.screen()
     );

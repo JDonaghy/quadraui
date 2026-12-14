@@ -91,7 +91,7 @@
 
 use std::collections::HashMap;
 
-use crate::{Backend, CellOverflow, Color, Style, Theme};
+use crate::{Backend, CellOverflow, Color, Style, TextTransform, Theme};
 
 /// Lists every colour field (`$struct_field => $theme_field`, same
 /// identifier on both sides except the semantic aliases this module's
@@ -214,6 +214,8 @@ macro_rules! style_override_tokens {
                     => with_status_bar_cell_overflow => opt_cell_overflow,
                 list_cell_overflow: CellOverflow
                     => with_list_cell_overflow => opt_cell_overflow,
+                text_transform: TextTransform
+                    => with_text_transform => opt_text_transform,
             ],
         }
     };
@@ -880,6 +882,48 @@ mod tests {
         assert_eq!(derived.corner_radius, 99.0);
         assert_eq!(derived.padding, base.padding);
         assert_eq!(derived.border_width, base.border_width);
+    }
+
+    /// `text_transform` is generated from [`style_override_tokens!`]'s
+    /// `metrics` table exactly like `corner_radius`/`padding` — unlike
+    /// `font_family`/`font_size`/`font_weight`, it maps onto a real
+    /// [`Style`] field, so [`StyleOverride::apply_style`] folds it in the
+    /// same way.
+    #[test]
+    fn style_override_apply_style_covers_text_transform() {
+        let base = Style::default();
+        let over = StyleOverride {
+            text_transform: Some(crate::TextTransform::Uppercase),
+            ..StyleOverride::default()
+        };
+        let derived = over.apply_style(base);
+        assert_eq!(derived.text_transform, crate::TextTransform::Uppercase);
+        assert_eq!(derived.padding, base.padding);
+    }
+
+    /// `merged_over` narrows `text_transform` the same way it narrows
+    /// every other token: `self`'s value wins when set, otherwise `base`'s
+    /// falls through.
+    #[test]
+    fn style_override_merged_over_covers_text_transform() {
+        let base = StyleOverride {
+            text_transform: Some(crate::TextTransform::Lowercase),
+            ..StyleOverride::default()
+        };
+        let unset = StyleOverride::default();
+        assert_eq!(
+            unset.merged_over(base.clone()).text_transform,
+            Some(crate::TextTransform::Lowercase)
+        );
+
+        let over = StyleOverride {
+            text_transform: Some(crate::TextTransform::Uppercase),
+            ..StyleOverride::default()
+        };
+        assert_eq!(
+            over.merged_over(base).text_transform,
+            Some(crate::TextTransform::Uppercase)
+        );
     }
 
     /// Font tokens are a plain part of the override, round-tripping

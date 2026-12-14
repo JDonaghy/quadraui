@@ -1080,6 +1080,11 @@ path = "examples/tui_switch_style.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_text_transform"
+path = "examples/tui_text_transform.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_tooltip"
 path = "examples/tui_tooltip.rs"
 required-features = ["tui"]

@@ -2040,11 +2040,16 @@ pub(crate) mod cell_paint {
                 let rect = Rect::new(bx as f32, by as f32, bw as f32, 1.0);
                 let ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, nerd_fonts_enabled);
                 let btn_layout = crate::primitives::button::cell_button_layout(&button, &ctx, rect);
+                // `Style::default()`: this TUI `paint` free function takes
+                // no `style` of its own (see its own doc) to thread an
+                // ambient `Style::text_transform` through -- same shape
+                // as every other token this function never reads either.
                 crate::primitives::button::cell_paint::paint(
                     &button,
                     &btn_layout,
                     surface,
                     theme,
+                    &crate::style::Style::default(),
                     false,
                     false,
                     button.focused,
