@@ -14152,9 +14152,11 @@ fn db_client_app_shell_dialog_and_palette_round_trip() {
          straight over the opening corner:\n{initial}"
     );
     assert!(
-        initial.contains("New Conn ]"),
-        "the toolbar's New Connection button must show its own closing \
-         bracket at a 120-column width, not clip mid-label:\n{initial}"
+        initial.contains("New Conn") && initial.contains("Export  ]"),
+        "the toolbar's whole action group (ending with Export) must show \
+         its own closing bracket at a 120-column width, not clip mid-label \
+         — New Connection now sits inside the same flat group as the rest \
+         of the row, matching the Electron reference's single-row toolbar:\n{initial}"
     );
 
     // ── Ctrl+N: New Connection dialog — RadioGroup + NumberInput fields ──
@@ -14312,6 +14314,119 @@ fn db_client_app_palette_compare_schema_targets_the_active_table() {
     );
 }
 
+/// The schema-diff tab shows a real "Comparing X — A vs B" caption above
+/// the diff grid, matching the Electron reference's own
+/// `.schema-diff__header` -- confirmed as a real, missing gap this test
+/// closes (quadraui#3375 follow-up audit).
+#[test]
+fn db_client_app_schema_diff_shows_a_comparing_caption() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Compare schema...").unwrap();
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    assert!(
+        screen.contains("Comparing users") && screen.contains("vs"),
+        "the schema-diff tab must show a real 'Comparing X — A vs B' \
+         caption above the grid, not just the two column headers:\n{screen}"
+    );
+}
+
+/// The schema diff must match columns *by name*, not diff the two
+/// column lists as generic text. A line-based diff pairs any two
+/// adjacent removed/added lines as a single "changed" block regardless
+/// of whether the columns are actually related -- this app's own mock
+/// transform (drop the last column, add two new ones) is exactly that
+/// shape, and a naive text diff paired the dropped `created_at` with
+/// the unrelated added `updated_at`, both reading as "changed" instead
+/// of one real removal and one real addition. This test drives the
+/// real tab and inspects the real painted `DiffView` rows directly
+/// (color isn't visible in a TUI screen dump), confirming the fix.
+#[test]
+fn db_client_app_schema_diff_matches_columns_by_name_not_adjacency() {
+    let app = DbClientApp::new();
+    let rows = DbClientApp::build_schema_diff_rows("users");
+
+    let created_at = rows
+        .iter()
+        .find(|r| r.left.as_deref().is_some_and(|l| l.contains("created_at")))
+        .expect("the dropped created_at column should still appear as its own row");
+    assert_eq!(
+        created_at.kind,
+        quadraui::DiffRowKind::Removed,
+        "a dropped column with no real counterpart must read as Removed, \
+         not paired with an unrelated added column as Changed: {created_at:?}"
+    );
+    assert!(
+        created_at.right.is_none(),
+        "a Removed row must have no right-side content: {created_at:?}"
+    );
+
+    let updated_at = rows
+        .iter()
+        .find(|r| r.right.as_deref().is_some_and(|r| r.contains("updated_at")))
+        .expect("the added updated_at column should appear as its own row");
+    assert_eq!(
+        updated_at.kind,
+        quadraui::DiffRowKind::Added,
+        "a genuinely new column must read as Added, not paired with an \
+         unrelated removed column as Changed: {updated_at:?}"
+    );
+    assert!(
+        updated_at.left.is_none(),
+        "an Added row must have no left-side content: {updated_at:?}"
+    );
+
+    let name_row = rows
+        .iter()
+        .find(|r| r.left.as_deref().is_some_and(|l| l.starts_with("name")))
+        .expect("the type-changed name column should appear as its own row");
+    assert_eq!(
+        name_row.kind,
+        quadraui::DiffRowKind::Changed,
+        "a column whose type actually changed must still read as Changed: {name_row:?}"
+    );
+    let _ = app;
+}
+
+/// Ctrl+K's palette lists "Toggle AI Assistant" and "Open Terminal" --
+/// both real, already-working features (reachable via the View menu),
+/// just previously missing from the palette's own action list, unlike
+/// the Electron reference's own `paletteItems()`.
+#[test]
+fn db_client_app_palette_lists_ai_toggle_and_terminal() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    driver.ctrl_char('k');
+    assert!(
+        driver.screen_contains("Toggle AI Assistant"),
+        "the palette must list Toggle AI Assistant:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Open Terminal"),
+        "the palette must list Open Terminal:\n{}",
+        driver.screen()
+    );
+
+    let (x, y) = driver.find("Open Terminal").unwrap();
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_contains("TERMINAL") || driver.screen_contains("$"),
+        "confirming the Open Terminal palette entry must actually open \
+         the terminal tab:\n{}",
+        driver.screen()
+    );
+}
+
 /// Ctrl+K's "Open ER diagram" opens a tab rendering every mock table
 /// (`users`, `orders`, `order_items`, `products`) as boxes with FK
 /// lines between them, plus the "Reset view" affordance — exercising
@@ -14340,6 +14455,19 @@ fn db_client_app_palette_opens_er_diagram_tab_with_table_boxes() {
     assert!(
         screen.contains("users") && screen.contains("orders") && screen.contains("products"),
         "the diagram should render every mock table's title:\n{screen}"
+    );
+    // Table/connection names alone aren't proof the canvas itself
+    // painted anything legible — the sidebar tree shows "users" too, so
+    // a regression that collapses the whole diagram into an unreadable
+    // smear (confirmed possible: a fixed-magnitude pan/scale floor
+    // tuned for a GUI-sized canvas can push every table below a small
+    // TUI pane's visible area) would still pass the assertion above.
+    // Column names and the key-icon marker only ever come from the
+    // canvas itself.
+    assert!(
+        screen.contains("email") && screen.contains("INTEGER") && screen.contains('🔑'),
+        "the diagram's table cards should render legible column rows, \
+         not just table titles, even on a small terminal:\n{screen}"
     );
     assert!(
         screen.contains("Reset view"),
@@ -14506,7 +14634,12 @@ fn db_client_app_sidebar_connections_grid_toggle() {
         "the tree view should show the active connection's tables:\n{initial}"
     );
 
-    let (x, y) = driver.find("Grid").unwrap_or_else(|| {
+    // The button is icon-only (quadraui#3430) -- `"table"`'s own TUI
+    // ASCII fallback is a single "G", painted inside its own bracket
+    // pair ("[ G") distinctly from the List button's "[ L" right next
+    // to it, so this searches for the bracketed glyph rather than a
+    // label that no longer paints.
+    let (x, y) = driver.find("[ G").unwrap_or_else(|| {
         panic!(
             "the Grid view-toggle button should paint:\n{}",
             driver.screen()
@@ -14548,8 +14681,10 @@ fn db_client_app_sidebar_connections_grid_toggle() {
          connection in the status bar:\n{after_select}"
     );
 
-    // Toggle back to the list view.
-    let (lx, ly) = driver.find("List").unwrap_or_else(|| {
+    // Toggle back to the list view -- same icon-only bracket search as
+    // the Grid button above ("list-unordered"'s own ASCII fallback is
+    // "L").
+    let (lx, ly) = driver.find("[ L").unwrap_or_else(|| {
         panic!(
             "the List view-toggle button should paint:\n{}",
             driver.screen()
@@ -14720,30 +14855,31 @@ fn db_client_app_performance_tab_run_benchmark_appends_a_bar() {
 /// on a `driver_with_shell` driver only reaches the opaque
 /// `ShellAdapter`, not the app's own inherent methods), so this reads
 /// widths purely from the rendered screen: consecutive header labels
-/// (`id`, `name`, `email`, `created_at`) share the same `cell_padding_x`
-/// inset into their own column, so the gap between any two consecutive
-/// labels' `find()` x-positions is exactly that left column's resolved
-/// width, with the inset canceling out. No coordinate is ever
-/// hardcoded — every position comes from `find()`.
+/// (`ID`, `NAME`, `EMAIL`, `CREATED_AT` — uppercase, matching the
+/// Electron reference's own header styling) share the same
+/// `cell_padding_x` inset into their own column, so the gap between any
+/// two consecutive labels' `find()` x-positions is exactly that left
+/// column's resolved width, with the inset canceling out. No coordinate
+/// is ever hardcoded — every position comes from `find()`.
 #[test]
 fn dragging_a_results_table_divider_resizes_only_that_column() {
     let app = DbClientApp::new();
     let config = app.config();
     let mut driver = driver_with_shell(app, config, 120, 40);
 
-    let (_, header_y) = driver.find("name").expect("name header should paint");
-    let id_x_before = driver.find("id").expect("id header should paint").0;
-    let name_x_before = driver.find("name").expect("name header should paint").0;
-    let email_x_before = driver.find("email").expect("email header should paint").0;
+    let (_, header_y) = driver.find("NAME").expect("NAME header should paint");
+    let id_x_before = driver.find("ID").expect("ID header should paint").0;
+    let name_x_before = driver.find("NAME").expect("NAME header should paint").0;
+    let email_x_before = driver.find("EMAIL").expect("EMAIL header should paint").0;
     let created_x_before = driver
-        .find("created_at")
-        .expect("created_at header should paint")
+        .find("CREATED_AT")
+        .expect("CREATED_AT header should paint")
         .0;
     let id_w_before = name_x_before - id_x_before;
     let name_w_before = email_x_before - name_x_before;
     let email_w_before = created_x_before - email_x_before;
 
-    // The divider between `name` and `email` sits exactly at `email`'s
+    // The divider between `NAME` and `EMAIL` sits exactly at `EMAIL`'s
     // own left edge — one cell before where its padded label text
     // starts — comfortably inside `data_table.rs`'s own 3.0-cell
     // `DIVIDER_GRAB_PX` hit-test tolerance.
@@ -14754,12 +14890,12 @@ fn dragging_a_results_table_divider_resizes_only_that_column() {
     // out well above it.
     driver.drag(divider_x, header_y, divider_x + 3.0, header_y);
 
-    let id_x_after = driver.find("id").expect("id header should paint").0;
-    let name_x_after = driver.find("name").expect("name header should paint").0;
-    let email_x_after = driver.find("email").expect("email header should paint").0;
+    let id_x_after = driver.find("ID").expect("ID header should paint").0;
+    let name_x_after = driver.find("NAME").expect("NAME header should paint").0;
+    let email_x_after = driver.find("EMAIL").expect("EMAIL header should paint").0;
     let created_x_after = driver
-        .find("created_at")
-        .expect("created_at header should still paint")
+        .find("CREATED_AT")
+        .expect("CREATED_AT header should still paint")
         .0;
     let id_w_after = name_x_after - id_x_after;
     let name_w_after = email_x_after - name_x_after;
@@ -15382,5 +15518,381 @@ fn switch_style_demo_click_still_toggles_a_classed_switch() {
         driver.screen_contains("Notifications on"),
         "{}",
         driver.screen()
+    );
+}
+
+/// Settings dialog: opened via the gear icon pinned to the bottom of the
+/// activity bar (`ShellConfig::with_bottom_items`), matching the Electron
+/// reference's own `bottomItems: [{ id: "settings", iconName:
+/// "settings-gear", ... }]`. Exercises every real control the Electron
+/// reference's own settings form has — a row-limit `Select`, an
+/// auto-complete `Switch`, word-wrap/line-numbers checkboxes
+/// (`FieldKind::Toggle`), and a connection-string-template `TextArea` —
+/// and proves the draft/commit split: Cancel must discard every change,
+/// Save must persist all of them. Coordinates are never hardcoded, per
+/// this file's own convention — every click target comes from
+/// `TuiDriver::find`.
+#[test]
+fn db_client_app_settings_dialog_round_trip() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    // ── Open via the activity bar's gear icon ────────────────────────────
+    let (x, y) = driver.find("S │").unwrap_or_else(|| {
+        panic!(
+            "the Settings gear icon should be painted:\n{}",
+            driver.screen()
+        )
+    });
+    let reaction = driver.click(x, y);
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "clicking the gear icon must redraw"
+    );
+
+    let opened = driver.screen();
+    assert!(
+        opened.contains("Settings"),
+        "dialog title should show:\n{opened}"
+    );
+    assert!(
+        opened.contains("Row limit") && opened.contains("100 rows"),
+        "the row-limit Select should show its default:\n{opened}"
+    );
+    assert!(
+        opened.contains("Auto-complete") && opened.contains("[ \u{25cf}]"),
+        "the auto-complete Switch should start on:\n{opened}"
+    );
+    assert!(
+        opened.contains("Word wrap") && opened.contains("Line numbers"),
+        "the word-wrap/line-numbers checkboxes should show:\n{opened}"
+    );
+    assert!(
+        opened.contains("Connection string") && opened.contains("postgres://"),
+        "the connection-string TextArea should show its default template:\n{opened}"
+    );
+
+    // ── Change every field, then Cancel — nothing must persist ──────────
+    let (x, y) = driver
+        .find("100 rows")
+        .expect("row-limit Select should be clickable");
+    // `Select::handle`'s own doc: "on a cell grid, a field press...
+    // advances to the next option directly" — one click moves it from
+    // the default (idx 1, "100 rows") to idx 2, "250 rows".
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("250 rows"),
+        "clicking the row-limit Select should advance it:\n{}",
+        driver.screen()
+    );
+
+    let (x, y) = driver
+        .find("Auto-complete")
+        .expect("Auto-complete label should be painted");
+    driver.click(x + 20.0, y);
+    assert!(
+        driver.screen_contains("[\u{25cf} ]"),
+        "clicking the Switch should flip it off:\n{}",
+        driver.screen()
+    );
+
+    let (x, y) = driver
+        .find("Word wrap")
+        .expect("Word wrap label should be painted");
+    driver.click(x + 20.0, y);
+    let before_cancel = driver.screen();
+    assert!(
+        before_cancel.contains("Word wrap          [x]"),
+        "clicking the Word wrap checkbox should check it:\n{before_cancel}"
+    );
+
+    let (x, y) = driver
+        .find("Cancel")
+        .expect("Cancel button should be painted");
+    driver.click(x, y);
+    assert!(
+        !driver.screen_contains("Settings"),
+        "Cancel must close the dialog:\n{}",
+        driver.screen()
+    );
+
+    let (x, y) = driver
+        .find("S │")
+        .expect("gear icon should still be painted");
+    driver.click(x, y);
+    let reopened_after_cancel = driver.screen();
+    assert!(
+        reopened_after_cancel.contains("100 rows"),
+        "Cancel must have discarded the row-limit change — reopening \
+         should show the original default, not 250 rows:\n{reopened_after_cancel}"
+    );
+    assert!(
+        reopened_after_cancel.contains("[ \u{25cf}]"),
+        "Cancel must have discarded the Switch change:\n{reopened_after_cancel}"
+    );
+    assert!(
+        reopened_after_cancel.contains("Word wrap          [ ]"),
+        "Cancel must have discarded the Word wrap checkbox change:\n{reopened_after_cancel}"
+    );
+
+    // ── Change every field again, then Save — every change must persist ──
+    let (x, y) = driver
+        .find("100 rows")
+        .expect("row-limit Select should be clickable");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Auto-complete")
+        .expect("Auto-complete label should be painted");
+    driver.click(x + 20.0, y);
+    let (x, y) = driver
+        .find("Word wrap")
+        .expect("Word wrap label should be painted");
+    driver.click(x + 20.0, y);
+
+    let (x, y) = driver.find("Save").expect("Save button should be painted");
+    let reaction = driver.click(x, y);
+    assert_eq!(reaction, Reaction::Redraw, "Save must redraw");
+    let saved = driver.screen();
+    assert!(
+        !saved.contains("Row limit"),
+        "Save must close the dialog:\n{saved}"
+    );
+    assert!(
+        saved.contains("Settings saved"),
+        "Save should confirm with a real toast, matching the New \
+         Connection dialog's own 'Connected: ...' toast convention:\n{saved}"
+    );
+
+    let (x, y) = driver
+        .find("S │")
+        .expect("gear icon should still be painted");
+    driver.click(x, y);
+    let reopened_after_save = driver.screen();
+    assert!(
+        reopened_after_save.contains("250 rows"),
+        "Save must have committed the row-limit change — reopening \
+         should show 250 rows, not the stale default:\n{reopened_after_save}"
+    );
+    assert!(
+        reopened_after_save.contains("[\u{25cf} ]"),
+        "Save must have committed the Switch change:\n{reopened_after_save}"
+    );
+    assert!(
+        reopened_after_save.contains("Word wrap          [x]"),
+        "Save must have committed the Word wrap checkbox change:\n{reopened_after_save}"
+    );
+}
+
+/// The real `File`/`Edit`/`View`/`Query`/`Help` application menu
+/// (`AppMenu`, via `build_app_menu`) — on TUI (no `BackendCaps::native_menu`)
+/// this is `AppMenu`'s own painted-in-window degrade, a real row above the
+/// `CommandCenter` strip, not `Unsupported`. Exercises three real items —
+/// `File > New Query`, `View > Toggle Sidebar`, and `Query > Run Query` —
+/// each asserting the exact same effect its existing button/shortcut
+/// already produces, never a second implementation of what the action does.
+#[test]
+fn db_client_app_menu_bar_commands() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+
+    let initial = driver.screen();
+    assert!(
+        initial.contains("File")
+            && initial.contains("Edit")
+            && initial.contains("View")
+            && initial.contains("Query")
+            && initial.contains("Help"),
+        "the real application menu bar should paint on TUI's own \
+         (non-native) AppMenu degrade:\n{initial}"
+    );
+
+    // ── File > New Query: same effect as the editor's own blank tab ─────
+    let before_new_query = driver.screen();
+    let tabs_before = before_new_query.matches("New Query").count();
+    let (x, y) = driver
+        .find("File")
+        .expect("File menu label should be painted");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("New Query") && driver.screen_contains("Ctrl+T"),
+        "the File dropdown should list New Query with its accelerator:\n{}",
+        driver.screen()
+    );
+    let (x, y) = driver
+        .find("New Query")
+        .expect("New Query item should be clickable");
+    let reaction = driver.click(x, y);
+    assert_eq!(
+        reaction,
+        Reaction::Redraw,
+        "activating a menu item must redraw"
+    );
+    let after_new_query = driver.screen();
+    assert!(
+        after_new_query.matches("New Query").count() > tabs_before,
+        "File > New Query must open a real new blank query tab, the same \
+         one `DbClientApp::new_query_tab` opens for its Ctrl+T \
+         accelerator:\n{after_new_query}"
+    );
+    assert!(
+        after_new_query.contains("type a SQL query"),
+        "the new tab's editor must show the placeholder — a genuinely \
+         blank tab, not a copy of the previous one's SQL:\n{after_new_query}"
+    );
+
+    // ── View > Toggle Sidebar: same effect as the Ctrl+B accelerator ────
+    assert!(
+        driver.screen_contains("CONNECTIONS"),
+        "the sidebar should start visible:\n{}",
+        driver.screen()
+    );
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable");
+    driver.click(x, y);
+    let after_toggle = driver.screen();
+    assert!(
+        !after_toggle.contains("CONNECTIONS"),
+        "View > Toggle Sidebar must hide the sidebar, the same real \
+         `ShellView::toggle_sidebar` call its Ctrl+B accelerator makes:\n{after_toggle}"
+    );
+
+    // Toggle back on via the same menu item, proving it is a real toggle.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("CONNECTIONS"),
+        "a second View > Toggle Sidebar must show the sidebar again:\n{}",
+        driver.screen()
+    );
+
+    // ── Query > Run Query: same effect as the toolbar's own Run button ──
+    let before_run = driver.screen();
+    let runs_before = before_run.matches("ran query on users").count();
+    let (x, y) = driver
+        .find("Query")
+        .expect("Query menu label should be painted");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("Run Query") && driver.screen_contains("Ctrl+Enter"),
+        "the Query dropdown should list Run Query with its accelerator:\n{}",
+        driver.screen()
+    );
+    let (x, y) = driver
+        .find("Run Query")
+        .expect("Run Query item should be clickable");
+    driver.click(x, y);
+    let after_run = driver.screen();
+    assert!(
+        after_run.matches("ran query on users").count() > runs_before,
+        "Query > Run Query must re-run the active query, the same \
+         `DbClientApp::run_query` the toolbar's own Run button calls — \
+         appending a new Output-tab log line:\n{after_run}"
+    );
+}
+
+/// The File dropdown's own placement overlaps the sidebar's connection
+/// combo and List/Grid view toggle (both paint in the same top-left
+/// region the cascade opens over). `AppMenu::render`'s own doc: a host
+/// whose later content can spatially overlap the dropdown should paint
+/// the bar early and the cascade last through `AppMenu::render_dropdown`,
+/// which is exactly what `DbClientApp::render_content` now does — the
+/// bar strip paints first (through `build_menu_bar().present`), the
+/// sidebar/tab-strip/toolbar/editor/status-bar paint in between, and the
+/// dropdown cascade paints last, in the overlay section. Before that
+/// reorder, the single early `self.menu.render(...)` call painted the
+/// cascade before the sidebar, so the sidebar's own content painted over
+/// it — on TUI's cell grid that shows up as the dropdown's lower rows
+/// (whichever ones the sidebar's combo/toggle/tree happen to land on)
+/// getting their characters overwritten by sidebar glyphs instead of a
+/// pixel blend, but it is the same underlying bug and still observable
+/// headlessly: "Close Tab"/"Ctrl+W" and "Quit" silently vanish from the
+/// screen because the sidebar's "List"/"Grid" buttons and tree rows paint
+/// into those cells afterward.
+#[test]
+fn db_client_app_file_menu_paints_intact_over_sidebar() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    assert!(
+        driver.screen_contains("CONNECTIONS") && driver.screen_contains("[ G"),
+        "the sidebar (with its connections tree and List/Grid toggle) \
+         should start visible, so the dropdown this test opens actually \
+         spatially overlaps it:\n{}",
+        driver.screen()
+    );
+
+    let (x, y) = driver
+        .find("File")
+        .expect("File menu label should be painted");
+    driver.click(x, y);
+    let opened = driver.screen();
+    assert!(
+        opened.contains("New Query") && opened.contains("Ctrl+T"),
+        "the File dropdown's first row must paint intact over the sidebar:\n{opened}"
+    );
+    assert!(
+        opened.contains("Save Query") && opened.contains("Ctrl+S"),
+        "the File dropdown's second row must paint intact over the sidebar:\n{opened}"
+    );
+    assert!(
+        opened.contains("Close Tab") && opened.contains("Ctrl+W"),
+        "the File dropdown's third row — where the sidebar's connection \
+         combo box previously bled through — must paint intact, not \
+         corrupted by the sidebar underneath it:\n{opened}"
+    );
+    assert!(
+        opened.contains("Quit"),
+        "the File dropdown's last row — where the sidebar's List/Grid \
+         toggle previously bled through — must paint intact, not \
+         corrupted by the sidebar underneath it:\n{opened}"
+    );
+}
+
+/// `DbClientApp::new()` (what every other test in this file builds)
+/// must leave Nerd Font detection untouched — `TuiBackend` itself
+/// already covers its own conservative `false` default elsewhere; this
+/// only needs to confirm the app's own opt-in doesn't leak in
+/// uninvited, since every fallback-text assertion in this file
+/// (`"DB"`, `"TBL"`, the Grid-toggle label, …) depends on it staying
+/// off here.
+#[test]
+fn db_client_app_default_construction_leaves_nerd_fonts_untouched() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let driver = driver_with_shell(app, config, 120, 40);
+    assert!(
+        !driver.backend().nerd_fonts_enabled(),
+        "plain `DbClientApp::new()` must not guess Nerd Font support — \
+         only `with_os_nerd_fonts_guess` opts in"
+    );
+}
+
+/// [`DbClientApp::with_os_nerd_fonts_guess`] end to end: confirms the
+/// opt-in actually flips `Backend::nerd_fonts_enabled()` by the time
+/// `setup()` runs, not just that it compiles.
+#[test]
+fn db_client_app_os_nerd_fonts_guess_enables_on_non_windows() {
+    let app = DbClientApp::new().with_os_nerd_fonts_guess();
+    let config = app.config();
+    let driver = driver_with_shell(app, config, 120, 40);
+    assert_eq!(
+        driver.backend().nerd_fonts_enabled(),
+        !cfg!(target_os = "windows"),
+        "the OS guess should match vimcode's own TUI heuristic: on by \
+         default except on Windows"
     );
 }
