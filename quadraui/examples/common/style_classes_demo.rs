@@ -25,7 +25,7 @@
 //! - Enter / Space       activate the focused button
 //! - click a button       focus + activate it
 //! - hover "Save"/"Apply" the bracket colour changes (the style class's
-//!                         own `hover` branch); hovering "Cancel" does not
+//!   own `hover` branch); hovering "Cancel" does not
 //! - q / Esc              quit
 
 use std::cell::Cell;
@@ -171,7 +171,7 @@ impl AppLogic for StyleClassesDemo {
         let theme = backend.theme();
         let interaction = quadraui::interaction::ambient_interaction();
 
-        for index in 0..BUTTON_IDS.len() {
+        for (index, _) in CLASSED.iter().enumerate().take(BUTTON_IDS.len()) {
             let rect = Self::button_rect(index, body);
             self.button_rects[index].set(rect);
             let button = self.button(index);
