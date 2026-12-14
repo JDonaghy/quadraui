@@ -1440,7 +1440,7 @@ Shared, kind-agnostic button description — the fields `Button` itself carries 
 
 Visual emphasis variant. Purely descriptive — `Button` carries no backend painting, so a rasteriser reads this field to choose its own chrome (filled vs. outlined vs. icon-only).
 
-Alias for `"Primary" | "Secondary" | "Icon" | "Danger" | "Warning"`.
+Alias for `"Primary" | "Secondary" | "Icon" | "Danger" | "Warning" | "Ghost"`.
 
 <a id="wire-calendardate"></a>
 #### `CalendarDate`

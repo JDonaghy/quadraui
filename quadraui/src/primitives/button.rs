@@ -71,6 +71,16 @@ pub enum ButtonVariant {
     /// [`crate::Theme::warning_fg`] — see [`Self::Danger`]'s doc for the
     /// same shape.
     Warning,
+    /// A low-emphasis action that reads as plain text until interacted
+    /// with: no fill and no border at rest, [`crate::Theme::hover_bg`]
+    /// on hover, and [`crate::Theme::button_pressed_bg`] (deepened from
+    /// that same hover colour) when pressed — unlike [`Self::Secondary`],
+    /// which always paints [`crate::Theme::surface_bg`] regardless of
+    /// interaction state. Suited to a cluster of buttons that should
+    /// read as a row of labels inside an already-bordered container
+    /// (e.g. a [`crate::Toolbar`] group), rather than each claiming its
+    /// own visible chrome.
+    Ghost,
 }
 
 /// Icon placement relative to [`Button::label`] when [`Button::icon`] is
@@ -924,9 +934,17 @@ pub(crate) mod cell_paint {
         let intent_fg = match button.variant {
             ButtonVariant::Danger => Some(theme.error_fg),
             ButtonVariant::Warning => Some(theme.warning_fg),
-            ButtonVariant::Primary | ButtonVariant::Secondary | ButtonVariant::Icon => None,
+            ButtonVariant::Primary
+            | ButtonVariant::Secondary
+            | ButtonVariant::Icon
+            | ButtonVariant::Ghost => None,
         };
 
+        // A terminal cell grid always paints both fg and bg for every
+        // cell -- there is no "leave this cell untouched" concept the
+        // way a pixel backend's `Ghost` fill-skip has, so `Ghost` rests
+        // at `theme.background` here, the same "blend into whatever's
+        // around it" idiom `Icon` already uses on this backend.
         let bg = if button.disabled {
             theme.surface_bg
         } else {
@@ -935,11 +953,21 @@ pub(crate) mod cell_paint {
                 ButtonVariant::Secondary | ButtonVariant::Danger | ButtonVariant::Warning => {
                     theme.surface_bg
                 }
-                ButtonVariant::Icon => theme.background,
+                ButtonVariant::Icon | ButtonVariant::Ghost => theme.background,
             }
         };
         let bg = if button.disabled {
             bg
+        } else if matches!(button.variant, ButtonVariant::Ghost) {
+            // Same `theme.hover_bg`-direct, not blended-from-rest,
+            // treatment as the pixel-backend path above.
+            if is_pressed {
+                theme.button_pressed_bg(theme.hover_bg)
+            } else if is_hovered {
+                theme.hover_bg
+            } else {
+                bg
+            }
         } else if is_pressed {
             theme.button_pressed_bg(bg)
         } else if is_hovered {
@@ -1323,6 +1351,36 @@ pub(crate) mod cell_paint {
             assert_eq!(cell_fg(&buf, 2, 0), ratatui_color(theme.warning_fg));
         }
 
+        /// A terminal cell grid has no "paint nothing" concept -- `Ghost`
+        /// rests at `theme.background` here, the same idiom `Icon` already
+        /// uses on this backend, unlike the pixel-backend path's real
+        /// fill-skip.
+        #[test]
+        fn ghost_variant_rests_at_theme_background_on_tui() {
+            let area = RRect::new(0, 0, 10, 1);
+            let theme = Theme::default();
+            let mut button = mk_button("Save");
+            button.variant = ButtonVariant::Ghost;
+
+            let (buf, _) = paint_button(area, &button, &theme);
+
+            assert_eq!(cell_bg(&buf, 0, 0), ratatui_color(theme.background));
+        }
+
+        /// Hovering a `Ghost` button on TUI reveals `theme.hover_bg`
+        /// directly, same as the pixel-backend path.
+        #[test]
+        fn ghost_variant_paints_hover_bg_when_hovered_on_tui() {
+            let area = RRect::new(0, 0, 10, 1);
+            let theme = Theme::default();
+            let mut button = mk_button("Save");
+            button.variant = ButtonVariant::Ghost;
+
+            let (buf, _) = paint_interactive(area, &button, &theme, true, false);
+
+            assert_eq!(cell_bg(&buf, 0, 0), ratatui_color(theme.hover_bg));
+        }
+
         /// A focused `Danger` button must stay visually distinct from an
         /// unfocused one: the bracket chrome switches to `accent_fg` (the
         /// same focus cue `Primary`/`Secondary` already paint) while the
@@ -1491,6 +1549,7 @@ pub(crate) mod native_surface_paint {
     use crate::paint_surface::PaintSurface;
     use crate::style::Style;
     use crate::theme::Theme;
+    use crate::types::Color;
 
     use super::FOCUS_RING_GAP;
 
@@ -1597,29 +1656,53 @@ pub(crate) mod native_surface_paint {
         }
 
         let metrics = ButtonMetrics::resolve(style);
+        let visual = PressableVisual::resolve(is_pressed, false, is_hovered);
 
-        let bg = if button.disabled {
-            theme.surface_bg
+        // `Ghost` paints no fill at all while resting -- `None` here,
+        // not some colour that merely approximates transparent, so the
+        // surface already painted underneath (a `Toolbar` group's own
+        // fill, a dialog's background, ...) shows through exactly as it
+        // is, the same way a real `background: transparent` would.
+        // Its hover/pressed colours come from `theme.hover_bg` directly
+        // rather than blending from a resting base the way every other
+        // variant's `button_hover_bg`/`button_pressed_bg` call does --
+        // there is no resting base to blend from.
+        let bg: Option<Color> = if button.disabled {
+            Some(theme.surface_bg)
+        } else if matches!(button.variant, ButtonVariant::Ghost) {
+            match visual {
+                PressableVisual::Resting => None,
+                PressableVisual::Hovered => Some(theme.hover_bg),
+                PressableVisual::PressedOrActive => Some(theme.button_pressed_bg(theme.hover_bg)),
+            }
         } else {
-            match button.variant {
+            let base = match button.variant {
                 ButtonVariant::Primary => theme.accent_bg,
                 ButtonVariant::Secondary | ButtonVariant::Icon => theme.surface_bg,
                 ButtonVariant::Danger => theme.button_danger_bg(),
                 ButtonVariant::Warning => theme.button_warning_bg(),
-            }
+                // Handled in the `matches!` branch above; never reached.
+                ButtonVariant::Ghost => theme.surface_bg,
+            };
+            Some(match visual {
+                PressableVisual::PressedOrActive => theme.button_pressed_bg(base),
+                PressableVisual::Hovered => theme.button_hover_bg(base),
+                PressableVisual::Resting => base,
+            })
         };
-        let bg = if button.disabled {
-            bg
-        } else {
-            match PressableVisual::resolve(is_pressed, false, is_hovered) {
-                PressableVisual::PressedOrActive => theme.button_pressed_bg(bg),
-                PressableVisual::Hovered => theme.button_hover_bg(bg),
-                PressableVisual::Resting => bg,
-            }
-        };
-        surface.surface_fill_rounded_rect(rect, metrics.corner_radius, bg);
+        if let Some(bg) = bg {
+            surface.surface_fill_rounded_rect(rect, metrics.corner_radius, bg);
+        }
 
-        if !matches!(button.variant, ButtonVariant::Icon) {
+        // `Ghost` paints no border either while resting and enabled --
+        // same "nothing here until you interact with it" shape as its
+        // fill above. `focused`/`disabled`/hovered-or-pressed all still
+        // get a real border, same as every other non-`Icon` variant.
+        let ghost_hides_border_at_rest = matches!(button.variant, ButtonVariant::Ghost)
+            && !button.disabled
+            && !button.focused
+            && matches!(visual, PressableVisual::Resting);
+        if !matches!(button.variant, ButtonVariant::Icon) && !ghost_hides_border_at_rest {
             let border = if button.disabled {
                 theme.muted_fg
             } else if button.focused {
@@ -2028,6 +2111,84 @@ pub(crate) mod native_surface_paint {
 
             let (_, _, fill) = surface.fills.first().expect("button must paint a fill");
             assert_eq!(*fill, theme.surface_bg);
+        }
+
+        /// Unlike `Secondary`, `Ghost` paints nothing at all while resting
+        /// -- no fill, no border -- so it reads as plain text until
+        /// interacted with.
+        #[test]
+        fn ghost_variant_paints_no_fill_and_no_border_at_rest() {
+            let button = {
+                let mut b = Button::new(WidgetId::new("b"), "Save");
+                b.variant = ButtonVariant::Ghost;
+                b
+            };
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(
+                surface.fills.is_empty(),
+                "a resting Ghost button must paint no fill: {:?}",
+                surface.fills
+            );
+            assert!(
+                surface.strokes.is_empty(),
+                "a resting Ghost button must paint no border: {:?}",
+                surface.strokes
+            );
+        }
+
+        /// Hovering a `Ghost` button reveals `theme.hover_bg` directly
+        /// (not a tint blended from a resting base, since there is no
+        /// resting base) plus a real border, same as `Secondary`'s own
+        /// resting border.
+        #[test]
+        fn ghost_variant_paints_hover_bg_and_a_border_when_hovered() {
+            let mut button = Button::new(WidgetId::new("b"), "Save");
+            button.variant = ButtonVariant::Ghost;
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, true, false);
+
+            let (_, _, fill) = surface
+                .fills
+                .first()
+                .expect("a hovered Ghost button must paint a fill");
+            assert_eq!(*fill, theme.hover_bg);
+            assert!(
+                !surface.strokes.is_empty(),
+                "a hovered Ghost button must paint a border"
+            );
+        }
+
+        /// A pressed `Ghost` button reads as visibly deeper than a hovered
+        /// one, the same relative relationship every other variant's
+        /// `button_pressed_bg`/`button_hover_bg` pair already has.
+        #[test]
+        fn ghost_variant_pressed_is_more_intense_than_hovered() {
+            let mut button = Button::new(WidgetId::new("b"), "Save");
+            button.variant = ButtonVariant::Ghost;
+            let theme = Theme::default();
+            let style = Style::default();
+
+            let mut hovered = RecordingSurface::default();
+            paint(&button, &mut hovered, &theme, RECT, &style, true, false);
+            let (_, _, hovered_fill) = hovered.fills.first().expect("hover must paint a fill");
+
+            let mut pressed = RecordingSurface::default();
+            paint(&button, &mut pressed, &theme, RECT, &style, false, true);
+            let (_, _, pressed_fill) = pressed.fills.first().expect("press must paint a fill");
+
+            assert_eq!(*pressed_fill, theme.button_pressed_bg(theme.hover_bg));
+            assert_ne!(
+                *pressed_fill, *hovered_fill,
+                "a pressed Ghost button must read deeper than a hovered one"
+            );
         }
 
         #[test]
