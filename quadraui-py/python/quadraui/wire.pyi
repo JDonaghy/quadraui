@@ -221,7 +221,7 @@ class ButtonSpec(TypedDict):
     variant: NotRequired[ButtonVariant]
 
 # Visual emphasis variant. Purely descriptive — `Button` carries no backend painting, so a rasteriser reads this field to choose its own chrome (filled vs. outlined vs. icon-only).
-ButtonVariant = Literal['Primary', 'Secondary', 'Icon', 'Danger', 'Warning']
+ButtonVariant = Literal['Primary', 'Secondary', 'Icon', 'Danger', 'Warning', 'Ghost']
 
 class CalendarDate(TypedDict):
     """A calendar date in the proleptic Gregorian calendar — no timezone, no clock. `month` is `1..=12`, `day` is `1..=31` (bounded by `CalendarDate::days_in_month` for the given `year`/`month`)."""
