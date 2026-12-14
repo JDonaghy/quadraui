@@ -91,7 +91,7 @@
 
 use std::collections::HashMap;
 
-use crate::{CellOverflow, Color, Style, Theme};
+use crate::{Backend, CellOverflow, Color, Style, Theme};
 
 /// Lists every colour field (`$struct_field => $theme_field`, same
 /// identifier on both sides except the semantic aliases this module's
@@ -597,9 +597,127 @@ fn builtin_subtle(theme: &Theme) -> StyleOverride {
     }
 }
 
+/// What [`push_scoped_style`] actually changed on `backend`, so
+/// [`pop_scoped_style`] restores only that — never a blind
+/// `set_theme`/`set_style` back to the caller's own values, which would
+/// cost a backend like GTK's (`Backend::set_theme` there also reloads a
+/// CSS provider string and flips `gtk-application-prefer-dark-theme`) a
+/// second unnecessary reload even when `style` only ever touched the
+/// other domain.
+struct ScopedStylePush {
+    parent_theme: Option<Theme>,
+    parent_style: Option<Style>,
+}
+
+/// Applies `style` onto `backend`'s current theme/style, merged via
+/// [`StyleOverride::apply_theme`]/[`StyleOverride::apply_style`],
+/// skipping the [`Backend::set_theme`]/[`Backend::set_style`] call
+/// entirely when the derived value already equals what's active — both
+/// [`Theme`] and [`Style`] implement `PartialEq`, so an override that
+/// only names one domain's tokens never touches the other domain's
+/// backend call, and an override whose named tokens already match the
+/// parent's own values touches neither. Returns what (if anything) was
+/// actually pushed, for [`pop_scoped_style`] to restore.
+///
+/// Built the same way `quadraui-binding-core`'s own
+/// `push_styled_override`/`pop_styled_override` (`src/render.rs`)
+/// already apply a wire-decoded override onto a backend — this is that
+/// same mechanism's Rust-native counterpart, over a [`StyleOverride`]
+/// a caller resolved directly rather than decoded from JSON.
+fn push_scoped_style(backend: &mut dyn Backend, style: &StyleOverride) -> ScopedStylePush {
+    let current_theme = backend.theme();
+    let derived_theme = style.apply_theme(current_theme);
+    let parent_theme = if derived_theme != current_theme {
+        backend.set_theme(derived_theme);
+        Some(current_theme)
+    } else {
+        None
+    };
+    let current_style = backend.style();
+    let derived_style = style.apply_style(current_style);
+    let parent_style = if derived_style != current_style {
+        backend.set_style(derived_style);
+        Some(current_style)
+    } else {
+        None
+    };
+    ScopedStylePush {
+        parent_theme,
+        parent_style,
+    }
+}
+
+/// Restores whatever [`push_scoped_style`] actually changed — a no-op
+/// for whichever domain (or both) that push skipped.
+fn pop_scoped_style(backend: &mut dyn Backend, push: ScopedStylePush) {
+    if let Some(theme) = push.parent_theme {
+        backend.set_theme(theme);
+    }
+    if let Some(style) = push.parent_style {
+        backend.set_style(style);
+    }
+}
+
+/// Paints through `paint` with `style` applied over whichever
+/// [`Theme`]/[`Style`] `backend` already carries, restoring exactly what
+/// changed once `paint` returns — the Rust-native host helper this
+/// module's own doc comment describes: wrap a
+/// [`crate::backend::DrawsPrimitives::draw_dyn`] (or
+/// [`crate::backend::DrawsPrimitives::layout_primitive`]) call in this
+/// function instead of hand-calling [`Backend::set_theme`]/
+/// [`Backend::set_style`] and restoring them yourself.
+///
+/// Adds no [`Backend`] method and no [`crate::primitive::Primitive`]/
+/// `paint()` hook — `set_theme`/`set_style` already exist on [`Backend`],
+/// and this is a plain bracket around an existing `draw_dyn` call at the
+/// compose/app call site, the same altitude [`Backend::set_theme`]'s own
+/// doc already describes for "vary the theme per-pane", just resolved
+/// from a [`StyleOverride`] instead of a hand-built [`Theme`].
+///
+/// `style` should already be the *resolved* override for this call: fold
+/// a class reference and an inline one-off override together with
+/// [`StyleOverride::merged_over`], then pick the active `hover`/
+/// `pressed`/`focus` branch with [`StyleOverride::resolve`], before
+/// calling this — the same order `quadraui-binding-core`'s own
+/// `paint_styled` applies for its wire-decoded override.
+/// `is_hovered`/`is_pressed`/`is_focused` for that `resolve` call come
+/// from the same signals a widget's own `paint`/`paint_cells` already
+/// reads — [`crate::primitive::PaintEnv::is_hovered`]/
+/// [`crate::primitive::PaintEnv::is_pressed`], or, for a caller that
+/// hasn't built a [`crate::primitive::PaintEnv`] yet,
+/// [`crate::interaction::InteractionState::is_hovered`]/`is_pressed`
+/// against [`crate::interaction::ambient_interaction`] — never a second
+/// hit-test or focus tracker of this helper's own.
+///
+/// # Examples
+///
+/// ```
+/// use quadraui::{Backend, Button, DrawsPrimitives, Rect, StyleSets};
+///
+/// fn render(backend: &mut dyn Backend, sets: &StyleSets, button: &Button) {
+///     let theme = backend.theme();
+///     let class = sets.resolve(&["primary".to_string()], &theme);
+///     let resolved = class.resolve(/* is_hovered */ false, /* is_pressed */ false, /* is_focused */ false);
+///     let _ = quadraui::with_scoped_style(backend, &resolved, |b| {
+///         b.draw_dyn(Rect::new(0.0, 0.0, 10.0, 1.0), button, &())
+///     });
+/// }
+/// ```
+pub fn with_scoped_style<R>(
+    backend: &mut dyn Backend,
+    style: &StyleOverride,
+    paint: impl FnOnce(&mut dyn Backend) -> R,
+) -> R {
+    let push = push_scoped_style(backend, style);
+    let result = paint(backend);
+    pop_scoped_style(backend, push);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::RecordingBackend;
 
     #[test]
     fn style_override_default_is_empty() {
@@ -839,5 +957,100 @@ mod tests {
             resolved.resolve(true, false, false).bg,
             Some(Color::rgb(50, 50, 50))
         );
+    }
+
+    /// [`with_scoped_style`] pushes the override's derived theme/style for
+    /// the duration of the paint closure, then restores the backend's
+    /// original values once it returns.
+    #[test]
+    fn with_scoped_style_pushes_then_restores_theme_and_style() {
+        let mut backend = RecordingBackend::new();
+        let before_theme = backend.theme();
+        let before_style = backend.style();
+
+        let style = StyleOverride {
+            bg: Some(Color::rgb(9, 9, 9)),
+            padding: Some(99.0),
+            ..StyleOverride::default()
+        };
+
+        let seen_inside = with_scoped_style(&mut backend, &style, |b| {
+            (b.theme().background, b.style().padding)
+        });
+        assert_eq!(seen_inside, (Color::rgb(9, 9, 9), 99.0));
+
+        assert_eq!(backend.theme(), before_theme);
+        assert_eq!(backend.style(), before_style);
+    }
+
+    /// An override that changes nothing must never call
+    /// `Backend::set_theme`/`set_style` at all — not even a push/pop
+    /// no-op round trip — the same "skip when already equal" contract
+    /// [`push_scoped_style`]'s own doc describes.
+    #[test]
+    fn with_scoped_style_skips_the_backend_call_for_an_empty_override() {
+        let mut backend = RecordingBackend::new();
+
+        let _ = with_scoped_style(&mut backend, &StyleOverride::default(), |_| {});
+
+        assert_eq!(backend.set_theme_calls, 0);
+        assert_eq!(backend.set_style_calls, 0);
+    }
+
+    /// An override naming only a colour token touches `set_theme` and
+    /// never `set_style`, and vice versa for a metric-only override —
+    /// the two domains push independently. Each touched domain is
+    /// called twice (push, then pop's restore), never once.
+    #[test]
+    fn with_scoped_style_only_touches_the_domain_the_override_names() {
+        let mut backend = RecordingBackend::new();
+        let color_only = StyleOverride {
+            bg: Some(Color::rgb(1, 2, 3)),
+            ..StyleOverride::default()
+        };
+        let _ = with_scoped_style(&mut backend, &color_only, |_| {});
+        assert_eq!(backend.set_theme_calls, 2);
+        assert_eq!(backend.set_style_calls, 0);
+
+        let mut backend = RecordingBackend::new();
+        let metric_only = StyleOverride {
+            padding: Some(42.0),
+            ..StyleOverride::default()
+        };
+        let _ = with_scoped_style(&mut backend, &metric_only, |_| {});
+        assert_eq!(backend.set_theme_calls, 0);
+        assert_eq!(backend.set_style_calls, 2);
+    }
+
+    /// Restoring is itself a plain `set_theme`/`set_style` call back to
+    /// the parent's value — [`pop_scoped_style`] doesn't special-case
+    /// "nothing changed inside the closure".
+    #[test]
+    fn with_scoped_style_restore_round_trips_even_if_paint_mutates_further() {
+        let mut backend = RecordingBackend::new();
+        let outer = StyleOverride {
+            bg: Some(Color::rgb(5, 5, 5)),
+            ..StyleOverride::default()
+        };
+
+        with_scoped_style(&mut backend, &outer, |b| {
+            // A nested push for a *different* colour, popped before the
+            // outer one -- the same nesting `quadraui-binding-core`'s own
+            // `push_styled_scope` relies on for stacked `Styled` layers.
+            let inner = StyleOverride {
+                bg: Some(Color::rgb(6, 6, 6)),
+                ..StyleOverride::default()
+            };
+            with_scoped_style(b, &inner, |b2| {
+                assert_eq!(b2.theme().background, Color::rgb(6, 6, 6));
+            });
+            assert_eq!(
+                b.theme().background,
+                Color::rgb(5, 5, 5),
+                "popping the inner override must restore the outer one, not the root"
+            );
+        });
+
+        assert_eq!(backend.theme(), Theme::default());
     }
 }

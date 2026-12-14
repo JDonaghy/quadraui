@@ -1070,6 +1070,11 @@ harness = false
 required-features = ["terminal"]
 
 [[example]]
+name = "tui_style_classes"
+path = "examples/tui_style_classes.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_tooltip"
 path = "examples/tui_tooltip.rs"
 required-features = ["tui"]
