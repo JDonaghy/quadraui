@@ -294,7 +294,8 @@ fn paint_cell_quantised_text(
     rect: Rect,
     text: &str,
     fg: Color,
-    bg: Color,
+    solid: &[Vec<Option<Color>>],
+    fallback_bg: Color,
 ) {
     if text.is_empty() {
         return;
@@ -310,6 +311,18 @@ fn paint_cell_quantised_text(
     if start_x >= end_x {
         return;
     }
+    // The text's own cell background, not a flat default — a run
+    // declared over a solid fill (a table header's title, a card's
+    // column text) blends into that fill instead of punching a
+    // differently-coloured hole through it, the same "blend into
+    // whatever's already there" rule the whole-cell `StrokeRect` border
+    // above already follows.
+    let bg = solid
+        .get(cell_y.max(0) as usize)
+        .and_then(|row| row.get(cell_x.max(0) as usize))
+        .copied()
+        .flatten()
+        .unwrap_or(fallback_bg);
     cells.put_str_clipped(
         origin.0 + start_x as u16,
         origin.1 + cell_y as u16,
@@ -603,6 +616,7 @@ pub(crate) fn paint(
                     *rect,
                     text,
                     *color,
+                    &solid,
                     theme.background,
                 );
             }
@@ -620,6 +634,7 @@ pub(crate) fn paint(
                     *rect,
                     &image.fallback_text,
                     theme.foreground,
+                    &solid,
                     theme.background,
                 );
             }
@@ -636,6 +651,7 @@ pub(crate) fn paint(
                     *rect,
                     text,
                     *color,
+                    &solid,
                     theme.background,
                 );
             }
@@ -1034,6 +1050,58 @@ mod tests {
         // 2.3 rounds to cell 2.
         assert_eq!(cell_char(&buf, 2, 1), 'h');
         assert_eq!(cell_char(&buf, 3, 1), 'i');
+    }
+
+    #[test]
+    fn text_run_background_blends_into_a_whole_cell_fill_underneath_it() {
+        // The common "label on a coloured bar" shape: a header `Rect`
+        // fill with a `TextRun` title painted on top. The text's own
+        // cell background should match the fill underneath it, not the
+        // theme default, so the title reads as sitting on the bar
+        // rather than punching a differently-coloured hole through it.
+        let area = RRect::new(0, 0, 10, 3);
+        let mut buf = Buffer::empty(area);
+        let fill = Color::rgb(0, 120, 212);
+        let mut theme = Theme::default();
+        theme.background = Color::rgb(9, 9, 9);
+        let c = canvas(vec![
+            DrawOp::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 1.0),
+                color: fill,
+            },
+            DrawOp::TextRun {
+                rect: Rect::new(1.0, 0.0, 5.0, 1.0),
+                text: "hi".into(),
+                color: Color::rgb(255, 255, 255),
+            },
+        ]);
+        paint_canvas(&mut buf, area, &c, &theme);
+
+        assert_eq!(cell_char(&buf, 1, 0), 'h');
+        assert_eq!(
+            cell_bg(&buf, 1, 0),
+            rgb(fill),
+            "a TextRun over a whole-cell fill should keep that fill as its own background"
+        );
+        // A cell on the same fill but past the text should still show
+        // the fill's own colour untouched.
+        assert_eq!(cell_bg(&buf, 8, 0), rgb(fill));
+    }
+
+    #[test]
+    fn text_run_background_falls_back_to_theme_background_with_no_fill_underneath() {
+        let area = RRect::new(0, 0, 10, 3);
+        let mut buf = Buffer::empty(area);
+        let mut theme = Theme::default();
+        theme.background = Color::rgb(9, 9, 9);
+        let c = canvas(vec![DrawOp::TextRun {
+            rect: Rect::new(1.0, 0.0, 5.0, 1.0),
+            text: "hi".into(),
+            color: Color::rgb(255, 255, 255),
+        }]);
+        paint_canvas(&mut buf, area, &c, &theme);
+
+        assert_eq!(cell_bg(&buf, 1, 0), rgb(theme.background));
     }
 
     #[test]

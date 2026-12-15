@@ -15995,6 +15995,44 @@ fn db_client_app_er_diagram_long_column_text_clips_instead_of_overlapping() {
     );
 }
 
+/// Consecutive ER diagram columns paint on adjacent terminal rows, not
+/// with a blank row between them — `ER_ROW_H`'s own design-space value
+/// (sized for a smooth GUI pixel surface) scales down to roughly two
+/// character cells per row at a small terminal's auto-fit zoom, and
+/// only the first of those two ever carries a glyph, so the second read
+/// as an unexplained gap after every column. `er_table_ops` clamps row
+/// height to one cell on a character grid so every row is immediately
+/// followed by the next, same fix shape as the header-height one above.
+#[test]
+fn db_client_app_er_diagram_columns_have_no_blank_row_between_them() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open ER diagram").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open ER diagram action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    let (_, name_row) = driver
+        .find("name")
+        .unwrap_or_else(|| panic!("the \"name\" column should be painted:\n{screen}"));
+    let (_, email_row) = driver
+        .find("email")
+        .unwrap_or_else(|| panic!("the \"email\" column should be painted:\n{screen}"));
+    assert_eq!(
+        email_row - name_row,
+        1.0,
+        "\"name\" and \"email\" are adjacent columns and should paint on \
+         adjacent terminal rows, not with a blank row between them:\n{screen}"
+    );
+}
+
 /// The ER diagram's table header is a single solid-blue row — not the
 /// several-rows-tall bar a coarse character grid would otherwise degrade
 /// [`ER_HEADER_H`]'s taller, GUI-proportional height into — with the

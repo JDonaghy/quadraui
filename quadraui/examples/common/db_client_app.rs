@@ -7180,7 +7180,12 @@ impl DbClientApp {
             size: None,
         });
 
-        let row_h = ER_ROW_H * scale;
+        // One cell per row on a character grid — the proportional
+        // design-space value (same reasoning as `header_h` above) packs
+        // each row's text into roughly 2 cells' worth of vertical
+        // space, with only the first ever carrying a glyph, so the
+        // second reads as an unexplained blank line after every column.
+        let row_h = if is_cell_grid { 1.0 } else { ER_ROW_H * scale };
         // A fixed gutter wide enough for the widest marker ("🔑 ") so
         // every column's name starts at the same x whether or not it has
         // one — the Electron reference's own `fillText` always draws at
