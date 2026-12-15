@@ -375,6 +375,7 @@ pub(crate) fn pixel_inline_gap(row_height: f32) -> f32 {
 }
 
 /// Gap between inline options on a cell grid.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) const fn cell_inline_gap() -> f32 {
     INLINE_GAP_CELLS
 }
