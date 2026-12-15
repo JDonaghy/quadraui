@@ -12,9 +12,11 @@
 //! top paints with no override at all, the bottom with
 //! [`quadraui::TextTransform::Uppercase`] pushed around its paint — so
 //! the only visible difference between them is this one token, not
-//! different headers or cell text. `TreeTable` wraps `DataTable` and
-//! paints column 0 through the same `paint_cell`/`paint_header` this
-//! demo exercises, so it needs no demo of its own (see issue body).
+//! different headers or cell text. `TreeTable` wraps `DataTable` but
+//! routes its own column 0 through an indent/chevron prefix before
+//! reaching the same `paint_cell`/`draw_cell` — a structurally distinct
+//! path this demo does not exercise, so it has its own demo
+//! (`tree_table_text_transform_demo`) rather than being assumed covered.
 //!
 //! TUI-only (see `CLAUDE.md`'s "One backend per issue"); GTK/macOS/Win
 //! parity is explicitly out of scope here — `DataTable`'s own

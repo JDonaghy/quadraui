@@ -244,6 +244,8 @@ mod toast_actions_app;
 mod toast_app;
 #[path = "../examples/common/tooltip_demo.rs"]
 mod tooltip_demo;
+#[path = "../examples/common/tree_table_text_transform_demo.rs"]
+mod tree_table_text_transform_demo;
 #[path = "../examples/common/tree_text_transform_demo.rs"]
 mod tree_text_transform_demo;
 #[path = "../examples/common/wide_tab_bar_demo.rs"]
@@ -341,6 +343,7 @@ use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
+use tree_table_text_transform_demo::TreeTableTextTransformDemo;
 use tree_text_transform_demo::TreeTextTransformDemo;
 use wide_tab_bar_demo::WideTabBarDemo;
 use window_control_demo::WindowControlDemo;
@@ -4527,7 +4530,7 @@ fn data_table_f_key_toggles_footer_off() {
     );
 }
 
-/// `DataTable::bordered` (#2447): with the border on, the engine's focus
+// / `DataTable::bordered`: with the border on, the engine's focus
 /// ring must land on the frame, not the header/first-column/last-row
 /// content it used to paint over. `'b'` toggles it; this only checks the
 /// paint shape (top-left corner glyph, header inset one cell in) — the
@@ -15498,5 +15501,31 @@ fn data_table_text_transform_demo_paints_the_bottom_table_uppercased() {
     assert!(
         driver.screen_contains("POD-A") && driver.screen_contains("RUNNING"),
         "the Uppercase-overridden table's cell text must paint upper-cased:\n{screen}"
+    );
+}
+
+// ── `text_transform` on `TreeTable` column-0 labels
+// (`tui_tree_table_text_transform`) ─────────────────────────────────────────
+
+/// The top (plain) tree table paints its column-0 label unchanged; the
+/// bottom (`Uppercase`-overridden) one paints the identical label
+/// upper-cased — proves `Style::text_transform` reaches `TreeTable`'s own
+/// tree-cell paint path specifically, not just `DataTable`'s plain column
+/// paint, since `TreeTable` routes column 0 through an indent/chevron
+/// prefix before the same `paint_cell`/`draw_cell` every other column
+/// uses. Reverting the demo's `with_scoped_style` call to a bare
+/// `draw_dyn` makes the upper-cased assertion fail, because the pushed
+/// `Style::text_transform` would never reach `TreeTable`'s own paint.
+#[test]
+fn tree_table_text_transform_demo_paints_the_bottom_tree_table_uppercased() {
+    let driver = TuiDriver::new(TreeTableTextTransformDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save draft"),
+        "the plain tree table's column-0 label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE DRAFT"),
+        "the Uppercase-overridden tree table's column-0 label must paint upper-cased:\n{screen}"
     );
 }
