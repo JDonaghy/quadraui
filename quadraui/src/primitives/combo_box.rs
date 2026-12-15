@@ -801,13 +801,21 @@ impl Primitive for ComboBoxDropdown {
         ComboBoxDropdownLayout { area: rect, rows }
     }
 
+    /// The dropdown's drop shadow paints outside its box on a pixel
+    /// surface — the same `shadow_extent` + border bleed every other
+    /// elevated overlay (`ContextMenu`, `Toast`, `Palette`, `Tooltip`)
+    /// already reports.
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        crate::paint_surface::shadow_extent(style.shadow_elevation) + 1.0
+    }
+
     fn paint(
         &self,
         layout: &ComboBoxDropdownLayout,
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &crate::PaintEnv,
     ) {
-        native_surface_paint::dropdown(self, layout, surface, env.theme());
+        native_surface_paint::dropdown(self, layout, surface, env.theme(), env.style());
     }
 
     #[cfg(feature = "tui")]
@@ -957,7 +965,9 @@ pub(crate) mod native_surface_paint {
     use super::{ComboBox, ComboBoxDropdown, ComboBoxDropdownLayout};
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
+    use crate::style::Style;
     use crate::theme::Theme;
+    use crate::types::Color;
 
     /// Paint `combo_box`'s field into `field`: a bordered text box
     /// showing [`ComboBox::text`].
@@ -994,10 +1004,22 @@ pub(crate) mod native_surface_paint {
         layout: &ComboBoxDropdownLayout,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
     ) {
         if layout.area.width <= 0.0 || layout.area.height <= 0.0 {
             return;
         }
+        // A drop shadow behind the dropdown's existing sharp-cornered
+        // panel — same elevation token `ContextMenu`/`Toast`/`Palette`/
+        // `Tooltip` already paint with, radius 0 to match this panel's
+        // own unrounded fill/stroke exactly (deliberately not switched
+        // to a rounded panel here).
+        surface.surface_draw_shadow(
+            layout.area,
+            0.0,
+            style.shadow_elevation,
+            Color::rgba(0, 0, 0, 100),
+        );
         surface.surface_fill_rect(layout.area, theme.completion_bg);
         surface.surface_stroke_rect(layout.area, theme.completion_border, 1.0);
         for (index, row) in &layout.rows {
@@ -1092,7 +1114,13 @@ pub(crate) mod native_surface_paint {
             let content = c.dropdown();
             let layout = Primitive::layout(&content, &LayoutCtx::new(1.0, 1.0, false), rect);
             let mut surface = RecordingSurface::default();
-            dropdown(&content, &layout, &mut surface, &Theme::default());
+            dropdown(
+                &content,
+                &layout,
+                &mut surface,
+                &Theme::default(),
+                &Style::default(),
+            );
             (layout, surface)
         }
 
@@ -1181,6 +1209,20 @@ mod tests {
         assert_eq!(c.highlighted, None);
         assert!(!c.disabled);
         assert!(!c.focused);
+    }
+
+    /// The dropdown's drop shadow reaches past its own box on a pixel
+    /// surface, so the widget-contract paint clip must be widened by
+    /// it — same shape as `ContextMenu`/`Toast`/`Palette`/`Tooltip`'s
+    /// own `paint_bleed`.
+    #[test]
+    fn dropdown_paint_bleed_covers_the_drop_shadow() {
+        let dropdown = combo().dropdown();
+        let style = crate::Style::default();
+        assert_eq!(
+            crate::primitive::Primitive::paint_bleed(&dropdown, &style),
+            crate::paint_surface::shadow_extent(style.shadow_elevation) + 1.0
+        );
     }
 
     #[test]
