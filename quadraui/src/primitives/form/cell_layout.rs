@@ -327,6 +327,24 @@ pub(crate) fn tui_form_layout_with_label_width(
             // a click straight to `form_click_event`'s existing
             // `FieldKind::RadioGroup` arm the same way a `ToggleGroup`
             // item's click already does.
+            FieldKind::RadioGroup(group) if group.inline => {
+                let start_x = field_items_start_x(form, field, left_label_width, 1);
+                let items: Vec<FormItemMeasure> = group
+                    .options
+                    .iter()
+                    .map(|o| FormItemMeasure {
+                        id: o.id,
+                        width: crate::primitives::radio_group::cell_inline_option_width(o),
+                    })
+                    .collect();
+                FormFieldMeasure::with_items(
+                    1.0 + extra_row,
+                    start_x,
+                    crate::primitives::radio_group::cell_inline_gap(),
+                    items,
+                )
+                .with_items_start_y(extra_row)
+            }
             FieldKind::RadioGroup(group) => {
                 let start_x = field_items_start_x(form, field, left_label_width, 1);
                 let items: Vec<FormItemMeasure> = group

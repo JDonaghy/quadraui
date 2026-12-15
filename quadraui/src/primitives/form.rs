@@ -1210,7 +1210,7 @@ impl Form {
             {
                 options.len() as f32 + 1.0
             }
-            FieldKind::RadioGroup(group) => group.options.len().max(1) as f32,
+            FieldKind::RadioGroup(group) if !group.inline => group.options.len().max(1) as f32,
             _ => 1.0,
         };
         label_row + control_rows
@@ -2452,6 +2452,34 @@ mod native_surface_paint {
                                     feedback.for_field(&field.id),
                                 );
                             }
+                        }
+                    }
+                    FieldKind::RadioGroup(group) if group.inline => {
+                        // One entry per option, already laid out side by
+                        // side by the measure arm: paint each through the
+                        // group's own painter at exactly those rects.
+                        let mut g = group.clone();
+                        g.focused = is_focused;
+                        let items: Vec<Rect> = vf
+                            .item_bounds
+                            .iter()
+                            .map(|(_, r)| translate(r, origin))
+                            .collect();
+                        let bounds = items.iter().fold(None::<Rect>, |acc, r| {
+                            Some(match acc {
+                                None => *r,
+                                Some(a) => {
+                                    let x0 = a.x.min(r.x);
+                                    let x1 = (a.x + a.width).max(r.x + r.width);
+                                    Rect::new(x0, a.y, x1 - x0, a.height)
+                                }
+                            })
+                        });
+                        if let Some(bounds) = bounds {
+                            let layout = radio_group::RadioGroupLayout { bounds, items };
+                            radio_group::native_surface_paint::paint_resolved(
+                                &g, &layout, surface, theme, None, None,
+                            );
                         }
                     }
                     FieldKind::RadioGroup(group) => {

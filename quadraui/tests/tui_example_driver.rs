@@ -16362,6 +16362,29 @@ fn db_client_app_cmd_k_opens_the_palette() {
     assert!(
         driver.screen_contains("Compare schema..."),
         "Cmd+K must open the palette:\n{}",
+
+/// The New Connection dialog's connection-type radios sit on one row
+/// (`RadioGroup::inline`), and clicking one selects it.
+#[test]
+fn db_client_app_new_connection_type_radios_are_inline() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    driver.ctrl_char('n');
+    driver.render();
+    let sqlite = driver.find_bounds("SQLite").expect("SQLite option");
+    let mysql = driver.find_bounds("MySQL").expect("MySQL option");
+    assert_eq!(
+        sqlite.y,
+        mysql.y,
+        "the type options share one row:\n{}",
+        driver.screen()
+    );
+    driver.click(mysql.x, mysql.y);
+    driver.render();
+    assert!(
+        driver.screen_contains("(\u{2022}) MySQL"),
+        "clicking MySQL selects it:\n{}",
         driver.screen()
     );
 }

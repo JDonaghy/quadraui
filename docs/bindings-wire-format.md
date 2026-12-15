@@ -3499,6 +3499,7 @@ Declarative description of a standalone radio group.
 | --- | --- | --- | --- |
 | `focused` | `boolean` | no | Whether this group currently holds keyboard focus. |
 | `id` | `WidgetId` | yes |  |
+| `inline` | `boolean` | no | Lay the options out on one row, left to right, instead of stacking them one per row — `( ) SQLite (•) Postgres ( ) MySQL`. |
 | `options` | `RadioOption[]` | yes |  |
 | `selected` | `number \| null` | no | Index into `RadioGroup::options` that is both the current selection and the keyboard cursor. |
 
