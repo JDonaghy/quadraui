@@ -277,7 +277,14 @@ const INLINE_GAP_ROW_FRACTION: f32 = 0.75;
 const INLINE_GAP_CELLS: f32 = 2.0;
 /// Gap between a pixel option's marker and its label — the offset
 /// [`native_surface_paint::paint_resolved`] places the label at.
-const MARKER_LABEL_GAP_PX: f32 = 4.0;
+const MARKER_LABEL_GAP_PX: f32 = 6.0;
+/// Diameter of the round marker on a pixel surface for a row `row_height`
+/// tall: a compact ring (about two thirds of the row, at least 10px)
+/// rather than a row-high disc.
+pub(crate) fn pixel_marker_size(row_height: f32) -> f32 {
+    (row_height * 0.65).max(10.0).min(row_height.max(0.0))
+}
+
 /// Width of a cell option's `"(•) "` marker.
 const CELL_MARKER_COLS: f32 = 4.0;
 
@@ -323,7 +330,7 @@ pub(crate) fn pixel_radio_group_layout(
             rect,
             row_height,
             row_height * INLINE_GAP_ROW_FRACTION,
-            |o| row_height + MARKER_LABEL_GAP_PX + text_width(&o.label),
+            |o| pixel_inline_option_width(o, row_height, text_width),
         );
     }
     group.layout(rect, |_option: &RadioOption| RadioOptionMeasure {
@@ -359,7 +366,7 @@ pub(crate) fn pixel_inline_option_width(
     row_height: f32,
     text_width: &dyn Fn(&str) -> f32,
 ) -> f32 {
-    row_height + MARKER_LABEL_GAP_PX + text_width(&option.label)
+    pixel_marker_size(row_height) + MARKER_LABEL_GAP_PX + text_width(&option.label)
 }
 
 /// Gap between inline options for a given pixel row height.
@@ -410,7 +417,7 @@ impl crate::primitive::Primitive for RadioGroup {
                 crate::primitive::Units::Cells => (INLINE_GAP_CELLS, CELL_MARKER_COLS),
                 _ => (
                     pixel_inline_gap(ctx.line_height),
-                    ctx.line_height + MARKER_LABEL_GAP_PX,
+                    pixel_marker_size(ctx.line_height) + MARKER_LABEL_GAP_PX,
                 ),
             };
             let labels: f32 = self
@@ -798,21 +805,29 @@ pub(crate) mod native_surface_paint {
                     PressableVisual::Resting => resting_marker,
                 }
             };
-            let marker_size = item.height.min(item.width).max(0.0);
-            let marker_rect = Rect::new(item.x, item.y, marker_size, marker_size);
+            // A compact ring centred in the row; a selected option adds an
+            // inner dot, the usual radio-button look.
+            let marker_size = super::pixel_marker_size(item.height).min(item.width);
+            let marker_rect = Rect::new(
+                item.x,
+                item.y + ((item.height - marker_size) / 2.0).max(0.0),
+                marker_size,
+                marker_size,
+            );
+            surface.surface_stroke_rounded_rect(marker_rect, marker_size / 2.0, marker_color, 1.5);
             if selected {
-                surface.surface_fill_rounded_rect(marker_rect, marker_size / 2.0, marker_color);
-            } else {
-                surface.surface_stroke_rounded_rect(
-                    marker_rect,
-                    marker_size / 2.0,
-                    marker_color,
-                    1.0,
+                let dot = (marker_size * 0.5).round();
+                let dot_rect = Rect::new(
+                    marker_rect.x + (marker_size - dot) / 2.0,
+                    marker_rect.y + (marker_size - dot) / 2.0,
+                    dot,
+                    dot,
                 );
+                surface.surface_fill_rounded_rect(dot_rect, dot / 2.0, marker_color);
             }
 
             if !option.label.is_empty() {
-                let label_x = item.x + marker_size + 4.0;
+                let label_x = item.x + marker_size + super::MARKER_LABEL_GAP_PX;
                 let label_rect = Rect::new(
                     label_x,
                     item.y,
@@ -834,6 +849,7 @@ pub(crate) mod native_surface_paint {
         use super::*;
         use crate::backend::ImagePaintResult;
         use crate::event::{Point, Viewport};
+        use crate::primitives::radio_group::{RadioOption, RadioOptionMeasure};
         use crate::types::{Color, WidgetId};
         use crate::Image;
 
@@ -1131,9 +1147,10 @@ mod tests {
         let layout = pixel_radio_group_layout(&g, 20.0, Rect::new(0.0, 0.0, 400.0, 20.0), &|t| {
             t.chars().count() as f32 * 8.0
         });
-        assert_eq!(layout.items[0].width, 20.0 + 4.0 + 16.0);
-        assert_eq!(layout.items[1].x, 40.0 + 15.0);
-        assert_eq!(layout.items[1].width, 20.0 + 4.0 + 32.0);
+        let marker = pixel_marker_size(20.0) + MARKER_LABEL_GAP_PX;
+        assert_eq!(layout.items[0].width, marker + 16.0);
+        assert_eq!(layout.items[1].x, marker + 16.0 + 15.0);
+        assert_eq!(layout.items[1].width, marker + 32.0);
     }
 
     #[test]

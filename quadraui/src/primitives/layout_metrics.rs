@@ -1302,8 +1302,9 @@ mod tests {
         assert_eq!(m.height, 20.0, "inline: a single row");
         assert!(!m.vertical);
         assert_eq!(m.item_measures.len(), 2);
-        assert_eq!(m.item_measures[0].width, 20.0 + 4.0 + 12.0);
-        assert_eq!(m.item_measures[1].width, 20.0 + 4.0 + 24.0);
+        let marker = crate::primitives::radio_group::pixel_marker_size(20.0) + 6.0;
+        assert_eq!(m.item_measures[0].width, marker + 12.0);
+        assert_eq!(m.item_measures[1].width, marker + 24.0);
         assert_eq!(m.item_gap, 15.0);
     }
 
