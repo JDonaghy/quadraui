@@ -16,6 +16,7 @@ use crate::primitives::data_table::{
     DataTablePaintState, ResolvedColumn, SortDirection,
 };
 use crate::primitives::row_stack::stack_rows_from;
+use crate::style::Style;
 use crate::theme::Theme;
 use crate::tui::align_offset;
 use crate::types::Color;
@@ -86,6 +87,7 @@ fn paint_with_glyphs(
         area,
         table,
         theme,
+        &Style::default(),
         &state,
         glyphs,
         nerd_fonts_enabled,
@@ -110,7 +112,16 @@ fn paint_with_state(
     theme: &Theme,
     state: &DataTablePaintState,
 ) -> DataTableLayout {
-    draw_data_table_inner(surface, area, table, theme, state, None, false)
+    draw_data_table_inner(
+        surface,
+        area,
+        table,
+        theme,
+        &Style::default(),
+        state,
+        None,
+        false,
+    )
 }
 
 /// Shared paint context for [`draw_header`], [`draw_row`] and
@@ -120,6 +131,7 @@ pub(crate) struct RowPaintCtx<'a> {
     pub table: &'a DataTable,
     pub layout: &'a DataTableLayout,
     pub theme: &'a Theme,
+    pub style: &'a Style,
     pub area: Rect,
 }
 
@@ -252,9 +264,14 @@ pub(crate) fn draw_header(
         let Some(col) = table.columns.get(col_idx) else {
             return;
         };
+        // `style.text_transform` applied to the already-resolved title,
+        // before the sort glyph (not app text) is appended — the same
+        // already-resolved-text transform the pixel-backend header
+        // painter applies.
+        let title = ctx.style.text_transform.apply(&col.title);
         let title = match sort {
-            Some((si, glyph)) if si == col_idx => format!("{} {glyph}", col.title),
-            _ => col.title.clone(),
+            Some((si, glyph)) if si == col_idx => format!("{} {glyph}", title),
+            _ => title.into_owned(),
         };
         let (pad, usable_w) = padded_usable(ctx, col_idx, col_w);
         let start = pad + align_offset(col.align, title.chars().count() as u16, usable_w) as i32;
@@ -288,6 +305,11 @@ pub(crate) fn draw_cell(
         Some(c) if !c.spans.is_empty() => c,
         _ => return,
     };
+    // `style.text_transform` mapped over each span's own text, leaving
+    // every span's colour untouched — the same per-span mapping the
+    // pixel-backend cell painter applies.
+    let styled = ctx.style.text_transform.apply_to_styled_text(styled);
+    let styled = &*styled;
     let full_text: String = styled.spans.iter().map(|s| s.text.as_str()).collect();
     if full_text.is_empty() {
         return;
@@ -415,11 +437,13 @@ pub(crate) fn draw_row(
     draw_band(surface, ctx, y, (row_fg, row_bg), true, paint);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_data_table_inner(
     surface: &mut dyn CellSurface,
     area: Rect,
     table: &DataTable,
     theme: &Theme,
+    style: &Style,
     state: &DataTablePaintState,
     glyphs: Option<&DataTableGlyphs>,
     nerd_fonts_enabled: bool,
@@ -430,6 +454,7 @@ pub(crate) fn draw_data_table_inner(
         area,
         table,
         theme,
+        style,
         state,
         glyphs,
         nerd_fonts_enabled,
@@ -455,6 +480,7 @@ pub(crate) fn draw_data_table_body(
     area: Rect,
     table: &DataTable,
     theme: &Theme,
+    style: &Style,
     state: &DataTablePaintState,
     glyphs: Option<&DataTableGlyphs>,
     nerd_fonts_enabled: bool,
@@ -469,6 +495,7 @@ pub(crate) fn draw_data_table_body(
         table,
         layout: &layout,
         theme,
+        style,
         area,
     };
     let (ox, oy) = (ctx.ox(), ctx.ox());
@@ -2075,10 +2102,12 @@ mod tests {
             col_idx == 0
         };
         let (table, layout, theme) = (&table, &layout, &Theme::default());
+        let style = Style::default();
         let ctx = RowPaintCtx {
             table,
             layout,
             theme,
+            style: &style,
             area,
         };
         draw_row(
@@ -2175,7 +2204,16 @@ mod tests {
         let striped = DataTablePaintState::default().with_striped(true);
         let paint = |t: &DataTable, area: Rect, st: &DataTablePaintState, nerd: bool, w, h| {
             oracle::paint(w, h, |s| {
-                draw_data_table_inner(s, area, t, &theme, st, t.glyphs.as_ref(), nerd);
+                draw_data_table_inner(
+                    s,
+                    area,
+                    t,
+                    &theme,
+                    &Style::default(),
+                    st,
+                    t.glyphs.as_ref(),
+                    nerd,
+                );
             })
         };
         let rest = DataTablePaintState::default();

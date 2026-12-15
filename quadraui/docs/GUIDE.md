@@ -76,7 +76,7 @@ cargo new two-pane && cd two-pane
 ```toml
 # Cargo.toml
 [dependencies]
-quadraui = { version = "0.19", features = ["tui"] }
+quadraui = { version = "0.20", features = ["tui"] }
 ```
 
 [`INSTALL.md`](INSTALL.md) lists every backend feature and the system
@@ -313,6 +313,61 @@ conformance) once your app grows past one screen.
   after input, so send the rows the first viewport shows yourself.
   `quadraui/tests/row_window_driver.rs` drives all four widgets this
   way; `quadraui::behaviour::row_window` holds the arithmetic.
+- **Styling classes and per-node overrides**: `quadraui::StyleOverride`
+  is a scoped subset of `Theme`'s colour tokens and `Style`'s metric
+  tokens, under the same field names each already uses, that you apply
+  over whichever theme/style are already in effect for one paint call —
+  plus `hover`/`pressed`/`focus` branches that merge over the override's
+  own base tokens. Build one with a struct literal and
+  `..StyleOverride::default()`, or more fluently with its builder:
+
+  ```rust,ignore
+  use quadraui::{Color, StyleOverride};
+
+  let warn_on_hover = StyleOverride::new()
+      .border(Color::rgb(220, 160, 40))
+      .hover(|h| h.bg(Color::rgb(60, 40, 10)));
+  ```
+
+  `quadraui::StyleSets` is a registry you build once and define named
+  classes on (`sets.define("primary", overrides)`) — "define once, apply
+  everywhere" instead of repeating an override inline at every call site.
+  `StyleSets::new()` starts with four built-in classes (`primary`/
+  `secondary`/`danger`/`subtle`) derived from your current `Theme`.
+
+  To apply a class (or an inline override, or both) to one widget: merge
+  what you want applied into one `StyleOverride` (`StyleSets::resolve`
+  for named classes, `StyleOverride::merged_over` to fold an inline
+  override on top — inline wins, same precedence as a CSS `style=`
+  attribute over `class=`), pick the active `hover`/`pressed`/`focus`
+  branch with `StyleOverride::resolve` against the exact signals your
+  widget's own `paint`/`paint_cells` already reads
+  (`PaintEnv::is_hovered`/`is_pressed` for hover/press; your own
+  descriptor's `focused` field, the same one the host's `FocusTree` sets,
+  for focus), then wrap the `draw_dyn` call in
+  `quadraui::with_scoped_style`:
+
+  ```rust,ignore
+  let class = sets.resolve(&["primary".to_string()], &theme);
+  let resolved = class.resolve(
+      env_is_hovered, env_is_pressed, widget.focused,
+  );
+  let _ = quadraui::with_scoped_style(backend, &resolved, |b| {
+      b.draw_dyn(rect, &widget, &())
+  });
+  ```
+
+  `with_scoped_style` pushes the resolved override's theme/style onto
+  the backend for the paint call and restores exactly what it changed
+  afterward — skipping the backend call entirely for a domain (colours,
+  metrics) the override never touches, so an empty or narrow override
+  costs nothing extra. No widget needs to change to support this: it is
+  a plain bracket around the same `draw_dyn` call every widget already
+  reaches the frame through. `examples/tui_style_classes.rs` and
+  `examples/tui_switch_style.rs` are full runnable walkthroughs (`Button`
+  and `Switch` respectively); see `quadraui::style_override`'s own module
+  doc for the full token-mapping table and every built-in class's
+  tokens.
 - **A second backend**: everything above is TUI-specific only in
   `main()`. Swap `quadraui::tui::run` for `quadraui::gtk::run` (behind
   the `gtk` feature) and the exact same `AppLogic` impl draws with

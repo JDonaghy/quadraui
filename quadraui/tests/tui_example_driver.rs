@@ -105,6 +105,8 @@ mod context_menu_style_demo;
 mod controls;
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
+#[path = "../examples/common/data_table_text_transform_demo.rs"]
+mod data_table_text_transform_demo;
 #[path = "../examples/common/db_client_app.rs"]
 mod db_client_app;
 #[path = "../examples/common/demo.rs"]
@@ -213,8 +215,12 @@ mod split_app;
 mod split_tree_app;
 #[path = "../examples/common/status_bar_priority_demo.rs"]
 mod status_bar_priority_demo;
+#[path = "../examples/common/style_classes_demo.rs"]
+mod style_classes_demo;
 #[path = "../examples/common/submenu_app.rs"]
 mod submenu_app;
+#[path = "../examples/common/switch_style_demo.rs"]
+mod switch_style_demo;
 #[path = "../examples/common/tab_bar_reorder_demo.rs"]
 mod tab_bar_reorder_demo;
 #[path = "../examples/common/tab_chrome_demo.rs"]
@@ -230,12 +236,18 @@ mod tab_mnemonics_demo;
 mod text_display_wrap_demo;
 #[path = "../examples/common/text_input_demo.rs"]
 mod text_input_demo;
+#[path = "../examples/common/text_transform_demo.rs"]
+mod text_transform_demo;
 #[path = "../examples/common/toast_actions_app.rs"]
 mod toast_actions_app;
 #[path = "../examples/common/toast_app.rs"]
 mod toast_app;
 #[path = "../examples/common/tooltip_demo.rs"]
 mod tooltip_demo;
+#[path = "../examples/common/tree_table_text_transform_demo.rs"]
+mod tree_table_text_transform_demo;
+#[path = "../examples/common/tree_text_transform_demo.rs"]
+mod tree_text_transform_demo;
 #[path = "../examples/common/wide_tab_bar_demo.rs"]
 mod wide_tab_bar_demo;
 #[path = "../examples/common/window_control_demo.rs"]
@@ -265,6 +277,7 @@ use command_line_selection_demo::CommandLineSelectionDemo;
 use context_menu_style_demo::ContextMenuStyleDemo;
 use controls::ControlsApp;
 use data_table_app::DataTableApp;
+use data_table_text_transform_demo::DataTableTextTransformDemo;
 use db_client_app::DbClientApp;
 use demo::AppState;
 use dialog_table_demo::DialogTableDemo;
@@ -316,7 +329,9 @@ use sidebar_reveal_demo::SidebarRevealDemo;
 use split_app::SplitApp;
 use split_tree_app::SplitTreeApp;
 use status_bar_priority_demo::StatusBarPriorityDemo;
+use style_classes_demo::StyleClassesDemo;
 use submenu_app::SubmenuApp;
+use switch_style_demo::SwitchStyleDemo;
 use tab_bar_reorder_demo::TabBarReorderDemo;
 use tab_chrome_demo::TabChromeDemo;
 use tab_group_demo::TabGroupDemo;
@@ -324,9 +339,12 @@ use tab_icons_demo::TabIconsDemo;
 use tab_mnemonics_demo::TabMnemonicsDemo;
 use text_display_wrap_demo::{TextDisplayWrapDemo, TAIL_MARKER};
 use text_input_demo::TextInputDemo;
+use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
+use tree_table_text_transform_demo::TreeTableTextTransformDemo;
+use tree_text_transform_demo::TreeTextTransformDemo;
 use wide_tab_bar_demo::WideTabBarDemo;
 use window_control_demo::WindowControlDemo;
 use workspace_demo::WorkspaceDemo;
@@ -4512,7 +4530,7 @@ fn data_table_f_key_toggles_footer_off() {
     );
 }
 
-/// `DataTable::bordered` (#2447): with the border on, the engine's focus
+// / `DataTable::bordered`: with the border on, the engine's focus
 /// ring must land on the frame, not the header/first-column/last-row
 /// content it used to paint over. `'b'` toggles it; this only checks the
 /// paint shape (top-left corner glyph, header inset one cell in) — the
@@ -15146,4 +15164,368 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     driver.type_char('n');
     let sel = *driver.app().editor.selections().expect("view").primary();
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
+}
+
+// ── Rust-native style-classes pilot (`tui_style_classes`) ─────────────────
+
+/// Resting paint: the "Save" button's own bracket colour, unhovered. The
+/// `"primary"` class [`style_classes_demo::StyleClassesDemo`] defines has
+/// no base `border` token (only its `hover` branch sets one — see that
+/// module's own doc), so this is plain `Theme::border_fg`, same as the
+/// unclassed "Cancel" button's.
+#[test]
+fn style_classes_demo_paints_the_classed_buttons_at_rest() {
+    let driver = TuiDriver::new(StyleClassesDemo::new(), 60, 6);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("Save"), "{screen}");
+    assert!(driver.screen_contains("Apply"), "{screen}");
+    assert!(driver.screen_contains("Cancel"), "{screen}");
+}
+
+/// The core proof: hovering a button styled with the `"primary"` class
+/// changes its bracket colour, because the class's own `hover` branch
+/// sets [`quadraui::StyleOverride::border`] — a token `Button`'s own
+/// built-in paint never varies with hover on its own (only the fill
+/// does). Reverting the demo's `resolve(is_hovered, …)` call to a
+/// constant `false` makes this fail, because the bracket colour would
+/// then never move off its resting value.
+#[test]
+fn style_classes_demo_hover_changes_the_classed_buttons_bracket_colour() {
+    let mut driver = TuiDriver::new(StyleClassesDemo::new(), 60, 6);
+
+    // "Apply", not "Save" — "Save" is the demo's initially-*focused*
+    // button, and `is_focused` already picks the accent-coloured bracket
+    // ahead of any `border` override (same precedence `Button`'s own
+    // `cell_paint` always uses), which would mask the hover branch this
+    // test exists to pin.
+    let (ax, ay) = driver
+        .find("Apply")
+        .unwrap_or_else(|| panic!("Apply should be painted:\n{}", driver.screen()));
+    let (bx, by) = (ax - 2.0, ay);
+    let resting = driver
+        .style_at(bx as u16, by as u16)
+        .expect("bracket cell should be on screen");
+
+    driver.mouse_move(bx, by);
+    driver.render();
+    let hovered = driver
+        .style_at(bx as u16, by as u16)
+        .expect("bracket cell should still be on screen while hovered");
+
+    assert_ne!(
+        hovered.fg,
+        resting.fg,
+        "hovering a \"primary\"-classed button must repaint its bracket \
+         through the class's own hover branch:\n{}",
+        driver.screen()
+    );
+}
+
+/// The unclassed "Cancel" button has no `"primary"` class applied, so its
+/// bracket colour must stay fixed under hover even though `Button`'s own
+/// built-in fill tint still applies — the class's `hover` branch is the
+/// only thing in this demo that ever moves a bracket colour.
+#[test]
+fn style_classes_demo_hover_does_not_change_the_unclassed_buttons_bracket_colour() {
+    let mut driver = TuiDriver::new(StyleClassesDemo::new(), 60, 6);
+
+    let (cx, cy) = driver
+        .find("Cancel")
+        .unwrap_or_else(|| panic!("Cancel should be painted:\n{}", driver.screen()));
+    // The bracket sits two cells to the left of the label's own
+    // position, `find`'s own reported top-left corner of the needle.
+    let bx = cx - 2.0;
+    let resting = driver
+        .style_at(bx as u16, cy as u16)
+        .expect("Cancel's bracket cell should be on screen");
+
+    driver.mouse_move(cx, cy);
+    driver.render();
+    let hovered = driver
+        .style_at(bx as u16, cy as u16)
+        .expect("Cancel's bracket cell should still be on screen while hovered");
+
+    assert_eq!(
+        hovered.fg,
+        resting.fg,
+        "hovering the unclassed button must not move its bracket colour:\n{}",
+        driver.screen()
+    );
+}
+
+/// Clicking a button still activates it — the style-class wiring sits
+/// purely around the paint call and must not disturb routing.
+#[test]
+fn style_classes_demo_click_still_activates_a_classed_button() {
+    let mut driver = TuiDriver::new(StyleClassesDemo::new(), 60, 6);
+    driver.set_double_click_folding(false);
+
+    let (x, y) = driver
+        .find("Save")
+        .unwrap_or_else(|| panic!("Save should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("Activated Save"),
+        "{}",
+        driver.screen()
+    );
+}
+
+// ── Rust-native style-classes pilot, second primitive (`tui_switch_style`) ─
+
+/// The driver's own fixed viewport, matched against
+/// [`switch_style_demo::SwitchStyleDemo::body_rect`]'s math by every test
+/// below — `Switch` paints no text label [`TuiDriver::find`] could locate,
+/// so these tests resolve each switch's own rect the same way the demo's
+/// `render` does, rather than hardcoding coordinates of their own.
+const SWITCH_STYLE_COLS: u16 = 60;
+const SWITCH_STYLE_ROWS: u16 = 6;
+
+/// `index`'s switch rect, computed exactly like
+/// [`switch_style_demo::SwitchStyleDemo::render`] computes it for a
+/// [`SWITCH_STYLE_COLS`]x[`SWITCH_STYLE_ROWS`] viewport (one line's worth
+/// of status bar at the bottom, per
+/// [`switch_style_demo::SwitchStyleDemo::body_rect`]).
+fn switch_style_rect(index: usize) -> quadraui::Rect {
+    let body = quadraui::Rect::new(
+        0.0,
+        0.0,
+        f32::from(SWITCH_STYLE_COLS),
+        f32::from(SWITCH_STYLE_ROWS) - 1.0,
+    );
+    switch_style_demo::SwitchStyleDemo::switch_rect(index, body)
+}
+
+/// Resting paint: every switch starts off, so each one's track reads
+/// `[● ]` (knob beside the opening bracket) regardless of which switch is
+/// classed — the class only ever touches colour, never the glyphs.
+#[test]
+fn switch_style_demo_paints_every_switch_off_at_rest() {
+    let driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+    let screen = driver.screen();
+    for index in 0..3 {
+        let rect = switch_style_rect(index);
+        let y = rect.y as usize;
+        let x0 = rect.x as usize;
+        let track: String = screen
+            .lines()
+            .nth(y)
+            .map(|line| line.chars().skip(x0).take(rect.width as usize).collect())
+            .unwrap_or_default();
+        assert_eq!(track, "[● ]", "switch {index} track:\n{screen}");
+    }
+}
+
+/// The core proof: hovering a switch styled with the `"accent-switch"`
+/// class changes its bracket colour, because the class's own `hover`
+/// branch sets [`quadraui::StyleOverride::border`] — a token `Switch`'s
+/// own cell painter never varies with hover on its own (only `focused`/
+/// `disabled` move it). Reverting the demo's `resolve(is_hovered, …)`
+/// call to a constant `false` makes this fail, because the bracket colour
+/// would then never move off its resting value.
+#[test]
+fn switch_style_demo_hover_changes_the_classed_switchs_bracket_colour() {
+    let mut driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+
+    // Index 1 ("Auto-save"), not index 0 ("Notifications") — index 0 is
+    // the demo's initially-*focused* switch, and `focused` already picks
+    // the accent-coloured bracket ahead of any `border` override (same
+    // precedence `Switch`'s own `cell_paint` always uses), which would
+    // mask the hover branch this test exists to pin.
+    let rect = switch_style_rect(1);
+    let (bx, by) = (rect.x as u16, rect.y as u16);
+    let resting = driver
+        .style_at(bx, by)
+        .expect("bracket cell should be on screen");
+
+    driver.mouse_move(f32::from(bx), f32::from(by));
+    driver.render();
+    let hovered = driver
+        .style_at(bx, by)
+        .expect("bracket cell should still be on screen while hovered");
+
+    assert_ne!(
+        hovered.fg,
+        resting.fg,
+        "hovering an \"accent-switch\"-classed switch must repaint its \
+         bracket through the class's own hover branch:\n{}",
+        driver.screen()
+    );
+}
+
+/// The unclassed "Telemetry" switch (index 2) has no `"accent-switch"`
+/// class applied, so its bracket colour must stay fixed under hover.
+#[test]
+fn switch_style_demo_hover_does_not_change_the_unclassed_switchs_bracket_colour() {
+    let mut driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+
+    let rect = switch_style_rect(2);
+    let (bx, by) = (rect.x as u16, rect.y as u16);
+    let resting = driver
+        .style_at(bx, by)
+        .expect("Telemetry's bracket cell should be on screen");
+
+    driver.mouse_move(f32::from(bx), f32::from(by));
+    driver.render();
+    let hovered = driver
+        .style_at(bx, by)
+        .expect("Telemetry's bracket cell should still be on screen while hovered");
+
+    assert_eq!(
+        hovered.fg,
+        resting.fg,
+        "hovering the unclassed switch must not move its bracket colour:\n{}",
+        driver.screen()
+    );
+}
+
+/// Clicking a switch still toggles it — the style-class wiring sits
+/// purely around the paint call and must not disturb routing.
+#[test]
+fn switch_style_demo_click_still_toggles_a_classed_switch() {
+    let mut driver = TuiDriver::new(SwitchStyleDemo::new(), SWITCH_STYLE_COLS, SWITCH_STYLE_ROWS);
+    driver.set_double_click_folding(false);
+
+    let rect = switch_style_rect(0);
+    driver.click(rect.x + 1.0, rect.y);
+
+    assert!(
+        driver.screen_contains("Notifications on"),
+        "{}",
+        driver.screen()
+    );
+}
+
+// ── `text_transform` style token (`tui_text_transform`) ───────────────────
+
+/// The plain (first) button paints its lower-case label unchanged; the
+/// `Uppercase`-overridden (second) button paints it upper-cased; the
+/// `Capitalize`-overridden (third) paints it with its one word's first
+/// letter upper-cased too — [`text_transform_demo::TextTransformDemo`]'s
+/// own doc for why all three share the identical "save" label. Reverting
+/// [`quadraui::with_scoped_style`]'s call in the demo to a bare
+/// `draw_dyn` makes the second/third assertions fail, because the pushed
+/// `Style::text_transform` would never reach `Button`'s own paint.
+#[test]
+fn text_transform_demo_paints_each_buttons_own_transform() {
+    let driver = TuiDriver::new(TextTransformDemo::new(), 60, 6);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save"),
+        "the plain button's label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE"),
+        "the Uppercase-overridden button's label must paint upper-cased:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Save"),
+        "the Capitalize-overridden button's label must paint with its first \
+         letter upper-cased:\n{screen}"
+    );
+}
+
+/// Clicking a transformed button still activates it — the token sits
+/// purely around the paint call and must not disturb routing or the
+/// button's own (untransformed) id/label the app's own event handling
+/// reads.
+#[test]
+fn text_transform_demo_click_still_activates_a_transformed_button() {
+    let mut driver = TuiDriver::new(TextTransformDemo::new(), 60, 6);
+    driver.set_double_click_folding(false);
+
+    let (x, y) = driver
+        .find("SAVE")
+        .unwrap_or_else(|| panic!("SAVE should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("Activated button 2"),
+        "{}",
+        driver.screen()
+    );
+}
+
+// ── `text_transform` on `TreeView` row labels (`tui_tree_text_transform`) ──
+
+/// The top (plain) tree paints its row labels unchanged; the bottom
+/// (`Uppercase`-overridden) tree paints the identical labels upper-cased
+/// — [`tree_text_transform_demo::TreeTextTransformDemo`]'s own doc for
+/// why both trees share the identical rows. Reverting the demo's
+/// `with_scoped_style` call to a bare `draw_dyn` makes the second
+/// assertion fail, because the pushed `Style::text_transform` would
+/// never reach `TreeView`'s own paint.
+#[test]
+fn tree_text_transform_demo_paints_the_bottom_tree_uppercased() {
+    let driver = TuiDriver::new(TreeTextTransformDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save draft"),
+        "the plain tree's row label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE DRAFT"),
+        "the Uppercase-overridden tree's row label must paint upper-cased:\n{screen}"
+    );
+}
+
+// ── `text_transform` on `DataTable` headers/cells
+// (`tui_data_table_text_transform`) ────────────────────────────────────────
+
+/// The top (plain) table paints its column headers and cell text
+/// unchanged; the bottom (`Uppercase`-overridden) table paints the
+/// identical header and cell text upper-cased —
+/// [`data_table_text_transform_demo::DataTableTextTransformDemo`]'s own
+/// doc for why both tables share identical columns/rows. Reverting the
+/// demo's `with_scoped_style` call to a bare `draw_dyn` makes the
+/// upper-cased assertions fail, because the pushed
+/// `Style::text_transform` would never reach `DataTable`'s own
+/// `paint_header`/`paint_cell`.
+#[test]
+fn data_table_text_transform_demo_paints_the_bottom_table_uppercased() {
+    let driver = TuiDriver::new(DataTableTextTransformDemo::new(), 40, 12);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("name") && driver.screen_contains("status"),
+        "the plain table's headers must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("pod-a") && driver.screen_contains("running"),
+        "the plain table's cell text must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("NAME") && driver.screen_contains("STATUS"),
+        "the Uppercase-overridden table's headers must paint upper-cased:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("POD-A") && driver.screen_contains("RUNNING"),
+        "the Uppercase-overridden table's cell text must paint upper-cased:\n{screen}"
+    );
+}
+
+// ── `text_transform` on `TreeTable` column-0 labels
+// (`tui_tree_table_text_transform`) ─────────────────────────────────────────
+
+/// The top (plain) tree table paints its column-0 label unchanged; the
+/// bottom (`Uppercase`-overridden) one paints the identical label
+/// upper-cased — proves `Style::text_transform` reaches `TreeTable`'s own
+/// tree-cell paint path specifically, not just `DataTable`'s plain column
+/// paint, since `TreeTable` routes column 0 through an indent/chevron
+/// prefix before the same `paint_cell`/`draw_cell` every other column
+/// uses. Reverting the demo's `with_scoped_style` call to a bare
+/// `draw_dyn` makes the upper-cased assertion fail, because the pushed
+/// `Style::text_transform` would never reach `TreeTable`'s own paint.
+#[test]
+fn tree_table_text_transform_demo_paints_the_bottom_tree_table_uppercased() {
+    let driver = TuiDriver::new(TreeTableTextTransformDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save draft"),
+        "the plain tree table's column-0 label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE DRAFT"),
+        "the Uppercase-overridden tree table's column-0 label must paint upper-cased:\n{screen}"
+    );
 }

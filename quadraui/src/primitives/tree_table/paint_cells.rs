@@ -10,6 +10,7 @@ use crate::primitives::data_table::paint_cells::{
     draw_cell, draw_data_table_body, draw_row, resolve_row_colors, RowPaintCtx,
 };
 use crate::primitives::data_table::DataTablePaintState;
+use crate::style::Style;
 use crate::theme::Theme;
 use crate::types::TreeStyle;
 
@@ -38,6 +39,7 @@ pub(crate) fn paint_tree_table_cells(
         area,
         table,
         theme,
+        &Style::default(),
         &state,
         nerd_fonts_enabled,
         cell_tree_table_layout(area, table),
@@ -49,21 +51,24 @@ pub(crate) fn paint_tree_table_cells(
 /// every row with a `table.tree` entry carries indent + chevron + icon
 /// ahead of its label. Rows past `table.tree`'s length paint as plain
 /// `DataTable` rows.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_laid_out(
     surface: &mut dyn CellSurface,
     area: Rect,
     table: &TreeTable,
     theme: &Theme,
+    style: &Style,
     state: &DataTablePaintState,
     nerd_fonts_enabled: bool,
     layout: TreeTableLayout,
 ) -> TreeTableLayout {
-    let style = TreeStyle::default();
+    let tree_style = TreeStyle::default();
     let dt_layout = draw_data_table_body(
         surface,
         area,
         &table.table,
         theme,
+        style,
         state,
         None,
         nerd_fonts_enabled,
@@ -76,7 +81,7 @@ pub(super) fn paint_laid_out(
                 idx,
                 node,
                 (hovered, striped),
-                &style,
+                &tree_style,
                 nerd_fonts_enabled,
             ),
             None => draw_row(surface, y, ctx, idx, hovered, striped, None),
@@ -454,6 +459,7 @@ mod tests {
                     area,
                     &table,
                     &theme,
+                    &Style::default(),
                     st,
                     nerd,
                     cell_tree_table_layout(area, &table),

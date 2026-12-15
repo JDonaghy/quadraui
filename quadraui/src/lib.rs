@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.19.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.20.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -266,6 +266,7 @@ pub mod primitives;
 pub(crate) mod cell_grid_nav;
 pub mod shell;
 pub mod style;
+pub mod style_override;
 pub mod terminal_style;
 pub mod testing;
 pub mod text_util;
@@ -866,7 +867,10 @@ pub use primitives::tree::{
 pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
 };
-pub use style::{CellOverflow, Style};
+pub use style::{CellOverflow, Style, TextTransform};
+pub use style_override::{
+    with_scoped_style, FontWeight, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES,
+};
 pub use text_util::{
     fuzzy_score, next_char_boundary, prev_char_boundary, safe_prefix, safe_slice,
     snap_to_char_boundary, word_wrap, wrap_spans, WrapPolicy,

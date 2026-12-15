@@ -25,7 +25,7 @@ use super::{
     CanvasHit, CanvasLayout, DrawOp,
 };
 use crate::cell_surface::braille::{interpolate_dots, pack_braille_cell};
-use crate::cell_surface::{solid_style, CellSurface};
+use crate::cell_surface::{solid_style, BorderSet, CellStyle, CellSurface};
 use crate::event::{Point, Rect};
 use crate::theme::Theme;
 use crate::types::Color;
@@ -170,6 +170,15 @@ fn whole_cell_span(rect: Rect) -> Option<(i32, i32, i32, i32)> {
     }
     let [x0, y0, x1, y1] = edges.map(|e| e.round() as i32);
     Some((x0, y0, x1, y1))
+}
+
+/// Whether `clip` fully covers `span` — the whole-cell border fast path
+/// only applies when every cell `draw_border` would touch is actually
+/// visible, since (unlike the dot grid) `draw_border` has no clip
+/// awareness of its own to bound a partially-clipped rect.
+fn clip_contains_span(clip: &CellClip, span: (i32, i32, i32, i32)) -> bool {
+    let (x0, y0, x1, y1) = span;
+    clip.x0 <= x0 && clip.y0 <= y0 && clip.x1 >= x1 && clip.y1 >= y1
 }
 
 /// Lay `color` over the solid fill already recorded for one cell. An
@@ -339,9 +348,23 @@ pub(crate) fn paint(
     let mut dots = vec![vec![false; dot_w as usize]; dot_h as usize];
     let mut cell_color: Vec<Vec<Option<Color>>> = vec![vec![None; cols as usize]; rows as usize];
     let mut solid: Vec<Vec<Option<Color>>> = vec![vec![None; cols as usize]; rows as usize];
+    // Whole-cell `StrokeRect`s painted via `CellSurface::draw_border`
+    // instead of braille (see below) — collected here rather than drawn
+    // inline so they paint after every fill, on top of the `solid`/
+    // braille render pass, the same "border sits over its own card's
+    // fill" ordering `rich_text_popup.rs`'s own `fill` + `draw_border`
+    // pair already relies on.
+    let mut whole_cell_borders: Vec<((i32, i32, i32, i32), Color)> = Vec::new();
     for (op, clip) in canvas.ops.iter().zip(&clips) {
         match op {
-            DrawOp::Rect { rect, color } if whole_cell_span(*rect).is_some() => {
+            DrawOp::Rect { rect, color } | DrawOp::RoundedRect { rect, color, .. }
+                if whole_cell_span(*rect).is_some() =>
+            {
+                // A `RoundedRect`'s `radius` is already dropped on TUI
+                // (canvas.rs's own module doc — no sub-cell arc), so a
+                // whole-cell-aligned one is pixel-for-pixel identical to
+                // a `Rect` fill at the same bounds once degraded: same
+                // fast path, not a separate braille pass.
                 accumulate_solid(
                     &mut dots,
                     &mut cell_color,
@@ -350,6 +373,11 @@ pub(crate) fn paint(
                     whole_cell_span(*rect).unwrap_or_default(),
                     *color,
                 );
+            }
+            DrawOp::StrokeRect { rect, color, .. }
+                if whole_cell_span(*rect).is_some_and(|span| clip_contains_span(clip, span)) =>
+            {
+                whole_cell_borders.push((whole_cell_span(*rect).unwrap_or_default(), *color));
             }
             DrawOp::Rect { rect, color } | DrawOp::RoundedRect { rect, color, .. } => {
                 accumulate_rect(
@@ -531,6 +559,36 @@ pub(crate) fn paint(
                 }
             }
         }
+    }
+
+    // Whole-cell `StrokeRect` borders, painted via `draw_border` after
+    // every fill/braille cell above so a border sits on top of its own
+    // card's fill rather than being overwritten by it. `bg` is whatever
+    // fill colour `solid` already recorded at the border's own top-left
+    // cell, so a border declared around a `Rect`/`RoundedRect` fill at
+    // the same bounds (the common "bordered card" shape) blends into its
+    // own interior instead of showing a differently-coloured ring.
+    for (span, color) in &whole_cell_borders {
+        let (x0, y0, x1, y1) = *span;
+        let bg = solid
+            .get(y0.max(0) as usize)
+            .and_then(|row| row.get(x0.max(0) as usize))
+            .copied()
+            .flatten();
+        cells.draw_border(
+            Rect::new(
+                (ax as i32 + x0) as f32,
+                (ay as i32 + y0) as f32,
+                (x1 - x0) as f32,
+                (y1 - y0) as f32,
+            ),
+            BorderSet::Square,
+            CellStyle {
+                fg: Some(*color),
+                bg,
+                ..CellStyle::default()
+            },
+        );
     }
 
     // ── Pass 2: text/image ops paint on top, in declared order.
@@ -749,6 +807,89 @@ mod tests {
     }
 
     #[test]
+    fn whole_cell_rounded_rect_paints_solid_cells_like_rect() {
+        // `RoundedRect`'s `radius` is already dropped on TUI (module
+        // doc), so a whole-cell-aligned one should take the exact same
+        // solid-cell fast path a plain `Rect` does, not braille.
+        let area = RRect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        let red = Color::rgb(200, 0, 0);
+        let c = canvas(vec![DrawOp::RoundedRect {
+            rect: Rect::new(0.0, 0.0, 2.0, 2.0),
+            radius: 6.0,
+            color: red,
+        }]);
+        paint_canvas(&mut buf, area, &c, &Theme::default());
+
+        for (x, y) in [(0, 0), (1, 1)] {
+            assert_eq!(cell_char(&buf, x, y), ' ');
+            assert_eq!(cell_bg(&buf, x, y), rgb(red));
+        }
+    }
+
+    #[test]
+    fn whole_cell_stroke_rect_paints_a_box_drawing_border_not_braille() {
+        let area = RRect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        let border = Color::rgb(60, 60, 60);
+        let c = canvas(vec![DrawOp::StrokeRect {
+            rect: Rect::new(0.0, 0.0, 4.0, 3.0),
+            color: border,
+            stroke_width: 1.0,
+        }]);
+        paint_canvas(&mut buf, area, &c, &Theme::default());
+
+        assert_eq!(cell_char(&buf, 0, 0), '┌');
+        assert_eq!(cell_char(&buf, 3, 0), '┐');
+        assert_eq!(cell_char(&buf, 0, 2), '└');
+        assert_eq!(cell_char(&buf, 3, 2), '┘');
+        assert_eq!(cell_char(&buf, 1, 0), '─');
+        assert_eq!(cell_char(&buf, 0, 1), '│');
+        for (x, y) in [(0, 0), (3, 0), (0, 2), (3, 2), (1, 0), (0, 1)] {
+            assert_eq!(buf[(x, y)].fg, rgb(border), "border glyph at ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn whole_cell_stroke_rect_border_blends_into_its_own_fill() {
+        // The common "bordered card" shape: a `RoundedRect` fill and a
+        // `StrokeRect` border at the same bounds. The border's own
+        // background should match the fill underneath it, not the
+        // surface's default background, so it reads as one seamless
+        // card rather than a ring in a different colour.
+        let area = RRect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        let fill = Color::rgb(31, 31, 31);
+        let border = Color::rgb(60, 60, 60);
+        let c = canvas(vec![
+            DrawOp::RoundedRect {
+                rect: Rect::new(0.0, 0.0, 4.0, 3.0),
+                radius: 6.0,
+                color: fill,
+            },
+            DrawOp::StrokeRect {
+                rect: Rect::new(0.0, 0.0, 4.0, 3.0),
+                color: border,
+                stroke_width: 1.0,
+            },
+        ]);
+        paint_canvas(&mut buf, area, &c, &Theme::default());
+
+        assert_eq!(cell_char(&buf, 0, 0), '┌');
+        assert_eq!(buf[(0, 0)].fg, rgb(border));
+        assert_eq!(
+            cell_bg(&buf, 0, 0),
+            rgb(fill),
+            "the border's own background should match the fill it sits over"
+        );
+        assert_eq!(
+            cell_bg(&buf, 1, 1),
+            rgb(fill),
+            "the fill should still show through unbordered interior cells"
+        );
+    }
+
+    #[test]
     fn fractional_rect_still_paints_braille() {
         let area = RRect::new(0, 0, 10, 5);
         let mut buf = Buffer::empty(area);
@@ -827,8 +968,13 @@ mod tests {
     fn rounded_rect_degrades_to_a_plain_filled_rect_on_tui() {
         let area = RRect::new(0, 0, 10, 5);
         let mut buf = Buffer::empty(area);
+        // Fractional origin: a whole-cell-aligned `RoundedRect` now takes
+        // the solid-cell fast path instead (see
+        // `whole_cell_rounded_rect_paints_solid_cells_like_rect`) — this
+        // test covers the general, non-aligned case, which still
+        // braille-degrades.
         let c = canvas(vec![DrawOp::RoundedRect {
-            rect: Rect::new(0.0, 0.0, 2.0, 2.0),
+            rect: Rect::new(0.3, 0.3, 2.0, 2.0),
             radius: 50.0,
             color: Color::rgb(0, 200, 0),
         }]);
@@ -1198,8 +1344,13 @@ mod tests {
     fn stroke_rect_op_degrades_to_four_perimeter_segments() {
         let area = RRect::new(0, 0, 10, 10);
         let mut buf = Buffer::empty(area);
+        // Fractional origin: a whole-cell-aligned `StrokeRect` now takes
+        // the `draw_border` fast path instead (see
+        // `whole_cell_stroke_rect_paints_a_box_drawing_border_not_braille`)
+        // — this test covers the general, non-aligned case, which still
+        // braille-degrades into four perimeter segments.
         let c = canvas(vec![DrawOp::StrokeRect {
-            rect: Rect::new(1.0, 1.0, 6.0, 6.0),
+            rect: Rect::new(1.3, 1.3, 6.0, 6.0),
             color: Color::rgb(1, 2, 3),
             stroke_width: 2.0,
         }]);

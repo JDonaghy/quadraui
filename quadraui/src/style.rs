@@ -134,6 +134,129 @@ pub enum CellOverflow {
     Clip,
 }
 
+/// A plain string transform applied to already-resolved text content
+/// immediately before a widget hands it to a paint call — see
+/// [`Style::text_transform`]. The transform runs on the string itself,
+/// before any backend-specific text-drawing verb (`PaintSurface::
+/// surface_draw_text_run`, `CellSurface::put_str_clipped`, …) ever sees
+/// it, so every backend — including TUI — applies it identically; this
+/// token has no per-backend story to state, unlike every other token in
+/// this module's own *Where each token maps on TUI* section.
+///
+/// `#[non_exhaustive]`: a future transform is additive.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TextTransform {
+    /// No transform — text paints exactly as given.
+    #[default]
+    None,
+    /// Every character upper-cased ([`str::to_uppercase`]).
+    Uppercase,
+    /// Every character lower-cased ([`str::to_lowercase`]).
+    Lowercase,
+    /// The first alphabetic character of every whitespace-separated word
+    /// upper-cased; every other character, and every non-alphabetic
+    /// leading character, is left as-is.
+    Capitalize,
+}
+
+impl TextTransform {
+    /// Applies this transform to `text` — the plain string transform a
+    /// widget's painter calls on its own already-resolved text content,
+    /// immediately before handing it to a `PaintSurface`/`CellSurface`
+    /// text-drawing verb. Borrows `text` unchanged for
+    /// [`TextTransform::None`] rather than allocating.
+    #[must_use]
+    pub fn apply(self, text: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            TextTransform::None => std::borrow::Cow::Borrowed(text),
+            TextTransform::Uppercase => std::borrow::Cow::Owned(text.to_uppercase()),
+            TextTransform::Lowercase => std::borrow::Cow::Owned(text.to_lowercase()),
+            TextTransform::Capitalize => std::borrow::Cow::Owned(capitalize_words(text)),
+        }
+    }
+
+    /// [`Self::apply`]'s counterpart for a widget whose row content is a
+    /// [`crate::types::StyledText`] (a list of spans) rather than one
+    /// plain string — a [`crate::primitives::tree::TreeRow::text`] or a
+    /// [`crate::primitives::data_table::DataRow::cells`] entry, neither of
+    /// which is a `String` like [`crate::Button::label`]. Maps [`Self::apply`]
+    /// over each span's own `text`, leaving that span's colour/attrs
+    /// (`fg`/`bg`/`bold`/`italic`/`underline`) untouched — the transform
+    /// changes what a span says, never how it looks. Borrows `text`
+    /// unchanged for [`TextTransform::None`], the same no-allocation
+    /// contract [`Self::apply`] itself documents.
+    ///
+    /// [`TextTransform::Capitalize`] carries word-boundary state *across*
+    /// spans rather than resetting it at the start of each one — a word
+    /// a highlighting pass split across two spans (e.g. a fuzzy-match
+    /// highlight) still capitalizes only its true first letter, not the
+    /// first letter of each span that happens to start mid-word.
+    /// `Uppercase`/`Lowercase` have no such state, so they still map
+    /// [`Self::apply`] independently per span.
+    #[must_use]
+    pub fn apply_to_styled_text<'a>(
+        self,
+        text: &'a crate::types::StyledText,
+    ) -> std::borrow::Cow<'a, crate::types::StyledText> {
+        if matches!(self, TextTransform::None) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        if matches!(self, TextTransform::Capitalize) {
+            let mut at_word_start = true;
+            return std::borrow::Cow::Owned(crate::types::StyledText {
+                spans: text
+                    .spans
+                    .iter()
+                    .map(|span| crate::types::StyledSpan {
+                        text: capitalize_words_with_state(&span.text, &mut at_word_start),
+                        ..span.clone()
+                    })
+                    .collect(),
+            });
+        }
+        std::borrow::Cow::Owned(crate::types::StyledText {
+            spans: text
+                .spans
+                .iter()
+                .map(|span| crate::types::StyledSpan {
+                    text: self.apply(&span.text).into_owned(),
+                    ..span.clone()
+                })
+                .collect(),
+        })
+    }
+}
+
+/// [`TextTransform::Capitalize`]'s own logic: upper-cases the first
+/// alphabetic character of every whitespace-separated word, leaving
+/// every other character — including the rest of that same word —
+/// unchanged.
+fn capitalize_words(text: &str) -> String {
+    let mut at_word_start = true;
+    capitalize_words_with_state(text, &mut at_word_start)
+}
+
+/// [`capitalize_words`], with the word-boundary flag threaded in rather
+/// than always starting `true` — lets [`TextTransform::apply_to_styled_text`]
+/// carry that state across a `StyledText`'s spans, so a word split mid-way
+/// by a span boundary is not mistaken for the start of a new one.
+fn capitalize_words_with_state(text: &str, at_word_start: &mut bool) -> String {
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if *at_word_start && ch.is_alphabetic() {
+            result.extend(ch.to_uppercase());
+            *at_word_start = false;
+        } else {
+            result.push(ch);
+            *at_word_start = ch.is_whitespace();
+        }
+    }
+    result
+}
+
 /// Non-colour visual tokens shared by every pixel backend. See the
 /// module doc for why this is a separate type from [`crate::Theme`],
 /// which rasterisers that want styling read alongside it the same way
@@ -529,6 +652,20 @@ pub struct Style {
     /// Default [`CellOverflow::Ellipsis`].
     #[serde(default)]
     pub list_cell_overflow: CellOverflow,
+
+    /// A plain string transform applied to a subtree's already-resolved
+    /// text content immediately before it reaches a paint call — see
+    /// [`TextTransform`]'s own doc for the exact transforms, and
+    /// [`crate::StyleOverride`]'s "Token mapping" doc for how a subtree
+    /// overrides this field (the `text_transform` token).
+    ///
+    /// **Backend story: uniform**, not per-backend — see
+    /// [`TextTransform`]'s own doc.
+    ///
+    /// Default [`TextTransform::None`] — text paints unchanged, matching
+    /// every existing caller's behaviour before this field existed.
+    #[serde(default)]
+    pub text_transform: TextTransform,
 }
 
 /// `#[serde(default)]` value for [`Style::button_radius`] — a struct
@@ -638,6 +775,7 @@ impl Default for Style {
             status_bar_cell_gap: crate::primitives::status_bar::MIN_GAP_CELLS,
             status_bar_cell_overflow: CellOverflow::Ellipsis,
             list_cell_overflow: CellOverflow::Ellipsis,
+            text_transform: TextTransform::None,
         }
     }
 }
@@ -798,6 +936,13 @@ impl Style {
     #[must_use]
     pub fn with_list_cell_overflow(mut self, overflow: CellOverflow) -> Self {
         self.list_cell_overflow = overflow;
+        self
+    }
+
+    /// Set [`Self::text_transform`].
+    #[must_use]
+    pub fn with_text_transform(mut self, text_transform: TextTransform) -> Self {
+        self.text_transform = text_transform;
         self
     }
 }
@@ -1143,5 +1288,136 @@ mod tests {
         let style: Style =
             serde_json::from_str(json).expect("deserialize without tooltip_auto_dismiss_ms");
         assert_eq!(style.tooltip_auto_dismiss_ms, 0);
+    }
+
+    /// Pins the "no transform by default" contract: a struct built before
+    /// this field existed keeps painting text unchanged.
+    #[test]
+    fn default_text_transform_is_none() {
+        assert_eq!(Style::default().text_transform, TextTransform::None);
+    }
+
+    /// Same proof as `with_focus_ring_width_builder_overrides_only_that_field`,
+    /// for [`Style::text_transform`].
+    #[test]
+    fn with_text_transform_builder_overrides_only_that_field() {
+        let style = Style::default().with_text_transform(TextTransform::Uppercase);
+        assert_eq!(style.text_transform, TextTransform::Uppercase);
+        assert_eq!(style.padding, Style::default().padding);
+    }
+
+    /// A JSON payload serialized before [`Style::text_transform`] existed
+    /// has no such key; `#[serde(default)]` must deserialize it as
+    /// [`TextTransform::None`] rather than erroring.
+    #[test]
+    fn deserializing_without_text_transform_defaults_to_none() {
+        let json = r#"{
+            "focus_ring_width": 2.0,
+            "padding": 8.0,
+            "corner_radius": 6.0,
+            "border_width": 1.0,
+            "shadow_elevation": 1,
+            "control_height": 26.0
+        }"#;
+        let style: Style = serde_json::from_str(json).expect("deserialize without text_transform");
+        assert_eq!(style.text_transform, TextTransform::None);
+    }
+
+    /// [`TextTransform::apply`]'s own proof for each variant — the plain
+    /// string transform a widget's painter runs on already-resolved text
+    /// content immediately before a paint call.
+    #[test]
+    fn text_transform_apply_transforms_each_variant() {
+        assert_eq!(TextTransform::None.apply("Save Draft"), "Save Draft");
+        assert_eq!(TextTransform::Uppercase.apply("Save Draft"), "SAVE DRAFT");
+        assert_eq!(TextTransform::Lowercase.apply("Save Draft"), "save draft");
+        assert_eq!(TextTransform::Capitalize.apply("save draft"), "Save Draft");
+    }
+
+    /// `Capitalize` only upper-cases a word's first alphabetic character —
+    /// everything else in the word, and non-alphabetic leading characters,
+    /// are left untouched.
+    #[test]
+    fn text_transform_capitalize_leaves_the_rest_of_each_word_alone() {
+        assert_eq!(
+            TextTransform::Capitalize.apply("  save-draft now"),
+            "  Save-draft Now"
+        );
+    }
+
+    /// `TextTransform::None` never allocates — it borrows the input
+    /// unchanged, which matters for a painter that calls this on every
+    /// frame's already-resolved text.
+    #[test]
+    fn text_transform_none_borrows_rather_than_allocates() {
+        let text = "Save Draft";
+        assert!(matches!(
+            TextTransform::None.apply(text),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    /// [`TextTransform::apply_to_styled_text`] maps the transform over
+    /// each span's own text, leaving every span's colour untouched.
+    #[test]
+    fn apply_to_styled_text_transforms_each_span_leaves_colour_alone() {
+        use crate::types::{Color, StyledSpan, StyledText};
+
+        let red = Color::rgb(200, 0, 0);
+        let text = StyledText {
+            spans: vec![
+                StyledSpan::with_fg("save", red),
+                StyledSpan::plain(" draft"),
+            ],
+        };
+        let out = TextTransform::Uppercase.apply_to_styled_text(&text);
+        assert_eq!(out.spans[0].text, "SAVE");
+        assert_eq!(out.spans[0].fg, Some(red));
+        assert_eq!(out.spans[1].text, " DRAFT");
+        assert_eq!(out.spans[1].fg, None);
+    }
+
+    /// `TextTransform::None` borrows the whole [`crate::types::StyledText`]
+    /// unchanged rather than allocating a new one — the `StyledText`
+    /// counterpart of [`text_transform_none_borrows_rather_than_allocates`].
+    #[test]
+    fn apply_to_styled_text_none_borrows_rather_than_allocates() {
+        use crate::types::StyledText;
+
+        let text = StyledText::plain("Save Draft");
+        assert!(matches!(
+            TextTransform::None.apply_to_styled_text(&text),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    /// `Capitalize` must not mistake a span boundary that falls mid-word
+    /// (e.g. a fuzzy-match highlight) for the start of a new word. Mapping
+    /// the transform over each span independently, resetting word-start
+    /// state every time, would capitalize `"ve"` in `"ve draft"` even
+    /// though it is really the back half of `"save"` — this proves the
+    /// word-start flag carries across the whole `StyledText` instead.
+    #[test]
+    fn apply_to_styled_text_capitalize_does_not_break_a_word_split_across_spans() {
+        use crate::types::{Color, StyledSpan, StyledText};
+
+        let red = Color::rgb(200, 0, 0);
+        let text = StyledText {
+            spans: vec![
+                StyledSpan::with_fg("sa", red),
+                StyledSpan::plain("ve draft"),
+            ],
+        };
+        let out = TextTransform::Capitalize.apply_to_styled_text(&text);
+        assert_eq!(out.spans[0].text, "Sa");
+        assert_eq!(out.spans[0].fg, Some(red));
+        assert_eq!(out.spans[1].text, "ve Draft");
+        assert_eq!(out.spans[1].fg, None);
+        // Whole-string equivalent: splitting "Save Draft" at any point
+        // mid-word must read the same as capitalizing it unsplit.
+        assert_eq!(
+            format!("{}{}", out.spans[0].text, out.spans[1].text),
+            TextTransform::Capitalize.apply("save draft")
+        );
     }
 }
