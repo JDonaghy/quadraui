@@ -610,6 +610,15 @@ impl Form {
     /// `NumberInput` fields: [`Interactive::sub_regions`] publishes each
     /// stepper as its own sub-region, so the runtime's hover and press
     /// addresses name it.
+    #[cfg_attr(
+        not(any(
+            feature = "tui",
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )),
+        allow(dead_code)
+    )]
     fn stepper_feedback(&self, env: &crate::PaintEnv) -> super::FormStepperFeedback {
         let stops = super::focus_order(self);
         let resolve = |sub: Option<SubTarget>| {

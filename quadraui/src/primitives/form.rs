@@ -125,12 +125,30 @@ use serde::{Deserialize, Serialize};
 /// The stepper hover and press feedback for the `NumberInput` fields a
 /// form embeds, resolved by [`Interactive::sub_regions`]' stepper regions
 /// and read back from [`crate::PaintEnv`].
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FormStepperFeedback {
     pub(crate) hovered: Option<(WidgetId, crate::primitives::number_input::Stepper)>,
     pub(crate) pressed: Option<(WidgetId, crate::primitives::number_input::Stepper)>,
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 impl FormStepperFeedback {
     /// The feedback for the field `id`'s own stepper, if any.
     pub(crate) fn for_field(

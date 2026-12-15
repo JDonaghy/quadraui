@@ -212,7 +212,7 @@ def test_render_callback_tree_leaf_rejects_two_extra_descriptors_together():
 _INLINE_LEAF_CASES = [
     pytest.param(
         {"row": [{"id": "ni:1", "number_input": {"id": "ni:1", "min": 0.0, "max": 100.0, "value": 42.0}}]},
-        [{"MouseDown": {"button": "Left", "position": {"x": 38.0, "y": 0.0}, "modifiers": {}}}],
+        [{"MouseDown": {"button": "Left", "position": {"x": 37.5, "y": 1.5}, "modifiers": {}}}],
         [
             {"FocusChanged": "ni:1"},
             ("ni:1", {"NumberChanged": {"id": "ni:1", "value": 43.0}}),
@@ -626,7 +626,8 @@ def test_icon_grid_leaf_renders_item_label():
 
 
 def test_number_input_stepper_click_increments_and_decrements_the_value():
-    # A click on the increment/decrement half of the stepper column is
+    # A click on the `+` / `-` cell of the stepper column (side by side on
+    # the middle row of a three-row control) is
     # resolved by `NumberInput`'s own `Interactive::handle`, which reports
     # the stepped value as `FormEvent::NumberChanged`.
     app = QuiApp(40, 20)
@@ -650,7 +651,7 @@ def test_number_input_stepper_click_increments_and_decrements_the_value():
 
     received.clear()
     app.push_event(
-        {"MouseDown": {"button": "Left", "position": {"x": 38.0, "y": 2.0}, "modifiers": {}}}
+        {"MouseDown": {"button": "Left", "position": {"x": 38.5, "y": 1.5}, "modifiers": {}}}
     )
     app.run(1)
     assert len(received) == 1, "already focused -- no second FocusChanged"

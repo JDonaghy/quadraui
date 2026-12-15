@@ -676,12 +676,30 @@ impl Interactive for NumberInput {
 
 /// [`Interactive::sub_regions`]'s tag for the editable text area.
 /// Which stepper button of a [`NumberInput`] the pointer is on or pressing.
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stepper {
     Increment,
     Decrement,
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 impl Stepper {
     /// The stepper a [`crate::interactive::SubTarget`] tag of this widget names.
     pub(crate) fn from_sub(sub: u64) -> Option<Self> {
@@ -696,12 +714,30 @@ impl Stepper {
 /// The hover and press feedback a painter shows on the steppers: read
 /// from [`crate::PaintEnv`] by the widget itself, or resolved by a
 /// containing `Form` for the field it embeds this control in.
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StepperFeedback {
     pub hovered: Option<Stepper>,
     pub pressed: Option<Stepper>,
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
 impl StepperFeedback {
     /// This widget's own steppers' feedback under `env`.
     pub(crate) fn from_env(env: &crate::PaintEnv, id: &WidgetId) -> Self {
