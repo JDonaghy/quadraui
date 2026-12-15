@@ -16341,3 +16341,27 @@ fn db_client_app_editor_pane_scoped_style_does_not_leak_into_the_rest_of_the_fra
          unrelated chrome painted later the same frame:\n{screen}"
     );
 }
+
+/// Cmd+K opens the command palette exactly as Ctrl+K does — on macOS the
+/// shortcut modifier is Cmd, and the Electron reference accepts either.
+#[test]
+fn db_client_app_cmd_k_opens_the_palette() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    assert!(!driver.screen_contains("Compare schema..."));
+    driver.dispatch(quadraui::UiEvent::KeyPressed {
+        key: quadraui::Key::Char('k'),
+        modifiers: quadraui::Modifiers {
+            cmd: true,
+            ..Default::default()
+        },
+        repeat: false,
+    });
+    driver.render();
+    assert!(
+        driver.screen_contains("Compare schema..."),
+        "Cmd+K must open the palette:\n{}",
+        driver.screen()
+    );
+}

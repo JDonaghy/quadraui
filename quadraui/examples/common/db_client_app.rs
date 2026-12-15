@@ -5782,6 +5782,25 @@ impl ShellApp for DbClientApp {
         backend: &mut dyn Backend,
         ctx: &ShellContext,
     ) -> Reaction {
+        // On macOS Cmd is the shortcut modifier (the Electron reference
+        // accepts `ctrlKey || metaKey`); fold it into `ctrl` so every
+        // Ctrl+<key> shortcut below also answers to Cmd+<key>.
+        let event = match event {
+            UiEvent::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+            } if modifiers.cmd && !modifiers.ctrl => UiEvent::KeyPressed {
+                key,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    cmd: false,
+                    ..modifiers
+                },
+                repeat,
+            },
+            other => other,
+        };
         // ── Application menu bar ─────────────────────────────────────────
         // First crack at every event while no other modal owns input —
         // `AppMenu`'s own routing (`route`'s doc) already ignores
