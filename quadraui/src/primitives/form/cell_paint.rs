@@ -94,6 +94,24 @@ struct RowCtx<'a> {
 
 /// Draw a [`Form`] into `area` on `surface`.
 pub fn draw_form(surface: &mut dyn CellSurface, area: Rect, form: &Form, theme: &Theme) {
+    draw_form_with_feedback(
+        surface,
+        area,
+        form,
+        theme,
+        super::FormStepperFeedback::default(),
+    );
+}
+
+/// [`draw_form`] with `feedback` tinting the hovered or pressed stepper of
+/// an embedded `NumberInput`.
+pub(crate) fn draw_form_with_feedback(
+    surface: &mut dyn CellSurface,
+    area: Rect,
+    form: &Form,
+    theme: &Theme,
+    feedback: super::FormStepperFeedback,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -203,9 +221,13 @@ pub fn draw_form(surface: &mut dyn CellSurface, area: Rect, form: &Form, theme: 
                 options,
                 selected_idx,
             } => draw_field_segmented_control(surface, &ctx, visible_field, options, *selected_idx),
-            FieldKind::NumberInput(number) => {
-                draw_field_number_input(surface, &ctx, visible_field, number)
-            }
+            FieldKind::NumberInput(number) => draw_field_number_input(
+                surface,
+                &ctx,
+                visible_field,
+                number,
+                feedback.for_field(&field.id),
+            ),
             FieldKind::RadioGroup(group) => {
                 draw_field_radio_group(surface, &ctx, visible_field, group)
             }
@@ -1212,6 +1234,7 @@ fn draw_field_number_input(
     ctx: &RowCtx,
     visible_field: &crate::primitives::form::VisibleFormField,
     number: &crate::primitives::number_input::NumberInput,
+    feedback: crate::primitives::number_input::StepperFeedback,
 ) {
     let RowCtx {
         area,
@@ -1254,7 +1277,9 @@ fn draw_field_number_input(
     let abs_x = area.x as f32 + item_rect.x;
     let rect = crate::event::Rect::new(abs_x, y as f32, item_rect.width, rows as f32);
     let layout = number.layout(rect);
-    crate::primitives::number_input::cell_paint::paint(number, &layout, surface, theme);
+    crate::primitives::number_input::cell_paint::paint_with(
+        number, &layout, surface, theme, feedback,
+    );
 }
 
 /// Renders the embedded [`crate::primitives::radio_group::RadioGroup`]

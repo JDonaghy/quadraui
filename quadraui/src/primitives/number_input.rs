@@ -196,6 +196,18 @@ impl NumberInput {
         let text_width = (bounds.width - stepper_width).max(0.0);
         let text_area = Rect::new(bounds.x, bounds.y, text_width, bounds.height);
         let stepper_x = bounds.x + text_width;
+        if bounds.height.round() == 3.0 && stepper_width >= 3.0 {
+            // A single interior row between the frame's borders can't stack
+            // the buttons: they sit side by side on it, `+` then `-`, the
+            // cells the cell painter draws their glyphs in.
+            let y = bounds.y + 1.0;
+            return NumberInputLayout {
+                bounds,
+                text_area,
+                increment: Rect::new(stepper_x, y, 1.0, 1.0),
+                decrement: Rect::new(stepper_x + 1.0, y, 1.0, 1.0),
+            };
+        }
         let half_height = bounds.height / 2.0;
         let increment = Rect::new(stepper_x, bounds.y, stepper_width, half_height);
         let decrement = Rect::new(
@@ -496,7 +508,13 @@ impl Primitive for NumberInput {
             all(feature = "macos", target_os = "macos")
         ))]
         {
-            native_surface_paint::paint(self, &layout.layout, surface, theme);
+            native_surface_paint::paint_with(
+                self,
+                &layout.layout,
+                surface,
+                theme,
+                StepperFeedback::from_env(env, &self.id),
+            );
         }
         #[cfg(not(any(
             feature = "gtk",
@@ -519,7 +537,13 @@ impl Primitive for NumberInput {
         env: &crate::PaintEnv,
     ) {
         let theme = env.theme();
-        cell_paint::paint(self, &layout.layout, cells, theme);
+        cell_paint::paint_with(
+            self,
+            &layout.layout,
+            cells,
+            theme,
+            StepperFeedback::from_env(env, &self.id),
+        );
     }
 }
 
@@ -651,6 +675,95 @@ impl Interactive for NumberInput {
 }
 
 /// [`Interactive::sub_regions`]'s tag for the editable text area.
+/// Which stepper button of a [`NumberInput`] the pointer is on or pressing.
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stepper {
+    Increment,
+    Decrement,
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
+impl Stepper {
+    /// The stepper a [`crate::interactive::SubTarget`] tag of this widget names.
+    pub(crate) fn from_sub(sub: u64) -> Option<Self> {
+        match sub {
+            SUB_INCREMENT => Some(Self::Increment),
+            SUB_DECREMENT => Some(Self::Decrement),
+            _ => None,
+        }
+    }
+}
+
+/// The hover and press feedback a painter shows on the steppers: read
+/// from [`crate::PaintEnv`] by the widget itself, or resolved by a
+/// containing `Form` for the field it embeds this control in.
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StepperFeedback {
+    pub hovered: Option<Stepper>,
+    pub pressed: Option<Stepper>,
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
+impl StepperFeedback {
+    /// This widget's own steppers' feedback under `env`.
+    pub(crate) fn from_env(env: &crate::PaintEnv, id: &WidgetId) -> Self {
+        Self {
+            hovered: env.hovered_sub(id).and_then(|s| Stepper::from_sub(s.0)),
+            pressed: env.pressed_sub(id).and_then(|s| Stepper::from_sub(s.0)),
+        }
+    }
+
+    /// The fill tint for `which`, or `None` at rest.
+    fn tint(
+        &self,
+        which: Stepper,
+        base: crate::types::Color,
+        theme: &crate::theme::Theme,
+    ) -> Option<crate::types::Color> {
+        if self.pressed == Some(which) {
+            Some(theme.button_pressed_bg(base))
+        } else if self.hovered == Some(which) {
+            Some(theme.button_hover_bg(base))
+        } else {
+            None
+        }
+    }
+}
+
 const SUB_TEXT_AREA: u64 = 0;
 /// [`Interactive::sub_regions`]'s tag for the `+` stepper button.
 const SUB_INCREMENT: u64 = 1;
@@ -674,17 +787,35 @@ const SUB_DECREMENT: u64 = 2;
 /// [`crate::Theme::surface_fg`] on a disabled one.
 #[cfg(feature = "tui")]
 pub(crate) mod cell_paint {
-    use super::{NumberInput, NumberInputLayout};
+    use super::{NumberInput, NumberInputLayout, Stepper, StepperFeedback};
     use crate::cell_surface::{draw_text_row, solid_style, stroke_square_frame, CellSurface};
     use crate::event::Rect;
     use crate::theme::Theme;
 
     /// Paint `number_input` at its resolved `layout` onto `surface`.
+    #[cfg(test)]
     pub(crate) fn paint(
         number_input: &NumberInput,
         layout: &NumberInputLayout,
         surface: &mut dyn CellSurface,
         theme: &Theme,
+    ) {
+        paint_with(
+            number_input,
+            layout,
+            surface,
+            theme,
+            StepperFeedback::default(),
+        );
+    }
+
+    /// [`paint`] with `feedback` tinting the hovered or pressed stepper.
+    pub(crate) fn paint_with(
+        number_input: &NumberInput,
+        layout: &NumberInputLayout,
+        surface: &mut dyn CellSurface,
+        theme: &Theme,
+        feedback: StepperFeedback,
     ) {
         if layout.bounds.width <= 0.0 || layout.bounds.height <= 0.0 {
             return;
@@ -706,6 +837,10 @@ pub(crate) mod cell_paint {
         let text_style = solid_style(fg, input_bg);
         let border_style = solid_style(border, bg);
         let glyph_style = solid_style(fg, bg);
+        let stepper_style = |which: Stepper| match number_input.disabled {
+            true => glyph_style,
+            false => solid_style(fg, feedback.tint(which, bg, theme).unwrap_or(bg)),
+        };
 
         surface.fill(layout.text_area, text_style);
         stroke_square_frame(surface, layout.bounds, border_style);
@@ -764,11 +899,11 @@ pub(crate) mod cell_paint {
                 // side instead.
                 let mut x = stepper_x;
                 if x < right_border_x {
-                    surface.put_char(x, interior_y0, '+', glyph_style);
+                    surface.put_char(x, interior_y0, '+', stepper_style(Stepper::Increment));
                     x += 1;
                 }
                 if x < right_border_x {
-                    surface.put_char(x, interior_y0, '-', glyph_style);
+                    surface.put_char(x, interior_y0, '-', stepper_style(Stepper::Decrement));
                 }
             } else {
                 // Two or more interior rows: a divider column fits, with
@@ -778,8 +913,8 @@ pub(crate) mod cell_paint {
                 }
                 let glyph_x = stepper_x.saturating_add(1);
                 if glyph_x < right_border_x {
-                    surface.put_char(glyph_x, interior_y0, '+', glyph_style);
-                    surface.put_char(glyph_x, interior_y1, '-', glyph_style);
+                    surface.put_char(glyph_x, interior_y0, '+', stepper_style(Stepper::Increment));
+                    surface.put_char(glyph_x, interior_y1, '-', stepper_style(Stepper::Decrement));
                 }
             }
         }
@@ -799,7 +934,7 @@ pub(crate) mod cell_paint {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::{NumberInput, NumberInputLayout};
+    use super::{NumberInput, NumberInputLayout, Stepper, StepperFeedback};
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
     use crate::theme::Theme;
@@ -812,11 +947,29 @@ pub(crate) mod native_surface_paint {
     /// treatment — there is no per-button hover/press state to react to
     /// here, since (unlike [`crate::Scrollbar`]) `NumberInput` tracks
     /// none.
+    #[cfg(test)]
     pub(crate) fn paint(
         number_input: &NumberInput,
         layout: &NumberInputLayout,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+    ) {
+        paint_with(
+            number_input,
+            layout,
+            surface,
+            theme,
+            StepperFeedback::default(),
+        );
+    }
+
+    /// [`paint`] with `feedback` tinting the hovered or pressed stepper.
+    pub(crate) fn paint_with(
+        number_input: &NumberInput,
+        layout: &NumberInputLayout,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        feedback: StepperFeedback,
     ) {
         if layout.bounds.width <= 0.0 || layout.bounds.height <= 0.0 {
             return;
@@ -843,6 +996,16 @@ pub(crate) mod native_surface_paint {
             surface.surface_draw_text_run(layout.text_area, &text, fg);
         }
 
+        if !number_input.disabled {
+            for (cell, which) in [
+                (layout.increment, Stepper::Increment),
+                (layout.decrement, Stepper::Decrement),
+            ] {
+                if let Some(tint) = feedback.tint(which, theme.input_bg, theme) {
+                    surface.surface_fill_rect(cell, tint);
+                }
+            }
+        }
         surface.surface_stroke_rect(layout.increment, border, 1.0);
         surface.surface_stroke_rect(layout.decrement, border, 1.0);
         // Each glyph is centred in its own cell.
@@ -922,6 +1085,38 @@ pub(crate) mod native_surface_paint {
             }
         }
 
+        /// A hovered or pressed stepper is filled with a tint and its
+        /// neighbour is not; at rest neither is.
+        #[test]
+        fn hovered_and_pressed_steppers_are_tinted() {
+            let (n, layout) = sample();
+            let theme = Theme::default();
+            let fills_in = |fb: StepperFeedback| {
+                let mut surface = RecordingSurface::default();
+                paint_with(&n, &layout, &mut surface, &theme, fb);
+                (
+                    surface.fills.iter().any(|(r, _)| *r == layout.increment),
+                    surface.fills.iter().any(|(r, _)| *r == layout.decrement),
+                    surface.fills.clone(),
+                )
+            };
+            let (inc, dec, rest) = fills_in(StepperFeedback::default());
+            assert!(!inc && !dec, "no tint at rest");
+            let hover = StepperFeedback {
+                hovered: Some(Stepper::Increment),
+                pressed: None,
+            };
+            let (inc, dec, hovered) = fills_in(hover);
+            assert!(inc && !dec, "only the hovered stepper is tinted");
+            let press = StepperFeedback {
+                hovered: Some(Stepper::Increment),
+                pressed: Some(Stepper::Increment),
+            };
+            let (_, _, pressed) = fills_in(press);
+            assert_ne!(rest, hovered);
+            assert_ne!(hovered, pressed, "pressed reads deeper than hovered");
+        }
+
         fn sample() -> (NumberInput, NumberInputLayout) {
             let n = NumberInput::new(WidgetId::new("settings:volume"), 0.0, 100.0);
             let layout = n.layout(Rect::new(0.0, 0.0, 10.0, 2.0));
@@ -990,8 +1185,13 @@ pub(crate) mod native_surface_paint {
             assert_eq!((px.increment.width, px.increment.height), (28.0, 28.0));
             assert_eq!(px.decrement.x + px.decrement.width, px.increment.x);
             assert_eq!(px.text_area.width, 120.0 - 56.0);
+            let tall = n.layout(Rect::new(0.0, 0.0, 10.0, 4.0));
+            assert_eq!(tall.increment.width, 3.0);
+            // Three rows leave one interior row: `+` and `-` are one cell
+            // each, side by side on it, where their glyphs are painted.
             let cells = n.layout(Rect::new(0.0, 0.0, 10.0, 3.0));
-            assert_eq!(cells.increment.width, 3.0);
+            assert_eq!(cells.increment, Rect::new(7.0, 1.0, 1.0, 1.0));
+            assert_eq!(cells.decrement, Rect::new(8.0, 1.0, 1.0, 1.0));
         }
 
         #[test]
