@@ -1039,7 +1039,9 @@ impl Interactive for MultiSectionView {
                             return self.drag_to(drag, state, event, abs, layout, cx)
                         }
                         PointerKind::Up(_) => {
-                            return self.drag_to(drag, state, event, abs, layout, cx)
+                            // The drag ends here: hand the cursor back.
+                            cx.set_cursor(PointerShape::Default);
+                            return self.drag_to(drag, state, event, abs, layout, cx);
                         }
                         _ => {}
                     }

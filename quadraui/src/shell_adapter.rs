@@ -48,6 +48,9 @@ pub(crate) struct ShellAdapter<A: ShellApp> {
     /// `Backend::set_editor_font`. `None` leaves the backend's own
     /// default font in place.
     pub(crate) editor_font: Option<(String, f32)>,
+    /// True while the sidebar divider's resize cursor is the one showing,
+    /// so the pointer leaving the divider hands the arrow back.
+    divider_cursor_shown: bool,
 }
 
 impl<A: ShellApp> ShellAdapter<A> {
@@ -68,6 +71,7 @@ impl<A: ShellApp> ShellAdapter<A> {
             active_panel_id,
             bottom_panel,
             editor_font,
+            divider_cursor_shown: false,
         }
     }
 
@@ -460,6 +464,12 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         if let UiEvent::MouseMoved { position, .. } = &event {
             let dragging = matches!(shell_ev, ShellEvent::SidebarResized { .. });
             divider_active = self.divider_resize_cursor_active(backend, area, *position, dragging);
+            if !divider_active && self.divider_cursor_shown {
+                // Before `self.app.handle`, so an app or widget that sets
+                // its own cursor for this move still wins.
+                backend.set_cursor(PointerShape::Default);
+            }
+            self.divider_cursor_shown = divider_active;
             if dragging {
                 backend.set_cursor(PointerShape::Resize(ResizeEdge::East));
             }
@@ -980,9 +990,23 @@ mod tests {
             },
             &mut backend,
         );
+        assert_eq!(
+            backend.cursor_calls,
+            vec![PointerShape::Default],
+            "leaving the divider must hand the arrow back exactly once"
+        );
+
+        backend.cursor_calls.clear();
+        adapter.handle(
+            UiEvent::MouseMoved {
+                position: off_divider,
+                buttons: crate::event::ButtonMask::default(),
+            },
+            &mut backend,
+        );
         assert!(
             backend.cursor_calls.is_empty(),
-            "away from the divider, `handle()` must not call `set_cursor` at all — \
+            "a move that never touched the divider must not call `set_cursor` — \
              the shell has no opinion there and must leave the app's own choice alone"
         );
     }
@@ -1127,8 +1151,8 @@ mod tests {
         );
         assert_eq!(
             backend.cursor_calls,
-            vec![PointerShape::Default],
-            "away from the divider, the app's own cursor choice must stand untouched"
+            vec![PointerShape::Default, PointerShape::Default],
+            "leaving the divider resets the arrow once, then the app's own choice stands"
         );
     }
 

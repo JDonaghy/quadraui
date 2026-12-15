@@ -58,6 +58,10 @@ use serde::{Deserialize, Serialize};
 /// increment/decrement stepper column.
 const STEPPER_WIDTH: f32 = 3.0;
 
+/// Control heights above this are pixels (a cell-grid control is three
+/// rows tall); there the two stepper buttons are square and side by side.
+const PIXEL_HEIGHT_THRESHOLD: f32 = 8.0;
+
 /// Declarative description of a bounded numeric field with stepper
 /// buttons.
 ///
@@ -174,6 +178,20 @@ impl NumberInput {
     /// [`crate::RadioGroup::layout`]'s multi-region approach rather
     /// than [`crate::Switch::layout`]'s single body).
     pub fn layout(&self, bounds: Rect) -> NumberInputLayout {
+        if bounds.height > PIXEL_HEIGHT_THRESHOLD {
+            // Pixel surface: one line tall, so the two buttons sit side by
+            // side as square cells (`-` then `+`) at the right edge instead
+            // of being stacked into half-line slivers.
+            let side = bounds.height.min(bounds.width / 3.0).max(0.0);
+            let text_width = (bounds.width - 2.0 * side).max(0.0);
+            let stepper_x = bounds.x + text_width;
+            return NumberInputLayout {
+                bounds,
+                text_area: Rect::new(bounds.x, bounds.y, text_width, bounds.height),
+                decrement: Rect::new(stepper_x, bounds.y, side, bounds.height),
+                increment: Rect::new(stepper_x + side, bounds.y, side, bounds.height),
+            };
+        }
         let stepper_width = STEPPER_WIDTH.min(bounds.width);
         let text_width = (bounds.width - stepper_width).max(0.0);
         let text_area = Rect::new(bounds.x, bounds.y, text_width, bounds.height);
@@ -440,8 +458,13 @@ impl Primitive for NumberInput {
                 1.0_f32,
             )
         };
+        let stepper_w = if cells {
+            STEPPER_WIDTH
+        } else {
+            2.0 * ctx.line_height
+        };
         crate::NaturalSize::new(
-            Some(text_w + chrome_w + STEPPER_WIDTH),
+            Some(text_w + chrome_w + stepper_w),
             Some(rows * ctx.line_height),
         )
     }
@@ -777,6 +800,7 @@ pub(crate) mod cell_paint {
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{NumberInput, NumberInputLayout};
+    use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
     use crate::theme::Theme;
 
@@ -821,8 +845,13 @@ pub(crate) mod native_surface_paint {
 
         surface.surface_stroke_rect(layout.increment, border, 1.0);
         surface.surface_stroke_rect(layout.decrement, border, 1.0);
-        surface.surface_draw_text_run(layout.increment, "+", fg);
-        surface.surface_draw_text_run(layout.decrement, "-", fg);
+        // Each glyph is centred in its own cell.
+        for (cell, glyph) in [(layout.increment, "+"), (layout.decrement, "-")] {
+            let (w, h) = surface.surface_measure_text(glyph);
+            let x = cell.x + ((cell.width - w) / 2.0).max(0.0);
+            let y = cell.y + ((cell.height - h) / 2.0).max(0.0);
+            surface.surface_draw_text_run(Rect::new(x, y, w.min(cell.width), h), glyph, fg);
+        }
     }
 
     #[cfg(test)]
@@ -924,7 +953,8 @@ pub(crate) mod native_surface_paint {
 
         #[test]
         fn paints_both_stepper_buttons_with_their_own_border() {
-            let (n, layout) = sample();
+            let n = NumberInput::new(WidgetId::new("settings:volume"), 0.0, 100.0);
+            let layout = n.layout(Rect::new(0.0, 0.0, 120.0, 40.0));
             let theme = Theme::default();
             let mut surface = RecordingSurface::default();
             paint(&n, &layout, &mut surface, &theme);
@@ -935,14 +965,33 @@ pub(crate) mod native_surface_paint {
             assert!(surface
                 .strokes
                 .contains(&(layout.decrement, theme.border_fg)));
+            let inside = |cell: Rect, r: &Rect| {
+                r.x >= cell.x
+                    && r.y >= cell.y
+                    && r.x + r.width <= cell.x + cell.width
+                    && r.y + r.height <= cell.y + cell.height
+            };
             assert!(surface
                 .text_runs
                 .iter()
-                .any(|(r, t, _)| *r == layout.increment && t == "+"));
+                .any(|(r, t, _)| t == "+" && inside(layout.increment, r)));
             assert!(surface
                 .text_runs
                 .iter()
-                .any(|(r, t, _)| *r == layout.decrement && t == "-"));
+                .any(|(r, t, _)| t == "-" && inside(layout.decrement, r)));
+        }
+
+        /// A pixel-sized control gets a square stepper column wide enough
+        /// to see and click; a cell-grid one keeps its three columns.
+        #[test]
+        fn stepper_buttons_are_square_and_side_by_side_on_a_pixel_control() {
+            let n = NumberInput::new(WidgetId::new("n"), 0.0, 100.0);
+            let px = n.layout(Rect::new(0.0, 0.0, 120.0, 28.0));
+            assert_eq!((px.increment.width, px.increment.height), (28.0, 28.0));
+            assert_eq!(px.decrement.x + px.decrement.width, px.increment.x);
+            assert_eq!(px.text_area.width, 120.0 - 56.0);
+            let cells = n.layout(Rect::new(0.0, 0.0, 10.0, 3.0));
+            assert_eq!(cells.increment.width, 3.0);
         }
 
         #[test]
