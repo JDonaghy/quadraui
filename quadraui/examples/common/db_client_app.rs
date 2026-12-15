@@ -850,6 +850,8 @@ const ER_PADDING_BOTTOM: f32 = 8.0;
 /// of whether it has a marker.
 const ER_MARKER_GUTTER: f32 = 20.0;
 const ER_MIN_SCALE: f32 = 0.4;
+/// Lowest auto-fit scale on a pixel backend (22px design rows stay at or above one text line).
+const ER_PIXEL_BASE_SCALE_FLOOR: f32 = 0.7;
 const ER_MAX_SCALE: f32 = 2.5;
 /// Bounding box of [`ER_TABLES`]'s own hand-placed layout, with a
 /// little breathing room — the design-space canvas
@@ -3314,8 +3316,19 @@ impl DbClientApp {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return 1.0;
         }
+        // Text and rows have a fixed pixel size on a pixel backend, so
+        // below this the cards' content overruns their (scaled) spacing
+        // and the tables paint over each other. The initial view starts
+        // at this legible floor even when it can't show everything —
+        // pan and zoom reach the rest.
+        let pixel_floor = if self.char_width_hint.get() > 2.0 {
+            ER_PIXEL_BASE_SCALE_FLOOR
+        } else {
+            0.0
+        };
         (rect.width / ER_DESIGN_WIDTH)
             .min(rect.height / ER_DESIGN_HEIGHT)
+            .max(pixel_floor)
             // A floor, not just a zero-guard: on a small TUI pane the
             // raw fit ratio can be small enough that table text and
             // box borders lose their separation entirely in the
@@ -3654,7 +3667,8 @@ impl DbClientApp {
                     is_default: true,
                     is_cancel: false,
                     tint: None,
-                    spec: None,
+                    // The accent-filled primary action, as in the reference.
+                    spec: Some(ButtonSpec::new("Connect")),
                 },
             ])
     }
@@ -5478,7 +5492,17 @@ impl ShellApp for DbClientApp {
             if self.dialog_open {
                 let dialog = Self::with_form(self.build_dialog(), self.build_new_connection_form());
                 Self::draw_modal_backdrop(backend, viewport);
-                backend.draw_dyn(viewport, &dialog, &());
+                // A focused form row normally washes in `selected_bg`; the
+                // reference dialog keeps rows flat and lets the field's own
+                // focus ring show focus, so the wash is painted in the row's
+                // resting colours.
+                let theme = backend.theme();
+                let flat_rows = StyleOverride::new()
+                    .selected_bg(theme.tab_bar_bg)
+                    .header_fg(theme.foreground);
+                with_scoped_style(backend, &flat_rows, |b| {
+                    b.draw_dyn(viewport, &dialog, &());
+                });
             }
             if self.export_wizard_open {
                 Self::draw_modal_backdrop(backend, viewport);

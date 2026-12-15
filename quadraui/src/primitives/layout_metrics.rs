@@ -567,7 +567,10 @@ fn form_field_measure_inner(
         FieldKind::NumberInput(number) => {
             let start_x = items_start_x(&label_text(field), measure, false);
             let text = number.display_text();
-            let width = measure.width_of(&text) + pixel::FORM_BUTTON_ITEM_PADDING * 2.0;
+            // Room for at least six digits plus the two square stepper buttons
+            // (`NumberInput::layout` sizes it from the control's height).
+            let text_w = measure.width_of(&text).max(measure.width_of("000000"));
+            let width = text_w + pixel::FORM_BUTTON_ITEM_PADDING * 2.0 + 2.0 * row_h;
             let items = vec![FormItemMeasure {
                 id: field.id,
                 width,
