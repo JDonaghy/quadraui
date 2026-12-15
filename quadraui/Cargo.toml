@@ -1615,6 +1615,11 @@ path = "examples/macos_db_client.rs"
 required-features = ["macos"]
 
 [[example]]
+name = "win_db_client"
+path = "examples/win_db_client.rs"
+required-features = ["win"]
+
+[[example]]
 name = "tui_help_layer"
 path = "examples/tui_help_layer.rs"
 required-features = ["tui"]
