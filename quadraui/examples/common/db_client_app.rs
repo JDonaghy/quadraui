@@ -1419,6 +1419,12 @@ const OUTPUT_LOG_MAX_LINES: usize = 200;
 /// than inventing a second, parallel docked-panel concept this app would
 /// own itself) is the "extend, don't fork" call here.
 const AI_PANEL_ID: &str = "panel:ai";
+/// Activity-bar entries that exist only for visual parity with the
+/// Electron reference: clicking one raises an "isn't wired up" toast and
+/// leaves the sidebar on whichever panel was showing.
+const PLACEHOLDER_SEARCH_ID: &str = "panel:search";
+const PLACEHOLDER_HISTORY_ID: &str = "panel:history";
+const PLACEHOLDER_EXTENSIONS_ID: &str = "panel:extensions";
 const AI_CHAT_ID: &str = "db:ai-chat";
 /// Prefix for a suggested-query chip's [`WidgetId`] — encodes its index
 /// into [`DbClientApp::ai_chips`] so [`UiEvent::ButtonActivated`] (which
@@ -2047,6 +2053,10 @@ pub struct DbClientApp {
     /// menu's own app-initiated equivalent of clicking the AI
     /// activity-bar icon.
     requested_panel: Option<WidgetId>,
+    /// Toast text queued by a shell event (which has no backend); raised on the next tick.
+    pending_toast: Option<String>,
+    /// Last painted backend char width; lets descriptor builders pick pixel vs cell units.
+    char_width_hint: Cell<f32>,
     /// Polled by [`ShellApp::take_requested_bottom_panel_tab`] — set by
     /// `View > Open Terminal`.
     requested_bottom_panel_tab: Option<WidgetId>,
@@ -2368,6 +2378,8 @@ impl DbClientApp {
             menu_state: AppMenuState::default(),
             menu_bar_rect: Cell::new(None),
             requested_panel: None,
+            pending_toast: None,
+            char_width_hint: Cell::new(1.0),
             requested_bottom_panel_tab: None,
             sidebar_panel: SidebarPanel::Explorer,
             ai_chat,
@@ -2478,19 +2490,28 @@ impl DbClientApp {
                 },
                 PanelDefinition {
                     id: WidgetId::new(AI_PANEL_ID),
-                    // No bundled codicon reads as "AI"/sparkle/assistant
-                    // (`src/codicon_names.rs` has no such glyph — the
-                    // closest entries are generic file/tree icons), so
-                    // this panel stays on the plain-ASCII fallback every
-                    // other panel already widens to on its own rather
-                    // than reaching for an unverified, possibly-blank
-                    // Nerd-Font codepoint outside this crate's bundled
-                    // set — "reuse, don't invent" cuts toward the
-                    // existing ASCII-fallback convention here, not a new
-                    // glyph mapping.
+                    // Real glyph attached below via `with_panel_icon`.
                     icon: "A".into(),
                     tooltip: "AI Assistant".into(),
                     title: "AI ASSISTANT".into(),
+                },
+                PanelDefinition {
+                    id: WidgetId::new(PLACEHOLDER_SEARCH_ID),
+                    icon: "F".into(),
+                    tooltip: "Search".into(),
+                    title: "SEARCH".into(),
+                },
+                PanelDefinition {
+                    id: WidgetId::new(PLACEHOLDER_HISTORY_ID),
+                    icon: "H".into(),
+                    tooltip: "Query History".into(),
+                    title: "QUERY HISTORY".into(),
+                },
+                PanelDefinition {
+                    id: WidgetId::new(PLACEHOLDER_EXTENSIONS_ID),
+                    icon: "E".into(),
+                    tooltip: "Extensions".into(),
+                    title: "EXTENSIONS".into(),
                 },
             ],
         )
@@ -2499,6 +2520,22 @@ impl DbClientApp {
         .with_panel_icon(
             WidgetId::new("panel:connections"),
             Icon::codicon("database", "D").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(AI_PANEL_ID),
+            Icon::codicon("sparkle", "A").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(PLACEHOLDER_SEARCH_ID),
+            Icon::codicon("search", "F").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(PLACEHOLDER_HISTORY_ID),
+            Icon::codicon("history", "H").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(PLACEHOLDER_EXTENSIONS_ID),
+            Icon::codicon("extensions", "E").expect("bundled codicon"),
         )
         .with_bottom_items(vec![PanelDefinition {
             id: WidgetId::new(SETTINGS_PANEL_ID),
@@ -5255,6 +5292,7 @@ impl ShellApp for DbClientApp {
         // its connection selector (above `CONNECTIONS`/`ENTITIES`), not
         // crammed into the toolbar row. Same carve-a-strip-then-divider
         // shape as the tab/toolbar seam above.
+        self.char_width_hint.set(backend.char_width());
         if let Some(panel) = layout.sidebar_content_bounds {
             match self.sidebar_panel {
                 SidebarPanel::Explorer => {
@@ -6630,6 +6668,21 @@ impl ShellApp for DbClientApp {
 
     fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         if let ShellEvent::PanelChanged { panel_id } = event {
+            let placeholder = match panel_id.as_str() {
+                PLACEHOLDER_SEARCH_ID => Some("search"),
+                PLACEHOLDER_HISTORY_ID => Some("history"),
+                PLACEHOLDER_EXTENSIONS_ID => Some("extensions"),
+                _ => None,
+            };
+            if let Some(name) = placeholder {
+                self.pending_toast =
+                    Some(format!("\"{name}\" isn't wired up in this reference pass"));
+                self.requested_panel = Some(WidgetId::new(match self.sidebar_panel {
+                    SidebarPanel::Ai => AI_PANEL_ID,
+                    SidebarPanel::Explorer => "panel:connections",
+                }));
+                return;
+            }
             self.sidebar_panel = if panel_id.as_str() == AI_PANEL_ID {
                 SidebarPanel::Ai
             } else {
@@ -6671,6 +6724,10 @@ impl ShellApp for DbClientApp {
     /// implicit idle-poll cadence (if any) the runner happens to use.
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let mut redraw = false;
+        if let Some(msg) = self.pending_toast.take() {
+            self.push_toast(msg, ToastSeverity::Info, backend);
+            redraw = true;
+        }
 
         if self.ai_pending_ticks > 0 {
             self.ai_pending_ticks -= 1;
@@ -7583,8 +7640,12 @@ impl DbClientApp {
             // value rather than this app's usual pixel-scale spacing
             // tokens — 1 keeps a real, visible inset on both without
             // swallowing a narrow TUI column's entire width.
-            row_height: Some(22.0),
-            cell_padding_x: Some(1.0),
+            row_height: Some(28.0),
+            cell_padding_x: Some(if self.char_width_hint.get() > 2.0 {
+                8.0
+            } else {
+                1.0
+            }),
         }
     }
 
